@@ -1469,21 +1469,20 @@ impl FragmentReader {
                     };
                     self.pos = end;
                     self.compact();
-                    let fragment = match &self.metadata {
-                        Some(metadata) => {
-                            let length_size = self
-                                .tracks
-                                .iter()
-                                .find(|track| track.id == metadata.id())
-                                .map_or(0, |track| track.nal_length_size);
-                            metadata.fold(fragment, length_size)?
-                        }
+                    let fragment = match &mut self.metadata {
+                        Some(metadata) => match metadata.accept(fragment)? {
+                            Some(fragment) => fragment,
+                            None => continue,
+                        },
                         None => fragment,
                     };
                     return Ok(Some(Unit::Fragment(fragment)));
                 }
                 b"mfra" => {
                     self.pos += hdr.size;
+                    if let Some(metadata) = &self.metadata {
+                        metadata.finish()?;
+                    }
                     self.saw_trailer = true;
                     self.compact();
                     return Ok(Some(Unit::Trailer));

@@ -789,6 +789,104 @@ fn a_real_split_source_converts_as_one_stream() {
     assert!(pictures > 0);
 }
 
+/// Seeking a real split source with sound: the joined copy has the fragments,
+/// times and audio of the same copy taken without the enhancement track.
+#[test]
+#[ignore = "copies the file named by PLURX_TWO_TRACK_SOURCE with ffmpeg"]
+fn a_real_split_source_seeks_like_its_base_picture() {
+    use crate::fmp4::{FragmentReader, Unit};
+    type Shape = Vec<Vec<(u32, u64, Vec<(u32, i64, u32)>, Vec<Vec<u8>>)>>;
+    let path = std::env::var("PLURX_TWO_TRACK_SOURCE").expect("PLURX_TWO_TRACK_SOURCE");
+    let starts = std::env::var("PLURX_TWO_TRACK_STARTS").unwrap_or_else(|_| "0".into());
+    let mut file = hevc_dv();
+    file.path = path.into();
+    let shape = |start: f64, encode_audio: bool, enhancement: Option<u8>| -> Shape {
+        let video = CopyVideoOptions::new(true, true)
+            .with_dolby_vision_conversion(true)
+            .with_enhancement_track(enhancement);
+        let mut args = copy_pipe_args_with_dolby_vision(
+            &file,
+            start,
+            Some(0),
+            encode_audio,
+            Pacing::unpaced(),
+            video,
+        );
+        let output = args.len() - 1;
+        args.splice(output..output, ["-t".to_owned(), "6".to_owned()]);
+        let copy = std::process::Command::new("ffmpeg")
+            .args(&args)
+            .output()
+            .expect("ffmpeg");
+        assert!(
+            copy.status.success(),
+            "{}",
+            String::from_utf8_lossy(&copy.stderr)
+        );
+        let mut reader = FragmentReader::new();
+        reader.push(&copy.stdout);
+        let (mut shape, mut video) = (Vec::new(), 0);
+        while let Some(unit) = reader.next_unit().expect("unit") {
+            match unit {
+                Unit::Init(init) => {
+                    assert_eq!(init.tracks.len(), 2);
+                    video = init.tracks[0].id;
+                }
+                Unit::Fragment(fragment) => shape.push(
+                    fragment
+                        .tracks
+                        .iter()
+                        .map(|track| {
+                            let (mut times, mut sound) = (Vec::new(), Vec::new());
+                            for (sample, bytes) in fragment.samples_with_bytes(track.track_id) {
+                                times.push((sample.duration, i64::from(sample.cto), sample.flags));
+                                if track.track_id != video {
+                                    sound.push(bytes.expect("bytes").to_vec());
+                                }
+                            }
+                            (track.track_id, track.base_decode_time, times, sound)
+                        })
+                        .collect(),
+                ),
+                _ => {}
+            }
+        }
+        shape
+    };
+    let mut different = Vec::new();
+    let starts = starts
+        .split(',')
+        .map(|at| at.parse::<f64>().expect("start"));
+    for (start, encode) in starts.flat_map(|at| [(at, false), (at, true)]) {
+        let plain = shape(start, encode, None);
+        let joined = shape(start, encode, Some(1));
+        assert!(plain.len() > 2);
+        // The last fragments end wherever `-t` cut each copy.
+        let whole = plain.len().min(joined.len()) - 1;
+        for at in 0..whole {
+            if plain[at] != joined[at] {
+                let brief = |shape: &Shape| {
+                    shape[at]
+                        .iter()
+                        .map(|(id, base, times, _)| {
+                            (*id, *base, times.len(), times.first().copied())
+                        })
+                        .collect::<Vec<_>>()
+                };
+                println!(
+                    "{start} fragment {at}: {:?} / {:?}",
+                    brief(&plain),
+                    brief(&joined)
+                );
+                different.push((start, encode));
+                break;
+            }
+        }
+        println!("{start} (encoded audio: {encode}): {whole} fragments compared");
+    }
+    assert!(different.is_empty(), "{different:?}");
+}
+
 /// A converted stream gets its own fragment index.
 ///
 /// Its bytes differ from both the stripped and the preserved copy, so its

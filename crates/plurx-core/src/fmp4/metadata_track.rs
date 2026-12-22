@@ -10,6 +10,14 @@
 //! A picture without exactly one RPU at its own time is refused. Where a cut
 //! stream shows several pictures at one time, each must also decode when its
 //! RPU does. Nothing is paired by position.
+//!
+//! **After a seek the metadata starts early.** FFmpeg's MP4 demuxer moves every
+//! other stream to the keyframe before the one the picture starts at. That
+//! lead-in has no picture. It also puts the first picture into a fragment
+//! before its own RPU, and, on a rebased timeline, makes the muxer stretch the
+//! first sample of every other track over it. [`MetadataTrack::accept`] holds
+//! the first fragments until the picture's RPU arrives, drops the lead-in, and
+//! gives the tracks the times the same copy has without a metadata track.
 
 use std::collections::BTreeMap;
 
@@ -22,14 +30,64 @@ use super::{
 const RPU: u8 = 62;
 /// End of sequence and end of bitstream: nothing of the picture follows them.
 const ENDINGS: [u8; 2] = [36, 37];
+/// The fragments a start may hold. One keyframe group of lead-in needs two.
+const MAX_HELD: usize = 32;
 
 #[derive(Debug)]
 pub(super) struct MetadataTrack {
-    id: u32,
+    metadata: Track,
     picture: Track,
     /// The tracks left when the metadata track is gone.
     served: Vec<Track>,
+    /// Fragments waiting for the first picture's RPU. `None` once it was found.
+    held: Option<Vec<Fragment>>,
+    /// What the lead-in added to every track's times, in seconds.
+    lead: Option<Seconds>,
+    /// Tracks already served, for a lead that a late track's first sample hides.
+    begun: Vec<u32>,
 }
+
+/// `ticks / timescale`.
+#[derive(Debug, Clone, Copy)]
+struct Seconds {
+    ticks: i128,
+    timescale: i128,
+}
+
+impl Seconds {
+    fn in_ticks(self, timescale: u32) -> i128 {
+        (self.ticks * i128::from(timescale) + self.timescale / 2).div_euclid(self.timescale)
+    }
+
+    fn earlier(self, other: Self) -> Self {
+        if other.ticks * self.timescale < self.ticks * other.timescale {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// One sample with its place on the track's timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Timed {
+    sample: super::Sample,
+    decode: i128,
+    bytes: Vec<u8>,
+}
+
+impl Timed {
+    fn time(&self) -> i128 {
+        self.decode + i128::from(self.sample.cto)
+    }
+
+    fn end(&self) -> i128 {
+        self.decode + i128::from(self.sample.duration)
+    }
+}
+
+/// One track's samples in decode order.
+type Line = (u32, Vec<Timed>);
 
 fn refuse<T>(reason: &str) -> Result<T, Fmp4Error> {
     Err(Fmp4Error::Unsupported(reason.into()))
@@ -69,7 +127,8 @@ pub(super) fn detach(init: Init) -> Result<(Init, Option<MetadataTrack>), Fmp4Er
     {
         return refuse("the Dolby Vision metadata track does not match its picture track");
     }
-    let (id, picture) = (metadata.id, picture.clone());
+    let (metadata, picture) = (metadata.clone(), picture.clone());
+    let id = metadata.id;
     let bytes = &init.bytes;
     let mut out = Vec::with_capacity(bytes.len());
     for (header, start, end) in children(bytes)? {
@@ -107,9 +166,12 @@ pub(super) fn detach(init: Init) -> Result<(Init, Option<MetadataTrack>), Fmp4Er
     Ok((
         Init { bytes: out, tracks },
         Some(MetadataTrack {
-            id,
+            metadata,
             picture,
             served,
+            held: Some(Vec::new()),
+            lead: None,
+            begun: Vec::new(),
         }),
     ))
 }
@@ -156,67 +218,194 @@ fn with_rpu(sample: &[u8], length_size: u8, rpu: &[u8]) -> Result<Vec<u8>, Fmp4E
 }
 
 impl MetadataTrack {
-    /// The fragment with each RPU moved into its picture.
-    pub(super) fn fold(
-        &self,
-        fragment: Fragment,
-        metadata_length_size: u8,
-    ) -> Result<Fragment, Fmp4Error> {
-        let mut rpus: Rpus = BTreeMap::new();
-        for sample in timed_samples(&fragment, self.id)? {
-            rpus.entry(sample.time).or_default().push((
-                sample.decode,
-                Some(rpu(sample.bytes, metadata_length_size)?),
-            ));
+    /// The next fragment with each RPU moved into its picture, or `None` while
+    /// the start still waits for the first picture's RPU.
+    pub(super) fn accept(&mut self, fragment: Fragment) -> Result<Option<Fragment>, Fmp4Error> {
+        let Some(held) = &mut self.held else {
+            let lines = lines(std::slice::from_ref(&fragment))?;
+            return self.join(lines, sequence(&fragment)?).map(Some);
+        };
+        held.push(fragment);
+        if held.len() > MAX_HELD {
+            return refuse("Dolby Vision metadata never reaches its first picture");
         }
-        if rpus.is_empty() && fragment.track(self.picture.id).is_none() {
-            return Ok(fragment);
+        let mut lines = lines(held)?;
+        let first = sequence(&held[0])?;
+        if !self.align(&mut lines)? {
+            return Ok(None);
         }
+        self.held = None;
+        self.join(lines, first).map(Some)
+    }
 
-        let mut plans = Vec::new();
-        let mut payload: Vec<u8> = Vec::with_capacity(fragment.bytes.len());
-        let mut starts = Vec::new();
-        for track in fragment
-            .tracks
-            .iter()
-            .filter(|track| track.track_id != self.id)
-        {
-            starts.push(payload.len());
-            let mut samples: Vec<super::Sample> = track.samples().copied().collect();
-            for (sample, timed) in samples
-                .iter_mut()
-                .zip(timed_samples(&fragment, track.track_id)?)
-            {
-                sample.size_at = None;
-                if track.track_id != self.picture.id {
-                    payload.extend_from_slice(timed.bytes);
-                    continue;
+    /// A stream that ends while its start is still held was never paired.
+    pub(super) fn finish(&self) -> Result<(), Fmp4Error> {
+        match &self.held {
+            Some(held) if !held.is_empty() => {
+                refuse("the copy ended before its first picture's Dolby Vision metadata")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Finds the first picture's RPU and undoes the lead-in before it.
+    /// `false` asks for another fragment.
+    ///
+    /// The first picture's own times may be stretched, so it is found from its
+    /// end, which never is: its RPU is the last to decode before that.
+    fn align(&mut self, lines: &mut [Line]) -> Result<bool, Fmp4Error> {
+        let line = |id: u32| lines.iter().find(|(track, _)| *track == id);
+        let (Some((_, pictures)), Some((_, metadata))) =
+            (line(self.picture.id), line(self.metadata.id))
+        else {
+            return Ok(false);
+        };
+        let (Some(picture), Some(last)) = (pictures.first(), metadata.last()) else {
+            return Ok(false);
+        };
+        let end = pictures.get(1).map_or(picture.end(), |next| next.decode);
+        let own = match metadata.iter().position(|sample| sample.decode == end) {
+            Some(0) => return refuse("Dolby Vision metadata starts after its first picture"),
+            Some(next) => next - 1,
+            None if last.end() == end => metadata.len() - 1,
+            None if last.end() < end => return Ok(false),
+            None => return refuse("a picture has no Dolby Vision metadata at its own time"),
+        };
+        if metadata[own].sample.cto != picture.sample.cto {
+            return refuse("the first picture and its Dolby Vision metadata present apart");
+        }
+        let (own, start, stretched) = (own, metadata[own].decode, picture.decode);
+        for (id, samples) in lines.iter_mut() {
+            if *id == self.metadata.id {
+                samples.drain(..own);
+            } else if *id == self.picture.id {
+                samples[0].decode = start;
+            }
+        }
+        if start == stretched {
+            return Ok(true);
+        }
+        // Every track was written from zero. Put each first sample back where
+        // it belongs; the earliest of them is where this copy really starts.
+        if stretched != 0 || start < 0 {
+            return refuse("the first picture's time does not follow its metadata's");
+        }
+        let mut lead: Option<Seconds> = None;
+        for (id, samples) in lines.iter_mut() {
+            let track = self.track(*id)?;
+            if *id != self.metadata.id && *id != self.picture.id {
+                // Audio packets of one stream last as long as each other.
+                if let [first, next, ..] = samples.as_mut_slice() {
+                    first.decode = next.decode - i128::from(next.sample.duration);
                 }
-                let Some(rpu) = take(&mut rpus, &timed) else {
+            }
+            if let (true, Some(first)) = (*id != self.metadata.id, samples.first()) {
+                let at = Seconds {
+                    ticks: first.decode.max(0),
+                    timescale: i128::from(track.timescale.max(1)),
+                };
+                lead = Some(lead.map_or(at, |lead| lead.earlier(at)));
+            }
+        }
+        self.lead = lead;
+        Ok(true)
+    }
+
+    fn track(&self, id: u32) -> Result<&Track, Fmp4Error> {
+        std::iter::once(&self.metadata)
+            .chain(&self.served)
+            .find(|track| track.id == id)
+            .ok_or_else(|| Fmp4Error::Malformed("a fragment names an unknown track".into()))
+    }
+
+    fn join(&mut self, lines: Vec<Line>, sequence: u32) -> Result<Fragment, Fmp4Error> {
+        let mut rpus: Rpus = BTreeMap::new();
+        let mut kept = Vec::new();
+        for (id, samples) in lines {
+            if id != self.metadata.id {
+                kept.push((id, samples));
+                continue;
+            }
+            for sample in samples {
+                let rpu = rpu(&sample.bytes, self.metadata.nal_length_size)?;
+                rpus.entry(sample.time())
+                    .or_default()
+                    .push((sample.decode, Some(rpu)));
+            }
+        }
+        for (id, samples) in &mut kept {
+            if *id != self.picture.id {
+                continue;
+            }
+            for picture in samples {
+                let Some(rpu) = take(&mut rpus, picture) else {
                     return refuse("a picture has no Dolby Vision metadata at its own time");
                 };
-                let joined = with_rpu(timed.bytes, self.picture.nal_length_size, &rpu)?;
-                sample.size = u32::try_from(joined.len())
-                    .map_err(|_| Fmp4Error::Unsupported("a joined picture is too large".into()))?;
-                payload.extend_from_slice(&joined);
+                picture.bytes = with_rpu(&picture.bytes, self.picture.nal_length_size, &rpu)?;
             }
-            plans.push(Plan {
-                track_id: track.track_id,
-                base_decode_time: track.base_decode_time,
-                samples,
-                slices: Vec::new(),
-            });
         }
         if rpus.values().flatten().any(|(_, left)| left.is_some()) {
             return refuse("Dolby Vision metadata presents where no picture does");
         }
+        self.write(kept, sequence)
+    }
 
+    /// Serializes the tracks, with the lead-in taken off their times.
+    fn write(&mut self, lines: Vec<Line>, sequence: u32) -> Result<Fragment, Fmp4Error> {
+        let too_large = || Fmp4Error::Unsupported("a joined fragment is too large".into());
+        let (mut plans, mut starts) = (Vec::new(), Vec::new());
+        let mut payload: Vec<u8> = Vec::new();
+        for (id, mut timed) in lines {
+            let lead = match self.lead {
+                Some(lead) => lead.in_ticks(self.track(id)?.timescale),
+                None => 0,
+            };
+            let first = !self.begun.contains(&id);
+            if first {
+                self.begun.push(id);
+            }
+            for (at, sample) in timed.iter_mut().enumerate() {
+                sample.decode -= lead;
+                // The muxer writes a track's first sample from zero and
+                // stretches it to the next; so does this.
+                if first && at == 0 && self.lead.is_some() {
+                    sample.sample.duration =
+                        u32::try_from(sample.end()).map_err(|_| too_large())?;
+                    sample.decode = 0;
+                }
+            }
+            starts.push(payload.len());
+            let base_decode_time = match timed.first() {
+                Some(first) => u64::try_from(first.decode)
+                    .map_err(|_| Fmp4Error::Unsupported("a sample decodes before zero".into()))?,
+                None => 0,
+            };
+            let mut samples = Vec::with_capacity(timed.len());
+            for at in 0..timed.len() {
+                let mut sample = timed[at].sample;
+                if let Some(next) = timed.get(at + 1) {
+                    sample.duration =
+                        u32::try_from(next.decode - timed[at].decode).map_err(|_| {
+                            Fmp4Error::Unsupported("samples do not decode in order".into())
+                        })?;
+                }
+                sample.size_at = None;
+                sample.size = u32::try_from(timed[at].bytes.len()).map_err(|_| too_large())?;
+                payload.extend_from_slice(&timed[at].bytes);
+                samples.push(sample);
+            }
+            plans.push(Plan {
+                track_id: id,
+                base_decode_time,
+                samples,
+                slices: Vec::new(),
+            });
+        }
         let mut slots = Vec::new();
-        let mut bytes = build_moof(&plans, sequence(&fragment)?, &mut slots);
+        let mut bytes = build_moof(&plans, sequence, &mut slots);
         let payload_start = bytes.len() + 8;
         for (slot, start) in slots.into_iter().zip(starts) {
-            let offset = i32::try_from(payload_start + start)
-                .map_err(|_| Fmp4Error::Unsupported("a joined fragment is too large".into()))?;
+            let offset = i32::try_from(payload_start + start).map_err(|_| too_large())?;
             bytes[slot..slot + 4].copy_from_slice(&offset.to_be_bytes());
         }
         let tracks = parse_moof(&bytes, 8, &self.served)?;
@@ -227,18 +416,6 @@ impl MetadataTrack {
             tracks,
         })
     }
-
-    pub(super) fn id(&self) -> u32 {
-        self.id
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct Timed<'a> {
-    /// Presentation time, in track ticks.
-    time: i128,
-    decode: i128,
-    bytes: &'a [u8],
 }
 
 /// The RPUs presenting at each time, each with its decode time, until taken.
@@ -246,8 +423,8 @@ type Rpus = BTreeMap<i128, Vec<(i128, Option<Vec<u8>>)>>;
 
 /// Takes a picture's RPU: the only one at its time, or of several the only
 /// one that also decodes when it does.
-fn take(rpus: &mut Rpus, picture: &Timed<'_>) -> Option<Vec<u8>> {
-    let here = rpus.get_mut(&picture.time)?;
+fn take(rpus: &mut Rpus, picture: &Timed) -> Option<Vec<u8>> {
+    let here = rpus.get_mut(&picture.time())?;
     let alone = here.len() == 1;
     let mut own = here
         .iter_mut()
@@ -259,26 +436,30 @@ fn take(rpus: &mut Rpus, picture: &Timed<'_>) -> Option<Vec<u8>> {
     rpu.take()
 }
 
-/// One track's samples in decode order.
-fn timed_samples(fragment: &Fragment, id: u32) -> Result<Vec<Timed<'_>>, Fmp4Error> {
-    let Some(track) = fragment.track(id) else {
-        return Ok(Vec::new());
-    };
-    let mut decode = i128::from(track.base_decode_time);
-    fragment
-        .samples_with_bytes(id)
-        .into_iter()
-        .map(|(sample, bytes)| {
-            let timed = Timed {
-                time: decode + i128::from(sample.cto),
-                decode,
-                bytes: bytes
-                    .ok_or_else(|| Fmp4Error::Malformed("a sample lies outside its mdat".into()))?,
-            };
-            decode += i128::from(sample.duration);
-            Ok(timed)
-        })
-        .collect()
+/// Every track's samples across consecutive fragments.
+fn lines(fragments: &[Fragment]) -> Result<Vec<Line>, Fmp4Error> {
+    let mut lines: Vec<Line> = Vec::new();
+    for fragment in fragments {
+        for track in &fragment.tracks {
+            let mut decode = i128::from(track.base_decode_time);
+            let mut samples = Vec::with_capacity(track.sample_count());
+            for (sample, bytes) in fragment.samples_with_bytes(track.track_id) {
+                let bytes = bytes
+                    .ok_or_else(|| Fmp4Error::Malformed("a sample lies outside its mdat".into()))?;
+                samples.push(Timed {
+                    sample: *sample,
+                    decode,
+                    bytes: bytes.to_vec(),
+                });
+                decode += i128::from(sample.duration);
+            }
+            match lines.iter_mut().find(|(id, _)| *id == track.track_id) {
+                Some((_, line)) => line.append(&mut samples),
+                None => lines.push((track.track_id, samples)),
+            }
+        }
+    }
+    Ok(lines)
 }
 
 fn sequence(fragment: &Fragment) -> Result<u32, Fmp4Error> {
@@ -348,9 +529,12 @@ mod tests {
         &bytes[start - header.header_len..end]
     }
 
+    /// One fragment's tracks: id, first decode time, samples with their bytes.
+    type Parts = Vec<(u32, u64, Vec<(super::super::Sample, Vec<u8>)>)>;
+
     /// The fixture as a two-track copy: base pictures in the fixture's video
     /// track, their RPUs in a last track whose record declares `record`.
-    fn split(record: &DolbyVisionRecord, edit: impl Fn(&mut Vec<Plan>)) -> Vec<u8> {
+    fn split(record: &DolbyVisionRecord, edit: impl Fn(&mut Vec<Parts>)) -> Vec<u8> {
         let (init, fragments) = joined();
         let video = init.video().expect("video").clone();
         let mut extra = project_init(&init, video.id).expect("video alone");
@@ -379,43 +563,44 @@ mod tests {
         let mut out = whole(&base.bytes, b"ftyp").to_vec();
         out.extend_from_slice(&mp4_box(b"moov", &movie).expect("moov"));
 
-        for (number, fragment) in fragments.iter().enumerate() {
-            let (mut plans, mut runs, mut metadata) = (Vec::new(), Vec::new(), Vec::new());
-            let mut metadata_samples = Vec::new();
+        let mut all: Vec<Parts> = Vec::new();
+        for fragment in &fragments {
+            let (mut parts, mut metadata) = (Parts::new(), Vec::new());
             for track in &fragment.tracks {
                 let mut samples = Vec::new();
-                let mut run = Vec::new();
                 for (sample, bytes) in fragment.samples_with_bytes(track.track_id) {
-                    let mut sample = *sample;
                     let mut bytes = bytes.expect("sample").to_vec();
                     if track.track_id == video.id {
                         let (picture, rpu) = apart(&bytes, video.nal_length_size);
-                        let mut extra = sample;
-                        extra.size = rpu.len() as u32;
-                        metadata_samples.push(extra);
-                        metadata.extend_from_slice(&rpu);
+                        metadata.push((*sample, rpu));
                         bytes = picture;
                     }
+                    samples.push((*sample, bytes));
+                }
+                parts.push((track.track_id, track.base_decode_time, samples));
+            }
+            let start = fragment.track(video.id).expect("video").base_decode_time;
+            parts.push((EXTRA, start, metadata));
+            all.push(parts);
+        }
+        edit(&mut all);
+        for (number, parts) in all.into_iter().enumerate() {
+            let (mut plans, mut runs) = (Vec::new(), Vec::new());
+            for (track_id, base_decode_time, samples) in parts {
+                let (mut kept, mut run) = (Vec::new(), Vec::new());
+                for (mut sample, bytes) in samples {
                     sample.size = bytes.len() as u32;
-                    samples.push(sample);
+                    kept.push(sample);
                     run.extend_from_slice(&bytes);
                 }
                 plans.push(Plan {
-                    track_id: track.track_id,
-                    base_decode_time: track.base_decode_time,
-                    samples,
+                    track_id,
+                    base_decode_time,
+                    samples: kept,
                     slices: Vec::new(),
                 });
                 runs.push(run);
             }
-            plans.push(Plan {
-                track_id: EXTRA,
-                base_decode_time: fragment.track(video.id).expect("video").base_decode_time,
-                samples: metadata_samples,
-                slices: Vec::new(),
-            });
-            runs.push(metadata);
-            edit(&mut plans);
             let mut slots = Vec::new();
             let mut moof = build_moof(&plans, number as u32 + 1, &mut slots);
             let mut at = moof.len() + 8;
@@ -427,6 +612,105 @@ mod tests {
             out.extend_from_slice(&mp4_box(b"mdat", &runs.concat()).expect("mdat"));
         }
         out
+    }
+
+    /// What FFmpeg writes after seeking a two-track MP4: `count` metadata
+    /// samples before the first picture, every time moved up behind them, and
+    /// each other track's first sample alone in the first fragment, starting
+    /// at zero and lasting until its second.
+    fn lead_in(all: &mut Vec<Parts>, count: u32, timescales: &[(u32, u32)]) {
+        let of = |id: u32| {
+            timescales
+                .iter()
+                .find(|(track, _)| *track == id)
+                .expect("track")
+                .1
+        };
+        let metadata = all[0]
+            .iter()
+            .find(|(id, ..)| *id == EXTRA)
+            .expect("metadata");
+        let filler = metadata.2[0].clone();
+        let lead = u64::from(count * filler.0.duration);
+        for (id, base, _) in all.iter_mut().flatten() {
+            *base += lead * u64::from(of(*id)) / u64::from(of(EXTRA));
+        }
+        let mut first = Parts::new();
+        for (id, base, samples) in &mut all[0] {
+            if *id == EXTRA {
+                first.push((EXTRA, 0, vec![filler.clone(); count as usize]));
+                continue;
+            }
+            let mut opening = samples.remove(0);
+            *base += u64::from(opening.0.duration);
+            opening.0.duration = *base as u32;
+            first.push((*id, 0, vec![opening]));
+        }
+        all.insert(0, first);
+    }
+
+    fn timescales(init: &Init) -> Vec<(u32, u32)> {
+        let mut all: Vec<_> = init.tracks.iter().map(|t| (t.id, t.timescale)).collect();
+        all.push((EXTRA, init.video().expect("video").timescale));
+        all
+    }
+
+    #[test]
+    fn a_seeked_copy_starts_where_its_picture_does() {
+        let (init, original) = joined();
+        for count in [1, 24] {
+            let seeked = split(&record(false), |all| {
+                lead_in(all, count, &timescales(&init))
+            });
+            let (_, fragments) = units(&seeked).expect("folded");
+            assert_eq!(fragments.len(), original.len());
+            for (folded, original) in fragments.iter().zip(&original) {
+                for track in &original.tracks {
+                    assert_eq!(
+                        pictures(folded, track.track_id),
+                        pictures(original, track.track_id),
+                        "{count} pictures of lead-in"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_that_never_reaches_its_first_picture_is_refused() {
+        let (init, _) = joined();
+        let cut = split(&record(false), |all| {
+            lead_in(all, 24, &timescales(&init));
+            all.truncate(1);
+        });
+        let mut reader = FragmentReader::new();
+        reader.push(&cut);
+        reader.push(&mp4_box(b"mfra", &[]).expect("trailer"));
+        assert!(matches!(reader.next_unit(), Ok(Some(Unit::Init(_)))));
+        let error = reader.next_unit().expect_err("nothing paired");
+        assert!(error.to_string().contains("ended before"), "{error}");
+    }
+
+    /// Every sample's times, sync flag and bytes.
+    fn pictures(fragment: &Fragment, id: u32) -> Vec<(i128, u32, i64, u32, Vec<u8>)> {
+        let lines = lines(std::slice::from_ref(fragment)).expect("samples");
+        let (_, line) = lines
+            .into_iter()
+            .find(|(track, _)| *track == id)
+            .expect("track");
+        assert!(!line.is_empty());
+        line.into_iter()
+            .map(|timed| {
+                let sample = timed.sample;
+                (
+                    timed.decode,
+                    sample.duration,
+                    sample.cto,
+                    sample.flags,
+                    timed.bytes,
+                )
+            })
+            .collect()
     }
 
     fn record(bl_present: bool) -> DolbyVisionRecord {
@@ -455,11 +739,9 @@ mod tests {
         for (folded, original) in fragments.iter().zip(&original) {
             assert!(folded.track(EXTRA).is_none());
             for track in &original.tracks {
-                let expected = timed_samples(original, track.track_id).expect("samples");
-                assert!(!expected.is_empty());
                 assert_eq!(
-                    timed_samples(folded, track.track_id).expect("samples"),
-                    expected
+                    pictures(folded, track.track_id),
+                    pictures(original, track.track_id)
                 );
             }
         }
@@ -474,16 +756,16 @@ mod tests {
 
     #[test]
     fn metadata_that_does_not_meet_its_picture_is_refused() {
-        let late = split(&record(false), |plans| {
-            plans.last_mut().expect("metadata").base_decode_time += 1;
+        let late = split(&record(false), |all| {
+            all[0].last_mut().expect("metadata").1 += 1;
         });
         let error = units(&late).expect_err("late metadata");
         assert!(
             error.to_string().contains("no Dolby Vision metadata"),
             "{error}"
         );
-        let short = split(&record(false), |plans| {
-            plans.last_mut().expect("metadata").samples.pop();
+        let short = split(&record(false), |all| {
+            all[0].last_mut().expect("metadata").2.pop();
         });
         let error = units(&short).expect_err("missing metadata");
         assert!(
