@@ -3,6 +3,6 @@
 id = "android.tunnelled-start-broke-output"
 commits = ["b570530c01bc959d610660b9937ffe24d82f2bd7"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/TunnelingRecovery.kt"
-source_anchor = "fun stalledStartBrokeOutput("
+source_anchor = "fun outputStayedDown(positionMs: Long, bufferedPositionMs: Long): Pair<AudioPathKind, String>? {"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/TunnelingRecoveryTest.kt"
 test_anchor = "fun aStalledTunnelledStartWhoseUntunnelledRetryCannotOpenIsRememberedAtOnce()"

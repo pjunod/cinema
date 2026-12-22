@@ -74,47 +74,69 @@ class TunnelingRecoveryTest {
             it.refuse(truehd, TunnelingEvidence.Stall)
             it.reopened(untunneledRetry = true)
         }
-        fun TunnelingRecovery.broke(
+        fun TunnelingRecovery.retryFailed(
             failure: AudioSinkFailure = AudioSinkFailure.InitFailed,
             blame: SinkBlame = SinkBlame.None,
             kind: AudioPathKind? = truehd,
             present: Boolean = true,
             routeChanged: Boolean = false,
-        ) = stalledStartBrokeOutput(failure, blame, kind, present, routeChanged)
-        // The AM9 Pro's sequence: the retry's own open fails on the same output.
-        assertEquals(truehd, stalled().broke())
-        assertEquals(truehd, stalled().broke(kind = null))
+        ) = also { retryCouldNotOpen(failure, blame, kind, present, routeChanged, route = "9") }
+        fun TunnelingRecovery.stayedDown() = outputStayedDown(positionMs = 85, bufferedPositionMs = 30_000)
+        // The AM9 Pro's sequence: the retry opens nothing, the rescue's track
+        // opens and never plays, and the rescue stalls with media in hand.
+        val box = stalled().retryFailed()
+        box.abandonProof()
+        box.reopened(untunneledRetry = false)
+        box.opened(AudioPathKind.Decoded, tunneled = false)
+        box.progress(player, positionMs = 85, playing = true, renderedFrames = 12)
+        // A stall with nothing buffered may be the network's; the question stays open.
+        assertNull(box.outputStayedDown(positionMs = 85, bufferedPositionMs = 500))
+        assertEquals(truehd to "9", box.stayedDown())
+        // Once.
+        assertNull(box.stayedDown())
+        assertEquals(truehd to "9", stalled().retryFailed(kind = null).stayedDown())
+        // A passing fault: the rescue plays, so the output was not down, and
+        // a stall later in that playback is an ordinary one.
+        val passing = stalled().retryFailed()
+        passing.abandonProof()
+        passing.reopened(untunneledRetry = false)
+        passing.opened(AudioPathKind.Decoded, tunneled = false)
+        passing.progress(player, positionMs = TUNNELED_START_PROGRESS_MS, playing = true, renderedFrames = 12)
+        passing.progress(player, positionMs = 2_000, playing = true, renderedFrames = 36)
+        assertNull(passing.stayedDown())
         // Each part of the evidence is needed.
-        assertNull(stalled().broke(failure = AudioSinkFailure.WriteFailed))
-        assertNull(stalled().broke(blame = SinkBlame.Overtaken))
-        assertNull(stalled().broke(blame = SinkBlame.Tunneled))
-        assertNull(stalled().broke(kind = eac3))
-        assertNull(stalled().broke(present = false))
-        assertNull(stalled().broke(routeChanged = true))
+        assertNull(stalled().retryFailed(failure = AudioSinkFailure.WriteFailed).stayedDown())
+        assertNull(stalled().retryFailed(blame = SinkBlame.Overtaken).stayedDown())
+        assertNull(stalled().retryFailed(blame = SinkBlame.Tunneled).stayedDown())
+        assertNull(stalled().retryFailed(kind = eac3).stayedDown())
+        assertNull(stalled().retryFailed(present = false).stayedDown())
+        assertNull(stalled().retryFailed(routeChanged = true).stayedDown())
         // No stalled start before it: an untunnelled open that fails says nothing.
-        assertNull(recovery().broke())
+        assertNull(recovery().retryFailed().stayedDown())
         // An output already down fails a tunnelled open as a sink failure, not
         // a stall; the retry failing after that blames nobody.
         val alreadyDown = recovery()
         assertEquals(SinkBlame.Tunneled, alreadyDown.blamesSinkFailure(player, true, eac3))
         alreadyDown.refuse(eac3, TunnelingEvidence.SinkFailure)
         alreadyDown.reopened(untunneledRetry = true)
-        assertNull(alreadyDown.broke(kind = eac3))
-        // The retry opened and played: nothing is left to ask about.
-        val cured = stalled()
-        cured.opened(truehd, tunneled = false)
-        cured.progress(player, positionMs = TUNNELED_START_PROGRESS_MS, playing = true, renderedFrames = 12)
-        cured.progress(player, positionMs = 2_000, playing = true, renderedFrames = 36)
-        assertNull(cured.broke())
-        // Anything but the retry itself ends the question.
+        assertNull(alreadyDown.retryFailed(kind = eac3).stayedDown())
+        // The retry opened its track, was paused before it could show
+        // progress, and failed later: that is not a retry that opened nothing.
+        val openedThenFailed = stalled()
+        openedThenFailed.opened(truehd, tunneled = false)
+        assertNull(openedThenFailed.retryFailed().stayedDown())
+        // Anything but the retry itself ends the question before it is asked.
         val rescued = stalled()
         rescued.abandonProof()
-        assertNull(rescued.broke())
-        // The controller asks before it abandons the proof, and remembers.
+        assertNull(rescued.retryFailed().stayedDown())
+        // The controller notes the failed retry before it abandons the proof,
+        // against the route the failure was judged on, and settles it at a stall.
         val source = java.io.File("src/main/java/tv/plurx/app/player/Controller.kt").readText()
-        val asked = source.indexOf("tunneling.stalledStartBrokeOutput(failure, blame, failedKind, outputDevicePresent, routeChangedSinceSnapshot)")
-        assertTrue(asked >= 0 && asked < source.indexOf("if (action != AudioSinkRecovery.UntunneledRetry) tunneling.abandonProof()"))
-        assertTrue(source.contains("if (TunnelingMemory.remember(context, tunnelingRoute(), kind))"))
+        val noted = source.indexOf("if (currentRoute != null) tunneling.retryCouldNotOpen(")
+        assertTrue(noted >= 0 && noted < source.indexOf("if (action != AudioSinkRecovery.UntunneledRetry) tunneling.abandonProof()"))
+        assertTrue(source.contains("if (TunnelingMemory.remember(context, route, kind))"))
+        assertTrue(source.substringAfter("private suspend fun onStall(").substringBefore("val positionMs = event.positionMs")
+            .contains("rememberOutputTakenDown()"))
     }
 
     @Test

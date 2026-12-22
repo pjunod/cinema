@@ -26,31 +26,41 @@ and every later attempt would have ended the same way.
 
 ## The rule
 
-`TunnelingRecovery.stalledStartBrokeOutput` names a kind of sound when, in one
-playback, all of these hold:
+It has two steps, both inside one playback.
 
-1. a tunnelled track of that kind opened and stalled at its start
+**Suspicion** (`TunnelingRecovery.retryCouldNotOpen`), when all of these hold:
+
+1. a tunnelled track of a kind opened and stalled at its start
    (`blamesStall`, evidence `Stall`);
-2. the untunnelled retry that followed failed to open its sound track
+2. the untunnelled retry that followed opened no sound track at all
    (`InitFailed`, not blamed on tunnelling), for the same kind or without
    saying which;
-3. the output device is still present and is the one the playback was planned
-   for.
+3. the output route is known, still present, and the one the playback was
+   planned for.
 
-The controller then remembers the refusal at once (`TunnelingMemory.remember`)
-for that kind, output route and system build, and reports `playback_tunneling`
-with `action=remember evidence=broke_output`. The playback itself continues
-down the ladder as before. Once the device has sound again, the kind plays
-untunnelled.
+That much can also be an output renegotiating: a start stalls and one open is
+refused. So nothing is written yet.
+
+**Confirmation** (`TunnelingRecovery.outputStayedDown`), at the next stall of
+that playback with media in hand, if nothing has played in between. Any track
+whose playhead and picture advance clears the suspicion: the output was not
+down, and the rescue did its job.
+
+On confirmation the controller remembers the refusal at once
+(`TunnelingMemory.remember`) for that kind, the route the failure was judged
+on, and the system build, and reports `playback_tunneling` with
+`action=remember evidence=broke_output`. The stall's own recovery continues
+as before. Once the device has sound again, the kind plays untunnelled.
 
 ## What it deliberately does not do
 
 - It does not withdraw the format from the capability document. The device
   plays it; only the tunnelled path is broken.
-- It does not fire for a failure that arrives while the output is already
-  down. A tunnelled open then fails outright (evidence `SinkFailure`), and a
-  stalled decoded track's retry opens on the mixer. Neither matches, so a
-  kind that merely met a dead output is not blamed for it.
+- It is not meant to fire for a failure that arrives while the output is
+  already down. On the device a tunnelled decoded track then failed to open
+  outright (evidence `SinkFailure`), which does not match. A passthrough kind
+  was not tried in that state; if one opened and stalled there it would be
+  remembered, and would then play untunnelled.
 - It does not probe ahead of playback. The open succeeds and the hang comes
   with the first data, so a probe would have to write real frames and could
   hang a device while it was only being asked what it supports.
@@ -60,6 +70,10 @@ untunnelled.
 
 - The first tunnelled attempt on such a device still fails, and the device
   stays silent until its audio service restarts; the app cannot restart it.
-- The entry lasts until the system build changes, like every other entry.
-- Verified on the device by position, rendered frames and the driver's write
-  counter; nobody listened.
+- A viewer who leaves before the rescue stalls leaves nothing remembered.
+- The entry lasts until the system build changes, like every other entry, and
+  nothing withdraws it sooner. Its cost when wrong is tunnelling for that
+  kind, not sound.
+- The device was measured with the refusal written by hand (tunnelled hangs,
+  untunnelled plays, by position, rendered frames and the driver's write
+  counter; nobody listened). This rule itself has not run on the device.
