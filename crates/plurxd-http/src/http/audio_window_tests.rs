@@ -5,6 +5,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::StatusCode;
 use plurx_core::domain::{AudioStream, ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
 use std::sync::Arc;
+use std::time::Duration;
 use tower::ServiceExt;
 
 struct Fixture {
@@ -184,4 +185,116 @@ async fn audio_window_is_sample_exact_mono_wav_on_the_film_clock() {
     let (status, _, body) = fixture.get(fixture.url("audio=0&from_ms=1500"), true).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body.len(), 44 + 8_000 * 2);
+}
+
+/// A second request by the same viewer for the same file waits its turn.
+#[tokio::test]
+async fn audio_window_decodes_one_at_a_time_for_a_viewer_and_file() {
+    let fixture = fixture().await;
+    let user = fixture
+        .state
+        .store
+        .get_user_by_username("viewer")
+        .await
+        .expect("store")
+        .expect("viewer");
+    let held = flight(user.id, fixture.file).lock_owned().await;
+    let request = fixture.get(fixture.url("audio=0&from_ms=0&duration_ms=100"), true);
+    tokio::pin!(request);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), &mut request)
+            .await
+            .is_err(),
+        "the second decode started beside the first"
+    );
+    // Another viewer of the same file is not held behind this one.
+    assert!(flight(user.id + 1, fixture.file).try_lock().is_ok());
+    drop(held);
+    let (status, ..) = request.await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// A client that goes away has its decoder killed and reaped, and only then
+/// are the thread and the turn handed back.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dropped_audio_window_request_stops_its_decoder() {
+    use std::io::Write as _;
+    let fixture = fixture().await;
+    let admissions = fixture.state.transcode.admissions();
+    let cpu = plurxd_admission::request_helpers::admit_foreground_helper(
+        &admissions,
+        4,
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    )
+    .await
+    .expect("one thread");
+    let turn = flight(-1, -1).lock_owned().await;
+    // A source that never delivers, so the decoder cannot finish by itself.
+    let (reader, mut writer) = std::io::pipe().expect("pipe");
+    let window = AudioWindow {
+        audio_index: 0,
+        from_ms: 0,
+        duration_ms: 1_000,
+    };
+    let decoding = decode_for_viewer(
+        crate::ffmpeg::ffmpeg_bin(),
+        Box::new(std::fs::File::from(std::os::fd::OwnedFd::from(reader))),
+        "pipe".into(),
+        window,
+        cpu,
+        turn,
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), decoding)
+            .await
+            .is_err(),
+        "the decoder is still waiting for its source"
+    );
+    let released = async {
+        while admissions.snapshot().software_used > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        flight(-1, -1).lock_owned().await
+    };
+    tokio::time::timeout(Duration::from_secs(5), released)
+        .await
+        .expect("thread and turn returned");
+    let error = writer.write_all(&[0]).expect_err("no reader is left");
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+/// MPEG-TS starting at 7 s with sound from its first second: the window is
+/// timed from the container's start, as the player and stored subtitles are.
+#[tokio::test]
+async fn audio_window_counts_from_a_late_container_start() {
+    let root = crate::test_tempdir().expect("late-start fixture");
+    let path = root.path().join("late.ts");
+    let made = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+        .arg("aevalsrc=if(gte(t\\,1)\\,0.5*sin(2*PI*440*t)\\,0):s=48000:d=3")
+        .args(["-c:a", "aac", "-output_ts_offset", "7", "-muxdelay", "0"])
+        .arg(&path)
+        .status()
+        .expect("ffmpeg");
+    assert!(made.success());
+    let source = std::fs::File::open(&path).expect("source");
+    let body = plurxd_media_core::audio_window::decode(
+        &crate::ffmpeg::ffmpeg_bin(),
+        &source,
+        &path,
+        AudioWindow {
+            audio_index: 0,
+            from_ms: 500,
+            duration_ms: 1_000,
+        },
+    )
+    .await
+    .expect("window");
+    let onset = body[44..]
+        .chunks_exact(2)
+        .position(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs() > 2_000)
+        .expect("tone");
+    // Film time 1 s is 500 ms into this window: sample 8000, within an AAC frame.
+    assert!((7_500..8_800).contains(&onset), "onset at sample {onset}");
 }

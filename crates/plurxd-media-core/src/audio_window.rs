@@ -20,7 +20,8 @@ const BYTES_PER_MS: i64 = SAMPLE_RATE * 2 / 1_000;
 /// Decoded ahead of the window and trimmed away, so a codec with a long
 /// frame or a late keyframe still yields sample-exact audio at `from_ms`.
 const PREROLL_MS: i64 = 2_000;
-const WALL: Duration = Duration::from_secs(60);
+/// Opening and seeking a cold network source.
+const WALL_OPEN: Duration = Duration::from_secs(10);
 const WAV_HEADER_BYTES: usize = 44;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +30,11 @@ pub struct AudioWindow {
     pub audio_index: i64,
     pub from_ms: i64,
     pub duration_ms: i64,
+}
+
+/// The open allowance plus a decode no slower than four times real time.
+fn wall(window: AudioWindow) -> Duration {
+    WALL_OPEN + Duration::from_millis(u64::try_from(window.duration_ms / 4).unwrap_or(0))
 }
 
 fn seconds(ms: i64) -> String {
@@ -125,7 +131,8 @@ fn wav(pcm: &[u8]) -> Vec<u8> {
 /// Decode `window` from the already-open `source` into a WAV document. The
 /// window is shorter than asked where the soundtrack ends inside it.
 ///
-/// The caller holds the CPU admission for this and must run it to completion.
+/// The caller holds the CPU admission for this and awaits it; to stop early it
+/// cancels the `plurx_core::process::bounded` scope, which kills and reaps.
 pub async fn decode(
     decoder: &str,
     source: &std::fs::File,
@@ -148,7 +155,7 @@ pub async fn decode(
         .map_err(|_| "audio window length is out of range".to_owned())?;
     let output = plurx_core::process::bounded::output_command(
         &mut command,
-        WALL,
+        wall(window),
         limit,
         plurx_core::process::ChildWork::realtime("audio window for on-device captions"),
     )
@@ -201,6 +208,16 @@ mod tests {
         );
         let at = start.iter().position(|arg| arg == "-ss").expect("-ss");
         assert_eq!(start[at + 1], "0.000");
+    }
+
+    #[test]
+    fn the_wall_is_sized_to_the_window() {
+        let longest = wall(AudioWindow {
+            duration_ms: MAX_WINDOW_MS,
+            ..WINDOW
+        });
+        assert_eq!(longest, Duration::from_secs(25));
+        assert!(wall(WINDOW) < longest);
     }
 
     #[test]

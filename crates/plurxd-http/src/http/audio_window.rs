@@ -11,13 +11,72 @@ use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue};
 use axum::response::{IntoResponse, Response};
+use plurx_core::process::bounded::{cancellable, with_original_work_keeper};
+use plurxd_admission::admission::TranscodePermit;
+use plurxd_admission::request_helpers::HelperPermitKeeper;
 use plurxd_media_core::audio_window::{self, AudioWindow, DEFAULT_WINDOW_MS, MAX_WINDOW_MS};
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
+use tokio::sync::OwnedMutexGuard;
+use tokio_util::sync::CancellationToken;
 
 /// How long a request waits for its one CPU thread before answering busy.
 const CPU_ADMISSION_WAIT: Duration = Duration::from_secs(10);
 const BUSY_RETRY_SECS: u64 = 5;
+
+/// One decode at a time for each viewer and file, so one viewer's repeated
+/// requests cannot take more than one thread of the node.
+type Flight = Arc<tokio::sync::Mutex<()>>;
+type Flights = HashMap<(i64, i64), Weak<tokio::sync::Mutex<()>>>;
+static FLIGHTS: LazyLock<Mutex<Flights>> = LazyLock::new(Default::default);
+
+fn flight(user_id: i64, file_id: i64) -> Flight {
+    let mut flights = FLIGHTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    flights.retain(|_, held| held.strong_count() > 0);
+    if let Some(held) = flights.get(&(user_id, file_id)).and_then(Weak::upgrade) {
+        return held;
+    }
+    let made = Flight::default();
+    flights.insert((user_id, file_id), Arc::downgrade(&made));
+    made
+}
+
+fn busy() -> ApiError {
+    ApiError::TypedRetry {
+        status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        code: "audio_window_busy",
+        message: "the server is busy; try again shortly".into(),
+        retry_after_seconds: BUSY_RETRY_SECS,
+    }
+}
+
+/// Decode in a task that keeps the thread and the viewer's flight until the
+/// child is reaped. Dropping the returned future (the client went away) has
+/// the child killed and waited for, not abandoned.
+async fn decode_for_viewer(
+    decoder: String,
+    source: impl std::ops::Deref<Target = std::fs::File> + Send + Sync + 'static,
+    path: std::path::PathBuf,
+    window: AudioWindow,
+    cpu: TranscodePermit,
+    turn: OwnedMutexGuard<()>,
+) -> Result<Result<Vec<u8>, String>, tokio::task::JoinError> {
+    let cancellation = CancellationToken::new();
+    let _demand = cancellation.clone().drop_guard();
+    let keeper = HelperPermitKeeper::new(cpu);
+    tokio::spawn(cancellable(
+        cancellation,
+        with_original_work_keeper(keeper, async move {
+            let _turn = turn;
+            audio_window::decode(&decoder, &source, &path, window).await
+        }),
+    ))
+    .await
+}
 
 #[derive(Deserialize)]
 pub struct WindowQuery {
@@ -58,7 +117,7 @@ fn requested(
 }
 
 pub async fn window(
-    _user: AuthUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Query(query): Query<WindowQuery>,
@@ -68,8 +127,14 @@ pub async fn window(
     let source = crate::fragment_index_cluster::open_source_fence(&file, None)
         .await
         .map_err(|_| ApiError::NotFound("file on disk"))?;
-    // A viewer turned captions on and is waiting, so this waits as other
-    // viewer-awaited helpers do: one thread, background work asked to yield.
+    let turn = tokio::time::timeout(CPU_ADMISSION_WAIT, flight(user.id, id).lock_owned())
+        .await
+        .map_err(|_| busy())?;
+    // Foreground, as for a subtitle track somebody asked for: the viewer
+    // turned captions on and sees none until this answers. The companion class
+    // that browsing helpers use is refused whenever the software budget is
+    // full, which is exactly while this viewer's own software transcode runs,
+    // so captions would never arrive there.
     let Some(cpu) = plurxd_admission::request_helpers::admit_foreground_helper(
         &state.transcode.admissions(),
         state.transcode.software_budget().await,
@@ -77,26 +142,16 @@ pub async fn window(
     )
     .await
     else {
-        return Err(ApiError::TypedRetry {
-            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            code: "audio_window_busy",
-            message: "the server is busy; try again shortly".into(),
-            retry_after_seconds: BUSY_RETRY_SECS,
-        });
+        return Err(busy());
     };
-    // Its own task owns the thread, so a client that disconnects cannot hand
-    // it back while the decoder still runs.
-    let decoding = tokio::spawn(async move {
-        let result = audio_window::decode(
-            &crate::ffmpeg::ffmpeg_bin(),
-            &source.handle,
-            &file.path,
-            window,
-        )
-        .await;
-        drop(cpu);
-        result
-    });
+    let decoding = decode_for_viewer(
+        crate::ffmpeg::ffmpeg_bin(),
+        source.handle,
+        file.path,
+        window,
+        cpu,
+        turn,
+    );
     let document = decoding
         .await
         .map_err(|_| ApiError::ServiceUnavailable("audio window decode stopped".into()))?
