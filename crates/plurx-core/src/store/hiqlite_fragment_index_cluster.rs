@@ -11,7 +11,7 @@ use super::fragment_index_cluster::{
 };
 use super::fragment_index_cluster::{
     ANALYSIS_CANONICAL_CTE, ANALYSIS_TERMINAL_IDENTITY_INDEX_SCHEMA, SUBTITLE_BACKFILL_CANDIDATES,
-    SUBTITLE_BACKFILL_DIAGNOSTICS, SUBTITLE_BACKFILL_QUEUED, SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS,
+    SUBTITLE_BACKFILL_DIAGNOSTICS, SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS,
 };
 use super::hiqlite::{database_error, validate_sql, HiqliteAuthStore};
 use super::{
@@ -1872,15 +1872,18 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .collect())
     }
 
-    async fn subtitle_backfill_queued(&self) -> Result<i64, StoreError> {
+    async fn subtitle_backfill_queued(
+        &self,
+        live_engines: Option<&super::LiveAnalysisEngines>,
+    ) -> Result<i64, StoreError> {
         // A local replica read: it only sizes the backfill runway. See the
         // trait method for why a stale answer is safe.
         Ok(self
             .client()
             .query_map::<SchemaCountRow, _>(
                 "subtitle_backfill_queued",
-                SUBTITLE_BACKFILL_QUEUED,
-                params!(),
+                super::fragment_index_cluster::subtitle_backfill_queued_sql(),
+                params!(super::live_engines_param(live_engines)),
             )
             .await?
             .into_iter()
@@ -3061,16 +3064,18 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         else {
             return Ok(0);
         };
-        let stranded = super::fragment_index_cluster::analysis_request_stranded_sql("$3");
-        let retired = self
+        let statements: Vec<_> = super::fragment_index_cluster::retire_stranded_subtitle_sql()
+            .into_iter()
+            .map(|sql| (sql, params!(now_ms, &ids, &live)))
+            .collect();
+        let counts = self
             .client()
-            .execute(
-                "retire_stranded_subtitle_requests",
-                format!("UPDATE analysis_requests SET state = 'cancelled', fence = fence + 1, cancel_requested = 1, last_error_code = 'engine_changed', updated_at_ms = $1 WHERE request_id IN (SELECT value FROM json_each($2)) AND component = 'subtitle_source' AND cancel_requested = 0 AND {stranded}"),
-                params!(now_ms, ids, live),
-            )
-            .await?;
-        Ok(retired as u64)
+            .txn("retire_stranded_subtitle_requests", statements)
+            .await?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?;
+        Ok(counts.last().map_or(0, |retired| *retired as u64))
     }
 
     async fn reopenable_analysis_requests(

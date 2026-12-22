@@ -1116,6 +1116,13 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         // retiring its predecessor. The final row count is returned after commit.
         shape: TransactionShape::BatchWrite,
     },
+    SqliteTransactionSite {
+        module: "fragment_index_cluster.rs",
+        method: "retire_stranded_subtitle_requests",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
 ];
 
 /// hiqlite 0.14.0 `store/state_machine/sqlite/state_machine.rs:401-510`

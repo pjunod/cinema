@@ -484,8 +484,9 @@ mod background_pass_tests {
     }
 
     /// The subtitle half of the pass. Backfill rows are retired and left for
-    /// discovery to find again; a viewer's row keeps its demand under a live
-    /// engine; a row whose file changed goes without a successor.
+    /// discovery to find again, and a viewer's row keeps its demand under a
+    /// live engine. Nothing is retired while a member is silent: it may be
+    /// the one worker that can still claim the row.
     #[tokio::test]
     async fn stranded_subtitle_sources_are_retired_without_losing_a_viewers_demand() {
         let (_, state) = crate::http::tests::test_app_with_state();
@@ -496,7 +497,6 @@ mod background_pass_tests {
             ("sub-current", &live, "normal"),
             ("sub-backfill", &old, "normal"),
             ("sub-viewer", &old, "foreground"),
-            ("sub-replaced-file", &old, "foreground"),
         ] {
             let stamp = plurx_core::store::SubtitleSourceStamp {
                 file_id: fixture_file(&state, name).await,
@@ -513,18 +513,6 @@ mod background_pass_tests {
                     .expect("request"),
             );
         }
-        let replaced = state
-            .store
-            .get_file(rows[3].file_id)
-            .await
-            .expect("read")
-            .expect("file");
-        let path = replaced.path.to_str().expect("utf-8");
-        state
-            .store
-            .upsert_file(replaced.item_id, path, 200, 2, &ProbeResult::default())
-            .await
-            .expect("new file bytes");
         let engines = inventory(&[(local.as_str(), live.as_str())], Some(&[local.as_str()]));
         let ctx = state.reconcile_context();
         let mut cursor = String::new();
@@ -532,11 +520,20 @@ mod background_pass_tests {
             .await
             .expect("learner pass");
         assert_eq!(learner.retired_subtitles, 0, "voters retire these");
+        let partial = inventory(
+            &[(local.as_str(), live.as_str())],
+            Some(&[local.as_str(), "silent-member"]),
+        );
+        let mut cursor = String::new();
+        let silent = reconcile_retired_against(ctx, &partial, &mut cursor, 400, false)
+            .await
+            .expect("partial pass");
+        assert_eq!(silent.retired_subtitles, 0, "a member has not reported");
         let mut cursor = String::new();
         let report = reconcile_retired_against(ctx, &engines, &mut cursor, 400, false)
             .await
             .expect("pass");
-        assert_eq!((report.retired_subtitles, report.replaced), (3, 0));
+        assert_eq!((report.retired_subtitles, report.replaced), (2, 0));
 
         let page = state
             .store

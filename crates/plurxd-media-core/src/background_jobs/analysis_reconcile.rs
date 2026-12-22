@@ -312,8 +312,7 @@ pub struct ReconcileReport {
     /// nothing is retired on the absence of evidence.
     pub skipped_unfresh: usize,
     /// Stranded subtitle sources retired. Backfill finds the file again from
-    /// coverage; a viewer's or operator's row was re-enqueued under a live
-    /// engine first.
+    /// coverage; a viewer's row was re-enqueued under a live engine first.
     pub retired_subtitles: usize,
     /// The cursor reached the end of the table and starts over next pass.
     pub wrapped: bool,
@@ -451,15 +450,19 @@ pub async fn reconcile_retired_against(
 /// Backfill rows need no successor: that demand is derived from coverage, and
 /// the backfill re-derives it under the live engine at its own queue depth.
 /// Replacing every row instead would refill the queue the depth keeps short.
-/// Anyone else's row is demand somebody expressed, so an equivalent request
-/// under a live engine is secured before the old one goes; if it cannot be
-/// (the queue is full, the repair allowance is spent), the row waits for the
-/// next pass. A row whose file has changed has nothing left to serve.
+/// Any other row is demand somebody expressed, normally a viewer, so an
+/// equivalent request under a live engine is secured before the old one goes;
+/// if it cannot be, the row waits for the next pass. Changing a file cancels
+/// its requests, so finding one whose file moved on is only a race.
 async fn retire_stranded_subtitles(
     ctx: ReconcileContext<'_>,
     live: &LiveAnalysisEngines,
     stranded: &[&AnalysisRequest],
 ) -> Result<usize, ApiError> {
+    // A silent member may be the one worker that can still claim these.
+    if stranded.is_empty() || !live.every_member_reports() {
+        return Ok(0);
+    }
     let Some(engine) = live
         .engines
         .get(ctx.node_id)
@@ -496,8 +499,14 @@ async fn retire_stranded_subtitles(
                     )
                     .await
                 {
-                    Ok(Some(_)) => {}
-                    Ok(None) => continue,
+                    Ok(Some(row))
+                        if matches!(
+                            row.state.as_str(),
+                            "queued" | "running" | "submitted" | "ready"
+                        ) => {}
+                    // The live generation already ended, or its repair
+                    // allowance is spent: nothing would serve this demand.
+                    Ok(_) => continue,
                     Err(error) => {
                         tracing::warn!(%error, request_id = %old.request_id,
                             "re-enqueuing a stranded subtitle source");

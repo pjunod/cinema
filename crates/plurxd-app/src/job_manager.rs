@@ -8355,7 +8355,13 @@ impl JobManager {
         };
         let lost = lease.loss_token();
         let now = clock_ms();
-        let room = match self.store.subtitle_backfill_queued().await {
+        let room = match self
+            .store
+            .subtitle_backfill_queued(
+                crate::background_jobs::analysis_reconcile::live_engines_snapshot().as_deref(),
+            )
+            .await
+        {
             Ok(queued) => BACKFILL_QUEUE_DEPTH.saturating_sub(queued),
             Err(error) => {
                 tracing::warn!(%error, "counting queued subtitle-source backfill");

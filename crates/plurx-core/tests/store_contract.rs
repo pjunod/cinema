@@ -45260,7 +45260,7 @@ async fn subtitle_backfill_never_selects_active_or_unexpired_terminal_request() 
 async fn subtitle_backfill_queued_counts_only_unclaimed_background_requests() {
     for_each_backend(|store, backend| async move {
         assert_eq!(
-            store.subtitle_backfill_queued().await.expect("empty"),
+            store.subtitle_backfill_queued(None).await.expect("empty"),
             0,
             "{backend}"
         );
@@ -45279,7 +45279,7 @@ async fn subtitle_backfill_queued_counts_only_unclaimed_background_requests() {
             .expect("foreground enqueue")
             .expect("request");
         assert_eq!(
-            store.subtitle_backfill_queued().await.expect("queued"),
+            store.subtitle_backfill_queued(None).await.expect("queued"),
             2,
             "{backend}: a viewer's request is not backfill"
         );
@@ -45295,7 +45295,7 @@ async fn subtitle_backfill_queued_counts_only_unclaimed_background_requests() {
             .expect("claim")
             .expect("running");
         assert_eq!(
-            store.subtitle_backfill_queued().await.expect("queued"),
+            store.subtitle_backfill_queued(None).await.expect("queued"),
             2,
             "{backend}: a claimed request no longer waits"
         );
@@ -45369,6 +45369,14 @@ async fn stranded_subtitle_sources_are_retired_and_their_files_are_found_again()
             0,
             "{backend}: an unknown inventory retires nothing"
         );
+        assert_eq!(
+            store
+                .subtitle_backfill_queued(Some(&inventory))
+                .await
+                .expect("runnable depth"),
+            2,
+            "{backend}: a stranded row is not runway even before it is retired"
+        );
         for (expected, reason) in [(1, "only the queued stranded row"), (0, "a second pass")] {
             assert_eq!(
                 store
@@ -45404,7 +45412,7 @@ async fn stranded_subtitle_sources_are_retired_and_their_files_are_found_again()
             "{backend}"
         );
         assert_eq!(
-            store.subtitle_backfill_queued().await.expect("depth"),
+            store.subtitle_backfill_queued(None).await.expect("depth"),
             2,
             "{backend}: a retired row no longer fills the backfill depth"
         );
@@ -45417,6 +45425,16 @@ async fn stranded_subtitle_sources_are_retired_and_their_files_are_found_again()
             vec![rows[2].file_id],
             "{backend}: the retired row's file is found again"
         );
+        // A rollback to the old engine can queue the same file again.
+        let mut stamp = subtitle_source_stamp(rows[2].file_id);
+        stamp.pipeline_version = rows[2].pipeline_version.clone();
+        let again = store
+            .enqueue_or_promote_subtitle_source(&stamp, "normal", 13)
+            .await
+            .expect("rollback enqueue")
+            .expect("inside the repair allowance");
+        assert_eq!(again.state, "queued", "{backend}");
+        assert_ne!(again.request_id, rows[2].request_id, "{backend}");
     })
     .await;
 }
