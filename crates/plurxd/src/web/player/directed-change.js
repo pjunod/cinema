@@ -243,7 +243,9 @@ async function requestQualityChange(p,reason,fallback,autoMove,standingSelection
   if(previous) p.qualityNegotiatingSelection={change,selection:previous};
   try{ await discoverQualityControl(p); }
   finally{ if(p.qualityNegotiatingSelection&&p.qualityNegotiatingSelection.change===change) p.qualityNegotiatingSelection=null; }
-  if(p.directedChange!==change||(p.controlIntentGeneration||0)!==change.intentGeneration) return "superseded";
+  if(p.directedChange!==change||(p.controlIntentGeneration||0)!==change.intentGeneration){
+    settleDirectedChange(p,change,"superseded"); return "superseded";
+  }
   change.qualityIntent=qualityControlSupported(p)?qualityMediaIntent(p):null;
   let outcome="timed_out";
   try{ outcome=await awaitPreparedOffer(p,change.tappedAt); }catch(e){ outcome="timed_out"; }
@@ -292,8 +294,13 @@ function awaitContinuousSelectionAcceptance(p,change,selection,deadlineMs){
 // quality change that already cost them a rebuffer.
 function fallBackDirectedChange(p,change,why){
   if(!p||!change) return false;
-  if(change.settled||p.directedChange!==change
-     ||(p.controlIntentGeneration||0)!==change.intentGeneration) return false;
+  if(change.settled||p.directedChange!==change) return false;
+  // A pause, resume or seek since the ask belongs to the viewer, so this change
+  // may not reopen over it. It is still over: left unsettled, it would read as
+  // a change in progress for as long as this stream plays.
+  if((p.controlIntentGeneration||0)!==change.intentGeneration){
+    settleDirectedChange(p,change,"superseded"); return false;
+  }
   change.settled=true;
   if(change.commitTimer!=null){ clearTimeout(change.commitTimer); change.commitTimer=null; }
   change.outcome=why;
