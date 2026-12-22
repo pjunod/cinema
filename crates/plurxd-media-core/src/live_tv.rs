@@ -168,6 +168,13 @@ const STARTUP_FEEDING_TIMEOUT: Duration = PRODUCER_PROGRESS_TIMEOUT;
 /// Without this the waiter would commit to the budget in force when it began,
 /// and a tuner that starts feeding a second later would be refused anyway.
 const STARTUP_BUDGET_REVIEW: Duration = Duration::from_secs(1);
+/// How long an ingress waits for one relayed start before it gives up.
+pub const START_EXCHANGE_ATTEMPT: Duration = Duration::from_secs(20);
+/// A start abandoned unpublished after this long failed, even with the tuner
+/// feeding: no relayed start gets longer. The ingress's clock starts before
+/// this worker's, so its give-up arrives here a little short of the attempt.
+const ABANDONED_START_BUDGET: Duration =
+    START_EXCHANGE_ATTEMPT.saturating_sub(Duration::from_secs(1));
 const CAPABILITY_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 // Exceeds the controller's common 24-second start + two 5-second activation
 // exchanges, even if the owner publishes immediately and the response is lost.
@@ -1056,6 +1063,10 @@ pub struct SnapshotRequest {
 pub enum LiveTvError {
     InvalidConfig(String),
     DeviceUnavailable(String),
+    /// The replicated settings could not be read. Clients see
+    /// `DeviceUnavailable`'s code; kept apart because the settings store
+    /// failing is not this node's Live TV worker failing.
+    SettingsUnavailable(String),
     InvalidResponse(String),
     OwnerUnavailable(String),
     Disabled(String),
@@ -1071,6 +1082,10 @@ pub enum LiveTvError {
     ChannelNotFound(String),
     DrmUnsupported(String),
     CodecUnsupported(String),
+    /// The player claimed no route this channel can be delivered on. Clients
+    /// see `CodecUnsupported`'s code; kept apart because it is not a fault of
+    /// this node's FFmpeg.
+    ClientRouteUnsupported(String),
     StartupTimeout(String),
     SourceFormatChanged(String),
     StreamFailed(String),
@@ -1083,6 +1098,7 @@ impl std::fmt::Display for LiveTvError {
         let message = match self {
             Self::InvalidConfig(message)
             | Self::DeviceUnavailable(message)
+            | Self::SettingsUnavailable(message)
             | Self::InvalidResponse(message)
             | Self::OwnerUnavailable(message)
             | Self::Disabled(message)
@@ -1092,6 +1108,7 @@ impl std::fmt::Display for LiveTvError {
             | Self::ChannelNotFound(message)
             | Self::DrmUnsupported(message)
             | Self::CodecUnsupported(message)
+            | Self::ClientRouteUnsupported(message)
             | Self::StartupTimeout(message)
             | Self::SourceFormatChanged(message)
             | Self::StreamFailed(message)
@@ -1106,7 +1123,7 @@ impl LiveTvError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidConfig(_) | Self::InvalidResponse(_) => "invalid_request",
-            Self::DeviceUnavailable(_) => "device_unavailable",
+            Self::DeviceUnavailable(_) | Self::SettingsUnavailable(_) => "device_unavailable",
             Self::OwnerUnavailable(_) => "owner_unavailable",
             Self::Disabled(_) => "live_tv_disabled",
             Self::Capacity(_) => "tuner_capacity",
@@ -1114,7 +1131,7 @@ impl LiveTvError {
             Self::TunerUnavailable(_) => "tuner_unavailable",
             Self::ChannelNotFound(_) => "channel_not_found",
             Self::DrmUnsupported(_) => "drm_unsupported",
-            Self::CodecUnsupported(_) => "codec_unsupported",
+            Self::CodecUnsupported(_) | Self::ClientRouteUnsupported(_) => "codec_unsupported",
             Self::StartupTimeout(_) => "startup_timeout",
             Self::SourceFormatChanged(_) => "source_format_changed",
             Self::StreamFailed(_) => "stream_failed",
@@ -1137,6 +1154,8 @@ impl LiveTvError {
             | Self::Conflict(_)
             | Self::CapabilityExpired(_)
             | Self::InvalidConfig(_)
+            | Self::ClientRouteUnsupported(_)
+            | Self::SettingsUnavailable(_)
             // Authority, addressing and the serving fence: the start was not
             // this worker's to take (another worker, a drain, a lost quorum).
             | Self::OwnerUnavailable(_) => None,
@@ -1151,6 +1170,16 @@ impl LiveTvError {
             | Self::StartupTimeout(_)
             | Self::SourceFormatChanged(_)
             | Self::StreamFailed(_) => Some(Reason::Failed),
+        }
+    }
+
+    /// A delivery plan that could not be resolved: the player's claims are at
+    /// fault, or this node's probe or encoders are.
+    fn delivery_unresolved(message: String) -> Self {
+        if message.starts_with("client_route_unsupported:") {
+            Self::ClientRouteUnsupported(message)
+        } else {
+            Self::CodecUnsupported(message)
         }
     }
 }
@@ -4201,7 +4230,7 @@ impl LiveTvManager {
         let read = self.settings_snapshot().await;
         self.metrics.observe_settings_read(site, read.is_ok());
         let snapshot = read.map_err(|error| {
-            LiveTvError::DeviceUnavailable(format!("reading live-TV settings: {error}"))
+            LiveTvError::SettingsUnavailable(format!("reading live-TV settings: {error}"))
         })?;
         let config = LiveTvConfig::from_snapshot(&snapshot, &self.node_id);
         self.observe_config(&config);
@@ -7487,6 +7516,8 @@ async fn run_live_session(
         lane.arm_physical();
     }
     let result = run_live_session_inner(&manager, &session, &config, kind).await;
+    // Before the cleanup below, which can take seconds of its own.
+    let ended = tokio::time::Instant::now();
     session.cancel.cancel();
     // Detach before anything slower: the transport's fan-out sees this
     // viewer gone on its next chunk, and if it was the last consumer the
@@ -7528,14 +7559,27 @@ async fn run_live_session(
         let error = result.as_ref().err().cloned().unwrap_or_else(|| {
             LiveTvError::CapabilityExpired("the live-TV session stopped".into())
         });
-        // A start abandoned after its budget failed; one abandoned sooner is
-        // only a viewer who left.
-        let abandoned_late = result.is_ok() && session.started.elapsed() >= STARTUP_TIMEOUT;
-        let timeout = LiveTvError::StartupTimeout("the start was abandoned unpublished".into());
         if let Some(owner) = manager.upgrade() {
-            let cause = if abandoned_late { &timeout } else { &error };
-            // A published start is already counted.
-            owner.record_session_start(&session, Err(cause));
+            // Stopping an unpublished session ends it with one of these two,
+            // wherever the start had got to. A published one is already
+            // counted.
+            let abandoned =
+                matches!(result, Ok(()) | Err(LiveTvError::CapabilityExpired(_))).then(|| {
+                    let listed = session
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .publication
+                        .as_ref()
+                        .map_or(0, |publication| publication.listed);
+                    abandoned_start(
+                        session.started,
+                        ended,
+                        session.tuner_bytes.load(Ordering::Acquire),
+                        listed,
+                    )
+                });
+            owner.record_session_start(&session, Err(abandoned.as_ref().unwrap_or(&error)));
         }
         let mut state = session
             .state
@@ -7817,7 +7861,7 @@ async fn run_live_session_inner(
             &policy,
             &support,
         )
-        .map_err(LiveTvError::CodecUnsupported)?;
+        .map_err(LiveTvError::delivery_unresolved)?;
         if delivery.audio_track != 0 {
             let selected = LiveTvSourceFormat {
                 audio_channels: delivery.source.audio_channels,
@@ -7893,11 +7937,11 @@ async fn run_live_session_inner(
         transcode_plan.split_av = session.request.allows_split();
         let macos_context = owner.encoding.macos_processing_context();
         tokio::select! {
-            _ = session.cancel.cancelled() => return Err(LiveTvError::StreamFailed("live-TV start cancelled".into())),
+            _ = session.cancel.cancelled() => return Err(LiveTvError::CapabilityExpired("live-TV start cancelled".into())),
             () = transcode_plan.bind_macos_upload(&owner.system, macos_context.as_ref()) => {}
         }
         tokio::select! {
-            _ = session.cancel.cancelled() => return Err(LiveTvError::StreamFailed("live-TV start cancelled".into())),
+            _ = session.cancel.cancelled() => return Err(LiveTvError::CapabilityExpired("live-TV start cancelled".into())),
             result = transcode_plan.verify_macos_upload() => result?
         }
         let sink = crate::scratch_put::PutSink::bind_live_tv(session.directory.clone()).map_err(
@@ -8451,6 +8495,23 @@ fn startup_overdue(
              {STARTUP_LISTED_SEGMENTS} a player needs to start without stalling"
         ),
     })
+}
+
+/// What a start that nobody waits for any more says about this worker: it
+/// failed if it had run out of time, and otherwise the viewer only left.
+fn abandoned_start(
+    started: tokio::time::Instant,
+    ended: tokio::time::Instant,
+    tuner_bytes: u64,
+    listed: usize,
+) -> LiveTvError {
+    if let Some(reason) = startup_overdue(started, ended, tuner_bytes, listed) {
+        LiveTvError::StartupTimeout(reason)
+    } else if ended.duration_since(started) >= ABANDONED_START_BUDGET {
+        LiveTvError::StartupTimeout("the start outlasted the request waiting for it".into())
+    } else {
+        LiveTvError::CapabilityExpired("the live-TV start was abandoned".into())
+    }
 }
 
 fn producer_progress_overdue(

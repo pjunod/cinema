@@ -2440,6 +2440,8 @@ fn live_tv_start_errors_count_only_the_workers_own_failures() {
         E::CapabilityExpired(m()),
         E::InvalidConfig(m()),
         E::OwnerUnavailable(m()),
+        E::SettingsUnavailable(m()),
+        E::delivery_unresolved("client_route_unsupported: no route".into()),
     ] {
         assert_eq!(error.worker_outcome(), None, "{error:?} is the caller's");
     }
@@ -2452,6 +2454,7 @@ fn live_tv_start_errors_count_only_the_workers_own_failures() {
     }
     for error in [
         E::CodecUnsupported(m()),
+        E::delivery_unresolved("video_conversion_unavailable: no encoder".into()),
         E::DeviceUnavailable(m()),
         E::InvalidResponse(m()),
         E::StartupTimeout(m()),
@@ -2522,6 +2525,82 @@ async fn a_start_is_counted_once_on_its_worker() {
         "no device answers"
     );
     assert_eq!(counted(), (1, 0, 1), "one failed start, counted once");
+}
+
+/// A viewer who leaves an unpublished start is not this worker failing; a
+/// start that had run out of time when it was abandoned is.
+#[test]
+fn an_abandoned_start_counts_only_once_it_is_out_of_time() {
+    use crate::cluster_features::Reason;
+    let started = tokio::time::Instant::now();
+    let outcome = |millis: u64, tuner_bytes: u64| {
+        let ended = started + Duration::from_millis(millis);
+        abandoned_start(started, ended, tuner_bytes, 0).worker_outcome()
+    };
+    assert_eq!(outcome(14_900, 0), None);
+    assert_eq!(outcome(15_000, 0), Some(Reason::Failed), "a silent tuner");
+    assert_eq!(
+        outcome(18_100, 4_000_000),
+        None,
+        "a slow channel that works"
+    );
+    assert_eq!(
+        outcome(19_900, 4_000_000),
+        Some(Reason::Failed),
+        "a relayed start its ingress gave up on"
+    );
+}
+
+/// The settings store failing is not the worker failing, wherever a start
+/// reads it, and clients see the code they always have.
+#[tokio::test]
+async fn an_unreadable_settings_store_is_not_a_worker_failure() {
+    let root = crate::test_tempdir().expect("root");
+    let manager = test_manager_with_system(root.path(), SystemInfo::default());
+    manager.test_fail_settings_reads(true);
+    for site in [SettingsReadSite::Request, SettingsReadSite::Fence] {
+        let error = manager.config_read_at(site).await.expect_err("no settings");
+        assert_eq!(error.worker_outcome(), None);
+        assert_eq!(error.code(), "device_unavailable");
+    }
+}
+
+/// The last viewer leaves a start that has not published: the session ends
+/// and nothing is counted.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_viewer_leaving_a_start_early_is_not_counted() {
+    use crate::cluster_features::{Feature, Recorder};
+    let root = crate::test_tempdir().expect("root");
+    // An FFmpeg that takes its input and never publishes.
+    let (manager, _tuner) = start_path_fixture(root.path(), "exec /bin/cat > /dev/null", 1).await;
+    std::fs::write(root.path().join("probe.json"), PROBED_480).expect("probe answer");
+    let recorder: &'static Recorder = Box::leak(Box::default());
+    assert!(manager.feature_recorder.set(recorder).is_ok());
+    let start = spawn_start(&manager, fixture_request(1));
+    admitted_transports(&manager, 1).await;
+    let session = manager
+        .registry
+        .lock()
+        .expect("registry")
+        .sessions
+        .values()
+        .next()
+        .cloned()
+        .expect("the start's session");
+    start.abort();
+    assert!(start.await.is_err(), "the viewer left");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    // `cleanup` is set after the session has settled its count.
+    while session.state.lock().expect("state").cleanup.is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "the session ends");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let now = i64::try_from(unix_nanos() / 1_000_000_000).expect("unix seconds");
+    let cell = recorder.cell(now, Feature::LivetvWorkers);
+    for outcome in ["started", "refused", "failed"] {
+        assert_eq!(cell.outcomes[outcome], 0, "{outcome}");
+    }
 }
 
 /// A session's failure counts once however many requests wait on it or
