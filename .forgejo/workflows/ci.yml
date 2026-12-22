@@ -1914,7 +1914,9 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    timeout-minutes: 25
+    # A cold clustered server build can take the old 25-minute budget before
+    # the custody and browser checks start (run 16492).
+    timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: "1"
     steps:
