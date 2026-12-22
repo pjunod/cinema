@@ -251,6 +251,13 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # `ci-cargo-jobs --profile check` and a new always() step prints the build's memory use. It is
 # the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
 # bound changes.
+# rust_units.py and rust-unit-inputs.toml re-reviewed for reuse across manifest edits
+# (#2546): an unrelated crate's key omits a feature forward its owner's unconditional
+# dev-dependency already turns on, and `adopt` may credit authenticated first-parent
+# passes of tests that read none of the changed run-time inputs. Such passes appear only
+# as a plan's `adopted` cases, which authenticate_observed refuses, so a continuation
+# never inherits one. The inputs file changes only its comment. No archive, shard, verdict
+# or merge-base command, filter, image, bound or outcome schema changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '8d153bbc8c8121eebacb1ca64bc254e69c04ea058619f873aa4fa4cfa01a4d4e',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
@@ -260,7 +267,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': 'f335495c825af9b50978baec0267d7f48915513eac48002e76ec3d4c61c9ca30'}
+ 'validation/rust_units.py': 'caf76ed56254dd3296f0d9a4ce1d227cacade751c6256d921ebec6a57c10ced1'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
@@ -280,7 +287,7 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # The shared evidence ledger (validation/evidence.py) joins the manifest's harness.
 # #2701 (b497bd8e92) widens the daemon-wide census and inventory reads to
 # crates/plurxd*/src/** and declares their new walk sites: dynamic inputs only.
-RELOCATED_RUST_INPUTS_SHA256 = 'c5ef56a8c7fa2324cbd2fc422d2cc545f7a5d3ea2ea33dec2a9ab23aed72538c'
+RELOCATED_RUST_INPUTS_SHA256 = '57dde44ad681d700ce4a11b947f38378fb807773c5fac2ceb6cd4ae9d4ba84f2'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
