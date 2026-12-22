@@ -77,7 +77,8 @@ CURRENT_JOB_SHA256 = '5ad83d776316d19926dbf833b362e31d2bf733d2100b8bdda408499a47
 # The root layout cleanup moves the isolated Cargo workspaces from spikes/ to
 # tests/workspaces/ (manifest paths and comments only); no web command changes.
 # Season air dates add tests/web/season-air-dates.test.js to web-unit-check.
-MAKEFILE_SHA256 = '3f80dde42d5a38bf1b76baf6d9af0261cdd795337cb9f0cc123bd023e8b56410'
+# Scrub previews add tests/web/scrub-preview.test.js to web-unit-check.
+MAKEFILE_SHA256 = '6e5c62e86e27fc2ef1f94ffbacb485f032486b6b1f381bb4354995b454ab51b2'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
