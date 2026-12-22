@@ -485,7 +485,8 @@ async fn text_recipe_joins_across_nodes_and_publishes_for_the_remaining_viewer()
                     artifact_key: artifact.clone(), subtitle_index: 0, input_sha256: "a".repeat(64),
                     source_language: "de".into(), target_language: "en".into(),
                     model_id: "opus-mt-mul-en".into(), model_sha256: "b".repeat(64),
-                    adapter_contract: "candle-marian-0.11-v1".into(), engine_sha256: "e".repeat(64),
+                    // The server was upgraded after the job was queued.
+                    adapter_contract: "candle-marian-0.11-v1".into(), engine_sha256: "9".repeat(64),
                     generated_at_ms: 1_250,
                 }),
             },

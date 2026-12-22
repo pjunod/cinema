@@ -275,6 +275,9 @@ deploys the effort's landing.
   survives a restart.
 - After a plurxd restart, every node that was ready is still ready, with no
   admin action.
+- A translation in progress continues after an upgrade. It waits for the new
+  build's model self-test; the model digest and adapter contract, not the
+  server executable, decide whether its finished cues still apply.
 - Silence and music produce no cues on the qualification fixtures.
 - A 5.1 film starts live translation without `source_clock_unsupported`.
 

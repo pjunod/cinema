@@ -200,7 +200,7 @@ async fn execute(
             source_language,
             target_language,
             model_sha256,
-            engine_sha256,
+            adapter_contract,
             ..
         }
         | JobPayload::SubtitleTextTranslateArtifact {
@@ -212,7 +212,7 @@ async fn execute(
             source_language,
             target_language,
             model_sha256,
-            engine_sha256,
+            adapter_contract,
             ..
         } => {
             let admission = admission.ok_or_else(|| failure("waiting_for_playback_capacity"))?;
@@ -223,12 +223,7 @@ async fn execute(
             {
                 return Err(failure("disabled"));
             }
-            if !super::workers(state)
-                .await
-                .map_err(|_| failure("model_unverified"))?
-                .iter()
-                .any(|worker| worker["status"] == "verified")
-            {
+            if !super::verified(state).await? {
                 return Err(failure("model_unverified"));
             }
             let file = state
@@ -265,7 +260,12 @@ async fn execute(
             let engine = super::engine_identity()
                 .await
                 .map_err(|why| failure(safe_reason(&why)))?;
-            if engine.0 != *engine_sha256 {
+            // The model digest and the adapter contract fix what a translation
+            // says. The engine digest covers the whole server executable, so it
+            // differs after every upgrade; it is provenance, and a job queued by
+            // an older build goes on under this one, which its own self-test has
+            // just been found to accept.
+            if adapter_contract != ADAPTER_CONTRACT {
                 return Err(failure("engine_changed"));
             }
             let mut translated = std::collections::BTreeMap::new();
@@ -508,10 +508,23 @@ pub async fn worker_pass(
             admissible_only: false,
         })
         .await?;
+    let mut verified = None;
     for candidate in candidates.jobs {
         let source = candidate.supported_payload()?;
         if shutdown.is_cancelled() || !authority.may_execute_job(source.kind()).await {
             continue;
+        }
+        // After a restart the model is verified again before it may be used.
+        // Until then a translation waits; claiming it would only fail it.
+        if source.kind() != JobKind::SubtitleTextModelOperation {
+            let ready = match verified {
+                Some(ready) => ready,
+                None => super::verified(state).await?,
+            };
+            verified = Some(ready);
+            if !ready {
+                continue;
+            }
         }
         let file_id = match &source {
             JobPayload::SubtitleTextTranslate { file_id, .. }

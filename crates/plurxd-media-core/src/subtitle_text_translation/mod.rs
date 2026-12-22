@@ -207,6 +207,17 @@ tokio::task_local! {
     pub static TEST_WORKER_OBSERVATIONS: Vec<Value>;
 }
 
+/// Whether this process has verified the text model it would translate with.
+pub(crate) async fn verified(
+    state: &TextWorker<'_>,
+) -> Result<bool, plurx_core::error::StoreError> {
+    Ok(workers(state)
+        .await
+        .map_err(|_| plurx_core::error::StoreError::Task("model_unverified".into()))?
+        .iter()
+        .any(|worker| worker["status"] == "verified"))
+}
+
 pub async fn workers(state: &TextWorker<'_>) -> Result<Vec<Value>, ApiError> {
     #[cfg(any(test, feature = "test-support"))]
     if let Ok(observations) = TEST_WORKER_OBSERVATIONS.try_with(Clone::clone) {
