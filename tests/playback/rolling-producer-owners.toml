@@ -3132,6 +3132,8 @@ pattern = "purge_if_dormant"
 
 [[module_structures]]
 id = "namespaced-task-spawn"
+# Live TV quorum hold: test-only spawns of the fence loop and of held requests;
+# requests are awaited and the paused-clock runtime ends every task with its test.
 # Soundtrack packet proof (#2675): two awaited spawn_blocking calls verify and
 # pack an already bounded census; neither detaches or holds a source.
 # Subtitle timing preview (#2496, moved to plurxd-media-core by the split):
@@ -3302,10 +3304,12 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/index_coverage.rs" = 1
 "crates/plurxd-http/src/http/internal_activity.rs" = 5
 "crates/plurxd-http/src/http/internal_clock.rs" = 9
+"crates/plurxd-http/src/http/internal_live_tv.rs" = 2
 "crates/plurxd-http/src/http/internal_media_sessions.rs" = 6
 "crates/plurxd-http/src/http/jellyfin/tests.rs" = 1
 "crates/plurxd-http/src/http/library_channels.rs" = 1
 "crates/plurxd-http/src/http/live_tv.rs" = 1
+"crates/plurxd-http/src/http/live_tv_http_tests.rs" = 2
 "crates/plurxd-http/src/http/publication.rs" = 2
 "crates/plurxd-http/src/http/remote/invitations/flow_tests.rs" = 1
 "crates/plurxd-http/src/http/remote/owner.rs" = 1
@@ -3401,7 +3405,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/live_tv/dvr/tests.rs" = 13
 # One registered ordinary operation awaits its two blocking phases and
 # holds the publication permit wait off the blocking pool.
-"crates/plurxd-media-core/src/live_tv/tests.rs" = 31
+"crates/plurxd-media-core/src/live_tv/tests.rs" = 33
 "crates/plurxd-media-core/src/macos_video.rs" = 4
 "crates/plurxd-media-core/src/media_pool.rs" = 6
 "crates/plurxd-media-core/src/media_sessions.rs" = 10
@@ -5147,6 +5151,7 @@ must_catch = [
 
 [[module_structures]]
 id = "namespaced-time-constructor"
+# Live TV quorum hold: test-only sleeps, instants and timeouts on a paused clock.
 # Sharing own node: sharing_node.rs supervises one reaped tailscaled child (spawn_job_reaped) with a bounded restart backoff.
 # Soundtrack packet proof (#2675): the foreground stage deadline and its
 # advisory shares, and the worker census wall limit; none outlives its caller.
@@ -5385,6 +5390,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/internal_activity.rs" = 4
 "crates/plurxd-http/src/http/internal_auth_revocation.rs" = 6
 "crates/plurxd-http/src/http/internal_clock.rs" = 12
+"crates/plurxd-http/src/http/internal_live_tv.rs" = 3
 "crates/plurxd-http/src/http/internal_media.rs" = 1
 "crates/plurxd-http/src/http/internal_media_sessions.rs" = 20
 "crates/plurxd-http/src/http/jellyfin/startup.rs" = 2
@@ -5392,6 +5398,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/jellyfin/transport.rs" = 1
 "crates/plurxd-http/src/http/library_channels.rs" = 3
 "crates/plurxd-http/src/http/live_tv.rs" = 4
+"crates/plurxd-http/src/http/live_tv_http_tests.rs" = 2
 "crates/plurxd-http/src/http/maintenance_tests.rs" = 1
 "crates/plurxd-http/src/http/mod.rs" = 1
 "crates/plurxd-http/src/http/playback_handoffs.rs" = 1
@@ -5507,7 +5514,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/live_tv/dvr/capture_owner/tests.rs" = 16
 "crates/plurxd-media-core/src/live_tv/dvr/tests.rs" = 13
 "crates/plurxd-media-core/src/live_tv/resource.rs" = 8
-"crates/plurxd-media-core/src/live_tv/tests.rs" = 90
+"crates/plurxd-media-core/src/live_tv/tests.rs" = 102
 "crates/plurxd-media-core/src/live_tv/videotoolbox_tests.rs" = 4
 "crates/plurxd-media-core/src/macos_video.rs" = 8
 "crates/plurxd-media-core/src/macos_video/p5.rs" = 1
@@ -8117,6 +8124,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 
 [[module_structures]]
 id = "process-capable-launch-method"
+# Live TV quorum hold: +2 lexical matches, tests reading an HTTP response status().
 # No-fork copy root (#2736): deny_process_creation only configures a caller-owned
 # Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
 # /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
@@ -8235,7 +8243,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/internal_activity.rs" = 1
 "crates/plurxd-http/src/http/internal_auth_revocation.rs" = 2
 "crates/plurxd-http/src/http/internal_clock.rs" = 5
-"crates/plurxd-http/src/http/internal_live_tv.rs" = 2
+"crates/plurxd-http/src/http/internal_live_tv.rs" = 3
 "crates/plurxd-http/src/http/internal_media.rs" = 1
 "crates/plurxd-http/src/http/internal_media_sessions.rs" = 8
 # The typed child adaptation uses the one existing Jellyfin media-session
@@ -8249,7 +8257,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/jellyfin/transport.rs" = 4
 "crates/plurxd-http/src/http/library_channels_http_tests.rs" = 1
 "crates/plurxd-http/src/http/live_tv.rs" = 5
-"crates/plurxd-http/src/http/live_tv_http_tests.rs" = 1
+"crates/plurxd-http/src/http/live_tv_http_tests.rs" = 2
 "crates/plurxd-http/src/http/maintenance_tests.rs" = 1
 "crates/plurxd-http/src/http/mod.rs" = 3
 "crates/plurxd-http/src/http/offline.rs" = 6
