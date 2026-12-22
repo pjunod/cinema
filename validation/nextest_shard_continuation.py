@@ -251,16 +251,23 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # `ci-cargo-jobs --profile check` and a new always() step prints the build's memory use. It is
 # the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
 # bound changes.
+# rust_units.py and rust-units.yml re-reviewed for environment-sensitive failures: the
+# merge-base check, which runs only after a shard test failed, first runs those tests again at
+# the head from the run's own archive (new `head-rerun` command, plain nextest output, no
+# frames or receipt) and `classify` names a test that passes there at both commits
+# environment-sensitive instead of new. The job still fails on it and the gate still refuses
+# any failure. No select, build, plan, shard, verdict or gate command, filter, image or bound
+# changes, and the merge-base command itself is as before.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '8d153bbc8c8121eebacb1ca64bc254e69c04ea058619f873aa4fa4cfa01a4d4e',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '15d7c7e0bec51b0a2bd46416814f5fc613c46cad8140704bc1e9a35c4f80cc16',
+ '.github/workflows/rust-units.yml': '937537767c6f38db2792189cb5aab06cd623c8db0e2772b0a27564de3dc56712',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': 'f335495c825af9b50978baec0267d7f48915513eac48002e76ec3d4c61c9ca30'}
+ 'validation/rust_units.py': '78c8818867d2e09d7e9c32d495e0d3b9ff235b1296a45dbd3e5ae39c707bb0c6'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
