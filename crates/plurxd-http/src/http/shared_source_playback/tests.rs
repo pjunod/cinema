@@ -2582,6 +2582,15 @@ async fn sharing_source_direct_status_retries_what_passes_and_retires_over_what_
         .assert_live(&fixture, "Status once the ledger reads")
         .await;
 
+    // Until its connection has closed, an answered Status still watches the
+    // file, and cuts every connection of the session when it sees the file
+    // replaced: the next Status too, before that one's own refusal.
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        owned.actor.responses_closed_for_test(),
+    )
+    .await
+    .expect("every answered Status lets go of the session");
     // A file replaced under the session: its identity no longer matches.
     let path = owned.actor.source_path_for_test();
     let modified = std::fs::metadata(&path)

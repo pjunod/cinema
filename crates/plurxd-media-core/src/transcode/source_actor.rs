@@ -1305,6 +1305,27 @@ impl SourceViewerActor {
             .retirement_requested
     }
     #[cfg(any(test, feature = "test-support"))]
+    /// Every response this owner sent has ended and its connection has closed,
+    /// so no response still watches the source file.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn responses_closed_for_test(&self) {
+        loop {
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self
+                .0
+                .state
+                .lock()
+                .expect("Source worker state")
+                .responses_closed()
+            {
+                return;
+            }
+            changed.await;
+        }
+    }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn retirement_requested_for_test(&self) -> bool {
         self.is_retiring()
     }
