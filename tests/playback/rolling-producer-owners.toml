@@ -5558,7 +5558,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/source_custody.rs" = 6
 "crates/plurxd-media-core/src/source_fence.rs" = 1
 "crates/plurxd-media-core/src/source_input.rs" = 2
-"crates/plurxd-media-core/src/source_input/tests.rs" = 14
+"crates/plurxd-media-core/src/source_input/tests.rs" = 15
 "crates/plurxd-media-core/src/source_probe.rs" = 18
 "crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 26
 "crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 4
@@ -7313,6 +7313,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # http/hls/tests/processed_upgrade_runs.rs; one helper polls the status every
 # 5 ms inside a 5 s timeout on the test's own task. Expiry fails the test. No
 # new task, producer or process.
+# +1 #2852 (copy-head read ceiling): test-only, in plurxd-media-core
+# source_input/tests.rs; one 50 ms pause on the test's own task. No new task,
+# producer or process. #2852 landed without this line, so main failed here.
 # Sharing outage policy (A6 M1): +4. SessionGrace::resolve_from bounds one
 # recovery wait with timeout_at and UnknownSpan paces its re-reads with
 # sleep, both on the owner's own task (no new task or timer owner); two
