@@ -252,6 +252,12 @@ pub(crate) fn record(feature: Feature, reason: Reason, detail: &str) {
     RECORDER.record_at(unix_now(), feature, reason, detail, None);
 }
 
+/// The process-wide recorder, for a caller that holds one so a test can
+/// give it its own.
+pub(crate) fn recorder() -> &'static Recorder {
+    &RECORDER
+}
+
 /// [`record`] for an outcome that names the peer node involved.
 pub(crate) fn record_peer(feature: Feature, reason: Reason, detail: &str, peer_node_id: &str) {
     RECORDER.record_at(unix_now(), feature, reason, detail, Some(peer_node_id));
@@ -352,6 +358,11 @@ fn bounded(text: &str, limit: usize) -> String {
 }
 
 impl Recorder {
+    /// [`record`] into this recorder.
+    pub(crate) fn record(&self, feature: Feature, reason: Reason, detail: &str) {
+        self.record_at(unix_now(), feature, reason, detail, None);
+    }
+
     pub(crate) fn record_at(
         &self,
         now_unix: i64,

@@ -603,6 +603,7 @@ fn live_tv_start_errors_count_only_the_workers_own_failures() {
         E::Conflict(m()),
         E::CapabilityExpired(m()),
         E::InvalidConfig(m()),
+        E::OwnerUnavailable(m()),
     ] {
         assert_eq!(error.worker_outcome(), None, "{error:?} is the caller's");
     }
@@ -616,7 +617,6 @@ fn live_tv_start_errors_count_only_the_workers_own_failures() {
     for error in [
         E::DeviceUnavailable(m()),
         E::InvalidResponse(m()),
-        E::OwnerUnavailable(m()),
         E::StartupTimeout(m()),
         E::SourceFormatChanged(m()),
         E::StreamFailed(m()),

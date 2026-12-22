@@ -2414,6 +2414,41 @@ async fn watch_once_cold(manager: &Arc<LiveTvManager>) -> LiveTvProvisional {
     provisional
 }
 
+/// The cluster Features page counts a start once, on the worker that took
+/// it: not the device reads it made on the way, and not a start that was
+/// never this worker's (misaddressed, malformed).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_is_counted_once_on_its_worker() {
+    use crate::cluster_features::{Feature, Recorder};
+    let root = crate::test_tempdir().expect("root");
+    let (manager, _tuner) =
+        start_path_fixture(root.path(), &publishing_ffmpeg(root.path(), false), 1).await;
+    let recorder: &'static Recorder = Box::leak(Box::default());
+    assert!(manager.feature_recorder.set(recorder).is_ok());
+    let counted = || {
+        let now = i64::try_from(unix_nanos() / 1_000_000_000).expect("unix seconds");
+        let cell = recorder.cell(now, Feature::LivetvWorkers);
+        (
+            cell.outcomes["started"],
+            cell.outcomes["refused"],
+            cell.outcomes["failed"],
+        )
+    };
+
+    let mut elsewhere = fixture_request(1);
+    elsewhere.expected_owner_node_id = "node-b".into();
+    assert!(manager.start_local(elsewhere).await.is_err());
+    let mut malformed = fixture_request(1);
+    malformed.request_id = "NOT A REQUEST ID".into();
+    assert!(manager.start_local(malformed).await.is_err());
+    assert_eq!(counted(), (0, 0, 0), "neither start was this worker's");
+
+    watch_once_cold(&manager).await;
+    assert_eq!(counted(), (1, 0, 0), "one start, counted once");
+    assert_eq!(manager.held_tuner_streams(), 0, "the stopped start holds no tuner");
+}
+
 /// The one session registered, once its inventory is publishable.
 async fn publishable_session(manager: &LiveTvManager) -> Arc<LiveTvSession> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

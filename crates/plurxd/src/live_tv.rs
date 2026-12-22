@@ -1102,11 +1102,11 @@ impl LiveTvError {
         }
     }
 
-    /// How a channel worker's cluster-features row counts this error. The
-    /// caller's mistakes and settings races (an unknown or DRM channel, Live TV
-    /// off, a stale capability) say nothing about the worker and are not
-    /// counted; a full tuner or encoder is a refusal; anything else is the
-    /// worker failing to reach or hold the device.
+    /// How a channel worker's cluster-features row counts a failed start.
+    /// The caller's mistakes, settings races and starts that were not this
+    /// worker's to take say nothing about the worker and are not counted; a
+    /// full tuner or encoder is a refusal; anything else is the worker failing
+    /// to reach or hold the device.
     pub(crate) fn worker_outcome(&self) -> Option<crate::cluster_features::Reason> {
         use crate::cluster_features::Reason;
         match self {
@@ -1116,27 +1116,18 @@ impl LiveTvError {
             | Self::Disabled(_)
             | Self::Conflict(_)
             | Self::CapabilityExpired(_)
-            | Self::InvalidConfig(_) => None,
+            | Self::InvalidConfig(_)
+            // Authority, addressing and the serving fence: the start was not
+            // this worker's to take (another worker, a drain, a lost quorum).
+            | Self::OwnerUnavailable(_) => None,
             Self::Capacity(_) | Self::EncoderCapacity(_) | Self::TunerUnavailable(_) => {
                 Some(Reason::Refused)
             }
             Self::DeviceUnavailable(_)
             | Self::InvalidResponse(_)
-            | Self::OwnerUnavailable(_)
             | Self::StartupTimeout(_)
             | Self::SourceFormatChanged(_)
             | Self::StreamFailed(_) => Some(Reason::Failed),
-        }
-    }
-
-    /// Record this error on the channel worker's cluster-features row.
-    fn record_worker_outcome(&self) {
-        if let Some(reason) = self.worker_outcome() {
-            crate::cluster_features::record(
-                crate::cluster_features::Feature::LivetvWorkers,
-                reason,
-                self.code(),
-            );
         }
     }
 }
@@ -3866,6 +3857,9 @@ pub(crate) struct LiveTvManager {
     source_facts: StdMutex<HashMap<SourceFormatKey, CachedSourceFacts>>,
     pub(crate) capture_owners: Arc<dvr::capture_owner::CaptureOwners>,
     registry: Arc<StdMutex<LiveTvRegistry>>,
+    /// Where starts are counted for the cluster Features page: the process
+    /// recorder unless a test installs its own.
+    feature_recorder: std::sync::OnceLock<&'static crate::cluster_features::Recorder>,
     /// Owner-sampled during the DVR loop. Public overview reads this atomic;
     /// they never stat the recording filesystem themselves.
     dvr_storage_free_bytes: AtomicU64,
@@ -3972,6 +3966,7 @@ impl LiveTvManager {
             source_facts: StdMutex::new(HashMap::new()),
             capture_owners: dvr::capture_owner::CaptureOwners::new(),
             registry: Arc::clone(&metrics.registry),
+            feature_recorder: std::sync::OnceLock::new(),
             dvr_storage_free_bytes: AtomicU64::new(u64::MAX),
             scratch_claims: StdMutex::new(HashSet::new()),
             scratch_sweep_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -4155,25 +4150,7 @@ impl LiveTvManager {
         }
     }
 
-    /// This node's device snapshot. A failure to read the device is recorded
-    /// on this node's Live TV worker row: whoever asked (a lineup reader, a
-    /// peer probing candidates, a recording), this node could not reach it.
     pub(crate) async fn local_snapshot(
-        &self,
-        config: &LiveTvConfig,
-        force: bool,
-        probe_graph: bool,
-    ) -> Result<LiveTvSnapshot, LiveTvError> {
-        let snapshot = self.read_local_snapshot(config, force, probe_graph).await;
-        if let Err(error) = &snapshot {
-            error.record_worker_outcome();
-        }
-        snapshot
-    }
-
-    /// [`Self::local_snapshot`] without recording: a start records its own
-    /// outcome once, in [`Self::start_local`].
-    async fn read_local_snapshot(
         &self,
         config: &LiveTvConfig,
         force: bool,
@@ -4459,28 +4436,47 @@ impl LiveTvManager {
     ) -> Result<LiveTvProvisional, LiveTvError> {
         let result = self.start_local_inner(request.clone()).await;
         if let Ok(response) = &result {
-            self.resource_advance(
-                &request,
-                plurx_core::live_tv_resource::StartPhase::Active,
-                serde_json::to_string(response).ok(),
-            )
-            .await?;
+            if let Err(error) = self
+                .resource_advance(
+                    &request,
+                    plurx_core::live_tv_resource::StartPhase::Active,
+                    serde_json::to_string(response).ok(),
+                )
+                .await
+            {
+                // The viewer gets this error, so the worker row counts it.
+                let result = Err(error);
+                self.record_start_outcome(&result);
+                return result;
+            }
         }
         // A refused replay is not authority to fail the original operation.
         // Spawned workers close their own claim; reservations that never
         // spawned expire through the ledger's bounded pending-start window.
-        match &result {
-            Ok(_) => crate::cluster_features::record(
-                crate::cluster_features::Feature::LivetvWorkers,
-                crate::cluster_features::Reason::Started,
-                "",
-            ),
+        if result.is_err() {
+            self.metrics.starts_failed.fetch_add(1, Ordering::Relaxed);
+        }
+        self.record_start_outcome(&result);
+        result
+    }
+
+    /// The one place a start reaches this node's Live TV worker row: one
+    /// outcome per start, whatever device reads it made on the way.
+    fn record_start_outcome(&self, result: &Result<LiveTvProvisional, LiveTvError>) {
+        use crate::cluster_features::{Feature, Reason};
+        let recorder = self
+            .feature_recorder
+            .get()
+            .copied()
+            .unwrap_or_else(crate::cluster_features::recorder);
+        match result {
+            Ok(_) => recorder.record(Feature::LivetvWorkers, Reason::Started, ""),
             Err(error) => {
-                self.metrics.starts_failed.fetch_add(1, Ordering::Relaxed);
-                error.record_worker_outcome();
+                if let Some(reason) = error.worker_outcome() {
+                    recorder.record(Feature::LivetvWorkers, reason, error.code());
+                }
             }
         }
-        result
     }
 
     async fn start_local_inner(
@@ -4514,7 +4510,7 @@ impl LiveTvManager {
         // or newly protected channel cannot consume a tuner.
         let snapshot = tokio::time::timeout_at(
             started + STARTUP_TIMEOUT,
-            self.read_local_snapshot(&config, true, false),
+            self.local_snapshot(&config, true, false),
         )
         .await
         .map_err(|_| {
@@ -7202,7 +7198,7 @@ pub(crate) fn valid_request_id(value: &str) -> bool {
 
 fn validate_start_request(request: &LiveTvStartRequest) -> Result<(), LiveTvError> {
     if !valid_request_id(&request.request_id) {
-        return Err(LiveTvError::InvalidResponse(
+        return Err(LiveTvError::InvalidConfig(
             "live-TV request id is invalid".into(),
         ));
     }
@@ -7213,12 +7209,12 @@ fn validate_start_request(request: &LiveTvStartRequest) -> Result<(), LiveTvErro
         || request.user_id <= 0
         || !valid_guide_number(&request.channel_id)
     {
-        return Err(LiveTvError::InvalidResponse(
+        return Err(LiveTvError::InvalidConfig(
             "live-TV start fields are invalid".into(),
         ));
     }
     if let Some(playback) = &request.playback {
-        playback.validate().map_err(LiveTvError::InvalidResponse)?;
+        playback.validate().map_err(LiveTvError::InvalidConfig)?;
     }
     Ok(())
 }

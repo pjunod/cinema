@@ -1222,8 +1222,8 @@
   // Activity aggregation reads as the age of its last report instead.
   function clusterFeatureCounts(featureId,cell,generatedUnix){
     if(!cell||cell.state==="not_reporting") return "—";
-    // A feature that does not apply here (no tuner, or a SQLite deployment
-    // with no replica) has nothing to count.
+    // A feature that does not apply here (a SQLite deployment with no
+    // replica) has nothing to count.
     if(cell.state==="not_applicable") return "—";
     if(featureId==="activity_aggregation"&&cell.last_success_unix&&generatedUnix)
       return clusterOperationAge(Math.max(0,generatedUnix-cell.last_success_unix)*1000);

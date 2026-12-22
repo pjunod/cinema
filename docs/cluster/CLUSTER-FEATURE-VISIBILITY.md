@@ -95,14 +95,20 @@ Where the rest are recorded:
   `replica_reads` is `not_applicable` without a replicated reader (SQLite).
 - `livetv_workers`: Live TV has no single owner node. Each start picks a
   channel worker (`select_start_worker`), so every node is a possible worker
-  and the row applies on every node. The worker records each start in
-  `LiveTvManager::start_local`: `started`, `refused` for a full tuner or
-  encoder (`tuner_capacity`, `encoder_capacity`, `tuner_unavailable`), and
-  `failed` for a device, stream or startup failure. A node that cannot read the
-  device for anyone else (a lineup reader, a peer probing worker candidates, a
-  recording) records `failed` too. The caller's mistakes and settings races
-  (unknown or DRM channel, Live TV off, stale capability, settings conflict)
-  are not counted (`LiveTvError::worker_outcome`). The cell carries `active`,
+  and the row applies on every node. The row counts starts only, once each,
+  on the worker that took it (`LiveTvManager::start_local`): `started`;
+  `refused` for a full tuner or encoder (`tuner_capacity`, `encoder_capacity`,
+  `tuner_unavailable`); `failed` for a device, stream or startup failure, or
+  for a start the shared ledger could not mark active. Device reads made for
+  anything else (lineup, peer probes, recordings, readiness checks) are not
+  counted: a read has no success outcome here, and the device's reachability
+  is `plurx_live_tv_device_ready`. Not counted either
+  (`LiveTvError::worker_outcome`): the caller's mistakes and settings races
+  (malformed request, unknown or DRM channel, Live TV off, stale capability,
+  settings conflict) and a start that was not this worker's to take
+  (`owner_unavailable`: another worker's, the serving fence, the Live TV
+  authority unavailable). The tuners are shared by every worker, so a
+  `refused` start can mean another node holds them all. The cell carries `active`,
   the tuner connections the node holds now (`plurx_live_tv_transports`): held
   streams lift `idle` to `working` and `cannot_admit` to `refusing_some`,
   never lower a state. Until 2026-12-05 this row was `livetv_ownership`, a
