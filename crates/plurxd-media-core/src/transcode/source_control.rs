@@ -282,7 +282,8 @@ impl SourceControlAuthority<'_> {
         &self.actor.0.assignment
     }
     /// Called while the actual VOD session lifecycle gate is held. A fresh
-    /// observation and guarded write precede any sequence/activity mutation.
+    /// observation and a guarded write by this owner, both made under that
+    /// gate, precede any sequence/activity mutation.
     pub(crate) async fn refresh(
         &mut self,
         control: &LocalControlRequest<'_>,

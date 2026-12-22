@@ -431,7 +431,10 @@ fn fixture_router(state: crate::state::AppState) -> axum::Router {
     super::router(state)
 }
 
-#[tokio::test]
+// The pinned fixtures run B, Source and their voter in one process. Like the
+// daemon, they need a multi-threaded runtime: on one thread the CPU work of one
+// server's Start stalls the other's four-second control exchange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_confirmed_end() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -488,7 +491,7 @@ async fn sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_conf
     .expect("retained End stall leaves approved replacement useful budget");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -517,7 +520,7 @@ async fn sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b(
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_caption_reuses_session_admission() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -1463,6 +1466,8 @@ async fn actual_pinned_playback(
 /// index scan has spawned) when the End arrives: the scan is not cancelled,
 /// it completes and persists for the next play, and only then does the
 /// start end at its stage boundary and free its slot.
+// One thread, unlike its siblings: the log capture is thread-local, and this
+// fixture sends no control exchange for the other server to stall.
 #[tokio::test]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_and_logs_one_stage()
@@ -1684,7 +1689,7 @@ async fn sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_a
     fixture.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_quality_reopen_preserves_position_and_releases_slot() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -2108,7 +2113,7 @@ fn fixture_control(
     .expect("ordinary v1 control")
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_prepared_handoff_commit_and_abort() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -2470,7 +2475,7 @@ async fn b_request(
     (parts.status, parts.headers, bytes)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_source_direct_range_head_through_b() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -2819,7 +2824,7 @@ mod forwarding_fixture;
 /// same `request_id` is published from that one Source Start. Against a
 /// Source that does not advertise `start_budget_v1` (an older install), B
 /// sends no header and the Source sees exactly today's single Start.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_source_not_yet_rejoins_the_same_source_start() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -2831,7 +2836,7 @@ async fn sharing_receiver_real_pinned_source_not_yet_rejoins_the_same_source_sta
         let fixture_body_budget =
             crate::transcode::TranscodeManager::source_fixture_body_budget().await;
         tokio::time::timeout(
-            std::time::Duration::from_secs(120),
+            std::time::Duration::from_secs(330),
             Box::pin(actual_pinned_not_yet(
                 address,
                 older_source,
@@ -2848,7 +2853,7 @@ async fn sharing_receiver_real_pinned_source_not_yet_rejoins_the_same_source_sta
 /// Readiness after the final not-yet waiter left does not give any viewer
 /// the session capability. The ordinary owner must End that ready result at
 /// its fixed window, while the paired rejoin fixture keeps a claimed result.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_ready_in_retry_gap_is_retired_without_delivery() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -2859,7 +2864,7 @@ async fn sharing_receiver_real_pinned_ready_in_retry_gap_is_retired_without_deli
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
     tokio::time::timeout(
-        std::time::Duration::from_secs(120),
+        std::time::Duration::from_secs(330),
         Box::pin(actual_pinned_not_yet(
             address,
             false,

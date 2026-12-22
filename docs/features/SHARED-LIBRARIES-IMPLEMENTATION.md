@@ -1180,7 +1180,7 @@ Initial constants are build requirements and reviewable tuning choices:
 | `SHARING_CATALOGUE_TIMEOUT` | 10 s | Bounded browse/detail RPC; failure isolated to that import |
 | `SHARING_SOURCE_START_TIMEOUT` | `START_DEADLINE + 10 s` (currently 60 s) | Unknown outcome until reconciled |
 | `SHARING_MEDIA_IDLE_TIMEOUT` | `MEDIA_BODY_NO_PROGRESS_TIMEOUT` (currently 30 s) | No incoming media bytes, not total film duration |
-| `SHARING_CONTROL_TIMEOUT` | `EXCHANGE_DEADLINE + 6 s` (currently 10 s) | Covers held control exchange and transport |
+| `SOURCE_CONTROL_PEER_BUDGET` | 5 s | Outlasts the Source's own 4 s control exchange; clients abort a control at 6 s |
 | `SHARING_SESSIONS_PER_SERVER` | 8 | Source-wide remote slots, atomic across nodes; preparations also count |
 | `SHARING_SESSIONS_PER_GRANT` | 4 | Atomic source admission; lower existing source capacity still wins |
 | `SHARING_SESSIONS_PER_VIEWER` | 2 | Receiver admission; prepared successor consumes a real slot |
@@ -5095,8 +5095,11 @@ component tests.
 
    The optimistic protocol now completes on both sides. It re-observes and
    retries only when the route identity is unchanged and the lease revision
-   advanced (`6276ee34d` for the write, `49eb0352c` for the read). Regression:
-   `source_status_survives_a_concurrent_same_owner_lease_renewal`.
+   advanced (`6276ee34d` for the write, `49eb0352c` for the read). A write that
+   lost does not write again: it uses the lease the winner just stored, once a
+   fresh consistent read proves the same authority. It writes again only when
+   that lease moved on, is not near full length, or the proof went stale.
+   Regression: `source_status_survives_a_concurrent_same_owner_lease_renewal`.
 2. **The receiver dispatch layer never saw a public path.** It sits under the
    `/api/v1` nest, and axum strips the nest prefix from the URI a nested layer
    sees. So every shared playlist, media, status and control request fell

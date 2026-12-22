@@ -163,6 +163,14 @@ impl SourceViewerActor {
         self.0.gate.current_owned(assignment).await.map(|_| ())
     }
 
+    /// Renewals that used the lease this same owner had just extended.
+    pub fn adopted_renewals_for_test(&self) -> usize {
+        self.0
+            .gate
+            .adopted_renewals
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn request_source_retirement_for_test(&self) {
         self.request_retirement();
     }

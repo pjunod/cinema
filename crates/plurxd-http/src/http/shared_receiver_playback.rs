@@ -47,23 +47,6 @@ pub(crate) fn direct_router() -> axum::Router<AppState> {
     )
 }
 
-/// How often a published receiver session renews its Source and B leases.
-const RECEIVER_RENEWAL_PERIOD: Duration = Duration::from_secs(10);
-
-/// The receiver lease each renewal writes.
-const RECEIVER_LEASE_MS: i64 = 30_000;
-
-/// When a just published session first renews. The lease it published was
-/// written while the Source prepared, so its age varies: renew once it is one
-/// period old, as every later renewal does, and at once if it already is.
-fn first_renewal_delay(lease_expires_at_ms: i64, now_ms: i64) -> Duration {
-    let period_ms = RECEIVER_RENEWAL_PERIOD.as_millis() as i64;
-    let due_ms = lease_expires_at_ms.saturating_sub(RECEIVER_LEASE_MS - period_ms);
-    // A clock step must not postpone a renewal past one period.
-    let wait_ms = due_ms.saturating_sub(now_ms).clamp(0, period_ms);
-    Duration::from_millis(wait_ms.unsigned_abs())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiverStartError {
     Unavailable,
@@ -2407,15 +2390,7 @@ async fn run_owner(
     // `open_source_resource_owned`. A faster Source-end signal has to come
     // from the Source, never from a faster poll here. Daemon drain ends this
     // owner so retirement can still send the Source its End.
-    //
-    // Publication has just read this Source session and extended its lease. An
-    // immediate tick would repeat that and contend for the same Source lease
-    // with the player's first control, so the first one waits for the lease.
-    let mut renewal = tokio::time::interval_at(
-        tokio::time::Instant::now()
-            + first_renewal_delay(attachment.owner.lease_expires_at_ms, clock_ms()),
-        RECEIVER_RENEWAL_PERIOD,
-    );
+    let mut renewal = tokio::time::interval(Duration::from_secs(10));
     renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
@@ -2457,7 +2432,7 @@ async fn run_owner(
                 .map_err(|_| ReceiverStartError::Unknown)?
                 .ok_or(ReceiverStartError::Unresolved)?;
             attachment.owner.now_ms = clock_ms();
-            let new_lease = attachment.owner.now_ms + RECEIVER_LEASE_MS;
+            let new_lease = attachment.owner.now_ms + 30_000;
             let renewal = ReceiverSourceRenewal {
                 attachment: attachment.clone(),
                 lease_expires_at_ms: new_lease,
@@ -4121,26 +4096,6 @@ mod outage_policy_tests {
         );
         assert_eq!(absence(&owner(30_000, 30_000)), ReceiverStartError::Unknown);
         assert_eq!(absence(&owner(31_000, 30_000)), ReceiverStartError::Unknown);
-    }
-
-    /// Publication already renewed the Source, so its owner waits for the
-    /// lease instead of contending with the player's first control. A lease
-    /// that aged during the Start still renews with 20 s left, or at once.
-    #[test]
-    fn a_published_session_first_renews_when_its_lease_is_one_period_old() {
-        let delay = super::first_renewal_delay;
-        assert_eq!(delay(130_000, 100_000), Duration::from_secs(10));
-        assert_eq!(delay(126_000, 100_000), Duration::from_secs(6));
-        assert_eq!(delay(120_000, 100_000), Duration::ZERO);
-        assert_eq!(delay(90_000, 100_000), Duration::ZERO);
-        // The clock stepped back after the lease was written.
-        assert_eq!(delay(500_000, 100_000), Duration::from_secs(10));
-        let owner = between(
-            include_str!("shared_receiver_playback.rs"),
-            "// One Source round trip per lease period.",
-            "// One renewal. A store that cannot answer",
-        );
-        assert!(owner.contains("first_renewal_delay(attachment.owner.lease_expires_at_ms"));
     }
 
     /// While a renewal may have committed unseen, an empty read inside the

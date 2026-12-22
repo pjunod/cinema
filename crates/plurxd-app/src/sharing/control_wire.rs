@@ -1,6 +1,8 @@
 //! Closed shared playback control refusal and retry-hint wire.
 
 /// The peer envelope around the Source’s four-second owned control exchange.
+/// It starts once the Source connection is open; the viewer’s client aborts
+/// its control six seconds after sending it, so do not raise this.
 pub const SOURCE_CONTROL_PEER_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

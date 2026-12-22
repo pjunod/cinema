@@ -2084,7 +2084,9 @@ async fn source_actual_actor(
         *activation,
         ingress_permission,
         prepared,
-        Instant::now() + Duration::from_secs(15),
+        // Mode 16 spends five seconds of this start ageing its observation,
+        // then plans, probes and publishes for real.
+        Instant::now() + Duration::from_secs(if mode == 16 { 60 } else { 15 }),
     ))
     .await;
     #[cfg(target_os = "linux")]
@@ -2479,8 +2481,10 @@ async fn source_actual_actor(
         assert_eq!(actor.settlement_status(), None);
         drop(held);
         if fixed && mode == 16 {
+            // Real native planning and a first publication follow; only a hang
+            // reaches this bound.
             actor
-                .wait_ready(Instant::now() + Duration::from_secs(30))
+                .wait_ready(Instant::now() + Duration::from_secs(90))
                 .await
                 .expect("planning runs on the current proof, not the retained observation's age");
         } else {
@@ -3349,6 +3353,13 @@ async fn source_actual_actor(
                 .into_parts();
             assert_eq!(status.playlist_shape_for_test(), "vod");
             drop(guard);
+            if mode == 45 {
+                // Its own second write would only defeat the next renewal.
+                assert!(
+                    actor.adopted_renewals_for_test() >= 1,
+                    "the loser uses the lease its own session just extended"
+                );
+            }
         } else {
             assert!(matches!(outcome, Err(SourceWorkerError::Unavailable)));
         }

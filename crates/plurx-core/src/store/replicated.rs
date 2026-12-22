@@ -1604,6 +1604,36 @@ mod tests {
     }
 
     #[test]
+    fn one_pass_lists_every_table_a_statement_may_write() {
+        let targets = |sql: &'static str| {
+            write_targets(sql)
+                .into_iter()
+                .map(|target| (target.name, target.deletes))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            targets(
+                "WITH gone AS (DELETE FROM items WHERE id = $1 RETURNING id) \
+                 INSERT OR REPLACE INTO main . \"Settings\" SELECT key FROM files; \
+                 UPDATE OR REPLACE [libraries] SET name = 'UPDATE users'; \
+                 insert into Files DEFAULT VALUES -- DELETE FROM tokens"
+            ),
+            [
+                ("items", true),
+                ("Settings", true),
+                // The word after `UPDATE` always counts; no table is named `OR`.
+                ("OR", false),
+                ("libraries", true),
+                ("Files", false),
+            ]
+        );
+        assert_eq!(
+            targets("SELECT settings FROM files WHERE \"update\" = 1"),
+            []
+        );
+    }
+
+    #[test]
     fn compare_and_swap_requires_exactly_one_changed_row() {
         assert_eq!(classify_cas(0), Ok(CasOutcome::Stale));
         assert_eq!(classify_cas(1), Ok(CasOutcome::Applied));
