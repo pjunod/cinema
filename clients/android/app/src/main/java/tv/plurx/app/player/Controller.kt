@@ -428,12 +428,14 @@ class Controller internal constructor(
      * The attached item had presented when the attempt now pending began.
      *
      * An attempt clears [establishedPlayback] before its create is answered.
-     * If the create is refused, the item it was to replace plays on and owes
-     * no second first frame, so this is what [restoreRefusedIncumbent] goes
-     * by. It outlives an attempt begun over another, and ends when the player
-     * is given new media or an in-place seek, which owe a frame of their own.
+     * If nothing is attached in the end, the item it was to replace plays on
+     * and owes no second first frame, so this is what
+     * [settleUnattachedAttempt] goes by. It outlives an attempt begun over
+     * another, and ends when the player is given new media or an in-place
+     * seek, which owe a frame of their own.
      */
     private var incumbentPresented = false
+    private var latestAttempt: PlaybackAttempt? = null
     private var openingDestinationMs: Long? = null
 
     /** One reconnect of the exact HDR recipe; a repeated failure is visible. */
@@ -2154,6 +2156,7 @@ class Controller internal constructor(
         establishedPlayback = false
         openStallTracker.reset()
         return playbackTelemetry.begin(reason, observedAtMs, playbackIntent.pendingSeek?.sequence)
+            .also { latestAttempt = it }
     }
 
     fun seekTo(targetMs: Long) {
@@ -3112,7 +3115,6 @@ class Controller internal constructor(
                             "PlurxPlayback",
                             "session create failed ${redactedFailureDetail("session_create", error)}",
                         )
-                        restoreRefusedIncumbent()
                         raiseSessionCreateFailure(
                             error,
                             "The server couldn't start this stream.",
@@ -3181,6 +3183,7 @@ class Controller internal constructor(
                     armTrackSelections()
                 }
             } finally {
+                settleUnattachedAttempt(attempt)
                 stallGuard.finishRequest(requestVersion)
                 if (routeTicket != null) settleAudioRouteReopen(routeAttached)
                 if (localRoute != null && audioRouteReopen.inFlight === localRoute.attempt) {
@@ -3444,7 +3447,6 @@ class Controller internal constructor(
                             "PlurxPlayback",
                             "session reopen failed ${redactedFailureDetail("session_reopen", error)}",
                         )
-                        restoreRefusedIncumbent()
                         raiseSessionCreateFailure(
                             error,
                             playbackControl.terminalVerdict?.message
@@ -3500,6 +3502,7 @@ class Controller internal constructor(
                     armTrackSelections()
                 }
             } finally {
+                settleUnattachedAttempt(attempt)
                 stallGuard.finishRequest(requestVersion)
             }
         }
@@ -3870,7 +3873,6 @@ class Controller internal constructor(
         encoder = incumbentEncoder
         sessionIsVod = incumbentIsVod
         startStatusPolling(incumbentSession)
-        restoreRefusedIncumbent()
         return true
     }
 
@@ -5422,11 +5424,16 @@ class Controller internal constructor(
         player.currentMediaItem != null && player.playbackState != Player.STATE_IDLE
 
     /**
-     * A refused create left the attached item in place: if it had presented,
-     * it is established again. Only the request that still owns playback may
-     * call this; a newer one has its own answer coming.
+     * An attempt's create is over. If it attached nothing (refused, or dropped
+     * because a viewer action revoked the request) and the item it was to
+     * replace had presented, that item is established again.
+     *
+     * Asked of the newest attempt, not of the current request: a text or
+     * quality choice revokes a request without beginning an attempt, so no
+     * later answer would come. A newer attempt settles for itself.
      */
-    private fun restoreRefusedIncumbent() {
+    private fun settleUnattachedAttempt(attempt: PlaybackAttempt?) {
+        if (attempt == null || attempt !== latestAttempt) return
         if (incumbentPresented && predecessorAttached()) establishedPlayback = true
     }
 

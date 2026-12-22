@@ -42,7 +42,7 @@ import tv.plurx.app.ui.AppViewModel
  * A create the server refuses while the old stream plays on, through the real
  * [Controller]. Starting an attempt clears `establishedPlayback`; the stream
  * that survives the refusal renders no second first frame, so nothing but the
- * refusal itself can put the flag back. Auto, the drop detector, the stall
+ * end of the attempt can put the flag back. Auto, the drop detector, the stall
  * deadlines and the fault context all read it.
  */
 @UnstableApi
@@ -202,6 +202,26 @@ class RefusedCreateIncumbentTest {
         assertFalse(established)
         refuse()
         assertTrue(established)
+    }
+
+    /** A text or quality choice revokes the request and begins no attempt of its own. */
+    private fun revokeRequest() =
+        (field("stallGuard").get(controller) as ControllerStallGuard).invalidateForUserAction()
+
+    @Test fun aRevokedRequestThatIsRefusedLeavesThePlayingStreamEstablished() {
+        play()
+        call("startRouteReopen", AudioRouteReopenState.Attempt("incumbent", emptyList()))
+        revokeRequest()
+        refuse()
+        assertTrue(established)
+    }
+
+    @Test fun aRevokedRequestThatIsAnsweredLeavesThePlayingStreamEstablished() {
+        play()
+        restart()
+        revokeRequest()
+        accept("dropped")
+        assertTrue("nothing was attached over the old stream", established)
     }
 
     @Test fun aRefusedStartEstablishesNothing() {
