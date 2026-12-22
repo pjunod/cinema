@@ -1224,6 +1224,20 @@ impl RetainedArtifactRegistry {
         )
     }
 
+    /// Whether the startup inventories are done, so [`Self::remaining`] counts
+    /// everything already on disk.
+    pub(super) fn capacity_known(&self) -> bool {
+        let state = self.state.lock().expect("retained registry lock");
+        state.startup_done && state.cold_ready
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn test_finish_startup(&self) {
+        let mut state = self.state.lock().expect("retained registry lock");
+        state.startup_done = true;
+        state.cold_ready = true;
+    }
+
     pub(super) fn set_cold_capacity(&self, bytes: u64, ready: bool) {
         let mut state = self.state.lock().expect("retained registry lock");
         state.cold_capacity = bytes;

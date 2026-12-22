@@ -2381,3 +2381,41 @@ fn recording_pill_names_the_channel_and_time_left_and_nothing_private() {
         "2.1 Harbour One · 0 min left"
     );
 }
+
+/// Another node's room for an output preparation comes from its Activity
+/// snapshot. A peer that did not answer, or that predates the field, says
+/// nothing, so its queued rows never show a guessed reason.
+#[test]
+fn a_peers_output_room_is_read_from_its_snapshot_and_never_guessed() {
+    use crate::http::internal_activity::{ActivitySnapshot, NodeWork};
+    let answered = |node: &str, room: Option<i64>| {
+        let mut snapshot: ActivitySnapshot =
+            serde_json::from_value(serde_json::json!({"node_id": node, "deliveries": []}))
+                .expect("snapshot");
+        snapshot.node_work = Some(NodeWork {
+            output_room_bytes: room,
+            ..NodeWork::default()
+        });
+        let wire = serde_json::to_value(&snapshot).expect("wire");
+        let decoded: ActivitySnapshot = serde_json::from_value(wire).expect("decode");
+        (
+            node.to_owned(),
+            PeerActivityOutcome::Answered(Box::new(decoded)),
+        )
+    };
+    let peers = PeerActivityRead::Peers(
+        vec![
+            answered("full", Some(0)),
+            answered("older", None),
+            answered("unasked", Some(7)),
+            ("silent".to_owned(), PeerActivityOutcome::TimedOut),
+        ]
+        .into(),
+    );
+    let asked = ["full", "older", "silent"].map(str::to_owned).into();
+    assert_eq!(
+        peer_output_rooms(&peers, &asked),
+        HashMap::from([("full".to_owned(), 0)])
+    );
+    assert!(peer_output_rooms(&PeerActivityRead::DirectoryUnavailable, &asked).is_empty());
+}

@@ -8661,6 +8661,78 @@ async fn durable_library_activity_distinguishes_queued_from_remote_execution() {
     assert!(!activities.to_string().contains("waiting for a worker"));
 }
 
+/// Regression: a claim pass skipped an output preparation its node had no
+/// room for and Activity said only "Queued". The row now names the wait, by
+/// the claim's own rule, in the list and the job's detail; a row that fits,
+/// and any row while the node cannot measure its room, stays as it was.
+#[tokio::test]
+async fn a_queued_output_its_node_has_no_room_for_says_so_in_activity() {
+    use crate::vodserve::copy_preparation_fixture::{d2_queue_copy_row_sized, d2_store_with_file};
+    const ROOM: i64 = 10 << 30;
+    let (store, file, _source) = d2_store_with_file().await;
+    let state = test_state_with_store(Arc::clone(&store), "test-node".into());
+    let app = router(state.clone());
+    let admin = setup_admin(&app).await;
+    let waits = d2_queue_copy_row_sized(&store, &file, "test-node", "waits", ROOM, ROOM + 1).await;
+    let fits = d2_queue_copy_row_sized(&store, &file, "test-node", "fits", ROOM, ROOM).await;
+    let away = d2_queue_copy_row_sized(&store, &file, "elsewhere", "away", ROOM, ROOM + 1).await;
+    let listed = || async {
+        let (status, page) = call(
+            &app,
+            get(
+                "/api/v1/cluster/jobs?state=queued&kind=copy_output_prepare",
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        page["jobs"]
+            .as_array()
+            .expect("jobs")
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].as_str().expect("id").to_owned(),
+                    row["waiting_on"].clone(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let before = listed().await;
+    assert_eq!(before.len(), 3);
+    assert!(
+        before.values().all(Value::is_null),
+        "a node with no scratch sample claims nothing: {before:?}"
+    );
+
+    let (root, _) = state.transcode.cache_location().expect("cache");
+    if let Some(cache) = crate::playback_cache::lookup(root) {
+        cache.available_bytes(root).await.expect("inventory");
+    }
+    state.transcode.test_settle_output_room(ROOM);
+    assert_eq!(
+        state.transcode.observed_output_room(Some(50 << 30)),
+        Some(ROOM)
+    );
+    let row = || async {
+        let job = store.background_job(&waits).await.expect("read");
+        serde_json::to_value(job.expect("row")).expect("job")
+    };
+    let stored = row().await;
+    let after = listed().await;
+    assert_eq!(after[&waits], "output_capacity:test-node");
+    assert!(after[&fits].is_null(), "an exact fit is claimable");
+    assert!(after[&away].is_null(), "an unread node is not guessed at");
+    let (status, detail) = call(
+        &app,
+        get(&format!("/api/v1/cluster/jobs/{waits}"), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["job"]["waiting_on"], "output_capacity:test-node");
+    assert_eq!(row().await, stored, "explaining the wait writes nothing");
+}
+
 #[tokio::test]
 async fn durable_job_api_is_admin_only_redacts_ownership_and_cancels_idempotently() {
     use plurx_core::store::background_jobs::{

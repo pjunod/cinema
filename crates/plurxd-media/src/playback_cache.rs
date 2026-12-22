@@ -1006,6 +1006,17 @@ impl PlaybackCacheBudget {
         })
     }
 
+    /// [`Self::available_bytes`] as of the last inventory, for an observer.
+    /// Takes no operation and reads no disk, so it never waits behind a sweep.
+    /// `None` while no inventory stands: before the first one, or while a write
+    /// or eviction has left the last one unsettled.
+    pub fn last_known_available(&self, path: &Path) -> Option<u64> {
+        let index = self.root_index(&normalized(path).ok()?)?;
+        let state = self.lock();
+        let device = state.sample.as_ref()?.root_devices[index];
+        (!state.dirty).then(|| state.remaining(device))
+    }
+
     pub async fn ceiling_bytes(self: &Arc<Self>) -> io::Result<u64> {
         let _operation = self.operation().await?;
         self.refresh(false).await?;

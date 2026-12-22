@@ -2723,6 +2723,37 @@ impl PreparationLanes {
     }
 }
 
+/// The most one output preparation may occupy on a node now: the lesser of its
+/// physical scratch and what its caches still admit. The claim and Activity's
+/// `output_capacity` waiting reason both start from this.
+#[must_use]
+pub fn output_preparation_room(scratch_bytes: i64, output_capacity: i64) -> i64 {
+    scratch_bytes.min(output_capacity)
+}
+
+/// Whether a reservation of `scratch_bytes` fits `room`. The one rule a claim
+/// skips an output preparation by, and the one Activity explains it with.
+#[must_use]
+pub fn output_preparation_fits(scratch_bytes: i64, room: i64) -> bool {
+    scratch_bytes <= room
+}
+
+/// The node an output preparation runs on and the bytes it reserves there;
+/// `None` for every other kind of job.
+#[must_use]
+pub fn output_reservation(
+    payload: &plurx_core::store::background_jobs::JobPayload,
+) -> Option<(&str, i64)> {
+    use plurx_core::store::background_jobs::JobPayload;
+    match payload {
+        JobPayload::CopyOutputPrepare { scratch_bytes, .. }
+        | JobPayload::EncodedOutputPrepare { scratch_bytes, .. } => {
+            Some((payload.target_node_id()?, *scratch_bytes))
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // one claim's complete admission inputs
 pub async fn claim_pretranscode<A: BackgroundAdmission>(
     store: Arc<dyn Store>,
@@ -2740,6 +2771,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
     // retained registry. Physical scratch bounds both.
     let mut speculative_capabilities = capabilities.clone();
     speculative_capabilities.scratch_bytes = capabilities.scratch_bytes.min(speculative_capacity);
+    let output_room = output_preparation_room(capabilities.scratch_bytes, output_capacity);
     use plurx_core::store::background_jobs::{
         CandidateQuery, JobKind, JobPayload, MAX_ACTIVE_JOBS, MAX_PAGE_SIZE,
     };
@@ -2806,7 +2838,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                 // publishes into, not by the pre-transcode cache budget.
                 if !kinds.contains(&JobKind::EncodedOutputPrepare)
                     || intent.target_node_id != node
-                    || *scratch_bytes > capabilities.scratch_bytes.min(output_capacity)
+                    || !output_preparation_fits(*scratch_bytes, output_room)
                 {
                     continue;
                 }
@@ -2859,7 +2891,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
             {
                 if !kinds.contains(&JobKind::CopyOutputPrepare)
                     || intent.target_node_id != node
-                    || *scratch_bytes > capabilities.scratch_bytes.min(output_capacity)
+                    || !output_preparation_fits(*scratch_bytes, output_room)
                 {
                     continue;
                 }

@@ -756,6 +756,37 @@ async fn claim_pretranscode_honors_allowed_kinds() {
     }
 }
 
+/// The claim skips an output exactly when Activity's rule says it does not
+/// fit: one byte short is skipped, an exact fit is claimed.
+#[tokio::test]
+async fn the_claim_and_the_waiting_reason_share_one_capacity_rule() {
+    use crate::background_jobs::{output_preparation_fits, output_preparation_room, output_reservation};
+    use plurx_core::store::background_jobs::JobKind;
+    let (store, file, base) = d2_store_with_file().await;
+    let id = d2_queue_copy_row(&store, &file, "test-local", "boundary").await;
+    let payload = store.background_job(&id).await.expect("read").expect("row").supported_payload().expect("payload");
+    let (node, bytes) = output_reservation(&payload).expect("an output reserves room");
+    assert_eq!(node, "test-local");
+    let manager = crate::transcode::TranscodeManager::new(
+        Arc::clone(&store), base.path().join("work"),
+        plurx_core::transcode::EncoderCaps::default(), plurx_core::transcode::Pipeline::Cpu,
+    ).with_cache(base.path().join("cache"), "rule-test".into(), "test-local".into());
+    for (scratch, capacity, fits) in [(i64::MAX, bytes - 1, false), (bytes - 1, i64::MAX, false), (bytes, bytes, true)] {
+        assert_eq!(output_preparation_fits(bytes, output_preparation_room(scratch, capacity)), fits);
+        let mut capabilities = manager.pretranscode_capabilities();
+        capabilities.scratch_bytes = scratch;
+        let claim = crate::background_jobs::claim_pretranscode(
+            Arc::clone(&store), Arc::new(CopyPreparationAuthority), &manager, "test-local",
+            &[JobKind::CopyOutputPrepare], &capabilities, i64::MAX, capacity, &[],
+        ).await.expect("claim pass");
+        assert_eq!(claim.is_some(), fits, "scratch {scratch}, capacity {capacity}");
+        if let Some(crate::background_jobs::PreparationClaim::Copy(_, active, _)) = claim {
+            active.finish().await;
+        }
+    }
+    assert_eq!(manager.observed_output_room(Some(1 << 30)), None, "no scratch sample is not a lack of room");
+}
+
 #[tokio::test]
 async fn output_prepare_rows_carry_a_deadline() {
     use plurx_core::store::background_jobs::*;

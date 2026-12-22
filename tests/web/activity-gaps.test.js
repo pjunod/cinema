@@ -350,6 +350,7 @@ test("a standalone server's Now, Work and Starts never talk about nodes either",
   // Work: the queue split, a wait reason, and an opened job with its history.
   assert.match(text(h.run("activityAnalysisHeaderHtml(ACTIVITY_DATA.overview)")), /2 queued for an engine this server doesn’t run/);
   assert.equal(h.run(`activityJobWaitText(${j({waiting_on: "root_unreadable:/srv/media"})})`), "Waiting until this server can read /srv/media");
+  assert.equal(h.run(`activityJobWaitText(${j({waiting_on: "output_capacity:solo", target_node_id: "solo"})})`), "Waiting for playback cache space on this server");
   const job = {id: "job-solo", kind: "fragment_index_build", group: "analysis", state: "failed", error_code: "source_unavailable", failed_attempts: 1, created_at_ms: 1};
   h.run(`ACTIVITY_DATA.jobDetail.set('job-solo', {at: Date.now(), detail: ${j({job, attempts: [{node_id: "solo", outcome: "failed", error_code: "source_unavailable", started_at_ms: now - 5000, finished_at_ms: now - 4000}]})}})`);
   const detail = text(h.run(`activityJobDetailHtml(${j(job)})`));
@@ -395,4 +396,11 @@ test("#/activity/analysis opens the Analysis group in Work", () => {
   assert.equal(h.run("ACTIVITY_UI.work.group"), "analysis");
   assert.equal(h.run("ACTIVITY_UI.work.cause"), null);
   assert.equal(h.run("ACTIVITY_UI.work.q"), "");
+});
+
+test("a queued output its node has no room for says so, by the node's name", () => {
+  const h = load({clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "atlas", [NODE_B]: "birch"}});
+  const wait = (job) => h.run(`activityJobWaitText(${j(job)})`);
+  assert.equal(wait({waiting_on: `output_capacity:${NODE_B}`, target_node_id: NODE_B}), "Waiting for playback cache space on birch");
+  assert.equal(wait({target_node_id: NODE_B}), "Waiting for birch");
 });
