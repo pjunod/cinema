@@ -1189,142 +1189,146 @@ fn first_forbidden_identifier(sql: &str) -> Option<String> {
     None
 }
 
-/// The identifiers of `sql` in order, lowercased, as `(start, end, name)`
-/// byte ranges: bare words and `"…"`, `` `…` `` and `[…]` quoted names.
-/// String literals and comments are skipped.
+/// The next identifier of `sql` at or after `index`, which moves past it: a
+/// bare word or a `"…"`, `` `…` `` or `[…]` quoted name, as the bytes it
+/// spans and its name without quotes. String literals and comments are
+/// skipped.
 #[cfg(any(test, feature = "hiqlite-store"))]
-pub(crate) fn sql_identifiers(sql: &str) -> Vec<(usize, usize, String)> {
+fn next_identifier<'a>(
+    sql: &'a str,
+    index: &mut usize,
+) -> Option<(std::ops::Range<usize>, &'a str)> {
     let bytes = sql.as_bytes();
-    let mut index = 0;
-    let mut out = Vec::new();
-    while index < bytes.len() {
-        let start = index;
-        let (from, to) = match bytes[index] {
+    while *index < bytes.len() {
+        let start = *index;
+        let (from, to) = match bytes[start] {
             b'\'' => {
-                index = skip_quoted(bytes, index + 1, b'\'');
+                *index = skip_quoted(bytes, start + 1, b'\'');
                 continue;
             }
-            b'-' if bytes.get(index + 1) == Some(&b'-') => {
-                index = skip_line_comment(bytes, index + 2);
+            b'-' if bytes.get(start + 1) == Some(&b'-') => {
+                *index = skip_line_comment(bytes, start + 2);
                 continue;
             }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index = skip_block_comment(bytes, index + 2);
+            b'/' if bytes.get(start + 1) == Some(&b'*') => {
+                *index = skip_block_comment(bytes, start + 2);
                 continue;
             }
             quote @ (b'"' | b'`' | b'[') => {
-                let from = index + 1;
-                index = if quote == b'[' {
+                let from = start + 1;
+                *index = if quote == b'[' {
                     skip_bracket_identifier(bytes, from)
                 } else {
                     skip_quoted(bytes, from, quote)
                 };
                 let close = if quote == b'[' { b']' } else { quote };
-                let to = if index > from && bytes[index - 1] == close {
-                    index - 1
+                let to = if *index > from && bytes[*index - 1] == close {
+                    *index - 1
                 } else {
-                    index
+                    *index
                 };
                 (from, to)
             }
             byte if byte.is_ascii_alphabetic() || byte == b'_' => {
-                index += 1;
+                *index += 1;
                 while bytes
-                    .get(index)
+                    .get(*index)
                     .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
                 {
-                    index += 1;
+                    *index += 1;
                 }
-                (start, index)
+                (start, *index)
             }
             _ => {
-                index += 1;
+                *index += 1;
                 continue;
             }
         };
-        out.push((start, index, sql[from..to].to_ascii_lowercase()));
+        return Some((start..*index, &sql[from..to]));
     }
-    out
+    None
 }
 
-/// Whether `sql` may write rows of `table`: an `INSERT … INTO`, `REPLACE
-/// INTO`, `UPDATE [OR …]` or `DELETE FROM` naming it, anywhere in the text —
-/// a trigger body or a CTE included. String literals and comments are
-/// skipped; quoted identifiers count; a `schema.` qualifier (spaced or not)
-/// is ignored.
+/// The identifiers of `sql` in order, lowercased, as `(start, end, name)`
+/// byte ranges; see [`next_identifier`].
+#[cfg(test)]
+pub(crate) fn sql_identifiers(sql: &str) -> Vec<(usize, usize, String)> {
+    let mut index = 0;
+    std::iter::from_fn(|| next_identifier(sql, &mut index))
+        .map(|(span, name)| (span.start, span.end, name.to_ascii_lowercase()))
+        .collect()
+}
+
+/// A table a statement may write, as the statement spells it.
+#[cfg(any(test, feature = "hiqlite-store"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WriteTarget<'a> {
+    name: &'a str,
+    /// The write may delete rows: a `DELETE FROM`, a `REPLACE INTO` /
+    /// `INSERT OR REPLACE INTO`, or an `UPDATE OR REPLACE` (a replace deletes
+    /// the row it conflicts with).
+    pub(crate) deletes: bool,
+}
+
+#[cfg(any(test, feature = "hiqlite-store"))]
+impl WriteTarget<'_> {
+    pub(crate) fn is(&self, table: &str) -> bool {
+        self.name.eq_ignore_ascii_case(table)
+    }
+}
+
+/// Every table `sql` may write: each `INSERT … INTO`, `REPLACE INTO`,
+/// `UPDATE [OR …]` or `DELETE FROM` target, anywhere in the text — a trigger
+/// body or a CTE included. String literals and comments are skipped; quoted
+/// identifiers count; a `schema.` qualifier (spaced or not) is ignored.
 ///
-/// An over-approximation by design: its caller (the applied view's settings
-/// floor) only closes a node-local view for about one watermark period on a
+/// An over-approximation by design: its caller (the applied view's write
+/// floors) only closes a node-local view for about one watermark period on a
 /// false positive, while a false negative would let a lagging replica answer
 /// a read this process's own write must already show.
+///
+/// Every replicated write is classified on its caller's task, so this reads
+/// the statement once however many tables the caller asks about.
 #[cfg(any(test, feature = "hiqlite-store"))]
-pub(crate) fn writes_table(sql: &str, table: &str) -> bool {
-    let bytes = sql.as_bytes();
-    // Most statements never name the table: one scan, no allocation.
-    if !bytes
-        .windows(table.len().max(1))
-        .any(|window| window.eq_ignore_ascii_case(table.as_bytes()))
-    {
-        return false;
-    }
+pub(crate) fn write_targets(sql: &str) -> Vec<WriteTarget<'_>> {
+    let mut targets = Vec::new();
     // The three identifiers before the current one, nearest first.
     let mut previous: [&str; 3] = [""; 3];
-    let identifiers = sql_identifiers(sql);
-    for (_, end, identifier) in &identifiers {
-        let qualifier = sql[*end..].trim_start().starts_with('.');
-        if qualifier {
+    let mut index = 0;
+    while let Some((span, name)) = next_identifier(sql, &mut index) {
+        if sql[span.end..].trim_start().starts_with('.') {
             // `main.settings`, `main . settings`: not a keyword.
             continue;
         }
-        if identifier == table {
-            let [p1, p2, p3] = previous;
-            if p1 == "into"
-                || p1 == "update"
-                || (p1 == "from" && p2 == "delete")
-                || (p2 == "or" && p3 == "update")
-            {
-                return true;
-            }
+        let was = |nth: usize, word: &str| previous[nth].eq_ignore_ascii_case(word);
+        let update_or = was(1, "or") && was(2, "update");
+        let delete_from = was(0, "from") && was(1, "delete");
+        let into = was(0, "into");
+        if into || update_or || delete_from || was(0, "update") {
+            targets.push(WriteTarget {
+                name,
+                deletes: delete_from
+                    || (into && was(1, "replace"))
+                    || (update_or && was(0, "replace")),
+            });
         }
-        previous.rotate_right(1);
-        previous[0] = identifier.as_str();
+        previous = [name, previous[0], previous[1]];
     }
-    false
+    targets
 }
 
-/// Whether `sql` may delete rows of `table`: a `DELETE FROM` naming it, a
-/// `REPLACE INTO` / `INSERT OR REPLACE INTO`, or an `UPDATE OR REPLACE` (a
-/// replace deletes the row it conflicts with). The same scan and over-approximation as [`writes_table`];
-/// the files floor uses it for the tables whose deletes cascade into `files`.
-#[cfg(any(test, feature = "hiqlite-store"))]
+/// Whether `sql` may write rows of `table`; see [`write_targets`].
+#[cfg(test)]
+pub(crate) fn writes_table(sql: &str, table: &str) -> bool {
+    write_targets(sql).iter().any(|target| target.is(table))
+}
+
+/// Whether `sql` may delete rows of `table`; see [`WriteTarget::deletes`].
+#[cfg(test)]
 pub(crate) fn deletes_rows_of(sql: &str, table: &str) -> bool {
-    let bytes = sql.as_bytes();
-    if !bytes
-        .windows(table.len().max(1))
-        .any(|window| window.eq_ignore_ascii_case(table.as_bytes()))
-    {
-        return false;
-    }
-    let mut previous: [&str; 3] = [""; 3];
-    let identifiers = sql_identifiers(sql);
-    for (_, end, identifier) in &identifiers {
-        if sql[*end..].trim_start().starts_with('.') {
-            continue;
-        }
-        if identifier == table {
-            let [p1, p2, p3] = previous;
-            // `UPDATE OR REPLACE t` deletes the rows a changed key collides with.
-            if (p1 == "from" && p2 == "delete")
-                || (p1 == "into" && p2 == "replace")
-                || (p1 == "replace" && p2 == "or" && p3 == "update")
-            {
-                return true;
-            }
-        }
-        previous.rotate_right(1);
-        previous[0] = identifier.as_str();
-    }
-    false
+    write_targets(sql)
+        .iter()
+        .any(|target| target.deletes && target.is(table))
 }
 
 fn skip_quoted(bytes: &[u8], mut index: usize, quote: u8) -> usize {

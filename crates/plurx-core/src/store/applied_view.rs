@@ -557,12 +557,12 @@ pub(crate) const SETTINGS_TRIGGER_TABLES: &[(&str, Option<&str>)] = &[
 /// Whether a replicated statement may write `settings`: directly, or by
 /// writing a table whose trigger does.
 #[cfg(any(test, feature = "hiqlite-store"))]
-pub(crate) fn writes_settings(sql: &str) -> bool {
-    use super::replicated::writes_table;
-    writes_table(sql, AppliedTable::Settings.table())
-        || SETTINGS_TRIGGER_TABLES.iter().any(|(table, when)| {
-            writes_table(sql, table) && when.is_none_or(|literal| sql.contains(literal))
-        })
+fn writes_settings(sql: &str, targets: &[super::replicated::WriteTarget<'_>]) -> bool {
+    let writes = |table: &str| targets.iter().any(|target| target.is(table));
+    writes(AppliedTable::Settings.table())
+        || SETTINGS_TRIGGER_TABLES
+            .iter()
+            .any(|(table, when)| writes(table) && when.is_none_or(|literal| sql.contains(literal)))
 }
 
 /// Tables whose triggers write `files`, each with the SQL literal the
@@ -594,15 +594,17 @@ pub(crate) const FILES_CASCADE_TABLES: &[&str] = &["items", "libraries"];
 /// Whether a replicated statement may write `files`: directly, by writing a
 /// table whose trigger does, or by deleting rows a cascade follows into it.
 #[cfg(any(test, feature = "hiqlite-store"))]
-pub(crate) fn writes_files(sql: &str) -> bool {
-    use super::replicated::{deletes_rows_of, writes_table};
-    writes_table(sql, AppliedTable::Files.table())
-        || FILES_TRIGGER_TABLES.iter().any(|(table, when)| {
-            writes_table(sql, table) && when.is_none_or(|literal| sql.contains(literal))
-        })
-        || FILES_CASCADE_TABLES
+fn writes_files(sql: &str, targets: &[super::replicated::WriteTarget<'_>]) -> bool {
+    let writes = |table: &str| targets.iter().any(|target| target.is(table));
+    writes(AppliedTable::Files.table())
+        || FILES_TRIGGER_TABLES
             .iter()
-            .any(|table| deletes_rows_of(sql, table))
+            .any(|(table, when)| writes(table) && when.is_none_or(|literal| sql.contains(literal)))
+        || FILES_CASCADE_TABLES.iter().any(|table| {
+            targets
+                .iter()
+                .any(|target| target.deletes && target.is(table))
+        })
 }
 
 /// Which write floors one replicated write raises: the classification of
@@ -618,9 +620,10 @@ pub(crate) struct WrittenTables {
 impl WrittenTables {
     /// One statement's floors.
     pub(crate) fn of(sql: &str) -> Self {
+        let targets = super::replicated::write_targets(sql);
         Self {
-            settings: writes_settings(sql),
-            files: writes_files(sql),
+            settings: writes_settings(sql, &targets),
+            files: writes_files(sql, &targets),
         }
     }
 
@@ -1900,6 +1903,14 @@ mod tests {
     }
 
     use super::*;
+
+    fn writes_settings(sql: &str) -> bool {
+        WrittenTables::of(sql).settings
+    }
+
+    fn writes_files(sql: &str) -> bool {
+        WrittenTables::of(sql).files
+    }
 
     #[tokio::test]
     async fn bounded_planning_view_keeps_capacity_distinct_on_both_lanes() {
