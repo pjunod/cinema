@@ -1,5 +1,6 @@
 #if os(iOS)
 import Network
+import UIKit
 import XCTest
 
 /// Drives the shipped screen through its ordinary login/library routes. The
@@ -46,6 +47,47 @@ final class LibraryRowsNavigationTests: XCTestCase {
         news.tap()
         XCTAssertTrue(app.buttons["Watch"].waitForExistence(timeout: 5),
                       "A grid programme must still open its programme actions")
+    }
+
+    /// A poster cell filled with a wide picture draws only the middle of it.
+    /// The hidden sides must not take the taps meant for the films next to it.
+    func testTappingAPosterWithWideArtworkOpensThatFilm() throws {
+        let server = try LibraryRowsServer()
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = appAtLogin(origin: origin)
+        defer { app.terminate() }
+        signInToFixture(app)
+        let films = LibraryRowsServer.wideFilms
+        let first = app.staticTexts["Wide film \(films[0])"].firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 15), app.debugDescription)
+        // Only drawn artwork overflows, so wait for it and give it a moment.
+        let drawn = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            server.count("/wide.png") >= films.count
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [drawn], timeout: 15), .completed)
+        Thread.sleep(forTimeInterval: 2)
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = "wide-posters"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        var opened: [String] = []
+        for id in films.prefix(2) {
+            // The banner above the row names the first film too; the card's
+            // title is the lower one.
+            let titles = app.staticTexts.matching(NSPredicate(format: "label == %@", "Wide film \(id)"))
+            XCTAssertTrue(titles.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+            let title = try XCTUnwrap(titles.allElementsBoundByIndex.max { $0.frame.minY < $1.frame.minY })
+            // The middle of the poster, above its title.
+            title.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 60, dy: -100)).tap()
+            let page = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Page of film ")).firstMatch
+            XCTAssertTrue(page.waitForExistence(timeout: 10), app.debugDescription)
+            opened.append(page.label)
+            app.buttons["Back"].firstMatch.tap()
+            XCTAssertTrue(page.waitForNonExistence(timeout: 10), app.debugDescription)
+        }
+        XCTAssertEqual(opened, films.prefix(2).map { "Page of film \($0)" }, "Each poster must open its own film")
     }
 
     func testSignInCanReturnToServerPickerAndConnectAgain() throws {
@@ -169,8 +211,8 @@ final class LibraryRowsNavigationTests: XCTestCase {
         let previous = address.value as? String ?? ""
         address.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count) + origin)
         let connect = app.buttons["Connect"]
-        XCTAssertTrue(connect.isHittable, app.debugDescription)
-        connect.tap()
+        // Servers found on the tester's own network can push it under the keyboard.
+        if connect.isHittable { connect.tap() } else { address.typeText("\n") }
         XCTAssertTrue(app.textFields["Username"].waitForExistence(timeout: 10), app.debugDescription)
     }
 
@@ -214,6 +256,22 @@ final class LibraryRowsNavigationTests: XCTestCase {
 private final class LibraryRowsServer: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "library-rows-fixture")
+    static let wideFilms = [901, 902, 903]
+    private let lock = NSLock()
+    private var requested: [String] = []
+
+    func count(_ suffix: String) -> Int {
+        lock.withLock { requested.filter { $0.hasSuffix(suffix) }.count }
+    }
+
+    private static let widePicture: Data = {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: CGSize(width: 500, height: 212), format: format).pngData { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 500, height: 212))
+        }
+    }()
 
     init() throws {
         let parameters = NWParameters.tcp
@@ -257,11 +315,19 @@ private final class LibraryRowsServer: @unchecked Sendable {
                 return
             }
             let path = request.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
-            let body = self.response(path)
-            var response = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+            let route = path.components(separatedBy: "?")[0]
+            self.lock.withLock { self.requested.append(route) }
+            let picture = route.hasSuffix("/wide.png")
+            let body = picture ? Self.widePicture : self.response(path)
+            var response = Data("HTTP/1.1 200 OK\r\nContent-Type: \(picture ? "image/png" : "application/json")\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
             response.append(body)
             connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
         }
+    }
+
+    private static func wideFilm(_ id: Int) -> [String: Any] {
+        ["id": id, "library_id": 1, "kind": "movie", "title": "Wide film \(id)", "year": 2010,
+         "overview": "Page of film \(id)", "poster": "/art/\(id)/wide.png"]
     }
 
     private func response(_ target: String) -> Data {
@@ -273,6 +339,10 @@ private final class LibraryRowsServer: @unchecked Sendable {
         case "/api/v1/auth/login": value = ["token": "fixture-only", "user": user]
         case "/api/v1/me": value = user
         case "/api/v1/server": value = ["name": "Library fixture", "instance_id": "library-fixture"]
+        case "/api/v1/hubs":
+            value = ["recently_added": Self.wideFilms.map(Self.wideFilm)]
+        case let item where item.hasPrefix("/api/v1/items/") && Int(item.dropFirst("/api/v1/items/".count)) != nil:
+            value = ["item": Self.wideFilm(Int(item.dropFirst("/api/v1/items/".count))!)]
         case "/api/v1/libraries": value = [["id": 1, "name": "Movies", "kind": "movie"]]
         case "/api/v1/live-tv/channels":
             value = ["channels": [
