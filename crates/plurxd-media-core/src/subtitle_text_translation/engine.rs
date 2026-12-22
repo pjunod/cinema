@@ -14,7 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
-const THREADS: usize = 2;
+/// The text engine's fixed pool; a viewer's admission reserves exactly this.
+pub(crate) const THREADS: usize = 2;
 const MAX_BATCH: usize = 8;
 const INPUT_TOKENS: usize = 256;
 const OUTPUT_TOKENS: usize = 512;

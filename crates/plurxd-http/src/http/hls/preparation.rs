@@ -46,6 +46,8 @@ pub(super) struct ActivePreparedSuccessor {
     pub(super) purpose: PreparationPurpose,
     pub(super) deferred_fel: bool,
     pub(super) verified_fel_upgrade: bool,
+    /// Staged by a processed upgrade, whose viewer is shown how it ends.
+    pub(super) processed_upgrade: bool,
     pub(super) owner_epoch: i64,
     // Issued only after local retained-output seal and successful prime.
     cached_recovery_owner: Option<CachedRecoveryOwner>,
@@ -457,6 +459,7 @@ pub(super) fn register_test_preparation(
         purpose,
         deferred_fel: false,
         verified_fel_upgrade: false,
+        processed_upgrade: false,
         owner_epoch: 1,
         cached_recovery_owner: None,
         cached_accepted_wait: None,
@@ -477,6 +480,19 @@ pub(super) fn mark_test_preparation_verified_fel(staged_incarnation_id: &str) {
         .get_mut(staged_incarnation_id)
     {
         active.verified_fel_upgrade = true;
+    }
+}
+
+/// Mark a registered test preparation as a processed upgrade's successor, the
+/// flag `stage_prepared_successor_with_delivery_as` sets for every upgrade.
+#[cfg(test)]
+pub(super) fn mark_test_preparation_processed_upgrade(staged_incarnation_id: &str) {
+    if let Some(active) = active_prepared_successors()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(staged_incarnation_id)
+    {
+        active.processed_upgrade = true;
     }
 }
 
@@ -576,6 +592,18 @@ pub(super) fn active_preparation(staged_incarnation_id: &str) -> Option<ActivePr
         .cloned()
 }
 
+/// Whether a processed upgrade's successor for `predecessor` is registered.
+pub(super) fn upgrade_successor_registered(predecessor: &str) -> bool {
+    active_prepared_successors()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .any(|active| {
+            active.processed_upgrade
+                && active.preparation.expected_predecessor_incarnation_id == predecessor
+        })
+}
+
 impl ActivePreparedSuccessor {
     /// The actor must independently complete Prime and activate this slot
     /// before it can announce the peer or accept a viewer commit.
@@ -638,6 +666,12 @@ pub(super) async fn settle_cancelled_preparation(
     reason: &'static str,
 ) {
     let _ = take_active_preparation(&active.preparation.incarnation_id);
+    if active.processed_upgrade {
+        super::processed_upgrade::report_withdrawn_successor(
+            &active.preparation.expected_predecessor_incarnation_id,
+            reason,
+        );
+    }
     crate::playback_control::record_preparation_cancelled(reason);
     active.cancelled.cancel();
     active.state.link_receipts.retire_staged(
@@ -1835,7 +1869,7 @@ async fn plan_preparation_with_candidate(
         return Ok((candidate, None));
     };
 
-    use plurx_core::playback::{DeviceProfile, Force, PlaybackMethod};
+    use plurx_core::playback::{DeviceProfile, Force};
     use plurx_core::transcode::OutputGrade;
 
     let quality_force = match selection.quality {
@@ -1947,7 +1981,7 @@ async fn plan_preparation_with_candidate(
     profile.retain_applicable_learned_limits(unix_ms());
     let node = super::super::stream::render_caps(state).await;
     let decision = plurx_core::playback::decide_forced(source, &profile, force, &node);
-    let copy = decision.method != PlaybackMethod::Transcode;
+    let copy = profile.admits_video_copy(source, &decision);
     let requested_height = match selection.quality {
         crate::playback_control::QualitySelection::Auto { height, .. } => height,
         crate::playback_control::QualitySelection::Original => source.height,
@@ -3783,6 +3817,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             verified_fel_upgrade: processing.is_some_and(|delivery| {
                 delivery.fel == Some(true) && delivery.dolby_vision_profile == Some(8)
             }),
+            processed_upgrade: processing.is_some(),
             owner_epoch: successor_owner_epoch,
             cached_recovery_owner: None,
             cached_accepted_wait: None,

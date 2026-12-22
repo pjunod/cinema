@@ -232,15 +232,9 @@ pub(super) async fn execute(
     .await
 }
 
-struct AdmissionExtension<'a>(&'a FragmentAdmission);
-
-impl Drop for AdmissionExtension<'_> {
-    fn drop(&mut self) {
-        self.0.release_extension();
-    }
-}
-
-async fn admit_renderer<'a>(context: &TitleContext<'a>) -> Result<AdmissionExtension<'a>, Error> {
+async fn admit_renderer(
+    context: &TitleContext<'_>,
+) -> Result<crate::fragment_admission::ExtensionGuard, Error> {
     // The title owns one CPU permit. A FEL capture can additionally run one
     // software frame worker per layer, then scores on one worker.
     let resources = TranscodeResourceEstimate {
@@ -253,7 +247,7 @@ async fn admit_renderer<'a>(context: &TitleContext<'a>) -> Result<AdmissionExten
         .extend_fragment_admission(context.admission, &resources, Some(1))
         .await
         .map_err(Error::Busy)?;
-    Ok(AdmissionExtension(context.admission))
+    Ok(context.admission.extension_guard())
 }
 
 async fn execute_owned(

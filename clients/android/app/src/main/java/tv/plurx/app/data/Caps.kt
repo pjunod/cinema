@@ -25,6 +25,8 @@ import tv.plurx.app.BuildConfig
 
 internal data class CapabilitySnapshot(
     val legacyQuery: Map<String, String>,
+    /** Probe evidence the server only logs; it rides every decision's query. */
+    val diagnostics: Map<String, String>,
     val document: DeviceCaps,
     val audioOutputRoute: AudioOutputRoute?,
 )
@@ -62,6 +64,9 @@ object Caps {
         // Claiming it lets Live TV copy the broadcast instead of encoding it;
         // [videoCodecCaps] keeps the claim to hardware components.
         "video/mpeg2" to "mpeg2video",
+        // MPEG-4 Part 2. Claimed from a hardware component only, and only for
+        // the packagings Media3 reads it from ([PACKAGED_VIDEO]).
+        "video/mp4v-es" to "mpeg4",
     )
     private val VIDEO_PROBE_SIZES = listOf(
         3840 to 2160,
@@ -98,7 +103,7 @@ object Caps {
         if (videoLimits.none { it.codec == "h264" }) {
             videoLimits += VideoDecoderLimit("h264", 1080)
         }
-        val video = videoCodecCaps(videoLimits)
+        val video = videoCodecCaps(claimableDecoderLimits(videoLimits, Session.capabilityFeatures))
 
         val encodings = sinkEncodings(context)
         val sinkFacts = liveSinkFacts(context)
@@ -111,7 +116,7 @@ object Caps {
         // Media3 applies at playback time, which made capable Google TV boxes
         // under-report Dolby Vision and receive an SDR transcode instead.
         val dolbyVisionDecoderProbe = decoderDolbyVisionProbe()
-        val rawDolbyVisionProfiles = dolbyVisionDecoderProbe.profiles
+        val rawDolbyVisionProfiles = dolbyVisionDecoderProbe.flatMap { it.levels.keys }.distinct()
         val dolbyVisionProfiles = dolbyVisionProfiles(rawDolbyVisionProfiles)
         val dolbyVision = dolbyVisionCaps(
             profiles = dolbyVisionProfiles,
@@ -120,11 +125,15 @@ object Caps {
         val diagnostics = capabilityDiagnostics(
             version = "${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})",
             hdrTypes = hdrTypes,
-            decoderNames = dolbyVisionDecoderProbe.names,
-            rawProfiles = rawDolbyVisionProfiles,
+            decoders = dolbyVisionDecoderProbe,
             claimedProfiles = dolbyVisionProfiles,
         )
 
+        val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            socName(Build.SOC_MANUFACTURER, Build.SOC_MODEL)
+        } else {
+            ""
+        }
         val result = video.queryParams() + mapOf(
             "client" to "android",
             "device" to Build.MODEL,
@@ -136,14 +145,16 @@ object Caps {
         ) + legacyPresentationClaims(video, hdrTypes) + dolbyVision + diagnostics
         Log.i(
             LOG_TAG,
-            "model=${Build.MODEL} hdrTypes=${hdrTypes.sorted()} " +
+            "model=${Build.MODEL} soc=$soc hdrTypes=${hdrTypes.sorted()} " +
                 "audioSinks=${audioSinks.joinToString { "${it.codec}:${it.max_channels}${if (it.passthrough) "p" else ""}" }} " +
-                "dvDecoders=${dolbyVisionDecoderProbe.names} " +
+                "dvDecoders=${dolbyVisionDecoderProbe.map { it.name }} " +
+                "dvLevels=${diagnostics["dvlevels"]} " +
                 "rawDvProfiles=${rawDolbyVisionProfiles.sorted()} " +
                 "claimedDvProfiles=$dolbyVisionProfiles caps=$result",
         )
         return CapabilitySnapshot(
             legacyQuery = result,
+            diagnostics = diagnostics,
             audioOutputRoute = audioOutputRoute(context),
             document = capsDocument(
                 video = video,
@@ -156,6 +167,7 @@ object Caps {
                     kind = "android",
                     build = BuildConfig.VERSION_CODE.toString().take(48),
                     ua = Build.MODEL.take(160),
+                    soc = soc,
                 ),
                 audioSinks = audioSinks,
                 hlsHevcSampleEntries = hlsHevcSampleEntries(context, video),
@@ -384,8 +396,6 @@ object Caps {
                                 (profileVideo?.areSizeAndRateSupported(width, height, cadence) ?: (profile == null)) &&
                                 admits(width, height, cadence)
                         }.getOrDefault(false)
-                        val primary = sizes.firstOrNull { supports(it, 30.0) } ?: return@levelLoop
-                        val constrainedAvc = profile == "constrainedbaseline" || profile == "constrainedhigh"
                         // Unlike a successful query at one cadence, the platform
                         // ranges supply an advertised maximum for this rectangle.
                         // Intersect the component and profile-level envelopes, lower
@@ -398,65 +408,81 @@ object Caps {
                                         video.getSupportedFrameRatesFor(size.first, size.second).upper,
                                         profileVideo.getSupportedFrameRatesFor(size.first, size.second).upper,
                                     )) { rate -> admits(size.first, size.second, rate) }
-                                    measuredDecoderFrameRate(upper, constrainedAvc) { cadence ->
+                                    measuredDecoderFrameRate(upper) { cadence ->
                                         supports(size, cadence)
                                     }
                                 }.getOrNull()
                             } else { null }
-                        fun limitFor(size: Pair<Int, Int>, rate: DecoderFrameRate?): VideoDecoderLimit =
+                        fun limitFor(size: Pair<Int, Int>, rate: DecoderFrameRate?, faster: Boolean): VideoDecoderLimit =
                             VideoDecoderLimit(
                                 codec = codec, maxHeight = size.second, hardwareAccelerated = hardware,
                                 profiles = profile?.let(::listOf).orEmpty(),
                                 maxWidth = widestAdmittedWidth(video, profileVideo, size,
                                     rate?.let { it.numerator.toDouble() / it.denominator } ?: 30.0, admits),
                                 maxFrameRate = rate,
+                                fasterRaster = faster,
                             )
                         // The width is measured for every level, mapped profile or
                         // not, rate or not: it bounds the rectangle this decoder
                         // admits (a 1920x1080 Constrained High level must not admit
                         // a 2592x1080 scope rung). Only the rate depends on a
                         // mapped profile.
-                        val primaryRate = measuredRate(primary)
-                        add(limitFor(primary, primaryRate))
-                        if (constrainedAvc) {
-                            // Coded size and cadence trade off inside a profile level.
-                            // Keep the widest verified raster for each common fast rate
-                            // when the primary rectangle cannot carry that rate.
-                            val primaryCadence = primaryRate?.let { it.numerator.toDouble() / it.denominator }
-                                ?: 30.0
-                            fasterConstrainedAvcSizes(sizes, primary, primaryCadence, ::supports)
-                                .forEach { size ->
-                                    measuredRate(size)?.let { rate ->
-                                        if (rate.numerator.toDouble() / rate.denominator > primaryCadence) {
-                                            add(limitFor(size, rate))
-                                        }
-                                    }
-                                }
+                        decoderLevelRectangles(sizes, ::supports, ::measuredRate).forEachIndexed { index, (size, rate) ->
+                            add(limitFor(size, rate, faster = index > 0))
                         }
                     }
                 }
             }
         }
 
+    /**
+     * The rectangles one decoder profile level claims: the largest that plays
+     * at 30 with its measured rate, then each smaller one that carries a
+     * common fast cadence the largest cannot.
+     *
+     * Coded size and cadence trade off inside a decoder, whatever the codec
+     * or profile: a component that vouches for 2160p30 and 1080p60 has its
+     * largest rectangle at 30, and a claim of that rectangle alone sends
+     * 1080p60 to a transcode. This takes no profile on purpose; the extra
+     * rectangles were once written for constrained AVC only. A level with no
+     * measured rate (an unmapped profile) claims one rectangle that admits
+     * any rate.
+     */
+    internal fun decoderLevelRectangles(
+        sizes: List<Pair<Int, Int>>,
+        supports: (Pair<Int, Int>, Double) -> Boolean,
+        measuredRate: (Pair<Int, Int>) -> DecoderFrameRate?,
+    ): List<Pair<Pair<Int, Int>, DecoderFrameRate?>> {
+        fun cadence(rate: DecoderFrameRate) = rate.numerator.toDouble() / rate.denominator
+        val primary = sizes.firstOrNull { supports(it, 30.0) } ?: return emptyList()
+        val primaryRate = measuredRate(primary) ?: return listOf(primary to null)
+        return listOf(primary to primaryRate) +
+            fasterConstrainedAvcSizes(sizes, primary, cadence(primaryRate), supports).mapNotNull { size ->
+                measuredRate(size)?.takeIf { cadence(it) > cadence(primaryRate) }?.let { size to it }
+            }
+    }
+
     internal fun measuredDecoderFrameRate(
         upper: Double,
-        retainStandardCadences: Boolean,
         supports: (Double) -> Boolean,
     ): DecoderFrameRate? {
         if (!upper.isFinite() || upper <= 0.0 || upper > 1000.0) return null
         val floor = DecoderFrameRate(kotlin.math.floor(upper * 1000.0).toInt(), 1000)
-        val standard = if (retainStandardCadences) {
-            // Rounding 60000/1001 to thousandths understates a decoder
-            // whose exact limit is the broadcast cadence.
+        // Rounding 60000/1001 to thousandths understates a decoder whose
+        // exact limit is the broadcast cadence, for any codec or profile.
+        val standard =
             listOf(DecoderFrameRate(60_000, 1001), DecoderFrameRate(30_000, 1001), DecoderFrameRate(24_000, 1001))
-        } else {
-            emptyList()
-        }
         return (standard + floor)
             .filter { it.numerator > 0 && supports(it.numerator.toDouble() / it.denominator) }
             .maxByOrNull { it.numerator.toDouble() / it.denominator }
     }
 
+    /**
+     * The smaller probe sizes worth a decoder entry of their own: for each
+     * common fast cadence the primary rectangle cannot carry, the largest
+     * smaller size that carries it. It serves every codec and profile; the
+     * name is from its first use and is an anchor in `tests/client-fixes.toml`.
+     */
     internal fun fasterConstrainedAvcSizes(
         sizes: List<Pair<Int, Int>>,
         primary: Pair<Int, Int>,
@@ -578,12 +604,6 @@ object Caps {
         )
     }
 
-    private data class DolbyVisionDecoderProbe(
-        val names: List<String>,
-        val profiles: List<Int>,
-    )
-
-    /** Non-secure, non-tunneled Dolby Vision decoders Media3 can actually select. */
     // The app uses Media3 HlsMediaSource with its fragmented-MP4 extractor.
     // Ask that same decoder selector about every advertised HEVC rectangle and
     // profile; a platform registry entry alone cannot admit this transport.
@@ -617,20 +637,32 @@ object Caps {
         emptyList()
     }
 
-    private fun decoderDolbyVisionProbe(): DolbyVisionDecoderProbe = try {
-        val decoders = MediaCodecUtil.getDecoderInfos(
-            DOLBY_VISION_MIME,
-            /* secure = */ false,
-            /* tunneling = */ false,
-        )
-        DolbyVisionDecoderProbe(
-            names = decoders.map { it.name }.distinct(),
-            profiles = decoders.flatMap { decoder ->
-                decoder.profileLevels.map { it.profile }
-            }.distinct(),
+    /**
+     * Non-secure Dolby Vision decoders Media3 can select without tunnelling,
+     * each with its own profiles, levels and tunnelling support.
+     *
+     * The untunnelled list is the one a claim may rest on. Media3 tunnels a
+     * format only when a tunnelling decoder also admits it, and otherwise
+     * plays it on one of these, so a profile listed here plays either way.
+     * `tunneling` on a row is that decoder's own feature flag, reported so a
+     * device whose Dolby Vision decoder cannot tunnel is visible as such.
+     */
+    private fun decoderDolbyVisionProbe(): List<DolbyVisionDecoderFacts> = try {
+        dolbyVisionDecoderFacts(
+            MediaCodecUtil.getDecoderInfos(
+                DOLBY_VISION_MIME,
+                /* secure = */ false,
+                /* tunneling = */ false,
+            ).map { decoder ->
+                DolbyVisionDecoderRow(
+                    name = decoder.name,
+                    profileLevels = decoder.profileLevels.map { it.profile to it.level },
+                    tunneling = decoder.tunneling,
+                )
+            },
         )
     } catch (_: Exception) {
-        DolbyVisionDecoderProbe(emptyList(), emptyList())
+        emptyList()
     }
 
     /**

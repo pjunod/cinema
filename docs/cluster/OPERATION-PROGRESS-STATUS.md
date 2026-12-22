@@ -17,7 +17,7 @@ Companion to [the implementation plan](OPERATION-PROGRESS-IMPLEMENTATION.md). Th
 
 Persistent work uses agent-owned clones. One accidental tooling write to the operator checkout was reversed with explicit approval and an exact captured patch; the affected file has no remaining diff. Subsequent editing is confined to explicit owned paths. The initial integration base was `c7d78b119b88fa6523824fdde5e84bc21e088a3d`; the live PR records the current integrated main. The Hermes `plurx-formal` board records live task ownership and comments.
 
-The source map is [WAIT-MAP.md](../../verification/operation-progress/WAIT-MAP.md). No concrete application lock cycle was established in the inspected path; the model will exercise a deliberate cycle as a coverage control. Filesystem return and unknown lower-layer dependencies remain explicit premises. Lease expiry revokes authority but still drains renewal; it is not itself a cleanup deadline.
+The source map is [WAIT-MAP.md](../../formal/operation-progress/WAIT-MAP.md). No concrete application lock cycle was established in the inspected path; the model will exercise a deliberate cycle as a coverage control. Filesystem return and unknown lower-layer dependencies remain explicit premises. Lease expiry revokes authority but still drains renewal; it is not itself a cleanup deadline.
 
 ## Evidence and remaining acceptance
 
@@ -39,7 +39,7 @@ Fresh non-author Fable 5.1 (`claude-fable-5-1`), Hermes task `t_09b0b514`, appro
 
 | Comment | Disposition |
 |---|---|
-| C1 · dependency drift | Retain whole-file lockfile pin; document deliberate mapping review on dependency changes. Superseded 2026-11-15: the lockfile row pins Tokio's own `[[package]]` entry ([item pins](../../verification/durable-jobs/README.md#source-pins-cover-the-anchored-item)). |
+| C1 · dependency drift | Retain whole-file lockfile pin; document deliberate mapping review on dependency changes. Superseded 2026-11-15: the lockfile row pins Tokio's own `[[package]]` entry ([item pins](../../formal/durable-jobs/README.md#source-pins-cover-the-anchored-item)). |
 | C2 · temporal translator | Confirmed by both completed positive configurations; no syntax rewrite needed. |
 | C3 · local revocation abstraction | Disclose omitted late-commit timing; local revocation is not a durable backend check. |
 | C4 · effort compile-only | Explicitly name the existing pilot behavior change below. |

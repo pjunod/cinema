@@ -415,6 +415,16 @@ overrides (`compatible_hdr_base`, `force`) leave their own note instead of a
 mismatch. `plan_notes` is omitted entirely when the client and the server
 agreed, which is what it should be on every create once the fleet has moved.
 
+`POST /decision` accepts the same `overrides.compatible_hdr_base` as a viewer's
+per-title choice: the HDR10 base instead of Dolby Vision, for example to see a
+hybrid's own HDR10+. The decision then answers `delivered_dynamic_range: hdr10`
+for the copy or direct play it would otherwise have kept as Dolby Vision. A
+direct-play client reads the file without its Dolby Vision metadata. A remux
+client creates the session with the decision's `preserve_dolby_vision: false`,
+so create needs no override of its own. A title without an HDR10-compatible
+base, or a remux on a node that cannot strip Dolby Vision, keeps the plan and
+says why in `reasons` ([API.md](API.md) §7).
+
 `GET /api/v1/system` (admin) carries the fleet view under `plan_derivation`:
 
 | Counter | Reads as |
@@ -1576,8 +1586,10 @@ perf report are the same events server-side.
   and copy), the response reports `media_origin_ms`; clients that understand
   it calculate `media origin + player-local time` as the true position. That
   distinction is load-bearing for copied video: a request between keyframes
-  begins at the preceding keyframe after FFmpeg normalizes its timestamp to
-  zero. Apple seeks a newly attached growing item forward by that origin delta,
+  begins at a keyframe after FFmpeg normalizes its timestamp to zero, the
+  preceding one on most containers and the next one where an MPEG-TS seek lands
+  mid-GOP. The origin is on the source timeline (the container clock less its
+  format start), measured by running the copy's own input seek. Apple seeks a newly attached growing item forward by that origin delta,
   so a stall recovery resumes at the requested film position instead of
   replaying the preceding GOP. The progressive remux exposes the same value in
   `X-Plurx-Media-Origin-Ms`; direct play needs no offset because `currentTime`

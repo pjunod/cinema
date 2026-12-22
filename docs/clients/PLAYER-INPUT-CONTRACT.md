@@ -633,6 +633,16 @@ scrub → menu → info precedence), and the chrome does not hide beside it. The
 reason for the split: a sheet hides the transport, so nothing else can take
 the input, while a docked panel leaves the transport usable and must not
 steal its keys. The Live TV panel follows the same rule.
+
+On the web a page can be longer than its panel, so inside the panel
+`menu_focus` also reads it. Left and Right step through every control, the
+tabs included. Up and Down treat the tab row as one stop: Down moves from it
+into the page, takes the next control once it is at most a line away, and
+scrolls while there is page left before it; Up is the reverse. Page Up, Page
+Down, Home and End scroll the page and leave focus where it is. They are not
+contract inputs: like Home and End on the timeline, the web adapter answers
+them itself. The panel scrolls its own page because its header sits beside the
+scroller, where the browser's default would scroll the page behind the player.
 On televisions each group is one focus stop, every row stays reachable to
 VoiceOver and TalkBack, and pages never scroll (design §3). Phone rows stack; wider displays keep
 source and player measurements beside each other.
@@ -771,6 +781,7 @@ Session kinds: **D** Direct play: the file is sent as stored. **R** Direct strea
 | `Frame rate` | – | – | – | ✓ | text | grid | web | Picture | D R T C L |  |
 | `Player state` | ✓ | ✓ | ✓ | ✓ | text | grid | all | Overview | all | One vocabulary: Playing · Paused · Buffering · Ended · Failed. |
 | `Waiting reason` | – | – | – | ✓ | text | notes | apple | Diagnostics / Player | all |  |
+| `Caption placement` | – | – | ✓ | ✓ | text | notes | apple | Diagnostics / Player | D R T C | Where generated captions are placed: Detector (the luma bar detector alone), Level 5 confirmed (a Dolby Vision Level 5 active-area timeline the picture has confirmed moves them ahead of the detector) or Level 5 distrusted (the picture contradicted the timeline, dropped for the title), with the reason and the server's count of malformed Level 5 pictures as a note. No row while no generated captions show. docs/clients/DV-LEVEL5-CAPTION-HINT.md §6.5. |
 | `Decoder` | – | – | – | ✓ | text | grid | web · android | Diagnostics / Player | all | Android reports decoder identity; web reports nullable MediaCapabilities predictions with provenance. Browser predictions do not identify active hardware or software decoding. |
 | `Buffering interruptions` | – | ✓ | ✓ | ✓ | text | grid | all | Playback health | D R T C L | Repeats on: overview. Player-side count of buffering interruptions this session, intentional pauses excluded; the total is the reading. The web adds, as a note, how many were supply, decode or presentation waits ("1 supply · 1 decode"); Apple and Android draw the total only. For Live TV only Apple counts them; the web and Android Live TV players list them under Data availability. |
 | `Subtitles` | – | ✓ | ✓ | ✓ | text | grid | all | Audio and subtitles | all | Repeats on: overview. Track name; the delivery clause (native · burned · overlay) is a note under the same label. |

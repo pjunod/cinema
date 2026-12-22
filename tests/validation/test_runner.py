@@ -95,7 +95,7 @@ class CatalogCase(unittest.TestCase):
         self.assertIsNotNone(pattern.match("web/player/app.js"))
         self.assertIsNone(pattern.match("web/player/app.css"))
 
-    def test_glob_compilation_reuses_patterns_with_bounded_capacity(self):
+    def test_glob_compilation_reuses_patterns(self):
         glob_regex.cache_clear()
         self.addCleanup(glob_regex.cache_clear)
         pattern = glob_regex("web/**/{app,player}.js")
@@ -107,14 +107,25 @@ class CatalogCase(unittest.TestCase):
             self.assertIsNone(pattern.match(path))
         self.assertIsNone(glob_regex("web/*.js").match("web/nested/app.js"))
 
-        # Unique inputs evict the oldest key rather than retaining unbounded
-        # caller input; querying that key must compile it again.
-        for index in range(1024):
-            glob_regex(f"cache-capacity/{index}.rs")
-        info = glob_regex.cache_info()
-        self.assertEqual((info.maxsize, info.currsize), (1024, 1024))
-        glob_regex("web/**/{app,player}.js")
-        self.assertEqual(glob_regex.cache_info().misses, info.misses + 1)
+    def test_a_scan_of_the_whole_catalog_compiles_each_pattern_once(self):
+        """The cache held 1,024 patterns; the catalog grew to 1,412.
+
+        A scan of a catalog larger than the cache evicts each pattern before
+        its next use, so lint recompiled them for every tracked file and
+        paperwork took three minutes instead of one. The second catalog keeps
+        this about any size the live one reaches.
+        """
+        live = {pattern for point in load_catalog(ROOT / "validation/points.toml").points
+                for pattern in point.paths}
+        for patterns in (sorted(live), [f"grown/{index}/*.rs" for index in range(4 * len(live))]):
+            with self.subTest(patterns=len(patterns)):
+                glob_regex.cache_clear()
+                self.addCleanup(glob_regex.cache_clear)
+                for _file in range(2):
+                    for pattern in patterns:
+                        glob_regex(pattern)
+                info = glob_regex.cache_info()
+                self.assertEqual((info.misses, info.hits), (len(patterns), len(patterns)))
 
     def test_cluster_auth_budget_covers_a_cold_serial_run(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
@@ -380,12 +391,9 @@ class CatalogCase(unittest.TestCase):
         operations = scope_for_paths(
             catalog, ("scripts/ship", "tests/operations/test_contracts.py")
         )
-        # Scripts feed packaging and selection behavior the cargo suite pins,
-        # so the Rust lane stays on — but no client or container surface does.
-        self.assertTrue(operations["rust"])
-        self.assertFalse(
-            any(value for key, value in operations.items() if key != "rust")
-        )
+        # Cargo neither reads nor runs these, so no surface turns on — not even
+        # the Rust lane (see test_helper_script_diffs_skip_the_cargo_lane).
+        self.assertFalse(any(operations.values()))
 
         android = scope_for_paths(
             catalog,
@@ -481,7 +489,7 @@ class CatalogCase(unittest.TestCase):
         self.assertTrue(test_count_guard["cluster_auth"])
 
         for store_shard_path in (
-            "Dockerfile.store-shard",
+            "docker/Dockerfile.store-shard",
             "validation/store_shard.py",
             "tests/validation/test_store_shard.py",
         ):
@@ -646,7 +654,6 @@ class CatalogCase(unittest.TestCase):
                 "AGENTS.md",
                 "scripts/paperwork",
                 "scripts/ci-failures",
-                "swarm/builder.txt",
                 "docs/ci/PAPERWORK.md",
                 "tests/operations/doc-size-allowlist.txt",
             ),
@@ -658,9 +665,116 @@ class CatalogCase(unittest.TestCase):
         for routing in ("Makefile", ".forgejo/workflows/main-fast-lane.yml"):
             with self.subTest(path=routing):
                 self.assertTrue(scope_for_paths(catalog, ("scripts/paperwork", routing))["rust"])
-        # The Python suites are not exempt: some guard cargo lanes themselves.
-        self.assertTrue(needs_rust_gate(("tests/operations/test_docs_index.py",)))
+        # The scripts the cargo jobs execute are not exempt.
         self.assertTrue(needs_rust_gate(("scripts/ci-require-disk",)))
+
+    def test_helper_script_diffs_skip_the_cargo_lane(self):
+        # A diff confined to operator scripts, deploy files and their operations
+        # tests compiles nothing; #2744 spent 25 minutes of clippy on two files.
+        self.assertFalse(needs_rust_gate((
+            "scripts/plurxd-variant",
+            "deploy/pi-setup",
+            "tests/operations/test_plurxd_variant.py",
+            "tests/operations/test_docs_index.py",
+        )))
+        # Files Rust reads keep the lane, found by the Rust unit selector's scanner.
+        read, tooling = ci_scope.rust_inputs()
+        self.assertIn("scripts/mkpgs", read)
+        self.assertIn("scripts/ffmpeg-support-matrix.json", read)
+        for path in sorted(
+            item for item in read
+            if matches(item, ci_scope.HELPER_TREES) and (ROOT / item).is_file()
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(needs_rust_gate((path,)))
+        # So do the cargo jobs' own scripts, and anything outside the helper trees.
+        for path in (
+            "scripts/ci-cargo-cache-prepare",  # unit selector harness
+            "scripts/ci-require-disk",
+            *ci_scope.RUST_GATE_ONLY_TOOLING,
+            "crates/plurxd/src/main.rs",
+            "validation/runner.py",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(needs_rust_gate(("scripts/plurxd-variant", path)))
+        # A helper path gone from HEAD (deleted, or a rename's old side, which
+        # changed_paths reports with --no-renames) may still be named by Rust.
+        self.assertTrue(needs_rust_gate(("scripts/no-longer-here",)))
+        # Fail open: an unreadable tree exempts nothing.
+        with mock.patch.object(ci_scope, "rust_inputs", return_value=None):
+            self.assertTrue(needs_rust_gate(("scripts/plurxd-variant",)))
+
+    def test_rust_gate_tooling_names_every_script_the_cargo_jobs_run(self):
+        import re
+
+        mention = re.compile(r"\b((?:scripts|deploy|tests/operations)/[A-Za-z0-9_.\-/]*[A-Za-z0-9_])")
+        make_call = re.compile(r"\bmake\s+(?:-[A-Za-z]+\s+)*([a-z][a-z0-9-]+)|\$\(MAKE\)\s+([a-z][a-z0-9-]+)")
+        module_call = re.compile(r"python3?\s+(?:-[A-Za-z]+\s+)*-m\s+(validation\.[A-Za-z0-9_.]+)")
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        # Named by a rust-gated job or its helpers without being executed there.
+        mentioned_not_run = {
+            # A comment in .github/actions/ffmpeg names the test that pins it.
+            "tests/operations/test_contracts.py",
+            # Byte-string fixtures and comments in validation.workspace_rust_continuation.
+            "scripts/check-formal",
+            "scripts/ci-structure-check",
+        }
+        found: dict[str, str] = {}
+        targets: set[str] = set()
+        modules: set[str] = set()
+
+        def walk_text(text: str, source: str) -> None:
+            for name in mention.findall(text):
+                if (ROOT / name).is_file():
+                    found.setdefault(name, source)
+            for plain, nested in make_call.findall(text):
+                walk_target(plain or nested)
+            for module in module_call.findall(text):
+                path = ROOT / (module.replace(".", "/") + ".py")
+                if module not in modules and path.is_file():
+                    modules.add(module)
+                    walk_text(path.read_text(encoding="utf-8"), module)
+
+        def walk_target(name: str) -> None:
+            if name in targets:
+                return
+            targets.add(name)
+            # A target can have several `name:` lines (a wrapper, then the rule).
+            for rule in re.finditer(rf"^{re.escape(name)}:(?!=)([^\n]*)\n((?:\t[^\n]*\n)*)", makefile, re.M):
+                for dependency in rule.group(1).split("#")[0].split():
+                    if re.fullmatch(r"[a-z][a-z0-9-]+", dependency):
+                        walk_target(dependency)
+                walk_text(rule.group(2), f"make {name}")
+            for wrapper in re.findall(rf"^{re.escape(name)}:\s*(?:override\s+)?[A-Z_]+\s*[:+?]?=([^\n]*)", makefile, re.M):
+                walk_text(wrapper, f"make {name}")
+
+        for workflow in ("main-fast-lane.yml", "ci.yml", "effort-ci.yml"):
+            body = (ROOT / ".forgejo/workflows" / workflow).read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
+            for job in re.split(r"\n(?=  [A-Za-z0-9_-]+:\n)", body):
+                if "outputs.rust == 'true'" not in job.split("steps:", 1)[0]:
+                    continue
+                walk_text(job, workflow)
+                for action in re.findall(r"uses:\s*\./(\.github/actions/[A-Za-z0-9_-]+)", job):
+                    for path in sorted((ROOT / action).glob("*")):
+                        walk_text(path.read_text(encoding="utf-8", errors="replace"), action)
+
+        self.assertIn("fast-rust-gate", targets)
+        self.assertIn("scripts/ci-require-disk", found)
+        missing = sorted(
+            f"{path} (named by {source})"
+            for path, source in found.items()
+            if ci_scope._helper_path_skips_rust(path)
+            and not matches(path, ci_scope.RUST_EXEMPT_PATHS)
+            and path not in mentioned_not_run
+        )
+        self.assertEqual(
+            missing, [],
+            "add these to the unit selector's harness (validation/rust-unit-inputs.toml) "
+            "or, if only the Clippy gate runs them, RUST_GATE_ONLY_TOOLING in validation/ci_scope.py",
+        )
+        for path in mentioned_not_run:
+            with self.subTest(stale_note=path):
+                self.assertIn(path, found, "drop this note: nothing names it any more")
 
     def test_qualification_and_release_events_fail_open_into_the_full_fan_out(self):
         for event in ("effort_qualification", "merge_group", "push"):
@@ -712,6 +826,20 @@ class CatalogCase(unittest.TestCase):
         self.assertTrue(is_docs_only((".github/PULL_REQUEST_TEMPLATE.md",)))
         self.assertFalse(is_docs_only(("clients/apple/Sources/Notes.md",)))
         self.assertFalse(is_docs_only(("crates/plurx-core/README.md",)))
+
+    def test_ci_scope_treats_brand_build_inputs_as_shipped_source(self):
+        # docs/brand holds prose beside inputs the clients ship; only the prose
+        # may take the documentation lane.
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        for path, lane in (("docs/brand/tokens.css", "web_layout"),
+                           ("docs/brand/export/icon-512.png", "release_build")):
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file())
+                scope = scope_for_paths(catalog, (path,))
+                self.assertFalse(scope["docs_only"])
+                self.assertTrue(scope["rust"])
+                self.assertTrue(scope[lane])
+        self.assertTrue(is_docs_only(("docs/brand/BRAND.md",)))
 
     def test_ci_scope_does_not_treat_selector_changes_as_documentation(self):
         catalog = load_catalog(ROOT / "validation/points.toml")

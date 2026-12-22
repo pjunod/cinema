@@ -220,6 +220,60 @@ class CompareTests(unittest.TestCase):
         for evidence in ({"verdict": "equivalent"}, {"output": PASS["output"]}):
             self.assertFalse(hm.compare(base, cand, evidence)["gain_established"])
 
+    def test_input_by_untimed_capture_is_opt_in_labelled_and_bound(self):
+        base, cand = self.arms()
+        builds = {"baseline": "b1" * 32, "candidate": "c1" * 32}
+        for arm, runs in (("baseline", base), ("candidate", cand)):
+            for r in runs:
+                r["build_sha256"] = builds[arm]
+                for s in r["streams"]:
+                    del s["input_sha256"]
+        capture = {"builds": builds,
+                   "determinism": {"encoder": "hevc_nvenc", "encodes": 6, "distinct_bitstreams": 1}}
+        # The strict default still refuses timed runs without input digests.
+        strict = hm.compare(base, cand, PASS)
+        self.assertFalse(strict["gain_established"])
+        self.assertEqual(strict["equivalence"], "missing or failed")
+        report = hm.compare(base, cand, PASS, input_capture=capture)
+        self.assertTrue(report["gain_established"])
+        self.assertEqual(report["equivalence"], hm.INPUT_BY_CAPTURE)
+        self.assertIn(hm.INPUT_BY_CAPTURE_RULE, report["gain_rule"])
+        refusals = []
+        for path, value in ((("builds", "candidate"), "dd" * 32), (("builds", "baseline"), None),
+                            (("determinism", "encoder"), "hevc_vaapi"), (("determinism", "encodes"), 1),
+                            (("determinism", "distinct_bitstreams"), 2),
+                            (("determinism", "distinct_bitstreams"), 0),
+                            (("determinism", "distinct_bitstreams"), True),
+                            (("determinism", "distinct_bitstreams"), 1.0),
+                            (("determinism", "encodes"), True)):
+            bad = copy.deepcopy(capture)
+            bad[path[0]][path[1]] = value
+            refusals.append(bad)
+        refusals += [{"builds": builds}, {"determinism": capture["determinism"]}, "x",
+                     {"builds": "x", "determinism": capture["determinism"]},
+                     {"builds": builds, "determinism": ["x"]}]
+        for bad in refusals:
+            self.assertFalse(hm.compare(base, cand, PASS, input_capture=bad)["gain_established"], bad)
+        # The input report must still be exact, and every timed output bound.
+        bad = copy.deepcopy(PASS)
+        bad["input"]["per_frame"][0]["candidate_sha256"] = "aa" * 32
+        self.assertFalse(hm.compare(base, cand, bad, input_capture=capture)["gain_established"])
+        bad_cand = copy.deepcopy(cand)
+        bad_cand[0]["streams"][0]["output_sha256"].reverse()
+        self.assertFalse(hm.compare(base, bad_cand, PASS, input_capture=capture)["gain_established"])
+        # The mode excuses missing input digests, never contradicting ones.
+        bad_cand = copy.deepcopy(cand)
+        bad_cand[2]["streams"][0]["input_sha256"] = ["ee" * 32] * 6
+        self.assertFalse(hm.compare(base, bad_cand, PASS, input_capture=capture)["gain_established"])
+        bad_cand[2]["streams"][0]["input_sha256"] = [f["baseline_sha256"] for f in PASS["input"]["per_frame"]]
+        self.assertTrue(hm.compare(base, bad_cand, PASS, input_capture=capture)["gain_established"])
+        bad_cand = copy.deepcopy(cand)
+        del bad_cand[1]["build_sha256"]
+        self.assertFalse(hm.compare(base, bad_cand, PASS, input_capture=capture)["gain_established"])
+        bad_cand[1]["build_sha256"] = "not-a-hash"
+        with self.assertRaisesRegex(hm.RunError, "build_sha256"):
+            hm.compare(base, bad_cand, PASS, input_capture=capture)
+
     def test_refuse_duplicate_runs_partial_frames_and_mismatched_load(self):
         base, cand = self.arms()
         with self.assertRaisesRegex(hm.RunError, "duplicate"):

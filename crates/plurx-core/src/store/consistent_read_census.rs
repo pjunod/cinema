@@ -82,7 +82,9 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Subtitle scheduling indexes check both committed index statements.
     // The waiter consumer index checks its committed statement.
     // Authored HDR10+ (E-A5CB6B03B7) checks its shape and marker: two more.
-    ("hiqlite.rs", 118),
+    // The DV active-area table checks its committed shape: one more.
+    // Fresh index files (E-D92D1C5E0C) check their shape and marker: two more.
+    ("hiqlite.rs", 121),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -116,7 +118,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // cursors, and the scan a session pins: three more.
     // DV packet sample (E-5738724726): that walk's cursor page, one more.
     // Authored HDR10+ (E-A5CB6B03B7): the check's candidate page: one more.
-    ("hiqlite_media.rs", 81),
+    // Fresh index files (E-D92D1C5E0C): discovery's committed fresh list: one more.
+    ("hiqlite_media.rs", 82),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
@@ -596,6 +599,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("fragment_publication_installed", STARTUP),
     ("hdr10plus_generated_shape", STARTUP),
     ("hdr10plus_authored_shape", STARTUP),
+    ("fragment_index_fresh_shape", STARTUP),
     ("dispatch_turns_installed", STARTUP),
     ("committed_schema_version_unchecked", STARTUP),
     ("custody_migration_settled", STARTUP),
@@ -609,6 +613,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("has_waiter_consumer_index", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
+    ("dv_active_area_schema", STARTUP),
     ("dv_m7_attempt_schema", STARTUP),
     ("dv_m7_outcome_schema", STARTUP),
     ("dv_m7_supersession_schema", STARTUP),

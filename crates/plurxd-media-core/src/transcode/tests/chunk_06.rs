@@ -2710,8 +2710,9 @@
             .arg(media.join("segment%05d.ts"))
             .arg(media.join("index.m3u8"))
             .stdout(std::process::Stdio::null())
-            .process_group(0)
             .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
         let child = command.spawn().expect("actual realtime media publisher");
         let publisher_pid = child.id().expect("live publisher pid");
         let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));

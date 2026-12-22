@@ -69,6 +69,7 @@ player obeys, subtitles and overlays, layouts and themes.
 | [ANDROID-DOUBLE-BACK-STATUS.md](ANDROID-DOUBLE-BACK-STATUS.md) | Current branch, milestones, validation, review, PR, and physical acceptance for the Android double-Back fix. | open |
 | [PLAYBACK-INFO-PER-SHOT-L1-DECISION.md](PLAYBACK-INFO-PER-SHOT-L1-DECISION.md) | Whether Playback info should show the current shot's L1 brightness, with the measured per-shot storage and wire cost; decided no. | done |
 | [PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md) | What do the playback info screens hold and how do they look on each of the six surfaces? The design the owner accepted on 2026-12-12, with renderings and the repairs it depends on. | live |
+| [PLAYBACK-INFO-FINDING-AMENDMENT.md](PLAYBACK-INFO-FINDING-AMENDMENT.md) | Should Playback info say in one sentence that frames keep dropping, when, and with what suggestion? An addition to that design, accepted on 2026-12-21 and not built yet. | open |
 | [PLAYBACK-INFO-IMPLEMENTATION.md](PLAYBACK-INFO-IMPLEMENTATION.md) | Which task builds which part of that design, which files each task owns, and the check that closes each milestone. | open |
 | [PLAYBACK-INFO-REDESIGN.md](PLAYBACK-INFO-REDESIGN.md) | Playback info hierarchy, measurement semantics and qualification. | open |
 | [PLAYBACK-INFO-DV-PROVENANCE-PLAN.md](PLAYBACK-INFO-DV-PROVENANCE-PLAN.md) | Playback info rows for Dolby Vision metadata provenance and the display target a stream was mapped for. | open |
@@ -123,7 +124,7 @@ player obeys, subtitles and overlays, layouts and themes.
 | [PGS-OVERLAY-M0-FEASIBILITY.md](PGS-OVERLAY-M0-FEASIBILITY.md) | The feasibility evidence for M0. | open |
 | [PGS-OVERLAY-REVIEW-ASSESSMENT.md](PGS-OVERLAY-REVIEW-ASSESSMENT.md) | Accepted findings, and the re-review requested. | done |
 | [APPLE-PGS-OVERLAY-ACCEPTANCE.md](APPLE-PGS-OVERLAY-ACCEPTANCE.md) | One iPad Pro run, one decidable acceptance record. | open |
-| [DV-LEVEL5-CAPTION-HINT.md](DV-LEVEL5-CAPTION-HINT.md) | How Apple caption placement can prefer frame-bound Dolby Vision Level 5 active-area offsets, served as a source-timed sidecar, while keeping the luma bar detector as fallback and cross-check. | open |
+| [DV-LEVEL5-CAPTION-HINT.md](DV-LEVEL5-CAPTION-HINT.md) | How Apple caption placement can prefer frame-bound Dolby Vision Level 5 active-area offsets, served as a source-timed sidecar, while keeping the luma bar detector as fallback and cross-check. | built |
 | [UI-LAYOUTS-PLAN.md](UI-LAYOUTS-PLAN.md) | Four layouts and five themes, proposed for review. | done |
 | [MERIDIAN-IMPLEMENTATION.md](MERIDIAN-IMPLEMENTATION.md) | Meridian web/Apple/Android layout and theme: visual contract, native navigation ownership, Sol build packets, review and rendered acceptance ledger. | open |
 | [MERIDIAN-M0.md](MERIDIAN-M0.md) | Meridian M0 platform references, route/state-owner map, lifetime adapters, semantic tokens, toolchains and reproducible design gallery. | open |

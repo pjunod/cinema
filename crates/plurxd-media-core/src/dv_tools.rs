@@ -887,6 +887,8 @@ mod title_scanner_identity_tests {
 
     /// A renderer, shader or libplacebo change must not re-queue every title;
     /// only a different scanner may.
+    // The digests exist where the Dolby Vision tools run.
+    #[cfg(unix)]
     #[test]
     fn title_demand_is_keyed_by_the_scanner_alone() {
         let directory = tempfile::tempdir().expect("scratch");
@@ -914,6 +916,7 @@ mod title_scanner_identity_tests {
     /// Decision G: an F+ fit is keyed by the refit mode and the decoder ABI,
     /// so a rebuilt bundle (another renderer, shaders, libplacebo) keeps
     /// every stored fit, and a changed refit mode or decoder ABI does not.
+    #[cfg(unix)]
     #[test]
     fn refit_identity_is_the_refit_mode_and_the_decoder_abi() {
         let one = ToolSet::lifecycle_fixture(backend(b"renderer one"));
@@ -946,6 +949,7 @@ mod title_scanner_identity_tests {
     /// exports, so any change to its sources must decide whether that picture
     /// changed (bump the version, every title is measured again) or not
     /// (re-pin, every verdict is kept).
+    #[cfg(unix)]
     #[test]
     fn fel_reconstruction_version_is_reviewed_against_its_sources() {
         use sha2::{Digest, Sha256};

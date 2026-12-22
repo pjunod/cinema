@@ -5091,6 +5091,18 @@ and ordinary rescans; replacing the media invalidates its old associations.
 
 Optional local CPU transcription (Settings → Subtitles → *Create them from the audio*; admins also get **Generate subtitles** on a title): setup, install, verification, Stop and troubleshooting are in [Generate subtitles offline — operations](server/SUBTITLE-GENERATION-OPERATIONS.md).
 
+**AI subtitle time to first cue.** The node producing a viewer's captions
+logs one INFO line per operation, `first AI subtitle cue readable` (target
+`plurxd::subtitle_ttfc`), with `operation_id`, `file_id`, `kind`
+(`audio`/`text`), `node`, `ttfc_ms` and the split `demand_to_prepare_claim_ms`,
+`prepare_run_ms`, `queue_wait_ms`, `decode_ms`, `inference_ms`, `publish_ms`,
+`heavy_permit_wait_ms` (-1: the step did not run on this boot). `/metrics`
+carries `plurx_subtitle_ttfc_seconds{kind}` and
+`plurx_subtitle_viewer_permit_wait_seconds{kind,outcome}`;
+`GET /api/v1/ai-subtitles/operations/{id}` returns `ttfc_ms` when the
+answering node produced the cue. Plan:
+[progressive subtitle translation](features/PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md).
+
 ## Sharing Cinema addresses — set up before creating invitations
 
 Managed native installations discover their Tailscale address and configure
@@ -5921,7 +5933,7 @@ rest to `0`. The same answer is in the `health` block of `GET /api/v1/analysis/s
 | Verdict | What it means | What to do |
 |---|---|---|
 | `healthy` | Indexes were built in the last 24 hours and most claims finished. | Nothing. |
-| `idle` | Nothing waiting, nothing picked up, nothing built, no lapsed lease. There is genuinely nothing to judge. | Nothing, unless you expected work: check that `vod_index_mins` is not `0` and that the library is not already fully indexed. |
+| `idle` | Nothing waiting, nothing picked up, nothing built, no lapsed lease. There is genuinely nothing to judge. | Nothing, unless you expected work: check that analysis is not paused in Activity (Run/Drain/Pause) and that the library is not already fully indexed. |
 | `degraded` | Producing, but losing a quarter of the claims this process watched, or a tenth of the jobs it picked up are exhausting their retry budget, or a row has sat `running` past its lease across two samples. | Read `attempt_errors` on the failing rows in the workspace — it names what each attempt actually hit. A standing `running_past_lease` means the claim sweep is not running: check that a node is draining the queue at all. |
 | `dead` | Nothing built in 24 hours, and either twenty or more jobs were picked up in that window, or twenty or more are sitting claimable and **none** were picked up at all. | This is the shape of the 2026-08-31 outage. The two halves point different ways: jobs picked up and none finished is a worker or source fault — check the daemon log for `analysis lease` warnings, then `plurx_analysis_lease_total{event="renew_failed"}`, since a renewal that always errors is a store or statement fault. A backlog nobody touched means no node is claiming: check that a daemon is running the queue at all. |
 

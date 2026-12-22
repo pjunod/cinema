@@ -668,8 +668,8 @@ pub(crate) async fn publish_title_with_tools_for_control(
 }
 
 #[cfg(any(unix, test))]
-pub(super) fn selected_video_index(document: &serde_json::Value) -> Option<u8> {
-    let stream = document.get("streams")?.as_array()?.iter().find(|stream| {
+fn selected_video_stream(document: &serde_json::Value) -> Option<&serde_json::Value> {
+    document.get("streams")?.as_array()?.iter().find(|stream| {
         stream.get("codec_type").and_then(serde_json::Value::as_str) == Some("video")
             && stream
                 .get("disposition")
@@ -677,8 +677,25 @@ pub(super) fn selected_video_index(document: &serde_json::Value) -> Option<u8> {
                 .and_then(serde_json::Value::as_i64)
                 .unwrap_or(0)
                 == 0
-    })?;
-    u8::try_from(stream.get("index")?.as_u64()?).ok()
+    })
+}
+
+pub(super) fn selected_video_index(document: &serde_json::Value) -> Option<u8> {
+    u8::try_from(selected_video_stream(document)?.get("index")?.as_u64()?).ok()
+}
+
+/// The selected video stream's displayed width and height as probed: ffprobe
+/// reports the picture after any HEVC conformance-window crop, the raster
+/// Level 5 offsets count from.
+pub(super) fn selected_video_frame(
+    document: &serde_json::Value,
+) -> Option<plurx_core::scan::dv_active_area::Frame> {
+    let stream = selected_video_stream(document)?;
+    let dimension = |key: &str| u32::try_from(stream.get(key)?.as_u64()?).ok();
+    Some(plurx_core::scan::dv_active_area::Frame {
+        width: dimension("width")?,
+        height: dimension("height")?,
+    })
 }
 
 #[cfg(test)]
@@ -691,6 +708,18 @@ mod tests {
             {"index":1,"codec_type":"audio"},{"index":2,"codec_type":"video"},{"index":3,"codec_type":"video"}
         ]});
         assert_eq!(selected_video_index(&document), Some(2));
+        assert_eq!(selected_video_frame(&document), None);
+        let sized = serde_json::json!({"streams":[
+            {"index":0,"codec_type":"video","disposition":{"attached_pic":1},"width":600,"height":800},
+            {"index":1,"codec_type":"video","width":3840,"height":2160}
+        ]});
+        assert_eq!(
+            selected_video_frame(&sized),
+            Some(plurx_core::scan::dv_active_area::Frame {
+                width: 3840,
+                height: 2160
+            })
+        );
         assert_eq!(
             selected_video_index(&serde_json::json!({"streams":[]})),
             None
