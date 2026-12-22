@@ -575,6 +575,13 @@ final class PlayerOperationOwnershipTests: XCTestCase {
     }
 
     #if os(tvOS)
+    /// A stubbed seek never moves AVPlayer's clock, so a periodic position
+    /// sample between the seek and the failure would restart the film at zero.
+    private final class LandedSeekPlayer: AVPlayer {
+        var landedMs = 0
+        override func currentTime() -> CMTime { CMTime(value: Int64(landedMs), timescale: 1_000) }
+    }
+
     func testObservedDisplaySwitchRetrySeeksAndReconcilesTracksOnTheReplacement() async throws {
         let origin = try SilentLoopbackOrigin()
         let port = try await origin.start()
@@ -602,11 +609,13 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 return true
             })
         }
+        let player = LandedSeekPlayer()
         let controller = PlayerController(
-            requestPlaybackDecision: { _, _, _, _ in (decision, displayCaps) },
+            player: player, requestPlaybackDecision: { _, _, _, _ in (decision, displayCaps) },
             mediaSelectionPreparation: selection,
             itemPreparation: .init(ready: { _, _ in }, seek: { _, position in
                 seeks.append(position)
+                player.landedMs = position
                 return true
             }),
             releaseHlsSession: { _, _ in },
@@ -656,6 +665,14 @@ final class PlayerOperationOwnershipTests: XCTestCase {
     /// display is matched while the predecessor is still attached. A playing
     /// open must not pay for that wait.
     func testPausedReopenMatchesTheDisplayBeforeItsItemAttaches() async throws {
+        // An origin that never answers keeps the item from failing under the test.
+        let origin = try SilentLoopbackOrigin()
+        let port = try await origin.start()
+        defer { origin.stop() }
+        let prior = Session.shared.credentials
+        Session.shared.setCredentials(origin: "http://127.0.0.1:\(port)", token: nil)
+        defer { Session.shared.setCredentials(origin: prior.origin, token: prior.token) }
+
         let decision = try coldDecision(hasVideo: true)
         var matched: [(item: AVPlayerItem, attached: AVPlayerItem?)] = []
         var requests = 0
@@ -670,8 +687,13 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             observed?.stop()
             currentAfterStop = isCurrent()
         }
+        // Track lookups would wait on the silent origin.
+        var selection = PlayerController.MediaSelectionPreparation()
+        selection.audio = { _, _ in nil }
+        selection.native = { _, _, _ in .init(hasSubtitleOptions: false, apply: { true }) }
         let controller = PlayerController(
             requestPlaybackDecision: { _, _, _, _ in (decision, self.caps) },
+            mediaSelectionPreparation: selection,
             itemPreparation: preparation,
             releaseHlsSession: { _, _ in },
             requestHlsSession: { _, _, _ in
@@ -691,7 +713,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         let incumbent = try XCTUnwrap(controller.player.currentItem)
         XCTAssertTrue(matched.isEmpty, "A playing start keeps AVPlayer's own wait")
 
-        controller.togglePlayPause()
+        controller.setPlaybackRequested(false)
         controller.selectAudio(1)
         try await waitUntil("paused replacement attached") {
             controller.player.currentItem.map { $0 !== incumbent } ?? false
