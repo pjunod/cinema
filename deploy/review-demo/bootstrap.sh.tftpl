@@ -16,6 +16,9 @@ Environment=PLURX_BIND=127.0.0.1:32400
 Environment=PLURX_JELLYFIN_PORT=0
 Environment=PLURX_TRUSTED_PROXIES=127.0.0.1/32
 Environment="PLURX_SERVER_NAME=Cinema Demo"
+# The 0.12.0 unit leaves SQLite no writable temporary directory, so a new
+# database fails its first migration with "disk I/O error".
+Environment=SQLITE_TMPDIR=/var/lib/plurx
 UNIT
 chmod 0644 /etc/systemd/system/plurxd.service.d/review-demo.conf
 

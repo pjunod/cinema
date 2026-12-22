@@ -124,6 +124,8 @@ class ReviewDemoExposure(unittest.TestCase):
         seed = script.index("python3 /root/cinema-demo/seed.py")
         self.assertLess(script.index("systemctl stop caddy"), install)
         self.assertLess(bind, install)
+        # Without it the packaged unit cannot create its database.
+        self.assertLess(script.index("SQLITE_TMPDIR=/var/lib/plurx"), install)
         self.assertLess(install, seed)
         self.assertLess(seed, script.index("systemctl restart caddy"))
 
