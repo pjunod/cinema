@@ -247,6 +247,10 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # features (plurx-core/hiqlite-store for crates with no cluster feature). It feeds only
 # compile.yml's targeted units check; every lane select, shard, verdict, merge-base and
 # archive command, filter, image, bound and the continuation schema are unchanged.
+# main-fast-lane.yml re-reviewed for the Rust gate's Cargo jobs: rust_compile sizes Cargo with
+# `ci-cargo-jobs --profile check` and a new always() step prints the build's memory use. It is
+# the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
+# bound changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  # main-fast-lane.yml and rust-units.yml re-reviewed for the light class: their container
  # jobs that ran on `general` (preflight, paperwork, scope, structure, web_compile, the
@@ -257,7 +261,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # rust-units.yml rust_units_baseline, run on ci-fleet-plurx-heavy-v1. Only
  # `runs-on` and its comments change; the archive keeps its compile-pool and
  # AWS routes.
- '.github/workflows/main-fast-lane.yml': '704389ba0fd8480791f017a0e95a98a5fd8c58399c35d8176d9a3101af5969ee',
+ '.github/workflows/main-fast-lane.yml': '08ddbf83dfece705386d1471eec3f65feb0fc1787dd551c667200ce624afc3da',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.

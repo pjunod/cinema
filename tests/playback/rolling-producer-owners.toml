@@ -4745,6 +4745,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 
 [[module_structures]]
 id = "method-spawn"
+# No-fork copy root (#2736): deny_process_creation only configures a caller-owned
+# Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
+# /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
 # Main PR915: +2 finite VOD test children; ChildJob registration owns both
 # through retirement, writer settlement and confirmed reap with real admission.
 # Shared H2 drain: the HTTP server JoinSet owns every accepted driver through
@@ -4969,6 +4972,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurx-core/src/process/fixed_probe/macos_wasm.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
 "crates/plurx-core/src/process/mod.rs" = 4
+"crates/plurx-core/src/process/no_fork_root.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 1
 "crates/plurx-core/src/process/reaped.rs" = 1
 "crates/plurx-core/src/process/spawn_faults.rs" = 1
@@ -7433,6 +7437,9 @@ pattern = "use\\s+tokio::time"
 
 [[module_structures]]
 id = "process-command-construction"
+# No-fork copy root (#2736): deny_process_creation only configures a caller-owned
+# Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
+# /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
 # Sharing own node: sharing_node.rs supervises one reaped tailscaled child (spawn_job_reaped) with a bounded restart backoff.
 # Soundtrack packet proof (#2675): one ffprobe census over the held brokered
 # source input, killed on drop and closed with the input on every path.
@@ -7962,6 +7969,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # Native-root PDEATHSIG fix: run_on_owner replaces the moved-command placeholders
 # (two fewer Command::new("")); its unit test adds one caller thread.
 "crates/plurx-core/src/process/mod.rs" = 7
+"crates/plurx-core/src/process/no_fork_root.rs" = 3
 "crates/plurx-core/src/process/observation.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 4
 "crates/plurx-core/src/process/reaped.rs" = 3
@@ -8106,6 +8114,9 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 
 [[module_structures]]
 id = "process-capable-launch-method"
+# No-fork copy root (#2736): deny_process_creation only configures a caller-owned
+# Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
+# /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
 # Sharing own node: +1 lexical match, the own-node removal route reads sharing.status().
 # The plan-refusal response status() assertion moves with the daemon HTTP test.
 # The Cinema remux regression adds a status() assertion on the Axum response.
@@ -8159,6 +8170,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurx-core/src/process/fixed_probe/macos_wasm.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 3
 "crates/plurx-core/src/process/mod.rs" = 4
+"crates/plurx-core/src/process/no_fork_root.rs" = 3
 "crates/plurx-core/src/process/priority.rs" = 1
 "crates/plurx-core/src/process/reaped.rs" = 1
 "crates/plurx-core/src/process/rlimit.rs" = 2
@@ -9192,6 +9204,9 @@ pattern = "(?:[A-Za-z_]\\w*::)*syscall\\s*\\(\\s*(?:[A-Za-z_]\\w*::)*SYS_(?:clon
 
 [[module_structures]]
 id = "process-lifecycle-method"
+# No-fork copy root (#2736): deny_process_creation only configures a caller-owned
+# Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
+# /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
 # Sharing own node: sharing_node.rs supervises one reaped tailscaled child (spawn_job_reaped) with a bounded restart backoff.
 # AI subtitle read attestation (#2348): the hash lane awaits its own cancellable
 # spawn_blocking chunk; no OS process is started.
@@ -9237,6 +9252,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurx-core/src/process/fixed_probe/native_version.rs" = 3
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
 "crates/plurx-core/src/process/mod.rs" = 5
+"crates/plurx-core/src/process/no_fork_root.rs" = 2
 "crates/plurx-core/src/process/observation.rs" = 2
 "crates/plurx-core/src/process/priority.rs" = 10
 "crates/plurx-core/src/process/reaped.rs" = 8
@@ -9632,6 +9648,9 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 
 [[module_structures]]
 id = "free-or-ufcs-process-lifecycle"
+# No-fork copy root (#2736): deny_process_creation only configures a caller-owned
+# Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
+# /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
 # AI subtitle read attestation (#2348): YieldSignal wait/clear calls on the hash lane
 # match this shape; they are in-process signals, not process lifecycle.
 # The closure observer wait declaration moves from lib.rs to
@@ -9724,6 +9743,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurx-core/src/process/fixed_probe.rs" = 4
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
 "crates/plurx-core/src/process/mod.rs" = 5
+"crates/plurx-core/src/process/no_fork_root.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 4
 "crates/plurx-core/src/process/reaped.rs" = 3
 "crates/plurx-core/src/scan/probe.rs" = 1
@@ -9778,6 +9798,9 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 
 [[module_structures]]
 id = "kill-on-drop-construction"
+# No-fork copy root (#2736): deny_process_creation only configures a caller-owned
+# Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
+# /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
 # Soundtrack packet proof (#2675): the census child dies with its owning job.
 # Source-budget audit (8ab61a779 -> bbc5c1664): +2 shell-fixture backstops.
 # Group/QualificationStage owns explicit kill/quiescence/reap and broker close;
@@ -9952,6 +9975,7 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 1
 "crates/plurx-core/src/process/fixed_probe.rs" = 5
 "crates/plurx-core/src/process/mod.rs" = 1
+"crates/plurx-core/src/process/no_fork_root.rs" = 1
 "crates/plurx-core/src/process/observation.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 1
 "crates/plurx-core/src/process/reaped.rs" = 2
