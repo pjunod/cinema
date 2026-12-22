@@ -1,6 +1,6 @@
 # Adaptive resource custody — storage, startup and recovery limits
 
-**Status:** open · implementation active · updated 2026-12-14. Selected Linux
+**Status:** open · implementation active · updated 2026-12-20. Selected Linux
 owners use the retained journal and operation book; complete admission and
 recovery remain unfinished. The [implementation ledger](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md)
 records source, execution evidence and remaining M0–M7 work separately. No
@@ -219,6 +219,29 @@ seconds, until no copy that can still settle is unsettled. A hard kill, or a
 copy that misses that deadline, is left to startup. Startup settles it when its
 scratch was already retired and the old daemon was init of a PID namespace, as
 in a container; otherwise it stays held and charged as described above.
+
+**Amendment, 2026-12-20 — an extinct joined rolling copy stops serializing
+admission.** The rule above stands: a root wait and closed pipes alone are not
+descendant extinction. An uncontained rolling-copy root (no PID namespace) is
+therefore launched so that it can have no descendants: its last caller
+`pre_exec` hook sets `no_new_privs` and installs a seccomp-BPF filter that refuses
+`fork`, `vfork` and `clone` without `CLONE_THREAD` (`clone3` returns ENOSYS so
+libc falls back to `clone`), and the root leads its own process group. The
+live basis is kernel-denied process creation, plus the root waited with exit
+status, its parser joined and both pipes closed (the matched original
+`CopyProcessClosure` with an entered terminal, completed or killed), every
+closed source fact, its process group observed empty after the wait and no
+cleanup hold. A killed root qualifies: it could have no descendants, so its
+wait is the whole tree's. Only then does the role spend
+its extinct-copy charge: process, CPU and unknown producer peak leave the live
+ledger; memory, handles and scratch stay charged while the output is
+protected. This is not restart's proof: restart projects the same charge only
+from the PID-namespace `RollingCopyReadersExtinctV1`. The change is
+ledger-only: the journal keeps full R and the unknown-peak claim until
+settlement, so restart derives its charge from its own proof as before.
+An unfiltered root (a kernel without seccomp errno filters spawns it without
+the filter), a never-entered copy, a non-empty group, contained roles, trial
+members, shared families and fenced ledgers keep full R.
 
 An existing namespace, including an empty directory, malformed file or dangling
 symlink, is Existing authority, not a reason to retry FirstInstallation. Missing,

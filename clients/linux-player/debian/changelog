@@ -1,3 +1,24 @@
+plurx-player (0.5.17-1) stonking; urgency=medium
+
+  * Keep separate title choices for a TV connected directly and the same
+    TV behind an AV receiver, by identifying the connected equipment.
+    Choices saved by earlier versions are not reused. Equipment that
+    cannot be identified keeps its choices for the session only.
+  * Wait for sound, picture and equipment to settle before restoring
+    choices, so a short interruption does not restart playback.
+  * Offer a Dolby Vision title's own HDR10+ as a title choice when the
+    server has confirmed it.
+  * Retry a server that is not ready yet at the start of playback, within
+    one time limit.
+  * Require mpv 0.36 and name an older mpv when refusing it.
+  * Keep a seek to the end of a finished session in that session.
+  * Report how the renderer maps and composes each video layer in
+    presentation snapshots.
+  * Show a reconstructed Dolby Vision enhancement layer even when the
+    display mapping was declined, and stop claiming per-shot mapping then.
+
+ -- Claude <noreply@anthropic.com>  Mon, 21 Dec 2026 22:45:00 +0000
+
 plurx-player (0.5.16-1) stonking; urgency=medium
 
   * Keep mpv on PipeWire output whenever PipeWire reports the audio

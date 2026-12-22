@@ -565,6 +565,77 @@ fn proven_extinct_copy_releases_producer_capacity_but_retains_scratch_and_other_
     );
 }
 
+/// A joined copy's live demotion writes no journal transition, so restart
+/// reads the same full-R unknown-peak record it would have read before. With
+/// the extinction proof it restores exactly the live demoted charge and
+/// claims; without it, full R as before.
+#[test]
+fn a_live_demoted_copy_restarts_from_its_unchanged_full_r_record() {
+    use crate::adaptive_resources::{FamilyDemand, FamilyRole, FamilyRoleDemand, MemoryClaim};
+    let full = ResourceVector {
+        processes: 1,
+        hardware_slots: 0,
+        tuner_slots: 0,
+        ..vector(2)
+    };
+    let capacity = Metric::Known(vector(100));
+    let live = ResourceLedger::new(2, capacity).expect("live ledger");
+    let roles = [FamilyRoleDemand {
+        role: FamilyRole::Video,
+        demand: WorkloadDemand {
+            resources: Metric::Known(full),
+            limit_epoch: 2,
+            trial: false,
+        },
+        retained: None,
+    }];
+    let held = live
+        .reserve_families_claiming(
+            &[FamilyDemand {
+                identity: live.new_family().expect("copy family"),
+                roles: &roles,
+            }],
+            Some(&[MemoryClaim::UnknownProducerPeak]),
+        )
+        .expect("live copy R");
+    let binding = held[0].0.custody_binding();
+    let demoted = {
+        let mut state = live.inner.lock().expect("live accounting");
+        assert!(state.demote_extinct_copy(binding));
+        let entry = &state.entries[&binding.reservation];
+        (entry.resources, entry.memory_claim, entry.task_claim)
+    };
+
+    let mut recovered = snapshot(&[Phase::Sealed], false);
+    let record = &mut recovered.obligations[0];
+    record.memory_claim = MemoryClaim::UnknownProducerPeak;
+    record.resources = full;
+    let id = record.obligation_id;
+    recovered.total = full;
+    let (proven, bindings) =
+        restore_accounting_with_extinct_copies(3, capacity, &recovered, |candidate| {
+            candidate == id
+        })
+        .expect("restore the extinct copy");
+    {
+        let state = proven.inner.lock().expect("restored accounting");
+        let entry = &state.entries[&bindings[&id].reservation];
+        assert_eq!(
+            (entry.resources, entry.memory_claim, entry.task_claim),
+            demoted
+        );
+        assert_eq!(state.used, demoted.0);
+    }
+    let (unproven, bindings) =
+        restore_accounting_with_extinct_copies(3, capacity, &recovered, |_| false)
+            .expect("restore full R without a proof");
+    let state = unproven.inner.lock().expect("restored accounting");
+    let entry = &state.entries[&bindings[&id].reservation];
+    assert_eq!(entry.resources, full);
+    assert_eq!(entry.memory_claim, MemoryClaim::UnknownProducerPeak);
+    assert_eq!(state.used, full);
+}
+
 #[test]
 fn conflicting_recovered_claims_keep_every_hold_and_fence_new_work() {
     let mut recovered = snapshot(&[Phase::Sealed, Phase::Prepared], false);
