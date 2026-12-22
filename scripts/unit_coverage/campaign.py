@@ -36,6 +36,10 @@ BASE_CORPUS = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
 QUALIFICATION_WORKSPACE = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
                            'augmented-remaining-integrations', 'vodencode-restart-check']
 QUALIFIED_ELSEWHERE = {'store_contract', 'schema_lineage_upgrade', 'cluster_activation', 'cluster_activity'}
+# Sharing sends a container's egress through its own node, so this daemon test
+# cannot pass in the campaign's Docker container. sharing-restart-native.yml
+# runs it in a VM, and the coverage report requires that run at the same commit.
+QUALIFIED_NATIVELY = {'sharing_daemon_restart'}
 HERE = Path(__file__).resolve().parent
 AUGMENTED = (
     ('plurx-core', 'plurx_core', 'lib', 2),
@@ -714,6 +718,8 @@ class Campaign:
             ('sharing-sharing_daemon_restart', 'plurxd', 'sharing_daemon_restart', 'test', ()),
         )
         for tag, package, target, kind, filters in harnesses:
+            if self.qualification and target in QUALIFIED_NATIVELY:
+                continue
             binary = self.artifact(receipt, package, target, kind)
             names = self.names(tag, binary, directories[package], ignored=True, filters=filters)
             failed |= bool(self.run(tag, [binary, '--ignored', '--exact',

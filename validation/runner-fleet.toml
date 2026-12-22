@@ -139,6 +139,15 @@ job = "cluster_wal"
 label = "ci-fleet-plurx-wal-v1"
 trust = "content"
 
+# The separate-daemon sharing restart test, directly in a one-job VM because
+# sharing behaves differently inside a container. The measured qualification
+# requires its success at the same commit (validation/native_restart.py).
+[[ephemeral_jobs]]
+workflow = ".forgejo/workflows/sharing-restart-native.yml"
+job = "sharing_restart"
+label = "ci-fleet-plurx-sharing-restart-v1"
+trust = "content"
+
 # Labels no machine carries until a job asks. ci-fleet's AWS overflow scaler
 # launches one VM for each waiting job that asks for exactly these labels,
 # registers it as a runner with them, and terminates it after that one job

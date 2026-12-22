@@ -3200,6 +3200,12 @@ jobs:
         with:
           name: cluster-store-shard-aggregate
           path: target/coverage-store
+      # The campaign's container cannot run the separate-daemon sharing restart
+      # test, so a VM workflow must have passed it at this exact commit.
+      - name: Require the native sharing restart run for this commit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m validation.native_restart
       - name: Merge line profiles
         run: >-
           python3 -m validation.coverage_report target/coverage-parts
