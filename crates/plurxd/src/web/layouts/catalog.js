@@ -574,14 +574,7 @@ function catalogItemBody(p){
   // never dropped — an item with a kind still says so on the page.
   const chips=[];
   if(it.recorded_at){ chips.push(`<span>${esc(fmtDate(it.recorded_at))}</span>`); }
-  if(it.kind==='show'){
-    const ys=(d.children||[]).map(c=>airYear(c.air_date)).filter(Boolean);
-    if(it.year) ys.push(it.year);
-    const y0=airYear(it.air_date); if(y0) ys.push(y0);
-    if(ys.length){ const lo=Math.min(...ys), hi=Math.max(...ys); chips.push(`<span>${lo}${hi>lo?'–'+hi:''}</span>`); }
-  } else if(it.kind==='season'){
-    const y=it.year||airYear(it.air_date); if(y) chips.push(`<span>${y}</span>`);
-  } else if(it.year){ chips.push(`<span>${it.year}</span>`); }
+  { const span=itemSpanText(p); if(span) chips.push(`<span>${esc(span)}</span>`); }
   if(runtime) chips.push(`<span>${fmtDur(runtime)}</span>`);
   if(it.rollup&&it.rollup.leaves){
     const r=it.rollup;

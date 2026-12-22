@@ -72,7 +72,8 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # Binge adds tests/web/binge-model.test.js, binge-strip.test.js and
 # up-next.test.js to web-unit-check (one node --test line) and the separate
 # web-binge-browser-check target.
-MAKEFILE_SHA256 = '1367022ff24bc7992965d2d6d7349e597297c495837e3c3184cc1187b6365bbf'
+# Season air dates add tests/web/season-air-dates.test.js to web-unit-check.
+MAKEFILE_SHA256 = '2151af6944da9d2a1584799bdc036467bd086ba241f578f47efa22ae7fa2817f'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

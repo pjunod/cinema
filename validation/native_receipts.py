@@ -164,7 +164,9 @@ BUILD_SPECS = {
     # and docker-up recipes; no native recipe changes.
     # Binge adds its three Node tests to web-unit-check and the separate
     # web-binge-browser-check target; no native recipe changes.
-    'Makefile': '1367022ff24bc7992965d2d6d7349e597297c495837e3c3184cc1187b6365bbf',
+    # Season air dates add their Node test to web-unit-check; no native recipe
+    # changes.
+    'Makefile': '2151af6944da9d2a1584799bdc036467bd086ba241f578f47efa22ae7fa2817f',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

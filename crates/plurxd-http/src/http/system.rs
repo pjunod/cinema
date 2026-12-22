@@ -5722,7 +5722,7 @@ pub(super) async fn local_node_work(state: &AppState) -> super::internal_activit
 }
 
 /// GET /api/v1/system/io — how Cinema is using the library disks, in the
-/// shape Curator and Runner publish too: `devices` (each NFS export a node
+/// shape Curator publishes too: `devices` (each NFS export a node
 /// reads, its mount paths and how it is answering) and `claims` (the
 /// background reads holding one).
 ///
