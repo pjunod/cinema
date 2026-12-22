@@ -254,7 +254,7 @@ class LaneTests(unittest.TestCase):
 
     def test_the_lookup_runs_without_a_compile_vm_and_a_hit_still_checks_formatting(self):
         lookup = job("rust_gate_reuse")
-        self.assertIn("runs-on: [ci-fleet-plurx-light-v1]", lookup)
+        self.assertIn("runs-on: [self-hosted, Linux, X64, lab, general]", lookup)
         self.assertIn("run: python3 -m validation.rust_gate lookup", lookup)
         formatting = lookup.split("- name: Check formatting", 1)[1].split("- name:", 1)[0]
         self.assertIn("if: steps.lookup.outputs.reused == 'true'", formatting)

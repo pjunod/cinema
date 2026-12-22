@@ -7,6 +7,7 @@ a document to this folder.
 
 | File | Answers | |
 |---|---|---|
+| [CARGO-SOURCE-TIMES.md](CARGO-SOURCE-TIMES.md) | Why a warm Cargo target rebuilt every plurx crate, and what stops it | open |
 | [BUILD-STATUS.md](BUILD-STATUS.md) | Whether `main` is currently passing CI and lint, and what its unit coverage is. | live |
 | [GUARDED-RUNNER-ADMISSION.md](GUARDED-RUNNER-ADMISSION.md) | UUID/generation-pinned VM admission, shared target-host mutation lock and accepted isolated manual qualification; automatic supervision remains separately qualified in ci-fleet. | built |
 | [PLURXD-SPLIT-TOOLS.md](PLURXD-SPLIT-TOOLS.md) | What `scripts/plurxd-split` measures for the plurxd crate split: edge-level census, move proofs, static test count, path-keyed registries and cfg(test) helper inventory, and what each slice PR attaches. | built |
@@ -23,6 +24,7 @@ a document to this folder.
 | [LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md](LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md) | Implementation plan from the 2026-09-20 architecture review: a PR-level regression field bound to the merged tree that replaces per-commit receipts without deleting one, the narrowed corrective rule, the text-contract pruning protocol, the STATUS.md split, and the release-tag restart with `sha-` images kept as deploy identity. | open |
 | [ARCHITECTURE-DOC-RECONCILIATION.md](ARCHITECTURE-DOC-RECONCILIATION.md) | Implementation plan from the 2026-09-20 architecture review: every wrong number in ARCHITECTURE.md verified against its constant, the one PR that rewrites it with named constants, the DVR reversal as a dated decision, a `doc_versions.py` extension, and the 46 index rows whose doc header disagrees. | done |
 | [RUST-UNIT-FANOUT.md](RUST-UNIT-FANOUT.md) | Which Rust unit tests a ready PR runs (content-keyed selection), how passes are reused across runs, how shards fan out over the fleet, and how an authenticated manual source gate resumes reviewed test-only repairs. | open |
+| [RUST-UNIT-KEYS.md](RUST-UNIT-KEYS.md) | Which source files, feature declarations and runtime reads invalidate a Rust test result? | open |
 | [RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md) | How a Rust unit development check (`ci-fleet compile submit --units`) publishes receipts the requested lane adopts on an exact content-key match, so each test passes once on the code being merged; what authenticates them and why a pull request cannot forge one. | built |
 | [RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md) | How `RUST_UNITS_ARCHIVE=aws` builds the Rust unit archive on a 16-CPU AWS VM launched for that one job: its label, container bounds, Cargo job count, and what happens when no VM can launch. | built |
 | [RUST-UNIT-BURST.md](RUST-UNIT-BURST.md) | What a lost Rust unit shard, executor, archive build or run keeps and who starts the retry (§7); and the 2026-12-04 proposal for an archive digest in the plan, an object-store mirror, a cloud archive build and fifty small shards, with what became of each part. | §7 live; §1, §3 built; §2, §4 superseded |

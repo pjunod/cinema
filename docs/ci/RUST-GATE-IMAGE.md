@@ -50,8 +50,8 @@ unit stage's keys and receipt checks
   action, and `main-fast-lane.yml` with the image digest) plus `GATE_INPUTS`:
   `Makefile`, `scripts/check-standalone-graph`, `docker/Dockerfile.rust-gate`,
   `tests/workspaces/**`, `tests/support/**`, `vendor/**` and the module itself.
-- **Lookup.** `fast Rust gate: reuse` runs on a light runner before a compile VM
-  is asked for. On a proved pass it checks formatting, names the earlier run in
+- **Lookup.** `fast Rust gate: reuse` runs on a `general` runner before a compile
+  VM is asked for. On a proved pass it checks formatting, names the earlier run in
   its summary, and `fast Rust gate` is skipped. If that format check fails, the
   pass is not reused and `fast Rust gate` gives the verdict.
 - **Proof.** The forge must show a `main-fast-lane.yml` run for the receipt's

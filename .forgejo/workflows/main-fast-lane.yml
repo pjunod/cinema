@@ -616,10 +616,12 @@ jobs:
     name: "fast Rust gate: reuse"
     needs: scope
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true')
-    runs-on: [ci-fleet-plurx-light-v1]
+    # Not in the light label class: its VMs are sized from a catalog of main's
+    # jobs, so a job that is new in a pull request would wait there forever.
+    runs-on: [self-hosted, Linux, X64, lab, general]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 2g --cpus 2 --pids-limit 4096
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
