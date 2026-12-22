@@ -301,6 +301,16 @@ review of PR #1565):
   Profile 7 FEL titles fitted, the spool's size, and the measured clients
   line ("Apple app on macOS applies the 8.1 mapping (AVPlayerLayer); Lenovo
   TB322FC (Android) ignores it; iOS, tvOS, Google TV, web unobservable").
+- **Order.** Two demand walks share the lane and alternate while both have
+  work (`RefitTurns`, `RefitWalk`). The recent walk takes the title most
+  recently played by anyone, added, or replaced on disk (the file's own mtime;
+  `scanned_at` moves with every reprobe, so it only bounds a future mtime).
+  The backlog walk takes every title in file order. A title someone just
+  played waits for at most the running fit and one backlog fit, and a steady
+  flow of recent titles never holds the backlog back. A walk that can start
+  nothing leaves the lane to the other. Fits an administrator moved to the
+  front still go before both. Until this change the file-order walk was the
+  only one.
 - **FEL, not MEL.** No catalogue fact separates them: the title scan's
   aggregate does not record the EL type. Demand takes a Profile 7 title with
   an EL and a published complete title aggregate only when its probe

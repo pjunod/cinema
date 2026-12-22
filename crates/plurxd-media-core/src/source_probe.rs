@@ -430,7 +430,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut refit: Option<refit_work::RefitTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut refit_after = 0;
+    let mut refit_turns = refit_work::RefitTurns::default();
     // The DV levels pass is the lowest-priority occupant of the same lane: it
     // starts only when neither a title scan nor an F+ fit does, and yields to
     // all of them and to ordinary probes. The audio equivalence read runs in
@@ -703,12 +703,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                                     }
                                 },
                                 JobKind::DvRefit => match box_background_work(|| {
-                                    refit_work::RefitTask::start_turn(
-                                        &state,
-                                        &boot,
-                                        &mut refit_after,
-                                        Some(&jobs),
-                                    )
+                                    refit_work::RefitTask::start_prioritized(&state, &boot, &jobs)
                                 })
                                 .await
                                 {
@@ -809,7 +804,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 }
             }
             if title.is_none() && refit.is_none() && !decision_read {
-                match refit_work::RefitTask::start(&state, &boot, &mut refit_after).await {
+                match refit_work::RefitTask::start(&state, &boot, &mut refit_turns).await {
                     Ok(work) => refit = work,
                     Err(error) => tracing::warn!(%error, "F+ demand unavailable"),
                 }

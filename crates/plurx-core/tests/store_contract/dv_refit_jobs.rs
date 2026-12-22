@@ -188,7 +188,13 @@ async fn title_with(store: &Arc<dyn Store>, name: &str, profile: i64, fel: bool)
 }
 async fn demand(store: &Arc<dyn Store>, file: i64, helper: &str) -> Option<RefitDemand> {
     store
-        .dv_refit_demands(helper, FIT_VERSION, true, 0, 16)
+        .dv_refit_demands(
+            helper,
+            FIT_VERSION,
+            true,
+            RefitWalk::Files { after_file_id: 0 },
+            16,
+        )
         .await
         .expect("F+ demand")
         .into_iter()
@@ -433,6 +439,60 @@ async fn refit_demand_selects_current_profile7_fel_titles() {
             demand(&store, fel.id, &helper()).await.is_none(),
             "{backend}: no title facts"
         );
+    })
+    .await;
+}
+
+/// The recent walk: whatever was last played, added or replaced comes first,
+/// it pages by position, and it selects the same titles as the file walk.
+#[tokio::test]
+async fn the_recent_walk_puts_played_and_added_titles_first() {
+    for_each_fresh_backend(|store, backend| async move {
+        let mut files = Vec::new();
+        for name in ["refit-recent-a", "refit-recent-b", "refit-recent-c"] {
+            files.push(title(&store, name, true).await);
+        }
+        let walk = |walk, limit| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .dv_refit_demands(&helper(), FIT_VERSION, true, walk, limit)
+                    .await
+                    .expect("F+ demand")
+            }
+        };
+        let ids = |page: &[RefitDemand]| page.iter().map(|d| d.file_id).collect::<Vec<_>>();
+        let (a, b, c) = (files[0].id, files[1].id, files[2].id);
+        // Added within one another's second or later: the newest file leads.
+        let added = walk(RefitWalk::Recent { after: None }, 16).await;
+        assert_eq!(ids(&added), [c, b, a], "{backend}");
+        // Another user's play counts, and outranks a later addition.
+        let user = store
+            .create_user("refit-viewer", "hash", false)
+            .await
+            .expect("user");
+        // Watch times are server seconds, so step past the additions' own.
+        while now() / 1_000 <= added[0].recent_at {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let played = store
+            .put_progress(user.id, files[0].item_id, 1_000, Some(9_000))
+            .await
+            .expect("play")
+            .updated_at;
+        let recent = walk(RefitWalk::Recent { after: None }, 16).await;
+        assert_eq!(ids(&recent), [a, c, b], "{backend}");
+        assert_eq!(recent[0].recent_at, played, "{backend}");
+        // Page by page, the walk reaches every title once.
+        let mut after = None;
+        let mut paged = Vec::new();
+        while let Some(next) = walk(RefitWalk::Recent { after }, 1).await.pop() {
+            after = Some(next.recent_position());
+            paged.push(next.file_id);
+        }
+        assert_eq!(paged, [a, c, b], "{backend}");
+        let files = walk(RefitWalk::Files { after_file_id: 0 }, 16).await;
+        assert_eq!(ids(&files), [a, b, c], "{backend}: file order is unchanged");
     })
     .await;
 }

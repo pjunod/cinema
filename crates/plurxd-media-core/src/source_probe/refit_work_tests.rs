@@ -425,7 +425,13 @@ async fn claim(store: &Arc<dyn Store>, id: &str, kind: JobKind) -> BackgroundJob
 
 async fn demand_for(store: &Arc<dyn Store>, file: i64, helper: &str) -> Option<RefitDemand> {
     store
-        .dv_refit_demands(helper, FIT_VERSION, true, 0, 16)
+        .dv_refit_demands(
+            helper,
+            FIT_VERSION,
+            true,
+            RefitWalk::Files { after_file_id: 0 },
+            16,
+        )
         .await
         .expect("F+ demand")
         .into_iter()
@@ -627,8 +633,8 @@ pub async fn demand_runs_only_while_a_platform_switch_is_on<A>(
         fx.store.put_setting(key, "0").await.expect("off");
     }
     assert!(!enabled(state.store.as_ref()).await.expect("settings"));
-    let mut after = 0;
-    assert!(RefitTask::start(&state, "boot", &mut after)
+    let mut turns = RefitTurns::default();
+    assert!(RefitTask::start(&state, "boot", &mut turns)
         .await
         .expect("start")
         .is_none());
@@ -1527,4 +1533,95 @@ async fn a_queued_same_source_fit_publishes_under_its_claimed_probe_generation()
     }
     active.finish().await;
     assert_eq!(state(&fx.store, &job).await, JobState::Succeeded);
+}
+
+fn started(turns: &mut RefitTurns, titles: &mut Vec<RefitDemand>) -> (Turn, i64) {
+    // What `start` does with an idle node: the first title past the walk's
+    // position starts, and leaves the demand.
+    for turn in turns.order() {
+        let next = match turns.walk(turn) {
+            RefitWalk::Files { after_file_id } => titles
+                .iter()
+                .filter(|d| d.file_id > after_file_id)
+                .min_by_key(|d| d.file_id),
+            RefitWalk::Recent { after } => titles
+                .iter()
+                .filter(|d| {
+                    after.is_none_or(|at| (d.recent_at, d.file_id) < (at.recent_at, at.file_id))
+                })
+                .max_by_key(|d| (d.recent_at, d.file_id)),
+        };
+        let Some(next) = next.cloned() else {
+            turns.wrapped(turn);
+            continue;
+        };
+        turns.passed(turn, &next);
+        turns.started(turn);
+        titles.retain(|d| d.file_id != next.file_id);
+        return (turn, next.file_id);
+    }
+    panic!("no title left");
+}
+
+fn wanted(file_id: i64, recent_at: i64) -> RefitDemand {
+    RefitDemand {
+        file_id,
+        source_size: 1,
+        source_mtime: 1,
+        probe_revision: 1,
+        probe_json: "{}".into(),
+        recent_at,
+        stored_video_index: None,
+        terminal: Vec::new(),
+        queued: None,
+    }
+}
+
+#[test]
+fn recent_and_backlog_titles_alternate_so_neither_waits_for_the_other() {
+    let mut turns = RefitTurns::default();
+    let mut titles: Vec<_> = (1..=6).map(|id| wanted(id, id)).collect();
+    assert_eq!(started(&mut turns, &mut titles), (Turn::Recent, 6));
+    // A new title arrives before every recent turn, for ever; the oldest
+    // files are still reached, one for each of them.
+    let mut backlog = Vec::new();
+    for new in 7..=11 {
+        titles.push(wanted(new, new));
+        let (turn, file) = started(&mut turns, &mut titles);
+        assert_eq!(turn, Turn::Backlog);
+        backlog.push(file);
+        assert_eq!(started(&mut turns, &mut titles), (Turn::Recent, new));
+    }
+    assert_eq!(backlog, [1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn a_walk_that_starts_nothing_keeps_its_turn_and_leaves_the_lane_to_the_other() {
+    let mut turns = RefitTurns::default();
+    turns.started(Turn::Recent);
+    assert_eq!(turns.order(), [Turn::Backlog, Turn::Recent]);
+    // The backlog's page held only titles this node cannot open.
+    turns.passed(Turn::Backlog, &wanted(4, 1));
+    assert_eq!(
+        turns.walk(Turn::Backlog),
+        RefitWalk::Files { after_file_id: 4 }
+    );
+    turns.started(Turn::Recent);
+    assert_eq!(turns.order(), [Turn::Backlog, Turn::Recent]);
+    turns.started(Turn::Backlog);
+    assert_eq!(turns.order(), [Turn::Recent, Turn::Backlog]);
+    // Recent titles this node cannot open are walked past, then looked at
+    // again once something starts from that walk.
+    turns.passed(Turn::Recent, &wanted(9, 50));
+    assert_eq!(
+        turns.walk(Turn::Recent),
+        RefitWalk::Recent {
+            after: Some(RecentPosition {
+                recent_at: 50,
+                file_id: 9
+            })
+        }
+    );
+    turns.started(Turn::Recent);
+    assert_eq!(turns.walk(Turn::Recent), RefitWalk::Recent { after: None });
 }

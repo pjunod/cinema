@@ -34,7 +34,9 @@ use plurx_core::{
             CancelJob, CandidateCursor, ClaimJob, EnqueueJob, EnqueueOutcome, JobKind, JobPayload,
             JobRequest, JobSettlement, JobState, PrioritizedEnhancementJob,
         },
-        dv_refit_jobs::{RebindRefit, RefitDemand, RefitSceneRow, RefitTitle},
+        dv_refit_jobs::{
+            RebindRefit, RecentPosition, RefitDemand, RefitSceneRow, RefitTitle, RefitWalk,
+        },
     },
     transcode::{
         dv_refit::FIT_VERSION,
@@ -64,6 +66,86 @@ pub(super) struct RefitTask {
     file_id: i64,
     probe_pipeline: String,
     probe_after: Option<CandidateCursor>,
+}
+
+/// Demanded titles read per walk and tick.
+const DEMAND_PAGE: u32 = 16;
+
+/// Which demand walk a start serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Turn {
+    /// The most recently played, added or replaced title first.
+    Recent,
+    /// Every title in file order.
+    Backlog,
+}
+
+/// Where the lane's two demand walks stand. Starts alternate between them
+/// while both have work: a title someone just played or added waits for at
+/// most the running fit and one backlog fit, and a steady flow of recent
+/// titles never holds the backlog back.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct RefitTurns {
+    after_file_id: i64,
+    after_recent: Option<RecentPosition>,
+    backlog_next: bool,
+}
+
+impl RefitTurns {
+    /// The walk whose turn it is, then the other: a walk that starts nothing
+    /// leaves the lane to the other one and keeps its turn.
+    pub(super) fn order(&self) -> [Turn; 2] {
+        if self.backlog_next {
+            [Turn::Backlog, Turn::Recent]
+        } else {
+            [Turn::Recent, Turn::Backlog]
+        }
+    }
+
+    pub(super) fn walk(&self, turn: Turn) -> RefitWalk {
+        match turn {
+            Turn::Recent => RefitWalk::Recent {
+                after: self.after_recent,
+            },
+            Turn::Backlog => RefitWalk::Files {
+                after_file_id: self.after_file_id,
+            },
+        }
+    }
+
+    /// The walk is past `demand`: it started, or cannot start here now.
+    pub(super) fn passed(&mut self, turn: Turn, demand: &RefitDemand) {
+        match turn {
+            Turn::Recent => self.after_recent = Some(demand.recent_position()),
+            Turn::Backlog => self.after_file_id = demand.file_id,
+        }
+    }
+
+    /// The walk reached its end and begins again.
+    pub(super) fn wrapped(&mut self, turn: Turn) {
+        match turn {
+            Turn::Recent => self.after_recent = None,
+            Turn::Backlog => self.after_file_id = 0,
+        }
+    }
+
+    /// A start spends the turn. The next recent turn looks from the top, so
+    /// it sees whatever was played or added during this fit.
+    pub(super) fn started(&mut self, turn: Turn) {
+        self.backlog_next = turn == Turn::Recent;
+        if turn == Turn::Recent {
+            self.after_recent = None;
+        }
+    }
+}
+
+/// What one start attempt over a list of demands came to.
+enum Attempt {
+    Started(Box<RefitTask>),
+    /// Nothing in the list could start here now.
+    Nothing,
+    /// The node has no room for a fit: no other list would start either.
+    NoRoom,
 }
 
 /// The fit identity (decision G): the source, the selected video stream,
@@ -189,97 +271,141 @@ async fn prune(state: &ProbeDeps) {
 
 impl RefitTask {
     /// Starts at most one fit, after the title lane found no title scan to
-    /// run. `after` walks the demand by file across ticks.
+    /// run: from the walk whose turn it is, else from the other.
     pub(super) async fn start(
         state: &ProbeDeps,
         boot: &str,
-        after: &mut i64,
+        turns: &mut RefitTurns,
     ) -> Result<Option<Self>, StoreError> {
-        Self::start_turn(state, boot, after, None).await
-    }
-
-    pub(super) async fn start_turn(
-        state: &ProbeDeps,
-        boot: &str,
-        after: &mut i64,
-        prioritized: Option<&[PrioritizedEnhancementJob]>,
-    ) -> Result<Option<Self>, StoreError> {
-        let authority = state.jobs.execution_authority();
-        if !authority.may_execute_job(JobKind::DvRefit).await {
-            return Ok(None);
-        }
-        let tools = match ToolSet::capture().await {
-            Ok(Some(tools)) => tools,
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                tracing::debug!(%error, "F+ helper unavailable");
-                return Ok(None);
-            }
-        };
-        let Some(probe_pipeline) = plurx_core::scan::probe::pipeline_digest().await else {
+        let Some((tools, probe_pipeline)) = Self::ready(state).await else {
             return Ok(None);
         };
-        Self::start_with(state, boot, after, tools, probe_pipeline, prioritized).await
-    }
-
-    pub(super) async fn start_with(
-        state: &ProbeDeps,
-        boot: &str,
-        after: &mut i64,
-        tools: Arc<ToolSet>,
-        probe_pipeline: String,
-        prioritized: Option<&[PrioritizedEnhancementJob]>,
-    ) -> Result<Option<Self>, StoreError> {
-        let authority = state.jobs.execution_authority();
         let helper = tools.refit_helper_identity();
         let include_all = enabled(state.store.as_ref()).await?;
-        let demands = if let Some(jobs) = prioritized {
-            let mut demands = Vec::new();
-            for job in jobs.iter().filter(|job| job.kind == JobKind::DvRefit) {
-                let demand = state
-                    .store
-                    .dv_refit_demands(
-                        &helper,
-                        FIT_VERSION,
-                        include_all,
-                        job.file_id.saturating_sub(1),
-                        1,
-                    )
-                    .await?
-                    .into_iter()
-                    .next();
-                if let Some(demand) = demand.filter(|demand| {
-                    demand.file_id == job.file_id
-                        && demand
-                            .queued
-                            .as_ref()
-                            .is_some_and(|queued| queued.job_id == job.id)
-                }) {
-                    demands.push(demand);
-                }
-            }
-            demands
-        } else {
-            state
+        for turn in turns.order() {
+            let demands = state
                 .store
-                .dv_refit_demands(&helper, FIT_VERSION, include_all, *after, 16)
-                .await?
-        };
-        if prioritized.is_none() && demands.is_empty() {
-            *after = 0;
-            prune(state).await;
-            return Ok(None);
+                .dv_refit_demands(
+                    &helper,
+                    FIT_VERSION,
+                    include_all,
+                    turns.walk(turn),
+                    DEMAND_PAGE,
+                )
+                .await?;
+            if demands.is_empty() {
+                turns.wrapped(turn);
+                if turn == Turn::Backlog {
+                    prune(state).await;
+                }
+                continue;
+            }
+            match Self::start_first(
+                state,
+                boot,
+                demands,
+                &tools,
+                &probe_pipeline,
+                Some((turn, &mut *turns)),
+            )
+            .await?
+            {
+                Attempt::Started(task) => {
+                    turns.started(turn);
+                    return Ok(Some(*task));
+                }
+                Attempt::Nothing => {}
+                Attempt::NoRoom => return Ok(None),
+            }
         }
+        Ok(None)
+    }
+
+    /// Starts the first startable fit an administrator moved to the front.
+    pub(super) async fn start_prioritized(
+        state: &ProbeDeps,
+        boot: &str,
+        jobs: &[PrioritizedEnhancementJob],
+    ) -> Result<Option<Self>, StoreError> {
+        let Some((tools, probe_pipeline)) = Self::ready(state).await else {
+            return Ok(None);
+        };
+        let helper = tools.refit_helper_identity();
+        let include_all = enabled(state.store.as_ref()).await?;
+        let mut demands = Vec::new();
+        for job in jobs.iter().filter(|job| job.kind == JobKind::DvRefit) {
+            let demand = state
+                .store
+                .dv_refit_demands(
+                    &helper,
+                    FIT_VERSION,
+                    include_all,
+                    RefitWalk::Files {
+                        after_file_id: job.file_id.saturating_sub(1),
+                    },
+                    1,
+                )
+                .await?
+                .into_iter()
+                .next();
+            if let Some(demand) = demand.filter(|demand| {
+                demand.file_id == job.file_id
+                    && demand
+                        .queued
+                        .as_ref()
+                        .is_some_and(|queued| queued.job_id == job.id)
+            }) {
+                demands.push(demand);
+            }
+        }
+        match Self::start_first(state, boot, demands, &tools, &probe_pipeline, None).await? {
+            Attempt::Started(task) => Ok(Some(*task)),
+            Attempt::Nothing | Attempt::NoRoom => Ok(None),
+        }
+    }
+
+    /// The helper and probe pipeline of a node that may run a fit now.
+    async fn ready(state: &ProbeDeps) -> Option<(Arc<ToolSet>, String)> {
+        let authority = state.jobs.execution_authority();
+        if !authority.may_execute_job(JobKind::DvRefit).await {
+            return None;
+        }
+        let tools = match ToolSet::capture().await {
+            Ok(tools) => tools?,
+            Err(error) => {
+                tracing::debug!(%error, "F+ helper unavailable");
+                return None;
+            }
+        };
+        let probe_pipeline = plurx_core::scan::probe::pipeline_digest().await?;
+        Some((tools, probe_pipeline))
+    }
+
+    /// Claims and starts the first of `demands` that can run here. `walk` is
+    /// the demand walk they came from; prioritized jobs have none, and only
+    /// ever start the job the administrator moved.
+    async fn start_first(
+        state: &ProbeDeps,
+        boot: &str,
+        demands: Vec<RefitDemand>,
+        tools: &Arc<ToolSet>,
+        probe_pipeline: &str,
+        mut walk: Option<(Turn, &mut RefitTurns)>,
+    ) -> Result<Attempt, StoreError> {
+        let authority = state.jobs.execution_authority();
+        let helper = tools.refit_helper_identity();
+        let prioritized = walk.is_none();
         let mut admission = None;
         for demand in demands {
-            if prioritized.is_none() {
-                *after = demand.file_id;
+            let before = walk.as_ref().map(|(_, turns)| **turns);
+            if let Some((turn, turns)) = walk.as_mut() {
+                turns.passed(*turn, &demand);
             }
             let Some(source) = source_of(&demand, &helper) else {
                 continue;
             };
             if let Some(rebind) = rebind_of(&demand, &source) {
-                if prioritized.is_none() {
+                if !prioritized {
                     state.store.rebind_dv_refit(rebind).await?;
                 }
                 continue;
@@ -298,13 +424,17 @@ impl RefitTask {
                 admission = state.transcode.admit_dv_refit(RESERVED_THREADS).await;
             }
             if admission.is_none() {
-                return Ok(None);
+                // Refused only for room: the title keeps its place.
+                if let (Some((_, turns)), Some(before)) = (walk.as_mut(), before) {
+                    **turns = before;
+                }
+                return Ok(Attempt::NoRoom);
             }
             let now = now_ms();
             let key = identity(&source);
             let id = match &demand.queued {
                 Some(queued) if queued.identity == key => queued.job_id.clone(),
-                _ if prioritized.is_some() => continue,
+                _ if prioritized => continue,
                 stale => {
                     // A queued job for an identity that is no longer current
                     // (an older helper or source) can never publish.
@@ -335,7 +465,7 @@ impl RefitTask {
             let Some(candidate) = state.store.background_job(&id).await? else {
                 continue;
             };
-            if prioritized.is_some() && candidate.state != JobState::Queued {
+            if prioritized && candidate.state != JobState::Queued {
                 continue;
             }
             let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
@@ -379,22 +509,22 @@ impl RefitTask {
                 state.clone(),
                 file,
                 source,
-                tools,
+                Arc::clone(tools),
                 admission.take().expect("admitted"),
                 job,
                 active,
                 cancel.clone(),
             );
-            return Ok(Some(Self {
+            return Ok(Attempt::Started(Box::new(Self {
                 work: Box::pin(work),
                 cancel,
                 job_id: id,
                 file_id,
-                probe_pipeline,
+                probe_pipeline: probe_pipeline.to_owned(),
                 probe_after: None,
-            }));
+            })));
         }
-        Ok(None)
+        Ok(Attempt::Nothing)
     }
 
     #[cfg(all(test, target_os = "linux"))]

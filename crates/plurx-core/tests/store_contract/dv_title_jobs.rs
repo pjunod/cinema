@@ -4101,7 +4101,13 @@ async fn m7_candidate_slots_survive_reprobe_duplicate_catalogue_ids_and_owner_ch
         let owner_a = authority(&demand, job.token.unwrap(), &scanner, 1001);
         let fit_method = plurx_core::transcode::dv_refit::FIT_VERSION;
         assert!(store
-            .dv_refit_demands(&scanner, fit_method, true, 0, 16)
+            .dv_refit_demands(
+                &scanner,
+                fit_method,
+                true,
+                plurx_core::store::dv_refit_jobs::RefitWalk::Files { after_file_id: 0 },
+                16
+            )
             .await
             .unwrap()
             .is_empty());
@@ -4118,7 +4124,13 @@ async fn m7_candidate_slots_survive_reprobe_duplicate_catalogue_ids_and_owner_ch
             .await
             .unwrap());
         assert!(store
-            .dv_refit_demands(&scanner, fit_method, true, 0, 16)
+            .dv_refit_demands(
+                &scanner,
+                fit_method,
+                true,
+                plurx_core::store::dv_refit_jobs::RefitWalk::Files { after_file_id: 0 },
+                16
+            )
             .await
             .unwrap()
             .iter()
