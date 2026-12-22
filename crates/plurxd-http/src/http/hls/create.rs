@@ -2634,7 +2634,7 @@ pub(crate) fn muxed_catalog_audio_claim(
 /// Whether a split preference outranks the muxed copy of a soundtrack that
 /// needs its own sample entry (TrueHD, DTS). The preference is about how the
 /// title is packaged; it must not cost a client the source audio its muxed
-/// presentation carries (AUDIO-TRANSPORT-PARITY-PLAN 3.6). It holds where:
+/// presentation carries (SPLIT-HLS-RENDITION-CONTRACT section 7). It holds where:
 ///
 /// - the source is Dolby Vision. A copy of its HDR10 base layer can have its
 ///   picture upgraded in place, and only while its soundtrack is split off.
