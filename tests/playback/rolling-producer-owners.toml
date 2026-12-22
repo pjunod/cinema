@@ -771,6 +771,8 @@ replacement = "every new sleep requires classification; actor-managed producer v
 # root's terminal latch (try_wait) at 10 ms inside its 5 s bound; the supervisor stays joined to the held
 # diagnostic reader, and the test-only terminal Notify on AttemptChild was removed.
 # local_direct.rs 1 -> 2: the bounded 1 ms retry in settle_returned_local_direct (see namespaced-time-constructor).
+# Queued output turn (#2820): +3 test-only sleeps in transcode/tests/output_preparation_turn.rs, two 5 ms polls
+# and one 100 ms stand-in job. They space observations and own no task, process or permit.
 [symbols.occurrences]
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 8
 "crates/plurxd-media-core/src/transcode/local_direct.rs" = 2
@@ -799,6 +801,7 @@ replacement = "every new sleep requires classification; actor-managed producer v
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 7
 "crates/plurxd-media-core/src/transcode/tests/chunk_07.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 2
+"crates/plurxd-media-core/src/transcode/tests/output_preparation_turn.rs" = 3
 "crates/plurxd-media-core/src/transcode/tests/rolling_grid_campaign.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 18
 "crates/plurxd-media-core/src/transcode/tests/source_fixed_native.rs" = 1
@@ -3195,6 +3198,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Each moves the job's lease, single-flight guard and running mark into the
 # task, which releases them when the run settles. No process or source owner.
 # chunk_01.rs 7 -> 11 (#2393 terminal producer verdict): the lease loop and request-hammer tasks of the verdict tests, aborted at test end. Test-only.
+# Queued output turn (#2820): +2 test-only tasks in state/output_preparation_drain_tests.rs: the scratch
+# sampler, aborted once it has sampled, and the producer pass each test joins under a timeout. No process.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3236,6 +3241,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-app/src/sharing_asset_client.rs" = 1
 "crates/plurxd-app/src/sharing_client.rs" = 4
 "crates/plurxd-app/src/sharing_playback_client.rs" = 3
+"crates/plurxd-app/src/state/output_preparation_drain_tests.rs" = 2
 "crates/plurxd-app/src/state/store_metrics_tests.rs" = 1
 "crates/plurxd-app/src/state/tests.rs" = 16
 # Two awaited blocking owners scan the held spool and materialize verified fragments.
@@ -5244,6 +5250,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # bounds the preparation gate's accepted-capabilities read by the existing PREPARATION_STORE_BUDGET
 # before staging. A timeout stages as before; it owns no task, timer task, retry or process.
 # Viewer AI subtitle quick wins (#2721): worker.rs extracts the existing loop wait into idle(), whose new wake test adds a test-only deadline (+1); subtitle_translation_tests.rs +1 test-only 5 ms sleep in the cue-lease reuse test. No production timer, task or process: http/subtitle_translation_tests.rs 1 -> 2, subtitle_translation_app/worker.rs 1 -> 2.
+# Queued output turn (#2820): job_manager.rs 16 -> 18, net. The minute drain sleeps in its own loop inside the
+# same background_work_loop join, and await_preparation_claim polls Stop and the output switch each second in
+# the claim's own select, so the poll ends with the claim. Neither owns a task, process or permit. The other
+# +14 are test-only bounds and polls in output_preparation_drain_tests.rs and output_preparation_turn.rs.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5278,7 +5288,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-app/src/auth_state.rs" = 1
 "crates/plurxd-app/src/backup.rs" = 7
 "crates/plurxd-app/src/hls_route_hooks.rs" = 1
-"crates/plurxd-app/src/job_manager.rs" = 16
+"crates/plurxd-app/src/job_manager.rs" = 18
 "crates/plurxd-app/src/library_search.rs" = 12
 "crates/plurxd-app/src/library_search/semantic.rs" = 2
 "crates/plurxd-app/src/library_search/semantic_work.rs" = 1
@@ -5289,6 +5299,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-app/src/sharing_client.rs" = 8
 "crates/plurxd-app/src/sharing_direct_client.rs" = 5
 "crates/plurxd-app/src/sharing_playback_client.rs" = 11
+"crates/plurxd-app/src/state/output_preparation_drain_tests.rs" = 10
 "crates/plurxd-app/src/state/tests.rs" = 40
 # The same fenced heartbeat interval and expiry follow the shared Analysis lease.
 "crates/plurxd-app/src/subtitle_work.rs" = 6
@@ -5609,6 +5620,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 27
 "crates/plurxd-media-core/src/transcode/tests/chunk_07.rs" = 11
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 15
+"crates/plurxd-media-core/src/transcode/tests/output_preparation_turn.rs" = 4
 "crates/plurxd-media-core/src/transcode/tests/rolling_grid_campaign.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 41
 "crates/plurxd-media-core/src/transcode/tests/source_fixed_native.rs" = 7
