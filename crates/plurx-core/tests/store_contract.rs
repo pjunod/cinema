@@ -917,6 +917,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "subtitle_job_intents",
     "enqueue_subtitle_job",
     "write_subtitle_job",
+    "retire_superseded_subtitle_sources",
     "artwork_locations",
     "transcode_copy_sources",
     "artwork_variant",
@@ -23921,7 +23922,11 @@ fn contract_inventory_matches_every_store_method() {
     // cores. Background-job store, beside `promote_translation_source`;
     // covered on both backends by
     // unconfirmed_bindings_confirm_or_retire_on_every_backend.
-    assert_eq!(declared.len(), 703, "review the Store method count");
+    // 703 -> 704: `retire_superseded_subtitle_sources` cancels queued subtitle
+    // extractions whose engine no live node reports. Background-job store,
+    // beside `write_subtitle_job`; covered on both backends by
+    // background_jobs::extractions_of_a_retired_engine_are_cancelled_and_backfill_resumes.
+    assert_eq!(declared.len(), 704, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
