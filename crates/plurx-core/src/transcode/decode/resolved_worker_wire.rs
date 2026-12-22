@@ -327,7 +327,7 @@ fn geometry(
         rate_profile: request.rate_profile,
         frame_rate: request
             .rate_profile
-            .and_then(|_| facts.frame_rate().value()),
+            .and_then(|_| facts.planned_frame_rate()),
     };
     Ok((Some(normalization), Some(dimensions)))
 }
@@ -447,19 +447,23 @@ mod tests {
             .qualifying_artifacts(ArtifactQualification::HealthQualified);
         let restrictions = AttemptRestrictions::none();
         let restricted = AttemptRestrictions::requiring(DecodeBackend::Software);
-        for (request, policy, restrictions) in [
-            (&request, &policy, &restrictions),
-            (&auto, &policy, &restricted),
-            (&auto, &override_policy, &restrictions),
+        // The worker rebuilds the planned rate, so it must round it the same way.
+        let mut off_nominal = facts.clone();
+        off_nominal.frame_rate.value = Rational::new(2_397, 100);
+        for (request, facts, policy, restrictions) in [
+            (&request, &facts, &policy, &restrictions),
+            (&auto, &facts, &policy, &restricted),
+            (&auto, &facts, &override_policy, &restrictions),
+            (&auto, &off_nominal, &policy, &restrictions),
         ] {
-            let expected = resolve_transcode(request, &facts, &caps, policy, restrictions)
+            let expected = resolve_transcode(request, facts, &caps, policy, restrictions)
                 .expect("canonical finite plan");
             let frame = expected.encode_worker_wire(&AUTHORITY).expect("plan frame");
             assert_eq!(frame.len(), ResolvedTranscode::WORKER_WIRE_MAX_BYTES);
             let decoded = ResolvedTranscode::decode_worker_wire(
                 &frame,
                 request,
-                &facts,
+                facts,
                 &caps,
                 policy,
                 restrictions,

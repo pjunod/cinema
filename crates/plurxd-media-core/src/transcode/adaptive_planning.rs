@@ -362,6 +362,8 @@ impl TranscodeManager {
                     )
                 },
             )?;
+        } else {
+            grid = crate::vodencode::planned_frame_grid(grid, file);
         }
         let output = plan.output_contract();
         let same_raster = transcode::output_size(file, options.target_height)

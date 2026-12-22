@@ -1151,6 +1151,19 @@ impl DecodeFacts {
         self.frame_rate
     }
 
+    /// The rate a rate-controlled plan encodes at: the standard cadence the
+    /// measured rate stands for, as every other rung's frame grid has it, so
+    /// rungs of one title can pair. Dolby Vision keeps the measured rate.
+    pub(crate) fn planned_frame_rate(&self) -> Option<Rational> {
+        let measured = self.frame_rate.value()?;
+        if self.dolby_vision.profile.is_some() {
+            return Some(measured);
+        }
+        super::nominal_cadence(f64::from(measured.numerator) / f64::from(measured.denominator))
+            .and_then(|(numerator, denominator)| Rational::new(numerator, denominator))
+            .or(Some(measured))
+    }
+
     pub fn field_order(&self) -> Option<&str> {
         self.field_order.as_deref()
     }
@@ -4021,7 +4034,7 @@ pub fn resolve_transcode(
             rate_profile: request.rate_profile,
             frame_rate: request
                 .rate_profile
-                .and_then(|_| facts.frame_rate().value()),
+                .and_then(|_| facts.planned_frame_rate()),
         })
     } else {
         None

@@ -248,6 +248,35 @@ fn push_shared_audio_interval(
     Some(())
 }
 
+/// The standard cadence a measured average stands for, as a rational.
+///
+/// `avg_frame_rate` is frames over duration, so rounded timestamps or a long
+/// last frame report 23.992 for a 24 fps title, and some Matroska files are
+/// timed at 23.970. HLS `FRAME-RATE` picks the TV's display mode, and a TV has
+/// no such mode. The tolerance is half the 24000/1001-to-24 gap, so the two
+/// never swap; a rate near no standard cadence answers `None`.
+pub fn nominal_cadence(measured: f64) -> Option<(u32, u32)> {
+    const TOLERANCE: f64 = 0.000_499;
+    const CADENCES: [(u32, u32); 13] = [
+        (24_000, 1_001),
+        (24, 1),
+        (25, 1),
+        (30_000, 1_001),
+        (30, 1),
+        (48_000, 1_001),
+        (48, 1),
+        (50, 1),
+        (60_000, 1_001),
+        (60, 1),
+        (100, 1),
+        (120_000, 1_001),
+        (120, 1),
+    ];
+    CADENCES.into_iter().find(|(numerator, denominator)| {
+        (measured * f64::from(*denominator) / f64::from(*numerator) - 1.0).abs() < TOLERANCE
+    })
+}
+
 /// The declared OUTPUT cadence, not a claim that the input is constant-rate.
 /// FFmpeg's fps filter samples the source clock onto this grid, including VFR.
 /// The nearest whole number of frames to two seconds forms a closed GOP:
@@ -287,6 +316,13 @@ impl VodFrameGrid {
             denominator,
             frames_per_segment,
         })
+    }
+
+    /// This grid on the standard cadence it stands for, if there is one.
+    pub fn nominal(self) -> Self {
+        nominal_cadence(f64::from(self.numerator) / f64::from(self.denominator))
+            .and_then(|(numerator, denominator)| Self::new(numerator, denominator))
+            .unwrap_or(self)
     }
 
     pub fn frame_rate(self) -> String {

@@ -2171,6 +2171,14 @@ fn integration_quality_plan(
     file: &plurx_core::domain::MediaFile,
     options: &TranscodeOptions,
 ) -> ResolvedTranscode {
+    integration_quality_plan_at(file, options, "30/1")
+}
+
+fn integration_quality_plan_at(
+    file: &plurx_core::domain::MediaFile,
+    options: &TranscodeOptions,
+    rate: &str,
+) -> ResolvedTranscode {
     use plurx_core::transcode::*;
     let mut options = options.clone();
     options.video_bitrate_kbps = AutoQualityRateProfile::H264Sdr1440P30V1.video_bitrate_kbps();
@@ -2179,7 +2187,7 @@ fn integration_quality_plan(
         &serde_json::json!({"streams":[{
             "index":0,"codec_type":"video","codec_name":"h264","profile":"High",
             "width":3840,"height":2160,"sample_aspect_ratio":"1:1","pix_fmt":"yuv420p",
-            "avg_frame_rate":"30/1","r_frame_rate":"30/1","color_transfer":"bt709",
+            "avg_frame_rate":rate,"r_frame_rate":rate,"color_transfer":"bt709",
             "side_data_list":[{"side_data_type":"Display Matrix","rotation":0,
             "displaymatrix":"00000000: 65536 0 0\n00000001: 0 65536 0\n00000002: 0 0 1073741824\n"}]
         }]}),
@@ -2384,6 +2392,42 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
         )
         .expect("rolling catalog");
     assert_eq!(rolling.audio, request.audio_delivery);
+}
+
+/// The 1440p rung plans its own rate. It must be the other rungs' grid, or a
+/// 1440p and 1080p pair of one title is refused, and it must be the rate its
+/// own filter graph produces.
+#[test]
+fn a_1440p_plan_encodes_on_the_grid_of_the_other_rungs() {
+    let mut file = profile5_file();
+    file.width = Some(3840);
+    file.height = Some(2160);
+    file.video_codec = Some("h264".into());
+    file.hdr = None;
+    file.hdr_format = None;
+    file.dolby_vision = Default::default();
+    let options = TranscodeOptions {
+        target_height: 1440,
+        ..TranscodeOptions::default()
+    };
+    for average in ["2397/100", "23994/1001", "1199/50", "24000/1001", "20/1"] {
+        let plan = integration_quality_plan_at(&file, &options, average);
+        let planned = plan
+            .output_contract()
+            .normalized_geometry()
+            .and_then(|geometry| geometry.frame_rate)
+            .expect("a planned rate");
+        let probe = serde_json::json!({"streams": [{"codec_type": "video",
+            "avg_frame_rate": average, "r_frame_rate": average}]})
+        .to_string();
+        let measured = crate::vodencode::frame_grid(Some(&probe)).expect("a grid");
+        let grid = crate::vodencode::planned_frame_grid(measured, &file);
+        assert_eq!(
+            (planned.numerator(), planned.denominator()),
+            (grid.numerator, grid.denominator),
+            "{average}"
+        );
+    }
 }
 
 #[test]

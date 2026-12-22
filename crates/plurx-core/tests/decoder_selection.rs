@@ -671,6 +671,21 @@ fn macos_processing_continuous_vod_does_not_relax_rate_or_auto_quality_contracts
     ));
     assert!(graph.ends_with(",setsar=1"));
     assert!(!graph.contains("hwdownload"));
+    // A TV has no 23.970 mode, so the graph runs on the cadence it stands for.
+    let mut off_nominal = macos_stream(false);
+    off_nominal["avg_frame_rate"] = json!("2397/100");
+    off_nominal["r_frame_rate"] = json!("2397/100");
+    let nominal = resolve_transcode(
+        &auto,
+        &facts(off_nominal),
+        &caps,
+        &policy,
+        &AttemptRestrictions::none(),
+    )
+    .expect("off-nominal auto quality route");
+    let args = hls_args(&nominal, &execution);
+    let graph = &args[args.iter().position(|arg| arg == "-vf").expect("vf") + 1];
+    assert!(graph.starts_with("fps=24000/1001,"), "{graph}");
     let mut too_fast = macos_stream(false);
     too_fast["avg_frame_rate"] = json!("60/1");
     too_fast["r_frame_rate"] = json!("60/1");

@@ -87,7 +87,7 @@ pub use pipeline::{Pipeline, ReconstructedPqInput, CANDIDATES as PIPELINE_CANDID
 pub use recipe::{PipelineDigest, Recipe, CACHE_RECIPE_VERSION};
 pub(crate) use vod::VOD_AAC_MAX_SEGMENT_TICKS;
 pub use vod::{
-    vod_audio_anchor, vod_completed_reconstructed_pipe_args, vod_pipe_args,
+    nominal_cadence, vod_audio_anchor, vod_completed_reconstructed_pipe_args, vod_pipe_args,
     vod_pipe_args_with_reorder, vod_pipe_args_with_source_clock, vod_reconstructed_pipe_args,
     vod_reconstructed_video_origin, vod_shared_audio_args, vod_shared_audio_plan,
     vod_split_media_playlist, VodCopyVideoRendition, VodFrameGrid, VodPresentationFamily,

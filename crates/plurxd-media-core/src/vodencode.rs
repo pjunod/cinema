@@ -2722,6 +2722,8 @@ pub(crate) async fn digest_subtitle(file: &std::fs::File) -> Result<String, Stri
 /// Pick a declared output cadence from probe evidence. VFR is deliberately
 /// normalized by the production fps filter; this does not infer that the
 /// source has constant inter-frame intervals.
+///
+/// This is the measurement; an encode runs on [`planned_frame_grid`].
 pub(crate) fn frame_grid(probe: Option<&str>) -> Option<VodFrameGrid> {
     let probe: serde_json::Value = serde_json::from_str(probe?).ok()?;
     probe.get("streams")?.as_array()?.iter().find_map(|stream| {
@@ -2733,6 +2735,26 @@ pub(crate) fn frame_grid(probe: Option<&str>) -> Option<VodFrameGrid> {
             VodFrameGrid::new(numerator.parse().ok()?, denominator.parse().ok()?)
         })
     })
+}
+
+/// The grid an encode of `file` runs on: the standard cadence its measured
+/// rate stands for.
+///
+/// Every surface that reads the grid then declares a rate a TV has a mode
+/// for: an Apple TV matching content plays 23.970 at 60 Hz. Dolby Vision keeps
+/// the measured rate, because its processing maps pictures one to one within a
+/// source tick and its FEL head derives the same grid from the same probe. The
+/// catalog's profile decides, as it does for a rung that plans its own rate
+/// (`DecodeFacts::planned_frame_rate`), so rungs of one title agree.
+pub(crate) fn planned_frame_grid(
+    measured: VodFrameGrid,
+    file: &plurx_core::domain::MediaFile,
+) -> VodFrameGrid {
+    if file.dolby_vision.profile.is_some() {
+        measured
+    } else {
+        measured.nominal()
+    }
 }
 
 #[cfg(test)]

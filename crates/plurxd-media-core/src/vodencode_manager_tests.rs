@@ -2817,9 +2817,38 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
 
 #[tokio::test]
 async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
+    let source = plurx_core::testfixtures::source("h264");
+    encoded_vod_manager_create_serves(source, 24.0).await;
+}
+
+/// A title timed at 23.970 is encoded, and declared, at 23.976: an Apple TV
+/// matching content has a mode for the second and stayed at 60 Hz for the
+/// first.
+#[tokio::test]
+async fn encoded_vod_manager_declares_a_cadence_a_tv_has_a_mode_for() {
+    let base = crate::test_tempdir().expect("off-nominal fixture");
+    let source = base.path().join("off-nominal.mkv");
+    let made = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc2=size=426x240:rate=2397/100:duration=12"])
+        .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=12"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"])
+        .args(["-c:a", "aac", "-ac", "2"])
+        .arg(&source)
+        .output()
+        .await
+        .expect("generate off-nominal source");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    encoded_vod_manager_create_serves(source, 24_000.0 / 1_001.0).await;
+}
+
+async fn encoded_vod_manager_create_serves(source: std::path::PathBuf, frame_rate: f64) {
     use plurx_core::store::SqliteStore;
     let base = crate::test_tempdir().expect("manager fixture");
-    let source = plurx_core::testfixtures::source("h264");
     let probe = plurx_core::scan::probe::probe(&source)
         .await
         .expect("real source probe");
@@ -3013,7 +3042,7 @@ async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
     );
     assert_eq!(file.height, Some(240));
     assert_eq!(file.hdr, None);
-    assert_eq!(context.frame_rate, Some(24.0));
+    assert_eq!(context.frame_rate, Some(frame_rate));
     manager.stop_session(&start.session_id, "test").await;
 
     let mut split = SessionRequest {
@@ -3062,6 +3091,7 @@ async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
         .expect("split presentation")
         .master_text()
         .expect("rendered manifest");
+    assert!(master.contains(&format!("FRAME-RATE={frame_rate:.3}")));
     assert!(master.contains(&format!("video/{video_rendition_id}/index.m3u8")));
     assert!(master.contains(&format!("audio/{}/index.m3u8", soundtrack.rendition_id)));
     for (role, rendition, init_id) in [

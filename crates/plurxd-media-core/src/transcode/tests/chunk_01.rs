@@ -3113,6 +3113,50 @@ fn frozen_frame_rate_declares_the_cadence_a_rounded_average_stands_for() {
     assert_eq!(rate("15/1"), 15.0);
 }
 
+/// A re-encode runs on, and so declares, the cadence a copy of the same title
+/// declares. The averages are real library titles; an Apple TV matching
+/// content played the 23.970 ones at 60 Hz.
+#[test]
+fn an_encoded_grid_is_the_cadence_a_copy_declares() {
+    let mut file = profile5_file();
+    file.dolby_vision = Default::default();
+    let grid_of = |file: &plurx_core::domain::MediaFile, probe: &str| {
+        let measured = crate::vodencode::frame_grid(Some(probe)).expect("a grid");
+        crate::vodencode::planned_frame_grid(measured, file)
+    };
+    for (average, nominal, expected) in [
+        ("2397/100", "2397/100", (24_000, 1_001)),
+        ("23994/1001", "23994/1001", (24_000, 1_001)),
+        ("1199/50", "1199/50", (24_000, 1_001)),
+        ("8512/355", "24000/1001", (24_000, 1_001)),
+        ("324575/12984", "25/1", (25, 1)),
+        ("540900/21637", "100/1", (25, 1)),
+        ("789240/26311", "30/1", (30, 1)),
+        ("24000/1001", "24000/1001", (24_000, 1_001)),
+        // Too large for a grid, so the nominal field answers.
+        ("1814437059/75601540", "24/1", (24, 1)),
+        // Near no standard cadence: kept as measured.
+        ("500/21", "500/21", (500, 21)),
+        ("20/1", "20/1", (20, 1)),
+    ] {
+        let probe = serde_json::json!({"streams": [{"codec_type": "video",
+            "avg_frame_rate": average, "r_frame_rate": nominal}]})
+        .to_string();
+        let grid = grid_of(&file, &probe);
+        assert_eq!((grid.numerator, grid.denominator), expected, "{average}");
+        assert_eq!(
+            Some(f64::from(grid.numerator) / f64::from(grid.denominator)),
+            frozen_video_frame_rate(Some(&probe)),
+            "{average}: a copy and a re-encode must declare one rate"
+        );
+    }
+    // Dolby Vision processing pairs pictures with the measured clock.
+    file.dolby_vision.profile = Some(8);
+    let probe = r#"{"streams":[{"codec_type":"video","avg_frame_rate":"2397/100"}]}"#;
+    let grid = grid_of(&file, probe);
+    assert_eq!((grid.numerator, grid.denominator), (2_397, 100));
+}
+
 #[test]
 fn media_response_publication_maps_attempt_objects_without_url_inference() {
     use crate::playback_control::RollingResponseObject;

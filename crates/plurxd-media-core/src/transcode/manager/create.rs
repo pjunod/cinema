@@ -4440,6 +4440,7 @@ impl TranscodeManager {
                 "the source probe has no usable video cadence; rescan the file",
             )
         })?;
+        grid = crate::vodencode::planned_frame_grid(grid, file);
         let shared_audio_role = req
             .continuous_media
             .as_ref()

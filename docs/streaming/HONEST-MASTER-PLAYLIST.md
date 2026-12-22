@@ -42,6 +42,19 @@ which is the over-claim's opposite and just as dishonest: an Apple TV with
 Match Content on played 24 fps titles at 60 Hz. The one-variant rule and the
 rest of the paragraph above stand.
 
+**Design update, 2026-12-22:** a re-encode is planned on the standard cadence
+its source's measured rate stands for (`planned_frame_grid`, sharing
+`nominal_cadence` with copied video), so the encoder's grid, the masters,
+`sent_stream` and the prepared bound stay one number. Relabelling only the
+master would have misstated the encoder's real output. On an Apple TV with
+Match Content on, one play each of a re-encoded clip: declared 23.970 stayed
+at 60 Hz; 23.977 and 23.976 ran at 24 Hz. In a library snapshot of 6,881
+probed files, six are timed at 23.970. Dolby Vision keeps the measured grid,
+because its processing pairs pictures within one source tick, so a re-encode
+of an off-nominal Dolby Vision title would still declare the measured rate
+(the snapshot has none). The 1440p rung plans its own rate and follows the
+same rule (`planned_frame_rate`), so it still pairs with the other rungs.
+
 **Correction to the review (three, all in your favour):**
 
 1. **The encoded-VOD path already advertises output geometry.**
