@@ -99,7 +99,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [Tone-map corrections](TONE-MAP-CHAIN-CORRECTIONS.md) | 2026-09-20 review plan: hardware-download metadata test, MaxCLL at scan, explicit `peak=`, gamut before curve, dither, image comparison. | open |
 | [Interlace contract](INTERLACE-IN-THE-MEDIA-CONTRACT.md) | Field order contract, deinterlace/frame policy, Live TV field-rate bitrate fix and fixture acceptance. | open |
 | [Independent audio](AUDIO-RESOLVED-INDEPENDENTLY.md) | Independent audio negotiation through recipes, manifests and handoffs. | open |
-| [Audio transport parity](AUDIO-TRANSPORT-PARITY-PLAN.md) | Copy when possible, else best quality, on every transport; [carriers](AUDIO-CARRIER-QUALIFICATION.md). | building |
+| [Audio parity](AUDIO-TRANSPORT-PARITY-PLAN.md) | Copy, else best quality; [carriers](AUDIO-CARRIER-QUALIFICATION.md), [proof](AUDIO-SOURCE-COPY-PROOF.md). | building |
 | [Atmos without TrueHD](AUDIO-ATMOS-WITHOUT-TRUEHD.md) | E-AC-3 JOC and the 7.1.4 object render. | building |
 | [Synthetic downmix](AUDIO-DOWNMIX-SYNTHETIC-QUALIFICATION.md) | Shipped Jellyfin 8.1.3 per-side synthetic downmix measurements, clipping and AAC limiter margin; no real-content, listening, device or output enablement claim. | open |
 | [Downmix qualification](AUDIO-DOWNMIX-REAL-CONTENT-QUALIFICATION.md) | Stereo downmix on real content: the incumbent fold clipped and AC-3/E-AC-3 applied stored levels; shipped float matrix with a −4 dBFS limiter, its encoded-VOD join proof. | open |

@@ -150,25 +150,9 @@ the child and init alongside the projected video. Reopening an issued
 companion requires the same identities. A fresh request without proof
 retains the canonical fallback. Derivatives and other carriers remain open.
 
-**Long-form sources.** A timed-out two-second packet probe on a 46-minute
-Matroska episode returned 2,468 of roughly 87,400 expected E-AC-3 packets.
-A partial census cannot justify sending a source copy. When the bounded
-probe has not finished at an advisory share of the startup deadline, or
-overflows, a Unix cache node requests a local packet proof. Only a verified
-proof replaces the bounded probe; a queued or failed job never does. The
-foreground keeps its existing startup deadline and fallback. A whole-file
-read that exceeds the worker's wall limit fails for a day, not an hour. The
-idle soundtrack worker shares one admission slot with TrueHD preparation.
-It reads the held source under the background job budget and applies
-the same whole-packet, edit, payload and clock checks. A compact record
-stores each packet's hash and size under a 32 MiB per-track bound. The
-normal 64 MiB per-title proof allowance still applies.
-
-A later start checks the completed job, source object, stream ordinal and
-index, codec, layout width, clock, origin, engine and digest. A different
-source or damaged cache cannot supply proof. The encoder still verifies
-the child and init before publication. An issued layout remains exact.
-This does not qualify a new codec, an edited track or a new player.
+**Source-copy proof.** A copy needs a verified census of the whole track.
+[AUDIO-SOURCE-COPY-PROOF.md](AUDIO-SOURCE-COPY-PROOF.md) covers long films,
+issued layouts and what a stored proof must match.
 
 Protocol 26 lets a versioned client take a proven same-program copy on
 this independent child when the selected track would require a lossy
