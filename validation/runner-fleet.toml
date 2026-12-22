@@ -170,14 +170,23 @@ job = "rust_units_archive"
 # shrink its container, move it to a larger class, or raise the class: the
 # ci-fleet config first (a reviewed ci-fleet change), then the row here.
 # ci-fleet's drift blocks when a row allows more than the controller runs.
-# Rows are added when a class is served, in the change that moves jobs to it:
-#
-#   [[label_classes]]
-#   label = "ci-fleet-plurx-light-v1"
-#   max_vcpus = 3
-#   max_memory_mib = 9216
-#   max_disk_gib = 16
-#   guest_overhead_mib = 2048
+# Rows are added when a class is served, in the change that moves jobs to it.
+# A job whose `runs-on` is exactly a class's label needs no runner here and no
+# [[ephemeral_jobs]] row: the class trusts any job of this repository's own
+# branches, and its ci-fleet policy's `hosts` and lease limit bound where and
+# how much it places. No rostered runner may carry a class label.
+
+# The light class: every container job that used to run on `general` (Python,
+# git and small containers; the host-mode `general` jobs stay there). The VM is
+# sized per job from the CI Fleet catalog and the job's own container, up to
+# this ceiling. The disk holds the ~7 GB unpacked plurx-ci image, its layers
+# during the pull and the checkout, so it matches the shard class's 24 GiB.
+[[label_classes]]
+label = "ci-fleet-plurx-light-v1"
+max_vcpus = 3
+max_memory_mib = 9216
+max_disk_gib = 24
+guest_overhead_mib = 2048
 
 # --- lab1: Incus guest host, non-voter -------------------------------------
 [[runners]]

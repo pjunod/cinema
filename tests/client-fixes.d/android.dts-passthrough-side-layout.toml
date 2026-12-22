@@ -1,0 +1,8 @@
+# The broad DTS 5.1(side) advertisement was reverted after AM9 Pro passthrough froze the picture.
+[[fixes]]
+id = "android.dts-passthrough-side-layout"
+commits = ["7cc1e47f2b9927e5b190e5e530f37953390f8e1e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Caps.kt"
+source_anchor = "private fun dtsPaths(context: Context): List<AudioPath>"
+test = "crates/plurx-core/src/playback/audio/paths.rs"
+test_anchor = "fn dts_core_does_not_grant_ma_or_cross_path_combinations()"
