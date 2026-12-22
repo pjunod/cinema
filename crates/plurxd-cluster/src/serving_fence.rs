@@ -219,12 +219,15 @@ struct AuthorityWordValue {
 const AUTHORITY_READY_BIT: u64 = 1 << 63;
 
 impl AuthorityWord {
-    fn new(ready: bool) -> Self {
-        Self(Arc::new(AtomicU64::new(if ready {
-            AUTHORITY_READY_BIT
-        } else {
-            0
-        })))
+    fn new(initial: ServingState) -> Self {
+        Self(Arc::new(AtomicU64::new(
+            initial.loss_generation
+                | if initial.ready {
+                    AUTHORITY_READY_BIT
+                } else {
+                    0
+                },
+        )))
     }
 
     fn load(&self) -> AuthorityWordValue {
@@ -315,7 +318,10 @@ impl TrialServingGeneration {
 impl ServingAuthority {
     pub fn always_ready() -> Self {
         Self {
-            word: AuthorityWord::new(true),
+            word: AuthorityWord::new(ServingState {
+                ready: true,
+                loss_generation: 0,
+            }),
             #[cfg(target_os = "linux")]
             trial_loss: Arc::new(tokio::sync::Notify::new()),
             loss_transitions_pending: Arc::new(AtomicU64::new(0)),
@@ -932,7 +938,11 @@ impl ServingFence {
         let ready = !quorum_managed;
         let initial = ServingState {
             ready,
-            loss_generation: 0,
+            // A node that starts without authority is in its first outage.
+            // Counting it as one gives it a generation newer than the one a
+            // waiter measures from (`outage_baseline`), so its resolution
+            // releases requests held since the start.
+            loss_generation: u64::from(!ready),
         };
         let (state, _) = tokio::sync::watch::channel(initial);
         let transition = Arc::new(tokio::sync::RwLock::new(()));
@@ -940,7 +950,7 @@ impl ServingFence {
             #[cfg(feature = "cluster")]
             metrics: None,
             quorum_managed: Arc::new(AtomicBool::new(quorum_managed)),
-            word: AuthorityWord::new(ready),
+            word: AuthorityWord::new(initial),
             #[cfg(target_os = "linux")]
             trial_loss: Arc::new(tokio::sync::Notify::new()),
             loss_transitions_pending: Arc::new(AtomicU64::new(0)),
@@ -979,6 +989,12 @@ impl ServingFence {
                 return (word.ready && pending_after == 0).then_some(word.loss_generation);
             }
         }
+    }
+
+    /// A fence that starts as a quorum-managed node does: without authority.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn starting_without_authority_for_test() -> Self {
+        Self::initial(true)
     }
 
     pub fn authority(&self) -> ServingAuthority {

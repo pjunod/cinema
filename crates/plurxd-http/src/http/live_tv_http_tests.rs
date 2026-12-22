@@ -550,3 +550,21 @@ async fn live_tv_requests_fail_when_a_loss_outlasts_the_grace() {
         .expect("request after recovery");
     assert_eq!(status, StatusCode::GONE);
 }
+
+/// The capability is the only credential, so one that names no running session
+/// cannot park a request for the length of the grace.
+#[tokio::test]
+async fn a_capability_with_no_session_is_refused_without_waiting() {
+    let (app, state, capability) = playing_owner().await;
+    let (owner, _) = capability.rsplit_once('.').expect("capability parts");
+    let unknown = format!("{owner}.{}", uuid::Uuid::new_v4());
+    state.cluster.test_fence().validation_set_ready(false).await;
+    for dead in [unknown.as_str(), "nonsense"] {
+        let arrived = tokio::time::Instant::now();
+        let (status, _) = spawn_request(&app, "GET", dead, "index.m3u8")
+            .await
+            .expect("dead capability");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(arrived.elapsed(), Duration::ZERO);
+    }
+}

@@ -1499,7 +1499,10 @@ async fn owner_resource(
     state: &AppState,
     request: LiveTvResourceRequest,
 ) -> Result<Response<Body>, ApiError> {
-    state.live_tv.authority().hold_for_outage_resolution().await;
+    state
+        .live_tv
+        .hold_session_request(request.capability())
+        .await;
     if !state.cluster.authority().state().ready {
         return Err(ApiError::typed(
             StatusCode::SERVICE_UNAVAILABLE,

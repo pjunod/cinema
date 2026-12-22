@@ -2866,6 +2866,13 @@ pub mod calls {
         }
     }
 
+    /// A peer read whose sender is proven and whose membership is not yet: it
+    /// may wait, and must be confirmed before it is answered.
+    #[must_use = "an admitted read is not authorized until its peer is confirmed"]
+    pub struct AdmittedPeerRead {
+        node_id: String,
+    }
+
     /// Exact inbound authorization and response signing share the existing
     /// core algorithm, without requiring an outbound HTTP pool.
     #[derive(Clone)]
@@ -2895,6 +2902,36 @@ pub mod calls {
             observe_authorization(
                 self.signer
                     .authorize_internal_peer_read_request(auth, method, path, body)
+                    .await,
+            )
+        }
+        /// Admit a read this node may have to hold through its own loss of
+        /// quorum: who sent it, without the membership proof that needs the
+        /// quorum. [`Self::confirm_read_peer`] completes the authorization.
+        pub async fn admit_read_request(
+            &self,
+            auth: &InternalPeerAuth,
+            method: &str,
+            path: &str,
+            body: &[u8],
+        ) -> Result<Option<AdmittedPeerRead>, MembershipError> {
+            let admitted = observe_authorization(
+                self.signer
+                    .admit_internal_peer_read_request(auth, method, path, body)
+                    .await,
+            )?;
+            Ok(admitted.then(|| AdmittedPeerRead {
+                node_id: auth.node_id.clone(),
+            }))
+        }
+        /// Whether the sender of an admitted read is a live member now.
+        pub async fn confirm_read_peer(
+            &self,
+            read: AdmittedPeerRead,
+        ) -> Result<bool, MembershipError> {
+            observe_authorization(
+                self.signer
+                    .confirm_internal_peer_reader(&read.node_id)
                     .await,
             )
         }
@@ -3068,6 +3105,35 @@ pub mod calls {
                         .authorize_internal_peer_read_request(auth, method, path, body)
                         .await
                 }
+            }
+        }
+
+        async fn admit_internal_peer_read_request(
+            &self,
+            auth: &InternalPeerAuth,
+            method: &str,
+            path: &str,
+            body: &[u8],
+        ) -> Result<bool, MembershipError> {
+            match self {
+                Self::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                Self::Raft(membership) => {
+                    membership
+                        .admit_internal_peer_read_request(auth, method, path, body)
+                        .await
+                }
+            }
+        }
+
+        async fn confirm_internal_peer_reader(
+            &self,
+            node_id: &str,
+        ) -> Result<bool, MembershipError> {
+            match self {
+                Self::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                Self::Raft(membership) => membership.confirm_internal_peer_reader(node_id).await,
             }
         }
 

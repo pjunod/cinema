@@ -363,6 +363,64 @@ async fn a_live_tv_hold_ends_with_the_outage_and_not_a_grace_after_arrival() {
     assert!(authority.is_ready(), "released by the recovery");
 }
 
+/// A node that starts without quorum is in an outage like any other: a held
+/// request goes as soon as authority arrives, and once the grace has passed
+/// later ones are refused at once.
+#[tokio::test(start_paused = true)]
+async fn a_live_tv_hold_resolves_on_a_node_that_starts_without_authority() {
+    let grace = crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
+    let early = Duration::from_millis(800);
+    for arrives in [true, false] {
+        let fence = crate::serving_fence::ServingFence::starting_without_authority_for_test();
+        let authority = LiveTvAuthority::new(fence.authority());
+        let _task = tokio::spawn(authority.clone().serving_fence_loop(fence.subscribe()));
+        let started = tokio::time::Instant::now();
+        let hold = tokio::spawn({
+            let authority = authority.clone();
+            async move { authority.hold_for_outage_resolution().await }
+        });
+        if arrives {
+            tokio::time::sleep(early).await;
+            fence.validation_set_ready(true).await;
+            hold.await.expect("hold");
+            assert!(started.elapsed() < early + Duration::from_millis(5));
+            assert!(authority.is_ready());
+        } else {
+            hold.await.expect("hold");
+            assert!(started.elapsed() >= grace);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let late = tokio::time::Instant::now();
+            authority.hold_for_outage_resolution().await;
+            assert_eq!(late.elapsed(), Duration::ZERO, "already expired");
+        }
+    }
+}
+
+/// After an expired outage, a recovery and a new loss that reach the loop as
+/// one notification are a new outage: the old `Expired` does not answer for
+/// it, and its recovery releases the hold.
+#[tokio::test(start_paused = true)]
+async fn an_expired_live_tv_outage_does_not_answer_for_the_next_one() {
+    let grace = crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
+    let (fence, authority, _task) = live_tv_authority_under_test();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    fence.validation_set_ready(false).await;
+    tokio::time::sleep(grace + Duration::from_millis(5)).await;
+    fence.validation_set_ready(true).await;
+    fence.validation_set_ready(false).await;
+    let hold = authority.hold_for_outage_resolution();
+    tokio::pin!(hold);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), hold.as_mut())
+            .await
+            .is_err(),
+        "the new outage is not over"
+    );
+    fence.validation_set_ready(true).await;
+    hold.await;
+    assert!(authority.is_ready());
+}
+
 /// The running session's own fence, through a loss inside the grace and
 /// one that outlasts it: kept and answered retryably first, ended after.
 #[tokio::test]

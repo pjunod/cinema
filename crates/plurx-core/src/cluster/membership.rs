@@ -9733,6 +9733,35 @@ impl MembershipManager {
         path: &str,
         body: &[u8],
     ) -> Result<bool, MembershipError> {
+        if !self
+            .admit_internal_peer_read_request(auth, method, path, body)
+            .await?
+        {
+            return Ok(false);
+        }
+        let authorized = self
+            .cached_live_peer_authority(
+                &auth.node_id,
+                PeerAuthorityRole::CommittedMember,
+                Some((auth.timestamp_ms, INTERNAL_READ_AUTH_WINDOW_MS as u64)),
+            )
+            .await?;
+        Ok(authorized
+            && unix_ms()?.abs_diff(auth.timestamp_ms) <= INTERNAL_READ_AUTH_WINDOW_MS as u64)
+    }
+
+    /// The half of [`Self::authorize_internal_peer_read_request`] that needs
+    /// no quorum: the exact request, its age on arrival, its signature and its
+    /// single-use nonce. It proves who sent the request, not that the sender
+    /// is still a member: a caller that waits out a loss of quorum finishes
+    /// with [`Self::confirm_internal_peer_reader`] before it answers.
+    pub async fn admit_internal_peer_read_request(
+        &self,
+        auth: &InternalPeerAuth,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<bool, MembershipError> {
         let inner = self.replicated_inner()?;
         let now = unix_ms()?;
         if auth.target_node_id != inner.identity.node_id
@@ -9783,18 +9812,18 @@ impl MembershipManager {
         if !self.admit_internal_read_replay(&auth.node_id, &auth.nonce)? {
             return Ok(false);
         }
-        if unix_ms()?.abs_diff(auth.timestamp_ms) > INTERNAL_READ_AUTH_WINDOW_MS as u64 {
-            return Ok(false);
-        }
-        let authorized = self
-            .cached_live_peer_authority(
-                &auth.node_id,
-                PeerAuthorityRole::CommittedMember,
-                Some((auth.timestamp_ms, INTERNAL_READ_AUTH_WINDOW_MS as u64)),
-            )
-            .await?;
-        Ok(authorized
-            && unix_ms()?.abs_diff(auth.timestamp_ms) <= INTERNAL_READ_AUTH_WINDOW_MS as u64)
+        Ok(unix_ms()?.abs_diff(auth.timestamp_ms) <= INTERNAL_READ_AUTH_WINDOW_MS as u64)
+    }
+
+    /// The other half: the sender of an admitted read is a live committed
+    /// member now. The request's age was judged on arrival and its nonce is
+    /// spent, so only the membership proof has to be current.
+    pub async fn confirm_internal_peer_reader(
+        &self,
+        node_id: &str,
+    ) -> Result<bool, MembershipError> {
+        self.cached_live_peer_authority(node_id, PeerAuthorityRole::CommittedMember, None)
+            .await
     }
 
     async fn cached_live_peer_authority(

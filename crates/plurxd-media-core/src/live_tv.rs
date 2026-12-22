@@ -3875,7 +3875,7 @@ impl LiveTvAuthority {
     /// The hold is read-only. It never spends or resets the outage budget, and
     /// it ends at the outage's own expiry or one grace after arrival,
     /// whichever is first.
-    pub async fn hold_for_outage_resolution(&self) {
+    pub(crate) async fn hold_for_outage_resolution(&self) {
         let deadline =
             tokio::time::Instant::now() + crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
         while let Some(baseline) = self.serving.outage_baseline() {
@@ -4090,6 +4090,27 @@ impl LiveTvManager {
             Arc::new(LocalDvrTrialAuthority(Arc::clone(self)))
                 as Arc<dyn crate::admission::LocalTrialAuthority>
         })
+    }
+
+    /// Hold a request on an existing session through a loss of this node's
+    /// serving authority ([`LiveTvAuthority::hold_for_outage_resolution`]).
+    /// The capability is the request's whole credential, so one that names
+    /// nothing worth waiting for (malformed, or this node's and not running
+    /// here) is not held, and meets the fenced refusal at once.
+    pub async fn hold_session_request(&self, capability: &str) {
+        let Ok(owner) = capability_owner(capability) else {
+            return;
+        };
+        let running = owner != self.node_id
+            || self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sessions
+                .contains_key(capability);
+        if running {
+            self.serving.hold_for_outage_resolution().await;
+        }
     }
 
     /// Live TV's serving authority, for the loop that resolves its losses.
