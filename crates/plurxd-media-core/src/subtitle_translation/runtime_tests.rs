@@ -1739,6 +1739,10 @@ impl super::super::TranslationOwners for NoOwners {
     > {
         Ok(None)
     }
+
+    async fn learner(&self, _: &str) -> Result<bool, plurxd_cluster::cluster::ClusterError> {
+        Ok(false)
+    }
 }
 
 /// After a viewer's preparation binds, the carried turn schedules only that
