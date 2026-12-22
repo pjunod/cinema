@@ -11,7 +11,7 @@ use super::fragment_index_cluster::{
 };
 use super::fragment_index_cluster::{
     ANALYSIS_CANONICAL_CTE, ANALYSIS_TERMINAL_IDENTITY_INDEX_SCHEMA, SUBTITLE_BACKFILL_CANDIDATES,
-    SUBTITLE_BACKFILL_DIAGNOSTICS, SUBTITLE_BACKFILL_QUEUED, SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS,
+    SUBTITLE_BACKFILL_DIAGNOSTICS, SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS,
 };
 use super::hiqlite::{database_error, validate_sql, HiqliteAuthStore};
 use super::{
@@ -1880,15 +1880,18 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .collect())
     }
 
-    async fn subtitle_backfill_queued(&self) -> Result<i64, StoreError> {
+    async fn subtitle_backfill_queued(
+        &self,
+        live_engines: Option<&super::LiveAnalysisEngines>,
+    ) -> Result<i64, StoreError> {
         // A local replica read: it only sizes the backfill runway. See the
         // trait method for why a stale answer is safe.
         Ok(self
             .client()
             .query_map::<SchemaCountRow, _>(
                 "subtitle_backfill_queued",
-                SUBTITLE_BACKFILL_QUEUED,
-                params!(),
+                super::fragment_index_cluster::subtitle_backfill_queued_sql(),
+                params!(super::live_engines_param(live_engines)),
             )
             .await?
             .into_iter()
@@ -3059,6 +3062,31 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(database_error)?;
         Ok(counts.last() == Some(&1))
+    }
+
+    async fn retire_stranded_subtitle_requests(
+        &self,
+        request_ids: &[String],
+        live: &super::LiveAnalysisEngines,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let Some((ids, live)) =
+            super::fragment_index_cluster::stranded_subtitle_parameters(request_ids, live)?
+        else {
+            return Ok(0);
+        };
+        let statements: Vec<_> = super::fragment_index_cluster::retire_stranded_subtitle_sql()
+            .into_iter()
+            .map(|sql| (sql, params!(now_ms, &ids, &live)))
+            .collect();
+        let counts = self
+            .client()
+            .txn("retire_stranded_subtitle_requests", statements)
+            .await?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?;
+        Ok(counts.last().map_or(0, |retired| *retired as u64))
     }
 
     async fn reopenable_analysis_requests(

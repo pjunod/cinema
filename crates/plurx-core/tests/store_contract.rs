@@ -625,6 +625,8 @@ const MEDIA_METHODS: &[&str] = &[
     "hdr10plus_generation_candidates",
     "put_hdr10plus_generation",
     "hdr10plus_generation",
+    "fragment_index_fresh",
+    "settle_fragment_index_fresh",
     "set_file_dolby_vision",
     "get_file_probe_json",
     "playback_planning_snapshot",
@@ -21925,6 +21927,16 @@ async fn populated_current_sqlite_import_preserves_new_durable_rows_only() {
         .await
         .expect("import populated current backup");
     assert_eq!(report.search_rows, 2);
+    // The fixture's files went in through the import's inserts, which the
+    // fresh-file trigger notes; an import publishes nothing, so none stay.
+    assert!(
+        store
+            .fragment_index_fresh(16)
+            .await
+            .expect("fresh files after import")
+            .is_empty(),
+        "an import leaves no file fresh"
+    );
     assert_eq!(
         store
             .storage_domains()
@@ -23921,11 +23933,145 @@ fn contract_inventory_matches_every_store_method() {
     // cores. Background-job store, beside `promote_translation_source`;
     // covered on both backends by
     // unconfirmed_bindings_confirm_or_retire_on_every_backend.
-    assert_eq!(declared.len(), 703, "review the Store method count");
+    // 703 -> 705: cluster-wide fresh-file priority for fragment-index
+    // discovery (E-D92D1C5E0C): `fragment_index_fresh` reads the replicated
+    // list `files` triggers fill on publication, oldest first, and
+    // `settle_fragment_index_fresh` removes one fenced on its revision. Named
+    // in MEDIA_METHODS, covered on both backends by
+    // fresh_index_files_follow_publication_and_settle_fenced. No new trait or
+    // supertrait of `Store`.
+    assert_eq!(declared.len(), 705, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
     );
+}
+
+#[tokio::test]
+async fn fresh_index_files_follow_publication_and_settle_fenced() {
+    use plurx_core::store::fragment_index_fresh::FreshIndexFile;
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Fresh".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/fresh".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Fresh fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let publish = |path: &'static str, size: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .upsert_file(
+                        item,
+                        path,
+                        size,
+                        20,
+                        &ProbeResult {
+                            video_codec: Some("h264".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"))
+            }
+        };
+        let fresh = |limit: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .fragment_index_fresh(limit)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: fresh: {error}"))
+            }
+        };
+        let a = publish("/fresh/a.mkv", 10).await;
+        let b = publish("/fresh/b.mkv", 10).await;
+        let c = publish("/fresh/c.mkv", 10).await;
+        let ids = |rows: &[FreshIndexFile]| rows.iter().map(|row| row.file_id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(&fresh(16).await),
+            vec![a, b, c],
+            "{backend}: every publication is fresh, oldest first"
+        );
+        assert_eq!(
+            ids(&fresh(2).await),
+            vec![a, b],
+            "{backend}: the limit holds"
+        );
+
+        // Settled once examined.
+        let read = fresh(16).await;
+        assert!(
+            store
+                .settle_fragment_index_fresh(read[0])
+                .await
+                .expect("settle"),
+            "{backend}: settle a"
+        );
+        assert!(
+            !store
+                .settle_fragment_index_fresh(read[0])
+                .await
+                .expect("settle"),
+            "{backend}: settled once"
+        );
+        assert_eq!(
+            ids(&fresh(16).await),
+            vec![b, c],
+            "{backend}: a no longer fresh"
+        );
+
+        // Published again while being examined: the stale settle misses.
+        let before = fresh(16)
+            .await
+            .into_iter()
+            .find(|row| row.file_id == b)
+            .expect("b");
+        assert_eq!(publish("/fresh/b.mkv", 11).await, b, "{backend}: same file");
+        assert!(
+            !store
+                .settle_fragment_index_fresh(before)
+                .await
+                .expect("settle"),
+            "{backend}: a newer publication stays"
+        );
+        let after = fresh(16)
+            .await
+            .into_iter()
+            .find(|row| row.file_id == b)
+            .expect("b still fresh");
+        assert!(after.revision > before.revision, "{backend}: revision rose");
+        assert!(
+            store
+                .settle_fragment_index_fresh(after)
+                .await
+                .expect("settle"),
+            "{backend}: settle the current one"
+        );
+
+        // A deleted file leaves the list.
+        store
+            .delete_files(&[c])
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: delete: {error}"));
+        assert!(fresh(16).await.is_empty(), "{backend}: nothing left");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -45420,7 +45566,7 @@ async fn subtitle_backfill_never_selects_active_or_unexpired_terminal_request() 
 async fn subtitle_backfill_queued_counts_only_unclaimed_background_requests() {
     for_each_backend(|store, backend| async move {
         assert_eq!(
-            store.subtitle_backfill_queued().await.expect("empty"),
+            store.subtitle_backfill_queued(None).await.expect("empty"),
             0,
             "{backend}"
         );
@@ -45439,7 +45585,7 @@ async fn subtitle_backfill_queued_counts_only_unclaimed_background_requests() {
             .expect("foreground enqueue")
             .expect("request");
         assert_eq!(
-            store.subtitle_backfill_queued().await.expect("queued"),
+            store.subtitle_backfill_queued(None).await.expect("queued"),
             2,
             "{backend}: a viewer's request is not backfill"
         );
@@ -45455,10 +45601,146 @@ async fn subtitle_backfill_queued_counts_only_unclaimed_background_requests() {
             .expect("claim")
             .expect("running");
         assert_eq!(
-            store.subtitle_backfill_queued().await.expect("queued"),
+            store.subtitle_backfill_queued(None).await.expect("queued"),
             2,
             "{backend}: a claimed request no longer waits"
         );
+    })
+    .await;
+}
+
+/// An engine change strands every queued subtitle source: the claim matches
+/// the pipeline version exactly, so nothing can take one. Production held
+/// 1,568 of them on 2026-12-22. They filled the backfill depth, which then
+/// never enqueued again, and hid their files from discovery. Retiring them
+/// gives both back, and touches nothing a live worker can still claim.
+#[tokio::test]
+async fn stranded_subtitle_sources_are_retired_and_their_files_are_found_again() {
+    for_each_backend(|store, backend| async move {
+        let (live, other, gone) = ("a".repeat(64), "c".repeat(64), "b".repeat(64));
+        let inventory = plurx_core::store::LiveAnalysisEngines {
+            engines: [
+                ("node-a".to_owned(), live.clone()),
+                ("node-b".to_owned(), other.clone()),
+            ]
+            .into(),
+            members: None,
+        };
+        let mut rows = Vec::new();
+        for (name, engine) in [
+            ("live", &live),
+            ("mixed", &other),
+            ("gone", &gone),
+            ("claimed", &gone),
+        ] {
+            let file = seed_backfill_file(&store, &format!("stranded-{name}"), &["subrip"]).await;
+            let mut stamp = subtitle_source_stamp(file);
+            stamp.pipeline_version = plurx_core::store::subtitle_source_pipeline_version(engine);
+            rows.push(
+                store
+                    .enqueue_or_promote_subtitle_source(&stamp, "normal", 10)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: enqueue {name}: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: {name} request")),
+            );
+        }
+        assert_eq!(
+            rows.iter()
+                .map(|row| inventory.remedy(row))
+                .collect::<Vec<_>>(),
+            vec![
+                None,
+                None,
+                Some(plurx_core::store::StrandedRemedy::SubtitleSource),
+                Some(plurx_core::store::StrandedRemedy::SubtitleSource),
+            ],
+            "{backend}: a row any live engine can claim is not stranded"
+        );
+        // A worker takes the last one between the read and the write.
+        store
+            .claim_subtitle_fixture(&rows[3].request_id, "node-a", 11, 1000)
+            .await
+            .expect("claim")
+            .expect("running");
+        let ids = rows
+            .iter()
+            .map(|row| row.request_id.clone())
+            .collect::<Vec<_>>();
+        let unknown = plurx_core::store::LiveAnalysisEngines::default();
+        assert_eq!(
+            store
+                .retire_stranded_subtitle_requests(&ids, &unknown, 12)
+                .await
+                .expect("unknown inventory"),
+            0,
+            "{backend}: an unknown inventory retires nothing"
+        );
+        assert_eq!(
+            store
+                .subtitle_backfill_queued(Some(&inventory))
+                .await
+                .expect("runnable depth"),
+            2,
+            "{backend}: a stranded row is not runway even before it is retired"
+        );
+        for (expected, reason) in [(1, "only the queued stranded row"), (0, "a second pass")] {
+            assert_eq!(
+                store
+                    .retire_stranded_subtitle_requests(&ids, &inventory, 12)
+                    .await
+                    .expect("retire"),
+                expected,
+                "{backend}: {reason}"
+            );
+        }
+        let mut states = Vec::new();
+        for id in &ids {
+            let row = store
+                .analysis_request(id)
+                .await
+                .expect("read")
+                .expect("row");
+            states.push((row.state, row.last_error_code, row.cancel_requested));
+        }
+        assert_eq!(
+            states,
+            [
+                ("queued", "", false),
+                ("queued", "", false),
+                ("cancelled", "engine_changed", true),
+                ("running", "", false),
+            ]
+            .map(|(state, code, cancelled)| (
+                state.to_owned(),
+                code.to_owned(),
+                cancelled
+            )),
+            "{backend}"
+        );
+        assert_eq!(
+            store.subtitle_backfill_queued(None).await.expect("depth"),
+            2,
+            "{backend}: a retired row no longer fills the backfill depth"
+        );
+        let found = store
+            .subtitle_backfill_candidates(i64::MAX, i64::MAX, 120_013, 8)
+            .await
+            .expect("candidates");
+        assert_eq!(
+            found.iter().map(|row| row.file_id).collect::<Vec<_>>(),
+            vec![rows[2].file_id],
+            "{backend}: the retired row's file is found again"
+        );
+        // A rollback to the old engine can queue the same file again.
+        let mut stamp = subtitle_source_stamp(rows[2].file_id);
+        stamp.pipeline_version = rows[2].pipeline_version.clone();
+        let again = store
+            .enqueue_or_promote_subtitle_source(&stamp, "normal", 13)
+            .await
+            .expect("rollback enqueue")
+            .expect("inside the repair allowance");
+        assert_eq!(again.state, "queued", "{backend}");
+        assert_ne!(again.request_id, rows[2].request_id, "{backend}");
     })
     .await;
 }

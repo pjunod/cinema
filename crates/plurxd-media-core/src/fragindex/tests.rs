@@ -2782,16 +2782,8 @@ exec /bin/sleep 60
         let videos = video_identities(&file, None, true, false);
         let cache = crate::test_tempdir().expect("cache");
         let started = Instant::now();
-        let builds = build_shared_fenced(
-            &file,
-            &videos,
-            cache.path(),
-            Duration::from_secs(7200),
-            None,
-            None,
-            None,
-        )
-        .await;
+        let builds =
+            build_shared_fenced(&file, &videos, cache.path(), Duration::from_secs(7200)).await;
         let lead = builds.into_iter().next().expect("lead");
         assert!(
             matches!(lead.outcome, IndexOutcome::Built(_)),
