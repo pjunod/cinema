@@ -669,6 +669,126 @@ fn a_converting_copy_drops_the_enhancement_layer_on_the_promotion_branch_too() {
     );
 }
 
+/// A separate enhancement track reaches only a converting copy, after its
+/// picture, and never the outputs that observe the picture's packets.
+#[test]
+fn only_a_converting_copy_carries_a_separate_enhancement_track() {
+    let mut file = hevc_dv();
+    file.dolby_vision.profile = Some(7);
+    let copy = CopyVideoOptions::new(true, false).with_enhancement_track(Some(1));
+    let run = ["-map", "0:1", "-bsf:v:1", "filter_units=pass_types=62"].map(str::to_owned);
+    for plain in [
+        copy,
+        CopyVideoOptions::new(true, true).with_enhancement_track(Some(1)),
+    ] {
+        assert_eq!(
+            copy_video_args(&file, plain),
+            copy_video_args(&file, plain.with_enhancement_track(None))
+        );
+    }
+    let convert = copy.with_dolby_vision_conversion(true);
+    assert!(contains_run(&copy_video_args(&file, convert), &run));
+    assert_ne!(
+        crate::segplan::argv_fingerprint(&copy_video_args(&file, convert)),
+        crate::segplan::argv_fingerprint(&copy_video_args(
+            &file,
+            convert.with_enhancement_track(None)
+        )),
+    );
+    let args = copy_pipe_args_with_index_and_packet_clock(
+        &file,
+        0.0,
+        None,
+        false,
+        Pacing::unpaced(),
+        convert,
+        None,
+        "pipe:6",
+        "pipe:7",
+    )
+    .expect("clocked copy");
+    let clock = args.iter().rposition(|arg| arg == "pipe:6").expect("index");
+    assert!(contains_run(&args[..clock], &run));
+    assert!(!contains_run(&args[clock..], &run));
+}
+
+/// The production converting copy of a real split source: every picture gets
+/// its own RPU, converts to Profile 8.1, and the served init is one picture
+/// track with the record Cinema writes.
+#[test]
+#[ignore = "copies the file named by PLURX_TWO_TRACK_SOURCE with ffmpeg"]
+fn a_real_split_source_converts_as_one_stream() {
+    use crate::fmp4::{self, FragmentReader, Unit};
+    let path = std::env::var("PLURX_TWO_TRACK_SOURCE").expect("PLURX_TWO_TRACK_SOURCE");
+    let start = std::env::var("PLURX_TWO_TRACK_START").map_or(0.0, |at| at.parse().expect("start"));
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-of",
+            "json",
+            "-show_format",
+            "-show_streams",
+            &path,
+        ])
+        .output()
+        .expect("ffprobe");
+    let result =
+        crate::scan::probe::parse_probe_json(&serde_json::from_slice(&probe.stdout).expect("JSON"));
+    let mut file = hevc_dv();
+    file.path = path.into();
+    file.hdr = result.hdr;
+    file.hdr_format = result.hdr_format;
+    file.dolby_vision = result.dolby_vision;
+    assert!(crate::playback::dolby_vision_layers_are_split(&file));
+    let video = CopyVideoOptions::from_probe(&file, result.raw_json.as_deref(), true, true)
+        .with_dolby_vision_conversion(true);
+    let mut args = copy_video_only_pipe_args(&file, start, Pacing::unpaced(), video);
+    let output = args.len() - 1;
+    args.splice(output..output, ["-t".to_owned(), "20".to_owned()]);
+    let copy = std::process::Command::new("ffmpeg")
+        .args(&args)
+        .output()
+        .expect("ffmpeg");
+    assert!(
+        copy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copy.stderr)
+    );
+
+    let mut reader = FragmentReader::new();
+    reader.push(&copy.stdout);
+    let Some(Unit::Init(mut init)) = reader.next_unit().expect("init") else {
+        panic!("no init");
+    };
+    assert_eq!(init.tracks.len(), 1);
+    let track = init.tracks[0].clone();
+    let record = fmp4::DolbyVisionRecord::new(8, 6, false, true, true, 1).expect("record");
+    assert!(fmp4::set_dolby_vision_record(&mut init, &record).expect("record"));
+    fmp4::validate_hevc_decoder_configuration(&init).expect("decoder configuration");
+    let (mut pictures, mut fragments, mut layers) = (0, 0, Vec::new());
+    while let Some(unit) = reader.next_unit().expect("fragment") {
+        let Unit::Fragment(mut fragment) = unit else {
+            continue;
+        };
+        fragments += 1;
+        fmp4::rewrite_video_samples(&mut fragment, &init.tracks, track.id, |sample| {
+            let mut out = Vec::new();
+            let converted =
+                dvconvert::convert_length_prefixed(sample, track.nal_length_size, None, &mut out)
+                    .expect("conversion");
+            assert_eq!((converted.rpus, converted.source_profile), (1, Some(7)));
+            layers.push(format!("{:?}", converted.enhancement_layer));
+            pictures += 1;
+            Ok(out)
+        })
+        .expect("rewrite");
+    }
+    layers.dedup();
+    println!("{pictures} pictures converted in {fragments} fragments, {layers:?}");
+    assert!(pictures > 0);
+}
+
 /// A converted stream gets its own fragment index.
 ///
 /// Its bytes differ from both the stripped and the preserved copy, so its

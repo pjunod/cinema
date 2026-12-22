@@ -91,6 +91,43 @@ pub fn enhancement_index(document: &Value) -> Option<u8> {
     u8::try_from(split_layers(document)?.enhancement).ok()
 }
 
+/// The graft that names a source's separate layers. Its presence is the fact
+/// both stores project: a copy of the picture stream alone carries no Dolby
+/// Vision (`probe::file_in_band_projection`).
+pub const LAYERS_FIELD: &str = "plurx_dv_layers_v1";
+
+/// The layers of a source that every playback route can serve: the base is the
+/// first video stream, which `-map 0:v:0` selects, and shows as HDR10 alone.
+pub fn playable_layers(document: &Value) -> Option<SplitLayers> {
+    let layers = split_layers(document)?;
+    let first = document
+        .get("streams")?
+        .as_array()?
+        .iter()
+        .find(|stream| stream.get("codec_type").and_then(Value::as_str) == Some("video"))?;
+    let pq = first.get("color_transfer").and_then(Value::as_str) == Some("smpte2084");
+    (index(first) == Some(layers.base) && pq).then_some(layers)
+}
+
+/// [`playable_layers`]' enhancement track, from a stored probe.
+pub fn playable_enhancement_track(probe_json: &str) -> Option<u8> {
+    // Most stored documents have one video stream and no such record.
+    if !probe_json.contains("bl_present_flag") {
+        return None;
+    }
+    let document = serde_json::from_str(probe_json).ok()?;
+    u8::try_from(playable_layers(&document)?.enhancement).ok()
+}
+
+/// The stream whose access units carry the RPUs: the separate enhancement
+/// track, or the picture itself.
+pub fn rpu_stream(document: &Value) -> Option<&Value> {
+    match split_layers(document) {
+        Some(layers) => pictures(document).find(|stream| index(stream) == Some(layers.enhancement)),
+        None => picture_stream(document),
+    }
+}
+
 /// The stream a viewer watches: the first picture, passing over a separate
 /// enhancement layer that the file puts before its base.
 pub fn picture_stream(document: &Value) -> Option<&Value> {

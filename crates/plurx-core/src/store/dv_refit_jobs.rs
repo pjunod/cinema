@@ -434,9 +434,11 @@ FROM verdict RETURNING result_json
 /// is neither complete-title coverage nor evidence that every RPU was FEL.
 fn fel_sql() -> String {
     let field = crate::scan::dv_title::PROBE_FIELD;
+    // The F+ helper reads both layers out of one stream.
+    let layers = crate::scan::dv_layers::LAYERS_FIELD;
     format!(
         "f.video_codec='hevc' AND f.dv_profile=7 AND f.dv_el_present=1 AND f.dv_rpu_present=1
- AND json_valid(f.probe_json)
+ AND json_valid(f.probe_json) AND instr(f.probe_json,'{layers}')=0
  AND json_extract(f.probe_json,'$.{field}.el_kind.state')='consistent'
  AND json_extract(f.probe_json,'$.{field}.el_kind.value')='fel'"
     )

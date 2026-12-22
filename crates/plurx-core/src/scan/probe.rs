@@ -58,13 +58,14 @@ pub async fn self_check() -> bool {
 /// its first decoded frame, so a v1 worker would publish an SDR verdict a v2
 /// scanner no longer reaches for the same bytes. v3 promotes a stream with no
 /// Dolby Vision record but a verified RPU packet sample (`dv_sample`), so a
-/// v2 worker would publish HDR10 where v3 concludes Dolby Vision. Complete-title acquisition
+/// v2 worker would publish HDR10 where v3 concludes Dolby Vision. v4 reads the
+/// Dolby Vision of a separate enhancement track. Complete-title acquisition
 /// versions its own job/scanner contract and does not change these conclusions.
 pub async fn pipeline_digest() -> Option<String> {
     use sha2::{Digest, Sha256};
     let reporter = reporter_identity_of(&ffprobe_bin()).await?;
     Some(hex::encode(Sha256::digest(format!(
-        "leaf-probe-v3:{reporter}"
+        "leaf-probe-v4:{reporter}"
     ))))
 }
 
@@ -533,6 +534,12 @@ fn document_may_carry_in_band_dolby_vision(document: &Value) -> bool {
     if document.get(PACKET_SAMPLE_FIELD).is_some() || !dv_sample::may_sample(stream) {
         return false;
     }
+    // Catalogued before the scanner read separate layers (leaf probe v4).
+    if document.get(super::dv_layers::LAYERS_FIELD).is_none()
+        && super::dv_layers::playable_layers(document).is_some()
+    {
+        return true;
+    }
     let result = parse_probe_json(document);
     result.dolby_vision.is_empty()
         && result.hdr.as_deref() != Some("dolby_vision")
@@ -592,7 +599,10 @@ pub async fn read_packet_sample(
 /// Dolby Vision, and must not lose what they would have written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PacketSamplePromotion {
-    /// The graft's JSON text, stored under `plurx_dv_packet_sample_v1`.
+    /// Where the graft goes: [`PACKET_SAMPLE_FIELD`], or
+    /// [`super::dv_layers::LAYERS_FIELD`] for a source with separate layers.
+    pub field: &'static str,
+    /// The graft's JSON text.
     pub graft: String,
     pub hdr_format: String,
     pub dolby_vision: crate::domain::DolbyVisionFacts,
@@ -614,11 +624,16 @@ pub fn promote_from_packet_sample(
     probe_json: &str,
     read: &PacketSampleRead,
 ) -> Option<PacketSamplePromotion> {
-    let graft = read.graft.clone()?;
     let mut document = serde_json::from_str::<Value>(probe_json).ok()?;
     if !document_may_carry_in_band_dolby_vision(&document) {
         return None;
     }
+    let (field, graft) = match super::dv_layers::playable_layers(&document) {
+        // Its record is in the stream document already; the read supplies
+        // only the first frame.
+        Some(layers) => (super::dv_layers::LAYERS_FIELD, layers_graft(layers)),
+        None => (PACKET_SAMPLE_FIELD, read.graft.clone()?),
+    };
     let mut result = parse_probe_json(&document);
     if transfer_left_to_bitstream(&document, &result) {
         apply_frame_dynamic_range(&mut result, &document, &read.frame);
@@ -628,14 +643,13 @@ pub fn promote_from_packet_sample(
     }
     apply_frame_hdr10plus(&mut result, &read.frame);
     let text = serde_json::to_string(&graft).ok()?;
-    document
-        .as_object_mut()?
-        .insert(PACKET_SAMPLE_FIELD.to_owned(), graft);
+    document.as_object_mut()?.insert(field.to_owned(), graft);
     apply_sampled_dolby_vision(&mut result, &document);
     if result.dolby_vision.is_empty() {
         return None;
     }
     Some(PacketSamplePromotion {
+        field,
         graft: text,
         hdr_format: result.hdr_format?,
         dolby_vision: result.dolby_vision,
@@ -885,6 +899,20 @@ fn frame_read_exit_failure(path: &Path, code: Option<i32>, stderr: &[u8]) -> Pro
     }
 }
 
+fn layers_graft(layers: super::dv_layers::SplitLayers) -> Value {
+    serde_json::json!({"base": layers.base, "enhancement": layers.enhancement})
+}
+
+/// The document with its separate layers named, as both stores project them.
+fn with_layers(json: &Value, layers: super::dv_layers::SplitLayers) -> Option<String> {
+    let mut document = json.clone();
+    document.as_object_mut()?.insert(
+        super::dv_layers::LAYERS_FIELD.to_owned(),
+        layers_graft(layers),
+    );
+    serde_json::to_string(&document).ok()
+}
+
 /// Pure parser over ffprobe JSON — unit-testable without spawning anything.
 pub fn parse_probe_json(json: &Value) -> ProbeResult {
     let mut result = ProbeResult {
@@ -913,6 +941,10 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
 
     let (mut audio_i, mut sub_i) = (0i64, 0i64);
     let picture = first_playable_video(json);
+    let layers = super::dv_layers::playable_layers(json);
+    if let Some(layers) = layers {
+        result.raw_json = with_layers(json, layers);
+    }
 
     for stream in streams {
         match stream.get("codec_type").and_then(|v| v.as_str()) {
@@ -929,6 +961,16 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
                 result.hdr = detect_hdr(stream);
                 result.hdr_format = detect_hdr_format(stream);
                 result.dolby_vision = detect_dolby_vision(stream);
+                if let Some(enhancement) = layers.and_then(|_| super::dv_layers::rpu_stream(json)) {
+                    // The record sits on the other track; the picture's own
+                    // colour and luminance still describe the base.
+                    result.hdr = Some("dolby_vision".to_owned());
+                    result.hdr_format = detect_hdr_format(enhancement);
+                    result.dolby_vision = DolbyVisionFacts {
+                        in_band_only: true,
+                        ..detect_dolby_vision(enhancement)
+                    };
+                }
                 apply_stream_luminance(&mut result, stream);
             }
             Some("audio") => {
@@ -2712,7 +2754,10 @@ pub(crate) mod tests {
             "side_data_list": [{"side_data_type": "DOVI configuration record",
                 "dv_profile": 7, "rpu_present_flag": 1, "el_present_flag": 1,
                 "bl_present_flag": 0, "dv_bl_signal_compatibility_id": 6}]});
-        for order in [[&base, &enhancement], [&enhancement, &base]] {
+        for (order, playable) in [
+            ([&base, &enhancement], true),
+            ([&enhancement, &base], false),
+        ] {
             let mut streams = order.map(Clone::clone);
             for (index, stream) in streams.iter_mut().enumerate() {
                 stream["index"] = index.into();
@@ -2720,9 +2765,42 @@ pub(crate) mod tests {
             let document = serde_json::json!({ "streams": streams });
             let result = parse_probe_json(&document);
             assert_eq!((result.width, result.height), (Some(3840), Some(2160)));
-            assert_eq!(result.hdr.as_deref(), Some("hdr10"));
-            // Nothing plays the two together yet, so the title does not claim it.
-            assert!(result.dolby_vision.is_empty());
+            let stored: Value =
+                serde_json::from_str(result.raw_json.as_deref().expect("document")).expect("JSON");
+            if playable {
+                assert_eq!(result.hdr.as_deref(), Some("dolby_vision"));
+                assert_eq!(
+                    result.hdr_format.as_deref(),
+                    Some("Dolby Vision · Profile 7 (HDR10-compatible)")
+                );
+                assert_eq!(result.dolby_vision.profile, Some(7));
+                assert_eq!(result.dolby_vision.el_present, Some(true));
+                assert!(result.dolby_vision.in_band_only);
+                assert_eq!(
+                    stored[super::super::dv_layers::LAYERS_FIELD],
+                    serde_json::json!({"base": 0, "enhancement": 1})
+                );
+                // A row catalogued before this was read gets the same facts
+                // from its stored document and first frame, once.
+                let read = PacketSampleRead {
+                    frame: serde_json::json!({"frames": [{}]}),
+                    graft: None,
+                };
+                let promotion =
+                    promote_from_packet_sample(&document.to_string(), &read).expect("promotion");
+                assert_eq!(promotion.field, super::super::dv_layers::LAYERS_FIELD);
+                assert_eq!(promotion.dolby_vision, result.dolby_vision);
+                assert_eq!(Some(promotion.hdr_format), result.hdr_format);
+                assert!(!stored_document_may_carry_in_band_dolby_vision(
+                    &stored.to_string()
+                ));
+            } else {
+                // Every copy maps the first video stream, so an enhancement
+                // layer in that place cannot be played with its base yet.
+                assert_eq!(result.hdr.as_deref(), Some("hdr10"));
+                assert!(result.dolby_vision.is_empty());
+                assert_eq!(stored, document);
+            }
         }
     }
 

@@ -1714,8 +1714,9 @@ const DV_PACKET_SAMPLE_CANDIDATES: &str =
 /// The packet-sample promotion (`set_file_packet_sample_dolby_vision`): the
 /// graft (`$1`), the Dolby Vision and frame columns (`$2`..`$11`) and
 /// `scanned_at` (`$12`), fenced to the source identity and probe publication
-/// (`$13`..`$17`), to a document with no graft and to a row with no Dolby Vision.
-const DV_PACKET_SAMPLE_PROMOTION: &str = "UPDATE files SET probe_json = json_set(probe_json, '$.plurx_dv_packet_sample_v1', json($1)), hdr = 'dolby_vision', hdr_format = $2, dv_profile = $3, dv_level = $4, dv_bl_compat_id = $5, dv_el_present = $6, dv_rpu_present = $7, max_cll = $8, max_fall = $9, mastering_max_luminance = $10, luminance_source = $11, scanned_at = $12 WHERE id = $13 AND path = $14 AND size = $15 AND mtime = $16 AND scanned_at = $17 AND json_valid(probe_json) AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision')";
+/// (`$13`..`$17`), to a document with neither graft (`$18` names the one it
+/// writes) and to a row with no Dolby Vision.
+const DV_PACKET_SAMPLE_PROMOTION: &str = "UPDATE files SET probe_json = CASE $18 WHEN 'plurx_dv_layers_v1' THEN json_set(probe_json, '$.plurx_dv_layers_v1', json($1)) ELSE json_set(probe_json, '$.plurx_dv_packet_sample_v1', json($1)) END, hdr = 'dolby_vision', hdr_format = $2, dv_profile = $3, dv_level = $4, dv_bl_compat_id = $5, dv_el_present = $6, dv_rpu_present = $7, max_cll = $8, max_fall = $9, mastering_max_luminance = $10, luminance_source = $11, scanned_at = $12 WHERE id = $13 AND path = $14 AND size = $15 AND mtime = $16 AND scanned_at = $17 AND json_valid(probe_json) AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 AND instr(probe_json, 'plurx_dv_layers_v1') = 0 AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision')";
 
 #[async_trait]
 impl MediaStore for HiqliteAuthStore {
@@ -4291,6 +4292,7 @@ impl MediaStore for HiqliteAuthStore {
                     candidate.size,
                     candidate.mtime,
                     candidate.scanned_at,
+                    promotion.field,
                 ),
             )
             .await

@@ -1250,12 +1250,15 @@ pub struct FragmentReader {
     tracks: Vec<Track>,
     saw_trailer: bool,
     reject_reinitialization: bool,
+    /// A Dolby Vision metadata track this reader folds into the picture.
+    metadata: Option<metadata_track::MetadataTrack>,
 }
 
 mod bounded_reader;
 mod child_iter;
 mod init_view;
 mod memory;
+mod metadata_track;
 pub use bounded_reader::{BoundedFragmentReader, FragmentReaderBounds};
 use child_iter::iter_children;
 pub use init_view::BorrowedInit;
@@ -1405,9 +1408,13 @@ impl FragmentReader {
                         self.pos = end;
                         self.init_done = true;
                         self.init_start = None;
+                        // The full table: a metadata track's own samples
+                        // still have to resolve before they are folded in.
                         self.tracks = tracks.clone();
                         self.compact();
-                        return Ok(Some(Unit::Init(Init { bytes, tracks })));
+                        let (init, metadata) = metadata_track::detach(Init { bytes, tracks })?;
+                        self.metadata = metadata;
+                        return Ok(Some(Unit::Init(init)));
                     }
                     // `free`/`skip` padding before the real boxes is legal and
                     // must not become part of `init.mp4`.
@@ -1462,6 +1469,17 @@ impl FragmentReader {
                     };
                     self.pos = end;
                     self.compact();
+                    let fragment = match &self.metadata {
+                        Some(metadata) => {
+                            let length_size = self
+                                .tracks
+                                .iter()
+                                .find(|track| track.id == metadata.id())
+                                .map_or(0, |track| track.nal_length_size);
+                            metadata.fold(fragment, length_size)?
+                        }
+                        None => fragment,
+                    };
                     return Ok(Some(Unit::Fragment(fragment)));
                 }
                 b"mfra" => {
@@ -6088,6 +6106,19 @@ pub fn hevc_sample_cbs_annex_b_len(sample: &[u8], length_size: u8) -> Result<usi
             .saturating_add(nal.len());
     })?;
     Ok(len)
+}
+
+/// The length of the one RPU a sample carries, or `None` for any other count.
+pub(crate) fn sole_rpu_len(sample: &[u8], length_size: u8) -> Option<u64> {
+    let (mut found, mut count) = (0, 0usize);
+    visit_length_prefixed_hevc_nals(sample, length_size, |framed, kind| {
+        if kind == Some(62) {
+            found = framed.len() - usize::from(length_size);
+            count += 1;
+        }
+    })
+    .ok()?;
+    (count == 1).then_some(found as u64)
 }
 
 /// Visit each NAL unit of a length-prefixed HEVC sample as FFmpeg's CBS
