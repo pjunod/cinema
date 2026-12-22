@@ -2586,6 +2586,7 @@ async fn staging_route_with_recovery_on(
         transport: None,
     };
     let predecessor_recipe = RemoteStartRequest {
+        encoded_output: None,
         retained_output: None,
         retained_output_receiver: None,
         candidate_catalog: None,

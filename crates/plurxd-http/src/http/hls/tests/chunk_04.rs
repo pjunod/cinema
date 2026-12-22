@@ -454,6 +454,7 @@ fn preparation_row(
         request_fingerprint: staged_request.durable_intent_fingerprint(&route.principal),
         owner_node_id: fixture.state.node_id.clone(),
         recipe_json: serde_json::to_string(&RemoteStartRequest {
+            encoded_output: None,
             retained_output: None,
             retained_output_receiver: None,
             candidate_catalog: None,
@@ -548,6 +549,7 @@ async fn activate_superseding_route(
         ..staged_candidate_request()
     };
     let recipe = RemoteStartRequest {
+        encoded_output: None,
         retained_output: None,
         retained_output_receiver: None,
         candidate_catalog: None,
@@ -2567,6 +2569,7 @@ async fn a_peer_without_prepared_capture_is_primed_without_a_capture_reservation
 
 fn staged_predecessor_recipe(route: &MediaSessionRoute) -> RemoteStartRequest {
     RemoteStartRequest {
+        encoded_output: None,
         retained_output: None,
         retained_output_receiver: None,
         candidate_catalog: None,

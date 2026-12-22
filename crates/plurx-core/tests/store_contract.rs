@@ -3006,6 +3006,7 @@ async fn first_preparation_output_seal_is_exact_and_idempotent_on_every_backend(
             "peak_bps": 12000
         });
         let seal = plurx_core::store::PreparedOutputSeal {
+            encoded_output: Some("ef".repeat(32)),
             incarnation_id: staged.incarnation_id.clone(),
             session_id: staged.session_id.clone(),
             user_id: user.id,
@@ -3040,6 +3041,11 @@ async fn first_preparation_output_seal_is_exact_and_idempotent_on_every_backend(
         assert_eq!(
             recipe["retained_output"], receipt,
             "{backend}: receipt sealed"
+        );
+        assert_eq!(
+            recipe["encoded_output"],
+            "ef".repeat(32),
+            "{backend}: served output sealed"
         );
         assert_eq!(
             recipe["request"]["presentation"], "vod",
@@ -3112,6 +3118,15 @@ async fn first_preparation_output_seal_is_exact_and_idempotent_on_every_backend(
                 .await
                 .unwrap_or_else(|error| panic!("{backend}: changed seal: {error}")),
             "{backend}: a different receipt is refused"
+        );
+        let mut other_output = seal.clone();
+        other_output.encoded_output = None;
+        assert!(
+            !store
+                .seal_prepared_output(&other_output)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: other output seal: {error}")),
+            "{backend}: a different served output is refused"
         );
         assert_eq!(
             store

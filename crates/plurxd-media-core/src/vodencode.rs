@@ -2620,6 +2620,24 @@ impl Encoding {
         ))
     }
 
+    /// Digest of the output this recipe encodes, for comparing two server
+    /// processes: the playlist, `init.mp4` and every segment of a muxed
+    /// session follow from these inputs. Unlike [`Self::identity`] it omits
+    /// the engine digest, which is unique to each process, and the source
+    /// object version, whose revision the durable recipe already checks.
+    /// Never a storage key: it does not prove byte equality.
+    pub(crate) fn served_output_digest(&self, file: &MediaFile) -> String {
+        let mut hash = Sha256::new();
+        hash.update(b"plurx:served-encoded-output:v1\0");
+        self.hash_output(
+            &mut hash,
+            file,
+            file.duration_ms.unwrap_or(0) as f64 / 1_000.0,
+            None,
+        );
+        hex::encode(hash.finalize())
+    }
+
     fn identity_with_engine(
         &self,
         file: &MediaFile,
@@ -2631,10 +2649,29 @@ impl Encoding {
         hash.update(domain);
         hash.update((self.source_object_version.len() as u64).to_le_bytes());
         hash.update(self.source_object_version.as_bytes());
+        self.hash_output(&mut hash, file, duration_seconds, Some(engine_digest));
+        SourceIdentity::new(
+            file.size.max(0) as u64,
+            file.mtime,
+            hex::encode(hash.finalize()),
+        )
+    }
+
+    /// Feed every input that selects this encoding's bytes, in the order
+    /// existing storage identities were written with.
+    fn hash_output(
+        &self,
+        hash: &mut Sha256,
+        file: &MediaFile,
+        duration_seconds: f64,
+        engine_digest: Option<&str>,
+    ) {
         hash.update(self.source_clock.identity());
         hash.update(self.ffmpeg_build.as_bytes());
         hash.update(self.executable.digest.as_bytes());
-        hash.update(engine_digest.as_bytes());
+        if let Some(engine_digest) = engine_digest {
+            hash.update(engine_digest.as_bytes());
+        }
         if let plurx_core::transcode::dv_processing::DvSelection::Selected(plan) =
             &self.dv_processing
         {
@@ -2681,11 +2718,6 @@ impl Encoding {
                 hash.update(digest.as_bytes());
             }
         }
-        SourceIdentity::new(
-            file.size.max(0) as u64,
-            file.mtime,
-            hex::encode(hash.finalize()),
-        )
     }
 }
 

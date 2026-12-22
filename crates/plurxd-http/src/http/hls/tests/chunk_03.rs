@@ -393,6 +393,7 @@ async fn a_local_prepare_declines_and_aborts_an_unsafe_durable_playlist_url() {
         request_fingerprint: staged_request.durable_intent_fingerprint(&route.principal),
         owner_node_id: fixture.state.node_id.clone(),
         recipe_json: serde_json::to_string(&RemoteStartRequest {
+            encoded_output: None,
             retained_output: None,
             retained_output_receiver: None,
             candidate_catalog: None,
@@ -1373,6 +1374,7 @@ async fn an_admitted_preparation_candidate_reaches_the_ledger() {
             session_id: session_id.clone(),
             route: route.clone(),
             recipe: RemoteStartRequest {
+                encoded_output: None,
                 retained_output: None,
                 retained_output_receiver: None,
                 candidate_catalog: None,

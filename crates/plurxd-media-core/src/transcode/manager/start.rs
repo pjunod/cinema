@@ -2969,6 +2969,7 @@ impl TranscodeManager {
         };
 
         Ok(StartInfo {
+            encoded_output: None,
             hdr10plus_carried,
             hdr10plus_generated: false,
             vod_copy_layout: None,
@@ -4692,6 +4693,7 @@ impl TranscodeManager {
         };
 
         Ok(StartInfo {
+            encoded_output: None,
             hdr10plus_carried: hdr10plus_generated,
             hdr10plus_generated,
             vod_copy_layout: None,

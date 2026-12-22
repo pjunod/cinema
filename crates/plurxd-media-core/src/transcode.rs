@@ -1375,6 +1375,7 @@ mod manager_construct;
 mod manager_control;
 #[path = "transcode/manager/create.rs"]
 mod manager_create;
+pub use manager_create::VodRestore;
 #[cfg(feature = "test-support")]
 pub use manager_create::{
     assert_cached_output_attachment_enqueue_for_test,

@@ -2313,6 +2313,7 @@ mod tests {
             .await
             .expect("second");
         let bad = plurxd_cluster::cluster::calls::PeerResponse {
+            encoded_output_header: None,
             dv_processing_header: None,
             processing_skip_header: None,
             hdr10plus_header: None,
@@ -2327,6 +2328,7 @@ mod tests {
         );
         forget_stale_publication(&catalog, &stale).await;
         let good = plurxd_cluster::cluster::calls::PeerResponse {
+            encoded_output_header: None,
             dv_processing_header: None,
             processing_skip_header: None,
             hdr10plus_header: None,
@@ -2351,6 +2353,7 @@ mod tests {
     fn a_404_holder_is_skipped_and_forgotten() {
         let holder = publication(0, "extracted", "kept", 1);
         let missing = plurxd_cluster::cluster::calls::PeerResponse {
+            encoded_output_header: None,
             dv_processing_header: None,
             processing_skip_header: None,
             hdr10plus_header: None,
@@ -2364,6 +2367,7 @@ mod tests {
             PeerArtifactVerdict::Forget
         );
         let unavailable = plurxd_cluster::cluster::calls::PeerResponse {
+            encoded_output_header: None,
             dv_processing_header: None,
             processing_skip_header: None,
             hdr10plus_header: None,

@@ -1839,6 +1839,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
     let mut worker_request = parent_request.clone();
     worker_request.request_id = Some(generation.clone());
     let route_recipe = crate::media_sessions::RemoteStartRequest {
+        encoded_output: None,
         retained_output_receiver: None,
         retained_output: None,
         candidate_catalog: None,

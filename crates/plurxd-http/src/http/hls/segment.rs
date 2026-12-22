@@ -402,7 +402,7 @@ pub(super) enum VodResurrection {
     Resurrected,
     Unavailable,
     /// The durable route's owner is gone and no successor took it over
-    /// (plan §10.3). A VOD handle is immutable and film-addressed, so a
+    /// (plan §10.3), or it restarted into a server that encodes other output. A VOD handle is immutable and film-addressed, so a
     /// reopen on any node serves the same film from the same place — but it
     /// is a reopen, and the client is told so rather than left retrying.
     OwnerLost(crate::media_sessions::OwnerLossResume),
@@ -524,6 +524,7 @@ async fn resurrect_vod_before(
     if tokio::time::Instant::now().into_std() >= deadline {
         return VodResurrection::Unavailable;
     }
+    use crate::transcode::VodRestore;
     // Capture the process-local release generation before the durable route
     // read. A DELETE may complete while that read is in flight; retaining the
     // exact token prevents the delayed request from minting a fresh permissive
@@ -585,8 +586,13 @@ async fn resurrect_vod_before(
     )
     .await
     {
-        Ok(true) => VodResurrection::Resurrected,
-        Ok(false) | Err(_) => VodResurrection::Unavailable,
+        Ok(VodRestore::Restored) => VodResurrection::Resurrected,
+        // No retry can continue the init the client holds. It reopens from
+        // the position its last owner reached, as after an owner loss.
+        Ok(VodRestore::OutputChanged) => {
+            VodResurrection::OwnerLost(crate::media_sessions::reopen_position(&route))
+        }
+        Ok(VodRestore::Unavailable) | Err(_) => VodResurrection::Unavailable,
     }
 }
 

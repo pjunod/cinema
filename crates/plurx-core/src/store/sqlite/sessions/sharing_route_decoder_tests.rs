@@ -1888,6 +1888,7 @@ async fn first_output_seal_fixture(
         .expect("reserved")
         .is_some());
     let seal = crate::store::PreparedOutputSeal {
+        encoded_output: None,
         incarnation_id: preparation.incarnation_id,
         session_id: preparation.session_id,
         user_id: 1,

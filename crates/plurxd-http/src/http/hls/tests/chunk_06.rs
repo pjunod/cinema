@@ -4719,6 +4719,7 @@ async fn shipped_shape_primes_an_admitted_candidate() {
             session_id: session_id.clone(),
             route: route.clone(),
             recipe: RemoteStartRequest {
+                encoded_output: None,
                 retained_output: None,
                 retained_output_receiver: None,
                 candidate_catalog: None,
@@ -8114,6 +8115,7 @@ async fn prepared_owner_catalog_is_bounded_by_the_create_stage_not_the_prime() {
         sustainable: true,
     };
     let remote = RemoteStartRequest {
+        encoded_output: None,
         retained_output: None,
         retained_output_receiver: Some(1),
         candidate_catalog: Some(crate::media_sessions::CandidateCatalogContext {

@@ -1522,6 +1522,9 @@ pub struct StartInfo {
     /// enhanced instead; the reason, for the create's plan notes.
     pub degraded_processing: Option<String>,
     pub(crate) retained_output: Option<super::RetainedOutputFacts>,
+    /// What a muxed encode serves, for its durable recipe
+    /// (`RemoteStartRequest::encoded_output`). `None` for everything else.
+    pub(crate) encoded_output: Option<String>,
     pub audio_delivery: Option<plurx_core::playback::audio::AudioDelivery>,
     pub session_id: String,
     pub playlist_url: String,

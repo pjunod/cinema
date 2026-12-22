@@ -1262,7 +1262,16 @@ pub(crate) async fn start(
     let status = remote_start_success_status(&headers, created);
     let processed_header = response.processed_dv_header();
     let hdr10plus_header = response.hdr10plus_header();
+    let encoded_output_header = response.encoded_output_header();
     let mut output = (status, Json(response)).into_response();
+    if let Some(value) =
+        encoded_output_header.and_then(|value| axum::http::HeaderValue::from_str(&value).ok())
+    {
+        output.headers_mut().insert(
+            crate::media_sessions::REMOTE_START_ENCODED_OUTPUT_HEADER,
+            value,
+        );
+    }
     if let Some(value) =
         processed_header.and_then(|value| axum::http::HeaderValue::from_str(&value).ok())
     {

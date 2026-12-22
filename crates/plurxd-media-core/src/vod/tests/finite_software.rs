@@ -1788,6 +1788,7 @@ async fn finite_attempt_case(case: FiniteAttemptCase) {
     request.audio_index = fixture.recipe.audio_index;
     request.audio_delivery = fixture.recipe.audio_delivery.clone();
     let mut envelope = crate::media_sessions::RemoteStartRequest {
+        encoded_output: None,
         retained_output_receiver: None,
         retained_output: None,
         candidate_catalog: None,

@@ -2592,6 +2592,14 @@ across an `#EXT-X-DISCONTINUITY` — and `media_owner_lost` is a 410 rather than
 another 503 so that a client understanding no code at all still reads "gone"
 and stops waiting.
 
+A restarted server answers the same `media_owner_lost` for a single-playlist
+(muxed) encoded VOD session when it would now encode different output: the
+frame grid, encoder arguments, FFmpeg build or audio changed. The session's
+`init.mp4` and segment names are fixed, so its new segments would not match the
+init the client already holds. A session created before servers recorded what
+they encode is refused the same way, once. An unchanged restart still continues
+the session.
+
 A rolling session whose producer fails for good while its owner is alive and
 serving (before its first publication, or later for want of capacity) is not
 an owner loss, and the owner never takes over its own route. The owner ends the

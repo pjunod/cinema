@@ -275,6 +275,7 @@ fn original_adopt_only_retries_an_authenticated_authority_loss() {
     let response = |status, body: &str, verified| {
         Ok((
             PeerResponse {
+                encoded_output_header: None,
                 dv_processing_header: None,
                 hdr10plus_header: None,
                 processing_skip_header: None,
@@ -6525,6 +6526,7 @@ async fn create_with_purpose_attempt(
         worker_request.quality_catalog = None;
     }
     let mut remote_request = RemoteStartRequest {
+        encoded_output: None,
         retained_output: None,
         retained_output_receiver: Some(1),
         candidate_catalog: request.candidate_context.as_ref().and_then(|context| {
@@ -7632,6 +7634,7 @@ async fn create_with_purpose_attempt(
             info.playlist_url
         };
     remote_request.retained_output = info.retained_output.clone();
+    remote_request.encoded_output = info.encoded_output.clone();
     recipe_json = serde_json::to_string(&remote_request)?;
     #[cfg(target_os = "linux")]
     if let Some(selected) = adaptive_selection.as_ref() {
@@ -10003,6 +10006,7 @@ mod funded_origin_response_tests {
 
     fn origin_recipe() -> RemoteStartRequest {
         RemoteStartRequest {
+            encoded_output: None,
             retained_output: None,
             retained_output_receiver: None,
             candidate_catalog: None,

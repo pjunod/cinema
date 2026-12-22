@@ -41,6 +41,14 @@ pub trait TranscodeManagerHooks: std::any::Any + Send + Sync {
     /// Record: the real artifact-qualification publisher ran; it decides the
     /// identity from here on, so a forced one ends.
     fn artifact_qualification_published(&self);
+    /// Override: the grid an encoded VOD runs on, as another release would plan
+    /// it. Production returns it unchanged.
+    fn encoded_vod_grid(
+        &self,
+        grid: plurx_core::transcode::VodFrameGrid,
+    ) -> plurx_core::transcode::VodFrameGrid {
+        grid
+    }
     /// Record: a public request began rebuilding a VOD session from its
     /// durable recipe.
     fn vod_recipe_resurrection_attempted(&self) {}
@@ -148,6 +156,8 @@ pub struct TranscodeManagerTestHooks {
     /// How many VOD rebuilds from a durable recipe public requests began. A
     /// refused rebuild and one never begun answer the same retryable 503.
     pub(super) vod_recipe_resurrections: std::sync::atomic::AtomicUsize,
+    /// The grid every encoded VOD of this manager runs on in place of its own.
+    pub(crate) encoded_vod_grid: std::sync::Mutex<Option<plurx_core::transcode::VodFrameGrid>>,
     pub(super) decode_source_final_identity_delay: std::sync::Mutex<Option<Duration>>,
     /// The next Dolby Vision pixel proofs, in order, and how many proofs ran.
     /// Empty means the real probes run.
@@ -231,6 +241,16 @@ impl TranscodeManagerHooks for TranscodeManagerTestHooks {
     fn manifest_published(&self) {
         self.manifests_published
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn encoded_vod_grid(
+        &self,
+        grid: plurx_core::transcode::VodFrameGrid,
+    ) -> plurx_core::transcode::VodFrameGrid {
+        self.encoded_vod_grid
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or(grid)
     }
 
     fn vod_recipe_resurrection_attempted(&self) {

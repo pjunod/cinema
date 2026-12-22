@@ -11,6 +11,7 @@ impl StartInfo {
         audio_delivery: Option<plurx_core::playback::audio::AudioDelivery>,
     ) -> Self {
         Self {
+            encoded_output: None,
             hdr10plus_carried: false,
             hdr10plus_generated: false,
             vod_copy_layout: None,

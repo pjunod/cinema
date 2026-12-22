@@ -2343,6 +2343,7 @@ fn native_fel_retry_honors_negotiated_muxed_choice_on_the_worker() {
                 *convert_dolby_vision = true;
             }
             let envelope = RemoteStartRequest {
+                encoded_output: None,
                 retained_output_receiver: None,
                 retained_output: None,
                 candidate_catalog: Some(CandidateCatalogContext {
@@ -3619,6 +3620,7 @@ async fn passive_vod_public_get_resurrects_same_route_and_stop_fences_late_get()
     .await
     .expect("service VOD admission");
     let recipe = RemoteStartRequest {
+        encoded_output: None,
         retained_output_receiver: None,
         retained_output: None,
         candidate_catalog: None,
@@ -3711,6 +3713,93 @@ async fn passive_vod_public_get_resurrects_same_route_and_stop_fences_late_get()
     .await
     .is_err());
     assert_eq!(vod.active_sessions().await, 0);
+}
+
+/// A muxed encode whose recorded output this server would not produce again
+/// is a reopen, not a retry: the client holds an `init.mp4` no later answer
+/// can continue.
+#[tokio::test]
+async fn a_changed_encode_answers_a_terminal_reopen_instead_of_a_retry() {
+    let (state, user, file_id) = servable_state().await;
+    let file = state
+        .store
+        .get_file(file_id)
+        .await
+        .expect("file read")
+        .expect("servable file");
+    let id = uuid::Uuid::new_v4().to_string();
+    let incarnation = uuid::Uuid::new_v4().to_string();
+    let mut request = CreateSession {
+        processed_upgrade: None,
+        playback_id: "changed-encode-player".to_owned(),
+        request_id: Some(incarnation.clone()),
+        ..bare_create()
+    }
+    .into_request(file_id, 240);
+    request.kind = crate::transcode::SessionKind::Transcode { height: 240 };
+    let principal =
+        plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: user.id };
+    let recipe = RemoteStartRequest {
+        encoded_output: Some("ab".repeat(32)),
+        retained_output_receiver: None,
+        retained_output: None,
+        candidate_catalog: None,
+        candidate_id: None,
+        presentation_target: None,
+        decoder_caps: None,
+        protocol_version: crate::media_pool::PROTOCOL_VERSION,
+        incarnation_id: incarnation.clone(),
+        principal: principal.clone(),
+        source_size: file.size,
+        source_mtime: file.mtime,
+        typeless_playlist: false,
+        library_channel: None,
+        request: request.clone(),
+    };
+    let now = unix_ms();
+    activate_ready(
+        &state.store,
+        MediaSessionActivation {
+            recovery_epoch: String::new(),
+            expected_desired_revision: None,
+            incarnation_id: incarnation,
+            session_id: id.clone(),
+            principal: principal.clone(),
+            playback_id: request.playback_id.clone(),
+            expected_predecessor_incarnation_id: None,
+            fence_predecessor: false,
+            request_id: None,
+            request_fingerprint: request.durable_intent_fingerprint(&principal),
+            owner_node_id: state.node_id.clone(),
+            lease_expires_at_ms: now.saturating_add(60_000),
+            recipe_json: serde_json::to_string(&recipe).expect("durable recipe"),
+            response_json: "{}".to_owned(),
+            publication_ready_at_ms: 0,
+            media_origin_ms: 0,
+            now_ms: now,
+        },
+    )
+    .await;
+    let error = segment_local_before(
+        &state,
+        &id,
+        "seg00000.m4s",
+        &RelayHeaders::default(),
+        Instant::now() + Duration::from_secs(20),
+    )
+    .await
+    .expect_err("another encode never continues the held init");
+    let response = error.into_response();
+    assert_eq!(response.status(), StatusCode::GONE);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("error body")
+        .to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("media_owner_lost"), "{body}");
+    assert_eq!(state.transcode.vod_for_test().active_sessions().await, 0);
 }
 
 /// The player's per-playback opt-out: `overrides.retain_output` reaches the

@@ -211,6 +211,7 @@ async fn staged_processed_replacement_never_inherits_preparation_or_cleanup_auth
                         },
                     )
                     .await
+                    == VodRestore::Restored
             );
         }
         let pause = pause_at(&session, boundary);
@@ -259,13 +260,8 @@ async fn staged_processed_replacement_never_inherits_preparation_or_cleanup_auth
                 .await,
             "real common attachment installs replacement"
         );
-        let replacement = f
-            .manager
-            .vod
-            .hls_facts(&session)
-            .await
-            .expect("replacement")
-            .response_owner;
+        let replacement = f.manager.vod.hls_facts(&session).await
+            == VodRestore::Restored.expect("replacement").response_owner;
         let replacement_state = f.manager.vod.test_prepared_reader_state(&session).await;
         assert!(
             f.manager
@@ -698,6 +694,7 @@ async fn first_processed_attachment_arms_exact_owner_cleanup_before_returning() 
                 }
             )
             .await
+            == VodRestore::Restored
     );
     let owner = cleanup
         .owner
@@ -2040,6 +2037,7 @@ printf '%s\n' '{}'
         transport: None,
     };
     let remote = crate::media_sessions::RemoteStartRequest {
+        encoded_output: None,
         retained_output_receiver: Some(1),
         retained_output: None,
         candidate_id: Some(candidate.id),

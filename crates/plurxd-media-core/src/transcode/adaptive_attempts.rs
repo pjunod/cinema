@@ -2604,6 +2604,8 @@ impl super::TranscodeManager {
                     .map_err(|error| error.to_string())?,
             );
         }
+        // Sealed before the envelope is measured, so its bytes are charged.
+        request.recipe.encoded_output = planned.prepared.encoded_output();
         let pre_r = (|| -> Result<(String, usize), String> {
             let prepared_heap = planned
                 .prepared

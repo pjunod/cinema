@@ -96,6 +96,15 @@ impl PreparedAdaptiveRecipe {
         self.key.capacity()
     }
 
+    /// What this worker's selected muxed encode serves, for the envelope
+    /// [`Self::selected_recipe_json`] writes.
+    pub(crate) fn encoded_output(&self) -> Option<String> {
+        self.recipe
+            .encoding
+            .as_ref()
+            .map(|encoding| encoding.served_output_digest(&self.recipe.file))
+    }
+
     /// Serialize the locally selected route in the format all existing route
     /// readers and recovery paths understand. This is a Store equality fact,
     /// not an authority to acquire a source or prove physical closure.
@@ -121,6 +130,8 @@ impl PreparedAdaptiveRecipe {
             })
             || !finite_software::selected_recipe(&self.recipe, false, false)
             || rendition_key(&self.recipe, &self.identity) != self.key
+            || envelope.encoded_output.is_none()
+            || envelope.encoded_output != self.encoded_output()
         {
             return Err("adaptive selected route differs from its local finite recipe".into());
         }
@@ -3817,6 +3828,7 @@ impl ReservedSourceVodRendition {
             .ok_or_else(|| "Source attachment has already committed".to_owned())?;
         Ok(SourcePendingStartInfo {
             info: crate::transcode::StartInfo {
+                encoded_output: None,
                 hdr10plus_carried: self
                     .rendition
                     .recipe

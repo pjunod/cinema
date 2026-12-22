@@ -99,7 +99,9 @@ const SOURCE_LOCATE_PATH: &str = "/internal/cluster/sharing/source/locate";
 pub const SOURCE_LOCATE_FILESYSTEM_HEADER: &str = "x-plurx-source-locate";
 pub const SOURCE_LOCATE_FILESYSTEM_V1: &str = "filesystem-v1";
 pub const REMOTE_START_OWNERSHIP_V1: &str = "created-v1";
-pub use plurxd_cluster::cluster::calls::REMOTE_START_HDR10PLUS_HEADER;
+pub use plurxd_cluster::cluster::calls::{
+    REMOTE_START_ENCODED_OUTPUT_HEADER, REMOTE_START_HDR10PLUS_HEADER,
+};
 /// Durable marker carried by a prepared successor's persisted start response.
 ///
 /// The preparation ledger authorizes media before commit. Commit removes that
@@ -1823,6 +1825,12 @@ pub struct RemoteStartRequest {
     pub retained_output_receiver: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_output: Option<crate::transcode::RetainedOutputFacts>,
+    /// What this incarnation's muxed encode serves
+    /// ([`crate::vodencode::Encoding::served_output_digest`]), sealed by its
+    /// owner. The client keeps `init.mp4` across a server restart, so only a
+    /// restart that encodes this same output may continue the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoded_output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_catalog: Option<CandidateCatalogContext>,
     /// Retained route context. Tolerated by the parser floor, never minted by
@@ -1863,6 +1871,8 @@ struct RemoteStartRequestWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_output: Option<crate::transcode::RetainedOutputFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoded_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_catalog: Option<CandidateCatalogContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_id: Option<plurx_core::playback::candidate::CandidateId>,
@@ -1892,6 +1902,7 @@ impl TryFrom<RemoteStartRequestWire> for RemoteStartRequest {
             principal,
             retained_output_receiver: wire.retained_output_receiver,
             retained_output: wire.retained_output,
+            encoded_output: wire.encoded_output,
             candidate_catalog: wire.candidate_catalog,
             candidate_id: wire.candidate_id,
             presentation_target: wire.presentation_target,
@@ -1919,6 +1930,7 @@ impl From<RemoteStartRequest> for RemoteStartRequestWire {
             user_id,
             retained_output_receiver: request.retained_output_receiver,
             retained_output: request.retained_output,
+            encoded_output: request.encoded_output,
             candidate_catalog: request.candidate_catalog,
             candidate_id: request.candidate_id,
             presentation_target: request.presentation_target,
@@ -2020,6 +2032,9 @@ impl RemoteStartRequest {
             return None;
         }
         let mut bytes = self.incarnation_id.capacity();
+        if let Some(output) = &self.encoded_output {
+            bytes = bytes.checked_add(output.capacity())?;
+        }
         bytes = bytes.checked_add(self.request.selected_finite_requested_heap_bytes()?)?;
         if let Some(catalog) = &self.candidate_catalog {
             bytes = bytes.checked_add(selected_finite_device_caps_heap_bytes(&catalog.caps)?)?;
@@ -2357,6 +2372,14 @@ impl SessionRequest {
     }
 }
 
+/// One lowercase SHA-256, the only shape an owner seals.
+fn encoded_output_is_valid(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn remote_start_envelope_is_valid(request: &RemoteStartRequest) -> bool {
     request.request.continuous_media.as_ref().is_none_or(|media| {
         media.autonomous_companion.is_none_or(|companion| request.candidate_id.is_some_and(|primary| primary != companion))
@@ -2368,6 +2391,7 @@ fn remote_start_envelope_is_valid(request: &RemoteStartRequest) -> bool {
         && request.retained_output_receiver.is_none_or(|version| version == 1)
         && (request.retained_output.is_none() || request.retained_output_receiver == Some(1))
         && request.retained_output.as_ref().is_none_or(crate::transcode::RetainedOutputFacts::valid)
+        && request.encoded_output.as_deref().is_none_or(encoded_output_is_valid)
         && (request.candidate_id.is_none() || request.decoder_caps.is_some() && request.candidate_catalog.is_some())
         && request.candidate_catalog.as_ref().is_none_or(|context| {
             request.candidate_id == Some(context.candidate.id) && context.candidate.identity_matches()
@@ -2543,6 +2567,10 @@ pub struct RemoteStartResponse {
     /// Whether that HDR10+ is generated.
     #[serde(skip)]
     pub hdr10plus_generated: Option<bool>,
+    /// The owner's [`RemoteStartRequest::encoded_output`], for the ingress to
+    /// seal. Relayed in its optional header, outside the strict Start body.
+    #[serde(skip)]
+    pub encoded_output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_output: Option<crate::transcode::RetainedOutputFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3299,6 +3327,9 @@ fn decode_remote_start_response(
             if let Some(header) = response.hdr10plus_header.as_deref() {
                 info.read_hdr10plus_header(header);
             }
+            if let Some(header) = response.encoded_output_header.as_deref() {
+                info.read_encoded_output_header(header);
+            }
             info
         })
         .filter(RemoteStartResponse::is_valid)
@@ -3319,6 +3350,7 @@ impl From<StartInfo> for RemoteStartResponse {
             processed_fel: info.processed_fel,
             hdr10plus_carried: Some(info.hdr10plus_carried),
             hdr10plus_generated: Some(info.hdr10plus_generated),
+            encoded_output: info.encoded_output,
             retained_output: info.retained_output,
             audio_delivery: info.audio_delivery,
             session_id: info.session_id,
@@ -3347,6 +3379,21 @@ impl RemoteStartResponse {
             (false, true) => return None,
         };
         Some(format!("{}:{state}", self.session_id))
+    }
+
+    /// Report what a muxed encode serves without changing the strict Start body.
+    pub fn encoded_output_header(&self) -> Option<String> {
+        let digest = self.encoded_output.as_deref()?;
+        Some(format!("{}:{digest}", self.session_id))
+    }
+
+    fn read_encoded_output_header(&mut self, header: &str) {
+        self.encoded_output = header
+            .split_once(':')
+            .filter(|(session, digest)| {
+                *session == self.session_id && encoded_output_is_valid(digest)
+            })
+            .map(|(_, digest)| digest.to_owned());
     }
 
     fn read_hdr10plus_header(&mut self, header: &str) {
@@ -3387,6 +3434,7 @@ impl RemoteStartResponse {
             .capacity()
             .checked_add(self.playlist_url.capacity())?
             .checked_add(self.encoder.capacity())?
+            .checked_add(self.encoded_output.as_ref().map_or(0, String::capacity))?
             .checked_add(
                 self.audio_delivery
                     .as_ref()
@@ -6341,6 +6389,12 @@ fn resume_overlap_ms(kind: Option<&SessionKind>) -> i64 {
     segment_ms
         .saturating_mul(1_000)
         .saturating_add(TAKEOVER_OVERLAP_MARGIN_MS)
+}
+
+/// Where a client reopens a route whose owner can no longer continue it.
+pub fn reopen_position(route: &MediaSessionRoute) -> OwnerLossResume {
+    let envelope = serde_json::from_str::<RemoteStartRequest>(&route.recipe_json).ok();
+    owner_loss_resume(route, envelope.as_ref().map(|e| &e.request.kind))
 }
 
 fn owner_loss_resume(route: &MediaSessionRoute, kind: Option<&SessionKind>) -> OwnerLossResume {

@@ -134,6 +134,7 @@ impl TranscodeManager {
                 processed_fel: encoding.and_then(|encoding| encoding.processed_fel()),
                 degraded_processing: None,
                 retained_output: facts.response_owner.retained_output_facts(),
+                encoded_output: facts.encoded_output(),
                 audio_delivery: facts.audio_delivery,
                 playlist_url: format!(
                     "/api/v1/hls/{}/{}.m3u8",
@@ -179,6 +180,7 @@ impl TranscodeManager {
         let (hdr10plus_carried, hdr10plus_generated) =
             crate::hdr10plus_rolling::current(session_id);
         Some(StartInfo {
+            encoded_output: None,
             hdr10plus_carried,
             hdr10plus_generated,
             vod_copy_layout: None,

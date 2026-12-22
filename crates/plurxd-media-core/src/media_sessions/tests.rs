@@ -610,6 +610,44 @@ fn retained_receipt_extensions_are_omitted_for_legacy_and_require_negotiation() 
     );
 }
 
+/// The owner's served-output digest reaches the ingress beside the strict
+/// Start body, and only for the session it names.
+#[test]
+fn encoded_output_travels_in_its_header_and_the_durable_recipe() {
+    let digest = "ab".repeat(32);
+    let mut owner = valid_start_response();
+    assert_eq!(owner.encoded_output_header(), None);
+    owner.encoded_output = Some(digest.clone());
+    let header = owner.encoded_output_header().expect("owner report");
+    assert!(header.len() <= 128);
+    let body = serde_json::to_value(&owner).expect("start body");
+    assert!(body.get("encoded_output").is_none(), "strict old ingress");
+    let mut ingress: RemoteStartResponse = serde_json::from_value(body).expect("ingress");
+    ingress.read_encoded_output_header(&header);
+    assert_eq!(ingress.encoded_output.as_ref(), Some(&digest));
+    for other in [
+        format!("another:{digest}"),
+        format!("{}:AB", owner.session_id),
+    ] {
+        ingress.read_encoded_output_header(&other);
+        assert_eq!(ingress.encoded_output, None, "{other}");
+    }
+
+    let mut recipe = valid_start_request();
+    let plain = serde_json::to_value(&recipe).expect("recipe");
+    assert!(
+        plain.get("encoded_output").is_none(),
+        "nothing for old workers"
+    );
+    recipe.encoded_output = Some(digest);
+    assert!(recipe.is_valid());
+    let stored = serde_json::to_string(&recipe).expect("durable recipe");
+    let read: RemoteStartRequest = serde_json::from_str(&stored).expect("restart reads it");
+    assert_eq!(read.encoded_output, recipe.encoded_output);
+    recipe.encoded_output = Some("short".to_owned());
+    assert!(!recipe.is_valid());
+}
+
 fn valid_prepare_request() -> RemotePrepareRequest {
     RemotePrepareRequest {
         protocol_version: crate::media_pool::PROTOCOL_VERSION,
@@ -664,6 +702,7 @@ fn remote_prepare_names_only_an_exact_reserved_identity() {
 fn valid_start_response() -> RemoteStartResponse {
     let session_id = "00000000-0000-4000-8000-0000000000b1".to_owned();
     RemoteStartResponse {
+        encoded_output: None,
         hdr10plus_carried: None,
         hdr10plus_generated: None,
         vod_copy_layout: None,
@@ -745,6 +784,7 @@ fn remote_start_hdr10plus_report_matches_the_exact_session() {
         (None, None),
     ] {
         let decoded = decode_remote_start_response(PeerResponse {
+            encoded_output_header: None,
             dv_processing_header: None,
             processing_skip_header: None,
             hdr10plus_header: report,
@@ -763,6 +803,7 @@ fn remote_start_hdr10plus_report_matches_the_exact_session() {
 fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
     let body = serde_json::to_vec(&valid_start_response()).expect("start response JSON");
     let created = decode_remote_start_response(crate::cluster::calls::PeerResponse {
+        encoded_output_header: None,
         dv_processing_header: None,
         processing_skip_header: None,
         hdr10plus_header: None,
@@ -779,6 +820,7 @@ fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
     );
 
     let recovered = decode_remote_start_response(crate::cluster::calls::PeerResponse {
+        encoded_output_header: None,
         dv_processing_header: None,
         processing_skip_header: None,
         hdr10plus_header: None,
@@ -798,6 +840,7 @@ fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
     let mut legacy_info = valid_start_response();
     legacy_info.activation_generation = None;
     let legacy = decode_remote_start_response(crate::cluster::calls::PeerResponse {
+        encoded_output_header: None,
         dv_processing_header: None,
         processing_skip_header: None,
         hdr10plus_header: None,
@@ -3479,6 +3522,7 @@ fn quality_reservation_burst_keeps_manual_control_budget_independent() {
 
 fn owner_answer(status: u16, body: &[u8]) -> PeerResponse {
     PeerResponse {
+        encoded_output_header: None,
         dv_processing_header: None,
         processing_skip_header: None,
         hdr10plus_header: None,
@@ -4722,6 +4766,7 @@ async fn terminal_control_relay_accepts_and_replays_the_exact_ended_response() {
     for disposition in ["accepted", "replayed"] {
         let response = validated_control_relay_response(
             PeerResponse {
+                encoded_output_header: None,
                 dv_processing_header: None,
                 processing_skip_header: None,
                 hdr10plus_header: None,
@@ -4755,6 +4800,7 @@ async fn processing_owner_header_preserves_old_control_body_and_refuses_wrong_in
             "applied_operations":["RpuColorConversion","TargetMapping"]}).to_string();
         let response = validated_control_relay_response(
             PeerResponse {
+                encoded_output_header: None,
                 dv_processing_header: Some(header),
                 processing_skip_header: None,
                 hdr10plus_header: None,
@@ -5003,6 +5049,7 @@ async fn skipped_processing_owner_reason_survives_relay_only_for_its_generation(
     for generation in [&request.generation, &request.session_id] {
         let response = validated_control_relay_response(
             PeerResponse {
+                encoded_output_header: None,
                 dv_processing_header: None,
                 processing_skip_header: Some(
                     serde_json::json!({"generation": generation,

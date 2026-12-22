@@ -227,6 +227,7 @@ impl TranscodeManager {
             return None;
         }
         Some(StartInfo {
+            encoded_output: None,
             hdr10plus_carried: false,
             hdr10plus_generated: false,
             vod_copy_layout: None,

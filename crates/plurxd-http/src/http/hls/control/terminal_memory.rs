@@ -414,6 +414,7 @@ fn recipe(v: &RemoteStartRequest) -> Option<usize> {
     let RemoteStartRequest {
         retained_output_receiver: _,
         retained_output: _,
+        encoded_output: _,
         candidate_catalog: _,
         candidate_id: _,
         presentation_target: _,
@@ -437,6 +438,9 @@ fn recipe(v: &RemoteStartRequest) -> Option<usize> {
     if let Some(output) = &v.retained_output {
         n = add(n, output.artifact_id.capacity())?;
         n = add(n, output.output_identity.capacity())?;
+    }
+    if let Some(output) = &v.encoded_output {
+        n = add(n, output.capacity())?;
     }
     if let Some(catalog) = &v.candidate_catalog {
         // Exhaustive inventory: an added field must force accounting review.

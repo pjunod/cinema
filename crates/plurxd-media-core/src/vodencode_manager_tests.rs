@@ -6200,3 +6200,187 @@ async fn a_prepared_encoded_successor_under_background_falls_back_to_a_live_crea
     assert_eq!(prepared_incarnation, None, "an ordinary foreground session");
     assert_eq!(priority, Priority::Live);
 }
+
+/// One served object of a muxed session, parsed: its video track's timescale
+/// for `init.mp4`, or its first video decode time for a segment.
+async fn muxed_video_clock(manager: &TranscodeManager, session: &str, name: &str) -> u64 {
+    let mut ready = manager
+        .vod_segment(session, name)
+        .await
+        .expect("VOD route")
+        .result
+        .expect("materialized")
+        .expect("planned resource");
+    let bytes = ready
+        .file
+        .read_all_bounded(ready.len, Instant::now() + Duration::from_secs(30))
+        .await
+        .expect("served object");
+    if name == "init.mp4" {
+        let mut reader = plurx_core::fmp4::FragmentReader::new();
+        reader.push(&bytes);
+        let Ok(Some(plurx_core::fmp4::Unit::Init(init))) = reader.next_unit() else {
+            panic!("init.mp4 is one init unit");
+        };
+        return u64::from(init.video().expect("video track").timescale);
+    }
+    // Version 1 `tfdt` of the first track fragment, which is the video's.
+    let at = bytes
+        .windows(4)
+        .position(|window| window == b"tfdt")
+        .expect("a decode time");
+    assert_eq!(bytes[at + 4], 1, "64-bit decode time");
+    u64::from_be_bytes(bytes[at + 8..at + 16].try_into().expect("decode time"))
+}
+
+/// A viewer keeps `init.mp4` across a server restart. A release that encodes
+/// the title on another grid must not continue the session behind that init:
+/// its segments would land about ten times too late.
+#[tokio::test]
+async fn a_restored_muxed_encode_never_serves_segments_on_another_grid() {
+    use plurx_core::transcode::VodFrameGrid;
+    let base = crate::test_tempdir().expect("restart fixture");
+    let source = plurx_core::testfixtures::source("h264");
+    let probe = plurx_core::scan::probe::probe(&source)
+        .await
+        .expect("source probe");
+    let metadata = std::fs::metadata(&source).expect("source metadata");
+    let mtime = metadata
+        .modified()
+        .expect("mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix mtime")
+        .as_secs() as i64;
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let path = source.to_str().expect("path");
+    let file_id = seed_file_with_probe_at(&store, path, probe.clone()).await;
+    let item_id = store
+        .get_file(file_id)
+        .await
+        .expect("file")
+        .expect("seeded")
+        .item_id;
+    store
+        .upsert_file(item_id, path, metadata.len() as i64, mtime, &probe)
+        .await
+        .expect("attested source metadata");
+    let runtime = crate::test_runtime::for_finite_serving().await;
+    // Every manager is one server process over the same data directory.
+    let server = |grid: (u32, u32)| {
+        let work = base.path().join("manager");
+        let renditions = work.join("renditions");
+        let manager = TranscodeManager::new(
+            Arc::clone(&store),
+            work,
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        )
+        .with_copy_test_vod(crate::vodserve::VodServe::new_with_runtime(
+            renditions.clone(),
+            Arc::clone(&store),
+            runtime
+                .as_ref()
+                .map(crate::test_runtime::RealRuntime::handle),
+        ));
+        if let Some(runtime) = &runtime {
+            manager.vod.register_playback_cache(
+                &runtime.playback_budget(Arc::clone(&store), vec![renditions]),
+            );
+        }
+        *manager.test_hooks().encoded_vod_grid.lock().expect("grid") =
+            VodFrameGrid::new(grid.0, grid.1);
+        manager
+    };
+    let request = SessionRequest {
+        presentation: Presentation::Vod,
+        automatic: false,
+        previous_session_id: None,
+        reopen_reason: None,
+        request_id: Some("restart".into()),
+        start_seconds: 0.0,
+        kind: SessionKind::Transcode { height: 240 },
+        ..reopen_request(file_id, "restart", "unused", "unused")
+    };
+
+    let measured = (2_397, 100);
+    let first = server(measured);
+    let start = create_local_vod(&first, &request, "test")
+        .await
+        .expect("muxed encoded create");
+    assert!(start.playlist_url.ends_with("/index.m3u8"));
+    let held_timescale = muxed_video_clock(&first, &start.session_id, "init.mp4").await;
+    assert_eq!(held_timescale, 2_397);
+    let recipe = crate::media_sessions::RemoteStartRequest {
+        encoded_output: start.encoded_output.clone(),
+        retained_output_receiver: None,
+        retained_output: None,
+        candidate_catalog: None,
+        candidate_id: None,
+        presentation_target: None,
+        decoder_caps: None,
+        protocol_version: crate::media_pool::PROTOCOL_VERSION,
+        incarnation_id: uuid::Uuid::new_v4().to_string(),
+        principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 1 },
+        source_size: metadata.len() as i64,
+        source_mtime: mtime,
+        typeless_playlist: false,
+        library_channel: None,
+        request,
+    };
+    assert!(recipe.is_valid() && recipe.encoded_output.is_some());
+    let unrecorded = crate::media_sessions::RemoteStartRequest {
+        encoded_output: None,
+        ..recipe.clone()
+    };
+    let recipe = serde_json::to_string(&recipe).expect("durable recipe");
+    let unrecorded = serde_json::to_string(&unrecorded).expect("older recipe");
+    let response = serde_json::json!({"playlist_url": start.playlist_url}).to_string();
+    first.stop_session(&start.session_id, "test").await;
+    drop(first);
+
+    let restore = async |manager: &TranscodeManager, recipe: &str| {
+        let adoption = manager
+            .session_adoption_token(&start.session_id)
+            .expect("adoption");
+        manager
+            .vod_resurrect_before(
+                recipe,
+                &response,
+                &start.session_id,
+                1,
+                adoption,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .await
+    };
+    let upgraded = server((24_000, 1_001));
+    let restored = restore(&upgraded, &recipe).await;
+    if restored == VodRestore::Restored {
+        // Entry 2 begins about four seconds into the film on either grid.
+        let decode = muxed_video_clock(&upgraded, &start.session_id, "seg00002.m4s").await;
+        let seconds = decode as f64 / held_timescale as f64;
+        panic!("restored on another grid: segment 2 lands at {seconds:.1} s in the held init");
+    }
+    assert_eq!(restored, VodRestore::OutputChanged);
+    drop(upgraded);
+
+    let unchanged = server(measured);
+    assert_eq!(
+        restore(&unchanged, &unrecorded).await,
+        VodRestore::OutputChanged,
+        "nothing proves what a recipe from an older server served"
+    );
+    assert_eq!(
+        restore(&unchanged, &recipe).await,
+        VodRestore::Restored,
+        "a restart that encodes the same output keeps the session"
+    );
+    let decode = muxed_video_clock(&unchanged, &start.session_id, "seg00002.m4s").await;
+    assert_eq!(decode, 2 * 48 * 100, "segment 2 on the held clock");
+    let again = unchanged
+        .recover(&start.session_id)
+        .await
+        .expect("idempotent replay");
+    assert_eq!(again.encoded_output, start.encoded_output);
+}

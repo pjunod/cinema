@@ -1145,6 +1145,7 @@ async fn active_durable_route_without_local_worker_maps_to_owner_transition() {
     let session_id = uuid::Uuid::new_v4().to_string();
     let generation = uuid::Uuid::new_v4().to_string();
     let recipe = RemoteStartRequest {
+        encoded_output: None,
         retained_output: None,
         retained_output_receiver: None,
         candidate_catalog: None,
@@ -2442,6 +2443,7 @@ async fn terminal_control_cancellation_and_reaper_preserve_one_durable_reply() {
         .await
         .expect("terminal cancellation user");
     let recipe = RemoteStartRequest {
+        encoded_output: None,
         retained_output: None,
         retained_output_receiver: None,
         candidate_catalog: None,
@@ -2739,6 +2741,7 @@ async fn settled_rolling_and_vod_routes_replay_the_durable_terminal_ack() {
         let generation = uuid::Uuid::new_v4().to_string();
         let client_instance_id = uuid::Uuid::new_v4().to_string();
         let recipe = RemoteStartRequest {
+            encoded_output: None,
             retained_output: None,
             retained_output_receiver: None,
             candidate_catalog: None,

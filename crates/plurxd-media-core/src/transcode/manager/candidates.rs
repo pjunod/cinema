@@ -5687,6 +5687,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             transport: None,
         };
         let mut envelope = crate::media_sessions::RemoteStartRequest {
+            encoded_output: None,
             retained_output_receiver: None,
             retained_output: None,
             candidate_catalog: Some(crate::media_sessions::CandidateCatalogContext {

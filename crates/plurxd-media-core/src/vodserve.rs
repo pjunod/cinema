@@ -436,6 +436,19 @@ pub struct VodHlsFacts {
 }
 
 impl VodHlsFacts {
+    /// What this session serves when it is one muxed encode. The other
+    /// encoded layouts name each child's rendition in its own URLs and prove
+    /// those on recovery instead.
+    pub(crate) fn encoded_output(&self) -> Option<String> {
+        use crate::transcode::VodCopyLayout;
+        matches!(
+            self.vod_copy_layout,
+            None | Some(VodCopyLayout::EncodedMuxed)
+        )
+        .then_some(self.encoding.as_ref()?)
+        .map(|encoding| encoding.served_output_digest(&self.file))
+    }
+
     /// A pending encoded reservation may have predicted an independent
     /// child. Never publish that response over the paired output, or vice
     /// versa. Replays pass through the same comparison before reactivation.

@@ -1886,6 +1886,7 @@ async fn stage_remote_fel_after_capacity_refusal(
         catalog_query: Some(query),
     };
     let pristine = RemoteStartRequest {
+        encoded_output: None,
         retained_output_receiver: Some(1),
         retained_output: None,
         candidate_id: Some(requested.id),

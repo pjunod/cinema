@@ -2005,6 +2005,7 @@ mod tests {
             .expect("source");
         let session = uuid::Uuid::new_v4().to_string();
         let recipe = crate::media_sessions::RemoteStartRequest {
+            encoded_output: None,
             retained_output_receiver: None,
             retained_output: None,
             candidate_id: Some(incumbent.id),

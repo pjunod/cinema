@@ -23,9 +23,20 @@ pub struct PreparedOutputSeal {
     pub already_complete: bool,
     /// Exact facts from the attachment's opaque response owner; None is a sealed choice too.
     pub retained_output: Option<Value>,
+    /// Digest of what the attached muxed encode serves; None for other outputs.
+    pub encoded_output: Option<String>,
     /// Actual layout captured behind the same unpublished attachment fence.
     pub vod_copy_layout: Option<VodCopyLayout>,
 }
+fn valid_encoded_output(digest: Option<&str>) -> bool {
+    digest.is_none_or(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 fn valid_proof(proof: Option<&serde_json::Value>) -> bool {
     proof.is_none_or(|proof| {
         proof.as_object().is_some_and(|fields| fields.len() == 4)
@@ -102,6 +113,7 @@ impl PreparedOutputSeal {
             || self.expected_response_json.len() > 65536
             || recipe["retained_output_receiver"] != 1
             || !valid_proof(self.retained_output.as_ref())
+            || !valid_encoded_output(self.encoded_output.as_deref())
         {
             return Err(invalid());
         }
@@ -115,6 +127,8 @@ impl PreparedOutputSeal {
                     .get("retained_output")
                     .filter(|value| !value.is_null())
                     != self.retained_output.as_ref()
+                || recipe.get("encoded_output").and_then(Value::as_str)
+                    != self.encoded_output.as_deref()
                 || layout_from_recipe(&recipe) != Some(self.vod_copy_layout.clone())
                 || !completed_layout_is_valid(&recipe, &response, self.vod_copy_layout.as_ref())
             {
@@ -129,6 +143,7 @@ impl PreparedOutputSeal {
             recipe,
             response,
             self.retained_output.clone(),
+            self.encoded_output.as_deref(),
             self.vod_copy_layout.as_ref(),
         )
         .ok_or_else(invalid)?;
@@ -189,13 +204,16 @@ fn seal_values(
     mut recipe: Value,
     mut response: Value,
     proof: Option<Value>,
+    encoded_output: Option<&str>,
     layout: Option<&VodCopyLayout>,
 ) -> Option<(Value, Value)> {
     if recipe["retained_output_receiver"] != 1
         || !recipe["retained_output"].is_null()
+        || recipe.get("encoded_output").is_some()
         || response["prepared_output_capture_pending"] != true
         || response.get("prepared_output_capture_complete").is_some()
         || !valid_proof(proof.as_ref())
+        || !valid_encoded_output(encoded_output)
     {
         return None;
     }
@@ -220,9 +238,12 @@ fn seal_values(
         }
         _ => return None,
     }
-    recipe
-        .as_object_mut()?
-        .insert("retained_output".into(), proof.unwrap_or(Value::Null));
+    let recipe_fields = recipe.as_object_mut()?;
+    recipe_fields.insert("retained_output".into(), proof.unwrap_or(Value::Null));
+    // Absent rather than null, the shape the recipe itself serializes.
+    if let Some(digest) = encoded_output {
+        recipe_fields.insert("encoded_output".into(), digest.into());
+    }
     let fields = response.as_object_mut()?;
     if let Some(paired) = fields.remove("prepared_paired_audio") {
         // The response may select only the exact paired encode already
@@ -279,6 +300,7 @@ pub(crate) fn sealed_reservation_matches(
             .get("retained_output")
             .filter(|value| !value.is_null())
             .cloned(),
+        actual_recipe.get("encoded_output").and_then(Value::as_str),
         actual_layout.as_ref(),
     ) else {
         return false;
@@ -308,7 +330,7 @@ fn prepared_paired_audio_is_sealed_only_for_the_reserved_encode() {
     });
     let layout = VodCopyLayout::EncodedMuxed;
     let (sealed, output) =
-        seal_values(recipe.clone(), response.clone(), None, Some(&layout)).expect("paired");
+        seal_values(recipe.clone(), response.clone(), None, None, Some(&layout)).expect("paired");
     assert_eq!(output["delivered_audio"], paired);
     assert!(output.get("prepared_paired_audio").is_none());
     assert!(sealed_reservation_matches(
@@ -319,7 +341,7 @@ fn prepared_paired_audio_is_sealed_only_for_the_reserved_encode() {
     ));
     let mut altered = response;
     altered["prepared_paired_audio"]["action"]["channels"] = json!(6);
-    assert!(seal_values(recipe, altered, None, Some(&layout)).is_none());
+    assert!(seal_values(recipe, altered, None, None, Some(&layout)).is_none());
 }
 
 #[test]
@@ -329,8 +351,15 @@ fn a_pending_reservation_is_recognized_exact_and_sealed_but_not_altered() {
     let recipe = json!({"retained_output_receiver":1, "request":{"file_id":7874}});
     let response = json!({"session_id":id,"playlist_url":format!("/api/v1/hls/{id}/index.m3u8"),
         "height":2160,"prepared_output_capture_pending":true});
-    let (sealed, output) =
-        seal_values(recipe.clone(), response.clone(), None, None).expect("sealed");
+    let (sealed, output) = seal_values(
+        recipe.clone(),
+        response.clone(),
+        None,
+        Some(&"ab".repeat(32)),
+        None,
+    )
+    .expect("sealed");
+    assert_eq!(sealed["encoded_output"], "ab".repeat(32));
     assert!(output.get("prepared_output_capture_pending").is_none());
     assert_eq!(output["prepared_output_capture_complete"], true);
     let (recipe, response) = (recipe.to_string(), response.to_string());

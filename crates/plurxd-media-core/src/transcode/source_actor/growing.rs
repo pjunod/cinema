@@ -1217,6 +1217,7 @@ impl TranscodeManager {
             // pair that cannot be timed fails the copy), so it is carried.
             let generated_hdr10plus = actual.recipe.video.hdr10plus_generated().is_some();
             let facts = StartInfo {
+                encoded_output: None,
                 hdr10plus_carried: generated_hdr10plus,
                 hdr10plus_generated: generated_hdr10plus,
                 vod_copy_layout: None,

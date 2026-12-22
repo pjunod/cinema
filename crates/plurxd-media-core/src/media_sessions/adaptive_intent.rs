@@ -16,6 +16,8 @@ struct BorrowedIntent<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     retained_output: Option<&'a crate::transcode::RetainedOutputFacts>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    encoded_output: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     candidate_catalog: Option<&'a CandidateCatalogContext>,
     #[serde(skip_serializing_if = "Option::is_none")]
     candidate_id: Option<&'a plurx_core::playback::candidate::CandidateId>,
@@ -42,6 +44,7 @@ impl RemoteStartRequest {
         let Self {
             retained_output_receiver,
             retained_output,
+            encoded_output,
             candidate_catalog,
             candidate_id,
             presentation_target,
@@ -64,6 +67,7 @@ impl RemoteStartRequest {
         BorrowedIntent {
             retained_output_receiver: *retained_output_receiver,
             retained_output: retained_output.as_ref(),
+            encoded_output: encoded_output.as_deref(),
             candidate_catalog: candidate_catalog.as_ref(),
             candidate_id: candidate_id.as_ref(),
             presentation_target: presentation_target.as_ref(),

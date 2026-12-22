@@ -2602,6 +2602,7 @@ pub mod calls {
 
     pub const INTERNAL_CLOCK_PATH: &str = "/_internal/v1/clock";
     pub const REMOTE_START_HDR10PLUS_HEADER: &str = "x-plurx-start-hdr10plus";
+    pub const REMOTE_START_ENCODED_OUTPUT_HEADER: &str = "x-plurx-start-encoded-output";
     pub const ENHANCEMENT_STATUS_HEADER: &str = "x-plurx-enhancement-status";
     pub const NODE_HEADER: &str = "x-plurx-cluster-node";
     pub const TARGET_HEADER: &str = "x-plurx-cluster-target";
@@ -2646,6 +2647,7 @@ pub mod calls {
     pub struct PeerResponse {
         pub dv_processing_header: Option<String>,
         pub hdr10plus_header: Option<String>,
+        pub encoded_output_header: Option<String>,
         pub processing_skip_header: Option<String>,
         pub enhancement_status_header: Option<String>,
         pub status: reqwest::StatusCode,
@@ -3719,6 +3721,12 @@ pub mod calls {
             .filter(|value| value.as_bytes().len() <= 64)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let encoded_output_header = response
+            .headers()
+            .get(REMOTE_START_ENCODED_OUTPUT_HEADER)
+            .filter(|value| value.as_bytes().len() <= 128)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let processing_skip_header = response
             .headers()
             .get("x-plurx-processing-skip")
@@ -3754,6 +3762,7 @@ pub mod calls {
         Ok(PeerResponse {
             dv_processing_header,
             hdr10plus_header,
+            encoded_output_header,
             processing_skip_header,
             enhancement_status_header,
             status,

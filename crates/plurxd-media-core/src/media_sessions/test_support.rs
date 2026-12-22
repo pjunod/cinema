@@ -28,6 +28,7 @@ pub fn relay_response_with_limits_observed(
 pub(super) fn valid_start_request() -> RemoteStartRequest {
     let incarnation_id = "00000000-0000-4000-8000-0000000000a1".to_owned();
     RemoteStartRequest {
+        encoded_output: None,
         retained_output: None,
         retained_output_receiver: None,
         candidate_catalog: None,

@@ -3362,6 +3362,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         }
     }
     let staged_recipe = RemoteStartRequest {
+        encoded_output: None,
         retained_output: None,
         retained_output_receiver: Some(1),
         candidate_catalog: candidate.candidate_context.as_ref().and_then(|context| {

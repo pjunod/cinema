@@ -275,6 +275,37 @@ enum VodRecipeAttachment {
     },
 }
 
+/// What restoring a VOD session from its durable recipe came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VodRestore {
+    Restored,
+    /// This server would encode other output than the session first served, so
+    /// its segments cannot continue the `init.mp4` the client holds. No retry
+    /// changes that; the client has to open a new session.
+    OutputChanged,
+    /// Refused for a reason a later request may outlive.
+    Unavailable,
+}
+
+/// Whether a recovered session's output still matches what its client holds.
+/// `recorded` is absent on a recipe written before owners recorded it: an
+/// issued session then has no proof and is refused, while a speculative
+/// successor has not been handed to a client yet.
+fn recovered_output_matches(recorded: Option<&str>, current: &str, speculative: bool) -> bool {
+    recorded.map_or(speculative, |recorded| recorded == current)
+}
+
+#[cfg(test)]
+#[test]
+fn an_issued_session_needs_its_recorded_output_to_be_restored() {
+    for speculative in [false, true] {
+        assert!(recovered_output_matches(Some("a"), "a", speculative));
+        assert!(!recovered_output_matches(Some("a"), "b", speculative));
+    }
+    assert!(!recovered_output_matches(None, "a", false));
+    assert!(recovered_output_matches(None, "a", true));
+}
+
 /// Resource handoff belongs to a bounded transition from an unbound manual
 /// incumbent, never to the fact that a cached encoded recipe was automatic.
 fn prepared_manual_auto_bootstrap(
@@ -4440,6 +4471,7 @@ impl TranscodeManager {
                 "the source probe has no usable video cadence; rescan the file",
             )
         })?;
+        grid = self.hooks.get().encoded_vod_grid(grid);
         let shared_audio_role = req
             .continuous_media
             .as_ref()
@@ -6222,6 +6254,9 @@ impl TranscodeManager {
             retained_output: response_facts
                 .as_ref()
                 .and_then(|facts| facts.response_owner.retained_output_facts()),
+            encoded_output: response_facts
+                .as_ref()
+                .and_then(|facts| facts.encoded_output()),
             audio_delivery: response_facts.and_then(|facts| facts.audio_delivery),
             // A split copy's entry point is its family master.
             playlist_url: if start.split {
@@ -6692,6 +6727,7 @@ impl TranscodeManager {
             now_ms: crate::media_sessions::unix_ms(),
             already_complete: true,
             vod_copy_layout: remote.request.vod_copy_layout,
+            encoded_output: remote.encoded_output,
             retained_output: remote
                 .retained_output
                 .map(|proof| serde_json::to_value(proof).expect("private facts serialize")),
@@ -6765,6 +6801,7 @@ impl TranscodeManager {
             already_complete: true,
             vod_copy_layout: successor.request.vod_copy_layout.clone(),
             retained_output: Some(serde_json::to_value(output).ok()?),
+            encoded_output: successor.encoded_output.clone(),
         };
         if !self.store.prepared_output_sealed(&seal).await.ok()? {
             return None;
@@ -6898,14 +6935,11 @@ impl TranscodeManager {
                 let Ok(mut current) = serde_json::to_value(&current_recipe) else {
                     return false;
                 };
-                incoming
-                    .as_object_mut()
-                    .expect("remote object")
-                    .remove("retained_output");
-                current
-                    .as_object_mut()
-                    .expect("remote object")
-                    .remove("retained_output");
+                for recipe in [&mut incoming, &mut current] {
+                    let recipe = recipe.as_object_mut().expect("remote object");
+                    recipe.remove("retained_output");
+                    recipe.remove("encoded_output");
+                }
                 if incoming != current {
                     return false;
                 }
@@ -6964,7 +6998,8 @@ impl TranscodeManager {
                                 legacy_playlist: legacy_vod_playlist(&route.response_json),
                             },
                         )
-                        .await;
+                        .await
+                        == VodRestore::Restored;
                 }
                 let existing_facts = self.vod.hls_facts(session_id).await;
                 if let Some(facts) = existing_facts.as_ref() {
@@ -6997,7 +7032,7 @@ impl TranscodeManager {
                 // A retry after an interrupted first attempt seals the existing actual
                 // attachment, including None; it never upgrades/replaces that choice.
                 if existing_facts.is_none()
-                    && !self
+                    && self
                         .resurrect_vod_from_recipe_before(
                             &route.recipe_json,
                             session_id,
@@ -7020,6 +7055,7 @@ impl TranscodeManager {
                             },
                         )
                         .await
+                        != VodRestore::Restored
                 {
                     return false;
                 }
@@ -7097,6 +7133,13 @@ impl TranscodeManager {
                     deadline_ms: route.lease_expires_at_ms,
                     now_ms: crate::media_sessions::unix_ms(),
                     already_complete: complete,
+                    // A completed capture names its own record: one written
+                    // before the record existed has none, and stays exact.
+                    encoded_output: if complete {
+                        current_recipe.encoded_output.clone()
+                    } else {
+                        facts.encoded_output()
+                    },
                     vod_copy_layout: facts.vod_copy_layout,
                     retained_output: output.map(|output| {
                         serde_json::to_value(output).expect("output facts serialize")
@@ -7154,7 +7197,7 @@ impl TranscodeManager {
         user_id: i64,
         adoption: SessionAdoptionToken,
         deadline: Instant,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = VodRestore> + Send + 'a>> {
         self.hooks.get().vod_recipe_resurrection_attempted();
         Box::pin(self.resurrect_vod_from_recipe_before(
             recipe_json,
@@ -7178,7 +7221,7 @@ impl TranscodeManager {
         adoption: SessionAdoptionToken,
         deadline: Instant,
         purpose: VodRecipeAttachment,
-    ) -> bool {
+    ) -> VodRestore {
         let legacy_playlist = match &purpose {
             VodRecipeAttachment::Recovery {
                 legacy_playlist, ..
@@ -7211,7 +7254,7 @@ impl TranscodeManager {
         let attachment_owner =
             attachment_owner.unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
         if Instant::now() >= deadline {
-            return false;
+            return VodRestore::Unavailable;
         }
         // Publish VOD intent before the first settings/file/user Store await.
         // Lease loss must close this exact adoption generation even while
@@ -7219,9 +7262,10 @@ impl TranscodeManager {
         let _vod_preparing = self.vod.begin_preparing_session(session_id);
         let release_gate = &adoption.gate;
         if release_gate.released.load(Acquire) {
-            return false;
+            return VodRestore::Unavailable;
         }
-        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
+        let mut output_changed = false;
+        let restored = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
             let Ok(mut remote) =
                 serde_json::from_str::<crate::media_sessions::RemoteStartRequest>(recipe_json)
             else {
@@ -7382,6 +7426,33 @@ impl TranscodeManager {
                     Err(_) => return false,
                 },
             };
+            // Split layouts name each child's rendition in its own URLs and
+            // prove those when they attach. A muxed session's names are fixed,
+            // so only this record can tell that its init was replaced.
+            if let Some(encoding) = encoding.as_ref().filter(|_| {
+                !first_capture
+                    && req.continuous_media.is_none()
+                    && matches!(
+                        req.vod_copy_layout,
+                        None | Some(VodCopyLayout::EncodedMuxed)
+                    )
+            }) {
+                let recorded = remote.encoded_output.as_deref();
+                if !recovered_output_matches(
+                    recorded,
+                    &encoding.served_output_digest(&file),
+                    speculative,
+                ) {
+                    tracing::warn!(
+                        target: "plurxd::transcode",
+                        session = %session_log_id(session_id),
+                        recorded = recorded.is_some(),
+                        "vod session not restored: this server encodes other output than the session served"
+                    );
+                    output_changed = true;
+                    return false;
+                }
+            }
             let Ok(soundtrack) = self
                 .prepare_vod_soundtrack(&req, &file, encoding.as_ref())
                 .await
@@ -7565,7 +7636,14 @@ impl TranscodeManager {
             }
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(false);
+        if restored {
+            VodRestore::Restored
+        } else if output_changed {
+            VodRestore::OutputChanged
+        } else {
+            VodRestore::Unavailable
+        }
     }
 
     /// A first prepared attachment already restored the exact source/caps/
