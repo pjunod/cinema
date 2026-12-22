@@ -587,7 +587,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/sqlite/mod.rs:1267",
         "scope": "item",
         "item": "const MIGRATIONS",
-        "item_sha256": "ee1f7ed52d9161bdd58c474d0fbaa6f406902c3b2914a0f67e978843489c8b16"
+        "item_sha256": "546bc4ee042f902db803db77a0807a3f0a5d375f29477d88e11bef47659a8764"
       },
       {
         "anchor": "async fn insert_item_fenced(",
@@ -899,7 +899,7 @@
         "anchor": "/// Exact shapes: original=0, producer-retarget=1, claim-continuity=2,",
         "scope": "item",
         "item": "fn version",
-        "item_sha256": "cf32063560fe6baab423a32ecd554feabc8de8a7afbbe9dca5779d4aff0d0d62"
+        "item_sha256": "4bc1021c19e062cf6c73e4294ca990cccd3a370b982cc41e21473a2c75304223"
       },
       {
         "table": "caption retarget queue effects remain kind-scoped outside selected library model",

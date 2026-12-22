@@ -667,6 +667,7 @@ impl SourceHash {
     }
     /// One bounded I/O operation; the caller can relinquish CPU between chunks
     /// without discarding the held file position or already verified prefix.
+    #[cfg(test)]
     pub(crate) fn step(
         &mut self,
         cancel: &CancellationToken,
@@ -727,31 +728,19 @@ fn hash_source(
     cancel: &CancellationToken,
 ) -> Result<String, StoreError> {
     let mut hash = SourceHash::new(held, expected)?;
-    hash_source_budgeted(&mut hash, cancel, None)
-}
-/// Advances `hash` to the end of the source. An interruption leaves the
-/// settled prefix in `hash`, so the caller can park and resume it.
-fn hash_source_budgeted(
-    hash: &mut SourceHash,
-    cancel: &CancellationToken,
-    budget: Option<Arc<crate::background_jobs::SourceReadBudget>>,
-) -> Result<String, StoreError> {
     interrupted(cancel)?;
     loop {
-        let next = match budget.as_ref() {
-            Some(budget) => hash.step_budgeted(cancel, budget)?,
-            None => hash.step(cancel)?,
-        };
-        if let Some(digest) = next {
+        if let Some(digest) = hash.step(cancel)? {
             return Ok(digest);
         }
     }
 }
 
-/// Source verification that foreground pressure or lost playback capacity
-/// interrupted. The held fence and its verified prefix resume on the next
-/// attempt for the same revision: a viewer playing the same root keeps
-/// interrupting the hash, so restarting at byte zero would never finish.
+/// A background source hash that playback pressure, a waiting reader or a
+/// demanded promotion interrupted. The held fence and its verified prefix
+/// resume on the next attempt for the same object: a viewer playing the same
+/// root keeps interrupting the hash, so restarting at byte zero would never
+/// finish.
 pub(crate) struct PausedVerification {
     revision: SourceRevision,
     fence: SourceFence,
@@ -787,142 +776,11 @@ impl PausedVerification {
     }
 }
 
-fn is_interruption(error: &StoreError) -> bool {
-    matches!(error, StoreError::Task(reason) if reason == "worker_interrupted")
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn verify_source(
-    execution: Execution<'_>,
-    file: &MediaFile,
-    expected: &SourceRevision,
-    fence: &JobFence,
-    admission: &FragmentAdmission,
-    manager_cancel: &CancellationToken,
-) -> Result<VerifiedSource, StoreError> {
-    let cancel = manager_cancel.child_token();
-    // Set only by the pressure and capacity arms below. Any other
-    // interruption (shutdown, lost demand, a stopped job) abandons the work
-    // and must not keep its held source open in the parked set.
-    let pausing = std::sync::atomic::AtomicBool::new(false);
-    let paused = |error: &StoreError| {
-        is_interruption(error) && pausing.load(std::sync::atomic::Ordering::Relaxed)
-    };
-    let operation = async {
-        use plurx_core::store::background_jobs_transcription::SubtitlePhase;
-        expected.validate()?;
-        interrupted(&cancel)?;
-        check_revision(execution.store, file, expected, &cancel).await?;
-        phase(fence, SubtitlePhase::CheckingSource, &cancel).await?;
-        let resumed = execution.translation.resume_verification(expected);
-        let (source, identity, hash) = match resumed {
-            Some(resumed) => (resumed.fence, resumed.identity, Some(resumed.hash)),
-            None => {
-                let source = tokio::select! {
-                    () = cancel.cancelled() => return Err(failure("worker_interrupted")),
-                    opened = tokio::time::timeout(Duration::from_secs(2), open_source_playback_fence(file, None)) => {
-                        opened.map_err(|_| failure("worker_source_unavailable"))?
-                            .map_err(|_| failure("worker_source_unavailable"))?
-                    }
-                };
-                let identity = plurx_core::media_io::identity(&source.handle)
-                    .await
-                    .map_err(|_| failure("worker_source_unavailable"))?;
-                if u64::try_from(expected.source_size).ok() != Some(identity.size) {
-                    return Err(failure("source_changed"));
-                }
-                (source, identity, None)
-            }
-        };
-        let held = match hash {
-            Some(_) => None,
-            None => Some(
-                source
-                    .handle
-                    .try_clone()
-                    .map_err(|_| failure("worker_source_unavailable"))?,
-            ),
-        };
-        let hash_budget = crate::background_jobs::source_budget();
-        let hash_cancel = cancel.clone();
-        // Never race/drop this JoinHandle on Stop. The owned loop checks the
-        // manager-derived token between bounded chunks; always await its exit.
-        // An interruption hands the settled prefix back for the next attempt.
-        let (sha256, hash) = crate::subtitle_models::admitted_work::spawn_blocking(move || {
-            let mut hash = match (hash, held) {
-                (Some(hash), _) => hash,
-                (None, Some(held)) => match SourceHash::new(held, identity) {
-                    Ok(hash) => hash,
-                    Err(error) => return (Err(error), None),
-                },
-                (None, None) => return (Err(failure("worker_source_unavailable")), None),
-            };
-            let result = hash_source_budgeted(&mut hash, &hash_cancel, hash_budget);
-            (result, Some(hash))
-        })
-        .await
-        .map_err(|_| failure("worker_source_unavailable"))?;
-        let (sha256, finished) = match (sha256, hash) {
-            (Ok(sha256), Some(hash)) => (sha256, hash),
-            (Err(error), Some(hash)) if paused(&error) => {
-                execution.translation.park_verification(PausedVerification {
-                    revision: expected.clone(),
-                    fence: source,
-                    identity,
-                    hash,
-                });
-                return Err(error);
-            }
-            (Ok(_), None) => return Err(failure("worker_source_unavailable")),
-            (Err(error), _) => return Err(error),
-        };
-        let verified = VerifiedSource::held(execution.boot, source, identity, expected.clone())?;
-        verified.set_content_sha256(sha256);
-        match verified.recheck(execution.store, file, &cancel).await {
-            Ok(()) => Ok(verified),
-            // A hash at the end of the source finalizes again on resume, so
-            // an interrupted recheck never discards the completed digest.
-            Err(error) if paused(&error) => {
-                let VerifiedSource {
-                    fence,
-                    identity,
-                    revision,
-                    ..
-                } = verified;
-                execution.translation.park_verification(PausedVerification {
-                    revision,
-                    fence,
-                    identity,
-                    hash: finished,
-                });
-                Err(error)
-            }
-            Err(error) => Err(error),
-        }
-    };
-    let source_budget = crate::background_jobs::source_budget();
-    tokio::pin!(operation);
-    tokio::select! {
-        result = &mut operation => result,
-        ()=async {match source_budget.as_ref() {Some(budget)=>budget.wait_pressure().await,None=>std::future::pending().await}}=>{
-            pausing.store(true, std::sync::atomic::Ordering::Relaxed);
-            cancel.cancel(); operation.await
-        },
-        () = crate::subtitle_transcription::watch_speech_capacity(execution.worker, admission) => {
-            pausing.store(true, std::sync::atomic::Ordering::Relaxed);
-            cancel.cancel();
-            match operation.await {
-                Err(error) if is_interruption(&error) => Err(failure("waiting_for_playback_capacity")),
-                result => result,
-            }
-        }
-    }
-}
-
 /// Node-local attestation of the source in milliseconds: the held object,
 /// its complete local identity and the catalogue revision that names it. It
 /// reads no content. The complete digest follows in the background
-/// (`super::promotion`), and a full-digest asset still uses [`verify_source`].
+/// (`super::promotion`): it promotes a provisional asset, or re-proves the
+/// digest an asset already records.
 pub(crate) async fn attest_local_source(
     execution: Execution<'_>,
     file: &MediaFile,

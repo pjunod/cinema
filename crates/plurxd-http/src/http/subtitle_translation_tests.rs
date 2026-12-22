@@ -338,6 +338,7 @@ async fn bound_with(f: &Fixture, language: &str, proof: SourceProofKind, key: &s
             proof,
             content_sha256: None,
             resolved_language: None,
+            unconfirmed: false,
             local_identity: "synthetic-claimed-source-publication".into(),
             now_ms: crate::clock::clock_ms()
         })
