@@ -317,6 +317,8 @@ function handlePreparedReplacementAction(p,action){
   const existing=preparedState(p);
   if(existing&&existing.actionId===action.action_id) return existing;
   if(existing) abandonPreparedReplacement(p,"aborted","superseded by a newer preparation");
+  // A refusal can start a reopen, which owns a new intent and its own chip.
+  const offerIntent=p.controlIntentGeneration||0;
   const shared=preparedSharedSuccessor(p,action);
   if(shared===false){
     // Refused before a preparation state exists, so no later failure path can
@@ -324,7 +326,7 @@ function handlePreparedReplacementAction(p,action){
     const enhancement=typeof playbackEnhancementFromWire==="function"?playbackEnhancementFromWire(action.enhancement):null;
     if(enhancement&&preparedEnhancementPending(enhancement))
       declinePreparedEnhancement(p,{enhancementStatus:{stage:"preparing"},
-        enhancementIntent:p.controlIntentGeneration||0},"offer_unbound");
+        enhancementIntent:offerIntent},"offer_unbound");
     return null;
   }
   return beginPreparedReplacement(p,action,shared);

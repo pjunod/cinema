@@ -90,7 +90,7 @@ test("clearing a predecessor's report keeps the chip during an owned enhancement
 });
 
 test("a shared enhancement offer that does not bind ends the chip as a decline",()=>{
-  const offer=enhancement=>{
+  const offer=(enhancement,reopens=false)=>{
     const c=ctx();
     c.window=c;
     c.document={getElementById:()=>null};
@@ -102,6 +102,9 @@ test("a shared enhancement offer that does not bind ends the chip as a decline",
     const p={fileContext:{source_ref:{kind:"remote"}},controlIntentGeneration:4,
       enhancementStatus:{stage:"preparing",reason:null},enhancementStatusIntent:4};
     c.PLAYER=p;
+    if(reopens) c.fallBackDirectedChange=()=>{
+      c.clearEffectiveProcessing(p); p.controlIntentGeneration++;
+    };
     assert.equal(c.handlePreparedReplacementAction(p,{action_id:"offer",session_id:"successor",enhancement}),null);
     // The settled server omits the stage from here on.
     p.enhancementStatus=c.nextEnhancementStatus(p.enhancementStatus,null,null,true,true);
@@ -109,7 +112,9 @@ test("a shared enhancement offer that does not bind ends the chip as a decline",
   };
   const declined=offer({active:["FEL"],details:[],requires_effective_processing:true});
   assert.match(declined,/Enhancement · declined/);
-  assert.match(declined,/did not match this playback/);
+  assert.match(declined,/could not be accepted/);
   assert.doesNotMatch(declined,/enh-ring/);
+  assert.equal(offer({active:["FEL"],details:[],requires_effective_processing:true},true),"",
+    "a refusal that reopens playback leaves the chip to the new attempt");
   assert.match(offer(undefined),/Enhancement · preparing/,"an ordinary offer does not settle the enhancement");
 });

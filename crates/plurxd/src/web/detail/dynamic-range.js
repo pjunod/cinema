@@ -220,7 +220,7 @@ function setPlayerEnhancementStatus(p,status){
   if(typeof PLAYER!=="undefined"&&p===PLAYER&&typeof renderPlayerInfo==="function") renderPlayerInfo();
 }
 const PREPARED_ENHANCEMENT_FAILURES={
-  offer_unbound:"The enhanced stream offered by the shared server did not match this playback.",
+  offer_unbound:"The enhanced stream offered for this shared playback could not be accepted.",
   attach_failed:"The browser could not attach the enhanced stream.",
   playlist_parse_error:"The browser could not read the enhanced stream’s playlist.",
   manifest_error:"The browser could not load the enhanced stream’s playlist.",
