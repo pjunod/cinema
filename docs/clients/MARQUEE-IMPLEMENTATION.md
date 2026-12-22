@@ -205,7 +205,9 @@ hosts on the TV surface, and Marquee residue after leaving it on the web.
   lab M5; Android evidence is JVM tests and lint.
 - **Live TV mini-guide is not built on Apple or Android.** Every press in
   that overlay is decided by the shared Live TV input table, which the
-  non-goals put out of reach. On the web it is styled and was not rendered.
+  non-goals put out of reach. On the web it was first rendered on 2026-12-21
+  (Chromium, synthetic guide); see the ledger row below. No tuner has run
+  behind it.
 - **iPhone and iPad are the Standard shell with Marquee's item page and
   tint.** There is no Marquee sidebar on iPad beyond `.sidebarAdaptable`, and
   no quality pills or playback-method badge in the iOS player.
@@ -230,8 +232,7 @@ hosts on the TV surface, and Marquee residue after leaving it on the web.
 - **Continue Watching on the TV surface is still posters,** not 16:9 cards;
   the card renderer is shared with the other layouts.
 - **The library has Rows and Grid only;** List was not added.
-- **Not rendered:** the Live TV mini-guide (the fixture has no Live TV data).
-  **Not compiled:** `http/web.rs`, one added `WEB_ASSETS` row.
+- **Not compiled:** `http/web.rs`, one added `WEB_ASSETS` row.
 - **Fixed after the review:** on the TV surface the tab pill now scrolls
   inside itself when libraries are many, and poster resolution badges are
   outlined token pills.
@@ -255,3 +256,4 @@ the item-page hierarchy on desktop, and the Live TV mini-guide.
 | 2026-12-06 | Gate | Fable 5.2 · same session | `Effort development gate` run 13079 green on `11987460f` after two red starts: a dispatch on a branch with no pull request, and the history audit (a pinned line split, then client-fix rows for the three `fix(` client commits, with a new regression test for the iPhone item page). #2310 merged into the effort as `1bfd939d4` |
 | 2026-12-07 | Landing | Fable 5.2 · same session | `main` merged into the effort with no conflicts; #2318 opened; lane runs 13096 and 13105 red in preflight (input fence, Makefile digest pins), both fixed; lane run 13108 green on `94c0f3b78`; landed with `scripts/land` as `5519064f7`; `landing-check` green on `main` |
 | 2026-12-07 | Structural golden | Fable 5.2 · same session | Missed before landing, caught by the owner: `tests/ui-structure.golden` had no Marquee facts, because no task ran `make ui-check` and the requested lane does not run it. Regenerated on `main` at `97a99f356` with `scripts/ui-baseline --self-host --update`: 130 captures, no console or page errors. The diff is additions only, 4,174 Marquee facts and the registry line; no fact moved for Classic, Catalog, Theater or Meridian. Marquee makes the same API calls as Classic and Meridian on all 26 of its captures. A second, fresh `--check` sweep matched all 17,984 facts, and the Live TV browser check that completes `make ui-check` passed |
+| 2026-12-21 | W — mini-guide | Opus 5.6 · `2fb73cdf-91ca-4e47-9fb8-84468579ec4d` | First render of the web mini-guide found three faults: a phone row lost its programme name, TV text was 11 to 19 px, and the On now sheet let the rows show through. Fixed in Marquee's own styles; `marquee.browser.cjs` renders it at 1920 (TV), 1440, 700, 390 and 320 px. Escape while that sheet is open leaves full screen in every layout, as the input contract says, though the sheet's text says it closes the sheet; not changed here |

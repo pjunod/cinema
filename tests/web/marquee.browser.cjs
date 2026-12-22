@@ -50,6 +50,8 @@ async function fixture(browser,options={}){
   else if(/^\/items\/\d+$/.test(key)){const item=items.find(i=>i.id===Number(key.split("/")[2]));data={item,files:files(item.id),ancestors:[],children:[]};}
   else if(key==="/search")data={items,total:items.length};
   else if(key==="/dvr/reminders/due")data=[];
+  else if(options.liveTv&&key==="/live-tv/channels")data={channels:options.liveTv.channels,protocols:[1,2],freshness:"fresh"};
+  else if(options.liveTv&&key==="/live-tv/guide")data={source:"xmltv",freshness:"fresh",channels:options.liveTv.guide};
   else if(key==="/dvr/overview")data={counts:{},active:[],availability:"complete"};
   else if(key==="/activity")data={streams:2,scanning:0};
   else if(key==="/cluster/nodes")data=cluster;
@@ -289,5 +291,44 @@ test("TV focus is white in the player and Live TV hosts; the tab pill never runs
   await page.evaluate(()=>{document.getElementById("mq-test-card").remove();document.getElementById("modal").classList.remove("open");setLayout("classic");});
   assert.equal(await page.evaluate(()=>document.documentElement.dataset.marqueeSurface),undefined,"the root surface leaves with Marquee");
   assertClean(errors);
+ }finally{await browser.close();}
+});
+const liveTv=()=>{
+ const now=Math.floor(Date.now()/1000),stations=["Coastline","Harbor News","Northfield 24","Public Television of the Greater Bay","Kids","Films","Sport"];
+ return {channels:stations.map((name,i)=>({id:"c"+i,guide_number:String(203+i),guide_name:name,support:"ready",drm:false})),
+  guide:stations.map((name,i)=>({id:"c"+i,programmes:[{title:i===1?"An evening report whose title is far too long for one narrow line":"Programme "+(i+1),start:now-600,end:now+2400}]}))};
+};
+test("Live TV mini-guide keeps every row's programme, actions and type readable on TV, desktop and phone",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  for(const [width,height,tv,mode] of [[1920,1080,true,"dark"],[1920,1080,true,"light"],[1440,900,false,"dark"],[1440,900,false,"light"],[700,900,false,"dark"],[390,844,false,"dark"],[390,844,false,"light"],[320,700,false,"dark"]]){
+   const where=`${tv?"TV":"web"} ${width} ${mode}`,{page,errors}=await fixture(browser,{viewport:{width,height},tv,mode,liveTv:liveTv()});
+   await page.goto("http://marquee.test/#/live-tv");await page.waitForFunction(()=>typeof LIVE_TV!=="undefined"&&LIVE_TV.guide&&LIVE_TV.channels.length===7);
+   // The shipped overlay painter over a selected channel; no tuner is opened.
+   await page.evaluate(()=>{LIVE_TV.selected="c1";const host=liveTvHost();host.hidden=false;document.getElementById("live-tv-status").hidden=true;liveTvSetMode("full");document.getElementById("live-tv-video").addTextTrack("captions","English CC1","en");liveTvRefreshCaptionControls();liveTvReveal();liveTvPaint();document.querySelector(".lth-tech").textContent="1080i · H.264 · AAC stereo · 6.4 Mbps";});
+   const state=await page.evaluate(()=>{
+    const all=s=>Array.from(document.querySelectorAll("#live-tv-overlay "+s)),shown=e=>e.getClientRects().length>0,box=e=>e.getBoundingClientRect();
+    const hit=(a,b)=>a.left<b.right-1&&b.left<a.right-1&&a.top<b.bottom-1&&b.top<a.bottom-1;
+    const now=box(all(".lth-now")[0]),acts=all(".lth-acts button").map(box),caption=document.querySelector(".lth-captions");
+    const text=all("*").filter(e=>shown(e)&&Array.from(e.childNodes).some(n=>n.nodeType===3&&n.textContent.trim()));
+    return {rows:all(".lth-card").filter(shown).map(e=>({id:e.dataset.channel,programme:box(e.querySelector("small")).width})),
+     outside:all("*").filter(e=>shown(e)&&(box(e).left<-1||box(e).right>innerWidth+1)).map(e=>e.className||e.tagName),
+     covered:acts.some(a=>hit(a,now)),captions:shown(caption),captionHit:hit(box(caption),box(all(".lth-top")[0])),smallest:Math.min(...text.map(e=>parseFloat(getComputedStyle(e).fontSize)))};
+   });
+   assert.deepEqual(state.rows.map(r=>r.id),["c0","c1","c2"],where+": the channel and its neighbours");
+   assert.ok(state.rows.every(r=>r.programme>=120),where+": every row shows its programme "+JSON.stringify(state.rows));
+   assert.deepEqual(state.outside,[],where+": nothing runs off the screen");
+   assert.equal(state.covered,false,where+": actions do not cover the channel banner");
+   assert.equal(state.captions,true,where);assert.equal(state.captionHit,false,where+": captions sit clear of the banner");
+   if(tv)assert.ok(state.smallest>=24,where+": smallest text "+state.smallest);
+   await page.evaluate(()=>{liveTvPreviewChannel(1);liveTvPreviewChannel(1);});
+   assert.deepEqual(await page.evaluate(()=>({preview:LIVE_TV.preview,selected:LIVE_TV.selected,shown:!!document.querySelector(".lth-card.prev")?.getClientRects().length})),{preview:"c3",selected:"c1",shown:true},where+": a preview joins the rows without tuning");
+   await capture(page,`mini-guide-${tv?"tv-":""}${mode}-${width}`,{layout:"marquee",theme:"marquee",appearance:mode,rendering:"tv-live"});
+   await page.evaluate(()=>liveTvGuideSheet());
+   const sheet=await page.evaluate(()=>{const e=document.getElementById("live-tv-sheet"),probe=document.createElement("i");probe.style.cssText="color:var(--text);background:var(--panel)";e.append(probe);const p=getComputedStyle(probe),s=getComputedStyle(e),want=[p.backgroundColor,p.color];const got=[s.backgroundColor,getComputedStyle(e.querySelector(".section")).color];probe.remove();const sizes=Array.from(e.querySelectorAll("*")).filter(n=>n.textContent.trim()).map(n=>parseFloat(getComputedStyle(n).fontSize));return {want,got,smallest:Math.min(...sizes),solid:!/rgba|\//.test(s.backgroundColor)};});
+   if(tv)assert.ok(sheet.smallest>=24,where+": smallest sheet text "+sheet.smallest);assert.deepEqual(sheet.got,sheet.want,where+": the sheet takes the palette");assert.equal(sheet.solid,true,where+": the sheet is solid");
+   await capture(page,`mini-guide-sheet-${tv?"tv-":""}${mode}-${width}`,{layout:"marquee",theme:"marquee",appearance:mode,rendering:"tv-live, On now sheet"});
+   assertClean(errors);await page.close();
+  }
  }finally{await browser.close();}
 });
