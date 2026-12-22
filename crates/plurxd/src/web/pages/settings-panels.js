@@ -85,7 +85,7 @@ function restoreSettingsMounts(keep){
     fresh.replaceWith(node);
   }
   for(const {box,top} of keep.scroll||[]) box.scrollTop=top;
-  if(keep.focus&&keep.focus.isConnected&&keep.focus.focus) keep.focus.focus();
+  if(keep.focus&&keep.focus.isConnected&&keep.focus.focus) keep.focus.focus({preventScroll:true});
 }
 function setSettingsTab(t){
   if(t===settingsTab()) return;

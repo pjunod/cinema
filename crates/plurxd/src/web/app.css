@@ -4412,15 +4412,14 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
 .cllogsizes button{background:var(--panel2);color:var(--muted);border:0;border-radius:0;padding:5px 9px;font-size:12px}
 .cllogsizes button+button{border-left:1px solid var(--line)}
 .cllogsizes button[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 18%,var(--panel2));color:var(--text)}
-.cllog{height:260px;min-height:96px;max-height:none;margin:13px 0 0;padding:8px 0;resize:vertical;white-space:normal}
+.cllog{background:var(--panel2);height:260px;min-height:96px;max-height:none;margin:13px 0 0;padding:8px 0;resize:vertical;white-space:normal}
 .cllogcard[data-size=s] .cllog{height:140px}.cllogcard[data-size=l] .cllog{height:560px}
 .cllogcard #cllogfoot{margin:9px 0 0}
 .cllogline{display:grid;grid-template-columns:max-content 44px 215px minmax(0,1fr);gap:12px;padding:0 12px;white-space:pre-wrap;overflow-wrap:anywhere}
 .cllogline>span:first-child,.cllogline .cltarget{color:var(--muted)}.cllogline .cllevel{text-transform:lowercase}
-.cllogline.log-WARN>span:last-child,.cllogline.log-ERROR>span:last-child{color:var(--text)}
 .system-settings.clrows .cllogcard.full{position:fixed;inset:16px;z-index:50;display:flex;flex-direction:column;box-shadow:0 20px 80px #000a}
 .cllogcard.full .cllog{flex:1;height:auto!important;resize:none}.cllogcard.full .cllogsizes{display:none}
-@media(max-width:760px){.system-rowbtn,.system-setting.child .system-rowbtn{grid-template-columns:12px minmax(0,1fr)}.system-rowbtn .system-rowdesc{display:none}.system-rowdesc-inner{display:block}
+@media(max-width:760px){.system-rowbtn,.system-setting.child .system-rowbtn{grid-template-columns:12px minmax(0,1fr)}.system-rowbtn:not(.plain) .system-rowdesc{display:none}.system-rowbtn.plain .system-rowdesc{grid-column:2}.system-rowdesc-inner{display:block}
   .system-rowside{gap:8px}.cllogtools{justify-content:flex-start}.cllogline{grid-template-columns:max-content 40px minmax(0,1fr)}.cllogline .cltarget{display:none}}
 @media(max-width:450px){.system-setting[data-row] .system-rowline{grid-template-columns:minmax(0,1fr);gap:0;padding-bottom:10px}.system-setting[data-row] .system-rowside{justify-content:flex-start;flex-wrap:wrap;padding-left:21px}}
 /* ---- custom tags, rows and Home order (pages/curation.js) ---------------- */

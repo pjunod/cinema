@@ -23,6 +23,6 @@ function clusterDatabasePanel(cluster,replication,ops){
     ${explanation?`<div class="system-attention" role="status">${explanation[1]}</div>`:""}
     <dl class="system-stats">${facts.map(stat).join("")}</dl>
     <div class="system-resource-rows">${clusterRow({id:"cluster-database-details",title:"Raft and storage details",signature:storage.fault,
-      side:`<span class="system-state ${storage.tone==="bad"?"system-bad":"muted"}">${esc(storage.label)}</span>`,
+      side:`<span class="system-state ${storage.tone==="bad"?"system-bad":storage.tone==="warn"?"system-warn":"muted"}">${esc(storage.label)}</span>`,
       detail:`<dl class="system-stats">${detail.map(stat).join("")}</dl>`})}</div></section>`;
 }

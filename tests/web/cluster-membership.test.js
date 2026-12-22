@@ -4984,6 +4984,9 @@ test("the storage row opens for a standing fault and never for a write in flight
   assert.equal(read((status) => { status.wal.snapshot.last_error = { message: "disk full" }; }).fault, "wal-error");
   assert.equal(read((status) => { status.wal.snapshot.lock_owned = false; }).fault, "wal-lock");
   assert.equal(read((status) => { status.wal.snapshot = null; }).fault, "wal-unavailable");
+  const erred = read((status) => { status.snapshot = { ...status.snapshot, available: true, build_error_count: 9, install_error_count: 4 }; });
+  assert.deepEqual([erred.fault, erred.tone], ["", "warn"], "past errors are said, not held open");
+  assert.match(erred.label, /13 snapshot errors$/);
   const dark = read((status) => { status.snapshot = { available: false }; });
   assert.equal(dark.fault, "snapshots-unavailable");
   assert.match(dark.label, /snapshots unavailable/);
@@ -5032,6 +5035,35 @@ test("the log filter narrows what is on screen and keeps every line in the expor
   // The roster snapshot exports the box's text, so fields and lines stay apart.
   const html = page.clusterLogLines([{ ts_ms: 1, level: "INFO", target: "raft", message: "<b>" }, { ts_ms: 2, level: "WARN", target: "x", message: "y" }]);
   assert.equal(html.replace(/<[^>]+>/g, ""), "t1 INFO raft &lt;b>\nt2 WARN x y");
+});
+
+test("the full-window log closes on Escape from anywhere and keeps following the tail", () => {
+  const listeners = new Set();
+  const classes = new Set();
+  const box = { scrollTop: 740, scrollHeight: 1000, style: {}, get clientHeight() { return classes.has("full") ? 900 : 260; } };
+  const button = { textContent: "", setAttribute() {}, focus() {} };
+  const card = { dataset: {}, classList: { contains: (name) => classes.has(name),
+    toggle: (name, on) => { if (on) classes.add(name); else classes.delete(name); } } };
+  const nodes = { "cluster-log": card, cllogbox: box, cllogfull: button };
+  const document = { activeElement: null, getElementById: (id) => nodes[id] || null,
+    addEventListener: (type, listener) => listeners.add(listener), removeEventListener: (type, listener) => listeners.delete(listener) };
+  const page = new Function("document", `${["clusterLogResize", "toggleClusterLogFull", "clusterLogKey"].map(shippedSource).join("\n")}
+    return {toggleClusterLogFull};`)(document);
+  page.toggleClusterLogFull();
+  assert.ok(classes.has("full"));
+  box.scrollTop = 100; // the browser's clamp in the taller box: still the tail
+  let stopped = 0;
+  const escape = { key: "Escape", preventDefault() {}, stopImmediatePropagation() { stopped += 1; } };
+  for (const listener of [...listeners]) listener(escape);
+  assert.equal(classes.has("full"), false);
+  assert.equal(stopped, 1, "the page behind it does not also act on the key");
+  assert.equal(box.scrollTop, box.scrollHeight, "the reader is still at the newest line");
+  assert.equal(listeners.size, 0);
+  // Leaving the page while it is full: the next key retires the listener.
+  page.toggleClusterLogFull();
+  delete nodes["cluster-log"];
+  for (const listener of [...listeners]) listener(escape);
+  assert.deepEqual([listeners.size, stopped], [0, 1]);
 });
 
 // ---- review fixes: what the page does, pinned where it is painted ----------

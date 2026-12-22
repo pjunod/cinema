@@ -920,11 +920,10 @@ read when you open the tab, not on every Settings visit.
 The page runs top to bottom: header, **status strip**, an **alert slot** (empty
 when nothing needs action), **Nodes**, **Cluster settings**, **Replicated
 database**, **Cluster features**, **Maintenance**, **Backup** and the **Cluster
-log**. Every card is the full width of the page. Nothing on it is tabbed or
-remembered in the browser: a row opens in place when you press its name, and one
-with something to report (a restart blocker or warning, a storage fault) opens by
-itself. Closing such a row holds until what it reports changes, and its one-line
-state still says so.
+log**, each the full width of the page. Nothing on it is tabbed or remembered in
+the browser. Press a row's name to open it; one with something to report (a
+restart blocker or warning, a storage fault) opens by itself, and closing it
+holds until that changes. Its one-line state still says so.
 
 The header reads `<n> nodes · sampled <age>`; the age is the oldest direct
 sample and moves in place without a fetch. **Refresh** re-reads the roster and
@@ -1049,7 +1048,8 @@ term, behind-by, last converged, database size, voters and reading age (updated
 in place). **Raft and storage details** holds backend, quorum commit, this node's
 applied index, WAL, snapshots, read capacity and protocol range. Its one-line
 reading covers the WAL and snapshots, and the row opens by itself on a WAL or
-snapshot fault, though not for log entries still being flushed.
+snapshot fault, though not for log entries still being flushed. Snapshot errors counted since
+the process started are named on the line without opening it.
 
 #### Maintenance, Backup and the log
 
@@ -1063,8 +1063,8 @@ force-election dialog: a bounded campaign request, never a quorum override. **Di
 **Save**, a one-line state and its checks. With no destination it is one line,
 `Not scheduled`, with **Set up**. The **Cluster log** has a text filter over the
 lines on screen, a severity choice, auto-refresh, Refresh, three heights and a
-drag handle, and **Full window** (Escape closes it). The filter hides lines; it
-does not change what a roster snapshot exports.
+drag handle, and **Full window** (Escape closes it). A roster snapshot still
+exports the lines the filter hides.
 
 #### Not clustered and disabled
 

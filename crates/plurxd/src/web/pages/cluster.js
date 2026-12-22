@@ -105,7 +105,7 @@ function repaintClusterPreserving(paint){
   clusterRestoreControlValues(controls);
   if(focused){
     const again=document.getElementById(focused);
-    if(again&&again!==document.activeElement&&again.focus) again.focus();
+    if(again&&again!==document.activeElement&&again.focus) again.focus({preventScroll:true});
   }
 }
 // Every choice the operator has made in this panel that lives only in the
@@ -544,6 +544,7 @@ function clusterSettingsSection(d){
 // One Save, one PUT, every key on the list.
 async function saveClusterSettings(btn){
   const err=document.getElementById("cluster-settings-error"); if(err) err.textContent="";
+  const saving=document.getElementById("cluster-settings"), revision=saving?saving.dataset.revision:undefined;
   btn.disabled=true;
   try{
     /** @type {Record<string,boolean>} */
@@ -553,9 +554,11 @@ async function saveClusterSettings(btn){
       body[row.key]=/** @type {HTMLInputElement} */(document.getElementById(row.id)).checked;
     }
     const saved=cacheSettings(await api("/settings",{method:"PUT",body}));
-    const card=document.getElementById("cluster-settings");
-    if(card) card.outerHTML=clusterSettingsSection({settings:saved,developerReadiness:DEVELOPER_READINESS});
     toast("Cluster settings saved");
+    const card=document.getElementById("cluster-settings");
+    // A switch changed while this save was in flight is not in it.
+    if(card&&card.dataset.revision!==revision){ btn.disabled=false; return; }
+    if(card) card.outerHTML=clusterSettingsSection({settings:saved,developerReadiness:DEVELOPER_READINESS});
   }catch(error){ if(err) err.textContent=error.message; btn.disabled=false; }
 }
 // The card's own verdict: whether a run is scheduled, and whether a reported
@@ -589,6 +592,7 @@ function showClusterBackupSetup(button){
 }
 async function saveClusterBackup(btn){
   const err=document.getElementById("backup-settings-error"); if(err)err.textContent="";
+  const saving=document.getElementById("cluster-backup"), revision=saving?saving.dataset.revision:undefined;
   if(btn)btn.disabled=true;
   try{
     const saved=cacheSettings(await api("/settings",{method:"PUT",body:{
@@ -596,12 +600,15 @@ async function saveClusterBackup(btn){
       backup_schedule_utc:(/** @type {HTMLInputElement} */ (document.getElementById("backup-schedule"))).value,
       backup_keep:Number((/** @type {HTMLInputElement} */ (document.getElementById("backup-keep"))).value)
     }}));
+    toast("Cluster backup settings saved");
+    const card=document.getElementById("cluster-backup");
+    // Something typed while this save was in flight is not in it: keep the
+    // card, its value and its Save.
+    if(card&&card.dataset.revision!==revision){ if(btn)btn.disabled=false; return; }
     // Redrawn from the answer: a destination just saved (or cleared) changes
     // whether the card is the schedule or one "Not scheduled" line.
     delete CLUSTER_ROW_OPEN["cluster-backup-setup"];
-    const card=document.getElementById("cluster-backup");
     if(card) card.outerHTML=clusterBackupCard(saved,DEVELOPER_READINESS);
-    toast("Cluster backup settings saved");
   }catch(error){if(err)err.textContent=error.message;if(btn)btn.disabled=false;}
 }
 // The settings read failed. Both mounts say so with their own retry, so the

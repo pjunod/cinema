@@ -1480,7 +1480,7 @@ test("unmet readiness cannot refuse the saved cluster or backfill switches", asy
   const nodes=new Map([
     ...ids.map((id,index)=>[id,{checked:index%2===0}]), ["subbackfill",{checked:true}],
     ["cluster-settings-error",{textContent:""}], ["subbackfillerr",{textContent:""}],
-    ["cluster-settings",{outerHTML:""}], ["subbackfillcard",{outerHTML:""}],
+    ["cluster-settings",{outerHTML:"",dataset:{revision:"1"}}], ["subbackfillcard",{outerHTML:""}],
   ]);
   const document={getElementById:id=>nodes.get(id)};
   const api=async (_path,request)=>{writes.push(request.body);return request.body;};
@@ -1507,6 +1507,12 @@ test("unmet readiness cannot refuse the saved cluster or backfill switches", asy
   assert.equal(nodes.get("subbackfillcard").outerHTML,"backfill: true");
   assert.equal(nodes.get("cluster-settings-error").textContent,"");
   assert.equal(nodes.get("subbackfillerr").textContent,"");
+  // A switch changed while the PUT is in flight was not sent, so the card is
+  // not replaced by the answer and its Save stays available.
+  const card=nodes.get("cluster-settings"); card.outerHTML="live";
+  const saving=save.saveClusterSettings(button); card.dataset.revision="2"; await saving;
+  assert.equal(card.outerHTML,"live");
+  assert.equal(button.disabled,false);
 });
 
 test("server guidance sends disabled Live TV features to their current settings", () => {
@@ -1593,7 +1599,7 @@ test("a section repaint carries kept settings cards across as live nodes", () =>
   // enabled Save, open disclosures and focus — so the node itself is kept.
   const make=(id,state)=>{
     const node={id,dataset:state?{state}:{},isConnected:true,contains:other=>other===node||other===node.child,replaced:null};
-    node.child={isConnected:true,focused:0,focus(){this.focused+=1;}};
+    node.child={isConnected:true,focused:0,focus(options){this.focused+=1;this.options=options;}};
     node.replaceWith=other=>{node.replaced=other;};
     return node;
   };
@@ -1610,6 +1616,7 @@ test("a section repaint carries kept settings cards across as live nodes", () =>
   keep.restore(captured);
   assert.equal(repainted.replaced,editing,"the repaint's copy is replaced by the node being edited");
   assert.equal(editing.child.focused,1,"focus goes back where it was");
+  assert.deepEqual(editing.child.options,{preventScroll:true},"and the page stays where the reader scrolled it");
   // Waiting for /settings is never kept over the cards themselves…
   dom={"cluster-settings":make("cluster-settings","loading")};
   assert.deepEqual(keep.capture("cluster").nodes,[]);

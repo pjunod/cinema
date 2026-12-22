@@ -1,7 +1,7 @@
 "use strict";
 // ---- the page --------------------------------------------------------------
-// Header, status strip, alerts, the nodes table, then settings beside the
-// store, cluster-wide maintenance beside backup, and the log. Each fact is
+// Header, status strip, alerts, the nodes table, then full-width cards:
+// settings, the store, cluster features, maintenance, backup, the log. Each fact is
 // stated once: the strip summarizes, the table itemizes, and an alert appears
 // only when something needs action.
 function clusterStrip(cluster,ops){
@@ -46,7 +46,7 @@ function clusterAlerts(cluster,ops){
 function clusterLogCard(){
   const sizes=[["s","Short"],["m","Medium"],["l","Tall"]].map(([size,label])=>
     `<button type="button" data-size="${size}" aria-pressed="${size==="m"}" onclick="sizeClusterLog(this)">${label}</button>`).join("");
-  return `<section class="card system-card cllogcard" id="cluster-log" data-size="m" tabindex="-1" onkeydown="clusterLogKey(event)"><div class="system-heading"><h2 title="Membership, Hiqlite, and Raft events are kept here instead of the general System log.">Cluster log</h2>
+  return `<section class="card system-card cllogcard" id="cluster-log" data-size="m"><div class="system-heading"><h2 title="Membership, Hiqlite, and Raft events are kept here instead of the general System log.">Cluster log</h2>
     <div class="cllogtools"><input type="search" id="cllogfilter" placeholder="Filter" aria-label="Filter log lines" oninput="filterClusterLog()">
       <select id="clloglvl" aria-label="Log severity" onchange="refreshClusterLogs()">
         <option value="info" selected>Info and above</option><option value="warn">Warnings and above</option>
@@ -73,26 +73,44 @@ function filterClusterLog(){
   const foot=document.getElementById("cllogfoot");
   if(foot) foot.textContent=`Membership, Hiqlite and Raft events${lines.length?` · ${wanted?`${shown} of ${lines.length} lines match`:`${lines.length} line${lines.length===1?"":"s"}`}`:""}`;
 }
+// A shorter box would leave a reader who was following the newest line above
+// it, and the next refresh would then stop following.
+function clusterLogResize(box,change){
+  const following=box.scrollHeight-box.scrollTop-box.clientHeight<40;
+  change();
+  if(following) box.scrollTop=box.scrollHeight;
+}
 function sizeClusterLog(button){
   const card=document.getElementById("cluster-log"), box=document.getElementById("cllogbox");
   if(!card||!box) return;
-  box.style.height="";
-  card.dataset.size=button.dataset.size;
+  clusterLogResize(box,()=>{ box.style.height=""; card.dataset.size=button.dataset.size; });
   for(const other of button.parentNode.children) other.setAttribute("aria-pressed",String(other===button));
 }
 function toggleClusterLogFull(){
   const card=document.getElementById("cluster-log"), button=document.getElementById("cllogfull");
   if(!card||!button) return;
-  const full=card.classList.toggle("full");
+  const full=!card.classList.contains("full"), box=document.getElementById("cllogbox");
+  const change=()=>card.classList.toggle("full",full);
+  if(box) clusterLogResize(box,change); else change();
+  if(full) document.addEventListener("keydown",clusterLogKey,true);
+  else document.removeEventListener("keydown",clusterLogKey,true);
   button.textContent=full?"Close":"Full window";
   button.setAttribute("aria-pressed",String(full));
   button.focus();
 }
+// While the log covers the page, the page behind it takes no keys: Escape
+// closes wherever focus is, and Tab stays inside the card.
 function clusterLogKey(event){
   const card=document.getElementById("cluster-log");
-  if(event.key!=="Escape"||!card||!card.classList.contains("full")) return;
-  event.preventDefault(); event.stopPropagation();
-  toggleClusterLogFull();
+  if(!card||!card.classList.contains("full")){ document.removeEventListener("keydown",clusterLogKey,true); return; }
+  if(event.key==="Escape"){
+    event.preventDefault(); event.stopImmediatePropagation();
+    toggleClusterLogFull();
+  }else if(event.key==="Tab"){
+    const stops=/** @type {HTMLElement[]} */([...card.querySelectorAll("input,select,button,[tabindex]")]).filter(stop=>stop.offsetParent!==null);
+    const at=stops.indexOf(/** @type {HTMLElement} */(document.activeElement)), edge=event.shiftKey?0:stops.length-1;
+    if(stops.length&&(at===-1||at===edge)){ event.preventDefault(); stops[event.shiftKey?stops.length-1:0].focus(); }
+  }
 }
 function clusterPanel(d){
   // Belt and braces: viewSettings already turns a non-admin away at the door,

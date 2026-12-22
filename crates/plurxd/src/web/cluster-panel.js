@@ -654,10 +654,13 @@
     const wal=status.wal&&status.wal.snapshot, snap=status.snapshot||{};
     const walFault=!wal?"wal-unavailable":wal.last_error?"wal-error":wal.state!=="open"?"wal-closed":!wal.lock_owned?"wal-lock":"";
     const healthy=clusterWalHealthy(wal), built=snap.build_ok_count;
+    // Counted since the process started, so a past error is said on the line
+    // but does not hold the details open for the life of the process.
+    const errors=snap.available?(Number(snap.build_error_count)||0)+(Number(snap.install_error_count)||0):0;
     return {
-      tone:healthy&&snap.available?"":"bad",
+      tone:!healthy||!snap.available?"bad":errors?"warn":"",
       label:`${!wal?"WAL unavailable":healthy?"WAL healthy":walFault?"WAL needs attention":"WAL catching up"} · ${
-        !snap.available?"snapshots unavailable":built===null||built===undefined?"snapshots unknown":`${built} snapshot${built===1?"":"s"}`}`,
+        !snap.available?"snapshots unavailable":built===null||built===undefined?"snapshots unknown":`${built} snapshot${built===1?"":"s"}`}${errors?` · ${errors} snapshot error${errors===1?"":"s"}`:""}`,
       fault:[walFault,snap.available?"":"snapshots-unavailable"].filter(Boolean).join(" "),
     };
   }
