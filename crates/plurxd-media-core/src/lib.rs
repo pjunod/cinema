@@ -5,6 +5,7 @@
 pub mod ai_subtitles;
 pub mod analysis_progress;
 pub mod api_error;
+pub mod audio_window;
 pub mod availability;
 pub mod background_jobs;
 pub mod background_work;

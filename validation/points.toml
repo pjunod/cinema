@@ -1318,6 +1318,9 @@ paths = [
   "crates/plurxd-base/src/{cli_exit,redact,schedule}.rs",
   "crates/plurxd-http/src/https/**",
   "crates/plurxd-http/src/http/subtitle_models.rs",
+  # The bounded soundtrack window on-device captions read.
+  "crates/plurxd-http/src/http/{audio_window,audio_window_tests}.rs",
+  "crates/plurxd-media-core/src/audio_window.rs",
   "crates/plurxd-media-core/src/subtitle_models/*.rs",
   "crates/plurxd-media-core/src/subtitle_models/admitted_work/**",
   "crates/plurxd-base/src/admitted_work.rs",
