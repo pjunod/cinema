@@ -162,26 +162,95 @@ class RunnerReconcileCase(unittest.TestCase):
         loader.exec_module(module)
         return module
 
-    def test_a_stopping_runner_finishes_its_job(self):
-        module = self.swap_module()
-        source = "runner:\n  timeout: 3h\n  shutdown_timeout: 30m\n  envs: {}\ncontainer:\n  options: old\n"
-        self.assertIn("  shutdown_timeout: 3h\n", module.configuration(source, ["general"], 3))
-        for text in (module.budget_dropin(3, 7, 14),
-                     module.retired_dropin("forgejo-runner-gha-old.service")):
-            self.assertIn("\nKillMode=mixed\nTimeoutStopSec=181min\n", text)
-        # Not this drain contract: GitHub's service is only stopped when idle.
-        self.assertNotIn("KillMode", module.retired_dropin("actions.runner.old.service"))
-
-    def test_reconcile_outwaits_the_retired_runners_it_stops(self):
-        module = self.swap_module()
+    def reconcile(self, root, config, *, retired=(), busy=(), fail=None):
+        """One guest() pass over a scratch tree; returns (commands, printed result)."""
+        module, unit = self.swap_module(), "forgejo-runner-gha-new.service"
+        path = root / "config.yml"
+        if config:
+            path.write_text(config)
+        pids = {unit: "10", **{other: str(20 + n) for n, other in enumerate(retired)}}
         calls = []
-        module.stop_retired({"b.service", "a.service"}, lambda *args, **kwargs: calls.append((args, kwargs)))
-        module.stop_retired(set(), lambda *args, **kwargs: calls.append((args, kwargs)))
-        # One call stops both side by side; two calls could wait twice as long.
-        self.assertEqual(calls, [(("systemctl", "disable", "--now", "a.service", "b.service"),
-                                  {"timeout": module.STOP_WAIT})])
-        self.assertGreater(module.STOP_WAIT, 181 * 60)
-        self.assertGreater(module.GUEST_WAIT, module.STOP_WAIT)
+        def fake(*args, **kwargs):
+            calls.append((args, kwargs))
+            if fail and args[:len(fail)] == fail:
+                raise RuntimeError("interrupted")
+            if "ExecStart" in args:
+                return f"forgejo-runner daemon -c {path} ;"
+            if "MainPID" in args:
+                return pids[args[2]]
+            if args[0] == "ps":
+                return "\n".join(["1", *(pids[other] for other in busy)])
+            return ""
+        module.run, module.SYSTEMD, module.ensure_swap = fake, root, lambda *args: None
+        for name in ("retire", "restart_when_idle", "runner_busy"):
+            getattr(module, name).__defaults__ = (fake,)
+        with patch.object(module.subprocess, "run", return_value=SimpleNamespace(returncode=1)), patch("builtins.print") as shown:
+            module.guest({"unit": unit, "labels": ["general"], "retire_units": list(retired)})
+        return calls, json.loads(shown.call_args.args[0])
+
+    CONFIG = "runner:\n  shutdown_timeout: 30m\n  envs: {}\ncontainer:\n  options: old\n"
+
+    def test_a_stopping_runner_finishes_its_job(self):
+        for config, grace, stop in (
+            (self.CONFIG, "3h", 181),
+            (self.CONFIG.replace("envs", "timeout: 4h\n  envs"), "4h", 241),
+            (self.CONFIG.replace("30m", "5h").replace("envs", "timeout: 4h\n  envs"), "5h", 301),
+            (self.CONFIG.replace("envs", "timeout: 3h30m\n  envs"), "210m", 211),
+        ):
+            with self.subTest(grace=grace), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.reconcile(root, config)
+                self.assertIn(f"  shutdown_timeout: {grace}\n", (root / "config.yml").read_text())
+                self.assertIn(f"\nKillMode=mixed\nTimeoutStopSec={stop}min\n",
+                              (root / "forgejo-runner-gha-new.service.d/20-resource-budget.conf").read_text())
+                self.assertFalse(self.reconcile(root, None)[1]["changed"])
+        with self.assertRaisesRegex(ValueError, "runner.timeout"):
+            self.swap_module().configuration(self.CONFIG.replace("envs", "timeout: *limit\n  envs"), ["general"], 3)
+
+    def test_a_busy_retired_runner_is_not_stopped(self):
+        idle, busy = "forgejo-runner-gha-idle.service", "forgejo-runner-gha-busy.service"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / f"{idle}.d").mkdir()
+            (root / f"{idle}.d/20-drain.conf").write_text("[Service]\nTimeoutStopSec=30min\n")
+            calls, result = self.reconcile(root, self.CONFIG, retired=[idle, busy], busy=[busy])
+            self.assertEqual((result["retired"], result["retire_pending"]), ([idle], [busy]))
+            stops = [(args, kwargs) for args, kwargs in calls if "--now" in args and "fstrim.timer" not in args]
+            self.assertEqual([args for args, _ in stops], [("systemctl", "disable", "--now", idle)])
+            self.assertGreater(stops[0][1]["timeout"], 181 * 60)
+            self.assertIn((("systemctl", "disable", busy), {}), calls)
+            # A stop can block for hours, after which the idle reading is stale.
+            commands = [args for args, _ in calls]
+            self.assertLess(commands.index(("systemctl", "restart", "--no-block", "forgejo-runner-gha-new.service")),
+                            commands.index(("systemctl", "disable", "--now", idle)))
+            self.assertFalse((root / f"{idle}.d/20-drain.conf").exists())
+            # The last drop-in wins, and a once managed runner has a 20- one.
+            self.assertIn("TimeoutStopSec=181min", (root / f"{idle}.d/90-drain.conf").read_text())
+
+    def test_an_interrupted_pass_still_restarts_the_runner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.reconcile(root, self.CONFIG, fail=("systemctl", "daemon-reload"))
+            calls, result = self.reconcile(root, None)
+            self.assertEqual((result["changed"], result["restarted"]), (False, True))
+            self.assertIn((("systemctl", "restart", "--no-block", "forgejo-runner-gha-new.service"), {}), calls)
+
+    def test_the_host_outwaits_a_stop_inside_the_guest(self):
+        module, calls = self.swap_module(), []
+        def fake(*args, **kwargs):
+            calls.append((args, kwargs))
+            return json.dumps([{"name": "vm", "location": "lab", "status": "Running"}])
+        module.run = fake
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "vms.json"
+            config.write_text(json.dumps({"runners": [{"vm": "vm"}]}))
+            with patch.object(sys, "argv", ["reconcile", "--config", str(config)]), patch("builtins.print"), \
+                    patch.object(module.os, "geteuid", return_value=0), \
+                    patch.object(module.socket, "gethostname", return_value="lab"):
+                module.main()
+        self.assertEqual(calls[1][0][:2], ("incus", "exec"))
+        self.assertGreater(calls[1][1]["timeout"], module.STOP_WAIT)
 
     def test_swap_refuses_to_consume_disk_reserve(self):
         with tempfile.TemporaryDirectory() as directory:

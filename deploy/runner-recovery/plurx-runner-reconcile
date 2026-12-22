@@ -10,14 +10,14 @@ import socket
 import subprocess
 
 # A stopping runner takes no new job and finishes the one it has. That needs
-# SIGTERM for the runner alone (mixed), a runner that waits the whole job limit
-# (`runner.timeout`, 3h unless set) and a systemd that waits longer than both.
-SHUTDOWN_TIMEOUT = "3h"
-STOP_MINUTES = 181
-GRACEFUL_STOP = f"KillMode=mixed\nTimeoutStopSec={STOP_MINUTES}min\n"
-# Stopping a retired runner blocks until its job ends, inside the guest and in
-# the host's `incus exec` around it, which also needs time for everything else.
-STOP_WAIT = STOP_MINUTES * 60 + 240
+# SIGTERM for the runner alone (mixed), a runner that waits its whole job limit
+# (`runner.timeout`, 3h unless set) and a systemd that waits a minute longer.
+JOB_LIMIT = 3 * 3600
+SYSTEMD = Path("/etc/systemd/system")
+# Only an idle runner is stopped here, but it can accept a job just before the
+# signal. The stop then blocks for that job, inside the guest and in the host's
+# `incus exec` around it, which also needs time for everything else.
+STOP_WAIT = JOB_LIMIT + 300
 GUEST_WAIT = STOP_WAIT + 2100
 
 
@@ -45,11 +45,32 @@ def section_update(source, name, update):
     return source[:match.end()] + update(source[match.end():stop]) + source[stop:]
 
 
+def duration(section, key):
+    """Seconds of a Go duration in the runner block, or 0 when it is unset."""
+    match = re.search(rf"^  {key}:[ \t]*([^#\n]*)", section, re.M)
+    text = match[1].strip().strip("\"'") if match else ""
+    if text in {"", "0", "null", "~"}:
+        return 0
+    if not re.fullmatch(r"(?:[0-9]+[hms])+", text):
+        raise ValueError(f"unreadable runner.{key}; refusing to guess its drain")
+    return sum(int(count) * {"h": 3600, "m": 60, "s": 1}[unit] for count, unit in re.findall(r"([0-9]+)([hms])", text))
+
+
+def drain_seconds(source):
+    """The longest job this runner may hold, or its own longer grace, in whole minutes."""
+    found = []
+    section_update(source, "runner", lambda section: found.append(section) or section)
+    longest = max(duration(found[0], "timeout") or JOB_LIMIT, duration(found[0], "shutdown_timeout"), JOB_LIMIT)
+    return -(-longest // 60) * 60
+
+
 def configuration(source, labels, cpus):
+    drain = drain_seconds(source)
+    grace = f"{drain // 3600}h" if drain % 3600 == 0 else f"{drain // 60}m"
     memory_gib = 6 if "ci-coverage" in labels else 7
     total_gib = 10 if "ci-coverage" in labels else 14
     def runner(section):
-        section = field(field(section, "capacity", "1"), "shutdown_timeout", SHUTDOWN_TIMEOUT)
+        section = field(field(section, "capacity", "1"), "shutdown_timeout", grace)
         section = field(section, "labels", "\n" + "".join(f"    - {label}:host\n" for label in labels).rstrip())
         match = re.search(r"^  envs:(.*)\n", section, re.M)
         if not match:
@@ -114,40 +135,50 @@ def write_owned(path, content):
     return True
 
 
+def runner_busy(unit, containers, execute=run):
+    if containers:
+        return True
+    main_pid = execute("systemctl", "show", unit, "-p", "MainPID", "--value").strip()
+    if not main_pid.isdigit():
+        raise RuntimeError("cannot establish runner process inactivity")
+    # ps includes children created by any thread of the runner.
+    return bool(int(main_pid)) and main_pid in {parent.strip() for parent in execute("ps", "-eo", "ppid=").splitlines()}
+
+
 def restart_when_idle(unit, pending, changed, containers, execute=run):
     """Remember changed config across busy passes; stopping a job can cancel it."""
     if changed:
         write_owned(pending, "configuration changed\n")
     if not pending.exists():
         return False
-    if containers:
+    if runner_busy(unit, containers, execute):
         return False
-    main_pid = execute("systemctl", "show", unit, "-p", "MainPID", "--value").strip()
-    if not main_pid.isdigit():
-        raise RuntimeError("cannot establish runner process inactivity")
-    if int(main_pid):
-        # ps includes children created by any thread of the runner.
-        parents = execute("ps", "-eo", "ppid=").splitlines()
-        if main_pid in {parent.strip() for parent in parents}:
-            return False
     execute("systemctl", "restart", "--no-block", unit)
     pending.unlink()
     return True
 
 
-def budget_dropin(cpus, memory_gib, total_gib):
-    return f"[Service]\nMemoryHigh={memory_gib - 1}G\nMemoryMax={memory_gib}G\nMemorySwapMax={total_gib - memory_gib}G\nCPUQuota={cpus * 100}%\nRestart=always\nRestartSec=5\n{GRACEFUL_STOP}Environment=CARGO_BUILD_JOBS=1\nEnvironment=RUST_TEST_THREADS=2\n"
+def graceful_stop(drain):
+    return f"KillMode=mixed\nTimeoutStopSec={drain // 60 + 1}min\n"
 
 
-def retired_dropin(unit):
-    # A GitHub runner is only ever retired idle and has no such drain.
-    return "[Service]\n" + (GRACEFUL_STOP if unit.startswith("forgejo-runner") else "TimeoutStopSec=30min\n")
+def budget_dropin(cpus, memory_gib, total_gib, drain):
+    return f"[Service]\nMemoryHigh={memory_gib - 1}G\nMemoryMax={memory_gib}G\nMemorySwapMax={total_gib - memory_gib}G\nCPUQuota={cpus * 100}%\nRestart=always\nRestartSec=5\n{graceful_stop(drain)}Environment=CARGO_BUILD_JOBS=1\nEnvironment=RUST_TEST_THREADS=2\n"
 
 
-def stop_retired(units, execute=run):
-    """Stop them together, so the wait is one job limit however many there are."""
-    if units:
-        execute("systemctl", "disable", "--now", *sorted(units), timeout=STOP_WAIT)
+def retire(units, containers, execute=run):
+    """Stop idle retired units together; return the busy ones, left running.
+
+    A process keeps the shutdown_timeout it started with, so a new unit file
+    cannot make stopping a busy one safe. It stays disabled until a later pass.
+    """
+    busy = [unit for unit in units if unit.startswith("forgejo-runner") and runner_busy(unit, containers, execute)]
+    idle = [unit for unit in units if unit not in busy]
+    if busy:
+        execute("systemctl", "disable", *busy)
+    if idle:
+        execute("systemctl", "disable", "--now", *idle, timeout=STOP_WAIT)
+    return busy
 
 
 def guest(spec):
@@ -162,6 +193,7 @@ def guest(spec):
     retired = list(spec.get("retire_units", []))
     if coverage:
         retired += [line.split()[0] for line in run("systemctl", "list-unit-files", "actions.runner.*.service", "--no-legend").splitlines() if line.startswith("actions.runner.")]
+    if any(other.startswith("actions.runner.") for other in retired) or coverage:
         # GitHub service termination does not provide Forgejo's drain contract.
         workers = subprocess.run(["pgrep", "-f", "[R]unner.Worker"], capture_output=True)
         if workers.returncode == 0:
@@ -190,25 +222,37 @@ def guest(spec):
     if not backup.exists():
         backup.write_text(source)
         backup.chmod(0o600)
-    changed = write_owned(path, updated)
-    directory = Path("/etc/systemd/system") / (unit + ".d")
-    directory.mkdir(exist_ok=True)
     cpus = 2 if coverage else 3
     memory_gib = 6 if coverage else 7
     total_gib = 10 if coverage else 14
-    changed |= write_owned(directory / "20-resource-budget.conf", budget_dropin(cpus, memory_gib, total_gib))
-    for other in set(retired):
-        directory = Path("/etc/systemd/system") / (other + ".d")
-        directory.mkdir(exist_ok=True)
-        write_owned(directory / "20-drain.conf", retired_dropin(other))
+    directory = SYSTEMD / (unit + ".d")
+    directory.mkdir(exist_ok=True)
+    budget, pending = directory / "20-resource-budget.conf", directory / "restart-pending"
+    wanted = budget_dropin(cpus, memory_gib, total_gib, drain_seconds(updated))
+    changed = updated != source or not budget.exists() or budget.read_text() != wanted
+    if changed:
+        # Recorded first: a pass cut short below leaves nothing changed for the
+        # next one to notice, and the old process would keep its old config.
+        write_owned(pending, "configuration changed\n")
+    write_owned(path, updated)
+    write_owned(budget, wanted)
+    retired = sorted(set(retired))
+    for other in retired:
+        if other.startswith("forgejo-runner"):
+            directory = SYSTEMD / (other + ".d")
+            directory.mkdir(exist_ok=True)
+            # Sorts after the 20-resource-budget.conf of a once managed runner.
+            write_owned(directory / "90-drain.conf", "[Service]\n" + graceful_stop(JOB_LIMIT))
+            (directory / "20-drain.conf").unlink(missing_ok=True)
     run("systemctl", "daemon-reload")
-    stop_retired(set(retired))
     run("systemctl", "enable", unit)
     containers = run("docker", "ps", "--filter", "name=ACTIONS-TASK-", "--format", "{{.Names}}").splitlines()
     for name in containers:
         run("docker", "update", "--cpus", str(cpus), "--memory", f"{memory_gib}g", "--memory-swap", f"{total_gib}g", name)
-    restarted = restart_when_idle(unit, Path("/etc/systemd/system") / (unit + ".d") / "restart-pending", changed, containers)
-    print(json.dumps({"unit": unit, "changed": changed, "restarted": restarted, "restart_pending": (Path("/etc/systemd/system") / (unit + ".d") / "restart-pending").exists(), "retired": sorted(set(retired))}))
+    # Before retiring: that can block for a job, and `containers` would be stale.
+    restarted = restart_when_idle(unit, pending, changed, containers)
+    still_busy = retire(retired, containers)
+    print(json.dumps({"unit": unit, "changed": changed, "restarted": restarted, "restart_pending": pending.exists(), "retired": [other for other in retired if other not in still_busy], "retire_pending": still_busy}))
 
 
 def main():

@@ -23,7 +23,7 @@ systemctl enable --now plurx-ci-janitor.timer
 # run for `runner.timeout` (3h unless set), so systemd waits a minute longer.
 # KillMode=mixed sends SIGTERM to the runner alone: it stops taking jobs and
 # finishes the one it has, whose processes the default would signal as well.
-for unit in $(systemctl list-units --type=service --no-legend --all 'forgejo-runner*' | awk '{ print $1 }'); do
+for unit in $(systemctl list-units --type=service --no-legend --plain --all 'forgejo-runner*' | awk '{ print $1 }'); do
   dropin="/etc/systemd/system/${unit}.d"
   mkdir -p "$dropin"
   printf '[Service]\n# A runner must finish the job it is running before it stops.\nKillMode=mixed\nTimeoutStopSec=181min\n' \

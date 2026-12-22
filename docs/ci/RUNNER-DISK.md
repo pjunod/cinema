@@ -217,7 +217,8 @@ The watchdog leaves alone any VM with a marker in
 `/var/lib/plurx-runner-watchdog/paused/` (it reports who paused it), and
 `plurx-runner-watchdog --vm <name>` runs one VM's pass on demand.
 [ci-fleet](http://forge.lan:3000/noirr/ci-fleet)'s Drain, Resume and Start VM use exactly these two;
-a drained runner is stopped only once it is idle.
+a drained runner is stopped at once when its unit and config let it finish its job,
+and otherwise once it is idle ([why](#a-stop-waits-for-the-job)).
 
 The reconciliation command keeps each existing registration and config credentials,
 backs up config with mode 0600, activates persistent guest swap, applies
@@ -225,9 +226,12 @@ capacity/build/container/service budgets,
 updates active job containers immediately and records a pending restart when
 configuration changes. It restarts only with no `ACTIONS-TASK-` containers and
 no direct runner children; a pending marker survives until an idle pass.
-Stopping a container runner can cancel its job even with a long stop timeout. The JSON carries
+Stopping a runner can cancel its job even with a long systemd stop timeout, because
+the process keeps the `shutdown_timeout` it started with. A busy retired runner is
+therefore only disabled and reported under `retire_pending`; run the command again
+once it is idle to stop it. The JSON carries
 explicit labels and retired duplicate units. A coverage guest retires all GitHub
-runner services as well; reconciliation refuses while a GitHub worker is active.
+runner services as well; reconciliation refuses to retire one while a GitHub worker is active.
 Ansible skips GitHub registration for this guest so a later registration run
 cannot restore an old general runner.
 
@@ -598,19 +602,24 @@ that breaks CI.
   and finishes the one it has, for up to its `runner.shutdown_timeout`.
 - **181 minutes** is the longest job, `runner.timeout` (3h unless set), plus a
   minute, so systemd never cuts a drain short. It was thirty minutes, which
-  outlasted the ninety-second default but not a long job. A runner with a
-  longer `runner.timeout` needs a longer value in a later drop-in.
+  outlasted the ninety-second default but not a long job. The reconciler
+  derives a longer value from a longer `runner.timeout`; on a host with only the
+  janitor installer, such a runner needs one in a later drop-in.
 - **`runner.shutdown_timeout`** must be at least `runner.timeout` too. The
-  reconciler writes `3h`. The janitor installer does not edit runner configs:
+  reconciler writes `3h`, or more where the config already asks for more. The janitor installer does not edit runner configs:
   ci-fleet's agent raises the value once the unit leaves room for it, with one
-  drain and restart per runner.
+  drain and restart per runner. A process uses the value it started with, so
+  the old one applies until that restart.
+
+On a reconciled guest, run the reconciler too: its `20-resource-budget.conf`
+sorts after the janitor's `10-graceful-stop.conf`, so an old one there wins.
 
 With all three, ci-fleet's Drain stops a busy runner at once, and the runner
 takes no further job. Without them the agent waits for a moment with no job, and
 the runner can take another until then.
 
-An idle runner still stops at once. `systemctl stop` or `restart` on a busy one
-now blocks for as long as the job runs, so use `--no-block` or drain it first.
+An idle runner still stops at once. With all three in effect, `systemctl stop` or
+`restart` on a busy one blocks for as long as the job runs, so use `--no-block` or drain it first.
 **Drain before a reboot as well**: systemd forces a reboot or power-off through
 after 30 minutes (`JobTimeoutSec` on `reboot.target`) whatever a unit asks for,
 so the longer value neither delays a reboot further nor protects a job past it.
