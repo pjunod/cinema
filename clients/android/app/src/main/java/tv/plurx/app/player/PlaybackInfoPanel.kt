@@ -9,6 +9,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -541,7 +542,8 @@ private fun TopicRow(
     }.joinToString(", ")
     val ink = if (focused) FocusInk else colors.text
     val inkSecondary = if (focused) FocusInkSecondary else colors.muted
-    Column(Modifier.fillMaxWidth()) {
+    // Raised here, among its sibling rows, so the next hairline stays under the ring.
+    Column(Modifier.fillMaxWidth().zIndex(if (tv && focused) 1f else 0f)) {
         // A hairline above every topic row, the first included: it parts the
         // reason sentence from the topics (design §2.1). A focused row's fill
         // replaces it.
@@ -555,7 +557,7 @@ private fun TopicRow(
                 .then(
                     when {
                         tvFocus?.measuring == true -> Modifier
-                        onOpen != null -> Modifier.clickable(onClick = onOpen)
+                        onOpen != null -> Modifier.clickable(interactionSource = null, indication = if (tv) null else LocalIndication.current, onClick = onOpen)
                         tv -> Modifier.focusable()
                         else -> Modifier
                     },
@@ -594,12 +596,12 @@ private fun ToggleRow(label: String, on: Boolean, colors: ViewerColors, onToggle
     val type = infoType(true)
     var focused by remember { mutableStateOf(false) }
     val measuring = tvFocus?.measuring == true
-    Column(Modifier.fillMaxWidth()) {
+    Column(Modifier.fillMaxWidth().zIndex(if (focused) 1f else 0f)) {
         if (!focused) HorizontalHairline(colors.outline)
         Row(
             Modifier.fillMaxWidth().tvEntryTarget(tvFocus)
                 .tvRowFocus(!measuring, focused) { focused = it }
-                .then(if (measuring) Modifier else Modifier.clickable(onClick = onToggle))
+                .then(if (measuring) Modifier else Modifier.clickable(interactionSource = null, indication = null, onClick = onToggle))
                 .padding(vertical = 8.dp)
                 .clearAndSetSemantics {
                     if (measuring) return@clearAndSetSemantics
@@ -617,14 +619,15 @@ private fun ToggleRow(label: String, on: Boolean, colors: ViewerColors, onToggle
 
 /**
  * Television row focus (Marquee §5, design §3.1): white fill, 1.05 scale and
- * a drop shadow, plus the ring on Google TV. Phones draw nothing extra.
+ * a drop shadow, plus the ring on Google TV. Phones draw nothing extra. This
+ * is the whole focus cue, so a television row's `clickable` takes no
+ * indication: the platform's would shade part of the fill grey.
  */
 private fun Modifier.tvRowFocus(tv: Boolean, focused: Boolean, onFocus: (Boolean) -> Unit): Modifier {
     if (!tv) return this
     val shape = RoundedCornerShape(12.dp)
     return this
         .onFocusChanged { onFocus(it.isFocused) }
-        .zIndex(if (focused) 1f else 0f)
         .scale(if (focused) 1.05f else 1f)
         .then(
             if (focused) Modifier.shadow(16.dp, shape).background(FocusFill, shape).border(2.dp, Color.White, shape).padding(horizontal = 12.dp)

@@ -216,9 +216,12 @@ plurxd runs in a container. A native install never starts its own node.
 1. The new image ignores `sharing-host/request.json`; with no fresh request the
    worker reports the stale generation and changes nothing further.
 2. `listener_profile = "docker_bridge"` and `require_host_egress_guard` remain
-   parseable so old node configs start, but own-node mode supersedes them;
-   Settings → Sharing shows "A legacy host sharing component is installed" with
-   the uninstall command.
+   parseable so old node configs start, but own-node mode supersedes them.
+   Settings → Sharing shows "Old host helper" with the uninstall command when
+   the installer's guard setting or the worker's `report.json` is present. A
+   bridge profile written by hand is not a helper: it needs no uninstall and is
+   not reported. Its egress is superseded, but its `bind` still applies and must
+   be `0.0.0.0:32444` or `127.0.0.1:32444` for the own node to forward to it.
 3. `scripts/uninstall-sharing-host` (one-time, run by the administrator,
    because root installed it): stop and remove the unit, registration and
    installed agent; remove the host Serve rule only if its ownership record and
@@ -240,8 +243,10 @@ plurxd runs in a container. A native install never starts its own node.
    stops the worker from doing anything for the new image, so they had no
    remaining use. Only the uninstaller remains.
 
-lab6 never completed the install (the Compose-input refusal), so it needs only the
-new image.
+lab6 never completed the install (the Compose-input refusal), so it needed only the
+new image. Checked 2026-12-21 on `c71a514517`: sharing is ready on its own node,
+and the uninstaller found nothing to remove. It has a hand-written bridge profile,
+which that build still reported as an old helper.
 
 ## 7. Implementation slices
 
