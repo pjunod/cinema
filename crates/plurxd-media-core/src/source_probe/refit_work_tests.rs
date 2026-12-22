@@ -862,6 +862,64 @@ async fn the_digest_is_stable_across_two_identical_runs() {
     assert_eq!(digests[0], recorded.curve_digest);
 }
 
+/// What a FEL recipe cites: the stored whole-title pass, only for its own
+/// helper, stream, frame count and mode.
+#[cfg(test)]
+#[tokio::test]
+async fn a_fel_recipe_cites_only_its_own_titles_pairing_record() {
+    use plurx_core::transcode::dv_processing::{DvProcessingMode, DvTitlePairing};
+    let fx = fixture().await;
+    let file = title(&fx, "pairing", 7, true).await;
+    let manager = crate::transcode::TranscodeManager::new(
+        Arc::clone(&fx.store),
+        fx.root.join("transcode"),
+        plurx_core::transcode::EncoderCaps::default(),
+        plurx_core::transcode::Pipeline::Cpu,
+    );
+    let probe = |frames: i64, complete: bool| {
+        let mut stats = complete_title_stats(true);
+        stats.decoded_frames = frames.try_into().expect("frames");
+        stats.complete = complete;
+        serde_json::json!({ plurx_core::scan::dv_title::PROBE_FIELD: stats }).to_string()
+    };
+    let fel = DvProcessingMode::Fel;
+    let unmeasured = manager
+        .title_pairing(&file, fel, 0, &helper(), Some(&probe(216, true)))
+        .await;
+    assert_eq!(unmeasured, DvTitlePairing::Unproven);
+
+    let src = source(
+        &demand(&fx.store, file.id).await.expect("demand"),
+        &helper(),
+    );
+    let run = run_fake(&fx.root, &fake(&fx.root, "pairing", MICHAEL5400, "")).await;
+    fit_with(&fx.store, &src, run).await;
+    let frames = table(&fx.store, file.id).await.title.frames;
+    let whole = probe(frames, true);
+    assert!(matches!(
+        manager
+            .title_pairing(&file, fel, 0, &helper(), Some(&whole))
+            .await,
+        DvTitlePairing::Proven { .. }
+    ));
+    let other = "d".repeat(64);
+    for (what, mode, stream, identity, document) in [
+        ("another helper", fel, 0, other.as_str(), whole.clone()),
+        ("another stream", fel, 1, &helper(), whole.clone()),
+        ("another count", fel, 0, &helper(), probe(frames + 1, true)),
+        ("a partial scan", fel, 0, &helper(), probe(frames, false)),
+        ("no FEL", DvProcessingMode::BaseRpu, 0, &helper(), whole),
+    ] {
+        assert_eq!(
+            manager
+                .title_pairing(&file, mode, stream, identity, Some(&document))
+                .await,
+            DvTitlePairing::Unproven,
+            "{what}"
+        );
+    }
+}
+
 /// Decision D through the real child owner: exit 3 is a content refusal,
 /// stored as refused; exit 1 and a signal are retried, whatever stderr says.
 #[tokio::test]

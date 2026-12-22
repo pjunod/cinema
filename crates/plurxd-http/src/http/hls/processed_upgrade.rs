@@ -235,14 +235,21 @@ fn lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, En
 /// The sentence a viewer reads for a recorded reason. A classified refusal is
 /// kept tagged (`vod_refusal`) so [`enhancement_status`] can name its code; the
 /// tag is the daemon's own and never part of the explanation.
-fn viewer_reason(reason: &str) -> &str {
-    crate::transcode::vod_refusal(reason).map_or(reason, |(_, message)| message)
+fn viewer_reason(reason: &str) -> String {
+    // The final refusal of a trial window wraps the planner's own error, so
+    // the tag can also follow the wrapper.
+    for (at, _) in reason.char_indices() {
+        if let Some((_, message)) = crate::transcode::vod_refusal(&reason[at..]) {
+            return format!("{}{message}", &reason[..at]);
+        }
+    }
+    reason.to_owned()
 }
 
 pub(in crate::http) fn processing_skip(session: &str, generation: &str) -> Option<ProcessingSkip> {
     let recorded = recorded_skip(session, generation)?;
     Some(ProcessingSkip {
-        reason: viewer_reason(&recorded.reason).to_owned(),
+        reason: viewer_reason(&recorded.reason),
         generation: recorded.generation,
     })
 }
@@ -308,7 +315,12 @@ pub(in crate::http) fn enhancement_status(
         Entry::Running {
             report: Some(report),
             ..
-        } => status("preparing", None, Some(&report.reason), None),
+        } => status(
+            "preparing",
+            None,
+            Some(&viewer_reason(&report.reason)),
+            None,
+        ),
         Entry::AwaitingQualification(wait) => status(
             "qualifying",
             Some("qualification_pending"),
@@ -330,7 +342,7 @@ pub(in crate::http) fn enhancement_status(
             None => status(
                 "declined",
                 Some("declined"),
-                Some(viewer_reason(&report.reason)),
+                Some(&viewer_reason(&report.reason)),
                 None,
             ),
         },

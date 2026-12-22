@@ -358,7 +358,7 @@ impl TranscodeManager {
                 file,
                 mode,
                 u32::from(clock.video_index),
-                &tools,
+                &tools.refit_helper_identity(),
                 Some(stored),
             )
             .await;

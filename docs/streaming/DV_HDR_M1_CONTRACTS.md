@@ -190,6 +190,26 @@ requires a nonempty, complete coverage set; zero-frame, partial and sampled
 receipts cannot qualify that object/interval. Reject missing/extra frame keys
 and overlap across independently settled interval records.
 
+A receipt that used an enhancement layer also carries `title_pairing`: what
+the title's stored whole-title F+ pass (`dv_refit`) says about its layers.
+The pass uses the same strict rule as playback, equal timestamps and durations
+at every picture.
+
+- `proven` carries a digest over the source size and modification time, video
+  stream, frame count, refit helper identity and curve digest. It needs a
+  completed pass of this exact source whose frame count equals the complete
+  title scan's.
+- `refused` carries the pass's pairing refusal.
+- `unproven` covers everything else: no record, another source, stream or
+  helper, a content refusal, or a store read that failed or took over 250 ms.
+
+The field describes the title and decides nothing. The renderer still checks
+every pair and refuses the window on a mismatch. A `proven` title can therefore
+still refuse a window, for example at a start the layers do not share, and a
+`refused` title can still compose the windows that pair. The digest does not
+cover individual pictures. The value is logged once per FEL recipe and with the
+accepted processing report.
+
 The summary equations are:
 
 - Display frames: `seen = accepted + rejected`; `emitted <= accepted`.

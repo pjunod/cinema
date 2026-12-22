@@ -4199,8 +4199,8 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         file_id: i64,
     ) -> Result<Option<super::dv_refit_jobs::RefitCurveTable>, StoreError>;
-    /// The title row of the file's current F+ table, without its scenes, from
-    /// this node's replica.
+    /// The title row of the file's current F+ table, without its scenes: a
+    /// non-authoritative read, from this node's replica where it has one.
     async fn dv_refit_title(
         &self,
         file_id: i64,

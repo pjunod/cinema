@@ -418,6 +418,20 @@ fn a_pairing_refusal_declines_with_its_own_reason_code() {
         "renderer could not pair the base and enhancement layers frame for frame"
     );
 
+    // The trial window's own wrapper keeps its sentence and drops the tag.
+    let (_, session, generation) = waiting(9301);
+    let (_, run) = take_on_first_frame(9301, &session).expect("first frame");
+    run.skipped(&format!(
+        "processed window refused: {}",
+        crate::transcode::vod_refusal_error("vod_decoder_plan_refused", "no decoder fits")
+    ));
+    drop(run);
+    let shown = "processed window refused: no decoder fits";
+    let status = enhancement_status(&session, &generation).expect("declined status");
+    assert_eq!(status.reason.as_deref(), Some(shown));
+    let skip = processing_skip(&session, &generation).expect("skip reason");
+    assert_eq!(skip.reason, shown);
+
     let (_, session, generation) = waiting(92);
     let (_, run) = take_on_first_frame(92, &session).expect("first frame");
     run.skipped("the title is being measured");

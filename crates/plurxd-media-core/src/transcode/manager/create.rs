@@ -2519,13 +2519,13 @@ impl TranscodeManager {
     /// pairing, for the receipts of the windows about to be rendered. It only
     /// describes the title: a missing, late or unreadable record is unproven
     /// and changes nothing else about the start.
-    #[cfg(target_os = "linux")]
-    pub(super) async fn title_pairing(
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) async fn title_pairing(
         &self,
         file: &plurx_core::domain::MediaFile,
         mode: plurx_core::transcode::dv_processing::DvProcessingMode,
         video_stream: u32,
-        tools: &crate::vodencode::dv_runtime::ToolSet,
+        helper_identity: &str,
         probe_json: Option<&str>,
     ) -> plurx_core::transcode::dv_processing::DvTitlePairing {
         use plurx_core::transcode::dv_processing::{DvProcessingMode, DvTitlePairing};
@@ -2549,17 +2549,24 @@ impl TranscodeManager {
                 None
             }
         };
-        title.map_or(DvTitlePairing::Unproven, |title| {
+        let pairing = title.map_or(DvTitlePairing::Unproven, |title| {
             title.pairing(
                 file.size,
                 file.mtime,
                 i64::from(video_stream),
-                &tools.refit_helper_identity(),
+                helper_identity,
                 probe_json
                     .and_then(plurx_core::scan::dv_title::DvTitleStats::from_probe_json)
+                    .filter(|stats| stats.complete)
                     .map(|stats| stats.decoded_frames),
             )
-        })
+        });
+        // Every FEL route passes here once per recipe, including the native
+        // splice, whose publication path logs no receipt.
+        tracing::info!(target: "plurxd::dv", file_id = file.id,
+            title_pairing = %serde_json::to_string(&pairing).expect("bounded pairing record"),
+            "FEL recipe cites the title's pairing record");
+        pairing
     }
 
     /// The title's FEL qualification verdict for this renderer and recipe:
@@ -5041,7 +5048,7 @@ impl TranscodeManager {
                         }
                     }
                     let title_pairing = self.title_pairing(file, mode, retained.0.decode().input_video_stream(),
-                        &tools, planning.probe_json.as_deref()).await;
+                        &tools.refit_helper_identity(), planning.probe_json.as_deref()).await;
                     let mut runtime = RuntimeRecipe { title_pairing, adaptive_terminal: std::sync::OnceLock::new(), tools, source, source_offsets, source_frame_probe,
                         source_tick, source_origin, native_bl, source_clock, preferences,
                         display_target,

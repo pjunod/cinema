@@ -23911,7 +23911,12 @@ fn contract_inventory_matches_every_store_method() {
     // graft. Named in BACKGROUND_JOB_METHODS, covered on both backends by
     // dv_title_probe_provenance::dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 702, "review the Store method count");
+    // 702 -> 703: `dv_refit_title` reads a title's current F+ record without
+    // its scenes, for the pairing record a FEL receipt cites. Named in
+    // BACKGROUND_JOB_METHODS, covered on both backends by the supersession
+    // case in store_contract/dv_refit_jobs.rs.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 703, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
