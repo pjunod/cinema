@@ -190,7 +190,7 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # rust-units.yml re-reviewed for the Plex source connector: one more receipt publish
 # step, for the new plurx-plex crate, copied from its siblings; no select, archive,
 # shard, verdict or merge-base step changes. Its pin is re-taken over main's bytes
-# (through #2779's light-class runners) plus that step.
+# (through #2546's summary line) plus that step.
 # rust_units.py re-reviewed for package-scoped development checks: only a
 # workspace-scope dispatch can supply merge evidence. The lane's archive,
 # shard, verdict and merge-base commands and the continuation schema are unchanged.
@@ -255,6 +255,14 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # `ci-cargo-jobs --profile check` and a new always() step prints the build's memory use. It is
 # the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
 # bound changes.
+# rust_units.py and rust-unit-inputs.toml re-reviewed for reuse across manifest edits
+# (#2546): an unrelated crate's key omits a feature forward its owner's unconditional
+# dev-dependency already turns on, and `adopt` may credit authenticated passes from up to
+# eight first parents to tests that read none of the changed run-time inputs. Such passes
+# appear only as a plan's `adopted` cases, or drop their crate from the plan, and
+# authenticate_observed refuses both, so a continuation never inherits one. The inputs
+# file changes only its comment; rust-units.yml only one summary line. No archive, shard, verdict
+# or merge-base command, filter, image, bound or outcome schema changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  # main-fast-lane.yml and rust-units.yml re-reviewed for the light class: their container
  # jobs that ran on `general` (preflight, paperwork, scope, structure, web_compile, the
@@ -267,11 +275,11 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': 'd53091252a6390392865a7e51065b3d1ef8b250035c99acdc61eb475892acc98',
+ '.github/workflows/rust-units.yml': '7da6901a58430b0043e35176fe2a399f18523649ed67ad3db12b8e3f50e88788',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': 'f335495c825af9b50978baec0267d7f48915513eac48002e76ec3d4c61c9ca30'}
+ 'validation/rust_units.py': '21db17ec90eb5de50afb48cdfcc349420228b0041b0b85f28273ff226f476826'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
@@ -294,7 +302,7 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # The root layout cleanup renames exempt globs only (docker/, formal/,
 # tests/workspaces/; brand/, swarm/ and the root example config are gone):
 # no unit input or harness file changes.
-RELOCATED_RUST_INPUTS_SHA256 = 'd8032edf7f1f8973026b1ec23b828f7be775dc341a5424ca5d6bac016a9c8a47'
+RELOCATED_RUST_INPUTS_SHA256 = '0bef529dfc25bd2d23e299f327b7cd6f33835df7b7fd79d65b082100bd9c0b76'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

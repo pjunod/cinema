@@ -906,7 +906,7 @@ jobs:
           if [ "$shard_count" = 0 ]; then
             [ "$SHARD" = skipped ] && [ "$VERDICT" = skipped ] || { echo "unexpected jobs after an all-adopted plan"; exit 1; }
             [ -z "$COMPLETE$FAILURES" ] || { echo "unexpected outputs after an all-adopted plan"; exit 1; }
-            echo "Every due test already passed under the same keys."
+            echo "Every due test already passed with matching test inputs."
             exit 0
           fi
           [ "$SHARD" = success ] || { echo "a shard could not run its partition ($SHARD)"; exit 1; }
