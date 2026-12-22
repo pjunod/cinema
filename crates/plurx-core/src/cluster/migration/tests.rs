@@ -4482,8 +4482,12 @@ async fn daemon_join_observation_fixture() {
         )
         .with_state(coordinator.clone())
         .merge(startup_observer::MeasuredPeers::route(coordinator.clone()));
+    let (shutdown_http, http_shutdown) = tokio::sync::oneshot::channel();
     let http_task = tokio::spawn(async move {
         axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = http_shutdown.await;
+            })
             .await
             .expect("serve join coordinator");
     });
@@ -4662,7 +4666,8 @@ async fn daemon_join_observation_fixture() {
     // consumption but must not take the healthy joined daemon offline.
     std::fs::write(&token_path, format!("{}\n", issued.token))
         .expect("restore own token before coordinator outage");
-    http_task.abort();
+    shutdown_http.send(()).expect("stop join coordinator");
+    http_task.await.expect("drain join coordinator connections");
     finalize_pending_join_best_effort(&joining_config, &joined).await;
     assert!(
         token_path.exists(),

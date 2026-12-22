@@ -677,9 +677,15 @@ async fn retire_with_actual_alias_barriers(
         task_acquired,
         output,
         application,
+        false,
     )
     .await;
 }
+/// `demoted` is the admission charge the ticket must show: `true` for an
+/// entered copy whose uncontained root ran under the no-new-process filter
+/// and was joined with no hold (the extinct-copy charge), `false` for every
+/// other closure (full R). Either stays until the aliases go and settlement
+/// refunds it.
 async fn retire_with_retained_aliases<L>(
     runtime: Arc<NodeResourceRuntime>,
     mut owner: CopyVodOwner,
@@ -687,8 +693,12 @@ async fn retire_with_retained_aliases<L>(
     task_acquired: bool,
     output: CopyOutput,
     application: L,
+    demoted: bool,
 ) {
-    let charge = runtime
+    let binding = preparation.state.lock().await.roles[0].binding;
+    let copy_r =
+        runtime.ledger.inner.lock().expect("same ledger").entries[&binding.reservation].resources;
+    let before = runtime
         .accounting()
         .expect("same original charge at retry")
         .used;
@@ -735,6 +745,13 @@ async fn retire_with_retained_aliases<L>(
             );
         }
     };
+    let charge = runtime.accounting().expect("ticket charge").used;
+    let expected = if demoted {
+        super::physical_tests::extinct_copy_used(before, copy_r)
+    } else {
+        before
+    };
+    assert_eq!(charge, expected, "ticket charge (demoted={demoted})");
     let command = retained_native_close_operation(&preparation, task_acquired).await;
     drop(owner);
     assert!(
@@ -1173,7 +1190,16 @@ async fn copy_cancelled_cleanup_after_acquisition_replay_keeps_same_original_tas
         assert_eq!((copy.task, copy.task_observation), original);
         assert!(!copy.start_released);
     }
-    retire_with_retained_aliases(runtime, owner, preparation, true, output, application).await;
+    retire_with_retained_aliases(
+        runtime,
+        owner,
+        preparation,
+        true,
+        output,
+        application,
+        false,
+    )
+    .await;
 }
 
 // R19/R22: lose the waiter after positive native closure but before a ticket
@@ -1195,7 +1221,16 @@ async fn copy_cancelled_close_before_ticket_exposure_retains_same_receipt_and_la
     drop(gate);
     let original = retained_native_close_operation(&preparation, false).await;
     assert!(!original.is_nil());
-    retire_with_retained_aliases(runtime, owner, preparation, false, output, application).await;
+    retire_with_retained_aliases(
+        runtime,
+        owner,
+        preparation,
+        false,
+        output,
+        application,
+        false,
+    )
+    .await;
 }
 
 // The native ticket is valid while real actor metadata/client allocations
@@ -2710,12 +2745,19 @@ async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadl
     .expect("same original native/scratch closure");
     let operation = retained_native_close_operation(&preparation, true).await;
     assert!(!observation.is_nil());
+    // The retirement abort killed the filtered root at the full window: an
+    // entered, joined copy with no hold leaves only the extinct-copy charge
+    // for admission; settlement still refunds it, and the journal keeps full
+    // R until then.
     assert_eq!(
         runtime
             .accounting()
-            .expect("native closure is not refund")
+            .expect("native closure keeps the extinct-copy charge")
             .used,
-        charge
+        super::physical_tests::extinct_copy_used(
+            charge,
+            super::physical_tests::durable_copy_r(root.path())
+        )
     );
     drop(owner);
     assert!(
@@ -3061,7 +3103,16 @@ async fn missing_registered_native_io_keeps_original_charge(publication: bool) {
     }
     // Existing helper proves pending command stability, both original alias
     // barriers, one refund, rich bundle destruction and original journal drain.
-    retire_with_retained_aliases(runtime, owner, preparation, false, output, application).await;
+    retire_with_retained_aliases(
+        runtime,
+        owner,
+        preparation,
+        false,
+        output,
+        application,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -3349,7 +3400,16 @@ async fn producer_waits_for_reader_held_io_slot(waiter: SlotWaiter) {
         .await
         .expect("positive close of the original reader");
     drop(reader);
-    retire_with_retained_aliases(runtime, owner, preparation, false, output, application).await;
+    retire_with_retained_aliases(
+        runtime,
+        owner,
+        preparation,
+        false,
+        output,
+        application,
+        false,
+    )
+    .await;
 }
 
 #[cfg(all(
@@ -3613,7 +3673,16 @@ async fn copy_concurrent_readers_wait_for_io_slot_and_asset_stays_healthy() {
     drop((first, second));
     // The asset stays healthy: fold present, slot free, producer carries on.
     publish_synced_segment(&runtime, &preparation, member).await;
-    retire_with_retained_aliases(runtime, owner, preparation, false, output, application).await;
+    retire_with_retained_aliases(
+        runtime,
+        owner,
+        preparation,
+        false,
+        output,
+        application,
+        false,
+    )
+    .await;
 }
 
 /// Reserved live handles of the member: one per opened, unclosed reader.
@@ -3744,7 +3813,16 @@ async fn copy_reader_dropped_mid_read_does_not_stall_a_streaming_reader() {
     drop(streaming);
     // The asset stays healthy: fold present, slot free, producer carries on.
     publish_synced_segment(&runtime, &preparation, member).await;
-    retire_with_retained_aliases(runtime, owner, preparation, false, output, application).await;
+    retire_with_retained_aliases(
+        runtime,
+        owner,
+        preparation,
+        false,
+        output,
+        application,
+        false,
+    )
+    .await;
 }
 
 // Same disconnect, with the producer's next publication as the waiter. A
@@ -3803,7 +3881,16 @@ async fn copy_reader_dropped_mid_read_does_not_stall_the_producer_publication() 
         baseline,
         "the dropped lease is closed"
     );
-    retire_with_retained_aliases(runtime, owner, preparation, false, output, application).await;
+    retire_with_retained_aliases(
+        runtime,
+        owner,
+        preparation,
+        false,
+        output,
+        application,
+        false,
+    )
+    .await;
 }
 
 // The journal commits a change before `apply_committed` folds it, and `apply`
@@ -3903,7 +3990,16 @@ async fn copy_fold_refused_change_is_never_journaled_and_keeps_the_fold() {
         .expect("positive close of the reader");
     drop(reader);
     publish_synced_segment(&runtime, &preparation, member).await;
-    retire_with_retained_aliases(runtime, owner, preparation, false, output, application).await;
+    retire_with_retained_aliases(
+        runtime,
+        owner,
+        preparation,
+        false,
+        output,
+        application,
+        false,
+    )
+    .await;
 }
 
 // Each irreversible errno filter runs in its own harness subprocess and on
@@ -4430,7 +4526,9 @@ int main(void) { alarm(20); for (;;) pause(); }
         drop(graph);
         // Normal owner cleanup reuses the actual original join and root wait,
         // then emits acquired-task owner facts and waits both original aliases.
-        retire_with_retained_aliases(runtime, owner, preparation, true, output, application).await;
+        // Entered, killed, waited and joined under the filter, no hold.
+        retire_with_retained_aliases(runtime, owner, preparation, true, output, application, true)
+            .await;
     }
 
     #[tokio::test]

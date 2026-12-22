@@ -202,6 +202,18 @@ macro_rules! needs_read_sql {
 }
 pub(crate) use needs_read_sql;
 
+/// Whether the levels pass reads `file` at all: a probed HEVC Dolby Vision
+/// source of profile 5, 7 or 8 with an RPU. The same facts as the candidate
+/// page, the enqueue demand check and the publication fence, which test the
+/// columns these are loaded from. Anything else never gets a levels record
+/// or an active-area outcome.
+pub fn reads(file: &crate::domain::MediaFile) -> bool {
+    file.probed
+        && file.video_codec.as_deref() == Some("hevc")
+        && matches!(file.dolby_vision.profile, Some(5 | 7 | 8))
+        && file.dolby_vision.rpu_present == Some(true)
+}
+
 /// The recorded levels in a probe document, for a reporter; `None` when the
 /// pass has not read the title, could not, or the record is malformed.
 pub fn title_levels_from_probe(document: Option<&str>) -> Option<DvTitleLevels> {

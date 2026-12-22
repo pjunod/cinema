@@ -9,6 +9,16 @@ LOCAL = {"zoom": "video-zoom", "audio_delay": "audio-delay", "sub_delay": "sub-d
          "brightness": "options/dv-brightness"}
 
 
+# A port can lose its EDID, or the desktop move the window to another display,
+# for a moment while a receiver switches or a TV wakes. Act on a change only
+# once it has been reported this long.
+OUTPUT_POLL_S = 1.0
+OUTPUT_SETTLE_S = 3.0
+# Equipment that is slow to identify itself at the start still gets the saved
+# tracks; after this long, the ones playing are what the viewer is watching.
+LATE_TRACKS_S = 15.0
+
+
 class TitleControls:
     def __init__(self, player, handoff):
         self.player = player
@@ -17,6 +27,17 @@ class TitleControls:
         self.handoff_sub = player.subtitle
         self.displays = None
         self.sink = None
+        # What is connected behind those displays, and an output change that
+        # has not settled yet.
+        self.chain = None
+        self.output_change = None
+        self.output_polled_at = None
+        self.attached_at = None
+        # Whether saved tracks were restored for an identified scope, which
+        # kinds the viewer picked before that, and a restore to repeat.
+        self.scoped = False
+        self.picked = set()
+        self.redo = False
         self.edition = None
         self.editions = []
         self.first_edition = None
@@ -41,7 +62,7 @@ class TitleControls:
     def current(self):
         p = self.player
         return (not self.edition_change and self.edition is not None
-                and self.sink == self.current_sink() and self.displays == p.mpv.get("display-names")
+                and self.read_scope() == self.scope()
                 and (not self.editions or self.edition == self.read_edition()))
 
     def read_edition(self):
@@ -63,7 +84,51 @@ class TitleControls:
     def key(self):
         p = self.player
         return title_key(p.http.origin, self.user, p.item_id, p.file_id, self.edition,
-                         self.displays, self.sink)
+                         self.displays, self.sink, self.chain)
+
+    def scope(self):
+        return self.sink, self.displays, self.chain
+
+    def read_scope(self):
+        """The audio sink, mpv's displays and what is connected to them, now."""
+        displays = self.player.mpv.get("display-names")
+        return self.current_sink(), displays, self.player.output_chain(displays)
+
+    def settled_output(self, fresh=False):
+        """The output to scope by: the adopted one until another has lasted.
+
+        Sound, picture and equipment move at different moments in one switch,
+        so they settle together. Only a fresh reading can settle a change.
+        """
+        now = self.player.clock()
+        if (not self.refresh and not fresh and self.output_polled_at is not None
+                and now - self.output_polled_at < OUTPUT_POLL_S):
+            return self.scope()
+        self.output_polled_at = now
+        seen = self.read_scope()
+        if seen == self.scope() or self.first_edition is None:
+            self.output_change = None
+            return seen
+        if self.output_change is None or self.output_change[0] != seen:
+            self.output_change = (seen, now)
+        return seen if now - self.output_change[1] >= OUTPUT_SETTLE_S else self.scope()
+
+    def settling(self):
+        """Whether the output is changing and has not lasted yet."""
+        return (self.player.preferences is not None and self.settled_output(fresh=True) == self.scope()
+                and self.output_change is not None)
+
+    def moved(self):
+        """Whether other identified equipment is already on the adopted displays."""
+        chain = self.player.output_chain(self.displays)
+        return chain is not None and chain != self.chain
+
+    def superseded(self, tracks):
+        """The replacement that carried a restore was withdrawn; restore again."""
+        self.redo = True
+        if tracks:
+            # The retry is the same restore, however long the route took.
+            self.scoped, self.attached_at = False, self.player.clock()
 
     def save(self, **changes):
         try:
@@ -162,19 +227,23 @@ class TitleControls:
         p = self.player
         if not p.preferences or not p.started or p.loading or p.changing or p.next_handoff:
             return
-        if not self.refresh and self.sink == self.current_sink():
+        output = self.settled_output(fresh=bool(route_key))
+        moving = output != self.scope()
+        if not (self.refresh or moving or self.redo):
             return
         # The existing PipeWire settle interval owns claim changes. Combine
         # any saved quality with that replacement instead of opening twice.
-        if (self.edition is not None and self.sink != self.current_sink()
-                and p.caps_for and p._route_caps is None):
+        if (self.edition is not None and (moving or self.redo)
+                and p.routes and p.caps_for and p._route_caps is None):
             return
         self.refresh = False
         first = self.first_edition is None
         old_key = self.key()
-        old_sink, old_displays = self.sink, self.displays
-        self.sink = self.current_sink()
-        self.displays = p.mpv.get("display-names")
+        self.sink, self.displays, self.chain = output
+        if moving:
+            self.output_change = None
+        if first:
+            self.attached_at = p.clock()
         editions = p.mpv.get("edition-list", []) if p.mode == "direct" else []
         if len(editions) > 1:
             self.editions = list(range(len(editions)))
@@ -186,7 +255,7 @@ class TitleControls:
         else:
             self.editions = []
             self.edition = 0
-        if old_sink != self.sink or old_displays != self.displays:
+        if moving:
             self.edition_records.clear()
         if self.edition is None:
             self.choices = TitleChoices(None, None)
@@ -198,8 +267,18 @@ class TitleControls:
         if p.chrome_error == "Waiting for the active edition":
             p.chrome_error = None
         edition_change, self.edition_change = self.edition_change, False
-        changed = first or old_key != self.key() or old_sink != self.sink or old_displays != self.displays
-        if changed or edition_change:
+        if not first and not edition_change and (moving or self.redo) and self.key() is None:
+            # Nothing identifies this output: stop saving, but keep playing and
+            # keep the current choices for the session.
+            values, self.choices = self.choices.values, TitleChoices(None, None)
+            self.choices.values = dict(values)
+            self.edition_records[self.edition] = self.choices
+            self.redo = False
+            p.publish_chrome()
+            return
+        changed = first or moving or self.redo or old_key != self.key()
+        self.redo = False
+        if changed or edition_change or self.choices is not self.edition_records.get(self.edition):
             if self.edition not in self.edition_records:
                 self.edition_records[self.edition] = TitleChoices(p.preferences.path.parent, self.key())
             self.choices = self.edition_records[self.edition]
@@ -217,10 +296,14 @@ class TitleControls:
         # Preserve the current languages on hotplug. A handoff selection (including
         # Off) always wins on initial open. Never carry an mpv-local ID across loads.
         tracks = {}
-        if first or edition_change:
+        initial = first or edition_change
+        late = (not initial and not self.scoped and self.key() is not None
+                and p.clock() - self.attached_at < LATE_TRACKS_S)
+        self.scoped = self.scoped or self.key() is not None
+        if initial or late:
             for kind, explicit, rows in (("audio", self.handoff_audio, "audio"),
                                          ("subtitle", self.handoff_sub, "subtitles")):
-                if explicit is not None:
+                if explicit is not None or late and (kind in self.picked or kind not in saved):
                     continue
                 sources = p.decision.get(rows) or []
                 if kind in saved:
@@ -281,6 +364,7 @@ class TitleControls:
             p.chrome_error = "Local track only · No matching library track"
             return
         self.unmapped.discard(kind)
+        self.picked.add("subtitle" if kind == "sub" else kind)
         if selected == -1 and p.burn is not None:
             p.replace_session(tracks={"subtitle": -1}, updates={"subtitle": -1})
             return

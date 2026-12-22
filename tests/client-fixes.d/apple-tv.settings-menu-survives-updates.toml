@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple-tv.settings-menu-survives-updates"
+commits = ["dd12db16a36121a933bf8dadbbd0408b65345d9a"]
+source = "clients/apple/Sources/SettingsView.swift"
+source_anchor = ".equatable()"
+test = "clients/apple/Tests/SettingsMenuTests.swift"
+test_anchor = "func testSettingsMenuIsRedrawnOnlyWhenWhatItShowsChanges()"

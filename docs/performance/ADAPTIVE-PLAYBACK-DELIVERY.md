@@ -1,6 +1,6 @@
 # Adaptive playback — finite delivery closure
 
-**Status:** open · implementation active · updated 2026-11-03. Task PRs #1293,
+**Status:** open · implementation active · updated 2026-12-20. Task PRs #1293,
 #1338, #1360–#1365 and #1368 are merged into draft effort #1248. Finite PR #1368
 landed at `8aa9cae1b28dd6d6dc9fdb5db3265ef549e8d2f7` after gate 6411 passed; the [resource ledger](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md#current-continuation--two-node-publication-and-test-isolation)
 records the publication repair and current qualification scope. V1–V5 and final
@@ -272,8 +272,8 @@ task-peak claim; process-free retained output has none. This derives from the
 existing durable vector and does not fabricate a numeric peak or rewrite frozen
 journal formats. Unknown task producers serialize against all other active
 process producers in either insertion order, with minimum root count checked
-against task headroom. Existing physical retirement/settlement is still required
-before that claim disappears.
+against task headroom. Settlement, or an extinct joined copy
+([2026-12-20](ADAPTIVE-RESOURCE-CUSTODY.md)), removes it.
 
 **Amendment, 2026-11-25 — contained native producers.** A finite producer whose
 request selected the delegated native domain now has an enforced total task

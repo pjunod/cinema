@@ -1,9 +1,0 @@
-# A committed prepared successor left the incumbent's activeBurnedSubtitle
-# behind, so leaving its burn did not reopen (E-D6606E52C1 review).
-[[fixes]]
-id = "apple.prepared-commit-adopts-burn"
-commits = ["16b46d71adee8bd643518cf9373512d7aca10904"]
-source = "clients/apple/Sources/PlayerController.swift"
-source_anchor = "activeBurnedSubtitle = action.effectiveSelection.subtitleBurn"
-test = "clients/apple/Tests/AppleClientTests.swift"
-test_anchor = "func testPreparedCommitAdoptsTheSuccessorsBurn()"

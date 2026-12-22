@@ -1,9 +1,12 @@
 # Dolby Vision Level 5 as a caption placement hint on Apple
 
-**Status:** open — design only, nothing built (P69, effort E-ABBC02BC14). It
-follows P55, the Apple caption placement that landed in #2552. The slices in
-§7 are the build order. Two adversarial review rounds on 2026-12-19 are
-recorded, with their resolutions, in §9.
+**Status:** built and qualified on iPhone Air. The levels pass (S1, #2730),
+active-area endpoint and sharing mirror (S2, #2775), and source-clock origin
+correction (#2776) preceded the Apple consumer (S3, #2778). S4 checked the
+Profile 8.1 frame transitions, detector fallback, and distrust across a seek
+on real decoded Dolby Vision frames. P69 (E-ABBC02BC14) follows P55 Apple
+caption placement in #2552. Section 9 records the adversarial reviews and
+their resolutions.
 
 ## 1. Problem
 
@@ -325,8 +328,16 @@ frame-synchronous, not driven by display ticks.
 
 ### 6.3 Trust and the cross-check
 
-The hint starts unconfirmed for each item, and no hint animations are
-installed:
+The caption monitor requests uncompressed video-output formats supported by
+its luma reader, including 10-bit YCbCr with wide color allowed. AVFoundation
+can otherwise deliver lossless-compressed Dolby Vision buffers that the CPU
+probe cannot sample. The analysis output is attached while the device
+renders generated captions. The player layer keeps its own rendering path.
+
+The hint starts unconfirmed for each item and each (file, generation), and
+no hint animations are installed. A rebind of the same item to the same
+generation keeps its confirmation; a new item, a new file key or a new
+generation starts over:
 
 1. **Confirmation** needs two things in a run that claims a bar, within the
    same 0.5 s of sampled frames:
@@ -341,9 +352,16 @@ installed:
    `black + 18` (BGRA: `min(b, g, r) > 18`). A black opening, such as studio
    logos, confirms nothing, because it has no picture inside the claimed
    area. Once confirmed, `installHintAnimations` runs.
-2. **Contradiction** marks the timeline distrusted for the rest of the item,
-   and `removeHintAnimations` runs. It is either of these:
-   - bright rows inside a claimed band, sustained for 0.5 s; or
+2. **Contradiction** marks the generation distrusted for the life of the
+   player, per (file, generation), in the player's timeline cache, and
+   `removeHintAnimations` runs. A new item for the same file (a reopen seek,
+   a quality switch, a repair, a prepared handoff) does not re-trust it; only
+   a different generation is judged afresh. It is either of these:
+   - bright rows inside a claimed band in at least 75% of the readable
+     claimed-bar frames of the last 0.5 s of item time. Unknown and zero
+     runs and unreadable frames neither add nor clear evidence, and a gap
+     over 0.15 s only ages the window, so flickering picture in the band
+     (fades, strobes, subtitles drawn into the matte) still counts; or
    - a stable detector bar (the 250 ms rule) larger than the hint's bottom by
      more than 1% of the picture height, zero runs included, for 0.5 s. The
      margin allows for the detector's row quantisation (`h / 192`) and for a
@@ -354,6 +372,11 @@ installed:
    never sit over picture. Forced or burned-in text inside the bar counts as
    bright, so captions stay out of a bar that already holds text, which is
    also what the detector does.
+
+   Confirmation stays strict and contiguous (any band picture restarts it):
+   a wrong confirmation puts captions over picture, a missed one only costs
+   the detector's normal placement, so the asymmetry favours the leaky
+   window for distrust only.
 3. **Probe unavailable.** If `measure` cannot read the frame (an unsupported
    pixel format, a clean-rect or aspect mismatch, or too small), the hint is
    not confirmed. If it was confirmed, it is suspended: the animations are
@@ -373,9 +396,24 @@ rebuilds its evidence.
 
 Fetch the timeline when the item binds, through the file context and the
 existing authenticated loader, with `If-None-Match`. Cache it in memory per
-file for the life of the player, and cancel the request with the item. A
-`202` or an error means detector-only placement for that item, and the
-client asks again on the next bind.
+file for the life of the player, and cancel the request with the item.
+
+A bind adopts the cached copy at once and the request only revalidates it,
+so the rebind after every seek keeps a confirmed hint. A `304` or an error
+keeps the cached copy; a `200` replaces it, and trust starts over only when
+its generation differs. A `202`, or an error with nothing cached, means
+detector-only placement for that item, and the client asks again on the next
+bind. A typed `404` is cached per file for the player and not asked again.
+
+The client accepts a body up to the server's 256 KiB stored limit plus
+32 KiB for the generation and envelope.
+
+A hint needs a proved mapping from item time to source time. Direct play
+and whole-title VOD start at source zero. In shared bounded playback, B
+reports the origin committed by the Source muxer. Local rolling and prepared
+responses can carry a requested start as their numeric `media_origin_ms`.
+Those sessions use the luma detector for caption placement and keep using
+the reported origin to align their cues.
 
 ### 6.5 Diagnostics and settings
 
@@ -455,4 +493,13 @@ A-241442F7):
 | A-241442F7 | §3.5: the outcome is a replicated per-file table written in the levels job's fenced publication, not a node-local file |
 | A-4F64626B | §3.4, §4.3: runs are stored as raw source PTS (`-copyts`) with the container start as `origin_us`; the endpoint serves `raw − origin`, and the end-to-end PGS and `media_origin_ms` fixture moves to S2 |
 | A-15C075D3 | §3.5: a fifth outcome, `refused`, keeps the levels record when the listing, timing, frame size or origin cannot yield a timeline |
+
+The S3 adversarial review (2026-12-20) took three decisions while the owner
+was away, for review:
+
+| Decision | Change |
+|---|---|
+| D1 | §6.3: distrust lasts for the player's life per (file, generation) in the timeline cache, not per player item |
+| D2 | §6.3: the band contradiction is a leaky 75% window over the last 0.5 s of readable claimed-bar frames, not a contiguous 0.5 s; confirmation stays contiguous |
+| D3 | §6.4: a hint only with a proved media origin (direct, whole-title VOD, or Shared Source's committed mux origin) |
 

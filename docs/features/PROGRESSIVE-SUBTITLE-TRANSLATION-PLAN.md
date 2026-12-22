@@ -11,6 +11,23 @@ Parent and independent engine reviewed R1–R9 design. Settings → Playback
 holds the permanent enable and model setup; it left Developer after the
 packaged acceptance in the [completion record](PROGRESSIVE-SUBTITLE-TRANSLATION-LEDGER.md).
 
+**Time to first cue (2026-12-19).** The producing node measures each
+viewer operation from the creation of the work the request queued (audio:
+the current preparation job; text: the translation job) to the first
+accepted viewer-window publication. Read it in the INFO line "first AI
+subtitle cue readable" (target `plurxd::subtitle_ttfc`: `ttfc_ms`,
+`demand_to_prepare_claim_ms`, `prepare_run_ms`, `queue_wait_ms`,
+`decode_ms`, `inference_ms`, `publish_ms`, `heavy_permit_wait_ms`; -1 when a
+step did not run), in `plurx_subtitle_ttfc_seconds{kind}` and
+`plurx_subtitle_viewer_permit_wait_seconds{kind,outcome}` on `/metrics`,
+and as `ttfc_ms` in `GET /api/v1/ai-subtitles/operations/{id}` when the
+answering node produced the cue. Quick wins inside this design: viewer
+progress wakes the worker loop at once, a viewer's heavy turn carries from
+preparation into its first range (not during a restart drain), viewer text
+translation preempts like speech for its first slice only, and cue polls
+reuse the held read lease until the manifest changes. The model identity was already cached per boot by
+file identity. A transient live session is a separate design change.
+
 Companion to [offline generation](SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md):
 that effort installs a model and publishes complete same-language captions.
 This plan answers a different question: how you watch foreign-language audio
@@ -270,8 +287,8 @@ large file under playback. Live translation now uses a two-tier proof
    Playback pressure (checked before the hash takes its lease, and while it
    runs), a foreground read attestation waiting for the hash lane, a demanded
    promotion and cancellation park the prefix in promotion's own parked
-   prefixes, which preparation verifications never evict and where a shorter
-   prefix never displaces a longer one. A paused source keeps its place and
+   prefixes, where a shorter prefix never displaces a longer one. No
+   preparation hashes in the foreground any more (see 3 below). A paused source keeps its place and
    the longest parked prefix resumes first, so large files finish under
    sustained pressure; only a failed source moves to the back of the queue,
    with its own backoff (up to five minutes), so it never starves the others.
@@ -300,11 +317,44 @@ large file under playback. Live translation now uses a two-tier proof
 Each boot's first worker pass, and its periodic maintenance, retires this
 node's unpromoted local assets that an earlier boot attested and suspends
 their operations into a new epoch; a later request re-proves the source. Read
-leases do not protect them. A preparation for an operation whose asset already
-holds a complete digest (a full-digest asset, or a local asset an earlier boot
-promoted) keeps the full hash before binding; for a promoted asset it binds
-under the asset's own `K` with the digest it hashed, which must equal the
-promoted digest. A cluster import retires unpromoted local assets.
+leases do not protect them. A cluster import retires unpromoted local assets.
+
+3. **Unconfirmed resume of a digest-holding asset.** After restart, Prepare
+   binds this boot's attestation under the asset's key and kind. The held
+   object vouches for the key, and ranges publish under the per-boot
+   provisional rules. A cached digest binds as confirmed (`content_sha256`).
+   Otherwise the binding is unconfirmed and the background lane re-proves
+   the recorded digest (`expected_sha256`). A match confirms the binding
+   and its cores and materializes a complete track in the same transaction.
+   A mismatch retires the asset, deletes its cores and suspends the operation
+   into a new epoch. If the object is gone, the store discards only this
+   boot's unproved cores and drops the binding.
+
+   Unproved cores carry `unproved_node` and `unproved_boot`. Older and
+   confirmed writes leave both NULL. Such cores prevent a stored track.
+   Shared-caption readers see proved cores only and report the asset as
+   incomplete. Viewer reads use the per-node provisional rules. A background
+   match or a confirmed rebind of the same boot and object proves those
+   cores and advances the manifest revision. An unconfirmed rebind of the
+   same boot, object and key keeps an existing confirmation. The binding's
+   `unconfirmed` column is NULL, `'bound'` or `'published'`. A `'bound'` row
+   never blocks reassignment. A `'published'` row fences takeover by a
+   different boot, object or key for that node.
+
+   A same-node boot change or node removal can discard unproved cores
+   during sweep or bind. A gone-object re-proof or cluster import can also
+   discard them. The asset, key, digest and proved cores survive. The store
+   cancels only the affected range rows so those ranges requeue. It reduces
+   `accepted_bytes`, advances the manifest, ends affected viewer leases,
+   marks a complete operation partial and returns the binding to `'bound'`.
+
+   A down node keeps its unproved cores until it restarts or is removed.
+   The store cannot distinguish a dead boot from a partitioned one that may
+   still confirm. Other nodes can finish the remaining cores. During a mixed
+   rollout an old binary refuses the new schema on restart. An old binary
+   still running may materialize an asset with unproved cores after a
+   same-epoch retarget because its guards ignore the new columns.
+
 Core/lead own the identity protocol and engine owns held-source enforcement.
 Test equal scanner metadata with different bytes on two nodes (refuse), same
 bytes/different inodes (allow after verification), replacement during hashing,

@@ -31,8 +31,9 @@ pub mod subtitle_timing;
 use crate::transcode::OutputGrade;
 pub use audio::{resolve_audio, AudioAction, AudioDelivery, AudioRoute, AudioSink, DownmixMatrix};
 pub use caps::{
-    DeviceCaps, LearnedLimit, LegacyCaps, Transfer, VideoCaps, DECODER_COMPACTION_CONTRACT,
-    HLS_SPLIT_AV_TRANSPORT, MAX_CLIENT_DECODER_ENTRIES,
+    DeviceCaps, LearnedLimit, LegacyCaps, Transfer, VideoCaps, CAPABILITY_FEATURES,
+    DECODER_COMPACTION_CONTRACT, HLS_SPLIT_AV_TRANSPORT, MAX_CLIENT_DECODER_ENTRIES,
+    VIDEO_PACKAGING_FEATURE,
 };
 pub use desired::{
     DesiredCodec, DesiredDynamicRange, DesiredQuality, DesiredSelection, DesiredSubtitles,
@@ -102,6 +103,7 @@ pub fn caps_profile(
         progressive_hevc_sample_entries: None,
         presents: BTreeMap::new(),
         profile_max_heights: BTreeMap::new(),
+        video_packaging: BTreeMap::new(),
         learned_limits: Vec::new(),
         // Set by the caller after construction, like `remux_dolby_vision` and
         // `dolby_vision_profiles`: adding a seventh positional argument to a
@@ -226,6 +228,12 @@ pub struct DeviceProfile {
     /// protect the Main10 one (PLAYBACK-CAPS-V2-PLAN §2, edge E5).
     #[serde(default)]
     pub profile_max_heights: BTreeMap<(String, String), i64>,
+    /// Per codec: the packagings this client said it reads the codec from.
+    /// A codec with no entry is read from any claimed container; a codec
+    /// with one direct-plays only a file packaged one of these ways
+    /// ([`caps::VideoCaps::packaging`]).
+    #[serde(default)]
+    pub video_packaging: BTreeMap<String, BTreeSet<caps::VideoPackaging>>,
     /// Decode limits this client learned itself and now applies. Reported by
     /// the client so the server's reasons can name the client's own words for
     /// a demotion the client asked for.
@@ -254,6 +262,58 @@ impl DeviceProfile {
             Some(c) => self.video_codecs.iter().any(|x| x.eq_ignore_ascii_case(c)),
             None => false,
         }
+    }
+    /// Whether the client reads this file's video codec from some packagings
+    /// only. Such a track is delivered as the file itself or re-encoded,
+    /// never copied: a copy re-packages it into fragmented MP4, and a
+    /// packaging claim names files, not that stream.
+    pub fn video_copy_needs_source_packaging(&self, file: &MediaFile) -> bool {
+        file.video_codec.as_deref().is_some_and(|codec| {
+            self.video_packaging
+                .contains_key(&codec.to_ascii_lowercase())
+        })
+    }
+
+    /// Whether `decision`'s video may be copied into a stream the server
+    /// builds: a remux, or a copy rendition of an HLS session. "Not a
+    /// transcode" is not enough. A direct play of a packaging-bound codec says
+    /// the file plays as it is, and every copy the server makes of it is the
+    /// fragmented MP4 nothing claimed.
+    pub fn admits_video_copy(&self, file: &MediaFile, decision: &Decision) -> bool {
+        decision.method != PlaybackMethod::Transcode
+            && !self.video_copy_needs_source_packaging(file)
+    }
+
+    /// Whether the client can read this file's video track where it sits.
+    /// Always true for a codec the client attached no packaging to.
+    /// `tags_recorded` is [`RenderCaps::video_codec_tags_recorded`].
+    fn reads_video_packaging(&self, file: &MediaFile, tags_recorded: bool) -> bool {
+        let Some(codec) = file.video_codec.as_deref() else {
+            return true;
+        };
+        let Some(readable) = self.video_packaging.get(&codec.to_ascii_lowercase()) else {
+            return true;
+        };
+        let Some(container) = file.container.as_deref() else {
+            return false;
+        };
+        // A row that cannot say how its track is carried is not readable
+        // "as claimed"; neither is a kind this server does not know, even
+        // when the file's own kind is unknown too. The tag backfill reads a
+        // row's stored probe, so a row without one was never looked at,
+        // whatever the stamp says.
+        let Some(track) = caps::VideoTrackKind::of(
+            container,
+            file.video_codec_tag.as_deref(),
+            tags_recorded && file.probed,
+        ) else {
+            return false;
+        };
+        readable.iter().any(|packaging| {
+            packaging.track == track
+                && packaging.track != caps::VideoTrackKind::Unknown
+                && packaging.container.eq_ignore_ascii_case(container)
+        })
     }
     fn allows_audio(&self, codec: &str) -> bool {
         self.audio_codecs
@@ -503,6 +563,14 @@ pub struct RenderCaps {
     /// server-side answers, and it is a setting an operator can turn off
     /// without rebuilding.
     pub dolby_vision_convert: bool,
+    /// Whether every catalogue row has had its video codec tag recorded
+    /// (the scanner writes it for new files; a backfill fills the rest and
+    /// then stamps `jobs.video_codec_tag_backfilled`). Until then a Matroska
+    /// row without a tag may be a track nobody looked at, so it is not read
+    /// as the native mapping ([`caps::VideoTrackKind::of`]). False is the
+    /// safe answer: such a file is re-encoded for a client whose claim
+    /// depends on the mapping.
+    pub video_codec_tags_recorded: bool,
 }
 
 impl RenderCaps {
@@ -516,6 +584,7 @@ impl RenderCaps {
             hdr10_passthrough: false,
             hdr10_max_height: 0,
             dolby_vision_convert: false,
+            video_codec_tags_recorded: false,
         }
     }
 
@@ -527,6 +596,8 @@ impl RenderCaps {
             hdr10_passthrough: true,
             hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
             dolby_vision_convert: true,
+            // A catalogue fact, not a renderer: a caller that knows it says so.
+            video_codec_tags_recorded: false,
         }
     }
 }
@@ -844,16 +915,29 @@ impl Checks {
 
 /// Run every compatibility check, collecting human reasons for the ones that
 /// fail (empty ⇒ direct-playable, profile-wise).
-fn evaluate(file: &MediaFile, profile: &DeviceProfile) -> (Checks, Vec<String>) {
+fn evaluate(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> (Checks, Vec<String>) {
     let mut reasons = Vec::new();
 
-    let video_ok = file.video_codec.is_none() || profile.allows_video(&file.video_codec);
-    if !video_ok {
+    let codec_ok = file.video_codec.is_none() || profile.allows_video(&file.video_codec);
+    if !codec_ok {
         reasons.push(format!(
             "video codec {} unsupported",
             file.video_codec.as_deref().unwrap_or("unknown")
         ));
     }
+    // A claimed codec the client cannot read from this file's packaging is
+    // not playable as it sits. It is re-encoded like any other video the
+    // client cannot take; [`decide`] keeps a readable one out of a remux.
+    let packaging_ok =
+        !codec_ok || profile.reads_video_packaging(file, node.video_codec_tags_recorded);
+    if !packaging_ok {
+        reasons.push(format!(
+            "{} video is not readable from this {} packaging on this client",
+            file.video_codec.as_deref().unwrap_or("unknown"),
+            file.container.as_deref().unwrap_or("unknown")
+        ));
+    }
+    let video_ok = codec_ok && packaging_ok;
 
     let codec_height = file
         .video_codec
@@ -1499,7 +1583,7 @@ fn dv_handling(
 /// re-encode of any HDR source keeps its grade or tone-maps
 /// ([`target_grade`]).
 pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> Decision {
-    let (mut c, mut reasons) = evaluate(file, profile);
+    let (mut c, mut reasons) = evaluate(file, profile, node);
     // A converted stream carries Dolby Vision too, so it preserves. The two
     // flags are set together and read together: `preserve` decides whether the
     // copy's bitstream filter keeps the RPU NAL units, and `convert` decides
@@ -1642,6 +1726,27 @@ pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> D
         reasons.push(limit.reason(lost_range));
     }
 
+    // A manual A/V sync correction can only be applied by ffmpeg, so direct
+    // play is off the table for that file — remux at minimum.
+    let has_av_offset = file.audio_offset_ms != 0;
+
+    // A codec the client reads from named packagings only is never copied.
+    // The client vouched for files; a remux hands it the same stream in
+    // fragmented MP4, which nothing claimed. The file plays as it is or the
+    // video is re-encoded, as it was before the codec could be claimed. Decided
+    // here, before any reason below describes a copy that will not happen.
+    if !c.needs_transcode()
+        && (!c.container_ok || !c.audio_ok || has_av_offset)
+        && profile.video_copy_needs_source_packaging(file)
+    {
+        c.video_ok = false;
+        reasons.push(format!(
+            "{} video is claimed for whole files only on this client, so it is not copied \
+             into another container",
+            file.video_codec.as_deref().unwrap_or("unknown")
+        ));
+    }
+
     if stripped_dolby_vision {
         reasons.push(if c.needs_transcode() {
             // The strip was planned and then overtaken. Say what actually
@@ -1655,9 +1760,6 @@ pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> D
         });
     }
 
-    // A manual A/V sync correction can only be applied by ffmpeg, so direct
-    // play is off the table for that file — remux at minimum.
-    let has_av_offset = file.audio_offset_ms != 0;
     if has_av_offset {
         reasons.push(format!(
             "audio-sync correction {:+} ms",
@@ -1731,7 +1833,7 @@ pub fn decide_forced(
     match force {
         Force::Auto => decide(file, profile, node),
         Force::Transcode => {
-            let (_, mut reasons) = evaluate(file, profile);
+            let (_, mut reasons) = evaluate(file, profile, node);
             reasons.insert(0, "forced transcode (manual quality)".to_owned());
             // The quality menu's Transcode used to be pinned to SDR, on the
             // reasoning that widening it would be a grade change nobody asked
@@ -1770,7 +1872,7 @@ pub fn decide_forced(
             // Never re-encode video: direct-play when the browser can take the
             // container + audio, else a copy-video remux. If the pick turns out
             // undecodable, the client's error path falls back to transcode.
-            let (c, _) = evaluate(file, profile);
+            let (c, _) = evaluate(file, profile, node);
             let has_av_offset = file.audio_offset_ms != 0;
             // A DV source this client can't decode still may not be handed
             // over raw — Original means "no video re-encode", which a strip

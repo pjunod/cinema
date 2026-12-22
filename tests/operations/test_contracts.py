@@ -2186,7 +2186,7 @@ assert.equal(context.ACT_TIMER, null);
         for path in (".forgejo/workflows/effort-ci.yml", ".forgejo/workflows/main-fast-lane.yml"):
             sized = workflow_job_blocks(path)["rust_compile"]
             self.assertNotIn("CARGO_BUILD_JOBS:", sized)
-            self.assertIn('run: python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"', sized)
+            self.assertIn('run: python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV"', sized)
         self.assertIn("run: make effort-rust-check", fast_rust)
         self.assertNotIn("cargo test", fast_rust)
         fast_finalize = fast_rust.split(
@@ -3030,6 +3030,7 @@ assert.equal(context.ACT_TIMER, null);
                 "Size Cargo parallelism from the container's limits",
                 "Restore the effort Rust cache",
                 "Compile every Rust target without executing tests",
+                "Report the build's memory use",
                 "Enforce persistent Cargo bounds",
                 "Restore persistent runner workspace ownership",
             ],
@@ -3055,6 +3056,7 @@ assert.equal(context.ACT_TIMER, null);
                 "Install the pinned FFmpeg",
                 "Restore the main fast Rust cache",
                 "Run the Rust gate",
+                "Report the build's memory use",
                 "Enforce persistent Cargo bounds",
                 "Restore persistent runner workspace ownership",
             ],
@@ -6433,6 +6435,9 @@ assert.equal(context.ACT_TIMER, null);
                     grants = re.findall(r"(?m)^    permissions:(.*)\n((?:      .*\n)*)", block)
                     if grants:
                         self.assertFalse(qualification, f"{path}:{name} may not hold job permission overrides")
+                        if path == ".github/workflows/github-release.yml" and name == "windows_tests":
+                            self.assertEqual([(" {}", "")], grants, f"{path}:{name}")
+                            continue
                         self.assertEqual([("", "      contents: write\n")], grants, f"{path}:{name}")
                         writers.append(name)
                         # The writer runs nothing it was handed: no build, and
@@ -6457,14 +6462,26 @@ assert.equal(context.ACT_TIMER, null);
         run = jobs["windows_tests"]
         self.assertIn("    needs: resolve\n", build)
         self.assertIn("    runs-on: ubuntu-24.04\n", build)
-        self.assertIn("      WINDOWS_TEST_PACKAGES: plurxd-media\n", build)
+        self.assertIn("      WINDOWS_TEST_PACKAGES: plurxd-media plurxd-media-core\n", build)
+        self.assertIn("      WINDOWS_TEST_FEATURES: plurxd-media-core/cluster\n", build)
         self.assertIn("COMMIT: ${{ needs.resolve.outputs.commit }}", build)
         self.assertIn("uses: ./.github/actions/windows-cross", build)
         self.assertIn("cargo xwin test --no-run --lib --locked --target x86_64-pc-windows-msvc", build)
         self.assertIn("    needs: [resolve, windows_tests_build]\n", run)
         self.assertIn("    runs-on: windows-2022\n", run)
-        self.assertIn('      WINDOWS_TEST_FILTER: "producer_spawn::"\n', run)
+        self.assertIn("        producer_spawn::\n", run)
+        self.assertIn(
+            "        fragindex::tests::the_real_index_pass_proves_through_the_source_tap_on_every_platform\n",
+            run,
+        )
+        # The FFmpeg the index test runs is pinned by digest, checked before
+        # use, and the job holds no token permissions.
+        self.assertIn("    permissions: {}\n", run)
+        self.assertRegex(run, r"(?m)^      FFMPEG_SHA256: [0-9a-f]{64}$")
+        self.assertIn("if ($hash -ne $env:FFMPEG_SHA256) { throw", run)
+        self.assertIn('PLURX_FFPROBE=$ffprobe', run)
         self.assertIn("if ($failed) { throw", run)
+        self.assertIn('if (-not $passed[$filter]) { throw "no passing tests matched $filter" }', run)
         for name, block in jobs.items():
             needs = re.search(r"(?m)^    needs: \[?([^\]\n]+)\]?$", block)
             if needs and name != "windows_tests":

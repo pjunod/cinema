@@ -21,8 +21,9 @@ from .api import ApiError, error_text
 from .mpv import CLOSED, MpvError, audio_driver_for
 from .speaker_atmos import SpeakerAtmos
 from .badges import NATIVE_MAPPER, video_facts
+from .output_chain import output_chain
 from .cinema import context as cinema_context, display_title, quality_choices
-from .title_controls import TitleControls
+from .title_controls import OUTPUT_SETTLE_S, TitleControls
 from .title_choices import embedded_ids
 
 PROTOCOL = "plurx-playback-control-v1"
@@ -216,11 +217,13 @@ def _float(text):
 
 class Playback:
     def __init__(self, http, mpv, handoff, caps, clock, sleep, timing=None, log=None, preferences=None,
-                 routes=None, caps_for=None, pipewire_output=False, audio_driver=""):
+                 routes=None, caps_for=None, pipewire_output=False, audio_driver="",
+                 output_chain=output_chain):
         self.http = http
         self.mpv = mpv
         self.caps = caps
         self.routes = routes
+        self.output_chain = output_chain
         # The launcher supplies the current renderer’s route-to-caps function.
         self.caps_for = caps_for
         self._route_seen = None
@@ -407,6 +410,11 @@ class Playback:
             ready=self.started and not self.loading and self.next_handoff is None,
             in_flight=self.changing or self.pending_quality is not None, refused=self.route_refused)
         if key is not None:
+            # The picture and its equipment can still be moving with the sound.
+            # One replacement, once they settle; never wait for them forever.
+            if (now - self._route_seen_at < ROUTE_SETTLE_S + 2 * OUTPUT_SETTLE_S
+                    and self.title.settling()):
+                return
             self.log("the audio output route changed this player's claim; replacing the session")
             if not self.title.restore(route_key=key):
                 self.replace_session(caps=self._route_caps, route_key=key)
@@ -1112,6 +1120,8 @@ class Playback:
                 raise PlaybackError("The new quality cannot start at the current position")
         except (ApiError, PlaybackError, MpvError) as error:
             stale = isinstance(error, RouteSuperseded) or self.route_superseded(route_key)
+            if stale:
+                self.title.superseded(tracks)
             for key, value in saved.items():
                 setattr(self, key, value)
             self.chrome_error = None if stale else (ROUTE_REOPEN_FAILED if route_key else str(error))
@@ -1129,7 +1139,7 @@ class Playback:
             # Own both sessions before the first fallible mpv operation.
             self.pending_quality = {"saved": saved, "position": position, "paused": paused,
                                     "deadline": self.clock() + 25, "candidate": replacement, "loaded": False,
-                                    "route_key": route_key, "updates": updates,
+                                    "route_key": route_key, "updates": updates, "tracks": tracks,
                                     "scope": self.title.key() if self.preferences else None}
             self.session = replacement
             self.origin_ms = origin
@@ -1155,6 +1165,7 @@ class Playback:
         if stale or error:
             if stale:
                 error = None
+                self.title.superseded(pending["tracks"])
             elif pending.get("route_key"):
                 self.route_refused, error = pending["route_key"], ROUTE_REOPEN_FAILED
             self.delete_session(pending["candidate"])
@@ -1435,7 +1446,8 @@ class Playback:
         if self.title.editions:
             if self.title.edition_change or self.title.edition is None:
                 return
-            self.title.save(resume=0 if self.ended else position)
+            if not self.title.moved():
+                self.title.save(resume=0 if self.ended else position)
             if self.title.edition != self.title.first_edition:
                 return  # The server progress API has no alternate-edition identity.
         body = {"position_ms": position, "method": self.method}

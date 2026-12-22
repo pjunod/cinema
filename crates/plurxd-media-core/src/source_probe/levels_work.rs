@@ -20,10 +20,8 @@ use plurx_core::error::StoreError;
 use plurx_core::scan::dv_active_area::{self, Frame, Level5, StoredOutcome};
 use plurx_core::scan::dv_levels::{AnnexBSplitter, DvLevelsAccumulator, DvLevelsRecord};
 use plurx_core::store::background_jobs::{
-    BackgroundJob, ClaimJob, EnqueueJob, EnqueueOutcome, JobKind, JobPayload, JobRequest,
-    JobSettlement, JobState, REQUEST_RETENTION_MS,
+    BackgroundJob, ClaimJob, JobKind, JobSettlement, JobState,
 };
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::ProbeDeps;
@@ -129,7 +127,7 @@ impl LevelsTask {
         let Some(ffmpeg) = crate::ffmpeg::encoder_executable_path() else {
             return Ok(None);
         };
-        let Some(job) = candidate(state.store.as_ref(), &file).await? else {
+        let Some(job) = super::dv_levels_job(state.store.as_ref(), &file).await? else {
             return Ok(None);
         };
         let now = super::now_ms();
@@ -227,53 +225,6 @@ impl LevelsTask {
         self.cancel.cancel();
         // Reap the child before releasing the lane, as the other lanes do.
         self.work.as_mut().await
-    }
-}
-
-async fn candidate(
-    store: &dyn plurx_core::store::Store,
-    file: &MediaFile,
-) -> Result<Option<BackgroundJob>, StoreError> {
-    let key = plurx_core::scan::dv_levels::job_key(file.id, file.size, file.mtime);
-    if let Some(existing) = store.active_dv_levels_job(&key).await? {
-        return Ok(Some(existing));
-    }
-    let request = uuid::Uuid::new_v4().to_string();
-    let now = super::now_ms();
-    let outcome = store
-        .enqueue_job(EnqueueJob {
-            id: uuid::Uuid::new_v4().to_string(),
-            payload: JobPayload::DvLevelsScan {
-                file_id: file.id,
-                source_size: file.size,
-                source_mtime: file.mtime,
-            },
-            dedupe_key: key.clone(),
-            priority: 0,
-            not_before_ms: now,
-            now_ms: now,
-            request: JobRequest {
-                scope: "dv-levels".into(),
-                request_id: request,
-                request_digest: hex::encode(Sha256::digest(key.as_bytes())),
-                consumer_kind: "dv_levels_scan".into(),
-                consumer_ref: file.id.to_string(),
-                target_node_id: None,
-                // Discovery renews demand only for still-missing catalogue records.
-                // A removed or replaced source eventually releases a queued waiter.
-                deadline_ms: Some(now.saturating_add(REQUEST_RETENTION_MS)),
-                retain_identity: false,
-            },
-        })
-        .await?;
-    match outcome {
-        EnqueueOutcome::Accepted { job_id, .. }
-        | EnqueueOutcome::Existing {
-            job_id,
-            cancelled: false,
-            ..
-        } => store.background_job(&job_id).await,
-        _ => Ok(None),
     }
 }
 
@@ -1317,6 +1268,328 @@ mod tests {
                     <= i128::from(2 * tick),
                 "{name}: the last run ends where the video does"
             );
+        }
+    }
+
+    /// One captioned Dolby Vision title, as `container` muxes it with its
+    /// clock starting at 10 s: AAC audio from the container start, the video
+    /// 0.5 s later and the authored PGS track's first display set 1 s after
+    /// the start (audio leads a delayed video, the §4.3 hazard).
+    fn captioned(dir: &std::path::Path, container: &str) -> std::path::PathBuf {
+        let pgs = dir.join("authored.sup");
+        std::fs::write(
+            &pgs,
+            include_bytes!("../../../../fuzz/corpus/inspect_sup/mkpgs-1920x1080.sup"),
+        )
+        .expect("PGS input");
+        let path = dir.join(format!("captioned.{container}"));
+        let mut command = std::process::Command::new(crate::ffmpeg::ffmpeg_bin());
+        command
+            .args([
+                "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=3",
+            ])
+            .args(["-itsoffset", "0.5", "-i"])
+            .arg(DV_FIXTURE)
+            .args(["-itsoffset", "1", "-f", "sup", "-i"])
+            .arg(&pgs)
+            .args(["-map", "1:v:0", "-map", "0:a:0", "-map", "2:s:0"])
+            .args(["-c:v", "copy", "-c:a", "aac", "-c:s", "copy"])
+            .args(["-output_ts_offset", "10"]);
+        if container == "m2ts" {
+            // Blu-ray MPEG-TS: the mode whose PMT names the PGS stream type.
+            command.args(["-mpegts_m2ts_mode", "1", "-f", "mpegts"]);
+        }
+        let made = command.arg(&path).status().expect("ffmpeg");
+        assert!(made.success(), "{container}: the captioned fixture muxes");
+        path
+    }
+
+    /// `(ticks, time base)` of one stream's packets, as FFprobe reads the
+    /// container clock: `pts`, or `dts` with `dts`.
+    fn packet_clock(path: &std::path::Path, stream: &str, field: &str) -> (Vec<i64>, (u32, u32)) {
+        let probe = std::process::Command::new(crate::ffmpeg::ffprobe_bin())
+            .args(["-v", "error", "-of", "json", "-select_streams", stream])
+            .args(["-show_entries", &format!("stream=time_base:packet={field}")])
+            .arg(path)
+            .output()
+            .expect("ffprobe");
+        let probe: serde_json::Value = serde_json::from_slice(&probe.stdout).expect("probe");
+        let (num, den) = probe["streams"][0]["time_base"]
+            .as_str()
+            .and_then(|tb| tb.split_once('/'))
+            .expect("time base");
+        let ticks = probe["packets"]
+            .as_array()
+            .expect("packets")
+            .iter()
+            .filter_map(|packet| packet[field].as_i64())
+            .collect();
+        (
+            ticks,
+            (num.parse().expect("num"), den.parse().expect("den")),
+        )
+    }
+
+    /// §4.3 and §7 S2, end to end on a nonzero container origin, for MKV and
+    /// for Blu-ray MPEG-TS. The served first and last runs, built by this
+    /// pass's own stream copy, fold and timeline and converted by `serve`,
+    /// sit on the source timeline (container clock minus format start), and:
+    ///
+    /// - a copy session started at zero, whose `media_origin_ms` is
+    ///   `copyrange::project_media_origin_ms` of its first video decode time
+    ///   and the container's format start (the census inputs, read here by
+    ///   FFprobe from the same file), places the first run at the first
+    ///   picture's presentation offset and the last run's end at the
+    ///   video's span;
+    /// - a transcode started at zero takes `media_origin_ms` from
+    ///   `transcode::probe_media_origin_measured`, exactly 0, so its item
+    ///   time is the source timeline itself;
+    /// - the PGS track's cues are on that same timeline: on MKV, the
+    ///   `pgs-v1` cues the overlay producer's own preparation
+    ///   (`pgs_overlay::prepare_stage`: demux, normalize, compile) writes;
+    ///   on MPEG-TS, the PGS packets' container clock only.
+    ///
+    /// The MPEG-TS overlay is not asserted because it disagrees today: its
+    /// demux (`-c:s copy -f sup`, no `-copyts`) rebases an MPEG-TS track on
+    /// the first PGS packet, not on the format start, so its cues lose the
+    /// track's offset from the container start (on this fixture the first
+    /// cue reads 0 ms where the container clock says about 1023 ms). That
+    /// belongs to the overlay and needs its own fix, not to this timeline.
+    #[tokio::test]
+    async fn served_runs_share_pgs_cue_times_and_media_origin_on_a_nonzero_origin() {
+        use plurx_core::scan::dv_active_area::{Outcome, Picture, StoredKind};
+        use plurx_core::segplan::ranges::SourceTimestamp;
+
+        plurx_core::testfixtures::require_ffmpeg();
+        for container in ["mkv", "m2ts"] {
+            let dir = tempfile::tempdir().expect("scratch");
+            let path = captioned(dir.path(), container);
+            let probe = std::process::Command::new(crate::ffmpeg::ffprobe_bin())
+                .args([
+                    "-v",
+                    "error",
+                    "-of",
+                    "json",
+                    "-show_format",
+                    "-show_streams",
+                ])
+                .arg(&path)
+                .output()
+                .expect("ffprobe");
+            let document: serde_json::Value =
+                serde_json::from_slice(&probe.stdout).expect("probe JSON");
+            let origin_us = format_origin_us(&document).expect("container start");
+            assert!(origin_us >= 10_000_000, "{container}: a nonzero origin");
+
+            // The levels pass over the video, with its own command line.
+            let (folded, listing_text) = stream_copy(path.to_str().expect("path"), 0);
+            let listing = dv_active_area::parse_listing(&listing_text).expect("listing");
+            let frame = selected_video_frame(&document).expect("frame size");
+            let record = folded.accumulator.finish();
+            let stored = active_area(
+                0,
+                &record,
+                Ok(listing_text.clone()),
+                &folded.rpus,
+                folded.total,
+                Ok((frame, origin_us)),
+            );
+            let kind = stored.outcome;
+            let stored = match kind {
+                StoredKind::Timeline => stored,
+                // The fixture's RPUs carry no letterbox: keep the pass's own
+                // picture assignment and give each picture one.
+                StoredKind::NoActiveArea => {
+                    let pictures: Vec<Picture> =
+                        dv_active_area::assign(&listing, &folded.rpus, folded.total)
+                            .expect("assigned")
+                            .into_iter()
+                            .map(|picture| Picture {
+                                level5: Level5::Area([0, 4, 0, 4]),
+                                ..picture
+                            })
+                            .collect();
+                    let outcome =
+                        dv_active_area::build(frame, listing.time_base, origin_us, &pictures)
+                            .expect("timeline");
+                    assert!(matches!(outcome, Outcome::Timeline(_)), "{outcome:?}");
+                    StoredOutcome::of(&outcome)
+                }
+                other => panic!("{container}: the pass refused the fixture: {other:?}"),
+            };
+            let served =
+                dv_active_area::serve(stored.body.as_deref().expect("body")).expect("served");
+            let tb = served.time_base;
+            // Microseconds of `ticks` in a time base, exactly enough to compare.
+            let us = |ticks: i64, (num, den): (u32, u32)| -> i64 {
+                i64::try_from(i128::from(ticks) * 1_000_000 * i128::from(num) / i128::from(den))
+                    .expect("microseconds")
+            };
+            let first_run_us = us(served.runs.first().expect("runs").start, (tb.num, tb.den));
+            let last_end_us = us(served.runs.last().expect("runs").end, (tb.num, tb.den));
+
+            // The container clock, as FFprobe reads it from the same file.
+            let (video_pts, video_tb) = packet_clock(&path, "v:0", "pts");
+            let (video_dts, dts_tb) = packet_clock(&path, "v:0", "dts");
+            assert_eq!(
+                video_tb,
+                (tb.num, tb.den),
+                "{container}: the stream time base"
+            );
+            let first_pts = *video_pts.iter().min().expect("video");
+            let last_packet = listing
+                .packets
+                .iter()
+                .max_by_key(|packet| packet.pts)
+                .expect("pictures");
+            let tick_us = us(1, video_tb).max(1);
+            let near = |got: i64, want: i64, what: &str| {
+                assert!(
+                    (got - want).abs() <= tick_us,
+                    "{container}: {what}: {got} us, want {want} us"
+                );
+            };
+            near(
+                first_run_us,
+                us(first_pts, video_tb) - origin_us,
+                "first run on the source timeline",
+            );
+            near(
+                last_end_us,
+                us(last_packet.pts + last_packet.duration, video_tb) - origin_us,
+                "last run end on the source timeline",
+            );
+
+            // A copy session started at zero.
+            let first_dts = *video_dts.first().expect("video dts");
+            let copy_origin_ms = crate::copyrange::project_media_origin_ms(
+                SourceTimestamp {
+                    dts: first_dts,
+                    time_base_num: dts_tb.0,
+                    time_base_den: dts_tb.1,
+                },
+                Some(SourceTimestamp {
+                    dts: origin_us,
+                    time_base_num: 1,
+                    time_base_den: 1_000_000,
+                }),
+                0,
+                0,
+                0,
+                dts_tb.1,
+                (0, 1),
+            )
+            .expect("copy media origin");
+            // `media_origin_ms` is truncated to the millisecond.
+            let ms_near = |got: i64, want: i64, what: &str| {
+                assert!(
+                    (got - want).abs() <= 1_000 + tick_us,
+                    "{container}: {what}: {got} us, want {want} us"
+                );
+            };
+            ms_near(
+                first_run_us - copy_origin_ms * 1000,
+                us(first_pts - first_dts, video_tb),
+                "copy: the first run at the first picture's presentation offset",
+            );
+            ms_near(
+                last_end_us - copy_origin_ms * 1000,
+                us(last_packet.pts + last_packet.duration - first_dts, video_tb),
+                "copy: the last run ends where the video does",
+            );
+
+            // A transcode started at zero.
+            let transcode = crate::transcode::probe_media_origin_measured(&path, 0.0).await;
+            assert!(transcode.exact, "{container}: a zero start is exact");
+            assert_eq!(transcode.seconds, 0.0, "{container}: transcode origin");
+
+            // The PGS track on the same timeline.
+            let (pgs_pts, pgs_tb) = packet_clock(&path, "s:0", "pts");
+            let first_cue_us = us(*pgs_pts.first().expect("PGS packets"), pgs_tb) - origin_us;
+            // The display set the authored track opens with is muxed 0.5 s
+            // after the first picture, on both containers.
+            near(
+                first_cue_us - first_run_us,
+                500_000,
+                "the first PGS display set 0.5 s after the first run",
+            );
+            if container == "mkv" {
+                let metadata = std::fs::metadata(&path).expect("fixture metadata");
+                let file = overlay_file(path.clone(), &metadata);
+                let stage = dir.path().join("stage");
+                tokio::fs::create_dir(&stage).await.expect("stage");
+                crate::pgs_overlay::prepare_stage(
+                    &stage,
+                    &file,
+                    0,
+                    &crate::pgs_overlay::generation(&file, 0),
+                )
+                .await
+                .expect("the overlay producer prepares the track");
+                let manifest: crate::pgs_overlay::OverlayManifest = serde_json::from_slice(
+                    &tokio::fs::read(stage.join("manifest.json"))
+                        .await
+                        .expect("manifest"),
+                )
+                .expect("manifest schema");
+                let first = manifest.cues.first().expect("cues");
+                let last = manifest.cues.last().expect("cues");
+                ms_near(
+                    first.start_ms * 1000,
+                    first_cue_us,
+                    "pgs-v1 first cue start",
+                );
+                // The authored track's cues (1-7 s and 9-15 s on its own
+                // clock) from its first display set, muxed 1 s after the
+                // container start.
+                assert_eq!(
+                    (first.start_ms, first.end_ms, last.start_ms, last.end_ms),
+                    (1000, 7000, 9000, 15000),
+                    "{container}: the pgs-v1 cues on the source timeline"
+                );
+                ms_near(
+                    first_run_us - first.start_ms * 1000,
+                    -500_000,
+                    "the first run 0.5 s before the first cue",
+                );
+            }
+        }
+    }
+
+    /// The overlay producer's view of the fixture: its path, size and mtime.
+    fn overlay_file(path: std::path::PathBuf, metadata: &std::fs::Metadata) -> MediaFile {
+        use std::os::unix::fs::MetadataExt as _;
+        MediaFile {
+            audio_equivalence: Vec::new(),
+            downloaded_subtitles: Vec::new(),
+            id: 7,
+            item_id: 1,
+            path,
+            size: metadata.len() as i64,
+            mtime: metadata.mtime(),
+            duration_ms: Some(20_000),
+            container: Some("mkv".into()),
+            video_codec: Some("hevc".into()),
+            video_codec_tag: None,
+            field_order: None,
+            video_profile: None,
+            width: Some(64),
+            height: Some(64),
+            bit_depth: Some(10),
+            hdr: None,
+            hdr_format: None,
+            hdr10plus_authored: None,
+            max_cll: None,
+            max_fall: None,
+            mastering_max_luminance: None,
+            luminance_source: None,
+            bitrate: None,
+            audio_streams: vec![],
+            subtitle_streams: vec![],
+            scanned_at: 0,
+            audio_offset_ms: 0,
+            probed: true,
+            dolby_vision: Default::default(),
         }
     }
 

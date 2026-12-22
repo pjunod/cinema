@@ -1244,9 +1244,16 @@ impl SourceViewerActor {
     /// unreadable without changing it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn source_path_for_test(&self) -> std::path::PathBuf {
-        match (self.0.direct_file(), self.growing_backing()) {
+        // A growing backing exists only on Unix.
+        #[cfg(unix)]
+        let growing = self
+            .growing_backing()
+            .map(|backing| backing.file.path.clone());
+        #[cfg(not(unix))]
+        let growing = None;
+        match (self.0.direct_file(), growing) {
             (Some(direct), _) => direct.path_for_test().to_path_buf(),
-            (None, Some(backing)) => backing.file.path.clone(),
+            (None, Some(path)) => path,
             (None, None) => panic!("a test source owner serves a file"),
         }
     }
