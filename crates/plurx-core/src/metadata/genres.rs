@@ -520,7 +520,30 @@ mod tests {
         const TITLES: i64 = 8;
         let (store, ids) = seed(TITLES).await;
         let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let base = serve(details_mock(hits.clone(), false)).await;
+        // The provider holds its fourth answer back the first time it is asked,
+        // so the pass is cut at a request rather than at a point on the clock:
+        // a loaded machine cannot finish none of the titles, or all of them.
+        const HELD_REQUEST: usize = 4;
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let base = serve(
+            details_mock(hits.clone(), false).layer(axum::middleware::from_fn({
+                let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let reached = reached.clone();
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let nth = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let reached = reached.clone();
+                    async move {
+                        let response = next.run(request).await;
+                        if nth == HELD_REQUEST {
+                            reached.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        response
+                    }
+                }
+            })),
+        )
+        .await;
         let tmdb = TmdbClient::new("k").with_base(&base, &base);
         let anilist = AniListClient::new();
 
@@ -528,13 +551,12 @@ mod tests {
         // at whatever await it is on, with no chance to tidy up — which is
         // exactly why progress has to be durable per title rather than
         // written at the end.
-        let pace = Duration::from_millis(80);
-        let interrupted = tokio::time::timeout(
-            Duration::from_millis(250),
-            backfill_pass(&store, Some(&tmdb), &anilist, pace),
-        )
-        .await;
-        assert!(interrupted.is_err(), "the pass must have been cut short");
+        tokio::select! {
+            _ = backfill_pass(&store, Some(&tmdb), &anilist, Duration::ZERO) => {
+                panic!("the pass must have been cut short")
+            }
+            () = reached.notified() => {}
+        }
 
         let cursor: i64 = store
             .get_setting(keys::GENRE_BACKFILL_CURSOR)
