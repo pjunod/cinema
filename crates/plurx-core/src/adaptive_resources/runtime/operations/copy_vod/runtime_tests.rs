@@ -3958,7 +3958,109 @@ async fn copy_response_allocation_waits_for_the_assets_own_journal_step() {
     }
     // The asset stays healthy: the producer carries on.
     publish_synced_segment(&runtime, &preparation, member).await;
-    retire_with_retained_aliases(runtime, owner, preparation, false, output, application).await;
+    retire_with_retained_aliases(
+        runtime,
+        owner,
+        preparation,
+        false,
+        output,
+        application,
+        false,
+    )
+    .await;
+}
+
+// The departed client's queued step can also have FAILED by the time a waiter
+// settles it: it ran under that client's deadline. The waiter resubmits the
+// same command instead of taking the failure for its own, which would end the
+// producer. The real failure here is the journal finding its database locked.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn copy_waiter_resubmits_a_departed_clients_failed_journal_step() {
+    use super::super::bootstrap::readers::ack_observation_fixture::{Gate, Stage};
+    use v2::scratch::OutputKey;
+    let root = crate::test_tempdir().expect("actual failed step fixture");
+    let (runtime, mut owner, preparation) = original(root.path()).await;
+    original_prefix(&runtime, &mut owner, &preparation).await;
+    let member = output_member(&preparation).await;
+    let output = owner.output();
+    let application = owner
+        .take_application_lease(1024)
+        .expect("original lease before closing");
+    let init = publish_synced_init(&runtime, &preparation, member).await;
+    let baseline = reserved_handles(&*preparation.state.lock().await, member);
+    let len = init.len() as u64;
+    let client = runtime
+        .prepare_finite_reader(
+            &preparation,
+            0,
+            member,
+            OutputKey::Init,
+            0,
+            len,
+            len / 2,
+            deadline(),
+        )
+        .await
+        .expect("client reader");
+    drop(
+        client
+            .next_chunk(deadline())
+            .await
+            .expect("client opens and reads")
+            .expect("front half"),
+    );
+    let journal =
+        rusqlite::Connection::open(root.path().join("resource-custody/obligations.sqlite3"))
+            .expect("second journal connection");
+    journal
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the journal's write lock");
+    let gate = Gate::install(client.fixture_lease_id(), Stage::Arm);
+    let mut read = Box::pin(client.next_chunk(deadline()));
+    tokio::select! {
+        result = &mut read => panic!("read returned before its queued step was paused: {}", result.is_ok()),
+        result = tokio::time::timeout(Duration::from_secs(10), gate.reached()) => {
+            result.expect("original read step queued");
+        }
+    }
+    drop(read);
+    drop(gate);
+    drop(client);
+    // The journal gives a locked database at most 250 ms, then fails the step.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    journal.execute_batch("ROLLBACK").expect("release the lock");
+    drop(journal);
+    assert!(
+        preparation.state.lock().await.roles[0].transition.is_some(),
+        "the failed step is still unobserved"
+    );
+    tokio::time::timeout(
+        PROMPT,
+        runtime.settle_copy_segment_slot(&preparation, 0, member, deadline()),
+    )
+    .await
+    .expect("the waiter settles it promptly")
+    .expect("the client's failure is not the waiter's");
+    {
+        let bundle = preparation.state.lock().await;
+        assert_eq!(slot_pending(&bundle, member), 0, "slot released");
+        assert_eq!(reserved_handles(&bundle, member), baseline, "lease closed");
+    }
+    publish_synced_segment(&runtime, &preparation, member).await;
+    retire_with_retained_aliases(
+        runtime,
+        owner,
+        preparation,
+        false,
+        output,
+        application,
+        false,
+    )
+    .await;
 }
 
 // Same disconnect, with the producer's next publication as the waiter. A
