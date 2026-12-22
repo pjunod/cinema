@@ -323,6 +323,12 @@ impl SelectedStore {
         )
     }
 
+    /// Keep the installation locked until this process exits, even after this
+    /// store is shut down and dropped. For the daemon only.
+    pub fn retain_daemon_lock_until_process_exit(&self) -> Result<(), StoreError> {
+        crate::storage::native::retain_lock_until_process_exit(&self._daemon_lock)
+    }
+
     /// Read-only watch-state replication projection for the server API.
     #[must_use]
     pub fn replication_monitor(&self) -> status::ReplicationMonitor {

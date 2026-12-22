@@ -21,6 +21,9 @@ pub(in crate::adaptive_resources::runtime) use stage_fixture::CopyStartFixtureSt
 #[path = "copy_vod/physical_tests.rs"]
 mod physical_tests;
 #[cfg(all(test, feature = "fixtures"))]
+#[path = "copy_vod/restart_tests.rs"]
+mod restart_tests;
+#[cfg(all(test, feature = "fixtures"))]
 #[path = "copy_vod/runtime_tests.rs"]
 mod runtime_tests;
 

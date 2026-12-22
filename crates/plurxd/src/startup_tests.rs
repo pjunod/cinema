@@ -379,7 +379,7 @@ fn metadata_refresh_resolves_the_daemon_storage_topology() {
     config.storage.transcode_dir = tmp.path().join("scratch");
     let refresh_dirs = canonicalize_storage_roots(&mut config).expect("refresh topology preflight");
     let (daemon_dirs, _) =
-        prepare_storage_dirs(&config.storage, false, &[], &[]).expect("daemon topology preflight");
+        prepare_storage_dirs(&config.storage, None, &[], &[]).expect("daemon topology preflight");
 
     assert_eq!(refresh_dirs.artwork, daemon_dirs.artwork);
     assert_eq!(refresh_dirs.cache, daemon_dirs.cache);

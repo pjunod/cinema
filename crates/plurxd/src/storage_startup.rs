@@ -65,7 +65,7 @@ pub(super) fn canonicalize_storage_roots(config: &mut Config) -> anyhow::Result<
     // authoritative daemon lock. It may create/resolve roots and reject unsafe
     // overlap, but must not clear a live daemon's scratch.
     let shared_cache = existing_shared_cache_roots(config);
-    let (dirs, _) = prepare_storage_dirs(&config.storage, false, &shared_cache, &[])?;
+    let (dirs, _) = prepare_storage_dirs(&config.storage, None, &shared_cache, &[])?;
     if let Some((shared_label, shared_root)) = shared_cache.first().copied() {
         ensure_configured_roots_disjoint(
             "authoritative data root",
@@ -97,6 +97,7 @@ fn claim_explicit_scratch(
     storage: &StorageConfig,
     scratch: &std::path::Path,
     protected: &[plurx_core::fs_secure::FileIdentity],
+    held: &[PathBuf],
 ) -> anyhow::Result<()> {
     let expected = scratch_marker_contents(storage);
     plurx_core::fs_secure::claim_and_clear_owned_scratch_with_protected_blocking(
@@ -104,6 +105,7 @@ fn claim_explicit_scratch(
         TRANSCODE_SCRATCH_MARKER,
         expected.as_bytes(),
         protected,
+        held,
     )
     .with_context(|| {
         format!(
@@ -240,7 +242,7 @@ pub(super) fn ensure_distinct_storage_identities(
 
 pub(super) fn prepare_storage_dirs(
     storage: &StorageConfig,
-    clear_scratch: bool,
+    cleanup: Option<&StartupScratchCleanup>,
     extra_persistent: &[(&str, &std::path::Path)],
     extra_protected: &[plurx_core::fs_secure::FileIdentity],
 ) -> anyhow::Result<(crate::dirs::Dirs, Vec<plurx_core::fs_secure::FileIdentity>)> {
@@ -330,8 +332,11 @@ pub(super) fn prepare_storage_dirs(
     let mut protected =
         ensure_distinct_storage_identities(&transcode_identity, &persistent, !explicit_scratch)?;
     protected.extend_from_slice(extra_protected);
-    if explicit_scratch && clear_scratch {
-        claim_explicit_scratch(storage, &transcode_identity, &protected)?;
+    if let Some(held) = cleanup
+        .filter(|_| explicit_scratch)
+        .and_then(StartupScratchCleanup::held)
+    {
+        claim_explicit_scratch(storage, &transcode_identity, &protected, held)?;
     }
     Ok((
         crate::dirs::Dirs {
@@ -409,12 +414,12 @@ fn canonicalize_and_validate_credential_key(
     Ok(())
 }
 
-/// Lay out the configured storage roots. Clear session scratch only when no
-/// restored resource obligation can still own an entry under it.
+/// Lay out the configured storage roots and clear session scratch, except for
+/// the entries a recovered resource obligation still holds.
 ///
-/// Which of these persists is load-bearing. A fresh startup clears partial
-/// session scratch; recovered custody preserves the whole scratch root until
-/// the original native owners can prove what may be removed. Finished
+/// Which of these persists is load-bearing. Startup clears partial session
+/// scratch around the paths recorded for a held obligation, so one unsettled
+/// job never keeps every other job's leftovers on disk. Finished
 /// transcodes, extracted subtitles, ffmpeg runtime
 /// data, and persistent VOD renditions are explicit siblings so each path is
 /// canonicalized and fenced before scratch cleanup. In particular, never
@@ -486,10 +491,24 @@ fn warn_if_cache_dir_orphans_legacy_bytes(storage: &StorageConfig, dirs: &crate:
     );
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum StartupScratchCleanup {
     Clear,
-    PreserveRecovered,
+    /// Clear everything except these paths, which recovered jobs still hold.
+    ClearExceptHeld(Vec<PathBuf>),
+    /// What recovered jobs hold cannot be read, so any entry may be theirs.
+    PreserveAll,
+}
+
+impl StartupScratchCleanup {
+    /// The paths to leave in place, or `None` when nothing may be cleared.
+    fn held(&self) -> Option<&[PathBuf]> {
+        match self {
+            Self::Clear => Some(&[]),
+            Self::ClearExceptHeld(held) => Some(held),
+            Self::PreserveAll => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -501,13 +520,20 @@ pub(super) fn create_dirs_for_config_with_runtime(
     config: &Config,
     runtime: Option<&plurx_core::adaptive_resources::runtime::NodeResourceRuntime>,
 ) -> anyhow::Result<crate::dirs::Dirs> {
-    // The recovered inventory's path strings are advisory for this decision:
-    // even one unknown native effect can share an alias with scratch. Keep the
-    // entire managed scratch root until its original obligation is settled.
-    let cleanup = if runtime.is_some_and(|runtime| runtime.has_recovered_obligations()) {
-        StartupScratchCleanup::PreserveRecovered
-    } else {
-        StartupScratchCleanup::Clear
+    // An obligation declares every path it may write before it acquires
+    // anything, and the clear also matches held objects by inode, so an alias
+    // of one inside scratch stays too.
+    let cleanup = match runtime.map(|runtime| runtime.held_recovered_paths()) {
+        None => StartupScratchCleanup::Clear,
+        Some(Some(held)) if held.is_empty() => StartupScratchCleanup::Clear,
+        Some(Some(held)) => StartupScratchCleanup::ClearExceptHeld(held),
+        Some(None) => {
+            tracing::warn!(
+                target: "plurxd::resource_runtime",
+                "recovered job custody cannot be read; leaving all transcode scratch in place"
+            );
+            StartupScratchCleanup::PreserveAll
+        }
     };
     let key_path = config.cluster.credential_key_path(&config.storage.data_dir);
     let key_identity = plurx_core::fs_secure::regular_file_identity_nofollow_blocking(&key_path)
@@ -554,7 +580,7 @@ pub(super) fn create_dirs_for_storage_with_protected_policy(
     // point authorized to clear scratch.
     let (dirs, protected) = prepare_storage_dirs(
         &normalized,
-        cleanup == StartupScratchCleanup::Clear,
+        Some(&cleanup),
         extra_persistent,
         extra_protected,
     )?;
@@ -568,10 +594,13 @@ pub(super) fn create_dirs_for_storage_with_protected_policy(
     } = dirs;
     // On a clean start, explicit scratch was claimed and cleared by
     // `prepare_storage_dirs` through one retained no-follow descriptor.
-    // Legacy scratch receives the same descriptor-relative cleanup. Recovered
-    // obligations preserve both scratch layouts without unlinking any entry.
-    if cleanup == StartupScratchCleanup::Clear && normalized.transcode_dir.as_os_str().is_empty() {
-        plurx_core::fs_secure::clear_scratch_with_protected_blocking(&transcode, &protected)
+    // Legacy scratch receives the same descriptor-relative cleanup. Entries a
+    // recovered obligation holds stay in both layouts.
+    if let Some(held) = cleanup
+        .held()
+        .filter(|_| normalized.transcode_dir.as_os_str().is_empty())
+    {
+        plurx_core::fs_secure::clear_scratch_with_protected_blocking(&transcode, &protected, held)
             .with_context(|| {
                 format!(
                     "securely clearing legacy transcode scratch {}",

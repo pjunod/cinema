@@ -1,6 +1,25 @@
 //! Namespace exclusion for unowned legacy recursive cleanup.
 use super::*;
 impl NodeResourceRuntime {
+    /// Every path a recovered obligation still held after startup recovery may
+    /// own. `None` means the held set cannot be read, so the caller must treat
+    /// every path as held. An obligation startup settled holds nothing.
+    pub fn held_recovered_paths(&self) -> Option<Vec<PathBuf>> {
+        let state = self.ledger.inner.lock().ok()?;
+        let mut held = Vec::new();
+        for record in &self.recovered.obligations {
+            let binding = self.recovered_bindings.get(&record.obligation_id)?;
+            if state
+                .entries
+                .get(&binding.reservation)
+                .is_some_and(|entry| entry.binding == *binding)
+            {
+                held.extend(record.inventory.protected_paths());
+            }
+        }
+        Some(held)
+    }
+
     /// Negative namespace guard for legacy cache sweepers. A pathname never
     /// grants cleanup authority: live/uncertain custody excludes recursive
     /// deletion, and only the actual finite owner may remove its own objects.

@@ -2429,13 +2429,21 @@ pub async fn boot_observing(
     // unclean stop. A failed write is read the same way, which is honest too.
     // Attempt originals still need ordinary collector services and gates. Their
     // external root must drain before ordinary finalizer seals those services.
+    // Rolling copy closes need the same services and the open store, so they
+    // settle here too, beside the attempts and under the same budget.
     #[cfg(target_os = "linux")]
-    let attempt_root_result = ordinary_finalizer_root
-        .shutdown_adaptive_attempt_root(
-            &mut adaptive_attempt_root,
-            std::time::Instant::now() + Duration::from_secs(30),
+    let (attempt_root_result, copy_drain_result) = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        tokio::join!(
+            ordinary_finalizer_root
+                .shutdown_adaptive_attempt_root(&mut adaptive_attempt_root, deadline),
+            ordinary_finalizer_root.drain_selected_copies_for_shutdown(deadline),
         )
-        .await;
+    };
+    #[cfg(target_os = "linux")]
+    if let Err(error) = &copy_drain_result {
+        tracing::warn!(%error, "rolling copy shutdown retains unresolved ownership");
+    }
     #[cfg(target_os = "linux")]
     if let Err(error) = &attempt_root_result {
         tracing::warn!(%error, "adaptive attempt shutdown retains original custody");
@@ -2466,7 +2474,7 @@ pub async fn boot_observing(
         && ordinary_finalizer_result.is_ok()
         && capture_result.is_ok();
     #[cfg(target_os = "linux")]
-    let clean = clean && attempt_root_result.is_ok();
+    let clean = clean && attempt_root_result.is_ok() && copy_drain_result.is_ok();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         if let Some(server) = desktop_server {

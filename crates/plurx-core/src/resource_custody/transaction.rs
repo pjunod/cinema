@@ -382,7 +382,7 @@ pub(super) fn snapshot(
             if let Some(group) = trial {
                 trials.insert(group);
             }
-            protected.extend(inventory::protected_paths(&inventory));
+            protected.extend(inventory.protected_paths());
             obligations.push(ObligationRecord {
                 obligation_id: id,
                 graph_id: graph,

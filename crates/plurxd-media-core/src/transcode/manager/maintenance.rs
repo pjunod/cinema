@@ -89,6 +89,89 @@ impl TranscodeManager {
                 "selected copy original retirement remains held for next reap pass"),
         }
     }
+
+    /// Settle every rolling copy before the process exits.
+    ///
+    /// A copy close commits its scratch retirement and its final settlement
+    /// separately, with the retired grace and the last application alias
+    /// between them. A daemon that exits in that window leaves the obligation
+    /// for the next start to recover, so a graceful stop finishes the closes
+    /// first. The caller has already drained HTTP: nobody can fetch a retired
+    /// object any more, so the grace promise is cut short here.
+    ///
+    /// Each pass drives the original owners (the same retirement, ticket and
+    /// repair the reap loop uses, which may run beside this). Completion is
+    /// read from the core book, not from the ticket registry, because a ticket
+    /// leaves that registry while it is being worked on.
+    #[cfg(target_os = "linux")]
+    pub async fn drain_selected_copies_for_shutdown(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        const PASS: Duration = Duration::from_millis(500);
+        let Some(runtime) = self.resource_runtime.as_ref() else {
+            return Ok(());
+        };
+        while runtime.has_unsettled_copy() {
+            if std::time::Instant::now() >= deadline {
+                return Err(
+                    "rolling copy closes did not settle before the shutdown deadline; \
+                     the next start recovers them"
+                        .into(),
+                );
+            }
+            self.retire_selected_copies_for_shutdown().await;
+            self.reconcile_selected_copy_tickets().await;
+            if let Err(error) = runtime
+                .maintain_failed_copy_admissions(deadline.min(std::time::Instant::now() + PASS))
+                .await
+            {
+                tracing::warn!(target: "plurxd::transcode", %error,
+                    "rolling copy repair did not run during shutdown");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+
+    /// Start the ordinary retirement of every live rolling copy and end the
+    /// grace of every retired one. Repeating it joins the same retirement.
+    ///
+    /// The cause is not `authority_fence`: this node has not lost authority,
+    /// and its routes stay eligible for takeover as after any restart.
+    #[cfg(target_os = "linux")]
+    async fn retire_selected_copies_for_shutdown(&self) {
+        let live = self
+            .sessions
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| session.selected_core_copy)
+            .map(|(id, session)| (id.clone(), Arc::clone(session)))
+            .collect::<Vec<_>>();
+        for (id, session) in live {
+            // The detached owner does the work; the drain waits on the core
+            // book, so one stuck producer cannot hold up the other closes.
+            let _ = spawn_rolling_retirement_owner(
+                Arc::clone(&self.sessions),
+                Arc::clone(&self.retired_presentations),
+                Arc::clone(&self.active_session_count),
+                Arc::clone(&self.store),
+                Arc::clone(&self.recent_marker_ambiguities),
+                id,
+                session,
+                None,
+                "shutdown",
+            );
+        }
+        let now = Instant::now();
+        for retired in self.retired_presentations.lock().await.values() {
+            if retired.session.selected_core_copy {
+                retired.session.retired_release.shorten_to(now);
+            }
+        }
+    }
+
     /// Hold a session that has run far enough ahead of the client, and let it
     /// go again once the client has caught up.
     ///

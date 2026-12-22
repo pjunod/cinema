@@ -1847,7 +1847,13 @@ pub fn claim_and_clear_owned_scratch_blocking(
     marker_name: &str,
     expected_marker: &[u8],
 ) -> io::Result<()> {
-    claim_and_clear_owned_scratch_with_protected_blocking(path, marker_name, expected_marker, &[])
+    claim_and_clear_owned_scratch_with_protected_blocking(
+        path,
+        marker_name,
+        expected_marker,
+        &[],
+        &[],
+    )
 }
 
 pub fn claim_and_clear_owned_scratch_with_protected_blocking(
@@ -1855,20 +1861,30 @@ pub fn claim_and_clear_owned_scratch_with_protected_blocking(
     marker_name: &str,
     expected_marker: &[u8],
     protected: &[FileIdentity],
+    held: &[PathBuf],
 ) -> io::Result<()> {
     if expected_marker.is_empty() || expected_marker.len() > 4_096 {
         return Err(invalid_path("invalid scratch ownership marker"));
+    }
+    // Resource custody does not run on Windows, so nothing can be held there.
+    // Leave the whole root alone rather than guess if that ever changes.
+    if !held.is_empty() {
+        return Ok(());
     }
     clear_owned_scratch(path, Some(marker_name), expected_marker, protected)
 }
 
 pub fn clear_scratch_blocking(path: &Path) -> io::Result<()> {
-    clear_scratch_with_protected_blocking(path, &[])
+    clear_scratch_with_protected_blocking(path, &[], &[])
 }
 
 pub fn clear_scratch_with_protected_blocking(
     path: &Path,
     protected: &[FileIdentity],
+    held: &[PathBuf],
 ) -> io::Result<()> {
+    if !held.is_empty() {
+        return Ok(());
+    }
     clear_owned_scratch(path, None, &[], protected)
 }

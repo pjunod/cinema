@@ -2082,6 +2082,10 @@ async fn selected_copy_quota_refuses_only_with_exact_before_r_provenance() {
 async fn selected_copy_zero_operator_quota_refuses_actual_start_before_r() {
     selected_copy_quota_fixture(2).await;
 }
+#[tokio::test]
+async fn selected_copy_shutdown_drain_settles_a_close_parked_before_settlement() {
+    selected_copy_quota_fixture(3).await;
+}
 async fn selected_copy_quota_fixture(case: u8) {
     let fixture = finite_cancellation_fixture().await;
     let base = fixture._base.path();
@@ -2117,6 +2121,11 @@ async fn selected_copy_quota_fixture(case: u8) {
         2 => {
             manager
                 .selected_copy_zero_quota_regression(fixture.recipe.file.id)
+                .await
+        }
+        3 => {
+            manager
+                .selected_copy_shutdown_drain_regression(fixture.recipe.file.id)
                 .await
         }
         _ => unreachable!("closed quota fixture cases"),

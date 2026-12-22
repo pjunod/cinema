@@ -1544,6 +1544,9 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
             });
         }
     };
+    selected
+        .retain_installation_lock_until_exit()
+        .context("holding the installation lock until exit")?;
     selected.log_backend();
     trigger_shutdown_registration_failpoint("after-store-activation");
 

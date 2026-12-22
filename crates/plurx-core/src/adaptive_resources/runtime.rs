@@ -421,8 +421,8 @@ impl NodeResourceRuntime {
     /// recovery. A recovered job that stays unreconciled never stops the
     /// daemon: its obligation keeps its full ledger charge (admission cannot
     /// reuse that capacity), its paths stay excluded from every sweeper through
-    /// [`Self::protects_output_path`], and startup scratch cleanup preserves the
-    /// managed scratch root while any recovered obligation exists. Only that
+    /// [`Self::protects_output_path`], and startup scratch cleanup leaves the
+    /// paths it holds in place ([`Self::held_recovered_paths`]). Only that
     /// job's own resources are withheld; everything else serves. Errors that
     /// mean the journal itself cannot be trusted still fail startup. The daemon
     /// and the restart tests both call exactly this.

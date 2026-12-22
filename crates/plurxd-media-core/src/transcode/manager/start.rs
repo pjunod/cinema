@@ -623,6 +623,63 @@ impl TranscodeManager {
         );
     }
 
+    /// A shutdown that lands between a copy's scratch retirement and its graph
+    /// settlement waits for the last alias, then settles the same obligation.
+    pub(crate) async fn selected_copy_shutdown_drain_regression(&self, file_id: i64) {
+        let runtime = self.resource_runtime.as_ref().expect("actual runtime");
+        let request = self.selected_copy_quota_request_fixture(file_id).await;
+        let application_bytes =
+            usize::try_from(request.application_owner_bytes).expect("actual application bytes");
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        runtime
+            .refresh_admission_capacity(deadline)
+            .await
+            .expect("actual current capacity before original copy R");
+        assert!(!runtime.has_unsettled_copy());
+        let mut original = runtime
+            .prepare_copy_vod(request, deadline)
+            .await
+            .expect("actual original copy R");
+        let application = original
+            .take_application_lease(application_bytes)
+            .expect("actual original app lease");
+        let native = original
+            .prepare_retirement(true, deadline)
+            .await
+            .expect("scratch retired, graph sealed");
+        drop(original);
+        self.retired_copy_tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                uuid::Uuid::new_v4(),
+                SelectedCopyTerminalTicket {
+                    playback_lane: None,
+                    native,
+                    quota: None,
+                    actor: None,
+                },
+            );
+        self.drain_selected_copies_for_shutdown(
+            std::time::Instant::now() + Duration::from_millis(50),
+        )
+        .await
+        .expect_err("a live application alias still holds the close");
+        assert!(runtime.has_unsettled_copy());
+        drop(application);
+        self.drain_selected_copies_for_shutdown(deadline)
+            .await
+            .expect("the shutdown drain settles the original close");
+        assert!(!runtime.has_unsettled_copy());
+        assert!(
+            self.retired_copy_tickets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "the settled ticket leaves the registry"
+        );
+    }
+
     pub(crate) async fn selected_copy_quota_refusal_regression(&self, file_id: i64) {
         let runtime = self.resource_runtime.as_ref().expect("actual runtime");
         let mut request = self.selected_copy_quota_request_fixture(file_id).await;

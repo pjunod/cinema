@@ -189,8 +189,10 @@ Worker RPC/admission/publication composition remains open, not advertised ready.
 Unreconciled custody is contained per obligation; it never stops the daemon.
 A recovered job that startup cannot close keeps its original owner and its full
 ledger charge, its protected paths stay excluded from every sweeper
-(`protects_output_path`), and startup scratch cleanup preserves the managed
-scratch root while any recovered obligation exists. Everything else serves.
+(`protects_output_path`), and startup scratch cleanup skips exactly those paths,
+matched by path or by inode, and the directories leading to them. It preserves a
+whole managed scratch root only when a held path covers that root or the held
+paths cannot be read. Everything else serves.
 Only a journal or storage failure, which makes every charge untrustworthy,
 fails startup. A successful root wait or file close alone does not establish
 descendant extinction.
@@ -202,6 +204,21 @@ init of a different namespace, or recycled the old nsfs token
 fixed planning graphs and rolling-copy graphs whose scratch already reached
 RetiredClosed (the daemon exited between scratch retirement and the graph's
 final settlement).
+
+The installation lock carries that proof, so `plurxd` keeps one duplicate of it
+until the process exits. Shutting down and dropping the store does not release
+it, and the next daemon cannot start while the old one still finishes blocking
+work.
+
+A rolling-copy close commits its scratch retirement and its graph settlement
+separately. The retired grace and the last application alias lie between them,
+so the two cannot share a transaction without hiding the retired scratch from
+startup recovery. A graceful shutdown closes that window instead: after HTTP has
+drained it retires every rolling copy, ends the grace and waits, for at most 30
+seconds, until no copy that can still settle is unsettled. A hard kill, or a
+copy that misses that deadline, is left to startup. Startup settles it when its
+scratch was already retired and the old daemon was init of a PID namespace, as
+in a container; otherwise it stays held and charged as described above.
 
 An existing namespace, including an empty directory, malformed file or dangling
 symlink, is Existing authority, not a reason to retry FirstInstallation. Missing,

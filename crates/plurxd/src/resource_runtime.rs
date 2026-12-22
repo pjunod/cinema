@@ -68,7 +68,7 @@ mod tests {
     }
 
     #[test]
-    fn recovered_obligations_preserve_both_managed_scratch_layouts() {
+    fn a_held_obligation_keeps_only_its_own_paths_in_both_managed_scratch_layouts() {
         for explicit in [false, true] {
             let root = crate::test_tempdir().expect("scratch fixture");
             let mut storage = plurx_core::config::StorageConfig {
@@ -85,19 +85,33 @@ mod tests {
                 crate::StartupScratchCleanup::Clear,
             )
             .expect("initial clean scratch claim");
-            let retained = dirs.transcode.join("retained-native-entry");
-            std::fs::write(&retained, b"original native bytes").expect("retained fixture");
-            crate::create_dirs_for_storage_with_protected_policy(
-                &storage,
-                &[],
-                &[],
-                crate::StartupScratchCleanup::PreserveRecovered,
-            )
-            .expect("preserve scratch with old obligations");
+            let held = dirs.transcode.join("held-job");
+            let abandoned = dirs.transcode.join("abandoned-job");
+            for job in [&held, &abandoned] {
+                std::fs::create_dir(job).expect("scratch job");
+                std::fs::write(job.join("init.mp4"), b"original native bytes")
+                    .expect("scratch fixture");
+            }
+            let clean = |cleanup| {
+                crate::create_dirs_for_storage_with_protected_policy(&storage, &[], &[], cleanup)
+                    .expect("startup cleanup beside a held obligation");
+            };
+            clean(crate::StartupScratchCleanup::PreserveAll);
+            assert!(held.exists() && abandoned.exists());
+            // A held obligation usually protects only paths outside scratch;
+            // none of them keeps an unrelated entry.
+            clean(crate::StartupScratchCleanup::ClearExceptHeld(vec![
+                held.clone(),
+                dirs.renditions.join("held-rendition"),
+                root.path().join("library/movie.mkv"),
+            ]));
             assert_eq!(
-                std::fs::read(&retained).expect("original entry remains"),
+                std::fs::read(held.join("init.mp4")).expect("held entry remains"),
                 b"original native bytes"
             );
+            assert!(!abandoned.exists(), "an unrelated job's scratch is cleared");
+            clean(crate::StartupScratchCleanup::Clear);
+            assert!(!held.exists(), "a settled job's scratch is cleared");
         }
     }
 

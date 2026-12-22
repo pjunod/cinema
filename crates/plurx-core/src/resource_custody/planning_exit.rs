@@ -86,16 +86,18 @@ pub(crate) fn previous_init_exited(old: &OwnerIdentity, witness: &OwnerIdentity)
 
 /// Every daemon instance holds the installation lock (`DAEMON_LOCK_FILENAME`,
 /// an exclusive OFD lock on a CLOEXEC descriptor) from before its owner row is
-/// inserted until its `File` is dropped, and owner rows are only inserted under
-/// that held lock. The only release while the process continues is the
-/// in-process successor handoff, which stays in the same process and hence the
-/// same PID namespace. So a strictly later owner registered on the same boot as
-/// init of a *different* PID namespace proves the old daemon had released the
-/// lock by exiting. The old daemon was init (PID 1) of its namespace, and an
-/// init's exit makes the kernel SIGKILL every remaining member of that
-/// namespace (pid_namespaces(7)), with every descendant regardless of session
-/// or process group. No member can run user code again; nothing here reopens a
-/// native object or mints a refund capability.
+/// inserted until its process exits: `plurxd` leaks one duplicate of the lock
+/// as soon as it owns the store, so a graceful shutdown that drops the store
+/// does not release it early. Owner rows are only inserted under that held
+/// lock. An embedder that reopens a directory by dropping its handles stays in
+/// the same process and hence the same PID namespace. So a strictly later owner
+/// registered on the same boot as init of a *different* PID namespace proves
+/// the old daemon had released the lock by exiting. The old daemon was init
+/// (PID 1) of its namespace, and an init's exit makes the kernel SIGKILL every
+/// remaining member of that namespace (pid_namespaces(7)), with every
+/// descendant regardless of session or process group. No member can run user
+/// code again; nothing here reopens a native object or mints a refund
+/// capability.
 fn later_init_of_distinct_namespace(old: &OwnerIdentity, witness: &OwnerIdentity) -> bool {
     let (Some(old_boot), Some(witness_boot)) = (
         known_linux_boot(&old.os_boot),

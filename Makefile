@@ -180,6 +180,12 @@ bind-mount-check: # Privileged Linux: run the opt-in mount-namespace scratch tes
 	PLURX_RUN_BIND_MOUNT_TEST=1 $(CARGO) test --locked -p plurx-core \
 	  fs_secure::tests:: -- --nocapture
 
+.PHONY: pid-namespace-check
+pid-namespace-check: # Linux: prove a daemon in a new PID namespace settles an interrupted copy
+	@test "$$(uname -s)" = Linux || { echo >&2 "pid-namespace-check requires Linux"; exit 1; }
+	PLURX_REQUIRE_PID_NAMESPACE_TEST=1 $(CARGO) test --locked -p plurx-core --features fixtures \
+	  copy_vod::restart_tests:: -- --nocapture
+
 .PHONY: storage-pressure-check
 storage-pressure-check: # Root Linux: prove a real ENOSPC cache/scratch device preserves authority
 	@test "$$(uname -s)" = Linux || { echo >&2 "storage-pressure-check requires Linux"; exit 1; }
