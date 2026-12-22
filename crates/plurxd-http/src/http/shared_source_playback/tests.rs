@@ -178,28 +178,55 @@ async fn sharing_source_finished_responses_leave_a_keep_alive_connection_usable(
         };
         settled_to(0, 0).await;
 
-        // One pooled connection, as the receiver and the node forwarder use.
-        let builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(1);
-        let client = if h2 {
-            builder.http2_prior_knowledge()
+        // One raw connection: a pooled client could reconnect and hide the
+        // refusal, so a closed connection fails the send here instead.
+        let socket = hyper_util::rt::TokioIo::new(
+            tokio::net::TcpStream::connect(address)
+                .await
+                .expect("keep-alive socket"),
+        );
+        let (mut h1_sender, mut h2_sender) = (None, None);
+        let driver = if h2 {
+            let (sender, driver) =
+                hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .handshake::<_, axum::body::Body>(socket)
+                    .await
+                    .expect("H2 handshake");
+            h2_sender = Some(sender);
+            tokio::spawn(async move { drop(driver.await) })
         } else {
-            builder.http1_only()
-        }
-        .build()
-        .expect("keep-alive client");
+            let (sender, driver) =
+                hyper::client::conn::http1::handshake::<_, axum::body::Body>(socket)
+                    .await
+                    .expect("H1 handshake");
+            h1_sender = Some(sender);
+            tokio::spawn(async move { drop(driver.await) })
+        };
         // Past both former bounds: 32 monitors on a connection, 64 open bodies.
         for round in 0..80 {
-            let response = client
-                .post(format!("{sessions}/{request}/status"))
-                .headers(fixture.headers.clone())
-                .body(body.clone())
-                .send()
-                .await
-                .unwrap_or_else(|error| panic!("h2={h2} response {round}: {error}"));
+            let mut status = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("{sessions}/{request}/status"))
+                .body(axum::body::Body::from(body.clone()))
+                .expect("Status request");
+            *status.headers_mut() = fixture.headers.clone();
+            let response = if let Some(sender) = h2_sender.as_mut() {
+                sender.ready().await.expect("the H2 connection is open");
+                sender.send_request(status).await
+            } else {
+                let sender = h1_sender.as_mut().expect("H1 sender");
+                sender.ready().await.expect("the H1 connection is open");
+                status.headers_mut().insert(
+                    axum::http::header::HOST,
+                    address.to_string().parse().expect("host"),
+                );
+                sender.send_request(status).await
+            }
+            .unwrap_or_else(|error| panic!("h2={h2} response {round}: {error}"));
             assert_eq!(response.status(), StatusCode::OK, "h2={h2} Status {round}");
-            response.bytes().await.expect("whole Status");
+            axum::body::to_bytes(axum::body::Body::new(response.into_body()), 4 * 1024 * 1024)
+                .await
+                .expect("whole Status");
         }
         settled_to(0, 1).await;
         assert_eq!(actor.settlement_status(), None, "the session is live");
@@ -216,7 +243,11 @@ async fn sharing_source_finished_responses_leave_a_keep_alive_connection_usable(
             .expect("retire task")
             .expect("settled retirement");
         assert_eq!(actor.source_writer_count_for_test(), 0);
-        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("retirement closed the client's connection")
+            .expect("client driver");
+        drop((h1_sender, h2_sender));
         stop.send(()).expect("stop");
         server.await.expect("server task").expect("server shutdown");
         fixture.shutdown().await;
