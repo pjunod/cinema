@@ -1105,3 +1105,276 @@ fn only_the_exact_planning_pair_skips_the_residency_rule() {
         );
     }
 }
+
+/// A joined rolling copy keeps memory, handles and scratch but no process,
+/// CPU or unknown peak: the restart path's extinct-copy projection.
+fn extinct_copy(memory: u64) -> ResourceVector {
+    ResourceVector {
+        scratch_bytes: 3,
+        ..vector(1, memory)
+    }
+}
+
+#[test]
+fn a_demoted_extinct_copy_no_longer_serializes_but_a_live_unknown_peak_still_does() {
+    let ledger = ledger(
+        Metric::Known(100),
+        Metric::Unknown(UnknownReason::InsufficientEvidence),
+    );
+    let unknown = MemoryClaim::UnknownProducerPeak;
+    let copy_demand = WorkloadDemand {
+        resources: Metric::Known(extinct_copy(8)),
+        ..demand(1, 1, 8)
+    };
+    let mut copy = reserve_single(&ledger, FamilyRole::Video, copy_demand, Some(unknown))
+        .expect("serialized cold copy");
+    let binding = copy[0].0.custody_binding();
+    // A real unknown-peak producer serializes the next process.
+    assert!(matches!(
+        reserve_single(&ledger, FamilyRole::Video, demand(1, 1, 8), Some(unknown)),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+    {
+        let state = ledger.inner.lock().unwrap();
+        assert!(matches!(
+            state.memory_claims_fit(&[(unknown, TaskClaim::UnknownProducerPeak)]),
+            Err(AdmissionRefusal::InsufficientEvidence)
+        ));
+        assert!(matches!(
+            state.task_claims_fit(&[(unknown, TaskClaim::UnknownProducerPeak)]),
+            Err(AdmissionRefusal::InsufficientEvidence)
+        ));
+    }
+
+    let charge = ResourceVector {
+        cpu_ns_per_second: 0,
+        processes: 0,
+        ..extinct_copy(8)
+    };
+    {
+        let mut state = ledger.inner.lock().unwrap();
+        assert!(state.demote_extinct_copy(binding));
+        // Idempotent: a re-entered join changes nothing.
+        assert!(state.demote_extinct_copy(binding));
+        assert_eq!(state.used, charge);
+        let entry = &state.entries[&binding.reservation];
+        assert_eq!(entry.resources, charge);
+        assert_eq!(
+            entry.memory_claim,
+            MemoryClaim::KnownBounded {
+                active_producer: false
+            }
+        );
+        assert_eq!(entry.task_claim, TaskClaim::NoProducer);
+        assert!(state
+            .memory_claims_fit(&[(unknown, TaskClaim::UnknownProducerPeak)])
+            .is_ok());
+        assert!(state
+            .task_claims_fit(&[(unknown, TaskClaim::UnknownProducerPeak)])
+            .is_ok());
+        // Two live unknown peaks beside it still serialize.
+        assert!(matches!(
+            state.memory_claims_fit(&[
+                (unknown, TaskClaim::UnknownProducerPeak),
+                (unknown, TaskClaim::UnknownProducerPeak),
+            ]),
+            Err(AdmissionRefusal::InsufficientEvidence)
+        ));
+        assert!(matches!(
+            state.task_claims_fit(&[
+                (unknown, TaskClaim::UnknownProducerPeak),
+                (unknown, TaskClaim::UnknownProducerPeak),
+            ]),
+            Err(AdmissionRefusal::InsufficientEvidence)
+        ));
+    }
+    let snapshot = ledger.snapshot().expect("snapshot");
+    assert_eq!(snapshot.unknown_peak_producers, 0);
+    let mut next = reserve_single(&ledger, FamilyRole::Video, demand(1, 1, 8), Some(unknown))
+        .expect("the next copy is admitted beside an extinct copy");
+    assert_eq!(
+        ledger.snapshot().unwrap().used,
+        charge.checked_add(vector(1, 8)).unwrap()
+    );
+    // ...and that live producer serializes a third one again.
+    assert!(matches!(
+        reserve_single(&ledger, FamilyRole::Audio, demand(1, 1, 8), None),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+    drop(next.pop());
+    // The live reservation refunds whatever the entry now holds.
+    drop(copy.pop());
+    assert_eq!(ledger.snapshot().unwrap().used, ResourceVector::default());
+}
+
+#[test]
+fn only_a_sole_uncontained_unknown_peak_copy_is_demoted() {
+    let unknown = MemoryClaim::UnknownProducerPeak;
+    let fresh = || {
+        ledger(
+            Metric::Known(100),
+            Metric::Unknown(UnknownReason::InsufficientEvidence),
+        )
+    };
+    let refused = |ledger: &ResourceLedger, binding: ReservationBinding, before: ResourceVector| {
+        let mut state = ledger.inner.lock().unwrap();
+        assert!(!state.demote_extinct_copy(binding));
+        assert_eq!(state.used, before);
+        let entry = &state.entries[&binding.reservation];
+        assert_eq!(entry.resources, before);
+        assert_eq!(entry.memory_claim, unknown);
+    };
+
+    // A trial member keeps full R.
+    let trial = fresh();
+    let held =
+        reserve_single(&trial, FamilyRole::Video, demand(1, 1, 8), Some(unknown)).expect("copy");
+    let binding = held[0].0.custody_binding();
+    trial.inner.lock().unwrap().trial = Some(BTreeSet::from([binding.reservation]));
+    refused(&trial, binding, vector(1, 8));
+    trial.inner.lock().unwrap().trial = None;
+
+    // A fenced or invalid ledger keeps full R.
+    for fence in [true, false] {
+        let fenced = fresh();
+        let held = reserve_single(&fenced, FamilyRole::Video, demand(1, 1, 8), Some(unknown))
+            .expect("copy");
+        let binding = held[0].0.custody_binding();
+        {
+            let mut state = fenced.inner.lock().unwrap();
+            if fence {
+                state.native_overage_fenced = true;
+            } else {
+                state.invalid = true;
+            }
+        }
+        refused(&fenced, binding, vector(1, 8));
+    }
+
+    // The Video role of a real two-role family (the fixed planning pair, the
+    // one admitted shape with a second role) keeps full R.
+    let shared = ledger(Metric::Known(100), Metric::Known(100));
+    let metadata = WorkloadDemand {
+        resources: Metric::Known(ResourceVector {
+            peak_memory_bytes: 4,
+            ..ResourceVector::default()
+        }),
+        limit_epoch: 1,
+        trial: false,
+    };
+    let roles = [
+        FamilyRoleDemand {
+            role: FamilyRole::Video,
+            demand: demand(1, 1, 8),
+            retained: None,
+        },
+        FamilyRoleDemand {
+            role: FamilyRole::Companion,
+            demand: metadata,
+            retained: None,
+        },
+    ];
+    let family = [FamilyDemand {
+        identity: shared.new_family().expect("family identity"),
+        roles: &roles,
+    }];
+    let held = shared
+        .reserve_families_claiming(&family, Some(&[unknown, MemoryClaim::PlanningMetadata]))
+        .expect("two-role family");
+    let video = held
+        .iter()
+        .map(|(reservation, _)| reservation.custody_binding())
+        .find(|binding| {
+            shared.inner.lock().unwrap().entries[&binding.reservation]
+                .family_role
+                .is_some_and(|(_, role)| role == FamilyRole::Video)
+        })
+        .expect("the family's Video role");
+    {
+        let mut state = shared.inner.lock().unwrap();
+        let before = state.used;
+        assert!(!state.demote_extinct_copy(video));
+        assert_eq!(state.used, before);
+        assert_eq!(state.entries[&video.reservation].memory_claim, unknown);
+    }
+
+    // A sole role that is not Video keeps full R.
+    let audio = fresh();
+    let held =
+        reserve_single(&audio, FamilyRole::Audio, demand(1, 1, 8), Some(unknown)).expect("audio");
+    refused(&audio, held[0].0.custody_binding(), vector(1, 8));
+
+    // A binding that names the reservation under another epoch or ledger
+    // is not this entry's binding.
+    let mismatched = fresh();
+    let held = reserve_single(
+        &mismatched,
+        FamilyRole::Video,
+        demand(1, 1, 8),
+        Some(unknown),
+    )
+    .expect("copy");
+    let binding = held[0].0.custody_binding();
+    for other in [
+        ReservationBinding {
+            allocation_epoch: binding.allocation_epoch + 1,
+            ..binding
+        },
+        ReservationBinding {
+            ledger: binding.ledger + 1,
+            ..binding
+        },
+    ] {
+        refused(&mismatched, other, vector(1, 8));
+    }
+
+    // A contained producer (a real contained admission: its enforced leaf
+    // bound and the known claim pair it earns) keeps full R.
+    let contained_ledger = ledger(Metric::Known(100), Metric::Known(100));
+    let held = reserve_contained(&contained_ledger, demand(1, 4, 8), contained(8, 4))
+        .expect("contained copy");
+    let binding = held[0].0.custody_binding();
+    assert!(
+        contained_ledger.inner.lock().unwrap().entries[&binding.reservation]
+            .contained
+            .is_some()
+    );
+    {
+        let mut state = contained_ledger.inner.lock().unwrap();
+        let before = state.used;
+        let claim = state.entries[&binding.reservation].memory_claim;
+        assert!(!state.demote_extinct_copy(binding));
+        assert_eq!(state.used, before);
+        assert_eq!(state.entries[&binding.reservation].memory_claim, claim);
+    }
+
+    // A known bounded producer is not an unknown-peak copy.
+    let known = ledger(Metric::Known(100), Metric::Known(100));
+    let held = reserve_single(&known, FamilyRole::Video, demand(1, 1, 8), None).expect("producer");
+    let binding = held[0].0.custody_binding();
+    {
+        let mut state = known.inner.lock().unwrap();
+        assert!(!state.demote_extinct_copy(binding));
+        assert_eq!(state.used, vector(1, 8));
+    }
+
+    // Two processes is not the one-root rolling-copy shape.
+    let roots = fresh();
+    let two = WorkloadDemand {
+        resources: Metric::Known(ResourceVector {
+            processes: 2,
+            ..vector(1, 8)
+        }),
+        ..demand(1, 1, 8)
+    };
+    let held = reserve_single(&roots, FamilyRole::Video, two, Some(unknown)).expect("two roots");
+    let binding = held[0].0.custody_binding();
+    refused(
+        &roots,
+        binding,
+        ResourceVector {
+            processes: 2,
+            ..vector(1, 8)
+        },
+    );
+}

@@ -648,6 +648,51 @@ func autoDownsideCostBps(_ candidate: QualityCandidate, sample: PlayerController
     }
 }
 
+/// The Auto candidates a playback may still choose and name.
+///
+/// A compatibility transcode exists because this device refused the source's
+/// own bytes, and it lasts for the rest of the playback. `original` and `remux`
+/// rows deliver exactly those bytes, so from then on they are not candidates:
+/// Auto must not move back to one, and no create may name one. The server
+/// refuses a create whose transcode carrier names a copy-route identity
+/// (`candidate_copy_no_longer_compatible`), which would end the rescue the
+/// device needed.
+func autoCandidatesFor(_ candidates: [QualityCandidate], compatibilityTranscode: Bool) -> [QualityCandidate] {
+    compatibilityTranscode ? candidates.filter { $0.route == "encode" } : candidates
+}
+
+/// `quality` as a create or control exchange may carry it. An Auto identity
+/// that `candidates` no longer holds (see `autoCandidatesFor`) describes a
+/// route this playback gave up, so it is sent as plain Auto and the server
+/// picks among the routes the request can execute.
+func executableQuality(_ quality: QualitySelection, candidates: [QualityCandidate]?,
+                       compatibilityTranscode: Bool) -> QualitySelection {
+    guard compatibilityTranscode, case .autoCandidate(_, let id) = quality,
+          !(candidates ?? []).contains(where: { $0.id == id && $0.route == "encode" }) else { return quality }
+    return .auto
+}
+
+/// The standing Auto candidate, if the playback may still name it. A
+/// compatibility transcode withdraws one that is not an encoded route.
+func standingAutoCandidate(_ desired: QualityCandidate?, compatibilityTranscode: Bool) -> QualityCandidate? {
+    desired.flatMap { autoCandidatesFor([$0], compatibilityTranscode: compatibilityTranscode).first }
+}
+
+/// The quality every create and control exchange carries: the viewer's own
+/// choice first, then Auto, named by candidate only where the route protocol
+/// names candidates. No selection leaves the player naming a route the
+/// playback gave up, wherever its identity came from.
+func sessionQualitySelection(retained: QualitySelection?, selectedHeight: Int?, original: Bool,
+                             namesCandidates: Bool, desired: QualityCandidate?, installedId: String?,
+                             catalog: [QualityCandidate]?, compatibilityTranscode: Bool) -> QualitySelection {
+    let candidates = catalog.map { autoCandidatesFor($0, compatibilityTranscode: compatibilityTranscode) }
+    let chosen = retained ?? selectedHeight.map { .manual(height: $0) } ?? (original ? .original :
+        (namesCandidates ? autoControlQualitySelection(
+            desired: standingAutoCandidate(desired, compatibilityTranscode: compatibilityTranscode),
+            installedId: installedId, candidates: candidates) : .auto))
+    return executableQuality(chosen, candidates: candidates, compatibilityTranscode: compatibilityTranscode)
+}
+
 /// A settled or abandoned proposal leaves the installed Auto route in force.
 /// Sending unnamed Auto here asks the server to plan again from the source.
 func autoControlQualitySelection(desired: QualityCandidate?, installedId: String?,
