@@ -59,8 +59,8 @@ const SEEK_LANDING_READ_BYTES: u64 = 96 * 1024 * 1024;
 /// What a seeked generation may read from its source before its landing is
 /// verified: a source-read allowance, not a memory figure. It equals the
 /// allowance before copies were charged by what they hold: the landing read,
-/// one segment and the 16 MiB the head census could then read.
+/// one segment and the census.
 #[cfg(unix)]
 pub(crate) const SOURCE_SEEK_BOOTSTRAP_BYTES: u64 = SEEK_LANDING_READ_BYTES
     + plurx_core::transcode::COPY_SEGMENT_MAX_BYTES as u64
-    + 16 * 1024 * 1024;
+    + census::MAX_CENSUS_SOURCE_BYTES;

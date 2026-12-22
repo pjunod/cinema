@@ -1,7 +1,0 @@
-[[fixes]]
-id = "apple.caption-analysis-readable-hdr"
-commits = ["c7999f1221d80f860d9250bcde1b46c2ce09ca74"]
-source = "clients/apple/Sources/CaptionBars.swift"
-source_anchor = "static let analysisOutputSettings"
-test = "clients/apple/Tests/CaptionPlacementTests.swift"
-test_anchor = "func testCaptionAnalysisRequestsReadableHDRPixelBuffers()"

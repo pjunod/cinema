@@ -498,14 +498,14 @@ async fn head_census(file: &MediaFile) -> Result<(), String> {
 async fn a_spent_head_ceiling_is_named_and_a_late_picture_fits_it() {
     plurx_core::testfixtures::require_ffmpeg();
     let fixture = crate::test_tempdir().expect("fixture directory");
-    // 21 MB to the first picture: past the former 16 MiB, inside today's 32.
-    let near = late_picture(fixture.path(), 3.5);
-    assert!(near.size > 20 << 20, "{} bytes", near.size);
+    // 9 MB to the first picture, inside the 16 MiB ceiling; then 21 MB, past it.
+    let near = late_picture(fixture.path(), 1.5);
+    assert!(near.size > 8 << 20, "{} bytes", near.size);
     head_census(&near).await.expect("a late picture is found");
-    let far = late_picture(fixture.path(), 6.5);
-    assert!(far.size > 36 << 20, "{} bytes", far.size);
+    let far = late_picture(fixture.path(), 3.5);
+    assert!(far.size > 20 << 20, "{} bytes", far.size);
     assert_eq!(
         head_census(&far).await.expect_err("past the ceiling"),
-        "copy_head_read_limit"
+        "copy_head_source_ceiling"
     );
 }

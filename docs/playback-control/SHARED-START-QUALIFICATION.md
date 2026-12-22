@@ -161,7 +161,7 @@ until the engine changes them (2026-11-28):
 | File | Client | Expected |
 |---|---|---|
 | 7020 (Air, Dolby Vision Profile 5) | `safari-macos` | `refused` at `growing.copy_head_caps`: `bit_depth`: the head declares 8 bits and the scan recorded 10 |
-| 7018 (A Family Affair, the 2024 film) | all | `pass`. Until 2026-12-21 it was `refused`: `hevc_configuration_unsupported` at `growing.eligible_window`, or `copy_head_missing_fragment` at `growing.copy_head_census` probably because the head census spent its read ceiling, which a start now names `copy_head_read_limit`. `pass` is a prediction until a deployed build runs it |
+| 7018 (A Family Affair, the 2024 film) | all | `pass`. Until 2026-12-21 it was `refused`: `hevc_configuration_unsupported` at `growing.eligible_window`, or `copy_head_missing_fragment` at `growing.copy_head_census` probably because the head census spent its read ceiling, which a start now names `copy_head_source_ceiling`. `pass` is a prediction until a deployed build runs it |
 | 1421 (Countdown, SDR) | all | `pass` |
 
 Their models run without the cluster:

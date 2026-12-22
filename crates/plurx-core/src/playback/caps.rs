@@ -1375,6 +1375,29 @@ impl LearnedLimit {
 mod display_geometry_tests {
     use super::*;
 
+    /// A decoder that trades size for cadence sends one entry per rectangle
+    /// (Android: 3840x2160 at 30 beside 1920x1080 at 60, same profile). The
+    /// entries are read as a union: 1080p at the broadcast cadence fits the
+    /// second, and neither admits 2160p60.
+    #[test]
+    fn same_profile_entries_for_two_rectangles_are_read_as_a_union() {
+        let caps: DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v": 2,
+            "video": [
+                {"codec":"h264","profiles":["high"],"present":["sdr"],"max_width":3840,"max_height":2160,"max_frame_rate":{"numerator":30,"denominator":1}},
+                {"codec":"h264","profiles":["high"],"present":["sdr"],"max_width":1920,"max_height":1080,"max_frame_rate":{"numerator":60,"denominator":1}}
+            ]
+        }))
+        .expect("two-rectangle capabilities");
+        let admits = |size, rate| caps.admits_h264_sdr_output("high", size, Some(rate), None);
+        assert!(admits((1920, 1080), (60000, 1001)));
+        assert!(admits((1920, 1080), (60, 1)));
+        assert!(admits((3840, 2160), (30, 1)));
+        assert!(admits((3840, 2160), (24000, 1001)));
+        assert!(!admits((3840, 2160), (60000, 1001)));
+        assert!(!admits((2560, 1440), (60, 1)));
+    }
+
     #[test]
     fn decoder_geometry_limits_remain_per_profile_and_missing_claims_unknown() {
         let caps: DeviceCaps = serde_json::from_value(serde_json::json!({
