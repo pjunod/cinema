@@ -192,10 +192,12 @@ fn device_caps(v: &plurx_core::playback::DeviceCaps) -> Option<usize> {
             kind: _,
             build: _,
             ua: _,
+            soc: _,
         } = client;
         n = add(n, client.kind.capacity())?;
         n = add(n, client.build.capacity())?;
         n = add(n, client.ua.capacity())?;
+        n = add(n, client.soc.capacity())?;
     }
     n = add(n, vec_bytes(&v.video)?)?;
     for entry in &v.video {
@@ -209,11 +211,16 @@ fn device_caps(v: &plurx_core::playback::DeviceCaps) -> Option<usize> {
             max_bitrate_bps: _,
             present: _,
             dv_profiles: _,
+            packaging: _,
         } = entry;
         n = add(n, entry.codec.capacity())?;
         n = add(n, strings(&entry.profiles)?)?;
         n = add(n, vec_bytes(&entry.present)?)?;
         n = add(n, vec_bytes(&entry.dv_profiles)?)?;
+        n = add(n, vec_bytes(&entry.packaging)?)?;
+        for readable in &entry.packaging {
+            n = add(n, readable.container.capacity())?;
+        }
     }
     n = add(n, strings(&v.audio)?)?;
     n = add(n, strings(&v.hls_audio_sample_entries)?)?;

@@ -75,12 +75,44 @@ The launcher runs mpv with `--config-dir=$XDG_CONFIG_HOME/plurx-player/mpv` (by 
 Quality shows the available encode heights and explains unavailable choices.
 On an active Dolby Vision track, a Cinema renderer exposing `dv-brightness`
 also offers desktop-relative and absolute mapping. Automatic mapping uses
-the renderer configuration. These are local brightness choices. The player
-cannot independently select genuine HDR10+ metadata or switch between
-separate video streams. It makes no claim about the signal received by a TV.
+the renderer configuration. These are local brightness choices.
+
+Choices are saved per viewer, file, edition and output chain: the display
+connectors, the audio sink, and the equipment connected behind them. The player
+identifies that equipment from the connector's EDID in `/sys/class/drm` (its
+vendor, product, serial and name, and the HDMI physical address, which an AV
+receiver sets for itself). A TV connected directly and the same TV behind a
+receiver therefore keep separate choices. A change of sound, display or
+equipment counts once it has lasted three seconds. When the equipment cannot be
+identified, playback carries on with the current choices, and changes apply to
+the session only. A receiver that passes the TV's EDID
+through unchanged cannot be told apart from the TV.
+
+A Dolby Vision Profile 7 or 8.1 title whose HDR10 base carries HDR10+ of its own
+also offers **HDR10+ (authored)**. The server reports this fact
+(`source.hdr10plus_authored`), and only after it has checked the file. The
+player asks the server for the title's HDR10 base
+(`overrides.compatible_hdr_base` on the decision) and plays what the decision
+answers:
+- **remux:** the stripped copy;
+- **direct play:** the file read without its Dolby Vision, through mpv's
+  `format` filter with `dolbyvision=no`, which keeps the base's HDR10+ side
+  data.
+
+A Profile 7 enhancement layer does not contribute. Unavailable states explain
+themselves:
+- not checked yet;
+- no HDR10+ of its own;
+- original quality only;
+- a renderer that cannot drop Dolby Vision.
+
+A saved choice the title cannot honour plays Dolby Vision and stays saved.
+libplacebo uses the HDR10+ scene metadata when it tone-maps. The player cannot
+switch between separate video streams, and it makes no claim about the signal
+received by a TV.
 
 Settings adjusts zoom and audio and subtitle delay. Reset title choices
-returns to automatic quality, configured mapping and delays, and the tracks
+returns to automatic quality, Dolby Vision, configured mapping and delays, and the tracks
 requested at launch or the server defaults. Explicit launch selections,
 including subtitles Off, take precedence over remembered tracks. A changed
 track number can match a unique track with the same programme facts and

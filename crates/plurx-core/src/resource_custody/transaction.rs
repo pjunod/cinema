@@ -5,6 +5,8 @@ mod inventory;
 mod live_typed_settlement;
 mod membership;
 mod planning_exit;
+#[cfg(target_os = "linux")]
+pub(in crate::resource_custody) use planning_exit::scratch_retired_closed;
 mod reboot_exit;
 mod recovery;
 mod recovery_r;

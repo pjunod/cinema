@@ -2088,11 +2088,17 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
         .map_or(0, String::capacity)
         .checked_add(hls_truehd_sample_entry.as_ref().map_or(0, String::capacity))?;
     if let Some(client) = client {
-        let plurx_core::playback::caps::ClientInfo { kind, build, ua } = client;
+        let plurx_core::playback::caps::ClientInfo {
+            kind,
+            build,
+            ua,
+            soc,
+        } = client;
         bytes = bytes
             .checked_add(kind.capacity())?
             .checked_add(build.capacity())?
-            .checked_add(ua.capacity())?;
+            .checked_add(ua.capacity())?
+            .checked_add(soc.capacity())?;
     }
     if let Some(display) = display {
         let plurx_core::playback::caps::DisplayCaps {
@@ -2116,12 +2122,17 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
             max_bitrate_bps: _,
             present,
             dv_profiles,
+            packaging,
         } = entry;
         bytes = bytes
             .checked_add(codec.capacity())?
             .checked_add(requested_string_vec_bytes(profiles)?)?
             .checked_add(requested_vec_bytes(present)?)?
-            .checked_add(requested_vec_bytes(dv_profiles)?)?;
+            .checked_add(requested_vec_bytes(dv_profiles)?)?
+            .checked_add(requested_vec_bytes(packaging)?)?;
+        for readable in packaging {
+            bytes = bytes.checked_add(readable.container.capacity())?;
+        }
     }
     bytes = bytes
         .checked_add(requested_string_vec_bytes(audio)?)?

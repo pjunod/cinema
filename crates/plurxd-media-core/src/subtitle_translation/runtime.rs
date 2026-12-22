@@ -1973,6 +1973,16 @@ pub(crate) async fn translate_range(
             &cancel,
         )
         .await?;
+        let ttfc = |stage| {
+            execution.translation.ttfc.stage(
+                super::ttfc::Kind::Audio,
+                &recipe.operation_id,
+                recipe.operation_epoch,
+                stage,
+                crate::clock::clock_ms(),
+            )
+        };
+        ttfc(super::ttfc::Stage::Decoded);
         source.recheck(execution.store, file, &cancel).await?;
         let vad = if super::profile::uses_vad(&recipe.profile) {
             Some(
@@ -2004,6 +2014,7 @@ pub(crate) async fn translate_range(
             &cancel,
         )
         .await?;
+        ttfc(super::ttfc::Stage::Inferred);
         phase(fence, SubtitlePhase::Validating, &cancel).await?;
         crate::subtitle_transcription::managed_artifacts_unchanged(engine, model)?;
         if local_file_identity(&decoded.file).ok() != Some(decoded.identity) {

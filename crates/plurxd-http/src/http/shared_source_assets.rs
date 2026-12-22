@@ -1,5 +1,6 @@
 //! Private Source pre-session file assets: one text track as WebVTT, the PGS
-//! overlay manifest and its immutable objects, and chapter thumbnails.
+//! overlay manifest and its immutable objects, chapter thumbnails, and the
+//! Dolby Vision Level 5 active-area timeline.
 //!
 //! Each read checks the same current grant/item/file/revision authority as a
 //! Source decision and allocates no media session. The work behind it is the
@@ -10,8 +11,8 @@
 //! this route's deadline. Bodies are complete in memory when the handler
 //! returns, so `source_content_guard` is their authority point.
 use super::{
-    chapter_thumbs, error::ApiError, hls::SourcePlaybackTarget, pgs_overlay, shared_library,
-    shared_playback, stream,
+    chapter_thumbs, dv_active_area, error::ApiError, hls::SourcePlaybackTarget, pgs_overlay,
+    shared_library, shared_playback, stream,
 };
 #[cfg(test)]
 use crate::sharing::asset_wire::encode_reference;
@@ -38,20 +39,22 @@ static ASSETS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16)));
 
 /// Every asset route; the peer guard bounds each at the 30 s resource deadline.
-pub(crate) const ROUTES: [&str; 4] = [
+pub(crate) const ROUTES: [&str; 5] = [
     "/sharing/v1/items/{item}/files/{file}/subs/{subtitle}",
     "/sharing/v1/items/{item}/files/{file}/subs/{index}/overlay.json",
     "/sharing/v1/items/{item}/files/{file}/subs/{index}/overlay/{generation}/objects/{object}",
     "/sharing/v1/items/{item}/files/{file}/chapters/{index}/thumb",
+    "/sharing/v1/items/{item}/files/{file}/dv/active-area.json",
 ];
 
 pub(crate) fn peer_router(state: AppState) -> Router<AppState> {
-    let [subs, manifest, object, chapter] = ROUTES;
+    let [subs, manifest, object, chapter, active_area] = ROUTES;
     Router::new()
         .route(subs, get(subtitle))
         .route(manifest, get(overlay_manifest))
         .route(object, get(overlay_object))
         .route(chapter, get(chapter_thumb))
+        .route(active_area, get(dv_active_area_timeline))
         .route(
             "/sharing/v1/items/{item}/files/{file}/captions",
             get(captions),
@@ -184,6 +187,13 @@ async fn overlay_object(
     )
     .await
 }
+async fn dv_active_area_timeline(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((item, file)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    serve(&state, &headers, &item, &file, "dv/active-area.json").await
+}
 async fn chapter_thumb(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -266,6 +276,11 @@ async fn serve_with_revision(
         SharingFileResourceKind::ChapterThumbnail { index } => {
             chapter_thumbs::serve_for_file(state, &media, index.into()).await?
         }
+        // The Local answer from the same durable outcome, always whole: the
+        // receiver applies its own viewer's `If-None-Match`.
+        SharingFileResourceKind::DvActiveArea => {
+            dv_active_area::timeline_for_file(state, &media).await?
+        }
         SharingFileResourceKind::Decision
         | SharingFileResourceKind::Start
         | SharingFileResourceKind::Direct
@@ -304,6 +319,7 @@ pub(crate) mod tests {
         pub(crate) secret: plurx_core::secrets::Secret,
         pub(crate) private: i64,
         pub(crate) item: i64,
+        pub(crate) file_id: i64,
         pub(crate) target: SourcePlaybackTarget,
     }
 
@@ -331,16 +347,24 @@ pub(crate) mod tests {
         pub(crate) async fn file(&self) -> plurx_core::domain::MediaFile {
             self.state
                 .store
-                .get_file(0)
+                .get_file(self.file_id)
                 .await
                 .expect("file read")
-                .expect("Source file zero")
+                .expect("Source file")
         }
     }
 
     /// A Source with one granted and one private library, one shared item
     /// whose file is numbered 0, a sealed revision key and an approved grant.
     pub(crate) async fn source_fixture() -> SourceFixture {
+        source_fixture_with(0, false).await
+    }
+
+    /// [`source_fixture`] with the file numbered `file_id` and, when
+    /// `dolby_vision`, a Profile 8 HEVC video with an RPU. The file row is
+    /// complete before the witness and revision are derived, so the target
+    /// names the file as stored.
+    pub(crate) async fn source_fixture_with(file_id: i64, dolby_vision: bool) -> SourceFixture {
         let directory = crate::test_tempdir().expect("Source fixture directory");
         let path = directory.path().join("source.sqlite");
         let store: Arc<dyn plurx_core::store::Store> =
@@ -459,7 +483,15 @@ pub(crate) mod tests {
             {"id":0,"start_time":"0.000000","end_time":"30.000000"},
             {"id":1,"start_time":"30.000000","end_time":"60.000000"}
         ]});
-        writer.execute("INSERT INTO files(id,item_id,path,size,mtime,duration_ms,container,video_codec,width,height,bit_depth,bitrate,subtitle_streams,downloaded_subtitles,probe_json) VALUES(0,?1,?2,15,1000,60000,'matroska','h264',1920,1080,8,1000000,?3,?4,?5)",rusqlite::params![item,media.to_str().expect("path"),embedded.to_string(),downloaded.to_string(),probe.to_string()]).expect("Source file zero");
+        writer.execute("INSERT INTO files(id,item_id,path,size,mtime,duration_ms,container,video_codec,width,height,bit_depth,bitrate,subtitle_streams,downloaded_subtitles,probe_json) VALUES(?6,?1,?2,15,1000,60000,'matroska','h264',1920,1080,8,1000000,?3,?4,?5)",rusqlite::params![item,media.to_str().expect("path"),embedded.to_string(),downloaded.to_string(),probe.to_string(),file_id]).expect("Source file");
+        if dolby_vision {
+            writer
+                .execute(
+                    "UPDATE files SET video_codec='hevc',bit_depth=10,dv_profile=8,dv_rpu_present=1 WHERE id=?1",
+                    [file_id],
+                )
+                .expect("a Dolby Vision source");
+        }
         drop(writer);
         let hash = secret_hash(SecretDomain::Grant, &secret);
         let plurx_core::store::sharing_catalogue_details::SourceDetailsRead::Authorized(witness) =
@@ -469,7 +501,7 @@ pub(crate) mod tests {
                     &hash,
                     grant,
                     SourceId::parse(&item.to_string()).expect("item"),
-                    SourceId::parse("0").expect("file"),
+                    SourceId::parse(&file_id.to_string()).expect("file"),
                 )
                 .await
                 .expect("witness")
@@ -481,7 +513,7 @@ pub(crate) mod tests {
             catalogue_epoch: identity.catalogue_epoch,
             library_id: SourceId::parse(&libraries[0].to_string()).expect("library"),
             item_id: SourceId::parse(&item.to_string()).expect("item"),
-            file_id: SourceId::parse("0").expect("file"),
+            file_id: SourceId::parse(&file_id.to_string()).expect("file"),
             revision: key.file_revision(&witness).expect("revision"),
         };
         SourceFixture {
@@ -491,6 +523,7 @@ pub(crate) mod tests {
             secret,
             private: libraries[1],
             item,
+            file_id,
             target,
         }
     }
@@ -655,13 +688,11 @@ pub(crate) mod tests {
     async fn sharing_source_asset_library_removed_mid_request_refuses() {
         let fixture = source_fixture().await;
         let file = fixture.file().await;
-        let thumbs = fixture
-            .state
-            .runtime_cache_dir
-            .join("chapter-thumbs")
-            .join(format!("0-{}-{}", file.size, file.mtime));
+        let thumbs =
+            chapter_thumbs::title_dir(&fixture.state.runtime_cache_dir, 0, file.size, file.mtime);
         std::fs::create_dir_all(&thumbs).expect("thumbnail cache");
-        std::fs::write(thumbs.join("1.jpg"), JPEG).expect("cached thumbnail");
+        let stem = chapter_thumbs::cache_stem(1, 32_000);
+        std::fs::write(thumbs.join(format!("{stem}.jpg")), JPEG).expect("cached thumbnail");
         for suffix in [vtt_suffix(), "chapters/1/thumb".to_owned()] {
             let response = call(&fixture, &fixture.headers(), &suffix).await;
             assert_eq!(response.status(), StatusCode::OK, "{suffix}");
@@ -910,5 +941,152 @@ pub(crate) mod tests {
             StatusCode::OK
         );
         assert_eq!(counts(), before);
+    }
+
+    /// The Source's active-area answer is the Local one for the same file:
+    /// the same served bytes and generation, the same typed `404`s and the
+    /// same `202` for a miss, under the grant witness, through the peer
+    /// router and the receiver's asset client.
+    #[tokio::test]
+    async fn sharing_source_dv_active_area_matches_the_local_answer() {
+        use plurx_core::scan::dv_active_area::{
+            build, Frame, Level5, Picture, StoredKind, StoredOutcome, TimeBase,
+        };
+        // Store and job validation take positive file ids only.
+        const FILE: i64 = 7;
+        // Not a Dolby Vision source: the same typed 404 as Local.
+        let plain = source_fixture_with(FILE, false).await;
+        let local = super::dv_active_area::timeline_for_file(&plain.state, &plain.file().await)
+            .await
+            .expect_err("a source the pass never reads");
+        assert_eq!(local.code(), Some("no_active_area"));
+        let response = call(&plain, &plain.headers(), "dv/active-area.json").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let refusal: serde_json::Value =
+            serde_json::from_slice(&body(response).await).expect("typed body");
+        assert_eq!(refusal["code"], "no_active_area");
+
+        let fixture = source_fixture_with(FILE, true).await;
+        let record = |stored: &StoredOutcome| {
+            fixture
+                .writer()
+                .execute(
+                    "INSERT OR REPLACE INTO dv_active_area VALUES(?1,15,1000,?2,?3,?4)",
+                    rusqlite::params![
+                        FILE,
+                        plurx_core::scan::dv_levels::PARSER,
+                        stored.outcome.as_str(),
+                        stored.body
+                    ],
+                )
+                .expect("active-area row");
+        };
+        // A miss asks for the levels job and waits, as Local does.
+        let response = call(&fixture, &fixture.headers(), "dv/active-area.json").await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let jobs = || -> i64 {
+            fixture
+                .writer()
+                .query_row(
+                    "SELECT count(*) FROM background_jobs WHERE kind='dv_levels_scan'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("levels jobs")
+        };
+        assert_eq!(jobs(), 1, "the miss enqueued the Source's levels job");
+        let response = call(&fixture, &fixture.headers(), "dv/active-area.json").await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(jobs(), 1, "asking again finds it");
+        let pictures: Vec<Picture> = (0..4)
+            .map(|index| Picture {
+                pts: 120_000 + index * 3754,
+                duration: 3754,
+                level5: Level5::Area([0, 132, 0, 132]),
+            })
+            .collect();
+        let stored = StoredOutcome::of(
+            &build(
+                Frame {
+                    width: 1920,
+                    height: 1080,
+                },
+                TimeBase {
+                    num: 1,
+                    den: 90_000,
+                },
+                1_400_000,
+                &pictures,
+            )
+            .expect("timeline"),
+        );
+        record(&stored);
+        let media = fixture.file().await;
+        let local = super::dv_active_area::timeline_for_file(&fixture.state, &media)
+            .await
+            .expect("Local answer");
+        let local_etag = local.headers()[axum::http::header::ETAG].clone();
+        let local_bytes = body(local).await;
+        let response = guarded(
+            &fixture,
+            call(&fixture, &fixture.headers(), "dv/active-area.json").await,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_TYPE],
+            "application/json"
+        );
+        assert_eq!(response.headers()[axum::http::header::ETAG], local_etag);
+        assert_eq!(body(response).await, local_bytes);
+
+        // The same bytes cross the peer router to the receiver's client.
+        let app = super::super::sharing::peer_router(fixture.state.clone());
+        let (client, server) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(async move {
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    hyper_util::rt::TokioIo::new(server),
+                    hyper_util::service::TowerToHyperService::new(app),
+                )
+                .await;
+        });
+        let mut peer = crate::sharing_client::PeerConnection::over_test_stream(client)
+            .await
+            .expect("fixture connection");
+        let resource = SharingFileResource::parse("dv/active-area.json").expect("resource");
+        let Ok(crate::sharing_client::PeerFileAsset::Ready { bytes, mime, .. }) = peer
+            .file_asset(&fixture.secret, &fixture.target, &resource, None)
+            .await
+        else {
+            panic!("the Source served its timeline")
+        };
+        assert_eq!(mime, "application/json");
+        assert_eq!(bytes, local_bytes);
+        for kind in [
+            StoredKind::NoActiveArea,
+            StoredKind::Unreadable,
+            StoredKind::TooVariable,
+            StoredKind::Refused,
+        ] {
+            record(&StoredOutcome {
+                outcome: kind,
+                body: None,
+            });
+            let local = super::dv_active_area::timeline_for_file(&fixture.state, &media)
+                .await
+                .expect_err("a negative outcome");
+            assert_eq!(local.code(), Some(kind.as_str()));
+            assert!(
+                matches!(
+                    peer.file_asset(&fixture.secret, &fixture.target, &resource, None).await,
+                    Ok(crate::sharing_client::PeerFileAsset::NoActiveArea(seen)) if seen == kind
+                ),
+                "{kind:?}"
+            );
+        }
+        drop(peer);
+        server.abort();
+        let _ = server.await;
     }
 }

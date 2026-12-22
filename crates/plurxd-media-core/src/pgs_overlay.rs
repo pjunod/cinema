@@ -553,9 +553,12 @@ impl Drop for StagingDir {
     }
 }
 
-/// [`prepare_stage_with`] with the store ignored.
+/// [`prepare_stage_with`] with the store ignored: the production demux,
+/// normalizer and compile. Crate tests that need real `pgs-v1` cue times
+/// (the Dolby Vision active-area time base) call it rather than retyping
+/// the demux.
 #[cfg(test)]
-async fn prepare_stage(
+pub(crate) async fn prepare_stage(
     stage: &Path,
     file: &MediaFile,
     index: i64,

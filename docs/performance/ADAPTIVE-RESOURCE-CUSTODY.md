@@ -1,6 +1,6 @@
 # Adaptive resource custody — storage, startup and recovery limits
 
-**Status:** open · implementation active · updated 2026-12-14. Selected Linux
+**Status:** open · implementation active · updated 2026-12-20. Selected Linux
 owners use the retained journal and operation book; complete admission and
 recovery remain unfinished. The [implementation ledger](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md)
 records source, execution evidence and remaining M0–M7 work separately. No
@@ -186,11 +186,45 @@ physical proof. Its normal API cannot mark Closed or refund a local reservation;
 fixture history erasure exists only under the contract-test compilation feature.
 Worker RPC/admission/publication composition remains open, not advertised ready.
 
-The production startup guard still refuses unreconciled custody before cleanup
-or competing legacy native work. Selected Linux owners and supported recovery
-paths do not establish complete selective reconciliation or unaffected serving.
-A successful root wait or file close alone does not establish descendant
-extinction. Keep the original unresolved owners and their full charge.
+Unreconciled custody is contained per obligation; it never stops the daemon.
+A recovered job that startup cannot close keeps its original owner and its full
+ledger charge, its protected paths stay excluded from every sweeper
+(`protects_output_path`), and startup scratch cleanup preserves the managed
+scratch root while any recovered obligation exists. Everything else serves.
+Only a journal or storage failure, which makes every charge untrustworthy,
+fails startup. A successful root wait or file close alone does not establish
+descendant extinction.
+
+A previous daemon that was init (PID 1) of a Linux PID namespace is proven
+exited when a later same-boot daemon registered under the installation lock as
+init of a different namespace, or recycled the old nsfs token
+(`planning_exit::previous_init_exited`). Startup uses that proof to settle
+fixed planning graphs and rolling-copy graphs whose scratch already reached
+RetiredClosed (the daemon exited between scratch retirement and the graph's
+final settlement).
+
+**Amendment, 2026-12-20 — an extinct joined rolling copy stops serializing
+admission.** The rule above stands: a root wait and closed pipes alone are not
+descendant extinction. An uncontained rolling-copy root (no PID namespace) is
+therefore launched so that it can have no descendants: its last caller
+`pre_exec` hook sets `no_new_privs` and installs a seccomp-BPF filter that refuses
+`fork`, `vfork` and `clone` without `CLONE_THREAD` (`clone3` returns ENOSYS so
+libc falls back to `clone`), and the root leads its own process group. The
+live basis is kernel-denied process creation, plus the root waited with exit
+status, its parser joined and both pipes closed (the matched original
+`CopyProcessClosure` with an entered terminal, completed or killed), every
+closed source fact, its process group observed empty after the wait and no
+cleanup hold. A killed root qualifies: it could have no descendants, so its
+wait is the whole tree's. Only then does the role spend
+its extinct-copy charge: process, CPU and unknown producer peak leave the live
+ledger; memory, handles and scratch stay charged while the output is
+protected. This is not restart's proof: restart projects the same charge only
+from the PID-namespace `RollingCopyReadersExtinctV1`. The change is
+ledger-only: the journal keeps full R and the unknown-peak claim until
+settlement, so restart derives its charge from its own proof as before.
+An unfiltered root (a kernel without seccomp errno filters spawns it without
+the filter), a never-entered copy, a non-empty group, contained roles, trial
+members, shared families and fenced ledgers keep full R.
 
 An existing namespace, including an empty directory, malformed file or dangling
 symlink, is Existing authority, not a reason to retry FirstInstallation. Missing,

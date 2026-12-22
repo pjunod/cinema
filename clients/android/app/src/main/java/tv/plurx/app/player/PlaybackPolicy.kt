@@ -156,6 +156,25 @@ internal fun nodeFailoverEligible(errorCode: Int, responseCode: Int?): Boolean =
     else -> false
 }
 
+/**
+ * A source file whose picture the player cannot read does not fail. Media3
+ * drops a track its demuxer does not know and leaves one no decoder takes
+ * unselected, then plays the sound: no error is raised, and the viewer gets a
+ * black screen that looks like playback. When the plan says the file has a
+ * picture and the player's tracks hold none it could ever show, that is the
+ * same compatibility failure a decoder error is, and it takes the same rescue.
+ *
+ * Only a direct play hands Media3 the source file. [playableVideoGroups]
+ * counts groups with a track the player supports even beyond its declared
+ * limits, so a deliberately unselected or oversized picture is not a failure.
+ */
+internal fun pictureUnreadable(
+    deliveryMode: String,
+    planHasPicture: Boolean,
+    trackGroups: Int,
+    playableVideoGroups: Int,
+): Boolean = deliveryMode == "direct" && planHasPicture && trackGroups > 0 && playableVideoGroups == 0
+
 internal fun isCompatibilityPlaybackError(errorCode: Int): Boolean = errorCode in setOf(
     3001, // ERROR_CODE_PARSING_CONTAINER_MALFORMED
     3003, // ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
@@ -193,6 +212,38 @@ internal fun audioSinkAction(
         !transcodeRescueAlreadyUsed -> AudioSinkRecovery.TranscodeRescue
     else -> AudioSinkRecovery.Fail
 }
+
+/**
+ * The Auto candidates a playback may still choose and name.
+ *
+ * A compatibility transcode exists because this device refused the source's
+ * own bytes, and it lasts for the rest of the playback. `original` and `remux`
+ * rows deliver exactly those bytes, so from then on they are not candidates:
+ * Auto must not move back to one, and no create may name one. The server
+ * refuses a create whose transcode carrier names a copy-route identity
+ * (`candidate_copy_no_longer_compatible`), which ended the rescue the device
+ * needed.
+ */
+internal fun autoCandidatesFor(
+    candidates: List<tv.plurx.app.data.QualityCandidate>,
+    compatibilityTranscode: Boolean,
+): List<tv.plurx.app.data.QualityCandidate> =
+    if (compatibilityTranscode) candidates.filter { it.route == "encode" } else candidates
+
+/**
+ * [quality] as a create or control exchange may carry it. An Auto identity
+ * that [candidates] no longer holds (see [autoCandidatesFor]) describes a
+ * route this playback gave up, so it is sent as plain Auto and the server
+ * picks among the routes the request can execute.
+ */
+internal fun executableQuality(
+    quality: QualitySelection,
+    candidates: List<tv.plurx.app.data.QualityCandidate>,
+    compatibilityTranscode: Boolean,
+): QualitySelection =
+    if (compatibilityTranscode && quality is QualitySelection.AutoCandidate &&
+        candidates.none { it.id == quality.candidateId && it.route == "encode" }
+    ) QualitySelection.Auto else quality
 
 // ---- M5: the two bounded recovery additions this client owns ----------------
 
