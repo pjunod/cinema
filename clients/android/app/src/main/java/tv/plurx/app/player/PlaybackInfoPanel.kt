@@ -9,6 +9,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -555,7 +556,7 @@ private fun TopicRow(
                 .then(
                     when {
                         tvFocus?.measuring == true -> Modifier
-                        onOpen != null -> Modifier.clickable(onClick = onOpen)
+                        onOpen != null -> Modifier.clickable(interactionSource = null, indication = if (tv) null else LocalIndication.current, onClick = onOpen)
                         tv -> Modifier.focusable()
                         else -> Modifier
                     },
@@ -599,7 +600,7 @@ private fun ToggleRow(label: String, on: Boolean, colors: ViewerColors, onToggle
         Row(
             Modifier.fillMaxWidth().tvEntryTarget(tvFocus)
                 .tvRowFocus(!measuring, focused) { focused = it }
-                .then(if (measuring) Modifier else Modifier.clickable(onClick = onToggle))
+                .then(if (measuring) Modifier else Modifier.clickable(interactionSource = null, indication = null, onClick = onToggle))
                 .padding(vertical = 8.dp)
                 .clearAndSetSemantics {
                     if (measuring) return@clearAndSetSemantics
@@ -617,7 +618,9 @@ private fun ToggleRow(label: String, on: Boolean, colors: ViewerColors, onToggle
 
 /**
  * Television row focus (Marquee §5, design §3.1): white fill, 1.05 scale and
- * a drop shadow, plus the ring on Google TV. Phones draw nothing extra.
+ * a drop shadow, plus the ring on Google TV. Phones draw nothing extra. This
+ * is the whole focus cue, so a television row's `clickable` takes no
+ * indication: the platform's would shade part of the fill grey.
  */
 private fun Modifier.tvRowFocus(tv: Boolean, focused: Boolean, onFocus: (Boolean) -> Unit): Modifier {
     if (!tv) return this

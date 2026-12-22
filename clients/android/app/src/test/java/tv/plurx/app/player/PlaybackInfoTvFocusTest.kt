@@ -119,6 +119,32 @@ class PlaybackInfoTvFocusTest {
         assertEquals(1, compose.onAllNodes(isFocused()).fetchSemanticsNodes().size)
     }
 
+    /**
+     * The panel draws a focused row itself (design §3.1: one white fill). The
+     * platform's focus indication must not add a second, narrower shade on it.
+     */
+    @Test
+    fun aFocusedRowIsOneEvenFill() {
+        host(PlaybackInfoNavigator(), info)
+        for (row in listOf("Player picture", "Stats strip")) {
+            compose.onNode(hasContentDescription(row, substring = true)).requestFocus()
+            settle()
+            val focused = compose.onNode(hasContentDescription(row, substring = true)).assertIsFocused().fetchSemanticsNode()
+            val image = compose.runOnIdle {
+                val root = compose.activity.window.decorView
+                android.graphics.Bitmap.createBitmap(root.width, root.height, android.graphics.Bitmap.Config.ARGB_8888)
+                    .also { root.draw(android.graphics.Canvas(it)) }
+            }
+            // An indication covers only the clickable part, 12 dp in from the
+            // fill's ends, so compare both sides of its edges. The line runs
+            // through the row's top padding, above the text and off the ring.
+            val bounds = focused.boundsInWindow
+            val y = (bounds.top + 4 * compose.density.density).toInt()
+            val shades = listOf(bounds.left, bounds.right).flatMap { edge -> listOf(-4, 4).map { image.getPixel(edge.toInt() + it, y) } }
+            assertEquals("$row: shades across the focused fill", 1, shades.toSet().size)
+        }
+    }
+
     private var shown by mutableStateOf<PlaybackInfo?>(null)
 
     private lateinit var focusManager: androidx.compose.ui.focus.FocusManager
