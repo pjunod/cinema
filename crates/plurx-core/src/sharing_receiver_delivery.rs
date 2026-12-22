@@ -112,31 +112,47 @@ fn hash_owner_identity(
     format!("{:x}", digest.finalize())
 }
 
+/// A proof and owner observation for the next guarded operation, as the daemon
+/// takes them: the Store refuses either once it is five seconds old.
+#[cfg(any(test, feature = "hiqlite-contract-tests"))]
+async fn prove_owner<T: crate::store::SharingReceiverSessionStore + ?Sized>(
+    store: &T,
+    intent: &crate::sharing_receiver_sessions::ReceiverSessionIntent,
+    owner: &mut crate::sharing_receiver_sessions::ReceiverSourceOwner,
+) -> crate::sharing_receiver_sessions::ReceiverSessionWriteAuthority {
+    // The Store's own clock: a unit test may have installed a logical one.
+    owner.now_ms = crate::store::sharing::wall_clock_ms().expect("clock");
+    store
+        .prepare_receiver_session_authority(intent.clone())
+        .await
+        .expect("current owner proof")
+        .expect("original login")
+}
+
 /// Metadata-only contract exerciser over an actual guarded published B fixture.
+/// It proves the owner again as it goes, so a slow backend cannot age the proof
+/// out from under an assertion.
 #[cfg(any(test, feature = "hiqlite-contract-tests"))]
 pub async fn assert_receiver_delivery_contract<
-    T: crate::store::SharingReceiverDeliveryStore + ?Sized,
+    T: crate::store::SharingReceiverDeliveryStore + crate::store::SharingReceiverSessionStore + ?Sized,
 >(
     store: &T,
-    authority: &crate::sharing_receiver_sessions::ReceiverSessionWriteAuthority,
-    attachment: &crate::sharing_receiver_sessions::ReceiverSourceAttachment,
+    intent: &crate::sharing_receiver_sessions::ReceiverSessionIntent,
+    attachment: &mut crate::sharing_receiver_sessions::ReceiverSourceAttachment,
 ) -> ReceiverDeliveryGrant {
     use ReceiverDeliveryWrite::{Applied, Refused, Replay};
+    let authority = prove_owner(store, intent, &mut attachment.owner).await;
     let grant = ReceiverDeliveryGrant {
         token_hash: "e".repeat(64),
-        deadline_ms: attachment
-            .owner
-            .now_ms
-            .saturating_add(5000)
-            .min(attachment.owner.lease_expires_at_ms),
+        deadline_ms: attachment.owner.lease_expires_at_ms,
     };
     assert!(store
-        .receiver_delivery(authority, attachment, "bad")
+        .receiver_delivery(&authority, attachment, "bad")
         .await
         .is_err());
     assert!(store
         .issue_receiver_delivery(
-            authority,
+            &authority,
             attachment,
             &ReceiverDeliveryGrant {
                 token_hash: "A".repeat(64),
@@ -151,23 +167,24 @@ pub async fn assert_receiver_delivery_contract<
     };
     assert_eq!(
         store
-            .issue_receiver_delivery(authority, attachment, &expired)
+            .issue_receiver_delivery(&authority, attachment, &expired)
             .await
             .expect("no expired issuance"),
         Refused
     );
     assert_eq!(
         store
-            .revoke_receiver_delivery(authority, attachment, &expired.token_hash)
+            .revoke_receiver_delivery(&authority, attachment, &expired.token_hash)
             .await
             .expect("absent grant is not replay"),
         Refused
     );
+    let authority = prove_owner(store, intent, &mut attachment.owner).await;
     let mut wrong = attachment.clone();
     wrong.binding.source_session_id = uuid::Uuid::new_v4();
     assert_eq!(
         store
-            .issue_receiver_delivery(authority, &wrong, &grant)
+            .issue_receiver_delivery(&authority, &wrong, &grant)
             .await
             .expect("wrong binding"),
         Refused
@@ -176,75 +193,84 @@ pub async fn assert_receiver_delivery_contract<
     over.deadline_ms = attachment.owner.lease_expires_at_ms.saturating_add(1);
     assert_eq!(
         store
-            .issue_receiver_delivery(authority, attachment, &over)
+            .issue_receiver_delivery(&authority, attachment, &over)
             .await
             .expect("lease cap"),
         Refused
     );
+    let authority = prove_owner(store, intent, &mut attachment.owner).await;
     assert_eq!(
         store
-            .issue_receiver_delivery(authority, attachment, &grant)
+            .issue_receiver_delivery(&authority, attachment, &grant)
             .await
             .expect("issue"),
         Applied
     );
+    let authority = prove_owner(store, intent, &mut attachment.owner).await;
     assert_eq!(
         store
-            .issue_receiver_delivery(authority, attachment, &grant)
+            .issue_receiver_delivery(&authority, attachment, &grant)
             .await
             .expect("exact issue retry"),
         Replay
     );
+    let authority = prove_owner(store, intent, &mut attachment.owner).await;
     assert_eq!(
         store
-            .receiver_delivery(authority, attachment, &grant.token_hash)
+            .receiver_delivery(&authority, attachment, &grant.token_hash)
             .await
             .expect("current reader"),
         Some(grant.clone())
     );
+    let authority = prove_owner(store, intent, &mut attachment.owner).await;
+    wrong.owner = attachment.owner.clone();
     assert!(store
-        .receiver_delivery(authority, &wrong, &grant.token_hash)
+        .receiver_delivery(&authority, &wrong, &grant.token_hash)
         .await
         .expect("wrong tuple read")
         .is_none());
     assert_eq!(
         store
-            .revoke_receiver_delivery(authority, &wrong, &grant.token_hash)
+            .revoke_receiver_delivery(&authority, &wrong, &grant.token_hash)
             .await
             .expect("foreign revoke"),
         Refused
     );
     let mut replacement = grant.clone();
     replacement.deadline_ms -= 1;
+    let authority = prove_owner(store, intent, &mut attachment.owner).await;
     assert_eq!(
         store
-            .issue_receiver_delivery(authority, attachment, &replacement)
+            .issue_receiver_delivery(&authority, attachment, &replacement)
             .await
             .expect("no replacement"),
         Refused
     );
+    let authority = prove_owner(store, intent, &mut attachment.owner).await;
     assert_eq!(
         store
-            .revoke_receiver_delivery(authority, attachment, &grant.token_hash)
+            .revoke_receiver_delivery(&authority, attachment, &grant.token_hash)
             .await
             .expect("revoke"),
         Applied
     );
+    let authority = prove_owner(store, intent, &mut attachment.owner).await;
     assert_eq!(
         store
-            .revoke_receiver_delivery(authority, attachment, &grant.token_hash)
+            .revoke_receiver_delivery(&authority, attachment, &grant.token_hash)
             .await
             .expect("revoke retry"),
         Replay
     );
     assert!(store
-        .receiver_delivery(authority, attachment, &grant.token_hash)
+        .receiver_delivery(&authority, attachment, &grant.token_hash)
         .await
         .expect("revoked reader")
         .is_none());
+    let authority = prove_owner(store, intent, &mut attachment.owner).await;
     assert_eq!(
         store
-            .issue_receiver_delivery(authority, attachment, &grant)
+            .issue_receiver_delivery(&authority, attachment, &grant)
             .await
             .expect("no resurrection"),
         Refused
@@ -253,9 +279,10 @@ pub async fn assert_receiver_delivery_contract<
         token_hash: "f".repeat(64),
         deadline_ms: attachment.owner.lease_expires_at_ms,
     };
+    let authority = prove_owner(store, intent, &mut attachment.owner).await;
     assert_eq!(
         store
-            .issue_receiver_delivery(authority, attachment, &active)
+            .issue_receiver_delivery(&authority, attachment, &active)
             .await
             .expect("retained active grant"),
         Applied

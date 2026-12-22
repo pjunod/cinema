@@ -344,7 +344,7 @@ impl SourceViewerActor {
         {
             return Err(LiveRefusal::terminal(SourceWorkerError::Unavailable));
         }
-        // Bodies close as their transfers end.
+        // A finished transfer frees its place (`hold_writer`).
         if state.bodies >= 64 {
             return Err(LiveRefusal::transient(SourceWorkerError::Unavailable));
         }
@@ -354,6 +354,7 @@ impl SourceViewerActor {
             owner: Arc::clone(&self.0),
             source: None,
             source_request: None,
+            writer: std::sync::OnceLock::new(),
         })
     }
     /// The published direct session for Start replay and status. It renews
@@ -1037,6 +1038,7 @@ impl TranscodeManager {
                 settled: None,
                 finished: false,
                 bodies: 0,
+                writers: Vec::new(),
                 planned_session: None,
                 startup_failure_stage: None,
                 startup_failure_reason: None,
@@ -1287,7 +1289,7 @@ impl TranscodeManager {
                     _ = renewal.tick() => {
                         let idle = {
                             let current = owner.state.lock().expect("Source worker state");
-                            current.bodies == 0
+                            current.responses_closed()
                                 && current
                                     .direct_activity
                                     .is_none_or(|at| at.elapsed() >= SOURCE_DIRECT_IDLE)

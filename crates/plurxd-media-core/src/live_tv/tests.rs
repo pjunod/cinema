@@ -5384,6 +5384,175 @@ async fn live_status_reports_the_video_profile_its_command_pins() {
     }
 }
 
+/// A copied broadcast sets its own rate. Once the split is published, a second
+/// above the peak its master declared keeps playing; a pair whose clocks
+/// disagree still ends it.
+#[tokio::test]
+async fn a_busy_copied_second_keeps_a_published_live_split() {
+    let root = crate::test_tempdir().expect("live split fixture");
+    let input = root.path().join("tuner.ts");
+    let system = SystemInfo {
+        ffmpeg: plurx_core::testfixtures::ffmpeg(),
+        ..SystemInfo::default()
+    };
+    // Quiet for five seconds, then noise.
+    let source = tokio::process::Command::new(&system.ffmpeg)
+        .args([
+            "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=30",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", "8.1",
+            "-vf", "noise=alls=100:allf=t:enable='gte(t,5)'",
+            "-c:v", "libx265", "-preset", "ultrafast", "-x265-params",
+            "pools=1:frame-threads=1:keyint=30:min-keyint=30:scenecut=0:open-gop=0:bframes=0:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            "-c:a", "ac3", "-f", "mpegts",
+        ])
+        .arg(&input)
+        .output()
+        .await
+        .expect("create synthetic broadcast");
+    assert!(
+        source.status.success(),
+        "{}",
+        String::from_utf8_lossy(&source.stderr)
+    );
+
+    let mut delivery = test_encode_delivery(96);
+    delivery.source.video_codec = Some("hevc".into());
+    delivery.source.width = Some(160);
+    delivery.source.height = Some(96);
+    delivery.output.width = 160;
+    delivery.output.video_codec = "hevc".into();
+    delivery.output.container = "fmp4".into();
+    delivery.video_action = LiveTrackAction::Copy;
+    delivery.packaging = LivePackaging::Fmp4;
+    let mut plan =
+        LiveTvTranscodePlan::new(&system, delivery.clone(), None, None).expect("copy plan");
+    plan.split_av = true;
+    let written = crate::test_tempdir().expect("live HLS output");
+    let encoded = live_ffmpeg_command(&system, &plan, written.path())
+        .expect("live HEVC copy command")
+        .stdin(std::process::Stdio::from(
+            std::fs::File::open(&input).expect("reopen tuner input"),
+        ))
+        .output()
+        .await
+        .expect("run live HEVC copy");
+    assert!(
+        encoded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&encoded.stderr)
+    );
+    let inventory = inspect_scratch(written.path())
+        .await
+        .expect("inspect live output")
+        .expect("published playlist");
+    let playlist = std::fs::read_to_string(written.path().join("index.m3u8")).expect("playlist");
+    let names = (inventory.media_sequence..=inventory.newest_listed().expect("listed media"))
+        .map(|sequence| inventory.segments[&sequence].0.clone())
+        .collect::<Vec<_>>();
+    assert!(names.len() >= 8, "{names:?}");
+    let bits = |name: &String| {
+        8 * std::fs::metadata(written.path().join(name))
+            .expect("segment size")
+            .len()
+    };
+    let quiet = names[..4].iter().map(bits).max().expect("quiet seconds");
+    let busy = bits(&names[6]);
+    delivery.max_bitrate_bps = Some(quiet * 3 / 2);
+    assert!(
+        busy > 2 * (quiet * 3 / 2 + 192_000),
+        "the fixture's busy second must exceed the peak: {busy} against {quiet}"
+    );
+
+    let (opening, _) = playlist
+        .split_once(names[3].as_str())
+        .expect("fourth segment is listed");
+    let opening = format!("{opening}{}\n", names[3]);
+    for skewed in [false, true] {
+        let served = crate::test_tempdir().expect("served live output");
+        let publish = |name: &str| {
+            std::fs::copy(written.path().join(name), served.path().join(name))
+                .expect("publish live object");
+        };
+        let (init, _) = inventory.init.as_ref().expect("fMP4 init");
+        publish(init);
+        names[..4].iter().for_each(|name| publish(name));
+        std::fs::write(served.path().join("index.m3u8"), &opening).expect("opening playlist");
+        let mut projection = split::Projection::default();
+        let opened = inspect_scratch(served.path())
+            .await
+            .expect("inspect opening")
+            .expect("opening playlist");
+        projection
+            .observe(served.path(), &delivery, &opened, true)
+            .await
+            .expect("inspect the opening pairs")
+            .expect("the quiet opening publishes a split");
+
+        names[4..].iter().for_each(|name| publish(name));
+        if skewed {
+            delay_audio(&served.path().join(&names[6]), 9_600);
+        }
+        std::fs::write(served.path().join("index.m3u8"), &playlist).expect("next playlist");
+        let next = inspect_scratch(served.path())
+            .await
+            .expect("inspect the busy seconds")
+            .expect("next playlist");
+        let observed = projection
+            .observe(served.path(), &delivery, &next, true)
+            .await;
+        if skewed {
+            assert!(
+                matches!(&observed, Err(LiveTvError::StreamFailed(reason)) if reason.contains("clocks do not prove")),
+                "{observed:?}"
+            );
+        } else {
+            let window = observed
+                .expect("a busy second is not a stream failure")
+                .expect("the split stays published");
+            let master = window.master();
+            let (_, video) = master.split_once("video/").expect("video rendition");
+            let (id, _) = video.split_once('/').expect("video rendition ID");
+            assert!(window
+                .object(split::Role::Video, id, next.newest_listed())
+                .is_some());
+
+            let mut busy_opening = split::Projection::default();
+            assert!(
+                busy_opening
+                    .observe(served.path(), &delivery, &next, true)
+                    .await
+                    .expect("a busy opening is not a stream failure")
+                    .is_none(),
+                "nothing is published yet, so the muxed output takes over"
+            );
+        }
+    }
+}
+
+/// Move the audio track (ID 2) of one fMP4 segment later by `ticks`.
+fn delay_audio(path: &Path, ticks: u64) {
+    let mut bytes = std::fs::read(path).expect("read segment");
+    let mut moved = 0;
+    let mut audio = false;
+    for at in 0..bytes.len().saturating_sub(16) {
+        match &bytes[at..at + 4] {
+            // Type, version and flags, then the track ID.
+            b"tfhd" => audio = bytes[at + 8..at + 12] == 2_u32.to_be_bytes(),
+            b"tfdt" if audio => {
+                assert_eq!(bytes[at + 4], 1, "64-bit decode time");
+                let field = at + 8..at + 16;
+                let time = u64::from_be_bytes(bytes[field.clone()].try_into().expect("tfdt"));
+                bytes[field].copy_from_slice(&(time + ticks).to_be_bytes());
+                moved += 1;
+                audio = false;
+            }
+            _ => {}
+        }
+    }
+    assert!(moved > 0, "the segment carries an audio fragment");
+    std::fs::write(path, bytes).expect("write skewed segment");
+}
+
 /// Live TV has no pre-body codec facts, so its plan freezes the explicit
 /// software-auto input contract instead of reusing a movie cache plan.
 #[test]

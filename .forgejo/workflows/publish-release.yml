@@ -257,7 +257,9 @@ jobs:
           pinned_runtime=$(PYTHONPATH="$GITHUB_WORKSPACE/trusted-packaging" \
             python3 -m validation.release_dockerfile --print-runtime-image --media-registry "$MEDIA_REGISTRY" release-source/Dockerfile)
           echo "pinned_runtime=$pinned_runtime" >> "$GITHUB_OUTPUT"
-          recipe=release-source/Dockerfile.media-runtime
+          recipe=release-source/docker/Dockerfile.media-runtime
+          # Tags cut before the root layout cleanup keep it at the root.
+          test -f "$recipe" || recipe=release-source/Dockerfile.media-runtime
           if test -z "$pinned_runtime"; then recipe=release-source/Dockerfile; fi
           version=$(sed -n 's/^ARG JELLYFIN_FFMPEG_VERSION=//p' "$recipe")
           case "$version" in
