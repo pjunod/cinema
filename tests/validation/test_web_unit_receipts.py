@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import json
+import re
 import subprocess
 import unittest
 import zipfile
@@ -95,6 +96,15 @@ class WebUnitReceiptTests(unittest.TestCase):
         inputs = web.unchanged_inputs(current, current)
         self.assertEqual(inputs['original_input_digest'], inputs['current_input_digest'])
         self.assertEqual(inputs['reviewed_transitions'], [])
+
+    def test_environment_contract_names_the_producer_jobs_runs_on(self):
+        # The origin job must have run where web_compile is declared to run, or every
+        # receipt is refused (or, worse, one from another runner accepted).
+        workflow = web.mirror_guard.strip(web.read_workflow(web.git('rev-parse', 'HEAD'), web.WORKFLOW, web.git))
+        block = web.job_block(workflow, 'web_compile')
+        declared = re.search(r'(?m)^    runs-on: \[([^\]]*)\]$', block)
+        self.assertIsNotNone(declared)
+        self.assertEqual([label.strip() for label in declared[1].split(',')], web.RUNS_ON)
 
     def test_exact_pre_migration_originals_remain_compatible(self):
         prior = 'd2a28aba4b66449865c53c0f44a92251585cdbe2'

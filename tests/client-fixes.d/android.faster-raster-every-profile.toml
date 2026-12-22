@@ -1,0 +1,8 @@
+# Only constrained AVC claimed the smaller, faster rectangle; High at 1080p60 beside 2160p30 was transcoded.
+[[fixes]]
+id = "android.faster-raster-every-profile"
+commits = ["ae424d693ff7adef7f370e4146dd85e2e58ed24b"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Caps.kt"
+source_anchor = "internal fun decoderLevelRectangles("
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun aDecoderThatTradesSizeForCadenceClaimsBothRectangles()"

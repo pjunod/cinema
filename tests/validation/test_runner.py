@@ -95,7 +95,7 @@ class CatalogCase(unittest.TestCase):
         self.assertIsNotNone(pattern.match("web/player/app.js"))
         self.assertIsNone(pattern.match("web/player/app.css"))
 
-    def test_glob_compilation_reuses_patterns_with_bounded_capacity(self):
+    def test_glob_compilation_reuses_patterns(self):
         glob_regex.cache_clear()
         self.addCleanup(glob_regex.cache_clear)
         pattern = glob_regex("web/**/{app,player}.js")
@@ -107,14 +107,25 @@ class CatalogCase(unittest.TestCase):
             self.assertIsNone(pattern.match(path))
         self.assertIsNone(glob_regex("web/*.js").match("web/nested/app.js"))
 
-        # Unique inputs evict the oldest key rather than retaining unbounded
-        # caller input; querying that key must compile it again.
-        for index in range(1024):
-            glob_regex(f"cache-capacity/{index}.rs")
-        info = glob_regex.cache_info()
-        self.assertEqual((info.maxsize, info.currsize), (1024, 1024))
-        glob_regex("web/**/{app,player}.js")
-        self.assertEqual(glob_regex.cache_info().misses, info.misses + 1)
+    def test_a_scan_of_the_whole_catalog_compiles_each_pattern_once(self):
+        """The cache held 1,024 patterns; the catalog grew to 1,412.
+
+        A scan of a catalog larger than the cache evicts each pattern before
+        its next use, so lint recompiled them for every tracked file and
+        paperwork took three minutes instead of one. The second catalog keeps
+        this about any size the live one reaches.
+        """
+        live = {pattern for point in load_catalog(ROOT / "validation/points.toml").points
+                for pattern in point.paths}
+        for patterns in (sorted(live), [f"grown/{index}/*.rs" for index in range(4 * len(live))]):
+            with self.subTest(patterns=len(patterns)):
+                glob_regex.cache_clear()
+                self.addCleanup(glob_regex.cache_clear)
+                for _file in range(2):
+                    for pattern in patterns:
+                        glob_regex(pattern)
+                info = glob_regex.cache_info()
+                self.assertEqual((info.misses, info.hits), (len(patterns), len(patterns)))
 
     def test_cluster_auth_budget_covers_a_cold_serial_run(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
