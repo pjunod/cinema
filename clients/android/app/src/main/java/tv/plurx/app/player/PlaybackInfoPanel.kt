@@ -542,7 +542,8 @@ private fun TopicRow(
     }.joinToString(", ")
     val ink = if (focused) FocusInk else colors.text
     val inkSecondary = if (focused) FocusInkSecondary else colors.muted
-    Column(Modifier.fillMaxWidth()) {
+    // Raised here, among its sibling rows, so the next hairline stays under the ring.
+    Column(Modifier.fillMaxWidth().zIndex(if (tv && focused) 1f else 0f)) {
         // A hairline above every topic row, the first included: it parts the
         // reason sentence from the topics (design §2.1). A focused row's fill
         // replaces it.
@@ -595,7 +596,7 @@ private fun ToggleRow(label: String, on: Boolean, colors: ViewerColors, onToggle
     val type = infoType(true)
     var focused by remember { mutableStateOf(false) }
     val measuring = tvFocus?.measuring == true
-    Column(Modifier.fillMaxWidth()) {
+    Column(Modifier.fillMaxWidth().zIndex(if (focused) 1f else 0f)) {
         if (!focused) HorizontalHairline(colors.outline)
         Row(
             Modifier.fillMaxWidth().tvEntryTarget(tvFocus)
@@ -627,7 +628,6 @@ private fun Modifier.tvRowFocus(tv: Boolean, focused: Boolean, onFocus: (Boolean
     val shape = RoundedCornerShape(12.dp)
     return this
         .onFocusChanged { onFocus(it.isFocused) }
-        .zIndex(if (focused) 1f else 0f)
         .scale(if (focused) 1.05f else 1f)
         .then(
             if (focused) Modifier.shadow(16.dp, shape).background(FocusFill, shape).border(2.dp, Color.White, shape).padding(horizontal = 12.dp)

@@ -130,11 +130,7 @@ class PlaybackInfoTvFocusTest {
             compose.onNode(hasContentDescription(row, substring = true)).requestFocus()
             settle()
             val focused = compose.onNode(hasContentDescription(row, substring = true)).assertIsFocused().fetchSemanticsNode()
-            val image = compose.runOnIdle {
-                val root = compose.activity.window.decorView
-                android.graphics.Bitmap.createBitmap(root.width, root.height, android.graphics.Bitmap.Config.ARGB_8888)
-                    .also { root.draw(android.graphics.Canvas(it)) }
-            }
+            val image = drawn()
             // An indication covers only the clickable part, 12 dp in from the
             // fill's ends, so compare both sides of its edges. The line runs
             // through the row's top padding, above the text and off the ring.
@@ -143,6 +139,23 @@ class PlaybackInfoTvFocusTest {
             val shades = listOf(bounds.left, bounds.right).flatMap { edge -> listOf(-4, 4).map { image.getPixel(edge.toInt() + it, y) } }
             assertEquals("$row: shades across the focused fill", 1, shades.toSet().size)
         }
+    }
+
+    /** The next row's hairline stays under the focused row, whose ring is whole. */
+    @Test
+    fun theNextRowsHairlineDoesNotCrossTheFocusRing() {
+        host(PlaybackInfoNavigator(), info)
+        val bounds = compose.onNode(hasContentDescription("Player picture", substring = true)).assertIsFocused().fetchSemanticsNode().boundsInWindow
+        val image = drawn()
+        // The 2 dp ring's last rows, where the hairline of the row below runs.
+        val ring = (2..3).map { image.getPixel(bounds.center.x.toInt(), bounds.bottom.toInt() - it) }
+        assertEquals("ring pixels along the bottom edge", setOf(android.graphics.Color.WHITE), ring.toSet())
+    }
+
+    private fun drawn(): android.graphics.Bitmap = compose.runOnIdle {
+        val root = compose.activity.window.decorView
+        android.graphics.Bitmap.createBitmap(root.width, root.height, android.graphics.Bitmap.Config.ARGB_8888)
+            .also { root.draw(android.graphics.Canvas(it)) }
     }
 
     private var shown by mutableStateOf<PlaybackInfo?>(null)
