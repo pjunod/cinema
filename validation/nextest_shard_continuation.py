@@ -284,7 +284,10 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # The shared evidence ledger (validation/evidence.py) joins the manifest's harness.
 # #2701 (b497bd8e92) widens the daemon-wide census and inventory reads to
 # crates/plurxd*/src/** and declares their new walk sites: dynamic inputs only.
-RELOCATED_RUST_INPUTS_SHA256 = 'c5ef56a8c7fa2324cbd2fc422d2cc545f7a5d3ea2ea33dec2a9ab23aed72538c'
+# The root layout cleanup renames exempt globs only (docker/, formal/,
+# tests/workspaces/; brand/, swarm/ and the root example config are gone):
+# no unit input or harness file changes.
+RELOCATED_RUST_INPUTS_SHA256 = 'd8032edf7f1f8973026b1ec23b828f7be775dc341a5424ca5d6bac016a9c8a47'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

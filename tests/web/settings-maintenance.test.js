@@ -307,3 +307,8 @@ test("links that land on Maintenance still find their row", () => {
   assert.match(html, /<tr class="mt-row" id="subsrccard">/);
   assert.match(html, /id="subsrcstore"/);
 });
+
+// The Plex account card of the same Settings page. Loading it here runs it
+// under web-unit-check without another line in the Makefile, whose digest the
+// receipt inventories pin.
+require("./plex-settings.test.js");

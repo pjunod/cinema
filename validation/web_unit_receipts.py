@@ -51,8 +51,6 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # plurx#1988 renames the docker-up image helper to scripts/shared-image and
 # rewords its comment; no web command changes.
 # PR #2328 adds the Activity gap-fix Node test to web-unit-check.
-# The Plex source connector adds only the Plex settings Node test to
-# web-unit-check.
 # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
 # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
 # library (`-p plurxd --lib` for `-p plurxd --bin plurxd`); no web command changes.
@@ -67,11 +65,14 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # private mktemp directory.
 # Playback info also runs android-test's Kotlin compiler out of process (one
 # GRADLE_OPTS line); no web command changes.
-# The Node inventory adds both Plex settings and HDR10+ delivered attributes.
+# The HDR10+ delivered attribute adds tests/web/hdr10plus-delivered.test.js to
+# web-unit-check.
 # The standalone default build chooses the daemon variant in the docker and
 # docker-up recipes; no web command changes.
+# The root layout cleanup moves the isolated Cargo workspaces from spikes/ to
+# tests/workspaces/ (manifest paths and comments only); no web command changes.
 # Season air dates add tests/web/season-air-dates.test.js to web-unit-check.
-MAKEFILE_SHA256 = 'bc9640e7afb1e18a7e506bac26008a940118407a2afb4d1004acacbc0a85249d'
+MAKEFILE_SHA256 = '3f80dde42d5a38bf1b76baf6d9af0261cdd795337cb9f0cc123bd023e8b56410'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
