@@ -903,7 +903,13 @@ struct SourceViewerState {
     /// The owner has stopped for good and left the worker registry. Until
     /// then an unresolved `settled` may still be retried.
     finished: bool,
+    /// Responses whose body is still open: what the open-body limit counts.
     bodies: usize,
+    /// The accepted connections that carried a finished body and have not
+    /// closed. Queued bytes may outlive the body inside such a connection's
+    /// writer, so settlement waits for these as it does for `bodies`; they
+    /// are not transfers and never count toward the limit.
+    writers: Vec<ConnectionKey>,
     planned_session: Option<String>,
     /// The stage a start that did not publish failed at, one of
     /// `plurxd_app::sharing::start_decode::SOURCE_START_STAGES`: recorded
@@ -977,21 +983,61 @@ impl SourceOpenedResource {
         (self.payload, self.guard)
     }
 }
+/// The identity of one accepted connection, from its `ownership_key`.
+type ConnectionKey = std::sync::Weak<dyn Send + Sync>;
+impl SourceViewerState {
+    /// No response still owns bytes: every body has ended and every
+    /// connection that carried one has closed.
+    fn responses_closed(&self) -> bool {
+        self.bodies == 0 && self.writers.is_empty()
+    }
+}
 pub struct SourceResponseGuard {
     owner: Arc<SourceViewerInner>,
     source: Option<crate::fragment_index_cluster::SourceFence>,
     pub source_request: Option<crate::source_custody::SourceRequest>,
+    /// Set once the body has ended and this guard stands for its connection's
+    /// writer instead ([`Self::hold_writer`]).
+    writer: std::sync::OnceLock<ConnectionKey>,
 }
 impl Drop for SourceResponseGuard {
     fn drop(&mut self) {
         drop(self.source.take());
         let mut state = self.owner.state.lock().expect("Source worker state");
-        state.bodies -= 1;
+        match self.writer.get() {
+            Some(key) => state
+                .writers
+                .retain(|held| !std::sync::Weak::ptr_eq(held, key)),
+            None => state.bodies -= 1,
+        }
         drop(state);
         self.owner.changed.notify_waiters();
     }
 }
 impl SourceResponseGuard {
+    /// The body has ended, but bytes it queued may still sit in the accepted
+    /// connection's writer. Stop counting this guard as an open body and let
+    /// it stand for that writer until it is dropped, which its holder does
+    /// only once the connection has closed. One guard stands for a
+    /// connection however many responses it carried: `false` means another
+    /// already does, and this one can be dropped.
+    /// `connection` is the accepted connection's `ownership_key`.
+    pub fn hold_writer(&self, connection: &std::sync::Weak<dyn Send + Sync>) -> bool {
+        let mut state = self.owner.state.lock().expect("Source worker state");
+        if state
+            .writers
+            .iter()
+            .any(|held| std::sync::Weak::ptr_eq(held, connection))
+            || self.writer.set(connection.clone()).is_err()
+        {
+            return false;
+        }
+        state.writers.push(connection.clone());
+        state.bodies -= 1;
+        drop(state);
+        self.owner.changed.notify_waiters();
+        true
+    }
     pub fn assignment(&self) -> &SourceDispatchAssignment {
         &self.owner.assignment
     }
@@ -1402,7 +1448,7 @@ impl SourceViewerActor {
                     LiveRefusal::terminal(SourceWorkerError::Unavailable),
                 ))
             } else if state.bodies >= 64 {
-                // Bodies close as their transfers end.
+                // A finished transfer frees its place (`hold_writer`).
                 Some((
                     "body_limit",
                     LiveRefusal::transient(SourceWorkerError::Unavailable),
@@ -1430,6 +1476,7 @@ impl SourceViewerActor {
             owner: Arc::clone(&self.0),
             source: None,
             source_request: None,
+            writer: std::sync::OnceLock::new(),
         };
         let traced = |check: &'static str| {
             let incarnation = &incarnation;
@@ -1685,7 +1732,7 @@ impl SourceViewerActor {
             if state.retirement_requested {
                 return Err(ended);
             }
-            // Bodies close as their transfers end.
+            // A finished transfer frees its place (`hold_writer`).
             if state.bodies >= 64 {
                 return Err(pending);
             }
@@ -1703,6 +1750,7 @@ impl SourceViewerActor {
             owner: Arc::clone(&self.0),
             source: None,
             source_request: None,
+            writer: std::sync::OnceLock::new(),
         };
         let initial = self.0.gate.current_owned(&self.0.assignment).await?;
         // An observation older than its bound is refreshed by the next read.
@@ -2382,6 +2430,7 @@ impl TranscodeManager {
                 settled: None,
                 finished: false,
                 bodies: 0,
+                writers: Vec::new(),
                 planned_session: None,
                 startup_failure_stage: None,
                 startup_failure_reason: None,
@@ -3737,7 +3786,12 @@ impl TranscodeManager {
             let notification = owner.changed.notified();
             tokio::pin!(notification);
             notification.as_mut().enable();
-            if owner.state.lock().expect("Source worker state").bodies == 0 {
+            if owner
+                .state
+                .lock()
+                .expect("Source worker state")
+                .responses_closed()
+            {
                 break;
             }
             notification.await;

@@ -216,7 +216,7 @@ check: validation-lint history-check operations-check linux-player-check benchma
 
 .PHONY: spike-lock-check
 spike-lock-check: # Prove the isolated spike's lockfile still resolves
-	@# `spikes/hiqlite-m0` is a SEPARATE workspace that path-depends on
+	@# `tests/workspaces/hiqlite-m0` is a SEPARATE workspace that path-depends on
 	@# plurx-core, so adding a dependency to plurx-core strands its lockfile —
 	@# and nothing else in this Makefile touches that workspace, so the first
 	@# thing that notices is `cargo clippy --locked` twenty minutes into CI.
@@ -224,12 +224,12 @@ spike-lock-check: # Prove the isolated spike's lockfile still resolves
 	@# `cargo metadata --locked` resolves without compiling anything: under a
 	@# second, and it fails with the same "cannot update the lock file"
 	@# message the CI job does. The fix when it fires is one command:
-	@#   cargo update --manifest-path spikes/hiqlite-m0/Cargo.toml --workspace
-	@$(CARGO) metadata --locked --manifest-path spikes/hiqlite-m0/Cargo.toml \
+	@#   cargo update --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml --workspace
+	@$(CARGO) metadata --locked --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml \
 	  --format-version 1 >/dev/null
-	@# spikes/tokenizer-backends depends on no workspace crate, so nothing can
+	@# tests/workspaces/tokenizer-backends depends on no workspace crate, so nothing can
 	@# strand its lockfile; checking it here keeps the committed lock honest.
-	@$(CARGO) metadata --locked --manifest-path spikes/tokenizer-backends/Cargo.toml \
+	@$(CARGO) metadata --locked --manifest-path tests/workspaces/tokenizer-backends/Cargo.toml \
 	  --format-version 1 >/dev/null
 
 .PHONY: tokenizer-backends
@@ -243,11 +243,11 @@ tokenizer-backends: # K-08 M4: onig vs fancy-regex token ids (PLURX_TEST_MINILM_
 	@set -e; out=$$(mktemp -d); \
 	for backend in onig fancy-regex; do \
 	  $(CARGO) run --locked --release --quiet \
-	    --manifest-path spikes/tokenizer-backends/Cargo.toml \
+	    --manifest-path tests/workspaces/tokenizer-backends/Cargo.toml \
 	    --no-default-features --features $$backend -- \
 	    "$(PLURX_TEST_MINILM_DIR)" "$$out/$$backend.ids"; \
 	done; \
-	$(CARGO) tree --locked --manifest-path spikes/tokenizer-backends/Cargo.toml \
+	$(CARGO) tree --locked --manifest-path tests/workspaces/tokenizer-backends/Cargo.toml \
 	  --no-default-features --features fancy-regex -e normal,build --prefix none \
 	  > "$$out/fancy-regex.tree"; \
 	if grep -q '^onig_sys ' "$$out/fancy-regex.tree"; then \
@@ -258,7 +258,7 @@ tokenizer-backends: # K-08 M4: onig vs fancy-regex token ids (PLURX_TEST_MINILM_
 
 .PHONY: hiqlite-spike
 hiqlite-spike: # Run the isolated M0 raft/SQLite semantic proof
-	$(CARGO) test --locked --manifest-path spikes/hiqlite-m0/Cargo.toml \
+	$(CARGO) test --locked --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml \
 	  --test hiqlite_m0 -- --nocapture
 
 .PHONY: hiqlite-vendor-clippy
@@ -269,7 +269,7 @@ hiqlite-vendor-clippy: # Deny warnings in the vendored production snapshot trans
 
 .PHONY: hiqlite-baseline
 hiqlite-baseline: # Measure the manual M0 one-voter cost gate on a quiet host
-	$(CARGO) test --release --manifest-path spikes/hiqlite-m0/Cargo.toml \
+	$(CARGO) test --release --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml \
 	  --test hiqlite_m0 \
 	  single_voter_cost_stays_inside_the_m0_budget -- --ignored --exact --nocapture
 
