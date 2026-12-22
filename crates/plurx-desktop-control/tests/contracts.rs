@@ -1729,6 +1729,14 @@ fn a_slow_linux_restart_neither_holds_the_next_boot_nor_needs_package_repair() {
     };
     write(&j, &i);
     transaction::guard(&i).expect("the unchanged server may start at boot");
+    // A power cut during the wait: the permit is live, its controller is not.
+    let mut cut = j.clone();
+    cut.start_permit_expires = Some(u64::MAX);
+    cut.worker_pid = Some(i32::MAX as u32);
+    cut.worker_generation = Some("gone".into());
+    write(&cut, &i);
+    transaction::guard(&i).expect("the boot after a power cut starts the server");
+    write(&j, &i);
     let settle = |i: &InstallationV1, keeps_running: bool| {
         let store = TransactionStore::locked(i).expect("store");
         let settled = store.settle_unchanged(i, keeps_running);

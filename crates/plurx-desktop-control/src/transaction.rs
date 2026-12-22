@@ -201,6 +201,11 @@ pub(crate) fn wants_running(j: &JournalV1) -> bool {
         _ => j.initial_running,
     }
 }
+/// The start `j` waits for runs the installed files as they are, so anyone may
+/// perform it.
+pub(crate) fn starts_unchanged(i: &InstallationV1, j: &JournalV1) -> bool {
+    j.installation_id == i.installation_id && restores_unchanged(i, j) && wants_running(j)
+}
 /// How a journal that changed no files ends: an upgrade that never installed
 /// anything did not complete.
 pub(crate) fn unchanged_outcome(j: &JournalV1) -> Phase {
@@ -262,16 +267,6 @@ pub struct TransactionStore {
 impl TransactionStore {
     pub fn locked(i: &InstallationV1) -> Result<Self> {
         let root = i.state_dir()?;
-        let lock = root.lock()?;
-        let transactions = root.child("transactions", true)?;
-        Ok(Self {
-            root,
-            transactions,
-            _lock: lock,
-        })
-    }
-    #[cfg(test)]
-    pub(crate) fn for_test(root: SecureDir) -> Result<Self> {
         let lock = root.lock()?;
         let transactions = root.child("transactions", true)?;
         Ok(Self {
@@ -673,6 +668,12 @@ pub fn guard(i: &InstallationV1) -> Result<()> {
         ));
     }
     match j.recovery_action() {
+        // The start this journal waits for is the one being guarded, whoever
+        // asks for it. Its controller may be gone, and after a power cut the
+        // boot that follows must not need it.
+        RecoveryAction::HoldCandidateHealth if restores_unchanged(i, &j) && wants_running(&j) => {
+            Ok(())
+        }
         RecoveryAction::HoldCandidateHealth
             if crate::unix_time().is_ok_and(|now| j.permits_start(&i.current_version, now)) =>
         {
@@ -685,18 +686,14 @@ pub fn guard(i: &InstallationV1) -> Result<()> {
                         "missing restoration worker identity",
                     )
                 })?;
-            let live = process::inspect(worker.0)?;
-            if live.uid != i.owner_uid || live.generation != *worker.1 {
+            if !process::inspect(worker.0)
+                .is_ok_and(|live| live.uid == i.owner_uid && live.generation == *worker.1)
+            {
                 return Err(Error::new(
                     ErrorCode::RecoveryRequired,
                     "restoration worker is no longer the verified process",
                 ));
             }
-            Ok(())
-        }
-        // The start this journal waits for is the one being guarded. Refusing
-        // it after the permit lapsed would keep the server down across a boot.
-        RecoveryAction::HoldCandidateHealth if restores_unchanged(i, &j) && wants_running(&j) => {
             Ok(())
         }
         RecoveryAction::AllowUnchanged | RecoveryAction::AllowCommitted => Ok(()),

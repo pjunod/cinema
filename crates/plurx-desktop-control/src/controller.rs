@@ -209,8 +209,12 @@ pub fn lifecycle(i: &InstallationV1, operation: Operation) -> Result<ControlResu
     require_owner(i)?;
     let store = TransactionStore::locked(i)?;
     if operation == Operation::Start {
-        store.settle_unchanged(i, true)?;
-        if let Some(j) = store.active()?.filter(|j| !j.terminal()) {
+        // A journal that wants the server running stays until it is.
+        store.settle_unchanged(i, false)?;
+        if let Some(j) = store
+            .active()?
+            .filter(|j| !j.terminal() && !transaction::starts_unchanged(i, j))
+        {
             return Err(Error::new(
                 ErrorCode::RecoveryRequired,
                 transaction::recovery_message(
@@ -221,6 +225,7 @@ pub fn lifecycle(i: &InstallationV1, operation: Operation) -> Result<ControlResu
             ));
         }
         let after = supervisor::start(i)?;
+        store.settle_unchanged(i, true)?;
         return Ok(ControlResultV1::Operation {
             operation,
             service_state: after.state,
@@ -250,7 +255,7 @@ pub fn lifecycle(i: &InstallationV1, operation: Operation) -> Result<ControlResu
         })
     })();
     if let Err(e) = &result {
-        record_failure(&store, &mut j, e)?;
+        record_start_failure(i, &store, &mut j, e)?;
     }
     result
 }
@@ -333,17 +338,30 @@ fn wait_bound_ready(
         std::thread::sleep(Duration::from_millis(250));
     }
 }
+/// A restart replaces nothing, so once its new daemon is up there is nothing to
+/// recover, however long it takes to become ready. An open journal would hold
+/// every later operation and the tray's controls. With no daemon the journal
+/// stays open: it is the only record that the server should be running.
+fn restart_is_over(j: &JournalV1, observed: &supervisor::Observation) -> bool {
+    j.operation == Operation::Restart && j.phase == Phase::Restoring && observed.process.is_some()
+}
+fn record_start_failure(
+    i: &InstallationV1,
+    store: &TransactionStore,
+    j: &mut JournalV1,
+    e: &Error,
+) -> Result<()> {
+    if supervisor::observe(i).is_ok_and(|observed| restart_is_over(j, &observed)) {
+        j.transition(Phase::Committed)?;
+    }
+    record_failure(store, j, e)
+}
 pub(crate) fn record_failure(store: &TransactionStore, j: &mut JournalV1, e: &Error) -> Result<()> {
     j.detail = Some(e.message.clone());
     // Preserve the write-ahead phase so recovery can distinguish an unchanged
     // installation from a partial package or native promotion.
     if j.phase == Phase::Prepared {
         j.transition(Phase::Cancelled)?;
-    } else if j.phase == Phase::Restoring && j.operation == Operation::Restart {
-        // A restart replaces nothing, so once its start was attempted there is
-        // nothing to recover. The daemon may still be starting; an open journal
-        // would hold it at the next boot and hold every later operation.
-        j.transition(Phase::Committed)?;
     }
     j.start_permit_expires = None;
     store.save(j)
@@ -366,7 +384,7 @@ pub fn update_status(i: &InstallationV1, id: Option<&str>) -> Result<ControlResu
             j.state(),
             j.target_version,
             Some(j.transaction_id),
-            j.failed.then(|| "Operation requires inspection; authorized recovery CLI provides private diagnostics".into()),
+            (j.failed && j.phase != Phase::Committed).then(|| "Operation requires inspection; authorized recovery CLI provides private diagnostics".into()),
         ),
     })
 }
@@ -870,7 +888,7 @@ fn restart_unchanged(
         store.save(j)
     })();
     if let Err(error) = &result {
-        record_failure(store, j, error)?;
+        record_start_failure(i, store, j, error)?;
     }
     result
 }
@@ -952,6 +970,23 @@ mod readiness_tests {
             },
             policy_revision: "fixture".into(),
         };
+        let mut up = now(StartupState::Enabled);
+        assert!(
+            !restart_is_over(&j, &up),
+            "with no daemon the journal still says one should run"
+        );
+        up.process = Some(process::KernelProcess {
+            pid: 1,
+            uid: 501,
+            generation: String::new(),
+        });
+        assert!(restart_is_over(&j, &up), "a slow daemon needs no recovery");
+        j.operation = Operation::Upgrade;
+        assert!(
+            !restart_is_over(&j, &up),
+            "an upgrade still has files to prove"
+        );
+        j.operation = Operation::Restart;
         assert!(disabled_since(&j, &now(StartupState::Disabled)));
         assert!(!disabled_since(&j, &now(StartupState::Enabled)));
         j.initial_startup = StartupStateV1::new(StartupState::Disabled);
@@ -959,43 +994,6 @@ mod readiness_tests {
             !disabled_since(&j, &now(StartupState::Disabled)),
             "a server started by hand was already disabled"
         );
-    }
-
-    #[test]
-    fn a_restart_that_outlasts_its_wait_is_over_but_an_upgrade_is_not() {
-        let state = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/desktop-control-tests")
-            .join(uuid::Uuid::new_v4().to_string());
-        let installation_id = uuid::Uuid::new_v4().to_string();
-        std::fs::create_dir_all(&state).expect("scratch");
-        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .expect("private");
-        let root = secure_fs::open_dir(&state.canonicalize().expect("absolute"), native_uid())
-            .expect("state");
-        let store = TransactionStore::for_test(root).expect("store");
-        for (operation, after) in [("restart", Phase::Committed), ("upgrade", Phase::Restoring)] {
-            let mut j: JournalV1 = serde_json::from_value(serde_json::json!({
-                "schema_version": 1, "transaction_id": uuid::Uuid::new_v4().to_string(),
-                "installation_id": installation_id,
-                "operation": operation, "old_version": "0.7.0", "target_version": null,
-                "phase": "restoring", "initial_running": true,
-                "initial_startup": {"state": "enabled", "detail": null},
-                "policy_revision": "fixture", "config_digest": "fixture",
-                "rollback": "binary_compatible", "start_permit_expires": 1
-            }))
-            .expect("journal fixture");
-            store
-                .transactions
-                .child(&j.transaction_id, true)
-                .expect("transaction");
-            let failure = Error::new(ErrorCode::RecoveryRequired, "readiness wait expired");
-            record_failure(&store, &mut j, &failure).expect("recorded");
-            let saved = store.load(&j.transaction_id).expect("journal");
-            assert_eq!(saved.phase, after, "{operation}");
-            assert_eq!(saved.start_permit_expires, None);
-            assert_eq!(saved.detail.as_deref(), Some("readiness wait expired"));
-        }
-        std::fs::remove_dir_all(state).expect("cleanup");
     }
 
     #[test]
