@@ -558,6 +558,11 @@ COVERAGE_WORKFLOW_BASES = {
     'e1158001d3591ef9c31a7a35e75d60de223facd60bd57a14b9bd74b6472b1195': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Then `check` and `cluster_daemon` take a 16 GiB container and end by
+    # printing the job's memory use. Every compile and test step is unchanged.
+    'c1c9352ad8f50bc4cbcb323d27d2bd66b8b1b983beb64af5f90ac3abdd0660c2': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 

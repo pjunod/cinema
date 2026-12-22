@@ -242,8 +242,8 @@ jobs:
     name: effort Rust compile
     needs: [scope, preflight]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true')
-    # The fast Rust gate's pool, image and container limits
-    # (docs/ci/RUST-GATE-IMAGE.md); the first step verifies the limits and
+    # The fast Rust gate's pool and image (docs/ci/RUST-GATE-IMAGE.md), in the
+    # compile pool's 20 GiB container; the first step verifies the limits and
     # CARGO_BUILD_JOBS is derived from them.
     runs-on: [ci-fleet-plurx-heavy-v1]
     container:
