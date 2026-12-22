@@ -537,7 +537,7 @@ async fn bounded_native_indexed_s_startup_disposes_without_serving() {
             record
         };
     read_retained_row();
-    let current = super::super::daemon_owner(
+    let mut current = super::super::daemon_owner(
         "finite-cleanup-node".into(),
         "finite-cleanup-cluster".into(),
     );
@@ -667,6 +667,9 @@ async fn bounded_native_indexed_s_startup_disposes_without_serving() {
     }
     drop(runtime);
 
+    // The next daemon is a new process: reopening under the identity this one
+    // already recorded must conflict.
+    current.owner_id = uuid::Uuid::new_v4();
     let again = NodeResourceRuntime::open_with_rendition_root(
         super::super::tests::options(root.path(), current, InstallationContext::Existing),
         root.path().join("renditions"),
@@ -801,6 +804,9 @@ async fn bounded_native_indexed_s_disposes_after_a_reboot() {
     }
     drop(runtime);
 
+    // The next daemon is a new process: reopening under the identity this one
+    // already recorded must conflict.
+    current.owner_id = uuid::Uuid::new_v4();
     // History validation accepts the boot-ended settlement on every reopen.
     let again = NodeResourceRuntime::open_with_rendition_root(
         super::super::tests::options(root.path(), current, InstallationContext::Existing),

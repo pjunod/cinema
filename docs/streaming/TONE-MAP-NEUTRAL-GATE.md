@@ -1,7 +1,8 @@
 # Tone-map neutral gate — every GPU graph correctly exposed, Hable stays the reference
 
-**Status:** in review — noirr/plurx#2715 (the universal neutral gate and the
-zero-copy VA-API graph for QSV, one PR) · **Effort:** E-176B05E734 (decision
+**Status:** built — noirr/plurx#2715 landed 2026-12-20 and runs on every
+fleet node; Metal bound to every rule 2026-12-21; lab6's SDR spelling and
+NVENC/OpenCL are still unmeasured · **Effort:** E-176B05E734 (decision
 A-FCF38806) · **Written:** 2026-12-19 against `main` @ `984ca64c6`
 · **Code:** `crates/plurxd-media/src/pipeprobe.rs`,
 `crates/plurxd-media/src/pipeprobe/neutral.rs`,
@@ -74,7 +75,27 @@ fleet refused a claim; `scale_vaapi` itself already runs there in the HDR
 prescale.
 
 OpenCL is not available in the Linux containers (no platform). media1 was
-not measured: the fleet refused a claim there for lack of memory headroom.
+not measured before the change: the fleet refused a claim there.
+
+**After deployment (2026-12-21, each node's boot report).** `vpp_qsv` was
+rejected on every Intel node and `libplacebo_vaapi` selected:
+
+| Node | `vpp_qsv` rejected for | `libplacebo_vaapi` midtones · near-black | Speed against CPU |
+|---|---|---|---|
+| media1 (Arc) | tint in highlights bin 2, 2.4 levels (first rule broken; its exposure is not logged) | +0.20 st · −1.5 lv | 1.95× |
+| lab3 (Iris Xe) | midtones −1.21 st | +0.07 st · −5.0 lv | 2.12× |
+| lab4 (Iris Xe) | midtones −1.21 st | +0.07 st · −5.0 lv | 2.44× |
+| lab6 (Phoenix) | not a candidate | +0.20 st · −1.6 lv | 1.87× |
+
+**Metal (2026-12-21, M5 Max, the shipped macOS FFmpeg 8.1.3 runtime).**
+`real_neutral_peak_gate_rejects_old_metal_units`, three runs, same picture
+each time: midtones +0.00 st, shadows +0.01…+0.02 st, near-black +0.1 lv,
+highlights −0.01…0.00 st, worst chroma 1.0 lv, worst panel mean 0.95 lv
+against the 2-level limit. The old peak units are still refused. So Metal
+lost its whole-frame exception and takes every rule. Other Apple GPUs run
+the same shader but were not measured; a rejection there would fall to the
+CPU chain and say why in the boot report.
+
 Raw results and scripts: `/Volumes/Untitled/agent/claude/neutral-gate-20261219/`.
 
 ## Decision: Hable stays the reference; the gate measures exposure, not one curve
@@ -105,8 +126,7 @@ behind a lifted top:
 | Shadow exposure | shadow bins 2–4 (2.5–10 nits) | ±1/3 stop | BT.2390 ≤ 0.11; `vpp_qsv` ≥ 1.32 |
 | Black | shadow bin 1 (0–2.5 nits) | ±8 levels | a few code levels where toes and encoders differ (BT.2390 −5.1 on QSV); `vpp_qsv` −12.1 |
 | Highlights | peak bins | ±1/2 stop | shoulders differ by design (BT.2390 +0.34); catches peak-unit errors and a blown lower ramp. A clip to white in the top bins is under half a stop from either shoulder, so it is not caught |
-| Claim of the CPU curve | graphs whose terms name the CPU's Hable (CUDA, OpenCL) | each panel's mean Y/U/V within 2 levels | a graph that claims the identical picture must deliver it |
-| Metal | `VtToneMapMetal` | pooled Y/U/V of the three panels within 2 levels (binding; approximately the full-frame figure it was qualified on, which also counted the edge and boundary rows); every rule above logged, report-only | the contract Metal was qualified against on Apple hardware, which caught its 203-nit white and peak-unit errors. The per-panel rules were not measured on a Mac, and a false rejection there reroutes the sessions the macOS context exists for, so they bind only after an Apple measurement |
+| Claim of the CPU curve | graphs whose terms name the CPU's Hable (CUDA, OpenCL, Metal) | each panel's mean Y/U/V within 2 levels | a graph that claims the identical picture must deliver it |
 
 The midtone ramp is narrow (20–21 nits), so its panel mean is the
 measurement; its bins only add edge noise. The neutral clip is blind to
@@ -139,9 +159,9 @@ the gate too; it was not in the measured set.
 | Node | Before | After |
 |---|---|---|
 | lab3, lab4 (Iris Xe, QSV) | `vpp_qsv` (a stop dark) | `libplacebo_vaapi` → QSV: HDR BT.2390 at ~28 fps from 4K; SDR on the VA-API scale at ~44 fps |
-| media1 (Arc, QSV) | `vpp_qsv` | expected `libplacebo_vaapi` → QSV (unmeasured; if it fails there the boot report says why and the node uses the CPU chain) |
-| lab6 (AMD, VA-API) | `libplacebo_vaapi` | `libplacebo_vaapi` with the VA-API scale (HDR measured; SDR spelling unmeasured there, and the boot probe runs only HDR: deploy lab6 last and check one 8-bit and one 10-bit 4K SDR HEVC session against the old spelling, ask on E-176B05E734) |
-| Apple Silicon (Metal) | Metal, 2-level whole-frame neutral rule | unchanged binding rule; the per-panel and exposure verdict is logged report-only until measured on a Mac, then promoted (owner ask on E-176B05E734) |
+| media1 (Arc, QSV) | `vpp_qsv` | `libplacebo_vaapi` → QSV, confirmed by its boot report |
+| lab6 (AMD, VA-API) | `libplacebo_vaapi` | `libplacebo_vaapi` with the VA-API scale (HDR measured; SDR spelling unmeasured there, and the boot probe runs only HDR: check one 8-bit and one 10-bit 4K SDR HEVC session against the old spelling, ask on E-176B05E734) |
+| Apple Silicon (Metal) | Metal, 2-level whole-frame neutral rule | Metal, every rule of the gate (measured on an M5 Max) |
 | NVENC (CUDA), OpenCL nodes | broad motion check only | the full gate; **unqualified against it** (no fleet node to measure), and falls through if it fails |
 
 Dark `vpp_qsv` renditions already in the shared cache stay under the
@@ -157,7 +177,3 @@ with the cache.
 - The stored census key (`pipeprobe/report.rs` `CensusKey`) is FFmpeg
   version, encoder family and GPU, not the graph strings, so census results
   stored before this change describe the earlier spellings until re-run.
-- Deploy one Intel node first and read its boot report before the rest: the
-  near-black margin (BT.2390 −5.1 levels on lab3 against ±8) and the speed
-  margin of the 36-frame probe are the two places media1, unmeasured, could
-  differ.

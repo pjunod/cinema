@@ -414,7 +414,11 @@ pub fn hook_check(i: &InstallationV1, package: &str, version: &str, phase: &str)
     if j.phase != Phase::Installing || j.installation_id != i.installation_id {
         return Err(Error::new(
             ErrorCode::Busy,
-            "outside package transaction conflicts with active controller operation",
+            crate::transaction::recovery_message(
+                i,
+                &j,
+                "outside package transaction conflicts with active controller operation".into(),
+            ),
         ));
     }
     #[cfg(target_os = "linux")]

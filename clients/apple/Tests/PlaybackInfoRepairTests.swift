@@ -23,6 +23,24 @@ final class PlaybackInfoRepairTests: XCTestCase {
         XCTAssertNil(PlaybackStatsReadings.interruptionsText(accessLog: nil, player: nil))
     }
 
+    func testDolbyVisionAndHdr10PlusReadingsAreDrawnOnPicture() {
+        // Details once listed a row by "not in Overview" and hid these. Each
+        // reading reaches the Picture page for every kind the contract names.
+        for id in ["dv_metadata", "display_target", "hdr10plus_metadata"] {
+            let kinds = PlaybackSessionKind.allCases.filter { ApplePlaybackInfoField.named(id)?.applies(to: $0) == true }
+            XCTAssertFalse(kinds.isEmpty, id)
+            for kind in kinds {
+                let document = PlaybackInfoModel.build(PlaybackInfoSnapshot(
+                    kind: kind, title: "Title", state: .playing,
+                    method: MarqueePlaybackMethod.classify("Transcode"),
+                    readings: [id: PlaybackInfoReading(value: "reading")]))
+                XCTAssertTrue(document.pages.contains(.picture), "\(id) for \(kind)")
+                let rows = document.groups(.picture).flatMap(\.rows)
+                XCTAssertEqual(rows.first { $0.id == id }?.value, "reading", "\(id) for \(kind)")
+            }
+        }
+    }
+
     func testEncodeSpeedDrawsTheActiveEncodeReading() throws {
         func reading(_ fields: String) throws -> String? {
             let decoder = JSONDecoder()

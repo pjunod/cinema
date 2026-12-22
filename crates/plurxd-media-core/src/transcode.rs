@@ -873,6 +873,9 @@ pub struct TranscodeManager {
     decode_facts: Arc<crate::decode_facts::DecodeFactCache>,
     decode_probe_identity: crate::system_info::DecodeProbeBinding,
     candidate_production_proofs: Arc<crate::vodencode::CandidateProductionProofs>,
+    /// Whole-track packet censuses this process has already proved.
+    #[cfg(unix)]
+    pub(crate) proven_packets: crate::copy_analysis::packet_work::ProvenPackets,
     #[cfg(any(target_os = "linux", test))]
     processed_candidate_hints: manager_candidates::ProcessedCandidateHints,
     #[cfg(target_os = "linux")]
