@@ -7976,7 +7976,7 @@ final class PlayerController: ObservableObject {
                     // display mode too early and got nothing. While a newer
                     // open prepares its successor, this item no longer decides
                     // the mode.
-                    guard !self.isChangingStream || self.surface.attached == self.openGeneration
+                    guard !self.isChangingStream || !self.isSuperseded(self.surfaceAttachedGeneration)
                     else { break }
                     self.applyDisplayCriteria(for: item, generation: self.openGeneration)
                 case .newErrorLogEntry, .timeControl, .interruption, .routeLost, .status:
