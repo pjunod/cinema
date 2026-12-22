@@ -6,8 +6,9 @@
 // viewer can turn off.
 //
 // The rule is the native players' AutoDecodePressureWindow: two progressing,
-// well-supplied intervals in a row that each lost at least three frames.
-const FRAME_DROP_FINDING_RULE=Object.freeze({sampleMs:2000,minIntervalMs:1000,maxIntervalMs:5000,
+// well-supplied intervals in a row that each lost at least three frames. Samples
+// are kept at least `sampleMs` apart, which covers its one-second minimum.
+const FRAME_DROP_FINDING_RULE=Object.freeze({sampleMs:2000,maxIntervalMs:5000,
   minDrops:3,minSpanMs:4000,minRunwaySeconds:10,clearMs:30000,seekSlackMs:1000});
 /**
  * One observation of the attached stream.
@@ -41,7 +42,7 @@ function createFrameDropFinding(rule=FRAME_DROP_FINDING_RULE){
     if(elapsed<0||progress<0||drops<0||progress>elapsed*Math.max(1,o.rate||1)+rule.seekSlackMs){ previous=sample;restart();return shown; }
     if(elapsed<rule.sampleMs) return shown;
     previous=sample;
-    if(elapsed<rule.minIntervalMs||elapsed>rule.maxIntervalMs||progress<elapsed/2||drops<rule.minDrops){ restart();return shown; }
+    if(elapsed>rule.maxIntervalMs||progress<elapsed/2||drops<rule.minDrops){ restart();return shown; }
     if(!first) first=old;
     intervals++;
     if(intervals>=2&&sample.at-first.at>=rule.minSpanMs){ shown=true;calmMs=0; }
@@ -57,9 +58,12 @@ function frameDropFindingStream(v,p){
 }
 function sampleFrameDropFinding(v,p){
   try{
-    if(!v||!p||!p.mediaAttachment||!playbackOwnsAttachedMedia(p)) return;
+    if(!v||!p||PLAYER!==p) return;
+    // While another open or change is pending, this picture is not evidence;
+    // the pair is broken so that samples never join across the gap.
+    const owned=!!p.mediaAttachment&&playbackOwnsAttachedMedia(p);
     const quality=v.getVideoPlaybackQuality?.();
-    const playing=!v.paused&&!v.seeking&&!v.ended&&v.readyState>=3&&!document.hidden&&!p.waitAt;
+    const playing=owned&&!v.paused&&!v.seeking&&!v.ended&&v.readyState>=3&&!document.hidden&&!p.waitAt;
     const changing=!!p.controlSeek||!!p.preparedCommitting||!!(p.directedChange&&!p.directedChange.settled);
     FRAME_DROP_FINDING.observe({stream:frameDropFindingStream(v,p),now:performance.now(),
       position:v.currentTime*1000,rate:v.playbackRate,

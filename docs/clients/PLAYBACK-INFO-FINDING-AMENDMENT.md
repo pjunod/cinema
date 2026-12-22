@@ -66,6 +66,11 @@ what counts:
   pause or stream change was in progress. On the web the page must also be
   visible, because browsers drop frames in hidden tabs.
 
+**Limit on the web.** For a copied stream with a very high bitrate, the web
+player keeps less than 10 seconds buffered on purpose. In a simulated buffer,
+the sentence still appeared at 69 Mb/s and never did at 80 Mb/s. The rule
+prefers a missing sentence to a false one. Check it on a real title (§6).
+
 The sentence goes away after 30 seconds of normal playback without another
 qualifying pair of intervals, and at once when the player attaches to a new stream. Time spent
 paused, seeking or buffering does not count towards the 30 seconds. The 30
@@ -169,7 +174,8 @@ its effort lands.
 3. **On a real device per surface.** *Check:* a title that the device cannot
    play smoothly shows the sentence on Original, and a normal title played for
    30 minutes never does. The second check matters more: a false warning is
-   worse than a missing one.
+   worse than a missing one. On the web, also play a copied title of about
+   80 Mb/s or more, where the buffer limit in §2 applies.
 
 ## 7. Alternatives that were not chosen
 

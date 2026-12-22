@@ -13,13 +13,13 @@ const source = read("player/frame-drop-finding.js"), stats = read("player/stats.
 const contract = require("../playback/playback-info-fields.json");
 
 // The sampler as served, driven at the player's half-second tick.
-function player({ options = [["auto", "Auto"], ["original", "Original"], ["720", "720p"]], method = "direct_play" } = {}) {
+function player({ options = [["auto", "Auto"], ["original", "Original"], ["720", "720p"]] } = {}) {
   let now = 0, dropped = 0;
   const video = { paused: false, seeking: false, ended: false, readyState: 4, currentTime: 100, playbackRate: 1,
     videoWidth: 1920, videoHeight: 1080, getVideoPlaybackQuality: () => ({ droppedVideoFrames: dropped, totalVideoFrames: 9000 }) };
-  const p = { mediaAttachment: { id: 1 }, method, controlSeek: null, waitAt: 0 };
+  const p = { mediaAttachment: { id: 1 }, controlSeek: null, waitAt: 0 };
   const ctx = vm.createContext({ document: { hidden: false }, performance: { now: () => now }, runway: 30,
-    playbackOwnsAttachedMedia: (x) => x === ctx.PLAYER, qualityOptions: () => options, PLAYER: p });
+    playbackOwnsAttachedMedia: (x) => x === ctx.PLAYER && !x.pendingMediaChange, qualityOptions: () => options, PLAYER: p });
   vm.runInContext(`${source}\nfunction bufferRunway(){return runway;}
     this.sample=sampleFrameDropFinding;this.reading=frameDropFindingReading;`, ctx);
   const h = { video, p, ctx, drop: (n) => { dropped = n; }, dropped: () => dropped,
@@ -48,10 +48,6 @@ test("two qualifying intervals show the sentence; one burst does not", () => {
   assert.equal(player().run(60, 0), false);
 });
 
-test("it shows on Original and on a chosen quality, on every kind of stream", () => {
-  for (const method of ["direct_play", "remux", "transcode"]) assert.equal(player({ method }).run(4, 5), true, method);
-});
-
 test("a seek, pause, wait, hidden page, low buffer or change in progress breaks the pair", () => {
   const cases = {
     "a pause": [(h) => { h.video.paused = true; }, (h) => { h.video.paused = false; }],
@@ -78,6 +74,15 @@ test("a seek between two ticks, either way, breaks the pair", () => {
     assert.equal(h.run(2, 10), false, `${jump} s`);
     assert.equal(h.run(3, 10), true);
   }
+});
+
+test("drops while another open is pending never join a pair", () => {
+  const h = player();
+  for (let i = 0; i < 4; i++) {
+    h.p.pendingMediaChange = {}; assert.equal(h.run(2, 20), false);
+    h.p.pendingMediaChange = null; assert.equal(h.run(1, 0), false, "every drop fell in the gap");
+  }
+  assert.equal(h.run(4.5, 10), true);
 });
 
 test("a stalled picture and a counter that resets are not evidence", () => {

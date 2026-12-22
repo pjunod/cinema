@@ -1,0 +1,9 @@
+# An unsettled change reads as one in progress: it blocked the catalogue
+# refresh and the boundary resume, and it would mute the frame-drop finding.
+[[fixes]]
+id = "web.interrupted-quality-change-settles"
+commits = ["c7b67f16d16bbfad76d87ad12abbcb390bac4819"]
+source = "crates/plurxd/src/web/player/directed-change.js"
+source_anchor = "settleDirectedChange(p,change,\"superseded\"); return false;"
+test = "tests/playback/quality-cancellation.test.js"
+test_anchor = "a manual change interrupted by a pause or seek is over once its successor fails"
