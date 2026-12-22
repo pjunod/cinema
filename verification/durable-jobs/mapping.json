@@ -83,7 +83,7 @@
         "table": "proposal \u00a74.1 queue protocol trait",
         "scope": "item",
         "item": "trait BackgroundJobStore",
-        "item_sha256": "d96080335824491aa6498828d6319ebf2b887dc2f6b710663db26906769064be"
+        "item_sha256": "34f173478bf0107ef12f0c07fad1a49219227aa124568a8a4ad050c5e34c9572"
       },
       {
         "anchor": "pub struct JobToken {",
@@ -99,7 +99,7 @@
         "table": "proposal \u00a74.1 shared queue adapter",
         "scope": "item",
         "item": "impl<T: QueueSql> BackgroundJobStore for T",
-        "item_sha256": "da8b46de6b3afd7bbe67bf06f5355157e3328625fa9c02492d8a26b3246d6cad"
+        "item_sha256": "64c40412913651bc85ae1146ba8d2f33eabc63ee3059842c95bccb011b3212b8"
       },
       {
         "anchor": "            || self.now_ms.saturating_sub(self.dispatched_at_ms) >= CLAIM_RESOLUTION_WINDOW_MS",
@@ -587,7 +587,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/sqlite/mod.rs:1267",
         "scope": "item",
         "item": "const MIGRATIONS",
-        "item_sha256": "ee1f7ed52d9161bdd58c474d0fbaa6f406902c3b2914a0f67e978843489c8b16"
+        "item_sha256": "546bc4ee042f902db803db77a0807a3f0a5d375f29477d88e11bef47659a8764"
       },
       {
         "anchor": "async fn insert_item_fenced(",
@@ -899,7 +899,7 @@
         "anchor": "/// Exact shapes: original=0, producer-retarget=1, claim-continuity=2,",
         "scope": "item",
         "item": "fn version",
-        "item_sha256": "cf32063560fe6baab423a32ecd554feabc8de8a7afbbe9dca5779d4aff0d0d62"
+        "item_sha256": "4bc1021c19e062cf6c73e4294ca990cccd3a370b982cc41e21473a2c75304223"
       },
       {
         "table": "caption retarget queue effects remain kind-scoped outside selected library model",
@@ -1803,7 +1803,7 @@
         "table": "Family dispatch: enqueue uses the lifecycle envelope",
         "scope": "item",
         "item": "const ENQUEUE_SQL",
-        "item_sha256": "46685f927641d6932c704e13bd5b9ea261b5c870dad9bd12b35dee9ba07837f6"
+        "item_sha256": "1aee415583ead1922b817e27ab17384f5814b92be73b3b8d1fbd3b95a590d6bd"
       },
       {
         "anchor": "CREATE TRIGGER job_dispatch_background_job_enqueue_command\n",

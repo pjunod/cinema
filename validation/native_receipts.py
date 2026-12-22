@@ -161,7 +161,9 @@ BUILD_SPECS = {
     # native recipe changes.
     # The standalone default build chooses the daemon variant in the docker
     # and docker-up recipes; no native recipe changes.
-    'Makefile': '536ef5b0f3cd934c451f856c2b896d8c2896f61137eb0c596c2b20e215cc2632',
+    # Season air dates add their Node test to web-unit-check; no native recipe
+    # changes.
+    'Makefile': '5032803e290170222196a077ae18ed78dedbd78149039e1c5b1c1ad4a13e144a',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

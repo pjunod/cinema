@@ -298,7 +298,7 @@ jobs:
           cargo clippy --version
           node --version | grep -Fx 'v22.23.4'
       - name: Size Cargo parallelism from the container's limits
-        run: python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"
+        run: python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV"
       - name: Restore the effort Rust cache
         id: cargo-cache
         uses: ./.github/actions/cargo-cache
@@ -308,6 +308,9 @@ jobs:
         run: |
           make effort-rust-check
           make hiqlite-vendor-clippy
+      - name: Report the build's memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         uses: ./.github/actions/cargo-cache-finalize

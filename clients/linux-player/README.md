@@ -77,6 +77,17 @@ On an active Dolby Vision track, a Cinema renderer exposing `dv-brightness`
 also offers desktop-relative and absolute mapping. Automatic mapping uses
 the renderer configuration. These are local brightness choices.
 
+Choices are saved per viewer, file, edition and output chain: the display
+connectors, the audio sink, and the equipment connected behind them. The player
+identifies that equipment from the connector's EDID in `/sys/class/drm` (its
+vendor, product, serial and name, and the HDMI physical address, which an AV
+receiver sets for itself). A TV connected directly and the same TV behind a
+receiver therefore keep separate choices. A change of sound, display or
+equipment counts once it has lasted three seconds. When the equipment cannot be
+identified, playback carries on with the current choices, and changes apply to
+the session only. A receiver that passes the TV's EDID
+through unchanged cannot be told apart from the TV.
+
 A Dolby Vision Profile 7 or 8.1 title whose HDR10 base carries HDR10+ of its own
 also offers **HDR10+ (authored)**. The server reports this fact
 (`source.hdr10plus_authored`), and only after it has checked the file. The
