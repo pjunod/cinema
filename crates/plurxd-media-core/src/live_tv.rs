@@ -4096,8 +4096,7 @@ impl LiveTvManager {
     pub fn start_caption_probe(self: &Arc<Self>) {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
-            let system = Arc::clone(&manager.system);
-            match tokio::spawn(caption_probe::probe_available_graphs(system)).await {
+            match manager.probe_caption_graphs().await {
                 Ok(proofs) => {
                     tracing::info!(graphs = proofs.len(), "caption graph probe complete");
                     *manager
@@ -4108,6 +4107,23 @@ impl LiveTvManager {
                 Err(error) => tracing::warn!(%error, "caption graph probe unavailable"),
             }
         });
+    }
+
+    /// The probe writes only under this node's Live TV scratch root: the
+    /// system temporary directory is read-only under the shipped unit.
+    async fn probe_caption_graphs(&self) -> Result<Vec<caption_probe::CaptionProof>, String> {
+        let (directory, _scratch_claim) = self.create_probe_scratch("caption-probe").await?;
+        // Its own task, so an FFmpeg step that panics still leaves the
+        // directory to be removed here.
+        let system = Arc::clone(&self.system);
+        let scratch = directory.clone();
+        let probed =
+            tokio::spawn(
+                async move { caption_probe::probe_available_graphs(system, &scratch).await },
+            )
+            .await;
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+        probed.map_err(|error| error.to_string())?
     }
 
     /// Make a guide loaded from disk visible to everything that reads the
@@ -4481,6 +4497,25 @@ impl LiveTvManager {
         result
     }
 
+    /// A probe's own directory under the Live TV scratch root, with the claim
+    /// that keeps the orphan sweep off it. The caller removes the directory.
+    async fn create_probe_scratch(
+        &self,
+        probe: &str,
+    ) -> Result<(PathBuf, ScratchClaim<'_>), String> {
+        let directory = self
+            .scratch_root
+            .join(format!("live-tv-{probe}-{}", uuid::Uuid::new_v4()));
+        // Serialize the first directory publication against the orphan scan.
+        // Once created, the retained claim is enough to protect this probe.
+        let _scratch_creation = self.scratch_sweep_gate.lock().await;
+        let claim = self.claim_scratch(directory.clone());
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .map_err(|error| format!("cannot create live-TV probe scratch: {error}"))?;
+        Ok((directory, claim))
+    }
+
     async fn run_graph_probe(&self, height: u16, encoder: Encoder) -> (bool, String) {
         if self.system.ffmpeg.trim().is_empty() {
             return (
@@ -4488,20 +4523,10 @@ impl LiveTvManager {
                 "FFmpeg is not configured on the session server".to_owned(),
             );
         }
-        let probe_dir = self
-            .scratch_root
-            .join(format!("live-tv-readiness-{}", uuid::Uuid::new_v4()));
-        // Serialize the first directory publication against the orphan scan.
-        // Once created, the retained claim is enough to protect this probe.
-        let scratch_creation = self.scratch_sweep_gate.lock().await;
-        let _scratch_claim = self.claim_scratch(probe_dir.clone());
-        if let Err(error) = tokio::fs::create_dir_all(&probe_dir).await {
-            return (
-                false,
-                format!("cannot create live-TV probe scratch: {error}"),
-            );
-        }
-        drop(scratch_creation);
+        let (probe_dir, _scratch_claim) = match self.create_probe_scratch("readiness").await {
+            Ok(scratch) => scratch,
+            Err(error) => return (false, error),
+        };
         let result = run_graph_probe(encoder, &self.system, height, &probe_dir).await;
         let _ = tokio::fs::remove_dir_all(&probe_dir).await;
         match result {

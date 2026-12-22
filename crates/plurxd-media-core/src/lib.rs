@@ -119,7 +119,7 @@ mod test_files;
 #[cfg(test)]
 pub(crate) use test_files::test_temp_path;
 #[cfg(all(test, unix))]
-pub(crate) use test_files::write_test_executable;
+pub(crate) use test_files::{without_system_temp, write_test_executable};
 
 #[cfg(test)]
 #[path = "../../plurx-core/tests/support/queue_jobs_fixture.rs"]

@@ -8710,3 +8710,56 @@ async fn a_lagging_view_does_not_close_a_held_transport() {
     dvr.abort();
     let _ = dvr.await;
 }
+
+/// The shipped unit makes the system temporary directory read-only. The boot
+/// caption probe used it, so on every such install its task panicked and no
+/// Live TV session advertised closed captions. It now proves its graphs under
+/// the Live TV scratch root, whatever that path contains (macOS keeps the data
+/// directory under `Application Support`), and leaves nothing there.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_caption_probe_proves_its_graphs_without_a_system_temp_directory() {
+    plurx_core::testfixtures::require_ffmpeg();
+    let Some(root) = crate::without_system_temp(
+        "live_tv::tests::the_caption_probe_proves_its_graphs_without_a_system_temp_directory",
+    ) else {
+        return;
+    };
+    let data = root.join("Application Support, [it's] a:b");
+    let system = SystemInfo {
+        ffmpeg: plurx_core::testfixtures::ffmpeg(),
+        ffprobe: plurx_core::testfixtures::ffprobe(),
+        ..SystemInfo::default()
+    };
+    let manager = test_manager_with_system(&data, system);
+    let proofs = manager
+        .probe_caption_graphs()
+        .await
+        .expect("caption graph probe");
+    // Field and frame deinterlacing at 720 and 1080 lines, and the 720p graph
+    // without a deinterlacer, in each of the two packagings.
+    assert_eq!(proofs.len(), 10, "{proofs:?}");
+    assert_eq!(
+        std::fs::read_dir(&manager.scratch_root)
+            .expect("live TV scratch root")
+            .count(),
+        0,
+        "the probe leaves no scratch behind"
+    );
+}
+
+/// Scratch the probe cannot create is an error its caller logs, not a panic.
+#[tokio::test]
+async fn the_caption_probe_reports_scratch_it_cannot_create() {
+    let root = crate::test_tempdir().expect("temp root");
+    let manager = test_manager(root.path());
+    std::fs::write(&manager.scratch_root, b"not a directory").expect("blocked scratch root");
+    let error = manager
+        .probe_caption_graphs()
+        .await
+        .expect_err("a file cannot hold probe scratch");
+    assert!(
+        error.starts_with("cannot create live-TV probe scratch: "),
+        "{error}"
+    );
+}

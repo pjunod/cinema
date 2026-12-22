@@ -279,26 +279,42 @@ async fn media_command(command: &mut tokio::process::Command) -> std::process::O
     output
 }
 
-/// A path the `movie` source can take unescaped. Test directories are
-/// canonical temporary paths; anything else is copied into one first.
-fn movie_safe(path: &Path) -> &str {
-    let text = path.to_str().expect("UTF-8 media path");
-    assert!(
-        !text.contains(['\'', '\\', ':', ',', ';', '[', ']', ' ']),
-        "{text} needs filtergraph escaping"
+/// The lavfi input that reads `media`'s pictures and exported `cc_data`.
+///
+/// The data directory is the operator's choice (macOS puts it under
+/// `Application Support`), so its path is escaped for both parsers it passes:
+/// the filter's option list, then the filtergraph.
+fn caption_movie_source(media: &Path) -> String {
+    fn escape(text: &str, special: &[char]) -> String {
+        let mut escaped = String::with_capacity(text.len());
+        for character in text.chars() {
+            if special.contains(&character) {
+                escaped.push('\\');
+            }
+            escaped.push(character);
+        }
+        escaped
+    }
+    let option = escape(
+        media.to_str().expect("UTF-8 media path"),
+        &['\\', '\'', ':'],
     );
-    text
+    let filename = escape(&option, &['\\', '\'', '[', ']', ',', ';']);
+    format!("movie=filename={filename}[out0+subcc]")
 }
 
 /// The captioned interlaced fixture, as an ATSC 1.0 transport stream: 1080i
 /// MPEG-2 with B-frames and AC-3.
-async fn captioned_fixture(system: &SystemInfo, directory: &Path) -> PathBuf {
+async fn captioned_fixture(system: &SystemInfo, directory: &Path) -> Result<PathBuf, String> {
     captioned_fixture_with_scan(system, directory, true).await
 }
 
 /// A 720p ATSC source takes a different graph: it has no deinterlacer. Its
 /// caption proof cannot be borrowed from the 1080i fixture.
-async fn captioned_progressive_fixture(system: &SystemInfo, directory: &Path) -> PathBuf {
+async fn captioned_progressive_fixture(
+    system: &SystemInfo,
+    directory: &Path,
+) -> Result<PathBuf, String> {
     captioned_fixture_with_scan(system, directory, false).await
 }
 
@@ -306,7 +322,7 @@ async fn captioned_fixture_with_scan(
     system: &SystemInfo,
     directory: &Path,
     interlaced: bool,
-) -> PathBuf {
+) -> Result<PathBuf, String> {
     let suffix = if interlaced { "1080i" } else { "720p" };
     let mux_rate = if interlaced {
         "30000/1001"
@@ -364,7 +380,7 @@ async fn captioned_fixture_with_scan(
     let elementary_path = directory.join(format!("captioned-{suffix}.m2v"));
     tokio::fs::write(&elementary_path, inject_a53(&elementary))
         .await
-        .expect("captioned elementary stream");
+        .map_err(|error| format!("cannot write the captioned fixture: {error}"))?;
     let fixture = directory.join(format!("captioned-{suffix}-608-708.ts"));
     let mut mux = tokio::process::Command::new(&system.ffmpeg);
     mux.args([
@@ -411,7 +427,7 @@ async fn captioned_fixture_with_scan(
             .await
             .expect("copying the caption fixture out");
     }
-    fixture
+    Ok(fixture)
 }
 
 /// Every `cc_data` payload FFmpeg exports from `media`, in presentation
@@ -424,7 +440,7 @@ async fn caption_packets(system: &SystemInfo, media: &Path) -> Vec<(f64, Vec<u8>
         "-f",
         "lavfi",
         "-i",
-        &format!("movie={}[out0+subcc]", movie_safe(media)),
+        &caption_movie_source(media),
         "-select_streams",
         "1",
         "-show_packets",
@@ -693,6 +709,9 @@ struct GraphRun {
 /// `source`, build the production command for it, feed `source` on stdin as
 /// the tuner would, and decode the captions in the segments it publishes.
 ///
+/// Everything it writes goes to a directory of its own under `scratch`,
+/// removed when it returns.
+///
 /// `a53cc_override` rewrites the value after `-a53cc` and nothing else; it
 /// exists for the VideoToolbox re-proof run and is `None` everywhere else.
 ///
@@ -704,9 +723,11 @@ async fn run_live_graph(
     source: &Path,
     case: GraphCase,
     a53cc_override: Option<&str>,
+    scratch: &Path,
 ) -> Result<GraphRun, String> {
     let bytes = tokio::fs::read(source).await.expect("source bytes");
-    let root = tempfile::tempdir().expect("graph root");
+    let root = tempfile::tempdir_in(scratch)
+        .map_err(|error| format!("cannot create graph scratch: {error}"))?;
     let facts = caption_source_facts(
         system,
         root.path(),
@@ -878,10 +899,14 @@ pub(super) struct CaptionProof {
     pub(super) services: Vec<&'static str>,
 }
 
-pub(super) async fn probe_available_graphs(system: Arc<SystemInfo>) -> Vec<CaptionProof> {
-    let root = tempfile::tempdir().expect("caption probe root");
-    let interlaced = captioned_fixture(&system, root.path()).await;
-    let progressive = captioned_progressive_fixture(&system, root.path()).await;
+/// Prove every graph this node's encoders can run. `scratch` is the caller's
+/// directory for this probe; the caller removes it.
+pub(super) async fn probe_available_graphs(
+    system: Arc<SystemInfo>,
+    scratch: &Path,
+) -> Result<Vec<CaptionProof>, String> {
+    let interlaced = captioned_fixture(&system, scratch).await?;
+    let progressive = captioned_progressive_fixture(&system, scratch).await?;
     let (cc1_truth, service1_truth) = fixture_truth();
     let (progressive_cc1_truth, progressive_service1_truth) =
         fixture_truth_at(PROGRESSIVE_FIXTURE_FRAME_SECONDS);
@@ -919,11 +944,11 @@ pub(super) async fn probe_available_graphs(system: Arc<SystemInfo>) -> Vec<Capti
                     };
                     let system = Arc::clone(&system);
                     let fixture = fixture.to_path_buf();
-                    let result =
-                        tokio::spawn(
-                            async move { run_live_graph(&system, &fixture, case, None).await },
-                        )
-                        .await;
+                    let scratch = scratch.to_path_buf();
+                    let result = tokio::spawn(async move {
+                        run_live_graph(&system, &fixture, case, None, &scratch).await
+                    })
+                    .await;
                     let run = match result {
                         Ok(Ok(run)) => run,
                         Ok(Err(cause)) => {
@@ -978,7 +1003,7 @@ pub(super) async fn probe_available_graphs(system: Arc<SystemInfo>) -> Vec<Capti
             }
         }
     }
-    proofs
+    Ok(proofs)
 }
 
 #[cfg(test)]
@@ -1153,7 +1178,9 @@ async fn the_caption_fixture_carries_608_and_708() {
     plurx_core::testfixtures::require_ffmpeg();
     let system = test_system();
     let root = crate::test_tempdir().expect("fixture root");
-    let fixture = captioned_fixture(&system, root.path()).await;
+    let fixture = captioned_fixture(&system, root.path())
+        .await
+        .expect("caption fixture");
     let track = caption_track(&system, &fixture).await;
     let (cc1_truth, service1_truth) = fixture_truth();
     assert_eq!(track.frames_with_cc, FIXTURE_FRAMES);
@@ -1264,7 +1291,9 @@ async fn the_software_live_graph_carries_608_and_708_through_both_deinterlace_mo
     plurx_core::testfixtures::require_ffmpeg();
     let system = test_system();
     let root = crate::test_tempdir().expect("fixture root");
-    let fixture = captioned_fixture(&system, root.path()).await;
+    let fixture = captioned_fixture(&system, root.path())
+        .await
+        .expect("caption fixture");
     for (deinterlace, packaging) in [
         (LiveDeinterlaceOutput::Field, LivePackaging::Mpegts),
         (LiveDeinterlaceOutput::Frame, LivePackaging::Fmp4),
@@ -1275,7 +1304,7 @@ async fn the_software_live_graph_carries_608_and_708_through_both_deinterlace_mo
             deinterlace,
             max_height: 720,
         };
-        let run = run_live_graph(&system, &fixture, case, None)
+        let run = run_live_graph(&system, &fixture, case, None, root.path())
             .await
             .expect("caption graph source probe");
         assert!(run.status.success(), "{}", run.argv.join(" "));
@@ -1297,7 +1326,9 @@ async fn the_progressive_live_graph_proves_and_advertises_608_and_708() {
     plurx_core::testfixtures::require_ffmpeg();
     let system = test_system();
     let root = crate::test_tempdir().expect("fixture root");
-    let fixture = captioned_progressive_fixture(&system, root.path()).await;
+    let fixture = captioned_progressive_fixture(&system, root.path())
+        .await
+        .expect("caption fixture");
     let (cc1_truth, service1_truth) = fixture_truth_at(PROGRESSIVE_FIXTURE_FRAME_SECONDS);
     let source_track = caption_track(&system, &fixture).await;
     assert_eq!(source_track.frames_with_cc, FIXTURE_FRAMES);
@@ -1315,7 +1346,7 @@ async fn the_progressive_live_graph_proves_and_advertises_608_and_708() {
         deinterlace: LiveDeinterlaceOutput::Field,
         max_height: 720,
     };
-    let run = run_live_graph(&system, &fixture, case, None)
+    let run = run_live_graph(&system, &fixture, case, None, root.path())
         .await
         .expect("caption graph source probe");
     assert!(run.status.success(), "{}", run.argv.join(" "));
@@ -1393,7 +1424,9 @@ async fn a_copied_h264_route_carries_608_and_708() {
     plurx_core::testfixtures::require_ffmpeg();
     let system = test_system();
     let root = crate::test_tempdir().expect("fixture root");
-    let fixture = captioned_fixture(&system, root.path()).await;
+    let fixture = captioned_fixture(&system, root.path())
+        .await
+        .expect("caption fixture");
     let source = h264_captioned_source(&system, &fixture, root.path()).await;
     let (cc1_truth, service1_truth) = fixture_truth();
     let precondition = caption_track(&system, &source).await;
@@ -1411,7 +1444,7 @@ async fn a_copied_h264_route_carries_608_and_708() {
         deinterlace: LiveDeinterlaceOutput::Field,
         max_height: 1080,
     };
-    let run = run_live_graph(&system, &source, case, None)
+    let run = run_live_graph(&system, &source, case, None, root.path())
         .await
         .expect("caption graph source probe");
     assert!(run.status.success(), "{}", run.argv.join(" "));
@@ -1503,7 +1536,9 @@ async fn live_caption_audit_on_this_node() {
         std::env::var("PLURX_CAPTION_AUDIT_ENCODERS").unwrap_or_else(|_| "software".into());
     let a53cc = std::env::var("PLURX_CAPTION_AUDIT_A53CC").ok();
     let root = crate::test_tempdir().expect("fixture root");
-    let fixture = captioned_fixture(&system, root.path()).await;
+    let fixture = captioned_fixture(&system, root.path())
+        .await
+        .expect("caption fixture");
     let mut failures = Vec::new();
     for name in routes
         .split(',')
@@ -1546,7 +1581,7 @@ async fn live_caption_audit_on_this_node() {
                     deinterlace,
                     max_height: if encoder.is_some() { 720 } else { 1080 },
                 };
-                let run = run_live_graph(&system, &source, case, override_value)
+                let run = run_live_graph(&system, &source, case, override_value, root.path())
                     .await
                     .expect("caption graph source probe");
                 let label = match override_value {
