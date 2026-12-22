@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 from pathlib import Path
 import subprocess
@@ -154,7 +155,7 @@ ANDROID_JVM_PATHS = (
 # the `web.experience` point's compiled surface, minus prose.
 WEB_LAYOUT_PATHS = (
     "brand/tokens.css",
-    "crates/plurxd/src/http/web.rs",
+    "crates/plurxd-http/src/http/web.rs",
     "crates/plurxd/src/web/**",
     "scripts/contrast-*",
     "scripts/control-reporter-browser-check",
@@ -185,9 +186,10 @@ WEB_LAYOUT_PATHS = (
 )
 
 # The cargo gate cannot be affected by native-client sources: a Kotlin or
-# Swift diff compiles nothing under crates/. Everything else — scripts,
-# deploy, validation, vendor — keeps the Rust lane, because those trees feed
-# build, packaging, or selection behavior the workspace suite pins.
+# Swift diff compiles nothing under crates/. Validation and vendor keep the
+# Rust lane, because they feed build or selection behavior the workspace suite
+# pins. Helper scripts, deploy files and their Python operations tests do not
+# (HELPER_TREES below), except the few the cargo jobs read or run.
 #
 # Agent tooling is the other exemption: these files are read by people and
 # agents, or by the paperwork job, and nothing under crates/, vendor/ or the
@@ -208,6 +210,38 @@ RUST_EXEMPT_PATHS = (
     "scripts/ci-failures.fleet.example.json",
     # Lowering a doc's size ceiling is a docs change; it must not cost a cargo run.
     "tests/operations/doc-size-allowlist.txt",
+)
+
+# Helper trees: operator and CI scripts, deploy files and the Python operations
+# tests that pin them. Cargo compiles none of them; the Rust unit selector
+# already treats them as exempt (validation/rust-unit-inputs.toml). Three kinds
+# of file inside them still reach the Rust jobs and keep the lane, all taken
+# from the unit selector so the two cannot drift:
+#
+# * files Rust code reads: validation.rust_units.literal_references, which
+#   resolves `include_str!`, `concat!(env!("CARGO_MANIFEST_DIR"), ..)` and
+#   run-time joins, plus the declared `dynamic` reads;
+# * the unit selector's `harness`: the cargo cache action's scripts and the
+#   rest of what builds and runs the tests;
+# * RUST_GATE_ONLY_TOOLING below: scripts only the Clippy gate runs.
+#   tests/validation/test_runner.py walks the rust-gated jobs and fails when
+#   they name a helper file none of these cover.
+#
+# A helper path that no longer exists at HEAD (deleted, or the old side of a
+# rename) is never exempt: Rust may still name it. Any doubt fails open.
+HELPER_TREES = (
+    "scripts/**",
+    "deploy/**",
+    "tests/operations/**",
+)
+
+RUST_GATE_ONLY_TOOLING = (
+    # `make standalone-graph-check`, a prerequisite of fast-rust-gate.
+    "scripts/check-standalone-graph",
+    # Wraps cargo in unit-core and cluster-wal-check (`override CARGO := ...`).
+    "scripts/require-test-count",
+    # The gate refuses an image this script says was built from another recipe.
+    "scripts/rust-gate-image",
 )
 
 # Device tests prove Android UI, focus, and packaging behavior. Server-only
@@ -240,6 +274,7 @@ RELEASE_BUILD_PATHS = (
     "**/build.rs",
     # build.rs includes these with #[path]; `**/build.rs` alone misses them.
     "crates/plurxd/build_support/**",
+    "crates/plurxd-version/build_support/**",
     "Dockerfile",
     "Dockerfile.media-runtime",
     "scripts/media-runtime",
@@ -253,6 +288,10 @@ RELEASE_BUILD_PATHS = (
     "vendor/bitvec_helpers/**",
     "crates/plurx-core/tests/fixtures/dv-synthetic/**",
     "rust-toolchain.toml",
+    # package-smoke resolves its toolchain build context with this script
+    # and refuses an image the script says was built from another recipe.
+    "scripts/rust-toolchain-image",
+    ".forgejo/workflows/rust-toolchain-image.yml",
     # Copied into the runtime-assets stage that package-smoke builds.
     "scripts/build-static-ffprobe",
     "scripts/ci-buildkit-prune",
@@ -309,6 +348,41 @@ def is_docs_only(paths: tuple[str, ...]) -> bool:
     )
 
 
+@functools.cache
+def rust_inputs(repo_root: Path = REPO_ROOT) -> tuple[frozenset[str], tuple[str, ...]] | None:
+    """(files Rust reads, cargo tooling globs) at HEAD, or None when unsure."""
+
+    try:
+        from validation import rust_units
+
+        tree = rust_units.Tree("HEAD", repo_root)
+        config = rust_units.Config.load(tree.text(str(rust_units.CONFIG)))
+        read: set[str] = set()
+        for crate in rust_units.workspace(tree).values():
+            read |= rust_units.literal_references(tree, crate)
+        for site in config.dynamic:
+            read.update(site["reads"])
+        return frozenset(read), tuple(config.harness) + RUST_GATE_ONLY_TOOLING
+    except Exception as error:  # noqa: BLE001 - any doubt keeps the lane
+        print(
+            f"ci_scope: cannot read the Rust inputs ({error}); helper-tree paths keep the Rust lane",
+            file=sys.stderr,
+        )
+        return None
+
+
+def _helper_path_skips_rust(path: str, repo_root: Path = REPO_ROOT) -> bool:
+    if not matches(path, HELPER_TREES) or not (repo_root / path).is_file():
+        return False
+    inputs = rust_inputs(repo_root)
+    if inputs is None:
+        return False
+    read, tooling = inputs
+    if matches(path, tooling) or matches(path, tuple(read)):
+        return False
+    return not any(path.startswith(item.rstrip("/") + "/") for item in read)
+
+
 def needs_rust_gate(paths: tuple[str, ...]) -> bool:
     """Fail open unless every changed path provably skips the cargo suite."""
 
@@ -316,6 +390,7 @@ def needs_rust_gate(paths: tuple[str, ...]) -> bool:
         return True
     return not all(
         matches(path, RUST_EXEMPT_PATHS)
+        or _helper_path_skips_rust(path)
         or (
             matches(path, DOCS_ONLY_PATHS)
             and not matches(path, SHIPPED_SOURCE_PATHS)

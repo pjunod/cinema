@@ -291,7 +291,7 @@ tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 ```
 
 One consumer:
-[crates/plurxd/src/library_search/semantic.rs](../../crates/plurxd/src/library_search/semantic.rs),
+[crates/plurxd-app/src/library_search/semantic.rs](../../crates/plurxd-app/src/library_search/semantic.rs),
 423 lines. Subtree: 13 `gemm*` crates, `pulp`, `rayon`/`rayon-core`, `half`,
 `safetensors`, `onig` + `onig_sys` (a C build in `cargo check` too),
 `esaxx-rs`, `spm_precompiled`, `fancy-regex 0.18`. Nothing in the workspace
@@ -687,7 +687,7 @@ internal `par_iter` runs on this pool and the global pool is never built.
 `rayon` becomes a direct dependency of `plurxd`, gated by the same feature.
 
 **As built (2026-09-26, [#558](http://forge.lan:3000/noirr/plurx/pulls/558)).** `on_embed_pool` in
-[semantic.rs](../../crates/plurxd/src/library_search/semantic.rs) wraps the
+[semantic.rs](../../crates/plurxd-app/src/library_search/semantic.rs) wraps the
 whole of `Encoder::embed` (tokenize and forward). Two things were checked in
 candle 0.11.0's source first. Its CPU matmul passes gemm
 `Parallelism::Rayon(get_num_threads())`, and gemm-common runs those tasks as
@@ -950,7 +950,7 @@ that proves it still handshakes.
 
 §3.7(a)'s benchmark only. No manifest change yet.
 
-Acceptance: `cargo test -p plurxd library_search::semantic::tokenizer_backends_agree
+Acceptance: `cargo test -p plurxd-app --lib library_search::semantic::tests::tokenizer_backends_agree
 -- --ignored` compares `onig` and `fancy-regex` token ids over the fixture
 corpus and prints the corpus size; the PR body records pass or the first
 divergence. On divergence, M5 drops (a) and says so.

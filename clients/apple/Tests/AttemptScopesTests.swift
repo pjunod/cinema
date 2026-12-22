@@ -90,6 +90,11 @@ final class AttemptScopesTests: XCTestCase {
         .stallRecovery: [.open, .viewerAction],
         // `openGeneration == generation`, `viewerActionEpoch == actionEpoch`
         .itemFailureLadder: [.open, .viewerAction],
+        // Startup and display retry work belongs to the captured open and viewer action.
+        .startupSurfaceFrame: [.open, .viewerAction],
+        .displaySwitchObservation: [.open, .viewerAction],
+        .displaySwitchRetry: [.open, .viewerAction],
+        .displaySwitchFallback: [.open, .viewerAction],
         // The exact pre/post-acknowledgement continuations each keep the
         // conjunction of the handler they continue; none is widened.
         .blackFrameDecoderAcknowledgement: [.lifecycle, .viewerAction],
@@ -138,6 +143,9 @@ final class AttemptScopesTests: XCTestCase {
         .progressiveAssetAfterSubtitleRemoval: [.viewerAction],
         .translatedCaptionDecision: [.viewerAction],
         .translatedCaptionFailure: [.viewerAction],
+        .directAudioDecision: [.open, .viewerAction],
+        .directAudioRefusal: [.viewerAction],
+        .directAudioCreate: [.viewerAction],
     ]
 
     func testEachMigratedFenceComparesExactlyTheFieldsItsConjunctionDid() {
@@ -219,6 +227,10 @@ final class AttemptScopesTests: XCTestCase {
             .blackFrameDecodeFailure: .lifecycle,
             .stallRecovery: .open,
             .itemFailureLadder: .open,
+            .startupSurfaceFrame: .open,
+            .displaySwitchObservation: .open,
+            .displaySwitchRetry: .open,
+            .displaySwitchFallback: .open,
             .blackFrameDecoderAcknowledgement: .lifecycle,
             .itemDecoderAcknowledgement: .open,
             .stallCandidateAcknowledgement: .open,
@@ -250,6 +262,9 @@ final class AttemptScopesTests: XCTestCase {
             .progressiveAssetAfterSubtitleRemoval: .viewerAction,
             .translatedCaptionDecision: .viewerAction,
             .translatedCaptionFailure: .viewerAction,
+            .directAudioDecision: .open,
+            .directAudioRefusal: .viewerAction,
+            .directAudioCreate: .viewerAction,
         ]
         for fence in AttemptFence.allCases {
             // The intent fences are intentionally scoped to the seek and

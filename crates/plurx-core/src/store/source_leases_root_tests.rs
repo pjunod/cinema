@@ -522,6 +522,101 @@ async fn foreground_startup_reprojects_after_nested_root_is_added() {
     );
 }
 
+#[tokio::test]
+async fn playback_startup_blocks_title_scan_and_fragment_index_on_the_storage_domain() {
+    use super::super::background_jobs_resources::{
+        register_foreground, ForegroundSourceOwner, ForegroundSourcePolicy,
+    };
+
+    let store = roots_store(
+        &["/movies", "/analysis"],
+        &[(1, "/movies/playback.mkv"), (2, "/analysis/background.mkv")],
+    )
+    .await;
+    map_domain(&store, "/movies", "shared-disk").await;
+    map_domain(&store, "/analysis", "shared-disk").await;
+    let scanner_digest = "a".repeat(64);
+    sql(
+        &store,
+        &format!(
+            "INSERT INTO dv_title_jobs_demand(revision,file_id,scanner_digest) VALUES(1,2,'{scanner_digest}')"
+        ),
+    )
+    .await;
+    let mut title_scan = job(0, false, 2, 1_000);
+    title_scan.payload = JobPayload::DvTitleScan {
+        file_id: 2,
+        source_size: 100,
+        source_mtime: 1,
+        probe_revision: 1,
+        scanner_digest,
+    };
+    title_scan.dedupe_key = "dv-title:startup-source-test".into();
+    title_scan.request.scope = "dv-title".into();
+    title_scan.request.consumer_kind = "dv_title_scan".into();
+    title_scan.request.consumer_ref = "2".into();
+    let title_scan_id = title_scan.id.clone();
+    let outcome = store
+        .enqueue_job(title_scan)
+        .await
+        .expect("enqueue title scan");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    let fragment_index_id = enqueue_file(&store, 1, 2, false, 1_000).await;
+    let owner = ForegroundSourceOwner {
+        owner_id: uuid::Uuid::new_v4().to_string(),
+        lifetime_id: "startup-playback".into(),
+        session_incarnation: uuid::Uuid::new_v4().to_string(),
+        producer_attempt: "producer-1".into(),
+        node_id: "node-a".into(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        file_id: 1,
+        source_size: 100,
+        source_mtime: 1,
+        source_generation: "source:1".into(),
+        policy: ForegroundSourcePolicy::Rolling,
+    };
+    register_foreground(&store, owner, 1_000, 2_000)
+        .await
+        .expect("register playback")
+        .expect("foreground lease");
+
+    let jobs = [
+        (title_scan_id, JobKind::DvTitleScan),
+        (fragment_index_id, JobKind::FragmentIndexBuild),
+    ];
+    for (id, kind) in &jobs {
+        let mut active = claim_on(id, 0, "node-b", 1_001);
+        active.kind = *kind;
+        let verdict = store
+            .explain_job_claim(active.clone())
+            .await
+            .expect("explain claim")
+            .expect("job exists");
+        assert_eq!(
+            verdict.block,
+            Some(ClaimBlock::ForegroundWindow),
+            "{kind:?}"
+        );
+        assert!(
+            claimed(&store, active).await.is_none(),
+            "{kind:?} must yield to startup on another root and node sharing the disk"
+        );
+    }
+
+    for (id, kind) in jobs {
+        // An expired, non-quiescent lease still protects the disk for 60 s.
+        let mut expired = claim_on(&id, 0, "node-b", 62_001);
+        expired.kind = kind;
+        assert!(
+            claimed(&store, expired).await.is_some(),
+            "{kind:?} must be eligible after the startup lease and its grace period"
+        );
+    }
+}
+
 /// The raw v1 resume command is subject to the same root maintenance cap as
 /// the new Rust API. A paused live job may use the third, live-only slot.
 #[tokio::test]
@@ -988,6 +1083,139 @@ async fn source_resource_point_lookups_do_not_scan_owner_catalogs() {
             "{name} lookup does not search by owner key:\n{plan}\nAll plans:\n{all_plans}"
         );
     }
+}
+
+/// Background-job writes correlate the required-resources view on an outer
+/// `job.id`. SQLite pushes only a subquery-constant term into a compound
+/// view, so a compound view is rebuilt for every job on each such write.
+/// The plan of every correlated shape, and of the batch lease renewal, must
+/// search the one job instead.
+#[tokio::test]
+async fn correlated_job_resource_checks_search_one_job() {
+    let store = roots_store(&["/media"], &[(1, "/media/movie.mkv")]).await;
+    let renew = super::super::background_jobs::RENEW_SQL;
+    let plans = store
+        .with_read(move |connection| {
+            let queries = [
+                ("single-row update", "EXPLAIN QUERY PLAN UPDATE background_jobs AS job SET priority=priority WHERE job.id=json_extract(?1,'$.job_id') AND NOT EXISTS(SELECT 1 FROM background_job_required_resources required WHERE required.job_id=job.id AND NOT EXISTS(SELECT 1 FROM background_job_reservations held WHERE held.job_id=job.id AND held.resource_key=required.resource_key))".to_owned()),
+                ("batch", "EXPLAIN QUERY PLAN SELECT job.id FROM json_each(?1,'$.tokens') token JOIN background_jobs job ON job.id=json_extract(token.value,'$.job_id') WHERE NOT EXISTS(SELECT 1 FROM background_job_required_resources required WHERE required.job_id=job.id)".to_owned()),
+                ("in", "EXPLAIN QUERY PLAN SELECT job.id FROM background_jobs job WHERE job.id IN (SELECT value FROM json_each(?1)) AND EXISTS(SELECT 1 FROM background_job_required_resources required WHERE required.job_id=job.id)".to_owned()),
+                ("join", "EXPLAIN QUERY PLAN SELECT required.resource_key FROM json_each(?1) token JOIN background_jobs job ON job.id=token.value JOIN background_job_required_resources required ON required.job_id=job.id".to_owned()),
+                ("renew", format!("EXPLAIN QUERY PLAN {renew}")),
+            ];
+            let mut plans = Vec::new();
+            for (name, query) in queries {
+                let mut statement = connection.prepare(&query)?;
+                let details = statement
+                    .query_map([rusqlite::types::Null], |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                plans.push((name, details.join("\n")));
+            }
+            Ok(plans)
+        })
+        .await
+        .expect("explain correlated job resource checks");
+
+    for (name, plan) in &plans {
+        for forbidden in [
+            "SCAN job",
+            "SCAN background_jobs",
+            // A job reaches its file and item by primary key, never by a
+            // scan of the catalogue.
+            "SCAN file",
+            "SCAN source_file",
+            "SCAN item",
+            "CO-ROUTINE background_job_required_resources",
+            "MATERIALIZE background_job_required_resources",
+        ] {
+            assert!(
+                !plan.contains(forbidden),
+                "{name} check rebuilds job resources (`{forbidden}`):\n{plan}"
+            );
+        }
+    }
+}
+
+/// The per-job view returns exactly the rows of the view it replaces, on a
+/// fixture that reaches every arm: file and library jobs, rooted and
+/// unrooted libraries, a storage domain, providers, excluded kinds and a
+/// subtitle model job without a target (a NULL key nothing can satisfy).
+#[test]
+fn per_job_resources_match_their_predecessor() {
+    // The predecessor stays at v152 as later migrations are appended.
+    let conn = SqliteStore::open_migrated_through(
+        super::super::sqlite::JOB_RESOURCES_VERSION as usize - 1,
+    )
+    .expect("store before per-job resources");
+    conn.execute_batch(
+        "INSERT INTO libraries(id,name,kind,paths) VALUES(1,'rooted','movies','[\"/media/a\",\"/media/b/\"]'),(2,'bare','movies','[]');
+         INSERT INTO background_storage_domains(library_id,root_path,domain_id) VALUES(1,'/media/a','nas');
+         INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','A','A'),(2,2,'movie','B','B'),(3,1,'movie','C','C');
+         INSERT INTO files(id,item_id,path,size,mtime) VALUES(1,1,'/media/a/one.mkv',1,1),(2,2,'/elsewhere/two.mkv',1,1),(3,3,'/outside/three.mkv',1,1);",
+    )
+    .expect("catalogue fixture");
+    for (id, kind, payload, target) in [
+        ("file-rooted", "media_probe", r#"{"file_id":1}"#, None),
+        ("file-bare", "media_probe", r#"{"file_id":2}"#, None),
+        ("file-outside", "media_probe", r#"{"file_id":3}"#, None),
+        (
+            "file-missing",
+            "media_probe",
+            r#"{"file_id":99,"item_id":1}"#,
+            None,
+        ),
+        ("item", "metadata_refresh", r#"{"item_id":3}"#, None),
+        ("scan", "library_scan", r#"{"library_id":1}"#, None),
+        ("scan-bare", "library_scan", r#"{"library_id":2}"#, None),
+        (
+            "scan-targeted",
+            "library_scan",
+            r#"{"library_id":1,"generation":"library-targeted-v1"}"#,
+            None,
+        ),
+        ("embedding", "semantic_embedding", r#"{"file_id":1}"#, None),
+        ("model", "subtitle_model_operation", "{}", Some("node-a")),
+        ("model-untargeted", "subtitle_model_operation", "{}", None),
+        ("orphan", "media_probe", "{}", None),
+    ] {
+        conn.execute(
+            "INSERT INTO background_jobs(id,kind,payload_version,payload_json,dedupe_key,priority,state,not_before_ms,created_at_ms,updated_at_ms,target_node_id) VALUES(?1,?2,1,?3,?1,0,'queued',1,1,1,?4)",
+            rusqlite::params![id, kind, payload, target],
+        )
+        .expect("job fixture");
+    }
+    let rows = |conn: &rusqlite::Connection| {
+        let mut statement = conn
+            .prepare("SELECT job_id,resource_key FROM background_job_required_resources ORDER BY job_id,resource_key")
+            .expect("required resources");
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .expect("rows")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("required resource rows")
+    };
+    let before = rows(&conn);
+    assert!(
+        before
+            .iter()
+            .any(|(job, key)| job == "model-untargeted" && key.is_none())
+            && before
+                .iter()
+                .any(|(_, key)| key.as_deref() == Some("source_io:nas"))
+            && before
+                .iter()
+                .any(|(job, key)| job == "scan-bare" && key.as_deref() == Some("source_io")),
+        "the fixture reaches the NULL, domain and unrooted arms: {before:#?}"
+    );
+    conn.execute_batch(super::super::source_leases::JOB_RESOURCES_MIGRATION)
+        .expect("per-job resources");
+    assert_eq!(rows(&conn), before);
+    assert!(super::super::source_leases::job_resources_installed(
+        &super::super::sqlite::catalogue(&conn).expect("catalogue")
+    )
+    .expect("classified per-job layout"));
 }
 
 fn dispatch_contenders_view(sql: &str) -> &str {

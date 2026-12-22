@@ -18,6 +18,41 @@ SCOPE = {"repository": 7, "pr": 42, "branch": "codex/fix", "base": "effort/examp
 COMMIT = "a" * 40
 
 
+class ForgejoRunJobsTest(unittest.TestCase):
+    path = "/actions/runs/123/jobs"
+
+    def setUp(self):
+        self.api = receipts.API("https://forge.example/api/v1", "someone/repo", "test-token")
+
+    def job(self, job_id=1, **fields):
+        return {"id": job_id, "run_id": 123, "repo_id": 7, "owner_id": 4, **fields}
+
+    def test_forgejo_reads_complete_run_jobs_without_pagination(self):
+        for count in (50, 60):
+            with self.subTest(count=count):
+                jobs = [self.job(i) for i in range(1, count + 1)]
+                with patch.object(self.api, "get", return_value=jobs) as get:
+                    self.assertEqual(self.api.pages(self.path), jobs)
+                    get.assert_called_once_with(self.path)
+
+    def test_forgejo_rejects_foreign_duplicate_or_malformed_run_jobs(self):
+        for jobs in (
+            {}, [None], [self.job(True)], [self.job(), self.job()], [self.job(run_id=456)],
+            [self.job(), self.job(2, repo_id=8)], [self.job(owner_id=None)],
+            [self.job(i) for i in range(1, receipts.MAX_PAGES * 50 + 2)],
+        ):
+            with self.subTest(count=len(jobs)), patch.object(self.api, "get", return_value=jobs):
+                with self.assertRaises(receipts.ReceiptError):
+                    self.api.pages(self.path)
+
+    def test_artifacts_still_use_the_bounded_paginator(self):
+        path = "/actions/runs/123/artifacts"
+        artifact = {"id": 1}
+        with patch.object(self.api, "get", return_value=[artifact]) as get:
+            self.assertEqual(self.api.pages(path), [artifact])
+            get.assert_called_once_with(path, {"page": 1, "limit": 50})
+
+
 def journal():
     return {"version": 1, "scope": dict(SCOPE), "run": 10,
             "commit": COMMIT, "complete": False, "passes": {}, "fixture_errors": []}
@@ -710,7 +745,8 @@ class HistoryAPI:
             start_edit=None, final_edit=None, start_item=None, final_item=None, jobs_edit=None):
         """One effort-ci run; by default it published an authentic journal."""
         self.runs.append({"id": run, "commit_sha": commit})
-        self.jobs[run] = [{"name": receipts.job_name(SCOPE) if job else "", "repo_id": 7,
+        self.jobs[run] = [{"id": next(self.identities), "run_id": run, "owner_id": 4,
+                           "name": receipts.job_name(SCOPE) if job else "", "repo_id": 7,
                            "attempt": attempt, "status": "failure"}]
         (jobs_edit or (lambda value: None))(self.jobs[run])
         passes = dict(passes or {})
@@ -926,6 +962,9 @@ class ReceiptHistoryCase(unittest.TestCase):
                         raise failure
                     if path in history.zips:
                         return io.BytesIO(history.zips[path])
+                    if path.startswith("/actions/runs/") and path.endswith("/jobs"):
+                        assert not query
+                        return io.BytesIO(json.dumps(history.pages(path)).encode())
                     page = int(query.pop("page"))
                     query.pop("limit")
                     if path == "/actions/runs":

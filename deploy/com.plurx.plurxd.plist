@@ -39,7 +39,7 @@
         <key>PLURX_BIND</key>
         <string>0.0.0.0:32400</string>
         <!-- ffmpeg/ffprobe for scanning + remux/transcode: Jellyfin FFmpeg
-             8.1.3-1, which `make install-macos` downloads, verifies and
+             8.1.3-2, which `make install-macos` downloads, verifies and
              installs under <prefix>/libexec/plurx/. Homebrew's ffmpeg is a
              different build and is not supported (deploy/MACOS.md). -->
         <key>PLURX_FFMPEG</key>

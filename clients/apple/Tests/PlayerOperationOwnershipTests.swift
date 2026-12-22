@@ -136,6 +136,163 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                          durationMs: 600_000, title: "Title \(file)")
     }
 
+    private var routeMediaSelection: PlayerController.MediaSelectionPreparation {
+        // The silent origin never publishes native media selection groups.
+        var selection = PlayerController.MediaSelectionPreparation()
+        selection.audio = { _, _ in {} }
+        selection.native = { _, _, _ in .init(hasSubtitleOptions: false, apply: { true }) }
+        return selection
+    }
+
+    func testDirectAudioDecisionCannotPublishAfterANewerRouteEvent() async throws {
+        // Keep AVPlayer from independently recovering an empty or failed item.
+        let origin = try SilentLoopbackOrigin()
+        let port = try await origin.start()
+        defer { origin.stop() }
+        let prior = Session.shared.credentials
+        let base = "http://127.0.0.1:\(port)"
+        Session.shared.setCredentials(origin: base, token: nil)
+        defer { Session.shared.setCredentials(origin: prior.origin, token: prior.token) }
+        let decisions = Decisions()
+        let model = AppModel(startServices: false)
+        let item = AVPlayerItem(url: try XCTUnwrap(URL(string: base + "/direct")))
+        let controller = PlayerController(makePlayerItem: { _ in item },
+            requestPlaybackDecision: { _, file, selection, quality in
+                try await decisions.request(file: file, selection: selection, quality: quality)
+            }, mediaSelectionPreparation: routeMediaSelection, itemPreparation: .init(ready: { _, _ in }, seek: { _, _ in true }))
+        defer { controller.stop(); decisions.cancelAll() }
+        let initial = try JSONDecoder().decode(Decision.self, from: Data(
+            #"{"fileId":1,"method":"direct_play","playUrl":"/direct"}"#.utf8))
+        let stale = try JSONDecoder().decode(Decision.self, from: Data(
+            #"{"fileId":1,"method":"direct_play","playUrl":"/stale"}"#.utf8))
+        start(controller, model: model)
+        try await waitUntil("initial decision") { decisions.requests.count == 1 }
+        let old = caps.withAudioClaim([])
+        decisions.resolve(0, with: .success((initial, old)))
+        try await waitUntil("direct attachment") { controller.player.currentItem === item }
+        controller.handleAudioSessionEvent(.routeChange(revokesIntent: false))
+        try await waitUntil("route decision") { decisions.requests.count == 2 }
+        controller.handleAudioSessionEvent(.routeChange(revokesIntent: false))
+        let current = caps.withAudioClaim(Caps.audioSinks(route: AudioRouteFacts.current()))
+        decisions.resolve(1, with: .success((stale, current)))
+        try await waitUntil("newest route decision") { decisions.requests.count == 3 }
+        XCTAssertEqual(controller.decision?.playUrl, "/direct")
+        XCTAssertTrue(controller.player.currentItem === item)
+        decisions.resolve(2, with: .success((initial, current)))
+    }
+
+    func testStaleDirectAudioCreateReleasesTheNewSessionAndRetainsTheItem() async throws {
+        try await checkStaleDirectAudioCreate(seek: false)
+    }
+
+    func testQueuedSeekUsesTheRestoredDirectDecisionAfterAStaleCreate() async throws {
+        try await checkStaleDirectAudioCreate(seek: true)
+    }
+
+    private func checkStaleDirectAudioCreate(seek: Bool) async throws {
+        // Keep AVPlayer from independently recovering an empty or failed item.
+        let origin = try SilentLoopbackOrigin()
+        let port = try await origin.start()
+        defer { origin.stop() }
+        let prior = Session.shared.credentials
+        let base = "http://127.0.0.1:\(port)"
+        Session.shared.setCredentials(origin: base, token: nil)
+        defer { Session.shared.setCredentials(origin: prior.origin, token: prior.token) }
+        let model = AppModel(startServices: false)
+        let item = AVPlayerItem(url: try XCTUnwrap(URL(string: base + "/direct")))
+        let initial = try JSONDecoder().decode(Decision.self, from: Data(
+            #"{"fileId":1,"method":"direct_play","playUrl":"/direct"}"#.utf8))
+        let next = try coldDecision()
+        let session = try JSONDecoder().decode(HlsStart.self, from: Data(
+            #"{"sessionId":"stale","playlistUrl":"/stale/index.m3u8","mediaOriginMs":0,"vod":true}"#.utf8))
+        var pending: CheckedContinuation<HlsStart, Error>?
+        var released: [String] = []
+        var first = true
+        var requests = 0, replacements = 0
+        let controller = PlayerController(makePlayerItem: { url in
+            if replacements == 0 { replacements += 1; return item }
+            replacements += 1
+            return AVPlayerItem(url: url)
+        },
+            requestPlaybackDecision: { _, _, _, _ in
+                defer { first = false }
+                let current = Caps.audioSinks(route: AudioRouteFacts.current())
+                return first ? (initial, self.caps) : (next, self.caps.withAudioClaim(current))
+            }, mediaSelectionPreparation: routeMediaSelection, itemPreparation: .init(ready: { _, _ in }, seek: { _, _ in true }),
+            releaseHlsSession: { _, id in released.append(id) },
+            requestHlsSession: { _, _, body in
+                XCTAssertNil(body.previousSessionId)
+                XCTAssertNil(body.reopenReason)
+                requests += 1
+                return try await withCheckedThrowingContinuation { pending = $0 }
+            })
+        defer { controller.stop(); pending?.resume(throwing: CancellationError()) }
+        start(controller, model: model)
+        try await waitUntil("direct attachment") { controller.player.currentItem === item }
+        controller.handleAudioSessionEvent(.routeChange(revokesIntent: false))
+        try await waitUntil("first HLS create") { pending != nil }
+        controller.handleAudioSessionEvent(.routeChange(revokesIntent: false))
+        if seek {
+            controller.seek(toMs: 45_000)
+            await controller.pendingTransportTasksForTesting.seek?.value
+        }
+        pending?.resume(returning: session)
+        pending = nil
+        try await waitUntil("release without adoption") { released == ["stale"] && !controller.isChangingStream }
+        XCTAssertEqual(controller.decision?.method, "direct_play")
+        XCTAssertEqual(requests, 1)
+        if seek {
+            try await waitUntil("queued local seek") { replacements == 2 }
+            XCTAssertEqual(requests, 1)
+        } else {
+            XCTAssertTrue(controller.player.currentItem === item)
+        }
+    }
+
+    func testDirectAudioCanPromoteToAnUnboundHLSItem() async throws {
+        // Keep AVPlayer from independently recovering an empty or failed item.
+        let origin = try SilentLoopbackOrigin()
+        let port = try await origin.start()
+        defer { origin.stop() }
+        let prior = Session.shared.credentials
+        let base = "http://127.0.0.1:\(port)"
+        Session.shared.setCredentials(origin: base, token: nil)
+        defer { Session.shared.setCredentials(origin: prior.origin, token: prior.token) }
+        let model = AppModel(startServices: false)
+        let initial = try JSONDecoder().decode(Decision.self, from: Data(
+            #"{"fileId":1,"method":"direct_play","playUrl":"/direct"}"#.utf8))
+        let next = try coldDecision()
+        let session = try JSONDecoder().decode(HlsStart.self, from: Data(
+            #"{"sessionId":"new","playlistUrl":"/new/index.m3u8","mediaOriginMs":0,"vod":false}"#.utf8))
+        var items: [AVPlayerItem] = []
+        var prepared = 0, requests = 0
+        let controller = PlayerController(makePlayerItem: { url in
+            let item = AVPlayerItem(url: url)
+            items.append(item)
+            return item
+        }, requestPlaybackDecision: { _, _, _, _ in
+            if items.isEmpty { return (initial, self.caps) }
+            return (next, self.caps.withAudioClaim(Caps.audioSinks(route: AudioRouteFacts.current())))
+        }, mediaSelectionPreparation: routeMediaSelection, itemPreparation: .init(ready: { _, _ in }, seek: { _, _ in true }),
+        releaseHlsSession: { _, _ in }, prepareGrowingPlaylist: { _ in prepared += 1 },
+        requestHlsSession: { _, _, body in
+            requests += 1
+            XCTAssertNil(body.previousSessionId)
+            XCTAssertNil(body.reopenReason)
+            XCTAssertEqual(body.caps?.audioSinks, Caps.audioSinks(route: AudioRouteFacts.current()))
+            return session
+        }, requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) })
+        defer { controller.stop() }
+        start(controller, model: model)
+        try await waitUntil("first item") { items.count == 1 }
+        controller.handleAudioSessionEvent(.routeChange(revokesIntent: true))
+        try await waitUntil("promoted item") { items.count == 2 && !controller.isChangingStream }
+        XCTAssertTrue(controller.player.currentItem === items.last)
+        XCTAssertFalse(controller.wantsPlayback)
+        XCTAssertEqual(prepared, 1)
+        XCTAssertEqual(requests, 1)
+    }
+
     func testStagedSelectionsResolveBeforeTheIncumbentIsReplaced() async throws {
         let suspended = expectation(description: "staged audio resolution")
         var release: CheckedContinuation<Void, Never>?
@@ -430,11 +587,21 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         var displayCaps = caps
         displayCaps.display = DisplayCaps(hdr: true, dolbyVision: true)
         var seeks: [Int] = []
-        var selectedAudioItems: [AVPlayerItem] = []
+        var reconciledSubtitleItems: [AVPlayerItem] = []
+        var preferredAudioPreparations = 0
         var requests = 0
         var selection = PlayerController.MediaSelectionPreparation()
-        selection.audio = { _, item in { selectedAudioItems.append(item) } }
-        selection.native = { _, _, _ in .init(hasSubtitleOptions: false, apply: { true }) }
+        // HLS startup audio belongs to the server; native subtitle selection runs on both items.
+        selection.audio = { _, _ in
+            preferredAudioPreparations += 1
+            return nil
+        }
+        selection.native = { _, _, item in
+            .init(hasSubtitleOptions: false, apply: {
+                reconciledSubtitleItems.append(item)
+                return true
+            })
+        }
         let controller = PlayerController(
             requestPlaybackDecision: { _, _, _, _ in (decision, displayCaps) },
             mediaSelectionPreparation: selection,
@@ -472,11 +639,14 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                             code: AVError.Code.noCompatibleAlternatesForExternalDisplay.rawValue)
         NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: failed,
                                         userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: error])
-        try await waitUntil("display retry applied the replacement tracks") { selectedAudioItems.count == 2 }
+        try await waitUntil("display retry applied subtitle selection to the replacement") {
+            reconciledSubtitleItems.count == 2
+        }
         XCTAssertEqual(requests, 2)
         XCTAssertEqual(seeks, [90_000, 90_000])
-        XCTAssertTrue(selectedAudioItems.first === failed)
-        XCTAssertTrue(selectedAudioItems.last === controller.player.currentItem)
+        XCTAssertTrue(reconciledSubtitleItems.first === failed)
+        XCTAssertTrue(reconciledSubtitleItems.last === controller.player.currentItem)
+        XCTAssertEqual(preferredAudioPreparations, 0)
         XCTAssertFalse(controller.player.currentItem === failed)
     }
     #endif
@@ -1803,6 +1973,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         let seekEntered = expectation(description: "native seek suspended")
         let deadlineEntered = expectation(description: "seek deadline suspended")
         var finishSeek: CheckedContinuation<Bool, Never>?
+        var armedInitialDeadline = false
         var fireDeadline: CheckedContinuation<Void, Error>?
         var preparation = PlayerController.MediaSelectionPreparation()
         preparation.audio = { _, _ in nil }
@@ -1816,6 +1987,13 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 }
             },
             waitNativeSeekDeadline: {
+                // Recovery prepares a replacement item with its own bounded seek.
+                // Only the initial stalled seek uses the manually fired deadline.
+                guard !armedInitialDeadline else {
+                    try await Task.sleep(for: .seconds(PlayerController.seekPresentationDeadlineSeconds))
+                    return
+                }
+                armedInitialDeadline = true
                 try await withCheckedThrowingContinuation {
                     fireDeadline = $0
                     deadlineEntered.fulfill()
@@ -1826,6 +2004,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         defer {
             controller.stop()
             finishSeek?.resume(returning: false)
+            fireDeadline?.resume(throwing: CancellationError())
         }
         let model = AppModel()
         controller.startOffline(model: model, item: offlineItem(path: path))
@@ -1833,7 +2012,9 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         let predecessor = try XCTUnwrap(controller.player.currentItem)
         controller.seek(toMs: 2_000)
         await fulfillment(of: [seekEntered, deadlineEntered], timeout: 3)
-        try XCTUnwrap(fireDeadline).resume()
+        let initialDeadline = try XCTUnwrap(fireDeadline)
+        fireDeadline = nil
+        initialDeadline.resume()
         try await waitUntil("native seek repair attached a fresh item") {
             controller.player.currentItem !== predecessor
         }

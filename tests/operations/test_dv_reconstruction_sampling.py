@@ -38,7 +38,7 @@ class DvReconstructionSamplingTests(unittest.TestCase):
         self.assertIn(f'abi.get("libplacebo") != {api}', (TOOLS / "bundle-manifest.py").read_text())
         self.assertIn(f"libplacebo.so.{api}", (TOOLS / "build-bundle.sh").read_text())
         self.assertIn(f'manifest.abi.get("libplacebo") != Some(&{api})',
-                      (ROOT / "crates/plurxd/src/dv_tools.rs").read_text())
+                      (ROOT / "crates/plurxd-media-core/src/dv_tools.rs").read_text())
 
     def test_both_sides_sample_every_plane_bilinearly_without_a_tie_bias(self):
         player = (PLAYER / "patches/mpv/0003-vo_gpu_next-map-Dolby-Vision-with-plurx-s-closed-for.patch").read_text()
@@ -183,10 +183,16 @@ class DvReconstructionSamplingTests(unittest.TestCase):
                                            "display-target-l5-invalid"])
         self.assertIn('"invalid active area metadata"', (TOOLS / "fel_renderer.h").read_text())
         self.assertIn('"invalid base active area"', (TOOLS / "base_dv_renderer.h").read_text())
-        # The daemon reports a refused segment with the helper's own words.
-        segment = (ROOT / "crates/plurxd/src/dv_segment.rs").read_text()
-        self.assertIn('"refused segment"', segment)
-        self.assertIn("String::from_utf8_lossy(&", segment[segment.index('"refused segment"'):][:400])
+        # The daemon reports a refused segment with the helper's own words:
+        # the helper's stderr goes into the exit's error (an EL pairing
+        # refusal, exit 4, keeps the same words under its typed code).
+        segment = (ROOT / "crates/plurxd-media-core/src/dv_segment.rs").read_text()
+        exit_error = segment[segment.index("fn helper_exit_error("):]
+        exit_error = exit_error[:exit_error.index("\n}\n")]
+        self.assertIn('"{name} refused segment: {stderr}"', exit_error)
+        self.assertIn("stderr.trim()", exit_error)
+        call = segment.index("Err(helper_exit_error(name, status.code(), &stderr))")
+        self.assertIn("String::from_utf8_lossy(&stderr)", segment[call - 200:call])
 
     @unittest.skipUnless(os.name == "posix", "the native helper is POSIX only")
     def test_shifted_storage_keeps_quarter_code_taps_exact(self):

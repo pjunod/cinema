@@ -59,8 +59,8 @@ object PlaybackControl {
      * `"prepare_replacement"` as an action type never fires. The transaction is
      * named for the transaction; the tag is named for the moment.
      *
-     * `crates/plurxd/src/playback_control.rs:53` and its
-     * `ControlAction::vocabulary_name()` at `:1730` are the two sides.
+     * `crates/plurxd-playback/src/playback_control.rs` defines
+     * `PREPARE_REPLACEMENT_ACTION` and `ControlAction::vocabulary_name()`.
      *
      * [SUPPORTED_ACTIONS] spells these literally rather than referring to the
      * constants: `tests/validation/test_control_wire_conformance.py` reads that
@@ -98,8 +98,8 @@ object PlaybackControl {
     /**
      * The server's own bounds, mirrored so a malformed `prepare` is refused
      * here rather than acted on. Every one is copied from
-     * `crates/plurxd/src/playback_control.rs` — `MAX_MEDIA_MILLIS` at `:34`,
-     * `MAX_ACTION_ID_LEN` at `:56`, `MAX_PLAYLIST_URL_LEN` at `:58` — and
+     * `crates/plurxd-playback/src/playback_control.rs` — `MAX_MEDIA_MILLIS`,
+     * `MAX_ACTION_ID_LEN`, `MAX_PLAYLIST_URL_LEN` — and
      * [MAX_HEIGHT] above is already `crate::transcode::MAX_HEIGHT`.
      */
     const val MAX_MEDIA_MILLIS = 366L * 24 * 60 * 60 * 1_000
@@ -121,7 +121,7 @@ object PlaybackControl {
      * `/api/v1/hls/{session}/index.m3u8` or `…/master.m3u8` and nothing else,
      * with the session segment being the successor's own id.
      *
-     * `is_node_relative_playlist` (`playback_control.rs:1759`) is the server's
+     * `is_node_relative_playlist` (`playback_control.rs`) is the server's
      * copy of this rule, and the relay path already refuses to point a client
      * anywhere. So does this: an absolute URL is refused before any request,
      * even if a future server sends one.
@@ -415,7 +415,7 @@ data class DynamicCapabilities(
  * playing now, and inside a `prepare` action, describing the successor. The
  * difference between the two is what is about to change.
  *
- * `crates/plurxd/src/playback_control.rs:861-891`.
+ * `crates/plurxd-playback/src/playback_control.rs`.
  */
 @Serializable
 data class EffectiveSelection(
@@ -454,7 +454,7 @@ data class EffectiveSelection(
  *
  * Exactly five states, and a sixth is a serde error on the server — a `400`
  * with no `invalid_field`, because it never reaches the semantic validator.
- * `crates/plurxd/src/playback_control.rs:490-534`.
+ * `crates/plurxd-playback/src/playback_control.rs`.
  */
 @Serializable
 enum class AcknowledgementState {
@@ -598,7 +598,7 @@ data class PlaybackControlSnapshot(
      * The acknowledgement this snapshot may actually carry.
      *
      * You may not commit a replacement on the same exchange that ends the
-     * session (`playback_control.rs:253-259`), and the pairing is a `400` that
+     * session (`playback_control.rs`), and the pairing is a `400` that
      * costs the `end` as well as the commit. Dropping the commit rather than
      * the whole snapshot is the cheaper loss: the session still ends on time
      * and the unsettled preparation is reaped at its 330 s deadline, whereas a
@@ -730,7 +730,7 @@ data class ControlAction(
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
 ) {
     /**
-     * `prepared_payload_is_valid` (`playback_control.rs:1776`), client side.
+     * `prepared_payload_is_valid` (`playback_control.rs`), client side.
      *
      * The playlist is checked against this action's *own* `session_id`, as the
      * server checks it: a URL naming a different session is not this

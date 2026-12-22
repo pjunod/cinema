@@ -234,13 +234,15 @@ already had 1.97.1 installed. The repository's
 extraction; check it rather than trusting the shell path. A version-specific
 lint disagreement is exactly what this loop exists to catch.
 
-For a `plurxd` change, run the package loop that proved the method:
+Run these checks for each package you changed. The example targets the daemon.
+For HLS handlers, substitute `plurxd-http` for `plurxd`. For session routing,
+check both `plurxd-media-core` and `plurxd-http`.
 
 ```bash
 cargo fmt --all
 cargo check -p plurxd --all-targets
 cargo clippy -p plurxd --all-targets -- -D warnings
-cargo test -p plurxd --bin plurxd
+cargo test -p plurxd --lib
 ```
 
 Add the smallest focused regression for the changed behavior; these commands
@@ -275,14 +277,18 @@ the warm build, but do not preserve stale claims:
    to change if the archived tree was not already clean.
 4. In the device clone, create the task branch from the current intended base
    (`main` or the current `effort/<project>`) and apply the inspected patch.
-5. Archive that branch's `HEAD`, extract it over the cloud working tree, and run
-   the checks again. Keeping `target/` makes this exact-tree pass warm rather
-   than another cold build.
+5. If the port changed code or inputs that a check covers, archive that
+   branch's `HEAD`, extract it over the cloud working tree, and run the
+   affected checks again. Reuse the results the port did not touch. Keeping
+   `target/` makes this pass warm rather than another cold build.
 
-The second pass is mandatory. In the proving session, the first verification
-used `c9c6d18`; the port landed on `1a64fa8`, whose tree contained 20 additional
-tests. Only the post-port archive made “1,504 tests pass” a statement about the
-branch rather than an older snapshot.
+A count you quote must describe the branch you push. In the proving session,
+the first verification used `c9c6d18`. The port landed on `1a64fa8`, whose
+tree contained 20 additional tests. The port changed the test inputs, so only
+the post-port archive made “1,504 tests pass” a statement about the branch
+rather than an older snapshot. This is the pre-push loop. Once the lane has
+passed a pushed head, `main` moving does not reopen it (AGENTS.md, "Landing on
+main").
 
 ### Read failures as design feedback
 
@@ -349,13 +355,30 @@ When the project is complete:
    tested merge SHA, exact Git tree, workflow ref, job results, and run identity
    for 14 days. Cross-built binaries and their SHA-256 sidecars remain
    available for one day.
-6. **Merge only while the candidate is current.** Immediately before writing
-   the receipt, the gate fetches the live head and base refs and requires both
-   tips to equal the pull-request event or authenticated manual binding. The
-   manual receipt also revalidates the PR's open state and same-repository route.
-   A moved effort head or `main` base
-   leaves the completed run available for diagnosis but prevents a success
-   receipt. Merge current `main` into the effort and qualify the new tree.
+6. **Merge while the head is current.** Immediately before writing the
+   receipt, the gate fetches the live head and base refs. The head must still
+   equal the authenticated manual binding, and the PR must still be open on
+   its same-repository route. For an `effort/` or `integration/*-into-main`
+   promotion, live `main` may have moved past the dispatched base during the
+   run as long as it still contains that base; the receipt binds the
+   dispatched base, never the later `main`. A moved effort head, a `main` that
+   no longer contains the base, or any move on an ordinary pull request's
+   source gate leaves the completed run for diagnosis but writes no receipt.
+   `scripts/land --qualification-run <run>` verifies the receipt before an
+   effort promotion merges, and refuses an `effort/` or
+   `integration/*-into-main` head without it. It requires the qualified base
+   to be in both the head and the `main` it merges into, and lands through a
+   conflict-free merge without re-merging `main` or qualifying again, the
+   same test-once rule as every pull request: a semantic interaction with
+   `main`'s newer commits is the accepted cost (AGENTS.md, "Landing on main").
+   `publish-qualified-main` then requires the merge's second parent to be the
+   qualified head and its first parent to contain the qualified base, so the
+   published tree equals the tested tree only when `main` did not move. Until
+   2026-12-20 the base had to equal live `main`, and each landing during the
+   2.5-hour qualification voided it (#2734 lost three runs in one afternoon).
+   Only `scripts/land --source-gate-run` still binds the exact live `main`.
+   Merge `main` into the effort again only when `scripts/land` reports a
+   conflict or a reading of `main`'s new commits shows a real interaction.
 
 ```bash
 git fetch origin main
@@ -367,13 +390,27 @@ gh pr checks <number> --watch            # wait for Main promotion gate
 gh run download <run-id> \
   -n effort-qualification-<number>       # inspect the exact-tree record
 jq . qualification-receipt.json         # every recorded job must be success
-gh pr merge <number> --merge             # merge only the still-current candidate
+scripts/land <number> --head <sha> --qualification-run <run-id>
+                                         # merge only the still-current candidate
 ```
 
-The receipt is evidence, not access control. GitHub does not currently expose
-branch protection or rulesets for this private repository's account plan. Paul
-therefore owns the final invariant: no effort PR merges while its promotion
-gate is pending, red, or stale. If repository protections become available,
+The receipt is evidence, and `scripts/land`, the only landing path for
+`main`, enforces it: an effort promotion lands only with
+`--qualification-run` naming a run whose receipt binds the head being landed
+and a base the current `main` contains (docs/ci/REQUESTED-LANE.md, "Effort
+promotions"). Afterwards it reads the landing commit back and reports (exit 3)
+a merge whose parents are not exactly that head and the `main` it checked,
+which only `main` moving in the instant before the merge can cause. The owner's `--accept-untested
+'<reason>'` is the one override, recorded in the landing commit; release
+evidence refuses such a landing. What counts as qualified is the effort's
+own `ci.yml` at the qualified head: nothing pins that workflow (unlike the
+ordinary source gate's reviewed recipe), so a promotion that edits `ci.yml`
+needs that edit reviewed as part of the promotion. The forge itself has no branch protection or rulesets on this
+account plan, so a raw merge could still bypass it; that is why every merge
+goes through `scripts/land`. Keep non-CI blockers ahead of the lane: request
+the lane and dispatch the qualification together once only CI is left.
+
+If repository protections become available,
 configure `Main promotion gate` on `main` and `Effort development gate` on the
 `effort/**` branch pattern; the conditional jobs remain implementation details
 behind those two aggregates.

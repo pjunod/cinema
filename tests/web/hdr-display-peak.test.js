@@ -68,6 +68,8 @@ test("full-play quality reload passes its captured peak to the decision",async()
 test("same-title display peak freezes while open and refreshes after Close",async()=>{
   for(const value of [null,600]){
     const h=harness(value),first=await h.decision(1,"auto",null);
+    const video=[{codec:"hevc",profiles:["main10"],present:["sdr","pq"]}];
+    first._capsSnapshot.video=video;
     h.ctx.incumbent={fileId:1,capsSnapshot:first._capsSnapshot};
     vm.runInContext(`let PLAYER=incumbent,PENDING_DEFAULT_SUB_OFF=false;
       const modal={open:true,classList:{contains:()=>modal.open,remove:()=>{modal.open=false;}}};
@@ -87,13 +89,16 @@ test("same-title display peak freezes while open and refreshes after Close",asyn
     const decide=inputs=>h.fullDecision({...inputs,fileId:1,
       preparation:{run:fn=>fn(null)},openIsCurrent:()=>true,failPreparation:error=>{throw error;}});
     const activeInputs=h.ctx.capture();
+    assert.deepEqual(activeInputs.peakIncumbent.capsSnapshot.video,video);
     const active=await decide(activeInputs);
     assert.equal(active.decision._capsSnapshot.display.max_nits,value??undefined);
     assert.equal(active.decision._capsSnapshot.display.peak_source,value==null?undefined:"viewer");
     // Close removes the modal's open state while deliberately retaining PLAYER
     // and its file identity/caps. Reopening this title is a new presentation.
     h.ctx.closePresentation();
-    const reopened=await decide(h.ctx.capture());
+    const closedInputs=h.ctx.capture();
+    assert.equal(closedInputs.peakIncumbent,null);
+    const reopened=await decide(closedInputs);
     assert.equal(reopened.decision._capsSnapshot.display.max_nits,1600);
     assert.equal(reopened.decision._capsSnapshot.display.peak_source,"viewer");
     const retry=await decide(h.ctx.captureRetry(activeInputs.peakIncumbent));

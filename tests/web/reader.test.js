@@ -7,13 +7,13 @@ const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "../..");
 const Core = require(path.join(ROOT, "crates/plurxd/src/web/reader.js"));
-const {shellSource} = require("./shell-source.js");
+const {shellSource, WEB_MODULE} = require("./shell-source.js");
 // The shell's markup followed by the body rows in served order, so the
 // assertions below still read document order: the /assets/reader.js tag is
 // in the markup, and viewReader is in a row that loads after it.
 const INDEX = (() => { const s = shellSource(); return `${s.html}\n${s.bodyScript}`; })();
-const SERVER = fs.readFileSync(path.join(ROOT, "crates/plurxd/src/http/web.rs"), "utf8");
-const DTO = fs.readFileSync(path.join(ROOT, "crates/plurxd/src/http/dto.rs"), "utf8");
+const SERVER = fs.readFileSync(WEB_MODULE, "utf8");
+const DTO = fs.readFileSync(path.join(ROOT, "crates/plurxd-http/src/http/dto.rs"), "utf8");
 
 function test(name, fn) {
   try { fn(); process.stdout.write(`ok - ${name}\n`); }
@@ -88,8 +88,8 @@ test("the shipped frame allows parent inspection but no authored execution or na
 });
 
 test("reader assets are embedded in the single binary and loaded before the route", () => {
-  assert.match(SERVER, /include_str!\("\.\.\/web\/reader\.js"\)/);
-  assert.match(SERVER, /include_str!\("\.\.\/web\/reader\.css"\)/);
+  assert.ok(SERVER.includes('include_str!("../../../plurxd/src/web/reader.js")'));
+  assert.ok(SERVER.includes('include_str!("../../../plurxd/src/web/reader.css")'));
   // Served positions, not offsets into `html + bodyScript` — in that string
   // every tag precedes every row, so the comparison would hold whatever the
   // shell said.

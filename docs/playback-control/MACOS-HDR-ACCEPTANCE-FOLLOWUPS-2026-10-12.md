@@ -108,7 +108,7 @@ and completed F1/F2 receipts remain authoritative for their bounded scopes.
 
 | Task | Implementation and evidence ownership | Closure boundary |
 |---|---|---|
-| F7 neutral peak guard | `crates/plurxd/src/pipeprobe.rs`, this ledger, bounded evidence | Reject old explicit Metal peak units on real neutral PQ frames while retaining the 4K motion/speed probe. |
+| F7 neutral peak guard | `crates/plurxd-media/src/pipeprobe.rs`, this ledger, bounded evidence | Reject old explicit Metal peak units on real neutral PQ frames while retaining the 4K motion/speed probe. |
 | F5 attached output facts | Frozen VOD status and web Playback info, associated regressions | Report attached output provenance without deriving an old rendition from current settings. |
 | F3 lifecycle/accounting | Existing preparation/admission/maintenance paths and regression evidence; repair only a demonstrated gap | Distinguish the documented 300-second idle policy from a resource leak; protect unrelated viewers. |
 | F4 cold Heretic | Isolated Mac playback namespace and source/stage evidence; repair the demonstrated failing stage | Repeated declared cold/warm starts, truthful delivery and bounded startup. |

@@ -1320,6 +1320,20 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func dvActiveArea(
+        fileId: Int,
+        fileContext: PlaybackFileContext?,
+        ifNoneMatch: String?
+    ) async throws -> DVActiveAreaFetch {
+        do {
+            return try await requireAPI().dvActiveArea(fileId: fileId, fileContext: fileContext,
+                                                       ifNoneMatch: ifNoneMatch)
+        } catch {
+            noteAuthFailure(error)
+            throw error
+        }
+    }
+
     func pgsOverlayObject(
         fileId: Int,
         trackIndex: Int,

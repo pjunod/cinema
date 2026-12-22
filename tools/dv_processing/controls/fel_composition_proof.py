@@ -75,7 +75,9 @@ def helper_env():
 
 def video_facts(path):
     doc = json.loads(run([FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
-                          'stream=index,width,height,time_base,start_pts,r_frame_rate',
+                          'stream=index,width,height,time_base,start_pts,r_frame_rate:'
+                          'stream_side_data=side_data_type,dv_version_major,dv_profile,'
+                          'dv_bl_signal_compatibility_id,bl_present_flag,el_present_flag,rpu_present_flag',
                           '-of', 'json', str(path)]).stdout)
     return doc['streams'][0]
 
@@ -243,6 +245,12 @@ def main():
     run([MKVMERGE, '-q', '-o', str(converted), '--default-duration',
          f'0:{rate.numerator}/{rate.denominator}p', str(converted_hevc)])
     conv_facts = video_facts(converted)
+    configs = [record for record in conv_facts.get('side_data_list', [])
+               if record.get('side_data_type') == 'DOVI configuration record']
+    if len(configs) != 1 or tuple(configs[0].get(field) for field in (
+            'dv_version_major', 'dv_profile', 'dv_bl_signal_compatibility_id',
+            'bl_present_flag', 'el_present_flag', 'rpu_present_flag')) != (1, 8, 1, 1, 0, 1):
+        raise SystemExit(f'EL-dropped control must declare Profile 8.1 BL+RPU: {configs}')
     conv_origin = Fraction(conv_facts.get('start_pts') or 0) * Fraction(conv_facts['time_base'])
     window_seconds = Fraction(meta['duration_ticks'], numerator)
     dropped_nut, dropped_decoder, _, _ = render(work, converted, 'base-rpu', frames, raster,

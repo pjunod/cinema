@@ -1,6 +1,6 @@
 # System settings — approved layout, measured playback and acceptance
 
-**Status:** built; macOS locally qualified; Linux hardware acceptance open · **Updated:** 2026-10-20 · **Owner:** Sol 6.1 implementation,
+**Status:** built; macOS locally qualified; Linux hardware acceptance open · **Updated:** 2026-12-04 · **Owner:** Sol 6.1 implementation,
 Astra coordination/review · **Branch:** `codex/system-settings` · **Base:**
 `2c0e8b14d` · Not deployed.
 
@@ -17,7 +17,12 @@ It distinguishes implementation from measured platform acceptance.
 | Transcoding | Encoding preference first; six collapsed configuration/capability rows; green Enabled or neutral Disabled; short backend/device details. |
 | Additional support | AC-4, Dolby Vision, Vulkan/libplacebo and OpenCL say Available when present, without claiming alternatives are selected. |
 | Performance | Identical representative decode → process → encode workloads, CPU and hardware pipeline columns; null until measured; explicit completion/fallback evidence. |
-| Storage and logs | Collapsed initially; warnings remain visible; no hidden System logs or playback-history polling. |
+| Card order | Versions, Transcoding, Additional media support, Resources, Playback performance, Storage, HTTPS, Logs (owner, 2026-12-04). Transcoding and Additional media support stay adjacent. |
+| Resources | One card replaces Resource limits, Admission capacity and Resource ownership (owner, 2026-12-04). The admission verdict is in the header and never says Admitting while the node cannot admit: an unknown or exhausted dimension, a native overage fence, or the cluster's `can_admit:false` from `/cluster/features` (which overrides a clean local sample); an old sample reads "Admitting at last sample". The two limits are one row with one Save; the number box shows only while a limit is set; only changed choices are sent, and absent, automatic, explicit and legacy states stay distinct. Six capacity dimensions, Reservations and (only while holds exist) Copy cleanup are disclosure rows; an unavailable cleanup inventory is its own Unknown row and an empty one reads "None held" under Reservations. Unknown is never drawn as zero, and cleanup charges are exact integers with sizes as a secondary hint. macOS shows the limits and one line. The limits live in their own mount (`#system-capacity-settings`), so a cluster answer repaints only the verdict and facts and cannot wipe an unsaved edit. |
+| Storage | One flat line, the height of the Logs row, with a text action ("Measure" / "Measure again"). It expands, as a table in the Playback performance style, only for several locations or a measurement with a note, seek time, temporary test file or suspected cache read. Measuring is synchronous and the action reads "Measuring…". |
+| HTTPS | While off and not saved to turn on, the name and its checkbox only, with the environment-lock notice and error mount when they apply. Switched on: the checkbox stays on the title line beside the state; port and certificate mode below (generated names, or own PEM paths, never both); Certificate and Saved and running rows. Save appears only while the form differs from what the node reported, so switching HTTPS off is a saveable change. |
+| Source launch verification | Removed from the System page (owner, 2026-12-04), not moved to Developer. `GET /api/v1/developer/source-launch` and its Prometheus metric remain. |
+| Logs | Collapsed initially; no hidden System logs or playback-history polling. |
 | Devices | Observed inventory and configured/default/unresolved binding; no inferred cross-card routing. |
 
 Runtime directory means the containing directory of the actual Cinema
@@ -50,11 +55,15 @@ information; there is no per-card comparison, grouping or selection UI.
 
 `tests/web/system-settings.test.js` drives the shipping renderer for package
 pins, configured states, incomplete comparisons, missing CPU data, collapsed
-logs and preference-safe polling. Existing settings and request-budget suites
+logs, preference-safe polling, the Resources verdict and unknown-is-not-zero
+rules, the Storage line and table, and limits that survive a cluster repaint;
+`tests/web/settings-sections.test.js` covers the HTTPS card, its save fences
+and its Save-only-when-changed rule. Existing settings and request-budget suites
 remain part of the focused check.
 
 `scripts/system-settings-preview` serves the actual shell and assets with
-labelled macOS/Linux/unavailable API fixtures. These illustrate responses;
+labelled macOS/Linux/unavailable API fixtures, with `variant=quiet|busy|blocked` for the
+Resources, Storage and HTTPS states. These illustrate responses;
 they are not a scan of the review machine. `scripts/system-settings-browser-check`
 checks desktop/mobile, dark/light and alternate theme rendering, keyboard
 expansion, idle network reads and preference preservation. Captures and a
@@ -64,6 +73,7 @@ repository fixtures.
 | Evidence | State |
 |---|---|
 | Shipping JS/CSS source-bound browser rendering | Six earlier automated Chrome fixture renders passed; no script errors or page overflow; macOS/Linux/mobile/light/noirr/unavailable fixtures. |
+| Resources, Storage and HTTPS redesign (2026-12-04) | Nine Chrome fixture renders passed (quiet, busy and blocked variants; 1150, 800 and 390 px; dark and light; noirr): card order, limits in their mount, verdict wording, HTTPS one line while off with Save only on change, a cluster repaint keeping an unsaved limit and an open row; no script errors or page overflow. |
 | Focused frontend regressions | 14/14 targeted checks; existing settings 71/71 and request-budget 44/44; 95 served scripts parse. |
 | Rust build, Clippy and focused regressions | Pinned Rust 1.97.1 all-target core/daemon check, Clippy with warnings denied and workspace formatting passed; focused backend regressions passed (19 passed, one ignored hardware test run separately). |
 | Actual macOS representative comparison | Passed against local Jellyfin FFmpeg 8.1.3: six warm-ups and 18 measured runs, exact 240 frames each, no fallback. Native VideoToolbox decode/scaling and Metal HDR tone mapping selected. |

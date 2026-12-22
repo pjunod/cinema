@@ -124,7 +124,7 @@ Mac prepared while a fresh install stays permanently unavailable. Restart
 and reprobe do not fix an absent input. Unbounded first-start generation would
 also violate the intended responsiveness contract.
 
-**Evidence:** the current [pipeprobe](../../crates/plurxd/src/pipeprobe.rs)
+**Evidence:** the current [pipeprobe](../../crates/plurxd-media/src/pipeprobe.rs)
 generates and caches its own HDR10 fixture. It is not a provisioner for the
 proposed collection of Mac graph classes.
 

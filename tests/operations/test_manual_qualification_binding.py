@@ -119,6 +119,68 @@ class ManualQualificationBindingCase(unittest.TestCase):
         self.assertIn("needs.scope.outputs.qualification != 'true'", publish_main)
         self.assertNotIn("GITHUB_HEAD_REF:", workflow)
 
+    def test_the_final_receipt_keeps_a_qualified_base_that_live_main_still_contains(self):
+        # #2734, 2026-12-20: a landing during the 2.5-hour run used to void it
+        # at this last step. An effort promotion now keeps the dispatched base
+        # when live main contains it; an ordinary source gate stays exact.
+        head, base, later = "a" * 40, "b" * 40, "e" * 40
+        def environment(ref):
+            return dict(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REPOSITORY="noirr/plurx",
+                        GITHUB_SHA=head, GITHUB_REF="refs/heads/" + ref, GITHUB_RUN_ID="900",
+                        GITHUB_RUN_ATTEMPT="1", PLURX_PROMOTION_PR="42",
+                        GITHUB_WORKFLOW_REF="noirr/plurx/.forgejo/workflows/ci.yml@refs/heads/" + ref,
+                        PLURX_PROMOTION_HEAD_SHA=head, PLURX_PROMOTION_BASE_SHA=base)
+        def resolve(ref, pull_base, history, **options):
+            pr = dict(number=42, state="open", merged=False,
+                      head=dict(ref=ref, sha=head, repo=dict(full_name="noirr/plurx")),
+                      base=dict(ref="main", sha=pull_base, repo=dict(full_name="noirr/plurx")))
+            def fetch(_environment, path):
+                if path == "/pulls/42":
+                    return deepcopy(pr)
+                if path == "/branches/main":
+                    return dict(commit=dict(id=later))
+                return dict(commit=dict(id=head))
+            with patch.object(q, "api_document", side_effect=fetch), \
+                 patch.object(q, "git_object", return_value=head), \
+                 patch.object(q, "is_ancestor", side_effect=lambda _, older, newer: (older, newer) in history):
+                return q._resolve_manual_binding_and_pull(environment(ref), ROOT, **options)[0]
+        contained = {(base, later), (base, head)}
+        for pull_base in (later, base):
+            with self.subTest(pull_base=pull_base):
+                binding = resolve("effort/queue", pull_base, contained, main_may_move=True)
+                self.assertEqual((binding["schema"], binding["base_sha"], binding["head_sha"]), (1, base, head))
+        refusals = [
+            ("effort/queue", later, {(base, head)}, dict(main_may_move=True), "does not contain"),
+            ("effort/queue", "d" * 40, contained, dict(main_may_move=True), "base differs"),
+            ("effort/queue", later, contained, {}, "mismatch"),
+            ("codex/task", later, contained, dict(main_may_move=True), "mismatch"),
+        ]
+        for ref, pull_base, history, options, pattern in refusals:
+            with self.subTest(ref=ref, pull_base=pull_base, options=options), \
+                 self.assertRaisesRegex(q.QualificationError, pattern):
+                resolve(ref, pull_base, history, **options)
+        # The final receipt step and preflight's history baseline ask with
+        # main_may_move; the scope binding does not.
+        results = {name: "success" for name in q.REQUIRED_JOBS}
+        start = resolve("effort/queue", base, contained, main_may_move=True)
+        env = dict(environment("effort/queue"), PLURX_PROMOTION_BINDING=json.dumps(start),
+                   PLURX_QUALIFICATION_RESULTS=json.dumps(results))
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, env, clear=True), \
+             patch.object(q, "_resolve_manual_binding_and_pull", return_value=(start, {})) as live, \
+             patch.object(q, "git_object", side_effect=[head, "c" * 40]), redirect_stdout(io.StringIO()):
+            self.assertEqual(q.main(["--output", str(Path(temporary) / "receipt.json")]), 0)
+        self.assertEqual(live.call_args.kwargs, {"main_may_move": True})
+        from validation import history
+        with patch.object(q, "_resolve_manual_binding_and_pull", return_value=(start, {})) as live:
+            self.assertEqual(q.resolve_manual_binding(env, ROOT, main_may_move=True), start)
+        self.assertEqual(live.call_args.kwargs, {"main_may_move": True})
+        self.assertIn("resolve_manual_binding(environment, root, main_may_move=True)",
+                      (ROOT / "validation/history.py").read_text())
+        with patch.object(q, "_resolve_manual_binding_and_pull", return_value=(start, {})) as live:
+            q.bind_manual_scope(env, ROOT)
+        self.assertEqual(live.call_args.kwargs, {})
+        del history
+
 
 if __name__ == "__main__":
     unittest.main()

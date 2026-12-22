@@ -170,6 +170,20 @@ pub fn ensure_resolved(i: &InstallationV1, active: Option<&JournalV1>) -> Result
     }
     Ok(())
 }
+/// Whether `plurx-recovery --transaction` can finish this journal without a
+/// person inspecting packages or closures first. The CLI prints the command
+/// only for these, and a native bootstrap settles them itself.
+pub fn native_recoverable(i: &InstallationV1, j: &JournalV1) -> bool {
+    match j.phase {
+        Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop => true,
+        Phase::Restoring => {
+            j.operation == Operation::Upgrade
+                && i.last_transaction_id.as_deref() == Some(&j.transaction_id)
+        }
+        Phase::Installing => j.rollback == Rollback::BinaryCompatible,
+        _ => false,
+    }
+}
 fn recovery_message(i: &InstallationV1, j: &JournalV1, mut message: String) -> String {
     if matches!(i.method, InstallMethod::LinuxDeb | InstallMethod::LinuxRpm)
         && matches!(
@@ -407,6 +421,9 @@ pub fn clean_receipt_matches(j: &JournalV1, r: &ShutdownReceiptV1) -> bool {
         && r.http_drained
         && r.store_closed
         && r.exit_class == ExitClass::Clean
+        && r.children_reaped
+            .as_ref()
+            .is_none_or(|children| children.survivors.is_empty())
 }
 /// Older daemons refuse immediately on a busy idle check. Retrying only
 /// that refusal lets a transient job finish without a second install. An
@@ -477,6 +494,20 @@ pub fn stop_clean(i: &InstallationV1, store: &TransactionStore, j: &mut JournalV
     let receipt: ShutdownReceiptV1 = i
         .receipt_dir()?
         .json(&format!("{}.json", j.transaction_id))?;
+    if let Some(survivors) = receipt
+        .children_reaped
+        .as_ref()
+        .map(|children| &children.survivors)
+        .filter(|survivors| !survivors.is_empty())
+    {
+        return Err(Error::new(
+            ErrorCode::UnsafeShutdown,
+            format!(
+                "the server stopped but could not end {}; executable replacement refused",
+                crate::descendants::describe(survivors)
+            ),
+        ));
+    }
     if !clean_receipt_matches(j, &receipt) {
         return Err(Error::new(ErrorCode::UnsafeShutdown, "missing/mismatched/unclean drain and store-close receipt; executable replacement refused"));
     }

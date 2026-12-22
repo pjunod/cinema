@@ -1206,7 +1206,7 @@ pub fn analysis_backoff_ms(identity: &str, attempt: i64, base_ms: i64, max_ms: i
         .clamp(1_000, max_ms.max(1_000))
 }
 
-/// Portable SQLite/Postgres projection used by both store backends. Retained
+/// SQLite projection used by both store backends (SQLite and hiqlite). Retained
 /// request generations are authoritative history. A mutable worker job is
 /// attached only to the newest request that references its cache key; jobs
 /// created solely by background analysis remain standalone rows.
@@ -1250,7 +1250,26 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
               THEN job.not_before_ms ELSE request.not_before_ms END AS not_before_ms,
          COALESCE(request.last_error_code, '') AS request_error_code,
          CASE WHEN request.cache_rank = 1 THEN COALESCE(job.last_error_code, '') ELSE '' END AS job_error_code,
-         CASE WHEN request.cache_rank = 1 THEN COALESCE(job.attempt_errors, '') ELSE '' END AS job_attempt_errors,
+         -- The attached job's history, or for a request without one (one that
+         -- failed before it resolved to a worker row, or an older generation)
+         -- its own charged attempts, oldest first and bounded to the last 32.
+         -- An uncharged retry gives its attempt number back, so the last claim
+         -- at each attempt number is the one that spent it.
+         CASE WHEN request.cache_rank = 1 AND job.cache_key IS NOT NULL
+              THEN COALESCE(job.attempt_errors, '')
+              ELSE COALESCE((SELECT group_concat(code, ',') FROM (
+                     SELECT code FROM (
+                       SELECT terminal_code AS code, claim_epoch AS epoch FROM (
+                         SELECT attempt.terminal_code, attempt.claim_epoch,
+                                ROW_NUMBER() OVER (PARTITION BY attempt.attempt
+                                  ORDER BY attempt.claim_epoch DESC) AS spent
+                           FROM analysis_attempts attempt
+                          WHERE attempt.request_id = request.request_id)
+                        WHERE spent = 1
+                          AND COALESCE(terminal_code, '') NOT IN ('', 'attempt_limit')
+                        ORDER BY claim_epoch DESC LIMIT 32)
+                      ORDER BY epoch)), '')
+         END AS job_attempt_errors,
          CASE WHEN request.cache_rank = 1 THEN COALESCE(job.index_retry_deadline_ms, 0) ELSE 0 END AS index_retry_deadline_ms,
          CASE WHEN request.cache_rank = 1 THEN COALESCE(job.index_diagnostic_json, '') ELSE '' END AS index_diagnostic_json,
          request.created_at_ms AS created_at_ms,
@@ -1337,22 +1356,13 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
     FROM classified_base
 )"#;
 
-/// Bounded, join-free projection for the frequently polled status cards.
-/// Operator requests already have a hard retained-history cap. Standalone
-/// terminal worker rows are restricted to the newest retained window while
-/// active and request-referenced jobs are always included.
-pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH request_ranked AS (
-  SELECT request.*, ROW_NUMBER() OVER (
-    PARTITION BY COALESCE(NULLIF(result_cache_key, ''), request_id), target_node_id
-    ORDER BY updated_at_ms DESC, request_id DESC) AS cache_rank
-    FROM analysis_requests request
-), summary_job_keys AS (
-  SELECT result_cache_key AS cache_key, target_node_id FROM analysis_requests
-   WHERE result_cache_key IS NOT NULL AND result_cache_key <> ''
-  UNION
+/// Compact projection for the frequently polled status cards.
+pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH summary_job_keys AS (
+  -- Active and terminal states are disjoint. Keep the global terminal cut
+  -- ahead of standalone deduplication so referenced jobs still count toward it.
   SELECT cache_key, target_node_id FROM cluster_fragment_index_jobs
    WHERE state IN ('queued', 'running')
-  UNION
+  UNION ALL
   SELECT cache_key, target_node_id FROM (
     SELECT cache_key, target_node_id, updated_at_ms FROM (
       SELECT cache_key, target_node_id, updated_at_ms FROM cluster_fragment_index_jobs
@@ -1373,27 +1383,63 @@ pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH request_ranked AS (
   SELECT job.* FROM cluster_fragment_index_jobs job
   JOIN summary_job_keys keys ON keys.cache_key = job.cache_key
    AND keys.target_node_id = job.target_node_id
-), summary_canonical AS (
-  SELECT 'request:' || request.request_id AS row_key,
-         request.file_id AS file_id,
+), summary_request_jobs AS MATERIALIZED (
+  SELECT request.request_id, request.file_id, request.target_node_id, request.component,
+         request.state AS request_state, request.last_error_code AS request_error_code,
+         request.updated_at_ms AS request_updated_at_ms,
+         job.cache_key, job.state AS job_state, job.last_error_code AS job_error_code,
+         job.updated_at_ms AS job_updated_at_ms,
+         -- A request without a job only needs its rank when the default job
+         -- timestamp (zero) would outrank its stored timestamp.
          CASE
-           WHEN request.cache_rank = 1 AND job.state = 'ready'
-             AND request.component = 'fragment_index'
-             AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_locations location
-                  WHERE location.cache_key = job.cache_key
-                    AND location.node_id = request.target_node_id)
-             THEN request.state
-           WHEN request.cache_rank = 1 THEN COALESCE(job.state, request.state)
-           ELSE request.state
-         END AS state,
-         COALESCE(request.last_error_code, '') AS request_error_code,
-         CASE WHEN request.cache_rank = 1 THEN COALESCE(job.last_error_code, '') ELSE '' END AS job_error_code,
-         CASE WHEN request.cache_rank = 1 AND COALESCE(job.updated_at_ms, 0) > request.updated_at_ms
-              THEN job.updated_at_ms ELSE request.updated_at_ms END AS updated_at_ms
-    FROM request_ranked request
-    LEFT JOIN summary_jobs job
-      ON request.cache_rank = 1 AND job.cache_key = request.result_cache_key
+           WHEN (job.cache_key IS NOT NULL OR request.updated_at_ms < 0)
+             AND NOT EXISTS (
+               SELECT 1 FROM analysis_requests newer
+                WHERE newer.result_cache_key =
+                        COALESCE(NULLIF(request.result_cache_key, ''), request.request_id)
+                  AND newer.result_cache_key <> ''
+                  AND newer.target_node_id = request.target_node_id
+                  AND (newer.updated_at_ms, newer.request_id) >
+                        (request.updated_at_ms, request.request_id)
+             )
+             -- An unlinked request's ID can also be another request's cache key.
+             AND NOT EXISTS (
+               SELECT 1 FROM analysis_requests fallback
+                WHERE fallback.request_id =
+                        COALESCE(NULLIF(request.result_cache_key, ''), request.request_id)
+                  AND NULLIF(fallback.result_cache_key, '') IS NULL
+                  AND fallback.target_node_id = request.target_node_id
+                  AND (fallback.updated_at_ms, fallback.request_id) >
+                        (request.updated_at_ms, request.request_id)
+             )
+           THEN 1 ELSE 0
+         END AS newest
+    FROM analysis_requests request
+    LEFT JOIN cluster_fragment_index_jobs job
+      ON job.cache_key = request.result_cache_key
      AND job.target_node_id = request.target_node_id
+     -- A nonempty reference can attach a job in any state or age. An empty
+     -- key can only attach if the job qualifies for the standalone window.
+     AND (request.result_cache_key <> '' OR EXISTS (
+           SELECT 1 FROM summary_job_keys candidate
+            WHERE candidate.cache_key = '' AND candidate.target_node_id = request.target_node_id
+         ))
+), summary_canonical AS (
+  SELECT 'request:' || request_id AS row_key, file_id,
+         CASE
+           WHEN newest = 1 AND job_state = 'ready' AND component = 'fragment_index'
+             AND NOT EXISTS (
+               SELECT 1 FROM cluster_fragment_index_locations location
+                WHERE location.cache_key = request.cache_key AND location.node_id = request.target_node_id
+             ) THEN request_state
+           WHEN newest = 1 THEN COALESCE(job_state, request_state)
+           ELSE request_state
+         END AS state,
+         COALESCE(request_error_code, '') AS request_error_code,
+         CASE WHEN newest = 1 THEN COALESCE(job_error_code, '') ELSE '' END AS job_error_code,
+         CASE WHEN newest = 1 AND COALESCE(job_updated_at_ms, 0) > request_updated_at_ms
+              THEN job_updated_at_ms ELSE request_updated_at_ms END AS updated_at_ms
+    FROM summary_request_jobs request
   UNION ALL
   SELECT 'job:' || job.cache_key || ':' || job.target_node_id AS row_key, job.file_id AS file_id,
          job.state AS state, '' AS request_error_code,
@@ -1419,6 +1465,34 @@ pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH request_ranked AS (
          END AS disposition
     FROM summary_canonical
 )"#;
+
+pub(super) fn analysis_status_summary_sql() -> String {
+    format!(
+        r#"{ANALYSIS_SUMMARY_CTE}, summary_totals AS (
+    SELECT COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN disposition IN ('working', 'automatic') THEN 1 ELSE 0 END), 0) AS working,
+           COALESCE(SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
+           COALESCE(SUM(CASE WHEN state = 'running' THEN 1 ELSE 0 END), 0) AS running,
+           COALESCE(SUM(CASE WHEN state = 'submitted' THEN 1 ELSE 0 END), 0) AS submitted,
+           COALESCE(SUM(CASE WHEN disposition = 'attention' THEN 1 ELSE 0 END), 0) AS attention,
+           COALESCE(SUM(CASE WHEN disposition IN ('expected', 'unsupported') THEN 1 ELSE 0 END), 0) AS expected,
+           COALESCE(SUM(CASE WHEN disposition = 'ready' THEN 1 ELSE 0 END), 0) AS ready
+      FROM summary_classified
+), latest_attention AS (
+    SELECT COALESCE(NULLIF(job_error_code, ''), request_error_code) AS error_code,
+           file_id, updated_at_ms
+      FROM summary_classified
+     WHERE disposition = 'attention'
+     ORDER BY updated_at_ms DESC, row_key LIMIT 1
+)
+SELECT summary_totals.*,
+       COALESCE(latest_attention.error_code, '') AS latest_error_code,
+       COALESCE(latest_attention.file_id, 0) AS latest_error_file_id,
+       COALESCE(latest_attention.updated_at_ms, 0) AS latest_error_updated_at_ms
+FROM summary_totals LEFT JOIN latest_attention ON TRUE"#
+    )
+}
+
 const BLOB_MAGIC: &[u8; 8] = b"PLRXIDX2";
 const BLOB_FORMAT_VERSION: u16 = 2;
 const ROW_BYTES: usize = 24;
@@ -1607,6 +1681,11 @@ impl SubtitleSourceStamp {
 pub const SUBTITLE_SOURCE_REPAIR_LIMIT: i64 = 3;
 pub const SUBTITLE_SOURCE_REPAIR_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS: i64 = 120_000;
+
+/// Background subtitle requests still waiting for a worker. Backfill adds
+/// work only while this is below its depth target, so the backlog it keeps is
+/// bounded by what the workers can take, not by the uncovered library.
+pub(crate) const SUBTITLE_BACKFILL_QUEUED: &str = "SELECT COUNT(*) AS count FROM analysis_requests WHERE component = 'subtitle_source' AND trigger = 'background' AND state = 'queued'";
 
 /// An already-ready request can still have an eligible ordinal without
 /// settled extraction coverage. Keep this predicate identical in the two
@@ -2051,6 +2130,10 @@ pub(crate) fn analysis_request_stranded_sql(live: &str) -> String {
 /// A reused ID without a matching generation cannot succeed when capacity returns.
 pub(crate) fn analysis_admission_refusal_sql() -> String {
     let stranded = analysis_request_stranded_sql("input.engines");
+    let draining = super::background_jobs_observation::analysis_lane_draining_sql(
+        "json_extract(req,'$.priority')",
+        "json_extract(req,'$.trigger')",
+    );
     format!(
         "WITH input AS (SELECT $1 AS req, $2 AS engines, $3 AS headroom, $4 AS inserted)
          SELECT CASE WHEN inserted THEN 0
@@ -2069,6 +2152,7 @@ pub(crate) fn analysis_admission_refusal_sql() -> String {
              THEN 2
            WHEN EXISTS (SELECT 1 FROM analysis_requests WHERE request_id = json_extract(req,'$.request_id'))
              THEN 5
+           WHEN {draining} THEN 6
            WHEN (SELECT COUNT(*) FROM analysis_requests WHERE state IN ('queued','running','submitted'))
                   >= {MAX_ACTIVE_ANALYSIS_REQUESTS} * {ANALYSIS_BACKLOG_BOUND_FACTOR} + headroom THEN 3
            WHEN (SELECT COUNT(*) FROM analysis_requests WHERE state IN ('queued','running','submitted')
@@ -2094,6 +2178,7 @@ pub(crate) fn analysis_admission_error(reason: usize) -> StoreError {
         4 => QueueFull,
         0 => StateChanged,
         5 => GenerationConflict,
+        6 => Draining,
         _ => return StoreError::Database(format!("unknown analysis admission result {reason}")),
     })
 }
@@ -2250,6 +2335,18 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
         now_ms: i64,
         limit: i64,
     ) -> Result<Vec<SubtitleBackfillCandidate>, StoreError>;
+
+    /// Background (backfill) subtitle requests that are queued and not yet
+    /// claimed, cluster-wide.
+    ///
+    /// The count is a local replica read and may lag the committed queue. It
+    /// only sizes the backfill's runway, a soft depth rather than a limit:
+    /// the one leased backfill tick enqueues a small batch at a time, and
+    /// each enqueue is a deduplicating replicated write. A stale answer can
+    /// overshoot the depth only by the batches enqueued while this replica
+    /// lags (normally the last one), or skip one tick's top-up, so no
+    /// quorum read is spent on it.
+    async fn subtitle_backfill_queued(&self) -> Result<i64, StoreError>;
 
     /// Atomically join or create a request. `None` means the bounded repair
     /// budget has been exhausted for this stamp during the preceding day.
@@ -2508,12 +2605,6 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
 
     /// Fold terminal fragment-index results into submitted operator requests.
     async fn settle_analysis_requests(&self, now_ms: i64) -> Result<u64, StoreError>;
-
-    async fn prune_analysis_requests(
-        &self,
-        older_than_ms: i64,
-        limit: i64,
-    ) -> Result<u64, StoreError>;
 
     async fn analysis_requests(&self, limit: i64) -> Result<Vec<AnalysisRequest>, StoreError>;
 

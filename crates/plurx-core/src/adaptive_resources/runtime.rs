@@ -12,12 +12,12 @@ use uuid::Uuid;
 
 use super::{
     physical_graph, AdmissionRefusal, Entry, LedgerSnapshot, ReservationBinding, ReservationState,
-    ResourceLedger, ResourceVector, TaskClaim, MAX_RESERVATIONS,
+    ResourceLedger, ResourceVector, State, TaskClaim, MAX_RESERVATIONS,
 };
 use crate::process::observation::{Metric, ProcessObserver, UnknownReason};
 use crate::resource_custody::{
-    BootIdentity, CustodyError, CustodyJournal, OpenOptions, OwnerIdentity, Phase, PlatformDomain,
-    ProcessIdentity, RecoverySnapshot, Role,
+    BootIdentity, CustodyError, CustodyJournal, ObligationRecord, OpenOptions, OwnerIdentity,
+    Phase, PlatformDomain, ProcessIdentity, RecoverySnapshot, Role,
 };
 
 pub mod application;
@@ -127,6 +127,7 @@ pub struct NodeResourceRuntime {
     #[cfg(target_os = "linux")]
     finite_policy: Mutex<finite_policy::FinitePolicyRegistry>,
     recovered_bindings: BTreeMap<Uuid, ReservationBinding>,
+    quarantined_extinct_copies: BTreeSet<Uuid>,
     // Original restored census custody exists before native imports can open.
     // Only installation of that obligation's runtime placeholder takes it.
     #[cfg_attr(
@@ -164,12 +165,25 @@ pub struct NodeResourceRuntime {
     operations: Mutex<operations::Operations>,
     // Immutable actual daemon configuration, not a path authorized by audit JSON.
     rendition_root: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    rendition_root_is_canonical: bool,
 }
 
 impl NodeResourceRuntime {
     /// Blocking startup composition. There is deliberately no empty fallback on
     /// open or reconstruction failure, and no retry as FirstInstallation.
     pub fn open(options: OpenOptions) -> Result<Self, RuntimeOpenError> {
+        Self::open_for_rendition_root(options, None)
+    }
+
+    fn open_for_rendition_root(
+        options: OpenOptions,
+        rendition_root: Option<PathBuf>,
+    ) -> Result<Self, RuntimeOpenError> {
+        #[cfg(target_os = "linux")]
+        let rendition_root_is_canonical = rendition_root
+            .as_deref()
+            .is_some_and(recovery::canonical_quarantine_root);
         #[cfg(target_os = "linux")]
         let history_directory = options.data_dir.clone();
         let owner = options.owner.clone();
@@ -189,12 +203,32 @@ impl NodeResourceRuntime {
                 unix_ms,
             )))
         };
-        // Physical hard bounds have not been observed yet. Unknown is NOT an
-        // unbounded cap or zero usage; every recovered cost still counts in full.
-        let (ledger, recovered_bindings) = restore_accounting(
+        // Start with unknown physical capacity and the validated journal. Only
+        // the exact extinct-copy proof can remove an old active producer from
+        // admission accounting, and only under the canonical scratch fence.
+        #[cfg(target_os = "linux")]
+        let quarantined_extinct_copies: BTreeSet<_> = recovered
+            .obligations
+            .iter()
+            .filter(|record| extinct_copy_admission_charge(record).is_some())
+            .map(|record| record.obligation_id)
+            .filter(|id| {
+                extinct_copy_matches_root(
+                    &journal,
+                    rendition_root
+                        .as_deref()
+                        .filter(|_| rendition_root_is_canonical),
+                    *id,
+                )
+            })
+            .collect();
+        #[cfg(not(target_os = "linux"))]
+        let quarantined_extinct_copies = BTreeSet::new();
+        let (ledger, recovered_bindings) = restore_accounting_with_extinct_copies(
             0,
             Metric::Unknown(UnknownReason::InsufficientEvidence),
             &recovered,
+            |id| quarantined_extinct_copies.contains(&id),
         )?;
         let affected_owners = super::owner_inventory::OwnerInventory::new();
         let recovered_inventory = affected_owners
@@ -226,6 +260,7 @@ impl NodeResourceRuntime {
             #[cfg(target_os = "linux")]
             finite_policy: Mutex::new(finite_policy::FinitePolicyRegistry::default()),
             recovered_bindings,
+            quarantined_extinct_copies,
             recovered_inventory: Mutex::new(recovered_inventory),
             #[cfg(target_os = "linux")]
             recovered_s: Mutex::new(BTreeMap::new()),
@@ -253,7 +288,9 @@ impl NodeResourceRuntime {
                     .map(|metadata| metadata.ino())
             },
             operations: Mutex::new(operations::Operations::default()),
-            rendition_root: None,
+            rendition_root,
+            #[cfg(target_os = "linux")]
+            rendition_root_is_canonical,
         })
     }
 
@@ -269,8 +306,7 @@ impl NodeResourceRuntime {
         options: OpenOptions,
         root: PathBuf,
     ) -> Result<Self, RuntimeOpenError> {
-        let mut runtime = Self::open(options)?;
-        runtime.rendition_root = Some(root);
+        let runtime = Self::open_for_rendition_root(options, Some(root))?;
         #[cfg(target_os = "linux")]
         {
             runtime
@@ -283,6 +319,26 @@ impl NodeResourceRuntime {
 
     pub fn accounting(&self) -> Result<LedgerSnapshot, AdmissionRefusal> {
         self.ledger.snapshot()
+    }
+
+    /// Report accounting and the number of current unknown holds backed by the
+    /// original extinct-copy proof and the canonical output quarantine.
+    /// The count is taken under the same lock as the ordinary accounting.
+    pub fn accounting_with_quarantined_extinct_copies(
+        &self,
+    ) -> Result<(LedgerSnapshot, usize), AdmissionRefusal> {
+        let state = self
+            .ledger
+            .inner
+            .lock()
+            .map_err(|_| AdmissionRefusal::Unavailable)?;
+        let quarantined = quarantined_extinct_copy_count(
+            &state,
+            &self.recovered,
+            &self.recovered_bindings,
+            |id| self.quarantined_extinct_copies.contains(&id),
+        );
+        Ok((self.ledger.snapshot_locked(&state), quarantined))
     }
 
     /// Advisory owner counts only. A busy or oversized book is unavailable,
@@ -335,17 +391,57 @@ impl NodeResourceRuntime {
         self.has_recovered_obligations()
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub fn has_unreconciled_custody_outside_rolling_copy_quarantine(&self) -> bool {
+        self.has_unreconciled_custody()
+    }
+
     /// Complete only the supported exact recovery operations before ordinary
     /// cleanup/serving. Unknown old domains remain fully held and refuse startup.
     pub async fn reconcile_startup_recovery(&self) -> Result<(), RuntimeOpenError> {
         #[cfg(target_os = "linux")]
         {
-            self.reconcile_recovered_s_imports(Instant::now() + std::time::Duration::from_secs(30))
-                .await?;
-            self.reconcile_recovered_r_imports(Instant::now() + std::time::Duration::from_secs(30))
-                .await?;
-            self.cleanup_recovered_r_outputs(Instant::now() + std::time::Duration::from_secs(30))
-                .await?;
+            // Every phase runs even when an earlier one failed for some job;
+            // a later phase skips only the jobs that are not ready for it.
+            let window = || Instant::now() + std::time::Duration::from_secs(30);
+            let results = [
+                self.reconcile_recovered_s_imports(window()).await,
+                self.dispose_cleanup_only_recovered_s(window()).await,
+                self.reconcile_recovered_r_imports(window()).await,
+                self.cleanup_recovered_r_outputs(window()).await,
+            ];
+            if let Some(error) = results.into_iter().find_map(Result::err) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// The daemon's startup step after open: reconcile every supported exact
+    /// recovery. A recovered job that stays unreconciled never stops the
+    /// daemon: its obligation keeps its full ledger charge (admission cannot
+    /// reuse that capacity), its paths stay excluded from every sweeper through
+    /// [`Self::protects_output_path`], and startup scratch cleanup preserves the
+    /// managed scratch root while any recovered obligation exists. Only that
+    /// job's own resources are withheld; everything else serves. Errors that
+    /// mean the journal itself cannot be trusted still fail startup. The daemon
+    /// and the restart tests both call exactly this.
+    pub async fn finish_daemon_startup(&self) -> Result<(), RuntimeOpenError> {
+        if let Err(error) = self.reconcile_startup_recovery().await {
+            if !(self.has_recovered_obligations() && error.can_retain_custody()) {
+                return Err(error);
+            }
+            tracing::warn!(
+                target: "plurxd::resource_runtime",
+                %error,
+                "a recovered job's custody stays held and charged; serving continues"
+            );
+        }
+        if self.has_unreconciled_custody() {
+            tracing::warn!(
+                target: "plurxd::resource_runtime",
+                "serving with unreconciled recovered job custody held and charged"
+            );
         }
         Ok(())
     }
@@ -381,6 +477,26 @@ pub enum RuntimeOpenError {
     Custody(#[from] CustodyError),
     #[error("resource custody accounting reconstruction unavailable")]
     Accounting(AdmissionRefusal),
+}
+
+impl RuntimeOpenError {
+    /// A failure of one recovered job's reconciliation, which leaves that
+    /// job's custody durably held and charged, as opposed to a journal or
+    /// storage failure that makes every charge untrustworthy.
+    fn can_retain_custody(&self) -> bool {
+        use crate::resource_custody::ErrorKind;
+
+        match self {
+            Self::Accounting(_) => true,
+            Self::Custody(error) => matches!(
+                error.kind,
+                ErrorKind::Conflict
+                    | ErrorKind::QueueFull
+                    | ErrorKind::Deadline
+                    | ErrorKind::IdentityMismatch
+            ),
+        }
+    }
 }
 
 impl From<AdmissionRefusal> for RuntimeOpenError {
@@ -460,10 +576,88 @@ fn role_key(role: Role) -> u8 {
 /// Runs after complete journal validation, before publishing the runtime. Fresh
 /// local bindings replace disk IDs as accounting identity. No ResourceReservation,
 /// RetainedRole, CleanupAuthority or graph acquisition capability is returned.
+#[cfg(test)]
 fn restore_accounting(
     epoch: u64,
     cap: Metric<ResourceVector>,
     recovered: &RecoverySnapshot,
+) -> Result<(ResourceLedger, BTreeMap<Uuid, ReservationBinding>), AdmissionRefusal> {
+    restore_accounting_with_extinct_copies(epoch, cap, recovered, |_| false)
+}
+
+#[cfg(target_os = "linux")]
+fn extinct_copy_matches_root(
+    journal: &CustodyJournal,
+    root: Option<&Path>,
+    obligation: Uuid,
+) -> bool {
+    root.is_some_and(|root| {
+        journal
+            .extinct_copy_admission_path(obligation)
+            .is_some_and(|path| path.parent() == Some(root))
+    })
+}
+
+fn extinct_copy_admission_charge(record: &ObligationRecord) -> Option<ResourceVector> {
+    crate::resource_custody::extinct_rolling_copy_capacity(record.resources).filter(|_| {
+        record.trial_group_id.is_none()
+            && record.memory_claim == super::MemoryClaim::UnknownProducerPeak
+            && matches!(
+                record.phase,
+                Phase::AcquisitionPossible | Phase::Sealed | Phase::UnknownHeld
+            )
+    })
+}
+
+fn quarantined_extinct_copy_count(
+    state: &State,
+    recovered: &RecoverySnapshot,
+    bindings: &BTreeMap<Uuid, ReservationBinding>,
+    is_extinct_copy: impl Fn(Uuid) -> bool,
+) -> usize {
+    if state.invalid || state.native_overage_fenced {
+        return 0;
+    }
+    recovered
+        .obligations
+        .iter()
+        .filter(|record| {
+            let id = record.obligation_id;
+            if !is_extinct_copy(id) {
+                return false;
+            }
+            let Some(charge) = extinct_copy_admission_charge(record) else {
+                return false;
+            };
+            bindings.get(&id).is_some_and(|binding| {
+                state
+                    .entries
+                    .get(&binding.reservation)
+                    .is_some_and(|entry| {
+                        entry.binding == *binding
+                            && entry.durable == Some(id)
+                            && entry.state == ReservationState::UnknownHeld
+                            && entry.custody.is_none()
+                            && entry.family_role.is_none()
+                            && entry.resources == charge
+                            && matches!(
+                                entry.memory_claim,
+                                super::MemoryClaim::KnownBounded {
+                                    active_producer: false
+                                }
+                            )
+                            && entry.task_claim == TaskClaim::NoProducer
+                    })
+            })
+        })
+        .count()
+}
+
+fn restore_accounting_with_extinct_copies(
+    epoch: u64,
+    cap: Metric<ResourceVector>,
+    recovered: &RecoverySnapshot,
+    is_extinct_copy: impl Fn(Uuid) -> bool,
 ) -> Result<(ResourceLedger, BTreeMap<Uuid, ReservationBinding>), AdmissionRefusal> {
     let invalid = AdmissionRefusal::Unavailable;
     if recovered.journal_id.is_nil()
@@ -572,7 +766,21 @@ fn restore_accounting(
     {
         let mut state = ledger.inner.lock().map_err(|_| invalid)?;
         let mut trial_members = BTreeSet::new();
+        let mut effective_total = ResourceVector::default();
         for record in &recovered.obligations {
+            let mut resources = record.resources;
+            let mut memory_claim = record.memory_claim;
+            if let Some(charge) = extinct_copy_admission_charge(record)
+                .filter(|_| is_extinct_copy(record.obligation_id))
+            {
+                // The old process has exited. Its scratch, memory and handles
+                // stay charged while the original output remains protected.
+                resources = charge;
+                memory_claim = super::MemoryClaim::KnownBounded {
+                    active_producer: false,
+                };
+            }
+            effective_total = effective_total.checked_add(resources).ok_or(invalid)?;
             let id = state.next_reservation;
             state.next_reservation = id.checked_add(1).ok_or(invalid)?;
             let binding = ReservationBinding {
@@ -591,11 +799,11 @@ fn restore_accounting(
                     // process only holds their validated role projection.
                     // No single live family is allowed to adopt old custody.
                     family_role: None,
-                    resources: record.resources,
-                    memory_claim: record.memory_claim,
+                    resources,
+                    memory_claim,
                     // Contained ceilings are not persisted, so a restored
                     // root never proves its task bound and stays serialized.
-                    task_claim: TaskClaim::from_processes(record.resources.processes),
+                    task_claim: TaskClaim::from_processes(resources.processes),
                     contained: None,
                     state: ReservationState::UnknownHeld,
                     custody: None,
@@ -607,7 +815,7 @@ fn restore_accounting(
                 trial_members.insert(id);
             }
         }
-        state.used = total;
+        state.used = effective_total;
         // Conflicting restored producer claims keep complete custody and
         // accounting, while refusing every new expansion until reconciled.
         if state.memory_claims_fit(&[]).is_err() {

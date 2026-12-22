@@ -1,6 +1,6 @@
 # Desktop controls — run and maintain one local server
 
-**Status:** open · **Updated:** 2026-10-19 · implementation and native qualification in progress.
+**Status:** open · **Updated:** 2026-12-06 · implementation and native qualification in progress.
 
 Companion to [the desktop implementation ledger](../features/DESKTOP-TRAY-IMPLEMENTATION.md)
 and [upgrade recovery](../features/DESKTOP-UPGRADE-TRANSACTION.md). This document
@@ -23,7 +23,8 @@ controller and Swift companion as well as the daemon, prepares the complete
 runtime before changing the service, and opens the installed app in the GUI
 login. Building or copying `plurxd` alone does not install a menu-bar app. To
 reopen the installed companion, run `open "$HOME/Applications/Plurx Server.app"`.
-Choose **Show tray app at login** in its menu for future logins. The explicit
+Its first launch turns **Show tray app at login** on once; an explicit Off in
+its menu is kept on every later launch. The explicit
 `--server-only` installer option retains the legacy daemon-only installation
 for operators who deliberately do not want desktop controls.
 
@@ -107,9 +108,17 @@ remote server.
 Restart ask for interruption confirmation. A running daemon first fences new
 admissions, proves its active workload and cluster constraints permit the
 operation, drains HTTP bodies and recording finalization, and closes its store.
-The controller requires the exact old process to disappear and a matching clean
-shutdown receipt. An unresponsive server, failed drain, stale identity or failed
-store close produces a specific error; the app does not force-kill the process.
+It then starts no more child processes and ends every one still running —
+including any that started their own process group, which launchd would leave
+behind — and reports them in the receipt; one that will not end makes the stop
+unclean. The controller requires the exact old process to disappear and a
+matching clean shutdown receipt, and before it replaces anything, while holding
+the exclusive launch lock, it refuses and names any process still executing from
+the installed runtime. An unresponsive server, failed drain, surviving child,
+stale identity or failed store close produces a specific error; the app does not
+force-kill the server. A server that was killed instead of stopped cannot reap:
+each child is journaled as it starts, and the next service launch ends what the
+journal names before the new server starts.
 For a multi-voter cluster, rolling restart/candidate rules still apply. A healthy
 sole-voter installation can accept explicit planned local downtime.
 
@@ -121,7 +130,7 @@ the tray available so it can be started again.
 | Preference | macOS | Linux |
 |---|---|---|
 | Start server automatically | Per-user LaunchAgent at GUI login; a menu-bar service is not a pre-login root daemon. | System service enablement at boot, independent of whether a GUI is present. |
-| Show tray app at login | Native login-item registration for the stable app. macOS may require approval in System Settings. The menu reflects the OS readback. | XDG autostart override for the current desktop user. The daemon's boot policy is unchanged. |
+| Show tray app at login | Native login-item registration for the stable app, on by default: the first launch registers it once and never again. macOS may require approval in System Settings. The menu reflects the OS readback. | XDG autostart override for the current desktop user. The daemon's boot policy is unchanged. |
 
 Changing automatic startup does not imply Start or Stop now. Existing disabled
 and stopped installations retain those choices across ordinary installation and

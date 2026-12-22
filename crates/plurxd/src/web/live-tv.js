@@ -189,12 +189,6 @@
     return { numerator: numerator / divisor, denominator: denominator / divisor };
   }
 
-  function pictureFrameText(frame) {
-    if (frame.width && frame.height) return `${frame.width}×${frame.height}`;
-    if (frame.height) return `Height ${frame.height}`;
-    return "Unavailable";
-  }
-
   function pictureDar(frame, sar) {
     if (!frame.width || !frame.height || !sar) return null;
     const numerator = frame.width * sar.numerator;
@@ -204,9 +198,6 @@
     return { numerator: numerator / divisor, denominator: denominator / divisor };
   }
 
-  function pictureRatioText(ratio) {
-    return ratio ? `${ratio.numerator}:${ratio.denominator}` : "Unavailable";
-  }
 
   function pictureFrameComparison(source, stream, provenance) {
     if (!source.width || !source.height || !stream.width || !stream.height) return "Unavailable";
@@ -249,23 +240,30 @@
     };
   }
 
-  function formatLiveTvPictureFacts(facts) {
+  // The picture fields Playback info draws for a Live TV session, keyed by
+  // field id, with their notes. A fact nobody reported is null, so its row
+  // is not drawn (PLAYBACK-INFO-DESIGN.md §1: no placeholders).
+  function liveTvPictureFieldValues(facts) {
+    const frame = value => value.width && value.height ? `${value.width}×${value.height}` : null;
+    const ratio = value => value ? `${value.numerator}:${value.denominator}` : null;
     return {
-      source_resolution: pictureFrameText(facts.source),
-      source_resolution_note: facts.sourceProvenance === "source_probe" ? "Source probe" :
-        facts.sourceProvenance === "channel_observation" ? "Last observed broadcast" : "Unavailable",
-      source_pixel_aspect: pictureRatioText(facts.sourceSar),
-      source_display_aspect: pictureRatioText(facts.sourceDar),
-      stream_frame: pictureFrameText(facts.stream),
-      stream_frame_note: facts.streamProvenance === "server_plan" ? "Planned output" : "Unavailable",
-      stream_pixel_aspect: "Not measured",
-      decode_resolution: pictureFrameText(facts.display),
-      decode_resolution_note: facts.displayProvenance === "player_presentation"
-        ? "Browser intrinsic dimensions" : "Unavailable",
-      frame_comparison: facts.frameComparison,
-      aspect_comparison: facts.aspectComparison,
+      values: {
+        source_resolution: frame(facts.source),
+        source_pixel_aspect: ratio(facts.sourceSar),
+        source_display_aspect: ratio(facts.sourceDar),
+        stream_frame: frame(facts.stream),
+        decode_resolution: frame(facts.display),
+        frame_comparison: facts.frameComparison === "Unavailable" ? null : facts.frameComparison,
+        aspect_comparison: facts.aspectComparison === "Not verified" ? null : facts.aspectComparison,
+      },
+      notes: {
+        ...(facts.sourceProvenance === "source_probe" ? { source_resolution: "Source probe" } :
+          facts.sourceProvenance === "channel_observation" ? { source_resolution: "Last observed broadcast" } : {}),
+        ...(facts.displayProvenance === "player_presentation" ? { decode_resolution: "Browser intrinsic dimensions" } : {}),
+      },
     };
   }
+
 
   function liveTvReasonText(reasons) {
     if (!Array.isArray(reasons)) return "The server did not provide a conversion reason.";
@@ -806,17 +804,15 @@
     };
   }
 
-  // One running capture, for the row beside Activity's Stop. The pill at the
-  // top of every page prints the server's own sentence from `/activity`; this
-  // sentence exists because that list carries no recording id, so the page has
-  // to read the rows themselves to be able to stop one.
+  // One running capture, as the header pill says it: the channel and the time
+  // left, after a label that carries the title. `/activity` sends the same
+  // sentence (`dvr_activity_detail`); the page builds its own while Activity is
+  // open because it reads the recording rows instead of polling that list. The
+  // two stay word for word alike, and neither names a file or a node.
   function dvrRecordingDetail(row, now) {
     if (!row) return "";
-    const parts = [`${row.guide_number} ${row.channel_name}`.trim()];
     const left = Math.max(0, Math.round((Number(row.capture_end) - now) / 60));
-    parts.push(`${left} min left`);
-    if (Number(row.bytes) > 0) parts.push(`${(Number(row.bytes) / 1e9).toFixed(1)} GB`);
-    return parts.join(" · ");
+    return `${`${row.guide_number} ${row.channel_name}`.trim()} · ${left} min left`;
   }
 
   return Object.freeze({
@@ -830,7 +826,7 @@
     sourceDetails,
     parsePictureRatio,
     normalizeLiveTvPictureFacts,
-    formatLiveTvPictureFacts,
+    liveTvPictureFieldValues,
     liveTvReasonText,
     errorView,
     programmeAt,

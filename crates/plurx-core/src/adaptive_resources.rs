@@ -471,6 +471,23 @@ fn processless_known(memory: MemoryClaim, task: TaskClaim) -> bool {
     task == TaskClaim::NoProducer && memory.is_processless_known(0)
 }
 
+/// A contained proposal's demand: an unknown-peak claim whose process count
+/// matches the bound and whose peak covers the enforced leaf memory.
+fn contained_demand_fits(
+    resources: ResourceVector,
+    claim: MemoryClaim,
+    bound: ContainedProducerBound,
+) -> bool {
+    let processes = if bound.is_fixed_planning() {
+        bound.tasks()
+    } else {
+        1
+    };
+    claim == MemoryClaim::UnknownProducerPeak
+        && resources.processes == processes
+        && resources.peak_memory_bytes >= bound.memory_bytes()
+}
+
 /// A producer admitted with its domain's enforced memory and task ceilings.
 fn contained_claims(memory: MemoryClaim, task: TaskClaim) -> bool {
     memory
@@ -489,6 +506,81 @@ impl State {
                 entry.state = ReservationState::UnknownHeld;
             }
         }
+    }
+
+    /// Spend only the extinct-copy charge for an uncontained rolling copy
+    /// whose process tree the caller has shown extinct live: the root was
+    /// launched with kernel-denied process creation (the `no_fork_root`
+    /// seccomp filter), was waited with exit status, its parser joined and
+    /// both its pipes closed (the matched original `CopyProcessClosure` with
+    /// an entered terminal, completed or killed), its closed source facts are
+    /// held, its own process group is empty and no hold remains. Memory, handles
+    /// and scratch stay charged while the output remains protected; the
+    /// process, its CPU and its unknown peak no longer serialize admission.
+    /// The charge is the one restart projects, but restart rests on a
+    /// different proof (the PID-namespace `RollingCopyReadersExtinctV1`).
+    /// The durable record keeps full R until settlement, so recovery derives
+    /// its charge from its own proof exactly as before. Any other shape keeps
+    /// full R and returns false; a second call returns true unchanged.
+    #[cfg(any(test, target_os = "linux"))]
+    fn demote_extinct_copy(&mut self, binding: ReservationBinding) -> bool {
+        const EXTINCT: MemoryClaim = MemoryClaim::KnownBounded {
+            active_producer: false,
+        };
+        if self.invalid || self.native_overage_fenced {
+            return false;
+        }
+        if self
+            .trial
+            .as_ref()
+            .is_some_and(|members| members.contains(&binding.reservation))
+        {
+            return false;
+        }
+        let Some(entry) = self.entries.get(&binding.reservation) else {
+            return false;
+        };
+        if entry.binding != binding || entry.contained.is_some() {
+            return false;
+        }
+        if entry.memory_claim == EXTINCT && entry.task_claim == TaskClaim::NoProducer {
+            return true;
+        }
+        // A rolling copy is its own one-role Video family. Any other role
+        // shape (a companion, a successor rebinding, a shared family) keeps
+        // full R until settlement.
+        let sole_video = match entry.family_role {
+            None => true,
+            Some((family, role)) => {
+                role == FamilyRole::Video
+                    && self.entries.values().all(|other| {
+                        other.binding == binding
+                            || other.family_role.map(|(id, _)| id) != Some(family)
+                    })
+            }
+        };
+        if !sole_video || entry.memory_claim != MemoryClaim::UnknownProducerPeak {
+            return false;
+        }
+        let Some(charge) = crate::resource_custody::extinct_rolling_copy_capacity(entry.resources)
+        else {
+            return false;
+        };
+        let Some(refund) = entry.resources.checked_sub(charge) else {
+            return false;
+        };
+        let Some(used) = self.used.checked_sub(refund) else {
+            return false;
+        };
+        self.used = used;
+        let entry = self
+            .entries
+            .get_mut(&binding.reservation)
+            .expect("selected entry");
+        entry.resources = charge;
+        entry.memory_claim = EXTINCT;
+        entry.task_claim = TaskClaim::NoProducer;
+        true
     }
 
     /// Every producer claim of this ledger, and candidate claims, as pairs.
@@ -625,10 +717,7 @@ impl State {
         let Some(bound) = contained else {
             return Ok((claim, TaskClaim::from_processes(resources.processes)));
         };
-        if claim != MemoryClaim::UnknownProducerPeak
-            || resources.processes != 1
-            || resources.peak_memory_bytes < bound.memory_bytes()
-        {
+        if !contained_demand_fits(resources, claim, bound) {
             return Err(AdmissionRefusal::InvalidBundle);
         }
         if matches!(self.cap.memory_bytes, Metric::Known(_))
@@ -646,6 +735,48 @@ impl State {
             Ok((claim, TaskClaim::from_processes(resources.processes)))
         }
     }
+    #[cfg(any(unix, test))]
+    fn rebound_claim_matches(
+        &self,
+        entry: &Entry,
+        demand: WorkloadDemand,
+        claim: MemoryClaim,
+        granted: Option<ContainedProducerBound>,
+        proposed: Option<ContainedProducerBound>,
+    ) -> bool {
+        if granted != proposed {
+            return false;
+        }
+        let Some(bound) = proposed else {
+            return entry.contained.is_none() && claim == entry.memory_claim;
+        };
+        // Serialized native admission retains the launch proposal on the
+        // grant, while the ledger stores only an effective bounded ceiling.
+        // The pair was fixed at admission. Consuming the paid grant must not
+        // re-derive it from a capacity sample, which can change between
+        // Known and Unknown within one epoch; accept exactly the two pairs
+        // admission could have stored for this proposal. Admission refuses
+        // unknown demand, so no stored pair matches it.
+        let Metric::Known(resources) = demand.resources else {
+            return false;
+        };
+        if !contained_demand_fits(resources, claim, bound) {
+            return false;
+        }
+        let pair = (entry.memory_claim, entry.task_claim);
+        let bounded = (
+            MemoryClaim::KnownBounded {
+                active_producer: true,
+            },
+            TaskClaim::KnownBounded {
+                tasks: bound.tasks(),
+            },
+        );
+        let serialized = (claim, TaskClaim::from_processes(resources.processes));
+        (pair == bounded && entry.contained == proposed)
+            || (pair == serialized && entry.contained.is_none())
+    }
+
     fn assess(&self, demand: WorkloadDemand) -> Result<ResourceVector, AdmissionRefusal> {
         let tasks = match demand.resources {
             Metric::Known(resources) => TaskClaim::from_processes(resources.processes),
@@ -927,8 +1058,16 @@ impl ResourceLedger {
         if state.invalid {
             return Err(AdmissionRefusal::Unavailable);
         }
-        if contained.is_some() && !matches!(roles, [(Some((_, FamilyRole::Video)), _, None)]) {
-            return Err(AdmissionRefusal::InvalidBundle);
+        if let Some(bound) = contained {
+            let valid = if bound.is_fixed_planning() {
+                matches!(roles, [(Some((video, FamilyRole::Video)), _, None),
+                    (Some((metadata, FamilyRole::Companion)), _, None)] if video == metadata)
+            } else {
+                matches!(roles, [(Some((_, FamilyRole::Video)), _, None)])
+            };
+            if !valid {
+                return Err(AdmissionRefusal::InvalidBundle);
+            }
         }
         if contained_trial
             && (!matches!(roles, [(Some((_, FamilyRole::Video)), demand, None)] if demand.trial)
@@ -1015,13 +1154,16 @@ impl ResourceLedger {
             // manifest by the durable journal before either role may enter IO.
             return Err(AdmissionRefusal::InvalidBundle);
         }
-        if contained.is_some() && missing.len() != 1 {
+        if contained.is_some_and(|bound| bound.is_fixed_planning() && !fixed_planning_pair) {
             return Err(AdmissionRefusal::InvalidBundle);
         }
         let pairs = missing
             .iter()
             .zip(claims)
-            .map(|((_, demand), claim)| state.producer_claims(*demand, *claim, contained))
+            .enumerate()
+            .map(|(index, ((_, demand), claim))| {
+                state.producer_claims(*demand, *claim, contained.filter(|_| index == 0))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let claims: Vec<_> = pairs.iter().map(|(memory, _)| *memory).collect();
         // `contained` names exactly one missing role (checked above).
@@ -1109,7 +1251,7 @@ impl ResourceLedger {
                     resources,
                     memory_claim,
                     task_claim,
-                    contained,
+                    contained: contained.filter(|_| id == first_id),
                     state: ReservationState::Reserved,
                     custody: None,
                     durable: None,
@@ -1186,6 +1328,23 @@ impl ResourceLedger {
             state.capacity_observed_at = Some(observed_at);
         }
         Ok(state.epoch)
+    }
+
+    /// Ledger-only demotion of a joined rolling copy to its extinct-copy
+    /// charge; see `State::demote_extinct_copy`. The caller must hold the
+    /// role's matched original `CopyProcessClosure` and have established
+    /// kernel-denied process creation, an entered terminal, an empty process
+    /// group and no hold (`runtime::operations::copy_vod::joined_copy_extinct`).
+    #[cfg(target_os = "linux")]
+    pub(in crate::adaptive_resources) fn demote_extinct_copy(
+        &self,
+        binding: ReservationBinding,
+    ) -> bool {
+        binding.ledger == self.id
+            && self
+                .inner
+                .lock()
+                .is_ok_and(|mut state| state.demote_extinct_copy(binding))
     }
 
     /// Record a monotonically observed native resource overage against the
@@ -1314,7 +1473,11 @@ impl ResourceLedger {
             .inner
             .lock()
             .map_err(|_| AdmissionRefusal::Unavailable)?;
-        Ok(LedgerSnapshot {
+        Ok(self.snapshot_locked(&state))
+    }
+
+    fn snapshot_locked(&self, state: &State) -> LedgerSnapshot {
+        LedgerSnapshot {
             limit_epoch: state.epoch,
             capacity: state.cap,
             capacity_observation_age_ms: state
@@ -1405,7 +1568,7 @@ impl ResourceLedger {
                 Metric::Known(state.native_overage_debt)
             },
             native_overage_fenced: state.native_overage_fenced,
-        })
+        }
     }
 }
 

@@ -142,6 +142,7 @@ enum PlayerMetadataBadgeMetrics {
     // Read from the couch: the pills keep their information, order and tone
     // colours, at a ten-foot size in the default type design.
     static let rowSpacing: CGFloat = 10
+    static let lineSpacing: CGFloat = 10
     static let contentSpacing: CGFloat = 8
     static let horizontalPadding: CGFloat = 16
     static let verticalPadding: CGFloat = 9
@@ -151,6 +152,7 @@ enum PlayerMetadataBadgeMetrics {
     static let fontDesign: Font.Design = .default
     #else
     static let rowSpacing: CGFloat = 5
+    static let lineSpacing: CGFloat = 5
     static let contentSpacing: CGFloat = 4
     static let horizontalPadding: CGFloat = 6
     static let verticalPadding: CGFloat = 2
@@ -285,7 +287,7 @@ private struct PlayerMetadataBadgeIcon: Shape {
     }
 }
 
-private struct PlayerMetadataBadgeView: View {
+struct PlayerMetadataBadgeView: View {
     let badge: PlayerMetadataBadge
 
     var body: some View {
@@ -334,28 +336,144 @@ private struct PlayerMetadataBadgeView: View {
     }
 }
 
+/// The player's quality pills, plus whatever trails them (the pending
+/// enhancement chip). The one place the pills are put in a row, so the row's
+/// wrapping is what both the player and its layout test exercise.
+struct PlayerMetadataBadgeRow<Trailing: View>: View {
+    let badges: [PlayerMetadataBadge]
+    @ViewBuilder var trailing: Trailing
+
+    var body: some View {
+        PlayerChromeFlow {
+            ForEach(badges) { badge in
+                PlayerMetadataBadgeView(badge: badge)
+            }
+            trailing
+        }
+    }
+}
+
+/// Lays fixed-size player chrome (the quality pills, the portrait option
+/// buttons) out in a row and wraps it onto further lines when the row runs
+/// out of width.
+///
+/// Every pill and control button has a fixed width, so a plain `HStack` of
+/// them has a rigid width: their sum. On a portrait phone a transcoded Dolby
+/// Vision title with a pending enhancement chip sums to more than the screen,
+/// and that rigid width travelled up through the chrome's stacks to the
+/// player's root `ZStack`, which grew wider than the display and pushed the
+/// close button, the title and the trailing pills off both edges for as long
+/// as the controls were up. This layout never reports more width than it is
+/// offered, so a row of chrome cannot be what sizes the player.
+struct PlayerChromeFlow: Layout {
+    var spacing: CGFloat = PlayerMetadataBadgeMetrics.rowSpacing
+    var lineSpacing: CGFloat = PlayerMetadataBadgeMetrics.lineSpacing
+
+    struct Line: Equatable {
+        var indices: [Int] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    /// Greedy line breaking over the pills' own sizes. `width == nil` is the
+    /// ideal-size question and keeps everything on one line.
+    static func lines(sizes: [CGSize], width: CGFloat?, spacing: CGFloat) -> [Line] {
+        var lines: [Line] = []
+        var current = Line()
+        for (index, size) in sizes.enumerated() {
+            let extended = current.indices.isEmpty ? size.width : current.width + spacing + size.width
+            if let width, !current.indices.isEmpty, extended > width {
+                lines.append(current)
+                current = Line(indices: [index], width: size.width, height: size.height)
+            } else {
+                current.indices.append(index)
+                current.width = extended
+                current.height = max(current.height, size.height)
+            }
+        }
+        if !current.indices.isEmpty { lines.append(current) }
+        return lines
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let lines = Self.lines(
+            sizes: subviews.map { $0.sizeThatFits(.unspecified) },
+            width: proposal.width,
+            spacing: spacing
+        )
+        let widest = lines.map(\.width).max() ?? 0
+        let height = lines.map(\.height).reduce(0, +)
+            + lineSpacing * CGFloat(max(lines.count - 1, 0))
+        // A single pill wider than the offer still may not widen the chrome.
+        return CGSize(width: min(widest, proposal.width ?? widest), height: height)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        var y = bounds.minY
+        for line in Self.lines(sizes: sizes, width: bounds.width, spacing: spacing) {
+            var x = bounds.minX
+            for index in line.indices {
+                subviews[index].place(
+                    at: CGPoint(x: x, y: y + line.height / 2),
+                    anchor: .leading,
+                    proposal: ProposedViewSize(
+                        width: min(sizes[index].width, bounds.width),
+                        height: sizes[index].height
+                    )
+                )
+                x += sizes[index].width + spacing
+            }
+            y += line.height + lineSpacing
+        }
+    }
+}
+
 struct PlayerOverlayVisibility: Equatable {
     let controls: Bool
     let playbackInfo: Bool
 }
 
-#if os(tvOS)
-/// The legibility contract for playback diagnostics viewed across a room.
-/// These values stay separate from compact transport chrome because the info
-/// surface is deliberately a dashboard, not another row of player controls.
-enum TVPlaybackInfoPresentation {
-    static let panelMaxWidth: CGFloat = 1_480
-    static let titleFontSize: CGFloat = 32
-    static let valueFontSize: CGFloat = 19
-    // No longer read by any view — the ledger sizes its section boxes from
-    // their content. Retained because AppleClientTests asserts on it.
-    static let cardMinimumHeight: CGFloat = 238
-    static let debugPanelMaxWidth: CGFloat = 1_620
-    static let debugPanelMaxHeight: CGFloat = 850
-    static let debugEdgeInset: CGFloat = 48
-
+/// The player's full-screen size and top safe-area inset: what the Playback
+/// info layout is resolved against.
+struct PlayerFrame: Equatable {
+    var size: CGSize = .zero
+    var safeTop: CGFloat = 0
+    /// The chrome is laid out inside the safe area while the panel is placed
+    /// in full-screen coordinates; these turn a panel edge into a chrome inset.
+    var safeBottom: CGFloat = 0
+    var safeTrailing: CGFloat = 0
 }
-#endif
+
+extension View {
+    /// Reports the space this player is offered, never the size of what it
+    /// draws. Playback info is laid out from this frame, and the chrome it
+    /// insets can be taller than the room left beside the panel; measuring
+    /// the content would feed that overflow back as a larger frame, a larger
+    /// panel and more overflow, so the update never converged (the iPhone
+    /// froze on Info and the watchdog killed it on close). A clear layer
+    /// takes exactly the proposal, whatever the content does.
+    func reportsPlayerFrame(_ action: @escaping (PlayerFrame) -> Void) -> some View {
+        // The clear layer is the base and the player its overlay: a ZStack
+        // would size to its largest child and hand that back to the layer.
+        Color.clear
+            .onGeometryChange(for: PlayerFrame.self) { proxy in
+                PlayerFrame(size: CGSize(width: proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
+                                         height: proxy.size.height + proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom),
+                            safeTop: proxy.safeAreaInsets.top,
+                            safeBottom: proxy.safeAreaInsets.bottom,
+                            safeTrailing: proxy.safeAreaInsets.trailing)
+            } action: { action($0) }
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
+            .overlay(alignment: .topLeading) { self }
+    }
+}
 
 enum PlayerNaturalEndAction: Equatable {
     case dismiss
@@ -514,6 +632,16 @@ struct PlayerTouchWideRow<Transport: View, Timeline: View, Options: View>: View 
 }
 #endif
 
+/// The portrait phone's option buttons. Up to eight fixed-width buttons are
+/// more than a narrow phone holds on one line, so they wrap.
+struct PlayerCompactOptionRow<Options: View>: View {
+    @ViewBuilder var options: Options
+
+    var body: some View {
+        PlayerChromeFlow(spacing: 8, lineSpacing: 8) { options }
+    }
+}
+
 /// The production marker content shared by the player and its layout tests.
 ///
 /// A chapterless file still offers Skip Credits from a duration-based estimate,
@@ -660,6 +788,46 @@ enum DynamicRange {
         return digits.isEmpty ? nil : String(digits)
     }
 
+    /// Whether a delivered `"hdr10"` carries HDR10+ metadata, from the server's
+    /// `delivered_hdr10plus` / `sent_stream.video.hdr10plus`.
+    ///
+    /// A sibling of `deliveredDolbyVisionProfile`: the grade stays `"hdr10"`
+    /// for every control decision and this only decides the label.
+    enum HDR10PlusDelivery: String {
+        case copied
+        case carried
+        case generated
+        case notCarried = "not_carried"
+
+        /// The delivered picture has HDR10+ metadata.
+        var isCarried: Bool { self != .notCarried }
+    }
+
+    /// The typed answer, or nil for absent and for any string this client does
+    /// not know — an unknown word is "no answer", never a guess.
+    static func hdr10PlusDelivery(_ raw: String?) -> HDR10PlusDelivery? {
+        raw.flatMap { HDR10PlusDelivery(rawValue: $0.trimmingCharacters(in: .whitespaces).lowercased()) }
+    }
+
+    /// Short label for a delivered grade, composing the HDR10+ attribute:
+    /// `"hdr10"` with copied/carried/generated reads `HDR10+`; anything else is
+    /// `shortLabel`, so an absent attribute reproduces today's text.
+    static func deliveredShortLabel(_ grade: String, hdr10Plus: String?) -> String {
+        grade == hdr10 && hdr10PlusDelivery(hdr10Plus)?.isCarried == true ? "HDR10+" : shortLabel(grade)
+    }
+
+    /// `deliveredShortLabel` for sentences.
+    static func deliveredLongLabel(_ grade: String, hdr10Plus: String?) -> String {
+        grade == hdr10 && hdr10PlusDelivery(hdr10Plus)?.isCarried == true ? "HDR10+" : longLabel(grade)
+    }
+
+    /// Whether the source file itself is HDR10+, from its rich label (or a
+    /// coarse `hdr10plus`). The coarse grade alone cannot say.
+    static func sourceIsHDR10Plus(hdr: String?, hdrFormat: String?) -> Bool {
+        if hdr?.trimmingCharacters(in: .whitespaces).lowercased() == "hdr10plus" { return true }
+        return hdrFormat?.localizedCaseInsensitiveContains("hdr10+") == true
+    }
+
     static func shortLabel(_ grade: String) -> String {
         switch grade {
         case Self.dolbyVision: return "DV"
@@ -749,13 +917,32 @@ struct PlayerView: View {
     @StateObject private var pictureInPicture = PictureInPictureController()
     @StateObject private var lifecycle = PlayerLifecycleCoordinator()
     @State private var showStats = false
+    #if os(tvOS)
+    /// Bottom of the Marquee player header, for its scrim. Unused otherwise.
+    @State private var marqueeHeaderBottom: CGFloat = 0
+    #endif
     #if os(iOS)
     /// The pending-enhancement chip's stage popover. Closed with the session
     /// it described.
     @State private var enhancementStagesOpen = false
     @State private var enhancementJob: EnhancementJobRef?
     #endif
-    @State private var statsMode = PlaybackStatsMode.persisted
+    /// The stored Playback info preference (design §3, "Stored setting").
+    @State private var statsMode = PlaybackStatsMode.persisted()
+    /// Where the viewer is inside the panel.
+    @State private var infoNavigation = PlaybackInfoNavigation()
+    /// The pinned stats strip. A stored Compact pins it on touch; on a
+    /// television it is pinned only from Overview's row and never stored.
+    @State private var stripPinned = false
+    /// When this playback opened, for "Starting · 4 s".
+    @State private var openedAt = Date()
+    /// The player's full-screen size and top inset, for the panel layout.
+    @State private var playerFrame = PlayerFrame()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
     @State private var findingNext = false
     @State private var nextEpisodeTask: Task<Void, Never>?
     @State private var isScrubbing = false
@@ -796,6 +983,8 @@ struct PlayerView: View {
                 pictureInPicture: pictureInPicture,
                 pgsOverlay: controller.pgsOverlayWindow,
                 captionWindow: controller.progressiveCaptions.window,
+                captionHint: controller.captionHintSource,
+                captionPlacementChanged: { controller.noteCaptionPlacement($0) },
                 allowsAutomaticPictureInPicture: !controller.progressiveCaptionOutputSelected,
                 allowsPictureInPicture: PlayerSurface.shouldAllowPictureInPicture(
                     isTearingDown: lifecycle.isTearingDown,
@@ -803,9 +992,14 @@ struct PlayerView: View {
                 ),
                 presentationTargetChanged: { width, height in
                     controller.updatePresentationTarget(widthPx: width, heightPx: height)
-                }
+                },
+                captionClearance: playbackInfoCaptionClearance
             )
                 .ignoresSafeArea()
+                // The panel refits the picture by transform alone, so the
+                // surface's bounds — and the size it reports to playback
+                // decisions — never change (design §3).
+                .playbackInfoRefit(playbackInfoRefit)
 
             #if os(tvOS)
             if lifecycle.isTearingDown {
@@ -855,25 +1049,20 @@ struct PlayerView: View {
                     failureView
                 } else {
                     if overlayVisibility.controls {
-                        VStack(spacing: 0) {
-                            HStack(alignment: .top) {
-                                #if os(iOS)
-                                closeButton
-                                #endif
-                                Spacer()
-                            }
-                            Spacer()
-                            playbackControls
-                                #if os(tvOS)
-                                // Playback info is a modal surface on the TV.
-                                // Keep the remote inside its visible Done action
-                                // instead of letting focus escape to dimmed
-                                // transport controls behind the panel.
-                                .disabled(showStats && statsMode != .mini)
-                                #endif
-                        }
-                        .padding(20)
+                        // Drawn as its own view: see `PlayerChrome`.
+                        makePlayerChrome()
+                        #if os(iOS)
+                        // The transport stays live beside the panel, clear of it.
+                        .padding(playbackInfoChromeInsets)
+                        #endif
                         #if os(tvOS)
+                        // Marquee puts the title, pills and playback method
+                        // top-leading, on their own dark scrim.
+                        .background(alignment: .top) {
+                            if marqueeChrome {
+                                MarqueePlayerHeaderScrim(headerBottom: marqueeHeaderBottom)
+                            }
+                        }
                         // A bottom scrim so white chrome reads over a bright
                         // picture without boxing each label.
                         .background(alignment: .bottom) {
@@ -892,24 +1081,9 @@ struct PlayerView: View {
                     }
 
                     if overlayVisibility.playbackInfo {
-                        #if os(tvOS)
-                        PlaybackStatsView(
-                            controller: controller,
-                            title: title,
-                            mode: $statsMode,
-                            onDismiss: dismissPlaybackInfo
-                        )
-                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
-                        #else
-                        PlaybackStatsView(
-                            controller: controller,
-                            title: title,
-                            mode: $statsMode,
-                            onDismiss: dismissPlaybackInfo
-                        )
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .transition(.opacity.combined(with: .move(edge: .trailing)))
-                        #endif
+                        playbackInfoPanel
+                    } else if stripPinned {
+                        playbackInfoStrip
                     }
                 }
 
@@ -951,7 +1125,7 @@ struct PlayerView: View {
         .diagnosticReportHost(owner: "player")
         .remoteScope(remoteScope)
         .background(RemoteOwnedPresentationProbe(navigation: remoteNavigation, token: remoteOwner, scope: remoteScope))
-        .remoteRestricted(showStats && statsMode != .mini)
+        .remoteRestricted(showStats)
         .remoteChoicePresentation(isPresented: Binding(get: { remoteTrackMenu != nil }, set: { if !$0 { remoteTrackMenu = nil } }), scope: remoteScope + ":tracks", backdrop: .video, onDismiss: {
             if pendingCaptionTools { pendingCaptionTools = false; showingCaptionTools = true }
         }) {
@@ -1049,7 +1223,7 @@ struct PlayerView: View {
                 changingStream: controller.isChangingStream,
                 optionMenuOpen: optionMenuOpen,
                 failed: controller.isPlaybackBlocked,
-                infoOpen: Self.infoSuppressesAutoHide(showStats: showStats, statsMode: statsMode),
+                infoOpen: showStats,
                 previewPending: pendingMs != nil,
                 tearingDown: lifecycle.isTearingDown
             ) else { return }
@@ -1062,7 +1236,7 @@ struct PlayerView: View {
                       changingStream: controller.isChangingStream,
                       optionMenuOpen: optionMenuOpen,
                       failed: controller.isPlaybackBlocked,
-                      infoOpen: Self.infoSuppressesAutoHide(showStats: showStats, statsMode: statsMode),
+                      infoOpen: showStats,
                       previewPending: pendingMs != nil,
                       tearingDown: lifecycle.isTearingDown
                   ) else { return }
@@ -1090,7 +1264,14 @@ struct PlayerView: View {
             if !active { applyPendingCaptionOutput() }
         }
         .onChange(of: remoteTrackMenu) { _, _ in remoteNavigation.contextChanged() }
-        .onChange(of: fileId) { _, _ in remoteNavigation.contextChanged(); attachRemotePlayback() }
+        .onChange(of: fileId) { _, _ in
+            remoteNavigation.contextChanged()
+            attachRemotePlayback()
+            openedAt = Date()
+            // The pin belongs to one playback (design §3): the next file starts unpinned.
+            stripPinned = false
+        }
+        .reportsPlayerFrame { playerFrame = $0 }
         .onChange(of: controller.isPlaying) { _, _ in revealControls() }
         #if os(iOS)
         .onChange(of: controller.currentSessionId) { _, _ in enhancementStagesOpen = false }
@@ -1111,10 +1292,6 @@ struct PlayerView: View {
         .onChange(of: showStats) { _, _ in restartAutoHideTimer() }
         .onChange(of: isScrubbing) { _, _ in restartAutoHideTimer() }
         .onChange(of: pendingMs) { _, _ in restartAutoHideTimer() }
-        .onChange(of: statsMode) { _, mode in
-            mode.persist()
-            restartAutoHideTimer()
-        }
         .onChange(of: optionMenuOpen) { _, _ in restartAutoHideTimer() }
         .onChange(of: controller.finished) { _, finished in
             let action = itemDurationMs != nil && offlineItem == nil
@@ -1232,6 +1409,79 @@ struct PlayerView: View {
         return fault.detail ?? fault.title
     }
 
+    /// The chrome, given everything it reads or changes (`PlayerChrome`).
+    /// It returns the concrete struct, so the body holds one value of a known
+    /// size.
+    private func makePlayerChrome() -> PlayerChrome {
+        #if os(iOS)
+        PlayerChrome(
+            controller: controller,
+            model: model,
+            pictureInPicture: pictureInPicture,
+            title: title,
+            subtitle: subtitle,
+            year: year,
+            airDate: airDate,
+            overview: overview,
+            durationMs: durationMs,
+            returnToChannel: returnToChannel,
+            showStats: showStats,
+            marqueeChrome: marqueeChrome,
+            confirmingCaptionPiP: $confirmingCaptionPiP,
+            revealControls: revealControls,
+            toggleStats: toggleStats,
+            infoSheetOpen: showStats && playbackInfoLayout.surface == .sheet,
+            isScrubbing: $isScrubbing,
+            scrubMs: $scrubMs,
+            activeOptionMenu: $activeOptionMenu,
+            choosingAISpokenLanguage: $choosingAISpokenLanguage,
+            pendingCaptionTools: $pendingCaptionTools,
+            showingCaptionTools: $showingCaptionTools,
+            enhancementStagesOpen: $enhancementStagesOpen,
+            enhancementJob: $enhancementJob,
+            closePlayer: closePlayer
+        )
+        #else
+        PlayerChrome(
+            controller: controller,
+            model: model,
+            pictureInPicture: pictureInPicture,
+            title: title,
+            subtitle: subtitle,
+            year: year,
+            airDate: airDate,
+            overview: overview,
+            durationMs: durationMs,
+            returnToChannel: returnToChannel,
+            showStats: showStats,
+            marqueeChrome: marqueeChrome,
+            confirmingCaptionPiP: $confirmingCaptionPiP,
+            revealControls: revealControls,
+            toggleStats: toggleStats,
+            pendingMs: pendingMs,
+            controlsVisible: $controlsVisible,
+            tvMoreOpen: $tvMoreOpen,
+            menuOpener: $menuOpener,
+            marqueeHeaderBottom: $marqueeHeaderBottom,
+            focusedControl: $focusedControl,
+            timelineHold: timelineHold,
+            inputState: inputState,
+            applyPlayerInputOutcome: { applyPlayerInputOutcome($0, input: $1) },
+            openRemoteTracks: openRemoteTracks
+        )
+        #endif
+    }
+
+    /// Marquee places the header top-leading (tv-player.html). Placement only:
+    /// the same title, pills and the method label the controller already holds.
+    private var marqueeChrome: Bool {
+        #if os(tvOS)
+        model.layout == .marquee
+        #else
+        false
+        #endif
+    }
+
     #if os(iOS)
     private var playerSystemOverlayPreferences: PlayerSystemOverlayPreferences {
         if lifecycle.isTearingDown {
@@ -1271,13 +1521,6 @@ struct PlayerView: View {
             controls: controlsVisible,
             playbackInfo: playbackInfoVisible
         )
-    }
-
-    /// Mini is a strip, not a modal: the transport stays live beside it, it
-    /// is not the `info` state, and so it does not suppress the idle hide.
-    /// Standard and Debug do.
-    static func infoSuppressesAutoHide(showStats: Bool, statsMode: PlaybackStatsMode) -> Bool {
-        showStats && statsMode != .mini
     }
 
     /// Where `reveal` puts focus. The marker button is drawn only while a
@@ -1351,6 +1594,7 @@ struct PlayerView: View {
         nextEpisodeTask = nil
         autoHideGeneration &+= 1
         showStats = false
+        stripPinned = false
         findingNext = false
         isScrubbing = false
         pendingMs = nil
@@ -1399,11 +1643,6 @@ struct PlayerView: View {
 
     private func hideControls() {
         guard controlsVisible, !controller.isPlaybackBlocked else { return }
-        // Mini is a strip beside the transport, not a panel of its own: it no
-        // longer suppresses the idle hide, so it has to leave with the chrome.
-        // Left behind it would sit on screen with no transport and no producer
-        // to close it — and `hidden × back` is exit, not close.
-        if showStats && statsMode == .mini { showStats = false }
         #if os(iOS)
         activeOptionMenu = nil
         #else
@@ -1422,6 +1661,157 @@ struct PlayerView: View {
             if !controlsVisible { focusedControl = .reveal }
         }
         #endif
+    }
+
+    // MARK: Playback info
+
+    private var playbackInfoLayout: PlaybackInfoLayout {
+        #if os(tvOS)
+        PlaybackInfoLayout.resolve(size: playerFrame.size, safeTop: 0, regularWidth: true, compactHeight: false,
+                                   television: true, videoAspect: playbackVideoAspect)
+        #else
+        PlaybackInfoLayout.resolve(size: playerFrame.size, safeTop: playerFrame.safeTop,
+                                   regularWidth: horizontalSizeClass == .regular,
+                                   compactHeight: verticalSizeClass == .compact,
+                                   television: false, videoAspect: playbackVideoAspect)
+        #endif
+    }
+
+    private var playbackVideoAspect: CGFloat? {
+        let size = controller.presentationSize
+        return size.width > 0 && size.height > 0 ? size.width / size.height : nil
+    }
+
+    /// The picture's refit while the panel is open; identity otherwise and on
+    /// a television, where the picture stays full-bleed.
+    private var playbackInfoRefit: PlaybackInfoRefit {
+        guard showStats, !lifecycle.isTearingDown else { return .identity }
+        return PlaybackInfoRefit.fit(bounds: playerFrame.size, videoAspect: playbackVideoAspect,
+                                     into: playbackInfoLayout.pictureRegion)
+    }
+
+    /// The share of the picture's width, from the trailing edge, that captions
+    /// keep clear of. Only a television leaves the picture under the panel.
+    private var playbackInfoCaptionClearance: CGFloat {
+        #if os(tvOS)
+        showStats ? PlaybackInfoLayout.televisionShare : 0
+        #else
+        0
+        #endif
+    }
+
+    #if os(iOS)
+    /// Keeps the transport chrome out of the panel's region.
+    private var playbackInfoChromeInsets: EdgeInsets {
+        guard showStats else { return EdgeInsets() }
+        let layout = playbackInfoLayout
+        switch layout.surface {
+        case .sheet:
+            return EdgeInsets(top: 0, leading: 0, bottom: max(0, layout.panel.height - playerFrame.safeBottom), trailing: 0)
+        default:
+            return EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: max(0, layout.panel.width - playerFrame.safeTrailing))
+        }
+    }
+    #endif
+
+    private func playbackInfoDocument(at now: Date) -> PlaybackInfoDocument {
+        PlaybackInfoModel.build(
+            PlayerPlaybackInfoSource(controller: controller, title: title, openedAt: openedAt, now: now).snapshot()
+        )
+    }
+
+    /// The panel's navigation, recording each page the viewer moves to so the
+    /// next open lands there. Only the viewer's own moves are recorded: an
+    /// open that falls back to Overview leaves the stored value alone.
+    private var recordedInfoNavigation: Binding<PlaybackInfoNavigation> {
+        Binding(get: { infoNavigation }, set: { next in
+            if next.page != infoNavigation.page {
+                statsMode = PlaybackStatsMode.remember(page: next.page)
+            }
+            infoNavigation = next
+        })
+    }
+
+    private var playbackInfoPanel: some View {
+        let layout = playbackInfoLayout
+        return TimelineView(.periodic(from: .now, by: 1)) { context in
+            PlaybackInfoHost(layout: layout, document: playbackInfoDocument(at: context.date),
+                             navigation: recordedInfoNavigation, stripPinned: stripPinned,
+                             onTogglePin: togglePlaybackInfoStrip, onClose: dismissPlaybackInfo)
+        }
+        #if os(tvOS)
+        // The panel's subtree owns Back (`info × back → close_info`), from
+        // any depth, so it never reaches the cover's own dismissal.
+        .playerRemoteAdapter(.root, state: inputState, apply: applyPlayerInputOutcome)
+        #endif
+        .transition(reduceMotion ? .opacity : .move(edge: layout.surface == .sheet ? .bottom : .trailing))
+    }
+
+    private var playbackInfoStrip: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            PlaybackInfoStrip(items: playbackInfoDocument(at: context.date).strip,
+                              onExpand: { openPlaybackInfo(page: .overview) },
+                              onClose: closePlaybackInfoStrip)
+        }
+        #if os(tvOS)
+        // Inside the tvOS safe area, top trailing: clear of captions, which
+        // sit at the bottom of the picture.
+        .padding(.top, 60)
+        .padding(.trailing, 80)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .ignoresSafeArea()
+        #else
+        .padding(.horizontal, 64)
+        .padding(.top, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        #endif
+        .transition(.opacity)
+    }
+
+    /// The Info control: what the stored preference opens (design §3).
+    private func openPlaybackInfo(page: PlaybackInfoPage? = nil) {
+        #if os(tvOS)
+        let television = true
+        #else
+        let television = false
+        // With the strip already pinned, Info expands it to the panel.
+        if stripPinned, page == nil { return openPlaybackInfo(page: .overview) }
+        #endif
+        let opening = page.map { PlaybackStatsMode.Opening(panelOpen: true, page: $0, pinsStrip: false) }
+            ?? statsMode.opening(television: television, live: false,
+                                 lastTopic: PlaybackStatsMode.persistedTopic(),
+                                 available: playbackInfoDocument(at: Date()).pages)
+        if opening.pinsStrip {
+            withAnimation { stripPinned = true }
+            revealControls()
+            return
+        }
+        infoNavigation = PlaybackInfoNavigation(page: opening.page)
+        withAnimation { showStats = true }
+        revealControls()
+    }
+
+    /// The panel's pin. On touch it collapses the panel to the strip and
+    /// stores Compact; on a television it is Overview's "Stats strip" row,
+    /// shown once the panel closes and never stored.
+    private func togglePlaybackInfoStrip() {
+        #if os(tvOS)
+        stripPinned.toggle()
+        #else
+        statsMode = PlaybackStatsMode.rememberCompact()
+        withAnimation {
+            stripPinned = true
+            showStats = false
+        }
+        revealControls()
+        #endif
+    }
+
+    private func closePlaybackInfoStrip() {
+        #if os(iOS)
+        statsMode = PlaybackStatsMode.remember(page: .overview)
+        #endif
+        withAnimation { stripPinned = false }
     }
 
     private func dismissPlaybackInfo() {
@@ -1467,7 +1857,9 @@ struct PlayerView: View {
         if focusedControl == .progress && pendingMs != nil { return .scrub }
         if tvMenuOpen || tvMoreOpen { return .menu }
         #endif
-        if showStats && statsMode != .mini { return .info }
+        // The pinned strip is not a panel: the transport stays live beside it
+        // and it never takes the `info` state.
+        if showStats { return .info }
         // Chrome-hidden outranks the focus flag, as it does on Android: the
         // reveal surface takes focus when the chrome goes, but not before the
         // next press can arrive.
@@ -1889,70 +2281,6 @@ struct PlayerView: View {
         }
     }
 
-    #if os(iOS)
-    private var closeButton: some View {
-        Button {
-            closePlayer()
-        } label: {
-            Image(systemName: "xmark.circle.fill")
-                .font(.largeTitle)
-                .foregroundStyle(.white.opacity(0.9))
-        }
-        .buttonStyle(.plain)
-    }
-    #endif
-
-    private var playbackControls: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            playbackInfoHeader
-
-            // `offeredMarker`, not `activeMarker`: a marker the Skip preference
-            // is about to take gets no button, so nothing flashes before the
-            // automatic seek and no offer is reported for a skip nobody chose.
-            if let marker = controller.offeredMarker {
-                PlayerTrailingControlRow {
-                    markerButton(marker)
-                }
-            }
-
-            #if os(tvOS)
-            if controller.knownDurationMs > 0 {
-                HStack(spacing: 28) {
-                    playbackTimeLabel(pendingMs ?? controller.currentMs)
-                        .accessibilityIdentifier("player-position")
-                    tvTimeline
-                        .layoutPriority(1)
-                    playbackTimeLabel(
-                        max(controller.knownDurationMs - (pendingMs ?? controller.currentMs), 0),
-                        remaining: true
-                    )
-                }
-                .padding(.top, 18)
-            }
-            HStack(spacing: 12) {
-                transportControlGroup
-                Spacer(minLength: 8)
-                playbackOptionGroup
-            }
-            .padding(.top, 10)
-            #else
-            touchPlaybackRows
-            #endif
-        }
-        #if os(tvOS)
-        .font(.body)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .foregroundStyle(.white)
-        .frame(maxWidth: .infinity)
-        #else
-        .font(.body)
-        .buttonStyle(IOSPlayerControlButtonStyle())
-        .foregroundStyle(.white)
-        .frame(maxWidth: .infinity)
-        #endif
-    }
-
     static func nowPlayingSummary(_ overview: String?) -> String {
         let summary = overview?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return summary.isEmpty ? "No description available." : summary
@@ -1979,132 +2307,6 @@ struct PlayerView: View {
         return year.map(String.init)
     }
 
-    private func playbackTimeLabel(_ milliseconds: Int, remaining: Bool = false) -> some View {
-        Text(remaining ? "-" + formatTime(milliseconds) : formatTime(milliseconds))
-            .fixedSize()
-            #if os(tvOS)
-            .font(.system(size: TVPlayerChromeMetrics.timeFontSize, weight: .semibold).monospacedDigit())
-            .foregroundStyle(.white)
-            .shadow(color: .black.opacity(0.6), radius: 6)
-            #endif
-    }
-
-    #if os(tvOS)
-    /// Ten-foot header: the title, the show / episode line, and the quality
-    /// pills. The synopsis and date line live in the Info panel, not over the
-    /// picture.
-    private var playbackInfoHeader: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title)
-                .font(.system(size: TVPlayerChromeMetrics.titleFontSize, weight: .bold))
-                .foregroundColor(.white)
-                .lineLimit(1)
-            if let line = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
-                Text(line)
-                    .font(.system(size: TVPlayerChromeMetrics.subtitleFontSize, weight: .medium))
-                    .foregroundStyle(.white.opacity(TVPlayerChromeMetrics.subtitleOpacity))
-                    .lineLimit(1)
-            }
-            playbackFacts
-                .padding(.top, 8)
-        }
-        .frame(maxWidth: 1_400, alignment: .leading)
-        .shadow(color: .black.opacity(0.5), radius: 8)
-        .accessibilityElement(children: .combine)
-    }
-    #else
-    private var playbackInfoHeader: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(playbackHeading)
-                #if os(tvOS)
-                .font(.system(size: 30, weight: .bold))
-                #else
-                .font(.system(size: 26, weight: .bold))
-                #endif
-                .foregroundColor(.white)
-                .lineLimit(1)
-
-            playbackFacts
-
-            if !playbackContext.isEmpty {
-                Text(playbackContext.joined(separator: "   ·   "))
-                #if os(tvOS)
-                .font(.system(size: 21, weight: .medium, design: .rounded))
-                #else
-                .font(.system(size: 15, weight: .medium, design: .rounded))
-                #endif
-                .foregroundColor(.white.opacity(0.7))
-                .lineLimit(1)
-            }
-
-            Text(Self.nowPlayingSummary(overview))
-                .font(.system(size: 15, weight: .regular))
-                .lineLimit(3)
-                .foregroundStyle(.white.opacity(0.88))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: 1_180, alignment: .leading)
-        .accessibilityElement(children: .combine)
-    }
-    #endif
-
-    private var playbackHeading: String {
-        [subtitle, title]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "   ·   ")
-    }
-
-    private var playbackContext: [String] {
-        [Self.playbackDateLabel(airDate: airDate, year: year), runtimeLabel]
-            .compactMap { $0 }
-            .filter { !$0.isEmpty }
-    }
-
-    private var playbackFacts: some View {
-        let audio = controller.audioTracks.first { $0.index == controller.selectedAudio }
-            ?? controller.audioTracks.first { $0.default }
-            ?? controller.audioTracks.first
-        // Eligibility is asked here, at render time, rather than cached at
-        // launch: an Apple TV whose Dolby Vision output is turned off in
-        // Settings changes this answer while the app is running.
-        let status = controller.sessionStatus.flatMap { $0.id == controller.currentSessionId ? $0 : nil }
-        let badges = Self.playbackBadges(
-            source: controller.decision?.source,
-            audio: audio,
-            delivered: controller.deliveredRange,
-            displayHDR: Caps.displayIsHDR,
-            deliveredDolbyVisionProfile: controller.deliveredDolbyVisionProfile,
-            effectiveProcessing: controller.effectiveProcessing,
-            activeGeneration: controller.effectiveProcessingGeneration,
-            enhancement: controller.playbackEnhancement,
-            toneMapPeakNits: status?.toneMapPeakNits,
-            toneMapPeakSource: status?.toneMapPeakSource
-        )
-        let pending = Self.pendingEnhancement(
-            controller.enhancementStatus,
-            effectiveProcessing: controller.effectiveProcessing,
-            activeGeneration: controller.effectiveProcessingGeneration
-        )
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: PlayerMetadataBadgeMetrics.rowSpacing) {
-                ForEach(badges) { badge in
-                    PlayerMetadataBadgeView(badge: badge)
-                }
-                if let pending { pendingEnhancementChip(pending) }
-            }
-            #if os(tvOS)
-            // The tvOS remote's focus and input tables are closed, so the chip
-            // is not a control there: the stages open with the Info panel
-            // the viewer already reaches with the remote.
-            if showStats, let pending {
-                EnhancementTimelineView(status: pending, onDarkChrome: true)
-                    .frame(maxWidth: 700, alignment: .leading)
-            }
-            #endif
-        }
-    }
-
     /// The one chip shown while an optional upgrade is pending: "Enhancement ·
     /// starting | qualifying | preparing". It is gone once the upgrade is
     /// active (a current `effective_processing`), declined, or from another
@@ -2129,43 +2331,6 @@ struct PlayerView: View {
         )
     }
 
-    @ViewBuilder
-    private func pendingEnhancementChip(_ status: EnhancementStatus) -> some View {
-        let badge = Self.pendingEnhancementBadge(status)
-        #if os(iOS)
-        Button {
-            enhancementStagesOpen.toggle()
-            revealControls()
-        } label: {
-            PlayerMetadataBadgeView(badge: badge)
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("Shows the enhancement steps")
-        .popover(isPresented: $enhancementStagesOpen, arrowEdge: .bottom) {
-            EnhancementTimelineView(status: status, openJob: { id in
-                enhancementStagesOpen = false
-                enhancementJob = EnhancementJobRef(id: id)
-            })
-                .padding(16)
-                .frame(minWidth: 260, maxWidth: 340, alignment: .leading)
-                .presentationCompactAdaptation(.popover)
-        }
-        #else
-        PlayerMetadataBadgeView(badge: badge)
-        #endif
-    }
-
-    private var runtimeLabel: String? {
-        let milliseconds = controller.knownDurationMs > 0
-            ? controller.knownDurationMs
-            : durationMs
-        guard milliseconds > 0 else { return nil }
-        let totalMinutes = milliseconds / 60_000
-        let hours = totalMinutes / 60
-        let minutes = totalMinutes % 60
-        return hours > 0 ? "\(hours)h \(minutes)m" : "\(minutes)m"
-    }
-
     /// `delivered`/`displayHDR` default to "no session yet, assume nothing is
     /// being lost", which is exactly the source-only state the detail screens
     /// and an older server both want.
@@ -2175,9 +2340,11 @@ struct PlayerView: View {
         delivered: String? = nil,
         displayHDR: Bool = true,
         deliveredDolbyVisionProfile: Int? = nil,
+        deliveredHDR10Plus: String? = nil,
         effectiveProcessing: EffectiveProcessingReport? = nil,
         activeGeneration: String? = nil,
         enhancement: PlaybackEnhancement? = nil,
+        toneMapped: Bool? = nil,
         toneMapPeakNits: Int? = nil,
         toneMapPeakSource: String? = nil
     ) -> [PlayerMetadataBadge] {
@@ -2196,6 +2363,7 @@ struct PlayerView: View {
             delivered: delivered,
             displayHDR: displayHDR,
             deliveredDolbyVisionProfile: deliveredDolbyVisionProfile,
+            deliveredHDR10Plus: deliveredHDR10Plus,
             effectiveProcessing: effectiveProcessing,
             activeGeneration: activeGeneration
         ) {
@@ -2207,7 +2375,7 @@ struct PlayerView: View {
             activeGeneration: activeGeneration,
             delivered: delivered
         )
-        if toneMappingActive(peakNits: toneMapPeakNits, peakSource: toneMapPeakSource,
+        if toneMappingActive(toneMapped: toneMapped, peakNits: toneMapPeakNits, peakSource: toneMapPeakSource,
                              effectiveProcessing: effectiveProcessing,
                              activeGeneration: activeGeneration, delivered: delivered) {
             badges.append(PlayerMetadataBadge(kind: .toneMapping, tone: .enhancement,
@@ -2224,14 +2392,16 @@ struct PlayerView: View {
         return badges
     }
 
-    /// Peak metadata belongs to the active session; generation-validated reports
+    /// Older sessions report only peak metadata. Generation-validated reports
     /// also identify mapping on the enhanced Dolby Vision processing routes.
     static func toneMappingActive(
+        toneMapped: Bool? = nil,
         peakNits: Int?, peakSource: String?,
         effectiveProcessing: EffectiveProcessingReport?, activeGeneration: String?, delivered: String?
     ) -> Bool {
-        if let peakNits, peakNits > 0,
-           ["cll", "mdcv", "default"].contains(peakSource?.lowercased() ?? "") { return true }
+        let legacyMapping = (peakNits ?? 0) > 0
+            && ["cll", "mdcv", "default"].contains(peakSource?.lowercased() ?? "")
+        if toneMapped ?? legacyMapping { return true }
         guard let report = effectiveProcessing,
               report.matches(generation: activeGeneration, delivered: delivered) else { return false }
         return report.appliedOperations.contains {
@@ -2281,6 +2451,14 @@ struct PlayerView: View {
             ? "None active"
             : shown.active.map(\.rawValue).joined(separator: " · ")
         return (value, shown.detailLines)
+    }
+
+    /// The "Delivered audio" row: the server's `delivered_audio` for the
+    /// installed session, with its reason as the note; "Unavailable" when the
+    /// server sent none (or none this client can spell).
+    static func deliveredAudioRow(_ audio: DeliveredAudio?) -> (value: String, note: String?, available: Bool) {
+        guard let audio, let value = audio.displayValue else { return ("Unavailable", nil, false) }
+        return (value, dvRowText(audio.reason), true)
     }
 
     /// A server-written row text is shown only when it is a non-blank string of
@@ -2352,6 +2530,7 @@ struct PlayerView: View {
         delivered: String?,
         displayHDR: Bool,
         deliveredDolbyVisionProfile: Int? = nil,
+        deliveredHDR10Plus: String? = nil,
         effectiveProcessing: EffectiveProcessingReport? = nil,
         activeGeneration: String? = nil
     ) -> PlayerMetadataBadge? {
@@ -2378,6 +2557,24 @@ struct PlayerView: View {
                 accessibilityLabel: report.detail,
                 renderedMark: source == delivered ? nil : report.mark,
                 dimmed: source != DynamicRange.hdr10)
+        }
+        // HDR10+ is HDR10 plus per-picture metadata, so the coarse grade cannot
+        // tell "kept" from "dropped". `delivered_hdr10plus` can, the way
+        // `deliveredDolbyVisionProfile` tells P7 from P8 under one DV grade.
+        // Absent (or unknown) skips all of this and the badge is unchanged.
+        let plus = DynamicRange.hdr10PlusDelivery(deliveredHDR10Plus)
+        let sourcePlus = (source == DynamicRange.hdr10 || source == "hdr10plus")
+            && DynamicRange.sourceIsHDR10Plus(hdr: hdr, hdrFormat: hdrFormat)
+        if rendered == DynamicRange.hdr10, delivered == DynamicRange.hdr10, let plus, sourcePlus {
+            if plus == .notCarried {
+                // An HDR10+ title delivered as plain HDR10: the same
+                // dimmed-source-then-delivered shape a grade change draws.
+                return PlayerMetadataBadge(
+                    kind: .dynamicRange, tone: tone, mark: sourceMark,
+                    accessibilityLabel: "HDR10+, playing as HDR10",
+                    renderedMark: "HDR10", dimmed: true)
+            }
+            return lit
         }
         guard rendered != source else {
             // Same grade — but not necessarily the same profile. A Profile 7
@@ -2411,8 +2608,9 @@ struct PlayerView: View {
             tone: tone,
             mark: sourceMark,
             accessibilityLabel:
-                "\(DynamicRange.longLabel(source)), playing as \(DynamicRange.longLabel(rendered))",
-            renderedMark: DynamicRange.shortLabel(rendered),
+                "\(DynamicRange.longLabel(source)), playing as "
+                    + DynamicRange.deliveredLongLabel(rendered, hdr10Plus: deliveredHDR10Plus),
+            renderedMark: DynamicRange.deliveredShortLabel(rendered, hdr10Plus: deliveredHDR10Plus),
             dimmed: true
         )
     }
@@ -2441,7 +2639,7 @@ struct PlayerView: View {
     }
 
     /// The same three-layer truth in one sentence, for the playback-info
-    /// panel's "Dynamic range" row — the web player's equivalent row worded the
+    /// panel's "Rendered as" row (the dynamic_range field) — the web player's equivalent row worded the
     /// same way. Nil when there is nothing to report: an SDR source with no
     /// session on it.
     static func dynamicRangeSummary(
@@ -2449,6 +2647,7 @@ struct PlayerView: View {
         delivered: String?,
         displayHDR: Bool,
         reasons: [String]?,
+        deliveredHDR10Plus: String? = nil,
         effectiveProcessing: EffectiveProcessingReport? = nil,
         activeGeneration: String? = nil
     ) -> String? {
@@ -2464,7 +2663,12 @@ struct PlayerView: View {
            report.matches(generation: activeGeneration, delivered: delivered), rendered == delivered {
             return "\(report.mark) — \(report.detail)"
         }
-        let long = DynamicRange.longLabel(rendered)
+        let long = DynamicRange.deliveredLongLabel(rendered, hdr10Plus: deliveredHDR10Plus)
+        if rendered == DynamicRange.hdr10, grade == DynamicRange.hdr10,
+           DynamicRange.hdr10PlusDelivery(deliveredHDR10Plus) == .notCarried,
+           DynamicRange.sourceIsHDR10Plus(hdr: source?.hdr, hdrFormat: source?.hdrFormat) {
+            return "HDR10 — HDR10+ metadata not carried"
+        }
         guard rendered != grade else { return "\(long) (rendering)" }
         let displayLoss = delivered != DynamicRange.sdr && !displayHDR
         let note: String
@@ -2544,97 +2748,6 @@ struct PlayerView: View {
         )
     }
 
-    private func markerButton(_ marker: Marker) -> some View {
-        Button {
-            controller.skipActiveMarker()
-            revealControls()
-        } label: {
-            PlayerMarkerButtonLabel(
-                title: marker.label,
-                estimated: PlayerMarkerButtonLabel.isEstimated(marker)
-            )
-        }
-        #if os(tvOS)
-        .buttonStyle(TVReadableButtonStyle(prominent: true))
-        .focused($focusedControl, equals: .marker)
-        #else
-        .buttonStyle(.borderedProminent)
-        .tint(Palette.accent)
-        #endif
-        .onAppear { controller.reportMarkerOffer(marker) }
-    }
-
-    private var expandedControlRow: some View {
-        HStack(spacing: 12) {
-            transportControlGroup
-            Spacer(minLength: 8)
-            playbackOptionGroup
-        }
-    }
-
-    #if os(iOS)
-    /// Uses the Apple TV's single-row hierarchy whenever the touch viewport is
-    /// wide enough (iPhone landscape and iPad), with the same hierarchy split
-    /// over two rows only when a portrait phone cannot fit it safely.
-    private var touchPlaybackRows: some View {
-        ViewThatFits(in: .horizontal) {
-            PlayerTouchWideRow {
-                transportControlGroup
-            } timeline: {
-                if controller.knownDurationMs > 0 {
-                    playbackTimeLabel(Int(isScrubbing ? scrubMs : Double(controller.currentMs)))
-                    touchProgressSlider
-                        .frame(minWidth: 100)
-                    playbackTimeLabel(controller.knownDurationMs)
-                }
-            } options: {
-                playbackOptionGroup
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                if controller.knownDurationMs > 0 {
-                    HStack(spacing: 10) {
-                        playbackTimeLabel(Int(isScrubbing ? scrubMs : Double(controller.currentMs)))
-                        touchProgressSlider
-                        playbackTimeLabel(controller.knownDurationMs)
-                    }
-                }
-                ViewThatFits(in: .horizontal) {
-                    expandedControlRow
-                        .fixedSize(horizontal: true, vertical: false)
-                    compactControlRow
-                }
-                .frame(maxWidth: .infinity)
-            }
-        }
-        .font(.system(.caption, design: .monospaced))
-        .foregroundColor(.white)
-    }
-
-    private var touchProgressSlider: some View {
-        Slider(
-            value: Binding(
-                get: { isScrubbing ? scrubMs : Double(controller.currentMs) },
-                set: { scrubMs = $0 }
-            ),
-            in: 0...Double(controller.knownDurationMs),
-            onEditingChanged: { editing in
-                if editing {
-                    scrubMs = Double(controller.currentMs)
-                    isScrubbing = true
-                } else {
-                    // Seek first: it publishes the target into
-                    // `controller.currentMs` synchronously, so the binding's
-                    // fallback never flashes the pre-scrub position.
-                    controller.seek(toMs: Int(scrubMs))
-                    isScrubbing = false
-                }
-            }
-        )
-        .tint(Palette.accent)
-    }
-    #endif
-
     private func requestLocalCaptions(task: CaptionTask? = nil, asset: CaptionAsset? = nil) {
         pendingCaptionTask = task; pendingCaptionAsset = asset
         if pictureInPicture.isActive || controller.player.isExternalPlaybackActive {
@@ -2648,427 +2761,23 @@ struct PlayerView: View {
         if let asset = pendingCaptionAsset { pendingCaptionAsset = nil; controller.selectProgressiveAsset(asset) }
     }
 
-    private var transportControlGroup: some View {
-        HStack(spacing: 8) {
-            skipBack30Button
-            skipBackButton
-            playPauseButton
-            skipForwardButton
-            skipForward30Button
-        }
-    }
-
-    private var playbackOptionGroup: some View {
-        HStack(spacing: 8) {
-            if controller.audioTracks.count > 1 { audioMenu }
-            subtitleMenu
-            if !controller.qualityRungs.isEmpty { qualityMenu }
-            settingsMenu
-            if let returnToChannel { Button("Return to channel", action: returnToChannel) }
-            statsButton
-            #if os(iOS)
-            DiagnosticReportButton(category: "playback", title: controller.diagnosticTitle, owner: "player")
-            #endif
-            if pictureInPicture.isSupported { pictureInPictureButton }
-        }
-    }
-
-    #if os(iOS)
-    private var compactControlRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            transportControlGroup
-            playbackOptionGroup
-        }
-        .frame(maxWidth: .infinity)
-    }
-    #endif
-
-    private func seekArrows(count: Int, backward: Bool) -> some View {
-        Path { path in
-            let start = count == 2 ? 7.0 : 2.0
-            for index in 0..<count {
-                let x = start + Double(index) * 10
-                path.move(to: CGPoint(x: x, y: 5))
-                path.addLine(to: CGPoint(x: x + 8, y: 12))
-                path.addLine(to: CGPoint(x: x, y: 19))
-                path.closeSubpath()
-            }
-        }
-        .fill(.primary)
-        .frame(width: 32, height: 24)
-        .scaleEffect(x: backward ? -1 : 1, y: 1)
-        .accessibilityHidden(true)
-    }
-
-    private var skipBackButton: some View {
-        Button {
-            controller.skip(seconds: -10)
-            revealControls()
-        } label: {
-            #if os(tvOS)
-            HStack(spacing: 8) { seekArrows(count: 2, backward: true); Text("10") }
-            #else
-            seekArrows(count: 2, backward: true)
-            #endif
-        }
-        .accessibilityLabel("Back 10 seconds")
-        .accessibilityIdentifier("player-skip-back")
-        #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .skipBack)
-        #endif
-    }
-
-    private var skipBack30Button: some View {
-        Button {
-            controller.skip(seconds: -30)
-            revealControls()
-        } label: {
-            #if os(tvOS)
-            HStack(spacing: 8) { seekArrows(count: 3, backward: true); Text("30") }
-            #else
-            seekArrows(count: 3, backward: true)
-            #endif
-        }
-        .accessibilityLabel("Back 30 seconds")
-        .accessibilityIdentifier("player-skip-back-30")
-        #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .skipBack30)
-        #endif
-    }
-
-    private var playPauseButton: some View {
-        Button {
-            controller.togglePlayPause()
-            revealControls()
-        } label: {
-            #if os(tvOS)
-            tvControlLabel(controller.isPlaying ? "pause.fill" : "play.fill",
-                           controller.isPlaying ? "Pause" : "Play")
-            #else
-            Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                .frame(minWidth: 20)
-            #endif
-        }
-        .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
-        .accessibilityIdentifier("player-play-pause")
-        #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .playPause)
-        .remoteControl("player:play", label: controller.isPlaying ? "Pause" : "Play") {
-            controller.togglePlayPause()
-            revealControls()
-        }
-        #endif
-    }
-
-    private var skipForwardButton: some View {
-        Button {
-            controller.skip(seconds: 10)
-            revealControls()
-        } label: {
-            #if os(tvOS)
-            HStack(spacing: 8) { Text("10"); seekArrows(count: 2, backward: false) }
-            #else
-            seekArrows(count: 2, backward: false)
-            #endif
-        }
-        .accessibilityLabel("Forward 10 seconds")
-        .accessibilityIdentifier("player-skip-forward")
-        #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .skipForward)
-        #endif
-    }
-
-    private var skipForward30Button: some View {
-        Button {
-            controller.skip(seconds: 30)
-            revealControls()
-        } label: {
-            #if os(tvOS)
-            HStack(spacing: 8) { Text("30"); seekArrows(count: 3, backward: false) }
-            #else
-            seekArrows(count: 3, backward: false)
-            #endif
-        }
-        .accessibilityLabel("Forward 30 seconds")
-        .accessibilityIdentifier("player-skip-forward-30")
-        #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .skipForward30)
-        #endif
-    }
-
-    private var pictureInPictureButton: some View {
-        let controlState = pictureInPicture.controlState
-        return Button {
-            if controller.progressiveCaptionOutputSelected && !pictureInPicture.isActive {
-                confirmingCaptionPiP = true
-                return
-            }
-            guard controller.allowsPictureInPictureCommand() else { return }
-            pictureInPicture.toggle()
-            revealControls()
-        } label: {
-            #if os(tvOS)
-            Image(systemName: pictureInPicture.isActive ? "pip.exit" : "pip.enter")
-                .font(.system(size: TVPlayerControlButtonStyle.iconSize, weight: .semibold))
-            #else
-            Image(systemName: pictureInPicture.isActive ? "pip.exit" : "pip.enter")
-                .foregroundStyle(pictureInPicture.isActive ? Palette.accent : .white)
-            #endif
-        }
-        .disabled(!controlState.isButtonEnabled)
-        .confirmationDialog("Progressive captions are displayed on this device.", isPresented: $confirmingCaptionPiP, titleVisibility: .visible) {
-            Button("Turn captions Off and start Picture in Picture") {
-                controller.selectSubtitle(nil)
-                pictureInPicture.toggle()
-            }
-            Button("Keep captions on this device", role: .cancel) { }
-        } message: {
-            Text("Published captions stay available. You can also choose an original caption track before starting Picture in Picture.")
-        }
-        .accessibilityLabel(pictureInPicture.isActive
-                            ? "Stop Picture in Picture"
-                            : "Start Picture in Picture")
-        #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .pictureInPicture)
-        #endif
-    }
-
-    private var statsButton: some View {
-        Button {
-            withAnimation { showStats.toggle() }
-            revealControls()
-        } label: {
-            #if os(tvOS)
-            Image(systemName: "info.circle")
-                .font(.system(size: TVPlayerControlButtonStyle.iconSize, weight: .semibold))
-            #else
-            Image(systemName: "info.circle.fill")
-                .foregroundStyle(showStats ? Palette.accent : .white)
-            #endif
-        }
-        .accessibilityLabel("Playback info")
-        #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .stats)
-        #endif
-    }
-
-    private var settingsMenu: some View {
-        #if os(iOS)
-        Button {
-            presentOptionMenu(.settings)
-        } label: {
-            Image(systemName: "gearshape.fill")
-        }
-        .accessibilityLabel("Playback settings")
-        .popover(isPresented: optionMenuBinding(.settings), arrowEdge: .bottom) {
-            optionMenuPanel("Playback settings") {
-                autoplaySettingsButton
-                retainOutputButton
-            }
-        }
-        #else
-        Button {
-            menuOpener = .settings
-            tvMoreOpen = true
-        } label: {
-            tvControlLabel("ellipsis", "More")
-        }
-        .accessibilityLabel("More")
-        .accessibilityIdentifier("player-more")
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .settings)
-        .sheet(isPresented: $tvMoreOpen, onDismiss: {
-            revealControls()
-            focusedControl = nil
-            Task { @MainActor in
-                await Task.yield()
-                if controlsVisible && !tvMoreOpen { focusedControl = .settings }
-            }
-        }) {
-            VStack(alignment: .leading, spacing: 24) {
-                Text("Playback options").font(.title)
-                autoplaySettingsButton
-                retainOutputButton
-                DiagnosticReportButton(category: "playback", title: controller.diagnosticTitle, owner: "player-more")
-                Button("Close") { tvMoreOpen = false }
-            }
-            .padding(48)
-            .buttonStyle(TVReadableButtonStyle(prominent: false))
-            .diagnosticReportHost(owner: "player-more")
-        }
-        #endif
-    }
-
-    private var retainOutputButton: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Button {
-                controller.setRetainOutput(!controller.retainOutput)
-                revealControls()
-            } label: {
-                Label("Keep a reusable copy of this playback",
-                      systemImage: controller.retainOutput ? "checkmark.circle.fill" : "circle")
-            }
-            .accessibilityIdentifier("player-retain-output")
-            if controller.retainOutputFailed {
-                Text("Could not update this playback. Playback continues.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var autoplaySettingsButton: some View {
-        Button {
-            model.setAutoplay(!model.autoplay)
-            #if os(iOS)
-            dismissOptionMenu()
-            #endif
-            revealControls()
-        } label: {
-            Label(model.autoplay ? "Turn off autoplay" : "Turn on autoplay",
-                  systemImage: "play.square.stack.fill")
-        }
+    private func toggleStats() {
+        if showStats { dismissPlaybackInfo() } else { openPlaybackInfo() }
     }
 
     #if os(tvOS)
-    /// An icon and a word, for the labelled player pills.
-    private func tvControlLabel(_ systemImage: String, _ text: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: systemImage)
-                .font(.system(size: TVPlayerControlButtonStyle.iconSize, weight: .semibold))
-            Text(text)
-        }
-    }
-
-    /// "Buttons say their value": the control name, then its current value.
-    private func tvValueLabel(_ name: String, value: String) -> some View {
-        HStack(spacing: 12) {
-            // The name outranks the value: if the row is short of width, the
-            // value truncates and the control keeps saying what it is.
-            Text(name).layoutPriority(1)
-            Text(value).opacity(0.62)
-        }
-    }
-
     /// Keeps a value short enough that the whole control row fits one line.
     static func tvShortValue(_ value: String, limit: Int = 12) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count > limit else { return trimmed }
         return String(trimmed.prefix(limit - 1)).trimmingCharacters(in: .whitespaces) + "…"
     }
-
-    private var tvAudioValue: String {
-        guard let track = controller.audioTracks.first(where: { $0.index == controller.selectedAudio })
-            ?? controller.audioTracks.first(where: { $0.default })
-            ?? controller.audioTracks.first else { return "" }
-        let parts = [Self.languageName(track.language) ?? track.title, Self.soundLabel(track)?.mark]
-            .compactMap { $0 }
-            .filter { !$0.isEmpty }
-        return Self.tvShortValue(parts.joined(separator: " "))
-    }
-
-    private var tvSubtitleValue: String {
-        guard let selected = controller.selectedSubtitle,
-              let track = controller.subtitles.first(where: { $0.index == selected }) else { return "Off" }
-        return Self.tvShortValue(Self.languageName(track.language) ?? track.title ?? "On")
-    }
-
-    private var tvQualityValue: String {
-        if controller.selectedQualityIsOriginal { return "Original" }
-        return controller.selectedHeight.map { "\($0)p" } ?? "Auto"
-    }
-
-    /// SwiftUI's Slider is unavailable on tvOS. This focusable bar previews
-    /// Left/Right without seeking, commits with Select, and cancels with Menu.
-    /// Up reaches the marker row and Down restores the transport row. This uses
-    /// a native Button supplied by the remote adapter with a label-only style,
-    /// so Select activates reliably without a large pressed/focus surround.
-    private var tvTimeline: some View {
-        GeometryReader { geometry in
-            let playedFraction = controller.knownDurationMs > 0
-                ? min(max(Double(controller.currentMs) / Double(controller.knownDurationMs), 0), 1)
-                : 0
-            let previewFraction = controller.knownDurationMs > 0
-                ? min(max(Double(pendingMs ?? controller.currentMs) / Double(controller.knownDurationMs), 0), 1)
-                : 0
-            let focused = focusedControl == .progress
-            let barHeight = focused
-                ? TVPlayerChromeMetrics.focusedTimelineHeight
-                : TVPlayerChromeMetrics.timelineHeight
-            let knobX = geometry.size.width * (pendingMs == nil ? playedFraction : previewFraction)
-            ZStack(alignment: .leading) {
-                Group {
-                    Capsule().fill(.white.opacity(0.3))
-                    if pendingMs != nil {
-                        Capsule()
-                            .fill(.white.opacity(0.55))
-                            .frame(width: geometry.size.width * previewFraction)
-                    }
-                    Capsule()
-                        .fill(.white)
-                        .frame(width: geometry.size.width * playedFraction)
-                }
-                .frame(height: barHeight)
-                .shadow(color: .white.opacity(focused ? 0.35 : 0), radius: 10)
-                if focused {
-                    ZStack {
-                        Circle()
-                            .fill(.white.opacity(0.28))
-                            .frame(
-                                width: TVPlayerChromeMetrics.knobHaloSize,
-                                height: TVPlayerChromeMetrics.knobHaloSize
-                            )
-                        Circle()
-                            .fill(.white)
-                            .frame(
-                                width: TVPlayerChromeMetrics.knobSize,
-                                height: TVPlayerChromeMetrics.knobSize
-                            )
-                            .shadow(color: .white.opacity(0.6), radius: 12)
-                    }
-                    .position(x: knobX, y: geometry.size.height / 2)
-                    .allowsHitTesting(false)
-                }
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
-            .animation(.easeOut(duration: 0.14), value: focused)
-        }
-        // Tall enough for the focused knob so focusing never moves the row.
-        .frame(height: TVPlayerChromeMetrics.knobHaloSize)
-        .contentShape(Rectangle())
-        .playerRemoteAdapter(
-            .timeline,
-            state: inputState,
-            apply: applyPlayerInputOutcome,
-            timelineHold: timelineHold
-        )
-        .focused($focusedControl, equals: .progress)
-        .remoteControl("player:timeline", label: "Playback position") {
-            _ = applyPlayerInputOutcome(PlayerInputRouting.route(surface: .tenFoot, state: inputState(), input: .select), input: .select)
-        }
-        .accessibilityLabel("Playback position")
-        .accessibilityValue(pendingMs == nil ? "Timeline" : "Previewing \(formatTime(pendingMs!))")
-        .accessibilityHint("Left or right previews. Select commits. Menu cancels.")
-    }
     #endif
 
     private var remoteScope: String { "playback:\(itemId):\(fileId)" }
-    private var aiSubtitleRemoteOptions: [RemoteChoice] {
+    /// The progressive-caption timing and route choices, shared by the touch
+    /// subtitle menu (`PlayerChrome`) and the remote's track choices.
+    fileprivate static func aiSubtitleRemoteOptions(_ controller: PlayerController) -> [RemoteChoice] {
         guard controller.progressiveCaptions.selected else { return [] }
         var choices = [
             RemoteChoice(id: "ai-earlier", label: "Earlier by 250 ms", selected: false) {
@@ -3104,7 +2813,7 @@ struct PlayerView: View {
         switch kind {
         case .audio:
             return controller.audioTracks.map { track in
-                RemoteChoice(id: String(track.index), label: audioLabel(track), selected: controller.selectedAudio == track.index) { controller.selectAudio(track.index) }
+                RemoteChoice(id: String(track.index), label: Self.audioLabel(track), selected: controller.selectedAudio == track.index) { controller.selectAudio(track.index) }
             }
         case .subtitles:
             return [RemoteChoice(id: "off", label: "Off", selected: controller.captionIntent == .off) { controller.selectSubtitle(nil) }] + controller.subtitles.map { track in
@@ -3114,7 +2823,7 @@ struct PlayerView: View {
                              selected: controller.progressiveCaptions.selected, detail: controller.progressiveCaptions.aiOptions?.label) {
                     controller.selectAISubtitles()
                 }
-            ] : []) + aiSubtitleRemoteOptions + aiSubtitleRemoteLanguageChoices
+            ] : []) + Self.aiSubtitleRemoteOptions(controller) + aiSubtitleRemoteLanguageChoices
         case .quality:
             return [RemoteChoice(id: "auto", label: "Auto", selected: controller.selectedHeight == nil && !controller.selectedQualityIsOriginal) { controller.selectQuality(nil) },
                     RemoteChoice(id: "original", label: "Original", selected: controller.selectedQualityIsOriginal) { controller.selectOriginalQuality() }] + controller.qualityRungs.map { rung in
@@ -3210,17 +2919,822 @@ struct PlayerView: View {
         return .applied
     }
 
-    private var audioMenu: some View {
+    #if os(iOS)
+    private func dismissOptionMenu() {
+        activeOptionMenu = nil
+    }
+    #endif
+
+    static func audioLabel(_ track: AudioTrack) -> String {
+        [track.title, Self.languageName(track.language), track.codec.uppercased(),
+         track.channels.map { "\($0) ch" }]
+            .compactMap { $0 }
+            .joined(separator: "  ")
+    }
+
+    static func subtitleLabel(_ track: SubtitleTrack) -> String {
+        if track.ai == true { return (languageName(track.language) ?? "English") + " · AI" }
+        var parts = [track.title, languageName(track.language), track.codec.uppercased()]
+            .compactMap { $0 }
+        if track.forced { parts.append("Forced") }
+        if track.isPGSOverlay {
+            parts.append("Overlay")
+        } else if !track.isNativeHLS {
+            parts.append("Burn-in")
+        }
+        return parts.joined(separator: "  ")
+    }
+
+    fileprivate static func languageName(_ code: String?) -> String? {
+        guard let code else { return nil }
+        let names = [
+            "eng": "English", "en": "English", "jpn": "Japanese", "ja": "Japanese",
+            "spa": "Spanish", "es": "Spanish", "fre": "French", "fr": "French",
+            "ger": "German", "de": "German", "ita": "Italian", "por": "Portuguese",
+            "kor": "Korean", "chi": "Chinese", "rus": "Russian",
+        ]
+        return names[code.lowercased()] ?? code.uppercased()
+    }
+}
+
+// MARK: - Player chrome
+//
+// The chrome is its own `View` struct, and so is each transport and option
+// control inside it, and every property that builds one holds one small value
+// of it. Built inline, every control was a long chain of modifier values, and
+// the touch rows build the transport and the options three times over (wide
+// row, expanded row, compact row). An unoptimised build keeps every
+// intermediate view value of a body getter in that getter's stack frame, so
+// opening the player in a Debug iPhone build took about 1.2 MiB of main-thread
+// stack (more than the thread has; it crashed in `swift_getTypeByMangledName`
+// under `playbackControls`). `PlayerChromeStackTests` holds the first frame to
+// a budget.
+
+/// The player's chrome: the header, the marker offer, the timeline, the
+/// transport and the option controls.
+///
+/// `PlayerView.body` carries some twenty-five modifiers, and an unoptimised
+/// build copies the body's whole view value at each of them; with the chrome
+/// inline that value was most of the body and the body getter's frame alone
+/// took ~280 KiB. Here the body holds one `PlayerChrome` value and SwiftUI
+/// evaluates the chrome's body on its own.
+///
+/// Every input is explicit, and no stored field is a `PlayerView`: a nested
+/// copy's `@State` and `@FocusState` would not be installed, so the chrome
+/// could read stale values. It observes the controller, the model and picture
+/// in picture itself; the player-owned state it changes arrives as bindings;
+/// the player's own operations arrive as closures over the installed player,
+/// whose state they read live.
+///
+/// It is also kept address-only (`PassedByAddress`). With all those inputs it
+/// is a 440-byte loadable struct on iOS, and an unoptimised build copies a
+/// loadable `self` into the frame of every builder closure that captures it,
+/// so each chrome getter's frame grew from 80–400 bytes to 1.3–1.5 KB and the
+/// first frame from 287,991 to 299,255 bytes (iPhone 17 Pro Simulator, Debug).
+/// Address-only, `self` is passed by pointer and the first frame measured
+/// 283,831 bytes, lower than with the closure-holding layer this struct
+/// replaced. The tvOS first frame did not grow (240,823 bytes before, 240,751
+/// after) and the marker made it 242,111, so it is iOS-only. Re-measure with
+/// `PlayerChromeStackTests` before removing or extending the marker.
+private struct PlayerChrome: View {
+    @ObservedObject var controller: PlayerController
+    @ObservedObject var model: AppModel
+    @ObservedObject var pictureInPicture: PictureInPictureController
+    let title: String
+    let subtitle: String?
+    let year: Int?
+    let airDate: String?
+    let overview: String?
+    let durationMs: Int
+    let returnToChannel: (() -> Void)?
+    /// The Playback info panel is open.
+    let showStats: Bool
+    /// Marquee places the header top-leading (`PlayerView.marqueeChrome`).
+    let marqueeChrome: Bool
+    @Binding var confirmingCaptionPiP: Bool
+    let revealControls: () -> Void
+    let toggleStats: () -> Void
+    #if os(iOS)
+    /// The panel is open as the phone's bottom sheet, which leaves the chrome
+    /// only the picture strip above it.
+    let infoSheetOpen: Bool
+    @Binding var isScrubbing: Bool
+    @Binding var scrubMs: Double
+    @Binding var activeOptionMenu: PlayerOptionMenu?
+    @Binding var choosingAISpokenLanguage: Bool
+    @Binding var pendingCaptionTools: Bool
+    @Binding var showingCaptionTools: Bool
+    @Binding var enhancementStagesOpen: Bool
+    @Binding var enhancementJob: EnhancementJobRef?
+    let closePlayer: () -> Void
+    #endif
+    #if os(tvOS)
+    /// The timeline's previewed position, while one is pending.
+    let pendingMs: Int?
+    /// Read only: the More sheet's dismissal asks for it a main-loop turn
+    /// after the sheet has gone, so it needs the live value, not a copy.
+    @Binding var controlsVisible: Bool
+    @Binding var tvMoreOpen: Bool
+    @Binding var menuOpener: PlayerControl
+    @Binding var marqueeHeaderBottom: CGFloat
+    @FocusState.Binding var focusedControl: PlayerControl?
+    let timelineHold: PlayerTimelineHoldRepeater
+    let inputState: () -> PlayerInputState
+    let applyPlayerInputOutcome: (PlayerInputOutcome, PlayerContractInput) -> Bool
+    let openRemoteTracks: (CinemaRemoteTrackKind) -> Void
+    #endif
+    #if os(iOS)
+    private let passedByAddress = PassedByAddress()
+    #endif
+
+    var body: some View {
+        playerChrome
+    }
+
+    /// The player's chrome. With the phone's bottom sheet open it has only
+    /// the picture strip above the sheet; when the full chrome does not fit
+    /// there, the compact form keeps the transport live (design §3, portrait
+    /// sheet). The choice is SwiftUI's own fit test against the offered strip,
+    /// never a measurement fed back into the layout. The chrome is an overlay
+    /// on a clear layer that takes exactly the strip: if even the compact form
+    /// is taller (very large text, a very wide film) it runs under the sheet
+    /// rather than growing the player, whose bounds must not change.
+    @ViewBuilder private var playerChrome: some View {
+        #if os(iOS)
+        if infoSheetOpen {
+            Color.clear
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .overlay(alignment: .top) {
+                    ViewThatFits(in: .vertical) {
+                        fullPlayerChrome
+                        compactPlayerChrome
+                    }
+                }
+        } else {
+            fullPlayerChrome
+        }
+        #else
+        fullPlayerChrome
+        #endif
+    }
+
+    private var fullPlayerChrome: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .top) {
+                #if os(iOS)
+                closeButton
+                #else
+                if marqueeChrome { marqueePlaybackHeader }
+                #endif
+                Spacer()
+            }
+            Spacer()
+            playbackControls
+                #if os(tvOS)
+                // Playback info is a modal surface on the TV.
+                // Keep the remote inside its visible Done action
+                // instead of letting focus escape to dimmed
+                // transport controls behind the panel.
+                .disabled(showStats)
+                #endif
+        }
+        .padding(20)
+    }
+
+    #if os(iOS)
+    /// Close and Info, the core transport and the timeline: what fits the
+    /// picture strip of a wide film. Like all chrome beside an open panel it
+    /// stays while the sheet is open (input contract §7). The title and
+    /// synopsis are the sheet's Overview; the option menus return when the
+    /// sheet closes.
+    private var compactPlayerChrome: some View {
+        VStack(spacing: 4) {
+            HStack(alignment: .center) {
+                closeButton
+                Spacer()
+                statsButton
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                skipBackButton
+                playPauseButton
+                skipForwardButton
+            }
+            .frame(maxWidth: .infinity)
+            Spacer(minLength: 0)
+            if controller.knownDurationMs > 0 {
+                HStack(spacing: 10) {
+                    playbackTimeLabel(Int(isScrubbing ? scrubMs : Double(controller.currentMs)))
+                    touchProgressSlider
+                    playbackTimeLabel(controller.knownDurationMs)
+                }
+                .font(.system(.caption, design: .monospaced))
+            }
+        }
+        .font(.body)
+        .buttonStyle(IOSPlayerControlButtonStyle())
+        .foregroundStyle(.white)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+    }
+    #endif
+
+    #if os(iOS)
+    private var closeButton: some View {
+        Button {
+            closePlayer()
+        } label: {
+            Image(systemName: "xmark.circle.fill")
+                .font(.largeTitle)
+                .foregroundStyle(.white.opacity(0.9))
+        }
+        .buttonStyle(.plain)
+    }
+    #endif
+
+    private var playbackControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !marqueeChrome { playbackInfoHeader }
+
+            // `offeredMarker`, not `activeMarker`: a marker the Skip preference
+            // is about to take gets no button, so nothing flashes before the
+            // automatic seek and no offer is reported for a skip nobody chose.
+            if let marker = controller.offeredMarker {
+                PlayerTrailingControlRow {
+                    markerButton(marker)
+                }
+            }
+
+            #if os(tvOS)
+            if controller.knownDurationMs > 0 {
+                HStack(spacing: 28) {
+                    playbackTimeLabel(pendingMs ?? controller.currentMs)
+                        .accessibilityIdentifier("player-position")
+                    tvTimeline
+                        .layoutPriority(1)
+                    playbackTimeLabel(
+                        max(controller.knownDurationMs - (pendingMs ?? controller.currentMs), 0),
+                        remaining: true
+                    )
+                }
+                .padding(.top, 18)
+            }
+            HStack(spacing: 12) {
+                transportControlGroup
+                Spacer(minLength: 8)
+                playbackOptionGroup
+            }
+            .padding(.top, 10)
+            #else
+            touchPlaybackRows
+            #endif
+        }
+        #if os(tvOS)
+        .font(.body)
+        .buttonStyle(TVPlayerControlButtonStyle())
+        .focusEffectDisabled()
+        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity)
+        #else
+        .font(.body)
+        .buttonStyle(IOSPlayerControlButtonStyle())
+        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity)
+        #endif
+    }
+
+    private func playbackTimeLabel(_ milliseconds: Int, remaining: Bool = false) -> some View {
+        Text(remaining ? "-" + formatTime(milliseconds) : formatTime(milliseconds))
+            .fixedSize()
+            #if os(tvOS)
+            .font(.system(size: TVPlayerChromeMetrics.timeFontSize, weight: .semibold).monospacedDigit())
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.6), radius: 6)
+            #endif
+    }
+
+    #if os(tvOS)
+    private var marqueePlaybackHeader: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+            if let line = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
+                Text(line)
+                    .font(.system(size: MarqueeTVMetrics.body, weight: .medium))
+                    .foregroundStyle(.white.opacity(TVPlayerChromeMetrics.subtitleOpacity))
+                    .lineLimit(1)
+            }
+            HStack(alignment: .top, spacing: 12) {
+                playbackFacts
+                MarqueePlaybackMethodBadge(method: .classify(controller.methodLabel))
+            }
+            .padding(.top, 10)
+        }
+        .frame(maxWidth: 1_400, alignment: .leading)
+        // The scrim's solid band ends just below this edge.
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { marqueeHeaderBottom = $0 }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("marquee-player-header")
+    }
+
+    /// Ten-foot header: the title, the show / episode line, and the quality
+    /// pills. The synopsis and date line live in the Info panel, not over the
+    /// picture.
+    private var playbackInfoHeader: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: TVPlayerChromeMetrics.titleFontSize, weight: .bold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+            if let line = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
+                Text(line)
+                    .font(.system(size: TVPlayerChromeMetrics.subtitleFontSize, weight: .medium))
+                    .foregroundStyle(.white.opacity(TVPlayerChromeMetrics.subtitleOpacity))
+                    .lineLimit(1)
+            }
+            playbackFacts
+                .padding(.top, 8)
+        }
+        .frame(maxWidth: 1_400, alignment: .leading)
+        .shadow(color: .black.opacity(0.5), radius: 8)
+        .accessibilityElement(children: .combine)
+    }
+    #else
+    private var playbackInfoHeader: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(playbackHeading)
+                #if os(tvOS)
+                .font(.system(size: 30, weight: .bold))
+                #else
+                .font(.system(size: 26, weight: .bold))
+                #endif
+                .foregroundColor(.white)
+                .lineLimit(1)
+
+            playbackFacts
+
+            if !playbackContext.isEmpty {
+                Text(playbackContext.joined(separator: "   ·   "))
+                #if os(tvOS)
+                .font(.system(size: 21, weight: .medium, design: .rounded))
+                #else
+                .font(.system(size: 15, weight: .medium, design: .rounded))
+                #endif
+                .foregroundColor(.white.opacity(0.7))
+                .lineLimit(1)
+            }
+
+            Text(PlayerView.nowPlayingSummary(overview))
+                .font(.system(size: 15, weight: .regular))
+                .lineLimit(3)
+                .foregroundStyle(.white.opacity(0.88))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: 1_180, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+    #endif
+
+    private var playbackHeading: String {
+        [subtitle, title]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "   ·   ")
+    }
+
+    private var playbackContext: [String] {
+        [PlayerView.playbackDateLabel(airDate: airDate, year: year), runtimeLabel]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+    }
+
+    private var playbackFacts: some View {
+        let audio = controller.audioTracks.first { $0.index == controller.selectedAudio }
+            ?? controller.audioTracks.first { $0.default }
+            ?? controller.audioTracks.first
+        // Eligibility is asked here, at render time, rather than cached at
+        // launch: an Apple TV whose Dolby Vision output is turned off in
+        // Settings changes this answer while the app is running.
+        let status = controller.sessionStatus.flatMap { $0.id == controller.currentSessionId ? $0 : nil }
+        let badges = PlayerView.playbackBadges(
+            source: controller.decision?.source,
+            audio: audio,
+            delivered: controller.deliveredRange,
+            displayHDR: Caps.displayIsHDR,
+            deliveredDolbyVisionProfile: controller.deliveredDolbyVisionProfile,
+            deliveredHDR10Plus: controller.deliveredHDR10Plus,
+            effectiveProcessing: controller.effectiveProcessing,
+            activeGeneration: controller.effectiveProcessingGeneration,
+            enhancement: controller.playbackEnhancement,
+            toneMapped: status?.toneMapped,
+            toneMapPeakNits: status?.toneMapPeakNits,
+            toneMapPeakSource: status?.toneMapPeakSource
+        )
+        let pending = PlayerView.pendingEnhancement(
+            controller.enhancementStatus,
+            effectiveProcessing: controller.effectiveProcessing,
+            activeGeneration: controller.effectiveProcessingGeneration
+        )
+        return VStack(alignment: .leading, spacing: 8) {
+            PlayerMetadataBadgeRow(badges: badges) {
+                if let pending { pendingEnhancementChip(pending) }
+            }
+            #if os(tvOS)
+            // The tvOS remote's focus and input tables are closed, so the chip
+            // is not a control there: the stages open with the Info panel
+            // the viewer already reaches with the remote.
+            if showStats, let pending {
+                EnhancementTimelineView(status: pending, onDarkChrome: true)
+                    .frame(maxWidth: 700, alignment: .leading)
+            }
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private func pendingEnhancementChip(_ status: EnhancementStatus) -> some View {
+        let badge = PlayerView.pendingEnhancementBadge(status)
         #if os(iOS)
         Button {
-            presentOptionMenu(.audio)
+            enhancementStagesOpen.toggle()
+            revealControls()
         } label: {
-            Image(systemName: "speaker.wave.2.fill")
+            PlayerMetadataBadgeView(badge: badge)
         }
-        .accessibilityLabel("Audio track")
-        .popover(isPresented: optionMenuBinding(.audio), arrowEdge: .bottom) {
-            optionMenuPanel("Audio") { audioChoices }
+        .buttonStyle(.plain)
+        .accessibilityHint("Shows the enhancement steps")
+        .popover(isPresented: $enhancementStagesOpen, arrowEdge: .bottom) {
+            EnhancementTimelineView(status: status, openJob: { id in
+                enhancementStagesOpen = false
+                enhancementJob = EnhancementJobRef(id: id)
+            })
+                .padding(16)
+                .frame(minWidth: 260, maxWidth: 340, alignment: .leading)
+                .presentationCompactAdaptation(.popover)
         }
+        #else
+        PlayerMetadataBadgeView(badge: badge)
+        #endif
+    }
+
+    private var runtimeLabel: String? {
+        let milliseconds = controller.knownDurationMs > 0
+            ? controller.knownDurationMs
+            : durationMs
+        guard milliseconds > 0 else { return nil }
+        let totalMinutes = milliseconds / 60_000
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
+        return hours > 0 ? "\(hours)h \(minutes)m" : "\(minutes)m"
+    }
+
+    private func markerButton(_ marker: Marker) -> some View {
+        Button {
+            controller.skipActiveMarker()
+            revealControls()
+        } label: {
+            PlayerMarkerButtonLabel(
+                title: marker.label,
+                estimated: PlayerMarkerButtonLabel.isEstimated(marker)
+            )
+        }
+        #if os(tvOS)
+        .buttonStyle(TVReadableButtonStyle(prominent: true))
+        .focused($focusedControl, equals: .marker)
+        #else
+        .buttonStyle(.borderedProminent)
+        .tint(Palette.accent)
+        #endif
+        .onAppear { controller.reportMarkerOffer(marker) }
+    }
+
+    private var expandedControlRow: some View {
+        HStack(spacing: 12) {
+            transportControlGroup
+            Spacer(minLength: 8)
+            playbackOptionGroup
+        }
+    }
+
+    #if os(iOS)
+    /// Uses the Apple TV's single-row hierarchy whenever the touch viewport is
+    /// wide enough (iPhone landscape and iPad), with the same hierarchy split
+    /// over two rows only when a portrait phone cannot fit it safely.
+    private var touchPlaybackRows: some View {
+        ViewThatFits(in: .horizontal) {
+            PlayerTouchWideRow {
+                transportControlGroup
+            } timeline: {
+                if controller.knownDurationMs > 0 {
+                    playbackTimeLabel(Int(isScrubbing ? scrubMs : Double(controller.currentMs)))
+                    touchProgressSlider
+                        .frame(minWidth: 100)
+                    playbackTimeLabel(controller.knownDurationMs)
+                }
+            } options: {
+                playbackOptionGroup
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                if controller.knownDurationMs > 0 {
+                    HStack(spacing: 10) {
+                        playbackTimeLabel(Int(isScrubbing ? scrubMs : Double(controller.currentMs)))
+                        touchProgressSlider
+                        playbackTimeLabel(controller.knownDurationMs)
+                    }
+                }
+                ViewThatFits(in: .horizontal) {
+                    expandedControlRow
+                        .fixedSize(horizontal: true, vertical: false)
+                    compactControlRow
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .font(.system(.caption, design: .monospaced))
+        .foregroundColor(.white)
+    }
+
+    private var touchProgressSlider: some View {
+        Slider(
+            value: Binding(
+                get: { isScrubbing ? scrubMs : Double(controller.currentMs) },
+                set: { scrubMs = $0 }
+            ),
+            in: 0...Double(controller.knownDurationMs),
+            onEditingChanged: { editing in
+                if editing {
+                    scrubMs = Double(controller.currentMs)
+                    isScrubbing = true
+                } else {
+                    // Seek first: it publishes the target into
+                    // `controller.currentMs` synchronously, so the binding's
+                    // fallback never flashes the pre-scrub position.
+                    controller.seek(toMs: Int(scrubMs))
+                    isScrubbing = false
+                }
+            }
+        )
+        .tint(Palette.accent)
+    }
+    #endif
+
+    private var transportControlGroup: some View {
+        HStack(spacing: 8) {
+            skipBack30Button
+            skipBackButton
+            playPauseButton
+            skipForwardButton
+            skipForward30Button
+        }
+    }
+
+    private var playbackOptionGroup: some View {
+        HStack(spacing: 8) { playbackOptionItems }
+    }
+
+    @ViewBuilder
+    private var playbackOptionItems: some View {
+        if controller.audioTracks.count > 1 { audioMenu }
+        subtitleMenu
+        if !controller.qualityRungs.isEmpty { qualityMenu }
+        settingsMenu
+        if let returnToChannel { Button("Return to channel", action: returnToChannel) }
+        statsButton
+        #if os(iOS)
+        DiagnosticReportButton(category: "playback", title: controller.diagnosticTitle, owner: "player")
+        #endif
+        if pictureInPicture.isSupported { pictureInPictureButton }
+    }
+
+    #if os(iOS)
+    private var compactControlRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            transportControlGroup
+            PlayerCompactOptionRow { playbackOptionItems }
+        }
+        .frame(maxWidth: .infinity)
+    }
+    #endif
+
+    private var skipBackButton: some View { transportButton(.back10) }
+
+    private var skipBack30Button: some View { transportButton(.back30) }
+
+    private var playPauseButton: some View { transportButton(.playPause) }
+
+    private var skipForwardButton: some View { transportButton(.forward10) }
+
+    private var skipForward30Button: some View { transportButton(.forward30) }
+
+    private func transportButton(_ action: PlayerTransportButton.Action) -> PlayerTransportButton {
+        #if os(tvOS)
+        PlayerTransportButton(
+            action: action,
+            controller: controller,
+            revealControls: revealControls,
+            focus: $focusedControl
+        )
+        #else
+        PlayerTransportButton(action: action, controller: controller, revealControls: revealControls)
+        #endif
+    }
+
+    private var pictureInPictureButton: some View {
+        #if os(tvOS)
+        PlayerPictureInPictureButton(
+            controller: controller,
+            pictureInPicture: pictureInPicture,
+            confirmingCaptionPiP: $confirmingCaptionPiP,
+            revealControls: revealControls,
+            focus: $focusedControl
+        )
+        #else
+        PlayerPictureInPictureButton(
+            controller: controller,
+            pictureInPicture: pictureInPicture,
+            confirmingCaptionPiP: $confirmingCaptionPiP,
+            revealControls: revealControls
+        )
+        #endif
+    }
+
+    private var statsButton: some View {
+        #if os(tvOS)
+        PlayerStatsButton(showStats: showStats, toggle: toggleStats, focus: $focusedControl)
+        #else
+        PlayerStatsButton(showStats: showStats, toggle: toggleStats)
+        #endif
+    }
+
+    private var settingsMenu: some View {
+        #if os(iOS)
+        optionMenu(.settings)
+        #else
+        Button {
+            menuOpener = .settings
+            tvMoreOpen = true
+        } label: {
+            tvControlLabel("ellipsis", "More")
+        }
+        .accessibilityLabel("More")
+        .accessibilityIdentifier("player-more")
+        .buttonStyle(TVPlayerControlButtonStyle())
+        .focusEffectDisabled()
+        .focused($focusedControl, equals: .settings)
+        .sheet(isPresented: $tvMoreOpen, onDismiss: {
+            revealControls()
+            focusedControl = nil
+            Task { @MainActor in
+                await Task.yield()
+                if controlsVisible && !tvMoreOpen { focusedControl = .settings }
+            }
+        }) {
+            VStack(alignment: .leading, spacing: 24) {
+                Text("Playback options").font(.title)
+                autoplaySettingsButton
+                retainOutputButton
+                DiagnosticReportButton(category: "playback", title: controller.diagnosticTitle, owner: "player-more")
+                Button("Close") { tvMoreOpen = false }
+            }
+            .padding(48)
+            .buttonStyle(TVReadableButtonStyle(prominent: false))
+            .diagnosticReportHost(owner: "player-more")
+        }
+        #endif
+    }
+
+    #if os(tvOS)
+    // The More sheet's settings. The touch menu builds its own, which also
+    // close the menu (PlayerOptionMenuControl, `.settings`).
+    private var retainOutputButton: some View {
+        PlayerRetainOutputSetting(controller: controller, revealControls: revealControls)
+    }
+
+    private var autoplaySettingsButton: some View {
+        PlayerAutoplaySettingButton(model: model, afterChange: revealControls)
+    }
+    #endif
+
+    #if os(tvOS)
+    /// An icon and a word, for the labelled player pills.
+    private func tvControlLabel(_ systemImage: String, _ text: String) -> some View {
+        TVPlayerControlLabel(systemImage: systemImage, text: text)
+    }
+
+    /// "Buttons say their value": the control name, then its current value.
+    private func tvValueLabel(_ name: String, value: String) -> some View {
+        HStack(spacing: 12) {
+            // The name outranks the value: if the row is short of width, the
+            // value truncates and the control keeps saying what it is.
+            Text(name).layoutPriority(1)
+            Text(value).opacity(0.62)
+        }
+    }
+    #endif
+
+    #if os(tvOS)
+    private var tvAudioValue: String {
+        guard let track = controller.audioTracks.first(where: { $0.index == controller.selectedAudio })
+            ?? controller.audioTracks.first(where: { $0.default })
+            ?? controller.audioTracks.first else { return "" }
+        let parts = [PlayerView.languageName(track.language) ?? track.title, PlayerView.soundLabel(track)?.mark]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+        return PlayerView.tvShortValue(parts.joined(separator: " "))
+    }
+
+    private var tvSubtitleValue: String {
+        guard let selected = controller.selectedSubtitle,
+              let track = controller.subtitles.first(where: { $0.index == selected }) else { return "Off" }
+        return PlayerView.tvShortValue(PlayerView.languageName(track.language) ?? track.title ?? "On")
+    }
+
+    private var tvQualityValue: String {
+        if controller.selectedQualityIsOriginal { return "Original" }
+        return controller.selectedHeight.map { "\($0)p" } ?? "Auto"
+    }
+
+    /// SwiftUI's Slider is unavailable on tvOS. This focusable bar previews
+    /// Left/Right without seeking, commits with Select, and cancels with Menu.
+    /// Up reaches the marker row and Down restores the transport row. This uses
+    /// a native Button supplied by the remote adapter with a label-only style,
+    /// so Select activates reliably without a large pressed/focus surround.
+    private var tvTimeline: some View {
+        GeometryReader { geometry in
+            let playedFraction = controller.knownDurationMs > 0
+                ? min(max(Double(controller.currentMs) / Double(controller.knownDurationMs), 0), 1)
+                : 0
+            let previewFraction = controller.knownDurationMs > 0
+                ? min(max(Double(pendingMs ?? controller.currentMs) / Double(controller.knownDurationMs), 0), 1)
+                : 0
+            let focused = focusedControl == .progress
+            let barHeight = focused
+                ? TVPlayerChromeMetrics.focusedTimelineHeight
+                : TVPlayerChromeMetrics.timelineHeight
+            let knobX = geometry.size.width * (pendingMs == nil ? playedFraction : previewFraction)
+            ZStack(alignment: .leading) {
+                Group {
+                    Capsule().fill(.white.opacity(0.3))
+                    if pendingMs != nil {
+                        Capsule()
+                            .fill(.white.opacity(0.55))
+                            .frame(width: geometry.size.width * previewFraction)
+                    }
+                    Capsule()
+                        .fill(.white)
+                        .frame(width: geometry.size.width * playedFraction)
+                }
+                .frame(height: barHeight)
+                .shadow(color: .white.opacity(focused ? 0.35 : 0), radius: 10)
+                if focused {
+                    ZStack {
+                        Circle()
+                            .fill(.white.opacity(0.28))
+                            .frame(
+                                width: TVPlayerChromeMetrics.knobHaloSize,
+                                height: TVPlayerChromeMetrics.knobHaloSize
+                            )
+                        Circle()
+                            .fill(.white)
+                            .frame(
+                                width: TVPlayerChromeMetrics.knobSize,
+                                height: TVPlayerChromeMetrics.knobSize
+                            )
+                            .shadow(color: .white.opacity(0.6), radius: 12)
+                    }
+                    .position(x: knobX, y: geometry.size.height / 2)
+                    .allowsHitTesting(false)
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
+            .animation(.easeOut(duration: 0.14), value: focused)
+        }
+        // Tall enough for the focused knob so focusing never moves the row.
+        .frame(height: TVPlayerChromeMetrics.knobHaloSize)
+        .contentShape(Rectangle())
+        .playerRemoteAdapter(
+            .timeline,
+            state: inputState,
+            apply: applyPlayerInputOutcome,
+            timelineHold: timelineHold
+        )
+        .focused($focusedControl, equals: .progress)
+        .remoteControl("player:timeline", label: "Playback position") {
+            _ = applyPlayerInputOutcome(PlayerInputRouting.route(surface: .tenFoot, state: inputState(), input: .select), .select)
+        }
+        .accessibilityLabel("Playback position")
+        .accessibilityValue(pendingMs == nil ? "Timeline" : "Previewing \(formatTime(pendingMs!))")
+        .accessibilityHint("Left or right previews. Select commits. Menu cancels.")
+    }
+    #endif
+
+    private var audioMenu: some View {
+        #if os(iOS)
+        optionMenu(.audio)
         #else
         Button { openRemoteTracks(.audio) } label: {
             tvValueLabel("Audio", value: tvAudioValue)
@@ -3235,17 +3749,7 @@ struct PlayerView: View {
 
     private var subtitleMenu: some View {
         #if os(iOS)
-        Button {
-            presentOptionMenu(.subtitles)
-        } label: {
-            Image(systemName: "captions.bubble.fill")
-                .foregroundStyle(controller.selectedSubtitle == nil ? .white : Palette.accent)
-        }
-        .accessibilityLabel("Subtitles")
-        .popover(isPresented: optionMenuBinding(.subtitles), arrowEdge: .bottom) {
-            optionMenuPanel("Subtitles") { subtitleChoices }
-                .onDisappear { if pendingCaptionTools { pendingCaptionTools = false; showingCaptionTools = true } }
-        }
+        optionMenu(.subtitles)
         #else
         Button { openRemoteTracks(.subtitles) } label: {
             tvValueLabel("Subtitles", value: tvSubtitleValue)
@@ -3258,7 +3762,7 @@ struct PlayerView: View {
         .accessibilityIdentifier("player-subtitles")
         .accessibilityValue(
             controller.selectedSubtitle.flatMap { selected in
-                controller.subtitles.first(where: { $0.index == selected }).map(Self.subtitleLabel)
+                controller.subtitles.first(where: { $0.index == selected }).map(PlayerView.subtitleLabel)
             } ?? "Off"
         )
         #endif
@@ -3266,15 +3770,7 @@ struct PlayerView: View {
 
     private var qualityMenu: some View {
         #if os(iOS)
-        Button {
-            presentOptionMenu(.quality)
-        } label: {
-            Image(systemName: "slider.horizontal.3")
-        }
-        .accessibilityLabel("Playback quality")
-        .popover(isPresented: optionMenuBinding(.quality), arrowEdge: .bottom) {
-            optionMenuPanel("Playback quality") { qualityChoices }
-        }
+        optionMenu(.quality)
         #else
         Button { openRemoteTracks(.quality) } label: {
             tvValueLabel("Quality", value: tvQualityValue)
@@ -3288,22 +3784,371 @@ struct PlayerView: View {
         }
 
     #if os(iOS)
-    private func optionMenuBinding(_ menu: PlayerOptionMenu) -> Binding<Bool> {
-        Binding(
-            get: { activeOptionMenu == menu },
+    private func optionMenu(_ menu: PlayerOptionMenu) -> some View {
+        PlayerOptionMenuControl(
+            menu: menu,
+            controller: controller,
+            model: model,
+            activeMenu: $activeOptionMenu,
+            choosingAISpokenLanguage: $choosingAISpokenLanguage,
+            pendingCaptionTools: $pendingCaptionTools,
+            showingCaptionTools: $showingCaptionTools,
+            aiSubtitleOptions: PlayerView.aiSubtitleRemoteOptions(controller),
+            revealControls: revealControls
+        )
+    }
+    #endif
+}
+
+/// Makes the struct that stores it address-only: an opaque existential is
+/// passed by pointer by language rule, whatever the SDK freezes. An
+/// unoptimised build copies a loadable `self` into the frame of every
+/// `@ViewBuilder` closure that captures it; an address-only `self` is passed by
+/// pointer instead. It installs no dynamic property and implies no dependency.
+/// See `PlayerChrome` (iOS only); `PlayerChromeStackTests` measures the effect.
+#if os(iOS)
+private struct PassedByAddress {
+    private let opaque: Any = ()
+}
+#endif
+
+/// The ±10 s, ±30 s and play/pause buttons of the player's transport.
+private struct PlayerTransportButton: View {
+    enum Action {
+        case back30, back10, playPause, forward10, forward30
+    }
+
+    let action: Action
+    @ObservedObject var controller: PlayerController
+    let revealControls: () -> Void
+    #if os(tvOS)
+    let focus: FocusState<PlayerControl?>.Binding
+    #endif
+
+    var body: some View {
+        if action == .playPause {
+            playPauseButton
+        } else {
+            seekButton
+        }
+    }
+
+    private var playPauseButton: some View {
+        Button {
+            controller.togglePlayPause()
+            revealControls()
+        } label: {
+            #if os(tvOS)
+            TVPlayerControlLabel(
+                systemImage: controller.isPlaying ? "pause.fill" : "play.fill",
+                text: controller.isPlaying ? "Pause" : "Play"
+            )
+            #else
+            Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                .frame(minWidth: 20)
+            #endif
+        }
+        .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
+        .accessibilityIdentifier("player-play-pause")
+        #if os(tvOS)
+        .buttonStyle(TVPlayerControlButtonStyle())
+        .focusEffectDisabled()
+        .focused(focus, equals: .playPause)
+        .remoteControl("player:play", label: controller.isPlaying ? "Pause" : "Play") {
+            controller.togglePlayPause()
+            revealControls()
+        }
+        #endif
+    }
+
+    private var seekButton: some View {
+        let seek = Self.seek(action)
+        return Button {
+            controller.skip(seconds: seek.seconds)
+            revealControls()
+        } label: {
+            #if os(tvOS)
+            HStack(spacing: 8) {
+                if seek.seconds < 0 {
+                    Self.seekArrows(count: seek.arrows, backward: true)
+                    Text(seek.text)
+                } else {
+                    Text(seek.text)
+                    Self.seekArrows(count: seek.arrows, backward: false)
+                }
+            }
+            #else
+            Self.seekArrows(count: seek.arrows, backward: seek.seconds < 0)
+            #endif
+        }
+        .accessibilityLabel(seek.label)
+        .accessibilityIdentifier(seek.identifier)
+        #if os(tvOS)
+        .buttonStyle(TVPlayerControlButtonStyle())
+        .focusEffectDisabled()
+        .focused(focus, equals: seek.control)
+        #endif
+    }
+
+    private struct Seek {
+        let seconds: Double
+        let arrows: Int
+        let text: String
+        let label: String
+        let identifier: String
+        let control: PlayerControl
+    }
+
+    private static func seek(_ action: Action) -> Seek {
+        switch action {
+        case .back30:
+            Seek(seconds: -30, arrows: 3, text: "30", label: "Back 30 seconds",
+                 identifier: "player-skip-back-30", control: .skipBack30)
+        case .playPause:
+            preconditionFailure("play/pause is not a seek")
+        case .back10:
+            Seek(seconds: -10, arrows: 2, text: "10", label: "Back 10 seconds",
+                 identifier: "player-skip-back", control: .skipBack)
+        case .forward10:
+            Seek(seconds: 10, arrows: 2, text: "10", label: "Forward 10 seconds",
+                 identifier: "player-skip-forward", control: .skipForward)
+        case .forward30:
+            Seek(seconds: 30, arrows: 3, text: "30", label: "Forward 30 seconds",
+                 identifier: "player-skip-forward-30", control: .skipForward30)
+        }
+    }
+
+    private static func seekArrows(count: Int, backward: Bool) -> some View {
+        Path { path in
+            let start = count == 2 ? 7.0 : 2.0
+            for index in 0..<count {
+                let x = start + Double(index) * 10
+                path.move(to: CGPoint(x: x, y: 5))
+                path.addLine(to: CGPoint(x: x + 8, y: 12))
+                path.addLine(to: CGPoint(x: x, y: 19))
+                path.closeSubpath()
+            }
+        }
+        .fill(.primary)
+        .frame(width: 32, height: 24)
+        .scaleEffect(x: backward ? -1 : 1, y: 1)
+        .accessibilityHidden(true)
+    }
+}
+
+#if os(tvOS)
+/// An icon and a word, for the labelled player pills.
+private struct TVPlayerControlLabel: View {
+    let systemImage: String
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: systemImage)
+                .font(.system(size: TVPlayerControlButtonStyle.iconSize, weight: .semibold))
+            Text(text)
+        }
+    }
+}
+#endif
+
+/// Opens and closes Playback info.
+private struct PlayerStatsButton: View {
+    let showStats: Bool
+    let toggle: () -> Void
+    #if os(tvOS)
+    let focus: FocusState<PlayerControl?>.Binding
+    #endif
+
+    var body: some View {
+        Button(action: toggle) {
+            #if os(tvOS)
+            Image(systemName: "info.circle")
+                .font(.system(size: TVPlayerControlButtonStyle.iconSize, weight: .semibold))
+            #else
+            Image(systemName: "info.circle.fill")
+                .foregroundStyle(showStats ? Palette.accent : .white)
+            #endif
+        }
+        .accessibilityLabel("Playback info")
+        .accessibilityIdentifier("player-playback-info")
+        #if os(tvOS)
+        .buttonStyle(TVPlayerControlButtonStyle())
+        .focusEffectDisabled()
+        .focused(focus, equals: .stats)
+        #endif
+    }
+}
+
+private struct PlayerPictureInPictureButton: View {
+    @ObservedObject var controller: PlayerController
+    @ObservedObject var pictureInPicture: PictureInPictureController
+    @Binding var confirmingCaptionPiP: Bool
+    let revealControls: () -> Void
+    #if os(tvOS)
+    let focus: FocusState<PlayerControl?>.Binding
+    #endif
+
+    var body: some View {
+        let controlState = pictureInPicture.controlState
+        return Button {
+            if controller.progressiveCaptionOutputSelected && !pictureInPicture.isActive {
+                confirmingCaptionPiP = true
+                return
+            }
+            guard controller.allowsPictureInPictureCommand() else { return }
+            pictureInPicture.toggle()
+            revealControls()
+        } label: {
+            #if os(tvOS)
+            Image(systemName: pictureInPicture.isActive ? "pip.exit" : "pip.enter")
+                .font(.system(size: TVPlayerControlButtonStyle.iconSize, weight: .semibold))
+            #else
+            Image(systemName: pictureInPicture.isActive ? "pip.exit" : "pip.enter")
+                .foregroundStyle(pictureInPicture.isActive ? Palette.accent : .white)
+            #endif
+        }
+        .disabled(!controlState.isButtonEnabled)
+        .confirmationDialog("Progressive captions are displayed on this device.", isPresented: $confirmingCaptionPiP, titleVisibility: .visible) {
+            Button("Turn captions Off and start Picture in Picture") {
+                controller.selectSubtitle(nil)
+                pictureInPicture.toggle()
+            }
+            Button("Keep captions on this device", role: .cancel) { }
+        } message: {
+            Text("Published captions stay available. You can also choose an original caption track before starting Picture in Picture.")
+        }
+        .accessibilityLabel(pictureInPicture.isActive
+                            ? "Stop Picture in Picture"
+                            : "Start Picture in Picture")
+        #if os(tvOS)
+        .buttonStyle(TVPlayerControlButtonStyle())
+        .focusEffectDisabled()
+        .focused(focus, equals: .pictureInPicture)
+        #endif
+    }
+}
+
+/// Playback settings: autoplay. On the touch menu `afterChange` also closes it.
+private struct PlayerAutoplaySettingButton: View {
+    @ObservedObject var model: AppModel
+    let afterChange: () -> Void
+
+    var body: some View {
+        Button {
+            model.setAutoplay(!model.autoplay)
+            afterChange()
+        } label: {
+            Label(model.autoplay ? "Turn off autoplay" : "Turn on autoplay",
+                  systemImage: "play.square.stack.fill")
+        }
+    }
+}
+
+/// Playback settings: keep a reusable copy of this playback.
+private struct PlayerRetainOutputSetting: View {
+    @ObservedObject var controller: PlayerController
+    let revealControls: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                controller.setRetainOutput(!controller.retainOutput)
+                revealControls()
+            } label: {
+                Label("Keep a reusable copy of this playback",
+                      systemImage: controller.retainOutput ? "checkmark.circle.fill" : "circle")
+            }
+            .accessibilityIdentifier("player-retain-output")
+            if controller.retainOutputFailed {
+                Text("Could not update this playback. Playback continues.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+#if os(iOS)
+/// A touch option button and the popover menu it opens: audio, subtitles,
+/// quality or playback settings. At most one menu is open (`activeMenu`).
+private struct PlayerOptionMenuControl: View {
+    let menu: PlayerOptionMenu
+    @ObservedObject var controller: PlayerController
+    let model: AppModel
+    @Binding var activeMenu: PlayerOptionMenu?
+    @Binding var choosingAISpokenLanguage: Bool
+    @Binding var pendingCaptionTools: Bool
+    @Binding var showingCaptionTools: Bool
+    let aiSubtitleOptions: [RemoteChoice]
+    let revealControls: () -> Void
+
+    var body: some View {
+        Button {
+            activeMenu = menu
+            revealControls()
+        } label: {
+            icon
+        }
+        .accessibilityLabel(accessibilityLabel)
+        .popover(isPresented: isPresented, arrowEdge: .bottom) {
+            panel
+        }
+    }
+
+    @ViewBuilder
+    private var icon: some View {
+        switch menu {
+        case .audio:
+            Image(systemName: "speaker.wave.2.fill")
+        case .subtitles:
+            Image(systemName: "captions.bubble.fill")
+                .foregroundStyle(controller.selectedSubtitle == nil ? .white : Palette.accent)
+        case .quality:
+            Image(systemName: "slider.horizontal.3")
+        case .settings:
+            Image(systemName: "gearshape.fill")
+        }
+    }
+
+    private var accessibilityLabel: String {
+        switch menu {
+        case .audio: "Audio track"
+        case .subtitles: "Subtitles"
+        case .quality: "Playback quality"
+        case .settings: "Playback settings"
+        }
+    }
+
+    private var isPresented: Binding<Bool> {
+        let menu = menu
+        return Binding(
+            get: { activeMenu == menu },
             set: { presented in
-                activeOptionMenu = presented ? menu : nil
+                activeMenu = presented ? menu : nil
             }
         )
     }
 
-    private func presentOptionMenu(_ menu: PlayerOptionMenu) {
-        activeOptionMenu = menu
-        revealControls()
-    }
-
-    private func dismissOptionMenu() {
-        activeOptionMenu = nil
+    @ViewBuilder
+    private var panel: some View {
+        switch menu {
+        case .audio:
+            optionMenuPanel("Audio") { audioChoices }
+        case .subtitles:
+            optionMenuPanel("Subtitles") { subtitleChoices }
+                .onDisappear { if pendingCaptionTools { pendingCaptionTools = false; showingCaptionTools = true } }
+        case .quality:
+            optionMenuPanel("Playback quality") { qualityChoices }
+        case .settings:
+            optionMenuPanel("Playback settings") {
+                PlayerAutoplaySettingButton(model: model) {
+                    activeMenu = nil
+                    revealControls()
+                }
+                PlayerRetainOutputSetting(controller: controller, revealControls: revealControls)
+            }
+        }
     }
 
     private func optionMenuPanel<Content: View>(
@@ -3328,34 +4173,20 @@ struct PlayerView: View {
         .presentationCompactAdaptation(.popover)
     }
 
-    private func optionMenuSection<Content: View>(
-        _ title: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        Group {
-            Text(title.uppercased())
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Color(uiColor: PlayerOptionMenuPalette.secondaryForeground))
-                .padding(.horizontal, 10)
-                .padding(.top, 4)
-            content()
-            Divider()
-        }
+    private func choose(_ select: () -> Void) {
+        select()
+        activeMenu = nil
+        revealControls()
     }
-    #endif
 
     @ViewBuilder
     private var audioChoices: some View {
         ForEach(controller.audioTracks) { track in
             Button {
-                controller.selectAudio(track.index)
-                #if os(iOS)
-                dismissOptionMenu()
-                #endif
-                revealControls()
+                choose { controller.selectAudio(track.index) }
             } label: {
                 Label(
-                    audioLabel(track),
+                    PlayerView.audioLabel(track),
                     systemImage: controller.selectedAudio == track.index
                         ? "checkmark"
                         : "speaker.wave.2"
@@ -3367,11 +4198,7 @@ struct PlayerView: View {
     @ViewBuilder
     private var subtitleChoices: some View {
         Button {
-            controller.selectSubtitle(nil)
-            #if os(iOS)
-            dismissOptionMenu()
-            #endif
-            revealControls()
+            choose { controller.selectSubtitle(nil) }
         } label: {
             Label(
                 "Off",
@@ -3382,14 +4209,10 @@ struct PlayerView: View {
         }
         ForEach(controller.subtitles) { track in
             Button {
-                controller.selectSubtitle(track.index)
-                #if os(iOS)
-                dismissOptionMenu()
-                #endif
-                revealControls()
+                choose { controller.selectSubtitle(track.index) }
             } label: {
                 Label(
-                    Self.subtitleLabel(track),
+                    PlayerView.subtitleLabel(track),
                     systemImage: controller.selectedSubtitle == track.index
                         ? "checkmark"
                         : "captions.bubble"
@@ -3397,13 +4220,13 @@ struct PlayerView: View {
             }
         }
         if controller.progressiveCaptions.selected {
-            ForEach(aiSubtitleRemoteOptions) { choice in
+            ForEach(aiSubtitleOptions) { choice in
                 Button(choice.label, action: choice.choose)
             }
             Button("Wrong language?") { choosingAISpokenLanguage.toggle() }
             if choosingAISpokenLanguage {
                 ForEach(["en", "de", "es", "fr", "it", "pt", "ja", "ko", "zh", "ar", "tr"], id: \.self) { language in
-                    Button(Self.languageName(language) ?? language) {
+                    Button(PlayerView.languageName(language) ?? language) {
                         choosingAISpokenLanguage = false
                         controller.selectAISubtitles(route: "audio", language: language)
                         revealControls()
@@ -3413,11 +4236,7 @@ struct PlayerView: View {
         }
         if controller.progressiveCaptions.selected || controller.progressiveCaptions.aiOptions?.canStart == true {
             Button {
-                controller.selectAISubtitles()
-                #if os(iOS)
-                dismissOptionMenu()
-                #endif
-                revealControls()
+                choose { controller.selectAISubtitles() }
             } label: {
                 VStack(alignment: .leading) {
                     Text(controller.progressiveCaptions.selected ? "Stop AI subtitles" : "AI subtitles")
@@ -3437,11 +4256,7 @@ struct PlayerView: View {
             Button("Apply requested quality with restart") { controller.applyRetainedQualityWithRestart(); revealControls() }
         }
         Button {
-            controller.selectQuality(nil)
-            #if os(iOS)
-            dismissOptionMenu()
-            #endif
-            revealControls()
+            choose { controller.selectQuality(nil) }
         } label: {
             Label(
                 "Auto",
@@ -3451,11 +4266,7 @@ struct PlayerView: View {
             )
         }
         Button {
-            controller.selectOriginalQuality()
-            #if os(iOS)
-            dismissOptionMenu()
-            #endif
-            revealControls()
+            choose { controller.selectOriginalQuality() }
         } label: {
             Label(
                 "Original",
@@ -3466,11 +4277,7 @@ struct PlayerView: View {
         }
         ForEach(controller.qualityRungs) { rung in
             Button {
-                controller.selectQuality(rung.height)
-                #if os(iOS)
-                dismissOptionMenu()
-                #endif
-                revealControls()
+                choose { controller.selectQuality(rung.height) }
             } label: {
                 Label(
                     "\(rung.height)p  \(rung.totalKbps / 1000) Mb/s",
@@ -3481,87 +4288,8 @@ struct PlayerView: View {
             }
         }
     }
-
-    private func audioLabel(_ track: AudioTrack) -> String {
-        [track.title, Self.languageName(track.language), track.codec.uppercased(),
-         track.channels.map { "\($0) ch" }]
-            .compactMap { $0 }
-            .joined(separator: "  ")
-    }
-
-    static func subtitleLabel(_ track: SubtitleTrack) -> String {
-        if track.ai == true { return (languageName(track.language) ?? "English") + " · AI" }
-        var parts = [track.title, languageName(track.language), track.codec.uppercased()]
-            .compactMap { $0 }
-        if track.forced { parts.append("Forced") }
-        if track.isPGSOverlay {
-            parts.append("Overlay")
-        } else if !track.isNativeHLS {
-            parts.append("Burn-in")
-        }
-        return parts.joined(separator: "  ")
-    }
-
-    private static func languageName(_ code: String?) -> String? {
-        guard let code else { return nil }
-        let names = [
-            "eng": "English", "en": "English", "jpn": "Japanese", "ja": "Japanese",
-            "spa": "Spanish", "es": "Spanish", "fre": "French", "fr": "French",
-            "ger": "German", "de": "German", "ita": "Italian", "por": "Portuguese",
-            "kor": "Korean", "chi": "Chinese", "rus": "Russian",
-        ]
-        return names[code.lowercased()] ?? code.uppercased()
-    }
 }
-
-enum PlaybackStatsMode: String, CaseIterable, Identifiable {
-    case mini
-    case standard
-    case details
-    case debug
-
-    var id: Self { self }
-
-    private static let defaultsKey = "plurx.playbackInfoMode"
-
-    static var persisted: Self {
-        guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
-              let mode = Self(rawValue: raw)
-        else { return .standard }
-        return mode
-    }
-
-    func persist() {
-        UserDefaults.standard.set(rawValue, forKey: Self.defaultsKey)
-    }
-
-    var label: String {
-        switch self {
-        case .mini: return "Compact"
-        case .standard: return "Overview"
-        case .details: return "Details"
-        case .debug: return "Diagnostics"
-        }
-    }
-}
-
-enum PlaybackStatTone {
-    case neutral
-    case muted
-    case good
-    case warning
-    case critical
-
-    var color: Color {
-        switch self {
-        case .neutral: return .white.opacity(0.92)
-        case .muted: return .white.opacity(0.55)
-        case .good: return Color(red: 0.42, green: 0.86, blue: 0.61)
-        case .warning: return Color(red: 1.0, green: 0.74, blue: 0.29)
-        case .critical: return Color(red: 1.0, green: 0.37, blue: 0.39)
-        }
-    }
-}
+#endif
 
 struct PlaybackWaitPresentation: Equatable {
     let title: String
@@ -3619,690 +4347,6 @@ struct PlaybackWaitPresentation: Equatable {
         )
     }
 }
-
-/// Whether a row belongs in the two-column grid or in the notes strip that
-/// spans the panel underneath it. Sentence-shaped values leave the grid so
-/// they can never stretch a column.
-enum PlaybackLedgerPlacement: Equatable {
-    case grid
-    case notes
-}
-
-/// One label/value pair. Rows are plain data rather than views so the
-/// alignment and density decisions below can inspect them before anything is
-/// laid out.
-struct ApplePlaybackInfoField: Identifiable {
-    let id: String
-    let label: String
-    let section: String
-    let modes: Set<PlaybackStatsMode>
-    let placement: PlaybackLedgerPlacement
-    let always: Bool
-    /// The contract's `sub_rows` labels, in order; empty for a plain row.
-    let subRows: [String]
-
-    init(
-        _ id: String,
-        _ label: String,
-        _ section: String,
-        _ modes: [PlaybackStatsMode],
-        placement: PlaybackLedgerPlacement = .grid,
-        always: Bool = false,
-        subRows: [String] = []
-    ) {
-        self.subRows = subRows
-        self.id = id
-        self.label = label
-        self.section = section
-        self.modes = Set(modes)
-        self.placement = placement
-        self.always = always
-    }
-}
-
-/// Apple-applicable rows from playback-info-fields.json, in fixture order.
-/// The renderer and parity test both consume this list.
-let applePlaybackInfoFields: [ApplePlaybackInfoField] = [
-    .init("method", "Method", "PLAYBACK", [.standard, .details, .debug]),
-    .init("position", "Position", "PLAYBACK", [.standard, .details, .debug]),
-    .init("reason", "Reason", "PLAYBACK", [.standard, .details, .debug], placement: .notes),
-    .init("build", "Build", "PLAYBACK", [.debug], always: true),
-    .init("transport", "Transport", "PLAYBACK", [.debug], placement: .notes),
-    .init("file_id", "File ID", "PLAYBACK", [.debug]),
-    .init("session", "Session", "PLAYBACK", [.debug], placement: .notes),
-    .init("source_video", "Original video", "SOURCE", [.standard, .details, .debug], placement: .notes),
-    .init("source_resolution", "Source frame", "SOURCE", [.standard, .details, .debug]),
-    .init("source_pixel_aspect", "Source pixel aspect", "SOURCE", [.details, .debug]),
-    .init("source_display_aspect", "Source display aspect", "SOURCE", [.details, .debug]),
-    .init("source_bitrate", "Source bitrate", "SOURCE", [.standard, .details, .debug]),
-    .init("container", "Container", "SOURCE", [.standard, .details, .debug]),
-    .init("source_audio", "Source audio track", "SOURCE", [.standard, .details, .debug], placement: .notes),
-    .init("source_file", "File", "SOURCE", [.debug], placement: .notes),
-    .init("av_offset", "AV offset", "SOURCE", [.debug], always: true),
-    .init("decode_resolution", "Player display size", "NOW DECODING", [.mini, .standard, .details, .debug], always: true),
-    .init("stream_frame", "Stream frame", "NOW DECODING", [.mini, .standard, .details, .debug], always: true),
-    .init("stream_pixel_aspect", "Stream pixel aspect", "NOW DECODING", [.details, .debug]),
-    .init("frame_comparison", "Frame comparison", "NOW DECODING", [.details, .debug]),
-    .init("aspect_comparison", "Aspect comparison", "NOW DECODING", [.details, .debug]),
-    .init("stream_format", "Stream format", "NOW DECODING", [.standard, .details, .debug], always: true),
-    .init("device_audio", "Device audio output", "NOW DECODING", [.standard, .details, .debug], always: true),
-    .init("dynamic_range", "Dynamic range", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
-    .init("enhancement", "Enhancement", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
-    .init("dv_metadata", "Dolby Vision metadata", "NOW DECODING", [.details, .debug], placement: .notes,
-          subRows: ["In the file", "Applied by Cinema", "Left for the display"]),
-    .init("display_target", "Display target", "NOW DECODING", [.details, .debug], placement: .notes,
-          subRows: ["Reported peak", "Mapped for", "Title peak"]),
-    .init("hdr10plus_metadata", "HDR10+ metadata", "NOW DECODING", [.details, .debug], placement: .notes,
-          subRows: ["Delivered", "For the display"]),
-    .init("dv_refit", "F+ curves", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
-    .init("decode_audio", "Stream audio track", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
-    .init("player_state", "Player state", "NOW DECODING", [.mini, .standard, .details, .debug]),
-    .init("waiting_reason", "Waiting reason", "NOW DECODING", [.debug], placement: .notes),
-    .init("stalls", "Buffering interruptions", "NOW DECODING", [.standard, .details, .debug]),
-    .init("subtitles", "Subtitles", "NOW DECODING", [.standard, .details, .debug]),
-    .init("source_read", "Source read", "BUFFERING / DELIVERY", [.debug], always: true),
-    .init("server_ready", "Ready on server", "BUFFERING / DELIVERY", [.standard, .details, .debug], always: true),
-    .init("ready_state", "Ready state", "BUFFERING / DELIVERY", [.debug], always: true),
-    .init("ready_anchor", "Ready anchor", "BUFFERING / DELIVERY", [.debug]),
-    .init("ready_end", "Ready end", "BUFFERING / DELIVERY", [.debug]),
-    .init("later_ready", "Later ready", "BUFFERING / DELIVERY", [.debug], placement: .notes),
-    .init("http_wait", "HTTP wait", "BUFFERING / DELIVERY", [.standard, .details, .debug]),
-    .init("client_loaded", "Buffered on device", "BUFFERING / DELIVERY", [.mini, .standard, .details, .debug]),
-    .init("presentation", "Presentation", "BUFFERING / DELIVERY", [.standard, .details, .debug]),
-    .init("presentation_age", "Last advance", "BUFFERING / DELIVERY", [.standard, .details, .debug]),
-    .init("delivery_rate", "Server response rate", "BUFFERING / DELIVERY", [.standard, .details, .debug]),
-    .init("delivered", "Server responses completed", "BUFFERING / DELIVERY", [.standard, .details, .debug]),
-    .init("delivery_idle", "Delivery idle", "BUFFERING / DELIVERY", [.debug]),
-    .init("status_age", "Status sample age", "BUFFERING / DELIVERY", [.debug]),
-    .init("observed_rate", "Observed download rate", "NETWORK", [.standard, .details, .debug]),
-    .init("stream_rate", "Stream rate", "NETWORK", [.standard, .details, .debug]),
-    .init("transferred", "Transferred", "NETWORK", [.debug]),
-    .init("requests", "Requests", "NETWORK", [.debug]),
-    .init("started_in", "Started in", "NETWORK", [.debug]),
-    .init("status", "Server state", "SERVER", [.standard, .details, .debug], always: true),
-    .init("encoder", "Encoder", "SERVER", [.standard, .details, .debug]),
-    .init("encode_speed", "Encode speed", "SERVER", [.standard, .details, .debug]),
-    .init("production_actual", "Production actual", "SERVER", [.standard, .details, .debug]),
-    .init("production_target", "Production target", "SERVER", [.standard, .details, .debug]),
-    .init("producer_state", "Producer", "SERVER", [.standard, .details, .debug]),
-    .init("fetch_reserve", "Fetch reserve", "SERVER", [.debug]),
-    .init("ahead_bytes", "Fetch reserve bytes", "SERVER", [.debug]),
-    .init("produced", "Produced", "SERVER", [.debug]),
-    .init("pacing", "Pacing", "SERVER", [.debug]),
-    .init("held", "Held", "SERVER", [.debug]),
-    .init("hold_reason", "Hold reason", "SERVER", [.debug]),
-    .init("suspend_count", "Suspend count", "SERVER", [.debug]),
-    .init("request_idle", "Request idle", "SERVER", [.debug]),
-    .init("last_request", "Last request", "SERVER", [.debug], placement: .notes),
-    .init("playlist", "Playlist", "SERVER", [.debug]),
-    .init("published_end", "Published end", "SERVER", [.debug]),
-    .init("fetched_end", "Fetched end", "SERVER", [.debug]),
-    .init("control", "Control", "SERVER", [.standard, .details, .debug]),
-    .init("surface_kind", "Surface", "SURFACE", [.standard, .details, .debug]),
-    .init("surface_class", "Fault", "SURFACE", [.standard, .details, .debug]),
-    .init("surface_source", "Source", "SURFACE", [.debug]),
-    .init("surface_ids", "Attached/intent", "SURFACE", [.debug]),
-    .init("surface_history", "History", "SURFACE", [.debug], placement: .notes),
-    // PREPARED SWITCH (M3). Debug only, and always a string: "Not measured"
-    // and "0 dropped" are different facts and the row has to be able to say
-    // which one it is.
-    .init("switch_frames", "Frames at the switch", "PREPARED SWITCH", [.debug], always: true),
-    .init("switch_audio", "Audio at the switch", "PREPARED SWITCH", [.debug], always: true),
-    .init("switch_visible_in", "Tap to new quality", "PREPARED SWITCH", [.debug], always: true),
-]
-
-/// Adapts the attached finite player into the shared playback-info presentation.
-struct PlaybackStatsView: View {
-    @ObservedObject var controller: PlayerController
-    let title: String
-    @Binding var mode: PlaybackStatsMode
-    let onDismiss: () -> Void
-
-    static func contractFieldLabels(for mode: PlaybackStatsMode) -> [String] {
-        applePlaybackInfoFields.filter { $0.modes.contains(mode) }.map(\.label)
-    }
-
-    var body: some View {
-        GeometryReader { geometry in
-            let inset: CGFloat = 20
-            #if os(tvOS)
-            let maximum: CGFloat = 1100
-            #else
-            let maximum: CGFloat = 736
-            #endif
-            ZStack(alignment: .topTrailing) {
-                #if os(iOS)
-                if mode != .mini {
-                    Color.clear.contentShape(Rectangle()).onTapGesture { onDismiss() }
-                }
-                #endif
-                PlaybackInfoPanel(
-                    title: title,
-                    facts: presentationFacts,
-                    mode: $mode,
-                    onClose: onDismiss
-                )
-                .frame(width: max(0, min(maximum, geometry.size.width - inset * 2)))
-                .frame(maxHeight: max(0, geometry.size.height - inset * 2), alignment: .top)
-                .padding(inset)
-            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-        }
-    }
-
-    private var presentationFacts: [PlaybackInfoFact] {
-        applePlaybackInfoFields.compactMap { field in
-            let supplied = contractValue(for: field.id)
-            guard let text = supplied?.value ?? (field.always ? "Not reported" : nil) else { return nil }
-            let notes = [playbackInfoExplanation(field.id), supplied?.note].compactMap { $0 }.joined(separator: " ")
-            return PlaybackInfoFact(
-                id: field.id, label: field.label, value: text,
-                note: notes.isEmpty ? nil : notes,
-                group: playbackInfoGroup(field.section),
-                diagnosticOnly: !field.modes.contains(.standard),
-                lines: supplied?.lines ?? []
-            )
-        }
-    }
-
-    // MARK: - Debug field set
-
-    private struct ContractFieldValue {
-        let value: String
-        var tone: PlaybackStatTone = .neutral
-        var note: String?
-        /// Neutral secondary lines, each on its own line under the value.
-        var lines: [String] = []
-    }
-
-    private func contractValue(for id: String) -> ContractFieldValue? {
-        let snapshot = controller.currentDiagnosticSnapshot
-        let status = controller.sessionStatus
-        let source = controller.decision?.source
-        switch id {
-        case "method":
-            return ContractFieldValue(value: controller.methodLabel, tone: playbackTone)
-        case "position":
-            let rate = controller.player.rate
-            let rateClause = rate != 0 && rate != 1 ? String(format: " · %.1f×", rate) : ""
-            return ContractFieldValue(
-                value: "\(formatTime(controller.currentMs)) / \(formatTime(controller.knownDurationMs))\(rateClause)"
-            )
-        case "reason":
-            guard let reasons = controller.decision?.reasons, !reasons.isEmpty else { return nil }
-            return ContractFieldValue(value: reasons.joined(separator: " · "))
-        case "build":
-            return ContractFieldValue(value: buildLabel)
-        case "transport":
-            return ContractFieldValue(value: controller.currentSessionId == nil
-                ? "Continuous file · range requests · Apple AVPlayer"
-                : "Segmented HLS · Apple AVPlayer")
-        case "file_id":
-            guard let fileID = controller.decision?.fileId else { return nil }
-            return ContractFieldValue(value: "#\(fileID)")
-        case "session":
-            return controller.currentSessionId.map { ContractFieldValue(value: $0) }
-        case "source_video":
-            guard let source else { return nil }
-            let parts = [
-                source.videoCodec?.uppercased(),
-                source.videoProfile,
-                source.bitDepth.map { "\($0)-bit" },
-                source.hdrFormat ?? source.hdr?.uppercased(),
-            ].compactMap { $0 }
-            guard !parts.isEmpty else { return nil }
-            return ContractFieldValue(value: parts.joined(separator: " · "))
-        case "source_resolution":
-            guard let width = source?.width, let height = source?.height else { return nil }
-            return ContractFieldValue(value: "\(width)×\(height)")
-        case "source_bitrate":
-            return source?.bitrate.map { ContractFieldValue(value: bitRate($0)) }
-        case "container":
-            return source?.container.map { ContractFieldValue(value: $0.uppercased()) }
-        case "source_audio":
-            guard let selectedAudioDescription else { return nil }
-            let extra = max(0, controller.audioTracks.count - 1)
-            return ContractFieldValue(
-                value: selectedAudioDescription + (extra > 0 ? " · +\(extra) tracks" : "")
-            )
-        case "source_file":
-            guard let raw = controller.decision?.delivery?.url ?? controller.decision?.playUrl else {
-                return nil
-            }
-            let decoded = raw.removingPercentEncoding ?? raw
-            return ContractFieldValue(value: decoded)
-        case "av_offset":
-            let applied = controller.decision?.audioOffsetMs ?? 0
-            let declared = controller.decision?.declaredOffsetMs
-            let note = declared.flatMap { $0 != applied ? "Container declared \($0) ms" : nil }
-            return ContractFieldValue(value: "\(applied) ms", note: note)
-        case "decode_resolution":
-            return ContractFieldValue(value: playbackInfoResolution(controller.presentationSize))
-        case "stream_frame":
-            return ContractFieldValue(value: "Unavailable", tone: .muted,
-                note: "No verified encoded output dimensions")
-        case "stream_format", "device_audio":
-            return ContractFieldValue(value: "Not reported", tone: .muted)
-        case "dynamic_range":
-            guard let range = PlayerView.dynamicRangeSummary(
-                source: source,
-                delivered: controller.deliveredRange,
-                displayHDR: Caps.displayIsHDR,
-                reasons: controller.decision?.reasons,
-                effectiveProcessing: controller.effectiveProcessing,
-                activeGeneration: controller.effectiveProcessingGeneration
-            ) else { return nil }
-            return ContractFieldValue(value: range, note: PlayerView.toneMapPeakSummary(status))
-        case "enhancement":
-            guard let summary = PlayerView.enhancementSummary(
-                controller.playbackEnhancement,
-                effectiveProcessing: controller.effectiveProcessing,
-                activeGeneration: controller.effectiveProcessingGeneration,
-                delivered: controller.deliveredRange
-            ) else { return nil }
-            return ContractFieldValue(value: summary.value, lines: summary.lines)
-        case "dv_metadata", "display_target":
-            let rows = PlayerView.dvProvenanceRows(
-                controller.playbackEnhancement,
-                effectiveProcessing: controller.effectiveProcessing,
-                activeGeneration: controller.effectiveProcessingGeneration,
-                delivered: controller.deliveredRange)
-            guard let row = id == "dv_metadata" ? rows.metadata : rows.target else { return nil }
-            return ContractFieldValue(value: row.value, note: row.note)
-        case "hdr10plus_metadata":
-            guard let rows = controller.hdr10PlusRows,
-                  let row = PlayerView.dvRow("hdr10plus_metadata", value: rows.delivered?.text, texts: rows.texts)
-            else { return nil }
-            return ContractFieldValue(value: row.value, note: row.note)
-        case "dv_refit":
-            guard let status, status.id == controller.currentSessionId else { return nil }
-            return status.dolbyVisionRefit?.label.map { ContractFieldValue(value: $0) }
-        case "decode_audio":
-            return controller.selectedSplitAudioRendition.map { ContractFieldValue(value: $0) }
-        case "source_read":
-            return ContractFieldValue(value: "Unavailable", tone: .muted)
-        case "server_ready":
-            switch status?.serverReadyState?.lowercased() {
-            case "missing":
-                return ContractFieldValue(value: "0.0 s", tone: .critical)
-            case "ready":
-                guard let seconds = status?.serverReadySeconds else {
-                    return ContractFieldValue(value: "Unavailable", tone: .muted)
-                }
-                return ContractFieldValue(
-                    value: String(format: "%.1f s", max(0, seconds)),
-                    tone: runwayTone(seconds)
-                )
-            default:
-                return ContractFieldValue(value: "Unavailable", tone: .muted)
-            }
-        case "ready_state":
-            let state = status?.serverReadyState?.lowercased()
-            let value = state == "ready" ? "Ready" : state == "missing" ? "Missing" : "Unavailable"
-            let tone: PlaybackStatTone = state == "ready" ? .good : state == "missing" ? .critical : .muted
-            return ContractFieldValue(value: value, tone: tone)
-        case "ready_anchor":
-            return status?.serverReadyAnchorMs.map { ContractFieldValue(value: "\($0) ms") }
-        case "ready_end":
-            return status?.serverReadyEndMs.map { ContractFieldValue(value: "\($0) ms") }
-        case "later_ready":
-            guard let start = status?.serverNextReadyStartMs,
-                  let end = status?.serverNextReadyEndMs else { return nil }
-            return ContractFieldValue(value: "\(start)–\(end) ms")
-        case "http_wait":
-            guard let count = status?.httpWaitCount else { return nil }
-            let note = count > 0 ? [
-                status?.httpWaitOldestMs.map { "oldest \($0) ms" },
-                status?.httpWaitSegment.map { "segment \($0)" },
-            ].compactMap { $0 }.joined(separator: " · ") : nil
-            return ContractFieldValue(
-                value: "\(max(0, count)) active",
-                tone: count > 0 ? .warning : .good,
-                note: note
-            )
-        case "client_loaded":
-            guard let runway = snapshot.runway else { return nil }
-            return ContractFieldValue(value: String(format: "%.1f s", runway), tone: runwayTone(runway))
-        case "presentation":
-            let playerState = normalizedPlayerState(snapshot.timeControlStatus)
-            return ContractFieldValue(
-                value: playerState == "Playing" ? "Advancing" : playerState,
-                tone: playerStateTone(snapshot.timeControlStatus)
-            )
-        case "presentation_age":
-            guard let age = controller.presentationProgressAgeMs else { return nil }
-            return ContractFieldValue(value: "\(age) ms", tone: idleTone(age))
-        case "player_state":
-            return ContractFieldValue(
-                value: normalizedPlayerState(snapshot.timeControlStatus),
-                tone: playerStateTone(snapshot.timeControlStatus)
-            )
-        case "waiting_reason":
-            return snapshot.waitingReason.map { ContractFieldValue(value: $0, tone: .warning) }
-        case "stalls":
-            guard let supply = snapshot.accessStalls ?? controller.stalls else { return nil }
-            return ContractFieldValue(
-                value: "\(supply) (\(supply) supply · 0 decode)",
-                tone: stallTone(supply)
-            )
-        case "subtitles":
-            let subtitle = selectedSubtitleParts
-            return ContractFieldValue(value: subtitle.name, note: subtitle.delivery)
-        case "delivery_rate":
-            guard let delivered = status?.deliveredBps else { return nil }
-            let idle = (status?.deliveredIdleMs ?? 0) >= 1_000 ? " · idle" : ""
-            return ContractFieldValue(value: bitRate(delivered) + idle, tone: networkTone)
-        case "observed_rate":
-            return snapshot.observedBitrateBps.map { ContractFieldValue(value: bitRate(Int($0))) }
-        case "stream_rate":
-            return snapshot.indicatedBitrateBps.map { ContractFieldValue(value: bitRate(Int($0))) }
-        case "delivered":
-            return status?.deliveredBytes.map { ContractFieldValue(value: byteCount($0)) }
-        case "transferred":
-            return snapshot.bytesTransferred.map { ContractFieldValue(value: byteCount($0)) }
-        case "requests":
-            return snapshot.mediaRequests.map { ContractFieldValue(value: String($0)) }
-        case "delivery_idle":
-            return status?.deliveredIdleMs.map {
-                ContractFieldValue(value: "\($0) ms", tone: idleTone($0, suspended: status?.suspended ?? false))
-            }
-        case "status_age":
-            return controller.sessionStatusAgeMs.map {
-                ContractFieldValue(value: "\($0) ms", tone: idleTone($0))
-            }
-        case "started_in":
-            return controller.lastTTFFMs.map {
-                ContractFieldValue(value: String(format: "%.1f s", Double($0) / 1_000.0))
-            }
-        case "status":
-            return playbackServerStatus
-        case "encoder":
-            return (status?.encoder ?? controller.encoder).map { ContractFieldValue(value: $0) }
-        case "encode_speed":
-            if let recent = status?.recentSpeed {
-                return ContractFieldValue(value: String(format: "%.2f×", recent), tone: encodeTone(speed: recent, status: status!))
-            }
-            if let average = status?.speed {
-                return ContractFieldValue(value: String(format: "%.2f× (avg)", average), tone: encodeTone(speed: average, status: status!))
-            }
-            return nil
-        case "production_actual":
-            return status?.productionAheadSeconds.map {
-                ContractFieldValue(value: String(format: "%.1f s", Double(max(0, $0))))
-            }
-        case "production_target":
-            return status?.productionTargetSeconds.map {
-                ContractFieldValue(value: String(format: "%.1f s", Double(max(0, $0))))
-            }
-        case "producer_state":
-            return status?.producerState.map {
-                ContractFieldValue(value: $0.replacingOccurrences(of: "_", with: " ").capitalized)
-            }
-        case "fetch_reserve":
-            guard let seconds = status?.aheadSeconds else { return nil }
-            let note = status?.suspended == true
-                ? "Holding buffer\(status.map(holdReleaseDescription) ?? "")"
-                : nil
-            return ContractFieldValue(
-                value: String(format: "%.1f s", Double(max(0, seconds))),
-                note: note
-            )
-        case "ahead_bytes":
-            return status?.aheadBytes.map { ContractFieldValue(value: byteCount($0)) }
-        case "produced":
-            return status?.outTimeMs.map { ContractFieldValue(value: formatTime($0)) }
-        case "pacing":
-            return status?.readrate.map { ContractFieldValue(value: String(format: "%.2f×", $0)) }
-        case "held":
-            return status?.suspended.map { ContractFieldValue(value: $0 ? "Yes" : "No") }
-        case "hold_reason":
-            return status?.holdReason.map { ContractFieldValue(value: $0) }
-        case "suspend_count":
-            return status?.suspendCount.map { ContractFieldValue(value: String($0)) }
-        case "request_idle":
-            return status?.idleSeconds.map { ContractFieldValue(value: String(format: "%.1f s", Double($0))) }
-        case "last_request":
-            return status?.lastRequest.map { ContractFieldValue(value: $0) }
-        case "playlist":
-            return status?.playlistShape.map { ContractFieldValue(value: $0) }
-        case "published_end":
-            return status?.publishedEndMs.map { ContractFieldValue(value: "\($0) ms") }
-        case "fetched_end":
-            return status?.fetchedEndMs.map { ContractFieldValue(value: "\($0) ms") }
-        case "control":
-            return controller.playbackControlSummary.map { ContractFieldValue(value: $0) }
-        // "What was that overlay" has an answer inside the product, which is
-        // the whole of the contract's §5.
-        case "surface_kind":
-            let surface = controller.surface.surface
-            return ContractFieldValue(
-                value: surface.kind.rawValue,
-                tone: surface.kind == .blocking ? .critical : .neutral
-            )
-        case "surface_class":
-            guard let fault = controller.surface.surface.fault else {
-                return ContractFieldValue(value: "none", tone: .muted)
-            }
-            let demoted = fault.demoted ? " · demoted" : ""
-            let stopped = fault.playerStopped ? " · owner stopped" : ""
-            return ContractFieldValue(
-                value: "\(fault.cls.rawValue)\(demoted)\(stopped)",
-                tone: fault.playerStopped ? .critical : .neutral,
-                note: fault.detail
-            )
-        case "surface_source":
-            return controller.surface.surface.source.map { ContractFieldValue(value: $0) }
-        case "surface_ids":
-            guard let fault = controller.surface.surface.fault else { return nil }
-            let intent = fault.intent.map { String($0) } ?? "—"
-            let position = fault.positionMs.map { " · \($0) ms" } ?? ""
-            return ContractFieldValue(value: "\(fault.attached) / \(intent)\(position)")
-        case "surface_history":
-            let summary = controller.surfaceHistory.ledgerSummary
-            return summary.isEmpty ? nil : ContractFieldValue(value: summary)
-        case "switch_frames":
-            return ContractFieldValue(value: controller.preparedSwitchReading.frames)
-        case "switch_audio":
-            return ContractFieldValue(value: controller.preparedSwitchReading.audio)
-        case "switch_visible_in":
-            return ContractFieldValue(value: controller.preparedSwitchReading.visibleIn)
-        default:
-            return nil
-        }
-    }
-
-    private var playbackServerStatus: ContractFieldValue {
-        guard let status = controller.sessionStatus else {
-            return ContractFieldValue(value: "No server-side session", tone: .muted)
-        }
-        if let state = status.producerState { return ContractFieldValue(value: state) }
-        if status.suspended == true {
-            return ContractFieldValue(value: "Holding buffer", tone: .good)
-        }
-        return ContractFieldValue(value: "Active", tone: .good)
-    }
-
-    private func normalizedPlayerState(_ raw: String?) -> String {
-        if controller.isPlaybackBlocked { return "Failed" }
-        if controller.finished { return "Ended" }
-        guard let raw = raw?.lowercased() else { return controller.isPlaying ? "Playing" : "Paused" }
-        if raw.contains("wait") { return "Buffering" }
-        if raw.contains("play") { return "Playing" }
-        return controller.isPlaying ? "Playing" : "Paused"
-    }
-
-    // MARK: - Shared values
-
-    private var selectedAudioDescription: String? {
-        let track = controller.audioTracks.first(where: { $0.index == controller.selectedAudio })
-            ?? controller.audioTracks.first(where: { $0.default })
-        guard let track else { return nil }
-        return [
-            track.codec.uppercased(),
-            track.channels.map(channelDescription),
-            track.language?.uppercased(),
-            track.title,
-        ].compactMap { $0 }.joined(separator: " · ")
-    }
-
-    /// "Off" has no clause, so the note simply does not exist while subtitles
-    /// are off — the grid row stays put either way.
-    private var selectedSubtitleParts: (name: String, delivery: String?) {
-        guard let index = controller.selectedSubtitle,
-              let track = controller.subtitles.first(where: { $0.index == index })
-        else { return ("Off", nil) }
-        let parts = subtitleParts(track, index: index)
-        return (parts.name, parts.delivery)
-    }
-
-    private func channelDescription(_ channels: Int) -> String {
-        switch channels {
-        case 1: return "Mono"
-        case 2: return "Stereo"
-        case 6: return "5.1"
-        case 8: return "7.1"
-        default: return "\(channels)ch"
-        }
-    }
-
-    private func yesNo(_ value: Bool?) -> String {
-        value.map { $0 ? "Yes" : "No" } ?? "—"
-    }
-
-    private var playbackTone: PlaybackStatTone {
-        stallTone(controller.stalls)
-    }
-
-    private var bufferTone: PlaybackStatTone {
-        runwayTone(controller.bufferedRunwaySeconds())
-    }
-
-    private var networkTone: PlaybackStatTone {
-        guard let delivered = controller.sessionStatus?.deliveredBps.map(Double.init)
-                ?? controller.observedBitrate,
-              let expected = controller.indicatedBitrate,
-              expected > 0
-        else { return .muted }
-        let runway = controller.bufferedRunwaySeconds() ?? 0
-        if delivered < expected * 0.55 && runway < 2 { return .critical }
-        if delivered < expected * 0.85 && runway < 8 { return .warning }
-        return .good
-    }
-
-    private func stallTone(_ stalls: Int?) -> PlaybackStatTone {
-        guard let stalls else { return .muted }
-        if stalls == 0 { return .good }
-        if stalls >= 3 { return .critical }
-        return .warning
-    }
-
-    private func runwayTone(
-        _ seconds: Double?,
-        suspended: Bool = false
-    ) -> PlaybackStatTone {
-        if suspended { return .good }
-        guard let seconds else { return .muted }
-        if seconds < 1.5 { return .critical }
-        if seconds < 5 { return .warning }
-        return .good
-    }
-
-    private func encodeTone(
-        speed: Double,
-        status: PlaybackSessionStatus
-    ) -> PlaybackStatTone {
-        if status.suspended == true { return .good }
-        let runway = Double(status.aheadSeconds ?? 0)
-        if speed < 0.65 && runway < 2 { return .critical }
-        if speed < 1 && runway < 10 { return .warning }
-        return .good
-    }
-
-    private func playerStateTone(_ state: String?) -> PlaybackStatTone {
-        guard let state = state?.lowercased() else { return .muted }
-        if state.contains("play") { return .good }
-        if state.contains("fail") || state.contains("error") { return .critical }
-        if state.contains("wait") || state.contains("buffer") { return .warning }
-        return .neutral
-    }
-
-    private func idleTone(
-        _ milliseconds: Int?,
-        suspended: Bool = false
-    ) -> PlaybackStatTone {
-        if suspended { return .good }
-        guard let milliseconds else { return .muted }
-        if milliseconds > 20_000 { return .critical }
-        if milliseconds > 8_000 { return .warning }
-        return .neutral
-    }
-
-    private func requestIdleTone(
-        _ seconds: Int?,
-        suspended: Bool = false
-    ) -> PlaybackStatTone {
-        if suspended { return .good }
-        guard let seconds else { return .muted }
-        if seconds > 20 { return .critical }
-        if seconds > 8 { return .warning }
-        return .neutral
-    }
-
-    private var buildLabel: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-        switch (version, build) {
-        case let (version?, build?) where version != build: return "\(version) (\(build))"
-        case let (version?, _): return version
-        case let (_, build?): return build
-        default: return "development"
-        }
-    }
-
-    /// The track's name is the datum; how it is being delivered is the clause.
-    /// Kept apart so a ledger row can put the name in the grid and the
-    /// delivery in the notes without either moving when a track is swapped for
-    /// one with a longer name.
-    private func subtitleParts(
-        _ track: SubtitleTrack,
-        index: Int
-    ) -> (name: String, delivery: String) {
-        let delivery = track.isPGSOverlay
-            ? (controller.pgsOverlayStatus.label ?? "PGS overlay")
-            : (track.isNativeHLS ? "native WebVTT" : "burned in")
-        return (track.title ?? track.language?.uppercased() ?? "Track \(index + 1)", delivery)
-    }
-
-    private func holdReleaseDescription(_ status: PlaybackSessionStatus) -> String {
-        guard status.suspended ?? false else { return "" }
-        switch status.holdReason {
-        case "time":
-            return status.resumeBelowSeconds.map { " · time release ≤\($0) s" } ?? ""
-        case "bytes":
-            return status.resumeBelowBytes.map { " · bytes release ≤\(byteCount($0))" } ?? ""
-        case "global":
-            return status.resumeBelowBytes.map { " · global release ≤\(byteCount($0))" } ?? ""
-        default:
-            return ""
-        }
-    }
-
-    private func bitRate(_ bits: Int) -> String {
-        let megabits = Double(bits) / 1_000_000.0
-        if megabits < 1 {
-            return String(format: "%.0f kb/s", Double(bits) / 1_000.0)
-        }
-        if megabits < 10 {
-            return String(format: "%.1f Mb/s", megabits)
-        }
-        return String(format: "%.0f Mb/s", megabits)
-    }
-
-    private func byteCount(_ bytes: Int) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-    }
-
-}
-
 
 /// Typed Shared dispatch never supplies sentinel numeric IDs to PlayerView.
 ///
@@ -4419,7 +4463,8 @@ struct SharedPlayerSessionView: View {
         ZStack(alignment: .bottom) {
             Color.black.ignoresSafeArea()
             PlayerSurface(player: controller.player, pictureInPicture: sharedPictureInPicture,
-                          pgsOverlay: nil, captionWindow: controller.captions.window, allowsPictureInPicture: false).ignoresSafeArea()
+                          pgsOverlay: nil, captionWindow: controller.captions.window,
+                          captionHint: controller.captionHintSource, allowsPictureInPicture: false).ignoresSafeArea()
             #if os(tvOS)
             if !sharedChromeVisible && controller.failure == nil {
                 PlayerRevealSurface(state: sharedInputState, apply: applySharedInput, identifier: "shared-player-reveal")

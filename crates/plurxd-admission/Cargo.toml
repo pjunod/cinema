@@ -1,0 +1,43 @@
+[package]
+name = "plurxd-admission"
+description = "Playback worker capacity, protected lanes and blocked segment waits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+# Cluster member builds: replicated Store and Raft. Standalone builds use
+# native SQLite and leave this off; plurxd's `cluster` feature enables it.
+cluster = ["plurx-core/hiqlite-store", "plurxd-base/cluster", "plurxd-cluster/cluster", "plurxd-telemetry/cluster"]
+test-support = []
+
+[dependencies]
+plurxd-base = { path = "../plurxd-base" }
+sha2.workspace = true
+uuid.workspace = true
+plurx-core = { path = "../plurx-core" }
+plurxd-cluster = { path = "../plurxd-cluster" }
+plurxd-telemetry = { path = "../plurxd-telemetry" }
+async-trait.workspace = true
+axum.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http-body.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+plurxd-telemetry = { path = "../plurxd-telemetry", features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -79,7 +79,7 @@ failure is classed by what stopped it:
   `inconclusive` against the revision. `needs_census` (copy starts:
   playback, HLS create, Source) is false for that record, so a start waits on
   the census at most once per revision. `needs_conclusive_census` (index
-  discovery, the local index pass, the cluster analysis claim) stays true
+  discovery, the cluster analysis claim) stays true
   until `INDEX_ATTEMPTS` (5) such index runs have ended inconclusive, in case
   a failure was the moment's after all (a read error ffmpeg reports as an
   exit). Each counts itself in the record (`index_attempts`), so the bound
@@ -104,8 +104,8 @@ failure is classed by what stopped it:
   process (`TRANSIENT_AT_START`, keyed on file, size and mtime, with no
   expiry), so later starts there keep the stored decision instead of waiting
   on the census again; the next process's first start measures it. That is
-  the path that measures again when index work is paused
-  (`vod_index_mins = 0`).
+  the path that measures again when analysis is paused (Activity's pause;
+  analysis comes only from the durable cluster queue).
 
 A conclusive run replaces the record for every copy path. The store never
 lets an inconclusive record replace a verdict (`constant` or `varying`), or a
@@ -225,6 +225,11 @@ Regressions: `crates/plurxd/src/hevc_census.rs::a_redefined_pps_is_measured_reta
   stretch between samples is still copied the historical way.
 
 ## 6. The live copy trace — Avatar and 3 Body Problem (2026-11-27)
+
+Superseded for the index pass on Unix by
+[the packet proof](HEVC-PACKET-CONFIGURATION-PROOF.md), which reads the
+source's packets instead of this log. The live copy keeps this reader until
+that note's §7 lands.
 
 The pre-filter trace that proves a copy's parameter sets (`hevc_configuration::Trace`)
 refused two shared titles that copy safely. Fixed by #1996.

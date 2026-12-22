@@ -114,8 +114,8 @@ blocking pool, never a worker) and adds a bound for media storage.
   `fs_secure::local_file_identity`, so each call site's name says which kind
   of descriptor it holds. `media_io_guard_tests` fails on any
   `std_file_identity` outside `fs_secure` and `media_io`, other than the
-  one pinned call in `fragment_index_cluster::windows_object_version`, which
-  only runs inside a fence check that is already on the media path.
+  one pinned call in [`source_fence::windows_object_version`](../../crates/plurxd/src/source_fence.rs)
+  reads the held Windows descriptor for source attestation and fence checks.
 - **Sanctioned in-place exceptions.** `in_place`, `fstat`,
   `identity_in_place`, `unchanged_in_place` and `drift_in_place` are allowed
   only where the caller cannot await without changing what it protects:

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+from collections.abc import Mapping
 from pathlib import Path
 import posixpath
 import re
@@ -79,6 +80,32 @@ def llvm_tools(compiler_receipt: Path | None) -> Path:
     return Path(sysroot, "lib", "rustlib", host, "bin")
 
 
+def ignore_regex(source_root: Path, environ: Mapping[str, str]) -> str:
+    """Exclude test paths and the dependencies this build actually compiled.
+
+    Dependency sources live where Cargo and rustup put them, which CI moves
+    into shared caches (for example `<cache>/cargo-home`). Like the main
+    coverage run's `default_ignore`, anchor on those real homes rather than on
+    a guessed `~/.cargo` spelling: every other path outside the source root
+    must still be refused by `export`.
+    """
+    home = Path(environ.get("HOME") or Path.home())
+    cargo_home = Path(environ.get("CARGO_HOME") or home / ".cargo")
+    rustup_home = Path(environ.get("RUSTUP_HOME") or home / ".rustup")
+    root = re.escape(str(source_root))
+    parts = [
+        r"^/rustc/", rf"^{root}(/.*)?/(tests|examples|benches)/",
+        rf"^{root}(/.*)?/(tests\.rs|[0-9a-zA-Z_-]+[_-]tests\.rs)$",
+        rf"^{root}/(target[^/]*|crates/plurx-cluster-check)(/|$)",
+        "^" + re.escape(str(cargo_home)) + r"/(registry|git)/",
+        "^" + re.escape(str(rustup_home / "toolchains")) + r"($|/)",
+    ]
+    target = environ.get("CARGO_TARGET_DIR")
+    if target:
+        parts.append("^" + re.escape(str(Path(target))) + r"($|/)")
+    return "|".join(parts)
+
+
 def export(args: argparse.Namespace) -> None:
     work = args.work.resolve(strict=True)
     manifest = work / "objects.jsonl"
@@ -107,16 +134,12 @@ def export(args: argparse.Namespace) -> None:
     subprocess.run([llvm / "llvm-profdata", "merge", "-sparse", "-failure-mode=any",
                     "-f", profile_list, "-o", profdata], check=True)
 
-    # Keep the same workspace test-path exclusions as the main coverage run.
-    root = re.escape(str(args.source_root))
-    ignore = "|".join([
-        r"^/rustc/", rf"^{root}(/.*)?/(tests|examples|benches)/",
-        rf"^{root}(/.*)?/(tests\.rs|[0-9a-zA-Z_-]+[_-]tests\.rs)$",
-        rf"^{root}/(target[^/]*|crates/plurx-cluster-check)(/|$)",
-        r"/\.(cargo|rustup)/", r"/cargo/registry/",
-    ])
-    command = [llvm / "llvm-cov", "export", "-format=lcov", f"-instr-profile={profdata}",
-               "-ignore-filename-regex", ignore]
+    ignore = ignore_regex(args.source_root, os.environ)
+    # The union reads line records only. Function records repeat once per
+    # monomorphized instantiation, so the crate split multiplied them past the
+    # profile bound without adding a single line identity.
+    command = [llvm / "llvm-cov", "export", "-format=lcov", "-skip-functions",
+               f"-instr-profile={profdata}", "-ignore-filename-regex", ignore]
     for path in sorted(objects):
         command.extend(["-object", path])
     exported = work / "export.lcov"

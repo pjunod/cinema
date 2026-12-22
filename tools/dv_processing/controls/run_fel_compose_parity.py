@@ -31,16 +31,21 @@ arguments.
 
 usage: run_fel_compose_parity.py --control BIN --oracle BIN --work DIR
            [--synthetic N] [--capture DIR --frames F ...]... --out RESULT.json
+           [--share-report REDACTED.json]
 """
 import argparse
 import array
+from fractions import Fraction
+import hashlib
 import json
+import os
 import random
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-try:  # numpy speeds up 4K captures; synthetic cases need only the standard library
+try:  # numpy speeds up 4K captures; both modes can use the standard library
     import numpy as np
 except ImportError:
     np = None
@@ -160,96 +165,213 @@ def compare(a, b, top):
             'distinct_codes': len(set(b)), 'clipped_fraction': sum(1 for x in b if x in (0, top)) / len(b)}
 
 
-def run(args, name, params, bl_path, el_path, frame, geometry, expect_refusal=False, interleaved=False):
+def capture_rows(path, kind=None):
+    rows = {}
+    for line in path.read_text().splitlines():
+        row = json.loads(line)
+        if kind is not None and row.get('kind') != kind:
+            continue
+        frame = row['frame']
+        if type(frame) is not int or frame < 0 or frame in rows:
+            raise ValueError('invalid or duplicate capture frame index')
+        rows[frame] = row
+    return rows
+
+
+def verified_bytes(path, offset, size, digest):
+    if type(offset) is not int or offset < 0:
+        raise ValueError(f'invalid {path.name} offset')
+    with path.open('rb') as stream:
+        stream.seek(offset)
+        data = stream.read(size)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f'{path.name} does not match the selected frame digest')
+    return data
+
+
+def capture_inputs(capture, pair, meta, time_base, work):
+    """Snapshot the same verified BL/EL picture for both composer processes."""
+    if (type(meta['pts_ticks']) is not int or Fraction(pair['pts']) != meta['pts_ticks'] * time_base
+            or Fraction(pair['duration']) <= 0
+            or pair['rpu_sha256'] != meta['rpu_sha256']):
+        raise ValueError('metadata does not identify the selected capture frame')
+    rpu_size = pair['rpu_size']
+    if type(rpu_size) is not int or not 2 < rpu_size <= 4098:
+        raise ValueError('invalid captured RPU size')
+    verified_bytes(capture / 'rpus.bin', pair['rpu_offset'], rpu_size, pair['rpu_sha256'])
+    geometry = []
+    for layer in ('bl', 'el'):
+        width, height = pair[f'{layer}_width'], pair[f'{layer}_height']
+        if (type(width) is not int or type(height) is not int
+                or not 0 < width <= 4096 or not 0 < height <= 2160 or width % 2 or height % 2):
+            raise ValueError(f'invalid {layer} capture geometry')
+        geometry.extend((width, height))
+        name = f'{layer}.yuv'
+        data = verified_bytes(capture / name, pair[f'{layer}_offset'], width * height * 3,
+                              pair[f'{layer}_sha256'])
+        (work / name).write_bytes(data)
+    return geometry
+
+
+def run(args, name, params, bl_path, el_path, geometry, expect_refusal=False, interleaved=False):
     w, h, ew, eh = geometry
-    work = args.work
-    pfile = work / f'{name}.params'
+    pfile = args.work / 'frame.params'
     pfile.write_text(params)
-    gpu_out, ref_out = work / f'{name}.gpu.raw', work / f'{name}.ref.raw'
-    common = [str(pfile), str(bl_path), str(el_path), str(frame), str(w), str(h), str(ew), str(eh)]
+    stage_out, ref_out = args.work / 'stage.raw', args.work / 'reference.raw'
+    for path in (stage_out, ref_out):
+        path.unlink(missing_ok=True)
+    common = [str(pfile), str(bl_path), str(el_path), '0', str(w), str(h), str(ew), str(eh)]
     ref = subprocess.run([str(args.oracle), *common, str(ref_out)], capture_output=True, text=True, timeout=900)
-    # interleaved: each layer's Cb and Cr in one texture, as a mapped P010
-    # decoder surface reaches the stage.
-    gpu = subprocess.run([str(args.control), *common, str(gpu_out)] + (['interleaved'] if interleaved else []),
-                         capture_output=True, text=True, timeout=900)
-    if ref.returncode or gpu.returncode or expect_refusal:
-        # Out-of-range parameters must be refused by both, and only those.
-        both = bool(ref.returncode) and bool(gpu.returncode)
-        for path in (gpu_out, ref_out, pfile):
-            path.unlink(missing_ok=True)
-        return {'case': name, 'expected_refusal': expect_refusal,
-                'status': 'both refused' if both and expect_refusal else 'FAIL',
-                'reference': ref.stderr.strip() or 'composed', 'stage': gpu.stderr.strip() or 'composed'}
-    a, b = read_codes(gpu_out), read_codes(ref_out)
-    gpu_out.unlink()
-    ref_out.unlink()
-    pfile.unlink()
+    # Interleaved Cb and Cr use one texture per layer, as in a mapped P010 surface.
+    stage = subprocess.run([str(args.control), *common, str(stage_out)] + (['interleaved'] if interleaved else []),
+                           capture_output=True, text=True, timeout=900)
+    if ref.returncode or stage.returncode or expect_refusal:
+        both = (expect_refusal and ref.returncode == stage.returncode == 2
+                and 'coefficient outside clause 5.3.3' in stage.stderr
+                and any(reason in ref.stderr for reason in ('poly_coef_int outside', 'mmr_constant_int outside')))
+        return {'case': name, 'expected_refusal': expect_refusal, 'status': 'both refused' if both else 'FAIL',
+                'reference': ref.stderr.strip() or f'exit {ref.returncode}',
+                'stage': stage.stderr.strip() or f'exit {stage.returncode}'}
+
     n = w * h
+    top = (1 << int(params.split()[4])) - 1
+    for output in (stage_out, ref_out):
+        if not output.is_file() or output.stat().st_size != n * 3:
+            return {'case': name, 'status': 'FAIL', 'error': f'{output.name} has an invalid frame size'}
+    a, b = read_codes(stage_out), read_codes(ref_out)
+    if int(max(a) if np is None else a.max()) > top or int(max(b) if np is None else b.max()) > top:
+        return {'case': name, 'status': 'FAIL', 'error': 'output sample exceeds the declared bit depth'}
+
     row = {'case': name, 'width': w, 'height': h, 'el_width': ew, 'el_height': eh,
            'interleaved_chroma': interleaved, 'planes': {}}
     for plane, (lo, hi) in {'Y': (0, n), 'Cb': (n, n * 5 // 4), 'Cr': (n * 5 // 4, n * 3 // 2)}.items():
-        top = (1 << int(params.split()[4])) - 1
-        # How much of the picture the case exercises: a match on a picture
-        # clipped flat would prove little.
+        # A match on a picture clipped flat would prove little.
         row['planes'][plane] = compare(a[lo:hi], b[lo:hi], top)
     worst = max(v['max_code_diff'] for v in row['planes'].values())
     row['status'] = 'match' if worst == 0 else 'within tolerance' if worst <= ACCEPT_CODES else 'FAIL'
     return row
 
 
+def compare_cases(args, captures):
+    rows = []
+    for seed in range(args.synthetic):
+        p, geometry, blp, elp = synthetic_case(seed)
+        bl_path, el_path = args.work / 'bl.yuv', args.work / 'el.yuv'
+        for picture, path in ((blp, bl_path), (elp, el_path)):
+            if sys.byteorder != 'little':
+                picture.byteswap()
+            path.write_bytes(picture.tobytes())
+        row = run(args, f'synthetic-{seed:03d}', frc1(p), bl_path, el_path, geometry, p['out_of_spec'],
+                  interleaved=seed % 2 == 1)
+        rows.append({**row, 'kind': 'synthetic', 'seed': seed})
+
+    if captures:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'diagnostics' / 'fel_quality'))
+        from fel_reference_params import params_text
+    for capture, frames in captures:
+        pairs = capture_rows(capture / 'events.jsonl', 'accepted_source_pair')
+        metas = capture_rows(capture / 'metadata.jsonl')
+        summary = json.loads((capture / 'summary.json').read_text())
+        time_base = Fraction(summary['time_base'])
+        if summary['capture_complete'] is not True or time_base <= 0 or len(pairs) != summary['selected_frames']:
+            raise ValueError('incomplete source capture')
+        for frame in frames:
+            pair, meta = pairs[frame], metas[frame]
+            geometry = capture_inputs(capture, pair, meta, time_base, args.work)
+            params = params_text(meta)
+            label = f'{capture.parent.name}-{capture.name}'
+            row = run(args, f'{label}-{frame:03d}', params, args.work / 'bl.yuv', args.work / 'el.yuv', geometry,
+                      interleaved=frame % 2 == 1)
+            rows.append({**row, 'kind': 'capture', 'frame': frame, 'pts': pair['pts'],
+                         'bl_sha256': pair['bl_sha256'], 'el_sha256': pair['el_sha256'],
+                         'rpu_sha256': pair['rpu_sha256'], 'params_sha256': hashlib.sha256(params.encode()).hexdigest()})
+    return rows
+
+
+def share_report(result):
+    # Build this separately. Local case labels and subprocess messages can
+    # contain paths, titles, credentials or source fingerprints.
+    counts = {}
+    for kind in ('synthetic', 'capture'):
+        rows = [row for row in result['cases'] if row['kind'] == kind]
+        counts[kind] = {status: sum(row['status'] == status for row in rows)
+                        for status in ('match', 'within tolerance', 'both refused', 'FAIL')}
+    return {'schema': 'plurx-fel-compose-parity-share-v1', 'scope': 'offline_composer_parity',
+            'method': 'ccm001-integer-v1', 'acceptance_codes': ACCEPT_CODES,
+            'verdict': result['verdict'], 'cases_by_kind_and_status': counts}
+
+
+def binary_sha(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def write_receipt(path, receipt):
+    def private_file(path, flags):
+        return os.open(path, flags, 0o600)
+
+    with open(path, 'x', opener=private_file) as stream:
+        stream.write(json.dumps(receipt, indent=1) + '\n')
+
+
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--control', required=True, type=Path)
     ap.add_argument('--oracle', required=True, type=Path)
     ap.add_argument('--work', required=True, type=Path)
     ap.add_argument('--synthetic', type=int, default=0, help='number of seeded synthetic cases')
     ap.add_argument('--capture', type=Path, action='append', default=[])
     ap.add_argument('--frames', type=int, nargs='+', action='append', default=[])
-    ap.add_argument('--out', required=True, type=Path)
+    ap.add_argument('--out', required=True, type=Path, help='new private receipt path')
+    ap.add_argument('--share-report', type=Path, help='explicitly write a new redacted report locally')
     args = ap.parse_args()
     if len(args.frames) != len(args.capture):
         ap.error('give --frames once after each --capture')
-    args.work.mkdir(parents=True, exist_ok=True)
-    rows = []
-    for seed in range(args.synthetic):
-        p, geometry, blp, elp = synthetic_case(seed)
-        bl_path, el_path = args.work / 'synthetic.bl.yuv', args.work / 'synthetic.el.yuv'
-        for picture, path in ((blp, bl_path), (elp, el_path)):
-            if sys.byteorder != 'little':
-                picture.byteswap()   # captures are little-endian
-            path.write_bytes(picture.tobytes())
-        row = run(args, f'synthetic-{seed:03d}', frc1(p), bl_path, el_path, 0, geometry, p['out_of_spec'],
-                  interleaved=seed % 2 == 1)
-        row['kind'] = 'synthetic'
-        row['seed'] = seed
-        rows.append(row)
-        print(json.dumps({k: row[k] for k in ('case', 'status')}), flush=True)
-    if args.capture:
-        if np is None:
-            ap.error('--capture needs numpy')
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'diagnostics' / 'fel_quality'))
-        from fel_reference_measure import params_text  # the 5.2 RPU -> frc1 conversion
-    for capture, frames in zip(args.capture, args.frames):
-        events = [json.loads(line) for line in (capture / 'events.jsonl').read_text().splitlines()]
-        pairs = {e['frame']: e for e in events if e['kind'] == 'accepted_source_pair'}
-        metas = {m['frame']: m for m in map(json.loads, (capture / 'metadata.jsonl').read_text().splitlines())}
-        for frame in frames:
-            pair = pairs[frame]
-            geometry = (pair['bl_width'], pair['bl_height'], pair['el_width'], pair['el_height'])
-            label = f'{capture.parent.name}-{capture.name}'   # captures are often named alike
-            row = run(args, f'{label}-{frame:03d}', params_text(metas[frame]),
-                      capture / 'bl.yuv', capture / 'el.yuv', frame, geometry, interleaved=frame % 2 == 1)
-            row['kind'] = 'capture'
-            row['rpu_sha256'] = metas[frame]['rpu_sha256']
-            rows.append(row)
-            print(json.dumps({k: row[k] for k in ('case', 'status')}), flush=True)
-    failed = [r['case'] for r in rows if r['status'] not in ('match', 'within tolerance', 'both refused')]
-    result = {'schema': 'plurx-fel-compose-parity-v1', 'method': 'ccm001-integer-v1',
-              'acceptance_codes': ACCEPT_CODES, 'plan_acceptance_codes': PLAN_ACCEPT_CODES, 'cases': rows, 'failed': failed,
-              'verdict': 'pass' if rows and not failed else 'fail'}
-    args.out.write_text(json.dumps(result, indent=1) + '\n')
-    print(json.dumps({'verdict': result['verdict'], 'cases': len(rows), 'failed': failed}))
-    return 0 if result['verdict'] == 'pass' else 1
+    if args.synthetic < 0 or any(min(frames) < 0 for frames in args.frames):
+        ap.error('case counts and frame indexes must be non-negative')
+    if not args.synthetic and not args.capture:
+        ap.error('select at least one synthetic or captured frame')
+    if args.out.exists() or (args.share_report and
+                             (args.share_report.exists() or args.share_report.resolve() == args.out.resolve())):
+        ap.error('use new, distinct paths for the private receipt and the redacted report')
+
+    try:
+        captures = {}
+        for path, frames in zip(args.capture, args.frames):
+            capture = path.resolve(strict=True)
+            selected = captures.setdefault(capture, [])
+            for frame in frames:
+                if frame in selected:
+                    raise ValueError('capture frame selected more than once')
+                selected.append(frame)
+        args.control = args.control.resolve(strict=True)
+        args.oracle = args.oracle.resolve(strict=True)
+        binaries = {key: binary_sha(getattr(args, key)) for key in ('control', 'oracle')}
+        if binaries['control'] == binaries['oracle']:
+            raise ValueError('control and reference must be different executables')
+        work = args.work
+        work.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='fel-parity-', dir=work) as private:
+            args.work = Path(private)
+            rows = compare_cases(args, captures.items())
+        if any(binary_sha(getattr(args, key)) != digest for key, digest in binaries.items()):
+            raise ValueError('a composer executable changed during comparison')
+        failed = [r['case'] for r in rows if r['status'] not in ('match', 'within tolerance', 'both refused')]
+        result = {'schema': 'plurx-fel-compose-parity-v1', 'method': 'ccm001-integer-v1',
+                  'scope': 'offline_composer_parity', 'executables_sha256': binaries,
+                  'acceptance_codes': ACCEPT_CODES, 'plan_acceptance_codes': PLAN_ACCEPT_CODES,
+                  'cases': rows, 'failed': failed, 'verdict': 'fail' if failed else 'pass'}
+        write_receipt(args.out, result)
+        if args.share_report:
+            write_receipt(args.share_report, share_report(result))
+    except (OSError, KeyError, TypeError, ValueError, ZeroDivisionError, AssertionError,
+            subprocess.SubprocessError) as error:
+        ap.exit(2, f'FEL comparison: {error}\n')
+    print(json.dumps({'verdict': result['verdict'], 'cases': len(rows), 'failed': len(failed)}))
+    return 1 if failed else 0
 
 
 if __name__ == '__main__':

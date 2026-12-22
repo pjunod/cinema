@@ -27,6 +27,16 @@ final class SharedPlayerController: ObservableObject {
     let player = AVPlayer()
     private var captionIntentSerial = 0
     let captions = SharedCaptionReadSession()
+    /// Timelines read for this player's Source files, for its lifetime.
+    private let dvActiveAreaCache = DVActiveAreaCache()
+    /// The Source file's Level 5 timeline route through B, read under the
+    /// same signed subject as its published captions.
+    var captionHintSource: CaptionHintSource? {
+        guard timeline.originExact, let client, let context = plan?.subject.context, context.reference != nil else { return nil }
+        return CaptionHintSource(key: "shared:\(context.sourceKey)", cache: dvActiveAreaCache) { tag in
+            try await client.dvActiveArea(context: context, ifNoneMatch: tag)
+        }
+    }
     private var captionObservation: AnyCancellable?
     private func observeCaptions() { captionObservation = captions.objectWillChange.sink { [weak self] in self?.objectWillChange.send() } }
     private let makeClient: () throws -> SharedDecisionClient
@@ -217,6 +227,7 @@ final class SharedPlayerController: ObservableObject {
         let ordinal=plan.rawAudioIndex ?? plan.decision.presentation.delivery?.audio ?? tracks.first(where: { $0.default })?.index ?? (tracks.count==1 ? tracks.first?.index : nil)
         captions.configure(client:client,context:plan.subject.context,audio:ordinal,
             clock:{ [weak self] in self?.currentPositionMs() ?? 0 },
+            base:{ [weak self] in self?.timeline.mediaOriginMs ?? 0 },
             current:{ [weak self] in self?.closing==false && self?.plan?.subject.context.sourceKey==key })
     }
 
@@ -282,7 +293,18 @@ final class SharedPlayerController: ObservableObject {
     private func attach(_ plan: SharedPlaybackPlan, client: SharedDecisionClient, play: Bool,
                         predecessor: SharedStartedMedia?, permit: (() -> Bool)? = nil) async throws {
         if let permit, !permit() || closing || Task.isCancelled { throw CancellationError() }
-        let media = try await client.startMedia(context: plan.subject.context, request: plan.request)
+        // The initial Start carries the viewer's start clock and re-posts the
+        // same request on B's typed "not yet", as Local's create does. A
+        // reopen or change keeps one attempt: its predecessor still plays.
+        let media: SharedStartedMedia
+        if predecessor == nil {
+            media = try await SharedStartRetry.run {
+                if let permit, !permit() || closing || Task.isCancelled { throw CancellationError() }
+                return try await client.startMedia(context: plan.subject.context, request: plan.request)
+            }
+        } else {
+            media = try await client.startMedia(context: plan.subject.context, request: plan.request)
+        }
         let url: URL
         var nextChannel: SharedControlChannel?
         do {
@@ -1086,6 +1108,8 @@ extension SharedPlayerController: PreparedSuccessorHost {
         observe(item)
         player.replaceCurrentItem(with: item)
         timeline = preparedTimeline
+        // Cue times are source times: the window maps them by the new origin.
+        captions.mediaChanged()
         preparedSwapped = true
         await applySubtitle(adoption.plan, item: item)
         player.play()

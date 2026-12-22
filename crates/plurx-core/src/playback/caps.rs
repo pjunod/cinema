@@ -37,6 +37,18 @@ use super::{AudioSink, DeviceProfile};
 /// `Hlg` is a different curve and a different answer.
 pub const MAX_CLIENT_DECODER_ENTRIES: usize = 64;
 pub const DECODER_COMPACTION_CONTRACT: &str = "compact-v1";
+/// The server reads `video[].packaging`, with `track` one of `native` and
+/// `vfw`. A new track kind ships under a new token: a value this server does
+/// not know re-serializes as `unknown`, which fails the closed shared-play
+/// request check, so a client sends only what a token it was shown covers.
+pub const VIDEO_PACKAGING_FEATURE: &str = "video_packaging_v1";
+/// Additive capability-document features this server reads, advertised in
+/// `GET /api/v1/server` as `capability_features`. A client sends such a
+/// field, and makes a claim that is only correct when the field is read,
+/// only to a server that lists its token: an older server ignores the field
+/// on `/decision` and so would read a packaging-bound codec as claimed for
+/// every container.
+pub const CAPABILITY_FEATURES: &[&str] = &[VIDEO_PACKAGING_FEATURE];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,9 +109,81 @@ pub struct VideoCaps {
     /// screen rather than a downgrade.
     #[serde(default)]
     pub dv_profiles: Vec<u8>,
+    /// Where this client can read the codec's track from, exhaustively. `[]`
+    /// makes no statement: the document's `containers` list alone decides,
+    /// as it does for every client that predates this field.
+    ///
+    /// A decoder is not a player. A client whose demuxer reads a codec from
+    /// MP4 but drops the same track from Matroska decodes both and plays one,
+    /// and a wrong direct play there is sound with no picture rather than a
+    /// downgrade. A client that knows this lists the packagings it reads; a
+    /// file packaged any other way is transcoded for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packaging: Vec<VideoPackaging>,
+}
+
+/// One container a client can read a codec's video track from, and the kind
+/// of track it must be there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct VideoPackaging {
+    /// Container short name as the library stores it: `mkv`, `mp4`.
+    pub container: String,
+    #[serde(default)]
+    pub track: VideoTrackKind,
+}
+
+/// How a container carries a video track.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoTrackKind {
+    /// The container's own mapping for the codec.
+    #[default]
+    Native,
+    /// A Matroska track that wraps a Video-for-Windows header and names its
+    /// codec by FourCC (`V_MS/VFW/FOURCC`), which is how a remux from AVI and
+    /// a Blu-ray VC-1 track are written. Readers that handle the native
+    /// mapping often do not handle this one, and the reverse.
+    Vfw,
+    /// A kind a newer client named. It matches no file.
+    #[serde(other)]
+    Unknown,
+}
+
+impl VideoTrackKind {
+    /// The kind of the file's video track, from its container and the
+    /// scanner's stored codec tag, or `None` when the row cannot say.
+    ///
+    /// Matroska gives a track a FourCC only when it is not the native
+    /// mapping; every other container is native. A Matroska row with no tag
+    /// is native only once every row has had its tag recorded
+    /// (`tags_recorded`): the column was added to an existing catalogue, and
+    /// until the backfill finishes an empty one also means "never looked".
+    pub fn of(container: &str, codec_tag: Option<&str>, tags_recorded: bool) -> Option<Self> {
+        let matroska = ["mkv", "mk3d", "webm"]
+            .iter()
+            .any(|name| container.eq_ignore_ascii_case(name));
+        match (matroska, codec_tag) {
+            (true, Some(_)) => Some(Self::Vfw),
+            (true, None) if !tags_recorded => None,
+            _ => Some(Self::Native),
+        }
+    }
 }
 
 impl VideoCaps {
+    /// H.264 constraints narrow what a decoder proves. A broader claim
+    /// accepts its constrained subset, while a constrained-only claim needs
+    /// a known compatible output profile.
+    pub fn accepts_h264_profile(&self, output_profile: Option<&str>) -> bool {
+        self.profiles.is_empty()
+            || self
+                .profiles
+                .iter()
+                .any(|claim| h264_profile_accepts(claim, output_profile))
+    }
+
     /// Check this entry's actual coded/output dimensions and rate. A known
     /// violation always refuses; incomplete legacy claims remain unknown.
     /// The caller must separately match this entry's codec/profile/grade.
@@ -136,6 +220,27 @@ impl VideoCaps {
             && measured_rate.is_some()
             && actual_rate.is_some())
         .then_some(true)
+    }
+}
+
+pub fn h264_profile_accepts(claim: &str, output: Option<&str>) -> bool {
+    fn normalize(value: &str) -> String {
+        value
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+    let claim = normalize(claim);
+    match output.map(normalize).as_deref() {
+        Some(profile) => {
+            claim == profile
+                || matches!(
+                    (claim.as_str(), profile),
+                    ("baseline", "constrainedbaseline") | ("high", "constrainedhigh")
+                )
+        }
+        None => !matches!(claim.as_str(), "constrainedbaseline" | "constrainedhigh"),
     }
 }
 
@@ -200,6 +305,13 @@ pub struct ClientInfo {
     pub build: String,
     #[serde(default)]
     pub ua: String,
+    /// The system-on-chip as the platform names it (Android's
+    /// `Build.SOC_MANUFACTURER` and `Build.SOC_MODEL`), or empty when the
+    /// platform does not say. It tells which silicon a device record
+    /// describes. No decision reads it: an ability comes from what the device
+    /// reports about itself, never from a chip or model name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub soc: String,
 }
 
 /// A decode limit a client learned the hard way and now applies itself.
@@ -275,6 +387,11 @@ pub struct DeviceCaps {
     /// route. Empty preserves the legacy codec-only behavior.
     #[serde(default)]
     pub audio_sinks: Vec<AudioSink>,
+    /// Version of the `audio_sinks` claim. Absent is the legacy claim and
+    /// keeps the legacy contract exactly. `2` states that every sink carries
+    /// separate decode, offload, passthrough and object evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_sink_version: Option<u8>,
     /// Qualified muxed HLS audio sample entries and object type identifiers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hls_audio_sample_entries: Vec<String>,
@@ -389,6 +506,72 @@ impl DeviceCaps {
     /// The version this server understands.
     pub const VERSION: u8 = 2;
 
+    /// Whether the device reported a narrower AVC decoder profile explicitly.
+    pub fn reports_constrained_avc(&self) -> bool {
+        self.video.iter().any(|entry| {
+            entry.codec == "h264"
+                && entry
+                    .profiles
+                    .iter()
+                    .any(|profile| !h264_profile_accepts(profile, None))
+        })
+    }
+
+    pub fn admits_h264_sdr_output(
+        &self,
+        profile: &str,
+        (width, height): (u32, u32),
+        rate: Option<(u32, u32)>,
+        peak_bps: Option<u64>,
+    ) -> bool {
+        self.video.iter().any(|entry| {
+            entry.codec == "h264"
+                && entry.present.contains(&Transfer::Sdr)
+                && entry.accepts_h264_profile(Some(profile))
+                && self.video_geometry_admission(entry, width, height, rate) != Some(false)
+                && (entry.max_frame_rate.is_none() || rate.is_some())
+                && entry.max_bitrate_bps.is_none_or(|limit| {
+                    peak_bps.is_some_and(|peak| peak <= u64::try_from(limit).unwrap_or(0))
+                })
+        })
+    }
+
+    /// [`VideoCaps::geometry_admission`] for one of this document's entries,
+    /// read against the whole document. An entry with no measured width (a
+    /// legacy claim, or a decoder level whose profile the client could not
+    /// name) is bounded by the widest width this document measured for the
+    /// same codec at a height at least its own: a decoder that proved
+    /// 1920x1080 does not admit a 2592x1080 rung through a sibling entry that
+    /// only stated `max_height=1080`. A shorter sibling (Main10 measured at
+    /// 1920x1080 beside a width-less Main at 2160) says nothing about the
+    /// taller entry's width and bounds nothing. With no such measured width,
+    /// the entry stays as unknown as before.
+    pub fn video_geometry_admission(
+        &self,
+        entry: &VideoCaps,
+        width: u32,
+        height: u32,
+        rate: Option<(u32, u32)>,
+    ) -> Option<bool> {
+        if entry.max_width.is_none_or(|limit| limit <= 0) {
+            let height_claim = entry.max_height.filter(|limit| *limit > 0);
+            let measured = self
+                .video
+                .iter()
+                .filter(|other| other.codec == entry.codec)
+                .filter(|other| {
+                    height_claim
+                        .is_none_or(|claim| other.max_height.is_some_and(|height| height >= claim))
+                })
+                .filter_map(|other| other.max_width.filter(|limit| *limit > 0))
+                .max();
+            if width > 0 && measured.is_some_and(|limit| i64::from(width) > limit) {
+                return Some(false);
+            }
+        }
+        entry.geometry_admission(width, height, rate)
+    }
+
     /// Rebuild the v2 document from the flat query a legacy client sends.
     ///
     /// Every mapping here is a restatement of an existing rule, not a
@@ -427,6 +610,7 @@ impl DeviceCaps {
             })
             .collect();
         Self {
+            audio_sink_version: None,
             decoder_compaction: None,
             // A legacy query has no slot for an overlay claim, so this is
             // empty — but a reader must not take that as a refusal. The
@@ -445,6 +629,8 @@ impl DeviceCaps {
                 .into_iter()
                 .flat_map(|max_channels| {
                     legacy.audio_codecs.iter().map(move |codec| AudioSink {
+                        limits: None,
+                        evidence: None,
                         codec: codec.clone(),
                         max_channels,
                         passthrough: false,
@@ -489,6 +675,13 @@ impl DeviceCaps {
         self.transports
             .iter()
             .any(|token| token == HLS_SPLIT_AV_TRANSPORT)
+    }
+
+    /// Native FEL split HLS carries its HEVC configuration in-band.
+    pub fn accepts_in_band_hevc_hls(&self) -> bool {
+        self.hls_hevc_sample_entries
+            .as_ref()
+            .is_some_and(|entries| entries.iter().any(|entry| entry == "hev1"))
     }
 
     /// True when this document claims nothing at all — the shape a client
@@ -552,6 +745,28 @@ impl DeviceCaps {
         Ok(())
     }
 
+    /// Older clients also listed receiver-only codecs in `audio`. For each
+    /// versioned sink the explicit evidence supersedes that flat list.
+    pub(super) fn audio_decoders(&self) -> std::collections::HashSet<String> {
+        let mut decoders: std::collections::HashSet<_> = self
+            .audio
+            .iter()
+            .map(|codec| codec.trim().to_ascii_lowercase())
+            .filter(|codec| !codec.is_empty())
+            .collect();
+        for sink in &self.audio_sinks {
+            if let Some(evidence) = sink.evidence {
+                let codec = sink.codec.trim().to_ascii_lowercase();
+                if evidence.decode || evidence.offload {
+                    decoders.insert(codec);
+                } else {
+                    decoders.remove(&codec);
+                }
+            }
+        }
+        decoders
+    }
+
     pub fn validate_hls_audio(&self) -> Result<(), &'static str> {
         let mut entries = BTreeSet::new();
         for entry in &self.hls_audio_sample_entries {
@@ -563,6 +778,8 @@ impl DeviceCaps {
             !matches!(sink.codec.as_str(), "truehd" | "dts" | "dts-hd-ma")
                 || !sink.passthrough
                 || sink.sample_rates_hz.is_empty()
+                || sink.evidence.is_some()
+                || sink.limits.is_some()
         }) {
             return Err(
                 "hls_audio_sinks requires a supported passthrough codec and source sample rates",
@@ -581,7 +798,56 @@ impl DeviceCaps {
         {
             return Err("hls_truehd_sample_entry must be mlpa when present");
         }
-        Self::validate_audio_sink_list(&self.audio_sinks, false)
+        Self::validate_audio_sink_list(&self.audio_sinks, false)?;
+        self.validate_audio_sink_evidence()
+    }
+
+    /// The only `audio_sink_version` this server reads.
+    pub const AUDIO_SINK_EVIDENCE_VERSION: u8 = 2;
+
+    /// A versioned claim is all-or-nothing: every sink states its evidence,
+    /// the evidence names a way to reproduce the codec, a decode ceiling
+    /// belongs to a decoder, objects need a codec that carries them, and the
+    /// legacy `passthrough` flag agrees with it so
+    /// readers that predate the evidence reach the same answer. Evidence
+    /// without the version is refused rather than half-read.
+    fn validate_audio_sink_evidence(&self) -> Result<(), &'static str> {
+        let versioned = match self.audio_sink_version {
+            None => false,
+            Some(Self::AUDIO_SINK_EVIDENCE_VERSION) => true,
+            Some(_) => return Err("audio_sink_version is not supported"),
+        };
+        for sink in &self.audio_sinks {
+            sink.validate_limits()?;
+            let Some(evidence) = sink.evidence else {
+                if versioned {
+                    return Err("audio_sinks entries require evidence under audio_sink_version");
+                }
+                continue;
+            };
+            if !versioned {
+                return Err("audio_sinks evidence requires audio_sink_version");
+            }
+            if !evidence.any() {
+                return Err("audio_sinks evidence must name decode, offload or passthrough");
+            }
+            if evidence.passthrough != sink.passthrough {
+                return Err("audio_sinks passthrough must match its evidence");
+            }
+            if let Some(ceiling) = evidence.decode_max_channels {
+                if !(evidence.decode || evidence.offload) {
+                    return Err("audio_sinks decode_max_channels requires decode or offload");
+                }
+                if !(1..=16).contains(&ceiling) {
+                    return Err("audio_sinks decode_max_channels must be between 1 and 16");
+                }
+            }
+            let codec = sink.codec.trim().to_ascii_lowercase();
+            if evidence.objects && !matches!(codec.as_str(), "truehd" | "eac3" | "dts") {
+                return Err("audio_sinks objects require a codec that carries object audio");
+            }
+        }
+        Ok(())
     }
 
     fn validate_audio_sink_list(sinks: &[AudioSink], muxed_hls: bool) -> Result<(), &'static str> {
@@ -645,12 +911,7 @@ impl DeviceProfile {
         } else {
             caps.audio.clone()
         };
-        let claimed_audio_decoders = caps
-            .audio
-            .iter()
-            .map(|codec| codec.trim().to_ascii_lowercase())
-            .filter(|codec| !codec.is_empty())
-            .collect();
+        let claimed_audio_decoders = caps.audio_decoders();
         let max_audio_channels = caps
             .audio_sinks
             .iter()
@@ -678,6 +939,12 @@ impl DeviceProfile {
         let mut presents: BTreeMap<String, BTreeSet<Transfer>> = BTreeMap::new();
         let mut dolby_vision_profiles: Vec<u8> = Vec::new();
         let mut max_bitrate: Option<i64> = None;
+        let mut video_packaging: BTreeMap<String, BTreeSet<VideoPackaging>> = BTreeMap::new();
+        // A codec is constrained only when every entry for it says where it
+        // reads from: one entry that makes no statement leaves the codec to
+        // the `containers` list, which is what that entry meant.
+        let mut unpackaged_codecs: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
 
         for entry in &caps.video {
             let codec = entry.codec.trim().to_ascii_lowercase();
@@ -686,6 +953,20 @@ impl DeviceProfile {
             }
             if seen_codecs.insert(codec.clone()) {
                 video_codecs.push(codec.clone());
+            }
+            if entry.packaging.is_empty() {
+                unpackaged_codecs.insert(codec.clone());
+            } else {
+                let readable = video_packaging.entry(codec.clone()).or_default();
+                for packaging in entry.packaging.iter().take(MAX_VIDEO_PACKAGINGS) {
+                    let container = packaging.container.trim().to_ascii_lowercase();
+                    if !container.is_empty() {
+                        readable.insert(VideoPackaging {
+                            container,
+                            track: packaging.track,
+                        });
+                    }
+                }
             }
             if let Some(height) = entry.max_height.filter(|height| *height > 0) {
                 // Several entries for one codec are a ceiling ladder, not a
@@ -722,6 +1003,7 @@ impl DeviceProfile {
         if video_codecs.is_empty() {
             video_codecs.push("h264".into());
         }
+        video_packaging.retain(|codec, _| !unpackaged_codecs.contains(codec));
         dolby_vision_profiles.sort_unstable();
 
         // The display, when the client described one, is the authority — and
@@ -772,6 +1054,7 @@ impl DeviceProfile {
             progressive_hevc_sample_entries: caps.progressive_hevc_sample_entries.clone(),
             presents,
             profile_max_heights,
+            video_packaging,
             learned_limits: caps
                 .learned_limits
                 .iter()
@@ -957,6 +1240,9 @@ pub fn decode_limit_identity(file: &crate::domain::MediaFile) -> String {
 /// limit already caps the bytes — this caps what gets cloned into a profile
 /// and scanned once per decision, and it is far above any real client.
 const MAX_LEARNED_LIMITS: usize = 256;
+/// Packagings read from one video entry. A client reads a codec from a
+/// handful of containers; the bound only stops a body from choosing the work.
+const MAX_VIDEO_PACKAGINGS: usize = 16;
 
 /// How long a client-supplied label may be before it stops being a label.
 ///
@@ -1118,6 +1404,54 @@ mod display_geometry_tests {
         );
         assert_eq!(
             VideoCaps::default().geometry_admission(1920, 1080, Some((30, 1))),
+            None
+        );
+
+        // A width-less sibling (an Android decoder level with an unmapped
+        // profile) is bounded by the width the document measured for its
+        // codec, and stays unknown inside it.
+        let scope: DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v": 2,
+            "video": [
+                {"codec":"h264","profiles":["high"],"max_width":1920,"max_height":1080,"max_frame_rate":{"numerator":60,"denominator":1}},
+                {"codec":"h264","max_height":1080}
+            ]
+        }))
+        .expect("tablet capabilities");
+        let widthless = &scope.video[1];
+        assert_eq!(
+            widthless.geometry_admission(2592, 1080, Some((24, 1))),
+            None
+        );
+        assert_eq!(
+            scope.video_geometry_admission(widthless, 2592, 1080, Some((24, 1))),
+            Some(false)
+        );
+        assert_eq!(
+            scope.video_geometry_admission(widthless, 1728, 720, Some((24, 1))),
+            None
+        );
+        // A shorter measured sibling bounds nothing: Main10 proved 1920x1080,
+        // Main only stated 2160, and a 3840x2160 Main source stays admitted.
+        let tall: DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v": 2,
+            "video": [
+                {"codec":"hevc","profiles":["main10"],"max_width":1920,"max_height":1080},
+                {"codec":"hevc","profiles":["main"],"max_height":2160}
+            ]
+        }))
+        .expect("Main 4K beside Main10 1080");
+        assert_eq!(
+            tall.video_geometry_admission(&tall.video[1], 3840, 2160, None),
+            None
+        );
+        // No measured width anywhere for the codec: unchanged.
+        let legacy: DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v": 2, "video": [{"codec":"h264","max_height":1080}]
+        }))
+        .expect("legacy capabilities");
+        assert_eq!(
+            legacy.video_geometry_admission(&legacy.video[0], 2592, 1080, None),
             None
         );
         assert_eq!(

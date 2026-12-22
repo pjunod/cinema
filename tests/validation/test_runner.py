@@ -141,6 +141,107 @@ class CatalogCase(unittest.TestCase):
                     f"{relative} must run the three-voter Store contract",
                 )
 
+    def test_source_attestation_moves_keep_their_direct_contracts(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        readers = ("cluster.media-observation", "playback.pipeline")
+        attestation = (*readers, "cluster.membership", "sharing.authority")
+        for path, required in (
+            ("crates/plurxd-cluster/src/source_attestation.rs", attestation),
+            ("crates/plurxd-admission/src/checkpoint_lease.rs", attestation),
+            ("crates/plurxd-cluster/src/source_attestation/source_digest.rs", readers),
+            ("crates/plurxd-cluster/src/source_budget.rs", readers),
+        ):
+            selection = select_points(catalog, (path,))
+            for point in required:
+                with self.subTest(path=path, point=point):
+                    self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
+
+    def test_fragment_admission_still_selects_both_cluster_and_playback_contracts(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        path = "crates/plurxd-admission/src/fragment_admission.rs"
+        selection = select_points(catalog, (path,))
+        for point in (
+            "cluster.membership",
+            "cluster.media-observation",
+            "playback.pipeline",
+            "playback.translation",
+        ):
+            with self.subTest(point=point):
+                self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
+
+    def test_catalog_codecs_keep_their_wire_and_page_read_contracts(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        wire = ("server.api", "api.contract")
+        for path, required in (
+            ("crates/plurxd-catalog-http/src/artwork.rs", wire),
+            ("crates/plurxd-catalog-http/src/audiobooks.rs", wire),
+            ("crates/plurxd-catalog-http/src/ids.rs", wire),
+            (
+                "crates/plurxd-catalog-http/src/browse.rs",
+                ("cluster.page-reads", "library.catalog"),
+            ),
+        ):
+            selection = select_points(catalog, (path,))
+            for point in required:
+                with self.subTest(path=path, point=point):
+                    self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
+
+    def test_copy_and_source_moves_keep_their_direct_cluster_and_playback_contracts(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        rolling = ("cluster.membership", "cluster.media-observation", "playback.pipeline")
+        for path, required in (
+            ("crates/plurxd-media/src/copyseg.rs", rolling),
+            ("crates/plurxd-media/src/copyseg/presentation.rs", rolling),
+            ("crates/plurxd-media/src/copyseg/picture_clock.rs", rolling),
+            ("crates/plurxd-media/src/copyseg/split.rs", rolling),
+            ("crates/plurxd-media-core/src/source_fence.rs", (*rolling, "sharing.authority")),
+            (
+                "crates/plurxd-media/src/subtitle_source_storage.rs",
+                (*rolling, "sharing.authority"),
+            ),
+            (
+                "crates/plurxd-media-core/src/copy_analysis/lease.rs",
+                ("cluster.media-observation", "library.channels", "playback.pipeline"),
+            ),
+        ):
+            selection = select_points(catalog, (path,))
+            for point in required:
+                with self.subTest(path=path, point=point):
+                    self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
+
+    def test_media_process_and_cache_implementations_and_adapters_select_playback(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        paths = (
+            "crates/plurxd-media/src/playback_cache.rs",
+            "crates/plurxd-media/src/process_control.rs",
+            "crates/plurxd-media/src/producer_spawn.rs",
+            "crates/plurxd-media-core/src/playback_cache.rs",
+            "crates/plurxd-media-core/src/process_control.rs",
+            "crates/plurxd-media-core/src/producer_spawn.rs",
+            "crates/plurx-core/src/process/bounded.rs",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file())
+                selection = select_points(catalog, (path,))
+                self.assertIn(
+                    f"path:{path}", selection.reasons.get("playback.pipeline", ())
+                )
+
+    def test_ffmpeg_helpers_and_their_tests_select_playback(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        for path in (
+            "crates/plurxd-media/src/ffmpeg_process.rs",
+            "crates/plurxd-media/src/ffmpeg_process/tests.rs",
+            "crates/plurxd-media/src/ffprobe_compare.rs",
+            "crates/plurxd-media/src/ffprobe_compare/tests.rs",
+        ):
+            selection = select_points(catalog, (path,))
+            with self.subTest(path=path):
+                self.assertIn(
+                    f"path:{path}", selection.reasons.get("playback.pipeline", ())
+                )
+
     def test_gitignore_changes_select_the_validation_framework(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
         selection = select_points(catalog, (".gitignore",))
@@ -268,7 +369,7 @@ class CatalogCase(unittest.TestCase):
         )
         for path in (
             "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt",
-            "crates/plurxd/src/http/developer.rs",
+            "crates/plurxd-http/src/http/developer.rs",
         ):
             with self.subTest(path=path):
                 self.assertFalse(scope_for_paths(catalog, (path,))["web_layout"])
@@ -279,12 +380,9 @@ class CatalogCase(unittest.TestCase):
         operations = scope_for_paths(
             catalog, ("scripts/ship", "tests/operations/test_contracts.py")
         )
-        # Scripts feed packaging and selection behavior the cargo suite pins,
-        # so the Rust lane stays on — but no client or container surface does.
-        self.assertTrue(operations["rust"])
-        self.assertFalse(
-            any(value for key, value in operations.items() if key != "rust")
-        )
+        # Cargo neither reads nor runs these, so no surface turns on — not even
+        # the Rust lane (see test_helper_script_diffs_skip_the_cargo_lane).
+        self.assertFalse(any(operations.values()))
 
         android = scope_for_paths(
             catalog,
@@ -300,7 +398,7 @@ class CatalogCase(unittest.TestCase):
 
         # The pull-request lane defers cross-builds and container rebuilds to
         # the merge queue: ordinary server code runs the fast Rust lane only.
-        server = scope_for_paths(catalog, ("crates/plurxd/src/http/stream.rs",))
+        server = scope_for_paths(catalog, ("crates/plurxd-http/src/http/stream.rs",))
         self.assertTrue(server["rust"])
         self.assertFalse(server["release_build"])
         self.assertFalse(server["container"])
@@ -317,10 +415,12 @@ class CatalogCase(unittest.TestCase):
         for build_only_path in (
             ".github/actions/buildx-cache/action.yml",
             "crates/plurxd/build.rs",
-            "crates/plurxd/build_support/source_date.rs",
+            "crates/plurxd-version/build_support/source_date.rs",
             "scripts/build-static-ffprobe",
             "scripts/ci-buildkit-prune",
             "scripts/ci-execution-mode",
+            "scripts/rust-toolchain-image",
+            ".forgejo/workflows/rust-toolchain-image.yml",
             "vendor/hiqlite/Cargo.toml",
             "validation/ci_scope.py",
             "validation/release_dockerfile.py",
@@ -340,8 +440,8 @@ class CatalogCase(unittest.TestCase):
         self.assertFalse(web["cluster_auth"])
 
         for page_read_path in (
-            "crates/plurxd/src/http/browse.rs",
-            "crates/plurxd/src/http/system.rs",
+            "crates/plurxd-http/src/http/browse.rs",
+            "crates/plurxd-http/src/http/system.rs",
         ):
             with self.subTest(page_read_path=page_read_path):
                 page_read = scope_for_paths(catalog, (page_read_path,))
@@ -555,9 +655,116 @@ class CatalogCase(unittest.TestCase):
         for routing in ("Makefile", ".forgejo/workflows/main-fast-lane.yml"):
             with self.subTest(path=routing):
                 self.assertTrue(scope_for_paths(catalog, ("scripts/paperwork", routing))["rust"])
-        # The Python suites are not exempt: some guard cargo lanes themselves.
-        self.assertTrue(needs_rust_gate(("tests/operations/test_docs_index.py",)))
+        # The scripts the cargo jobs execute are not exempt.
         self.assertTrue(needs_rust_gate(("scripts/ci-require-disk",)))
+
+    def test_helper_script_diffs_skip_the_cargo_lane(self):
+        # A diff confined to operator scripts, deploy files and their operations
+        # tests compiles nothing; #2744 spent 25 minutes of clippy on two files.
+        self.assertFalse(needs_rust_gate((
+            "scripts/plurxd-variant",
+            "deploy/pi-setup",
+            "tests/operations/test_plurxd_variant.py",
+            "tests/operations/test_docs_index.py",
+        )))
+        # Files Rust reads keep the lane, found by the Rust unit selector's scanner.
+        read, tooling = ci_scope.rust_inputs()
+        self.assertIn("scripts/mkpgs", read)
+        self.assertIn("scripts/ffmpeg-support-matrix.json", read)
+        for path in sorted(
+            item for item in read
+            if matches(item, ci_scope.HELPER_TREES) and (ROOT / item).is_file()
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(needs_rust_gate((path,)))
+        # So do the cargo jobs' own scripts, and anything outside the helper trees.
+        for path in (
+            "scripts/ci-cargo-cache-prepare",  # unit selector harness
+            "scripts/ci-require-disk",
+            *ci_scope.RUST_GATE_ONLY_TOOLING,
+            "crates/plurxd/src/main.rs",
+            "validation/runner.py",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(needs_rust_gate(("scripts/plurxd-variant", path)))
+        # A helper path gone from HEAD (deleted, or a rename's old side, which
+        # changed_paths reports with --no-renames) may still be named by Rust.
+        self.assertTrue(needs_rust_gate(("scripts/no-longer-here",)))
+        # Fail open: an unreadable tree exempts nothing.
+        with mock.patch.object(ci_scope, "rust_inputs", return_value=None):
+            self.assertTrue(needs_rust_gate(("scripts/plurxd-variant",)))
+
+    def test_rust_gate_tooling_names_every_script_the_cargo_jobs_run(self):
+        import re
+
+        mention = re.compile(r"\b((?:scripts|deploy|tests/operations)/[A-Za-z0-9_.\-/]*[A-Za-z0-9_])")
+        make_call = re.compile(r"\bmake\s+(?:-[A-Za-z]+\s+)*([a-z][a-z0-9-]+)|\$\(MAKE\)\s+([a-z][a-z0-9-]+)")
+        module_call = re.compile(r"python3?\s+(?:-[A-Za-z]+\s+)*-m\s+(validation\.[A-Za-z0-9_.]+)")
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        # Named by a rust-gated job or its helpers without being executed there.
+        mentioned_not_run = {
+            # A comment in .github/actions/ffmpeg names the test that pins it.
+            "tests/operations/test_contracts.py",
+            # Byte-string fixtures and comments in validation.workspace_rust_continuation.
+            "scripts/check-formal",
+            "scripts/ci-structure-check",
+        }
+        found: dict[str, str] = {}
+        targets: set[str] = set()
+        modules: set[str] = set()
+
+        def walk_text(text: str, source: str) -> None:
+            for name in mention.findall(text):
+                if (ROOT / name).is_file():
+                    found.setdefault(name, source)
+            for plain, nested in make_call.findall(text):
+                walk_target(plain or nested)
+            for module in module_call.findall(text):
+                path = ROOT / (module.replace(".", "/") + ".py")
+                if module not in modules and path.is_file():
+                    modules.add(module)
+                    walk_text(path.read_text(encoding="utf-8"), module)
+
+        def walk_target(name: str) -> None:
+            if name in targets:
+                return
+            targets.add(name)
+            # A target can have several `name:` lines (a wrapper, then the rule).
+            for rule in re.finditer(rf"^{re.escape(name)}:(?!=)([^\n]*)\n((?:\t[^\n]*\n)*)", makefile, re.M):
+                for dependency in rule.group(1).split("#")[0].split():
+                    if re.fullmatch(r"[a-z][a-z0-9-]+", dependency):
+                        walk_target(dependency)
+                walk_text(rule.group(2), f"make {name}")
+            for wrapper in re.findall(rf"^{re.escape(name)}:\s*(?:override\s+)?[A-Z_]+\s*[:+?]?=([^\n]*)", makefile, re.M):
+                walk_text(wrapper, f"make {name}")
+
+        for workflow in ("main-fast-lane.yml", "ci.yml", "effort-ci.yml"):
+            body = (ROOT / ".forgejo/workflows" / workflow).read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
+            for job in re.split(r"\n(?=  [A-Za-z0-9_-]+:\n)", body):
+                if "outputs.rust == 'true'" not in job.split("steps:", 1)[0]:
+                    continue
+                walk_text(job, workflow)
+                for action in re.findall(r"uses:\s*\./(\.github/actions/[A-Za-z0-9_-]+)", job):
+                    for path in sorted((ROOT / action).glob("*")):
+                        walk_text(path.read_text(encoding="utf-8", errors="replace"), action)
+
+        self.assertIn("fast-rust-gate", targets)
+        self.assertIn("scripts/ci-require-disk", found)
+        missing = sorted(
+            f"{path} (named by {source})"
+            for path, source in found.items()
+            if ci_scope._helper_path_skips_rust(path)
+            and not matches(path, ci_scope.RUST_EXEMPT_PATHS)
+            and path not in mentioned_not_run
+        )
+        self.assertEqual(
+            missing, [],
+            "add these to the unit selector's harness (validation/rust-unit-inputs.toml) "
+            "or, if only the Clippy gate runs them, RUST_GATE_ONLY_TOOLING in validation/ci_scope.py",
+        )
+        for path in mentioned_not_run:
+            with self.subTest(stale_note=path):
+                self.assertIn(path, found, "drop this note: nothing names it any more")
 
     def test_qualification_and_release_events_fail_open_into_the_full_fan_out(self):
         for event in ("effort_qualification", "merge_group", "push"):
@@ -570,7 +777,7 @@ class CatalogCase(unittest.TestCase):
             set(catalog.always_checks),
             {"catalog-contract", "history-regressions"},
         )
-        selection = select_points(catalog, ("crates/plurxd/src/http/stream.rs",))
+        selection = select_points(catalog, ("crates/plurxd-http/src/http/stream.rs",))
 
         ci = {check.id for check in selected_checks(catalog, selection, "ci")}
         self.assertIn("rust-gate-ci", ci)
@@ -659,7 +866,7 @@ class CatalogCase(unittest.TestCase):
 
         scope = scope_for_paths(
             catalog,
-            ("docs/PLAYBACK.md", "crates/plurxd/src/http/stream.rs"),
+            ("docs/PLAYBACK.md", "crates/plurxd-http/src/http/stream.rs"),
         )
 
         self.assertFalse(scope["docs_only"])
@@ -2009,7 +2216,7 @@ checks = ["rust-gate", "cluster-auth"]
 id = "cluster.page-reads"
 title = "Clustered page reads"
 contract = "Pages read one authority-consistent query."
-paths = ["crates/plurxd/src/http/browse.rs"]
+paths = ["crates/plurxd-http/src/http/browse.rs"]
 checks = ["rust-gate", "cluster-auth"]
 
 [[points]]
@@ -2025,7 +2232,7 @@ def routing_catalog(
     *,
     cluster_auth_paths: tuple[str, ...] = (
         "crates/plurx-core/src/store/hiqlite.rs",
-        "crates/plurxd/src/http/cluster.rs",
+        "crates/plurxd-http/src/http/cluster.rs",
     ),
     cluster_auth_contract: str = "Three voters agree on the replicated Store.",
     cluster_check_timeout: int = 3600,
@@ -2139,7 +2346,7 @@ class CatalogRoutingScopeCase(unittest.TestCase):
         # routing rule exists to catch: after this edit a store change no longer
         # selects the lane, so the edit itself has to run it.
         narrowed = routing_catalog(
-            cluster_auth_paths=("crates/plurxd/src/http/cluster.rs",)
+            cluster_auth_paths=("crates/plurxd-http/src/http/cluster.rs",)
         )
         with self.diff_against_base(
             routing_catalog(), {"validation/points.toml": narrowed}

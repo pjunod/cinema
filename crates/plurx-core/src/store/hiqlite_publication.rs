@@ -548,7 +548,7 @@ impl FencedPublicationStore for HiqliteAuthStore {
             .source_directory
             .as_deref()
             .ok_or_else(|| StoreError::Task("repair_blocked".to_owned()))?;
-        let (lower, upper) = super::show_directory_path_bounds(source_directory)?;
+        let (lower, upper) = super::directory_family_path_bounds(source_directory)?;
 
         let artwork_guard = if snapshot
             .dependency_rows
@@ -2055,8 +2055,8 @@ impl FencedPublicationStore for HiqliteAuthStore {
             (
                 "DELETE FROM items WHERE library_id = $1
                  AND EXISTS (SELECT 1 FROM scan_reconcile_guards WHERE library_id = $1)
-                 AND kind = 'season' AND id NOT IN (SELECT parent_id FROM items
-                   WHERE kind = 'episode' AND parent_id IS NOT NULL)
+                 AND kind = 'season' AND NOT EXISTS (SELECT 1 FROM items child
+                   WHERE child.parent_id = items.id AND child.kind = 'episode')
                  AND EXISTS (SELECT 1 FROM job_leases WHERE resource = $2
                    AND owner_node_id = $3 AND fence = $4 AND revision = $5
                    AND expires_at_ms = $6)"
@@ -2066,8 +2066,8 @@ impl FencedPublicationStore for HiqliteAuthStore {
             (
                 "DELETE FROM items WHERE library_id = $1
                  AND EXISTS (SELECT 1 FROM scan_reconcile_guards WHERE library_id = $1)
-                 AND kind = 'show' AND id NOT IN (SELECT parent_id FROM items
-                   WHERE kind = 'season' AND parent_id IS NOT NULL)
+                 AND kind = 'show' AND NOT EXISTS (SELECT 1 FROM items child
+                   WHERE child.parent_id = items.id AND child.kind = 'season')
                  AND EXISTS (SELECT 1 FROM job_leases WHERE resource = $2
                    AND owner_node_id = $3 AND fence = $4 AND revision = $5
                    AND expires_at_ms = $6)"

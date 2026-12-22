@@ -327,6 +327,13 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         shape: TransactionShape::BatchWrite,
     },
     SqliteTransactionSite {
+        module: "native_source.rs",
+        method: "publish_native_source_authority",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::ReadBranchWrite,
+    },
+    SqliteTransactionSite {
         module: "background_jobs.rs",
         method: "install_enhancement_admin_priority_schema",
         is_async: false,
@@ -1185,6 +1192,7 @@ fn first_forbidden_identifier(sql: &str) -> Option<String> {
 /// The identifiers of `sql` in order, lowercased, as `(start, end, name)`
 /// byte ranges: bare words and `"…"`, `` `…` `` and `[…]` quoted names.
 /// String literals and comments are skipped.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn sql_identifiers(sql: &str) -> Vec<(usize, usize, String)> {
     let bytes = sql.as_bytes();
     let mut index = 0;
@@ -1249,6 +1257,7 @@ pub(crate) fn sql_identifiers(sql: &str) -> Vec<(usize, usize, String)> {
 /// floor) only closes a node-local view for about one watermark period on a
 /// false positive, while a false negative would let a lagging replica answer
 /// a read this process's own write must already show.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn writes_table(sql: &str, table: &str) -> bool {
     let bytes = sql.as_bytes();
     // Most statements never name the table: one scan, no allocation.
@@ -1287,6 +1296,7 @@ pub(crate) fn writes_table(sql: &str, table: &str) -> bool {
 /// `REPLACE INTO` / `INSERT OR REPLACE INTO`, or an `UPDATE OR REPLACE` (a
 /// replace deletes the row it conflicts with). The same scan and over-approximation as [`writes_table`];
 /// the files floor uses it for the tables whose deletes cascade into `files`.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn deletes_rows_of(sql: &str, table: &str) -> bool {
     let bytes = sql.as_bytes();
     if !bytes
@@ -1406,8 +1416,11 @@ mod tests {
             "live_tv_resource.rs",
             include_str!("sqlite/live_tv_resource.rs"),
         ),
+        ("lifecycle.rs", include_str!("sqlite/lifecycle.rs")),
         ("media.rs", include_str!("sqlite/media.rs")),
         ("mod.rs", include_str!("sqlite/mod.rs")),
+        ("native_backup.rs", include_str!("sqlite/native_backup.rs")),
+        ("native_source.rs", include_str!("sqlite/native_source.rs")),
         ("offline.rs", include_str!("sqlite/offline.rs")),
         ("outbox.rs", include_str!("sqlite/outbox.rs")),
         (
@@ -1698,7 +1711,8 @@ mod tests {
         // Adaptive resources add three: the attempt authority's read snapshot
         // and statement batch, and the guarded resource-capacity update.
         // Enhancement admin priority adds one atomic catalogue check and install.
-        assert_eq!(methods.len(), 124);
+        // Native Source startup checks the layout before publishing authority.
+        assert_eq!(methods.len(), 125);
     }
 
     mod source_inventory {

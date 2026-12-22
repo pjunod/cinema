@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cinema TV player</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;font-family:Inter,system-ui,sans-serif}
+a{color:#E6E7EA}a:hover{color:#FFFFFF}
+</style>
+</head>
+<body>
+<div style="width: 1920px; height: 1080px; box-sizing: border-box; background: #000000; color: #E6E7EA; overflow: hidden; position: relative">
+<div aria-hidden="true" style="position: absolute; left: 0; right: 0; top: 138px; height: 804px; background: #1B2536; overflow: hidden">
+<div style="position: absolute; left: 980px; top: -220px; width: 900px; height: 900px; border-radius: 50%; background: rgba(232,176,74,0.22)"></div>
+<div style="position: absolute; left: -200px; top: 380px; width: 1100px; height: 700px; border-radius: 50%; background: rgba(0,0,0,0.35)"></div>
+<div style="position: absolute; left: 1240px; top: 120px; width: 300px; height: 300px; border-radius: 50%; background: rgba(255,236,190,0.5)"></div>
+</div>
+<div aria-hidden="true" style="position: absolute; left: 0; right: 0; top: 0; height: 340px; background: linear-gradient(180deg, rgba(0,0,0,0.85) 0%, rgba(0,0,0,0) 100%)"></div>
+<div aria-hidden="true" style="position: absolute; left: 0; right: 0; bottom: 0; height: 460px; background: linear-gradient(180deg, rgba(0,0,0,0) 0%, rgba(0,0,0,0.9) 70%)"></div>
+<div style="position: absolute; left: 80px; top: 60px; display: flex; flex-direction: column; gap: 10px">
+<h1 style="margin: 0; font-size: 38px; font-weight: 600; line-height: 46px">Harbor Lights</h1>
+<div style="font-size: 29px; line-height: 36px; color: #C4C7CF">S2 · E4 · The Crossing</div>
+<div aria-label="4K, Dolby Vision, Dolby Atmos, TrueHD 7.1, Direct Play" style="margin-top: 10px; display: flex; align-items: center; gap: 12px">
+<span style="border: 2px solid rgba(230,231,234,0.55); border-radius: 6px; padding: 6px 14px; font-size: 23px; font-weight: 600; line-height: 28px">4K</span>
+<span style="border: 2px solid rgba(230,231,234,0.55); border-radius: 6px; padding: 6px 14px; font-size: 23px; font-weight: 600; line-height: 28px">Dolby Vision</span>
+<span style="border: 2px solid rgba(230,231,234,0.55); border-radius: 6px; padding: 6px 14px; font-size: 23px; font-weight: 600; line-height: 28px">Dolby Atmos</span>
+<span style="border: 2px solid rgba(230,231,234,0.55); border-radius: 6px; padding: 6px 14px; font-size: 23px; font-weight: 600; line-height: 28px">TrueHD 7.1</span>
+<span style="display: flex; align-items: center; gap: 8px; border: 2px solid #4CC38A; background: rgba(76,195,138,0.16); border-radius: 6px; padding: 6px 14px; font-size: 23px; font-weight: 600; line-height: 28px; color: #8FE3B9"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>Direct Play</span>
+</div>
+</div>
+<div style="position: absolute; left: 80px; right: 80px; bottom: 60px; display: flex; flex-direction: column; gap: 22px">
+<div style="display: flex; justify-content: flex-end; gap: 16px">
+<button style="display: flex; align-items: center; gap: 12px; height: 60px; padding: 0 24px; border-radius: 12px; border: 0; background: rgba(255,255,255,0.14); color: #E6E7EA; font: 500 23px Inter, sans-serif"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 14h4M14 14h3M7 10h2M12 10h5"/></svg>English SDH</button>
+<button style="display: flex; align-items: center; gap: 12px; height: 60px; padding: 0 24px; border-radius: 12px; border: 0; background: rgba(255,255,255,0.14); color: #E6E7EA; font: 500 23px Inter, sans-serif"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10v4h4l5 4V6l-5 4zM17 9a4 4 0 010 6M19.5 6.5a8 8 0 010 11"/></svg>English · Atmos</button>
+<button style="display: flex; align-items: center; gap: 12px; height: 60px; padding: 0 24px; border-radius: 12px; border: 0; background: rgba(255,255,255,0.14); color: #E6E7EA; font: 500 23px Inter, sans-serif"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 19V11M12 19V5M19 19v-6"/></svg>Stats</button>
+</div>
+<div style="display: flex; align-items: center; gap: 24px">
+<span style="font-size: 29px; font-weight: 500; font-variant-numeric: tabular-nums">27:14</span>
+<div role="slider" aria-label="Playback position" aria-valuenow="53" aria-valuemin="0" aria-valuemax="100" tabindex="0" style="flex-grow: 1; height: 10px; border-radius: 5px; background: rgba(255,255,255,0.28); position: relative">
+<div style="width: 53%; height: 100%; border-radius: 5px; background: #E8B04A"></div>
+<div style="position: absolute; left: 53%; top: 50%; width: 30px; height: 30px; margin: -15px 0 0 -15px; border-radius: 50%; background: #FFFFFF; box-shadow: 0 0 0 6px rgba(255,255,255,0.3), 0 6px 16px rgba(0,0,0,0.6)"></div>
+</div>
+<span style="font-size: 29px; font-weight: 500; font-variant-numeric: tabular-nums; color: #C4C7CF">−24:02</span>
+</div>
+<nav aria-label="Player panels" style="display: flex; gap: 12px">
+<button style="height: 56px; padding: 0 26px; border-radius: 999px; border: 0; background: none; color: #C4C7CF; font: 500 26px Inter, sans-serif">Info</button>
+<button style="height: 56px; padding: 0 26px; border-radius: 999px; border: 0; background: none; color: #C4C7CF; font: 500 26px Inter, sans-serif">Episodes</button>
+<button style="height: 56px; padding: 0 26px; border-radius: 999px; border: 0; background: none; color: #C4C7CF; font: 500 26px Inter, sans-serif">Chapters</button>
+<button style="height: 56px; padding: 0 26px; border-radius: 999px; border: 0; background: none; color: #C4C7CF; font: 500 26px Inter, sans-serif">Media info</button>
+</nav>
+</div>
+</div>
+</body>
+</html>

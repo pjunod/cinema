@@ -98,8 +98,9 @@ class FormalWorkflowContracts(unittest.TestCase):
                 labels = {value.strip() for value in selector.group(1).split(",")}
                 self.assertTrue({"self-hosted", "Linux", "X64", "lab", "general"}.issubset(labels))
                 self.assertIn("high-cpu", labels)
-                _, history = step_block(preflight, "Audit corrective-history evidence")
-                self.assertIn("run: make history-check", history)
+                if not path.endswith("main-fast-lane.yml"):
+                    _, history = step_block(preflight, "Audit corrective-history evidence")
+                    self.assertIn("run: make history-check", history)
                 _, smoke = step_block(preflight, "Complete the bounded formal smoke configuration")
                 self.assertRegex(smoke, r"(?m)^\s*run: python3 scripts/check-formal smoke --package durable-jobs --cache-dir target/formal-toolchain$")
         # Placement buys capacity; the model's required completion bound stays
