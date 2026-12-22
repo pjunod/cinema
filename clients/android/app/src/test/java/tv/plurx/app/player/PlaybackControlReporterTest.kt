@@ -2048,7 +2048,7 @@ class DisplayAwareAutoEvidenceTest {
         val source = controllerSource()
         val begin = source.substringAfter("private fun beginAutoBoundaryPreparation(")
             .substringBefore("/** Put Auto back where the boundary found it")
-        val prepare = begin.indexOf("onPrepareAction(step.action)")
+        val prepare = begin.indexOf("onPrepareAction(step.action, step.requestSentAtMs)")
         val check = begin.indexOf("autoBoundaryOfferBuiltNothing(autoBoundaryAttempt === boundary")
         assertTrue(prepare in 0 until check, "the build is checked after the offer was handed over")
         assertTrue(begin.substring(check).contains("withdrawAutoBoundary(boundary)"))
