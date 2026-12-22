@@ -31,15 +31,15 @@ file identity.
 
 **Provisional head (2026-12-21, A-B8F72EB2).** On the fleet a first audio cue
 took 13.2 s, about 12 s of it model work, and preparation already spent a
-recognizer pass at the playhead only to detect the language. That pass now also
+recognizer pass only to detect the language. That pass now also
 captions about 17 s around the playhead, replacing the planned transient live
 session, whose savings were under 1.5 s. The head keeps §3.3: it is never a
 segment, coverage or part of a saved track. It is readable only after
 preparation's fenced binding is accepted, and only from the preparing node's
 memory. A published range replaces the head cues it overlaps, so their wording
-may change once. If the pass cannot settle both language and captions,
-detection continues as before. It logs the first-cue line with
-`provisional=true`; the first published range logs its own.
+may change once. If the pass settles no language or captions,
+detection continues as before. Its first-cue line has `provisional=true`; the
+first published range logs its own.
 
 Companion to [offline generation](SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md):
 that effort installs a model and publishes complete same-language captions.
