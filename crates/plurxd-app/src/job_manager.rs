@@ -8599,6 +8599,7 @@ impl JobManager {
         let mut attempted = 0_usize;
         let mut enqueued = 0_usize;
         let mut last_examined = None;
+        let mut looked = false;
 
         for (examined, (file_id, _, fresh)) in paths.into_iter().enumerate() {
             if permit_lost.is_cancelled()
@@ -8611,6 +8612,7 @@ impl JobManager {
             if !transcode.pretranscode_worker_idle() {
                 break;
             }
+            looked = true;
             let outcome = self.discover_file_index_work(file_id, &transcode).await;
             if matches!(outcome, FileIndexDiscovery::QueueFull) {
                 // Nothing more can be queued this pass. The file stays where
@@ -8646,6 +8648,10 @@ impl JobManager {
             {
                 tracing::warn!(%error, key = cursor_key, "recording cluster index cursor failed");
             }
+        }
+        // Any file looked at uses the interval, fresh or backlog: a pass of
+        // fresh files alone moves no cursor but must not stay due every tick.
+        if looked {
             self.stamp_local(keys::JOB_LAST_VOD_INDEX).await;
         }
 
