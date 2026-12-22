@@ -2168,7 +2168,7 @@ assert.equal(context.ACT_TIMER, null);
         for path in (".forgejo/workflows/effort-ci.yml", ".forgejo/workflows/main-fast-lane.yml"):
             sized = workflow_job_blocks(path)["rust_compile"]
             self.assertNotIn("CARGO_BUILD_JOBS:", sized)
-            self.assertIn('run: python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"', sized)
+            self.assertIn('run: python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV"', sized)
         self.assertIn("run: make effort-rust-check", fast_rust)
         self.assertNotIn("cargo test", fast_rust)
         fast_finalize = fast_rust.split(
@@ -3012,6 +3012,7 @@ assert.equal(context.ACT_TIMER, null);
                 "Size Cargo parallelism from the container's limits",
                 "Restore the effort Rust cache",
                 "Compile every Rust target without executing tests",
+                "Report the build's memory use",
                 "Enforce persistent Cargo bounds",
                 "Restore persistent runner workspace ownership",
             ],
@@ -3037,6 +3038,7 @@ assert.equal(context.ACT_TIMER, null);
                 "Install the pinned FFmpeg",
                 "Restore the main fast Rust cache",
                 "Run the Rust gate",
+                "Report the build's memory use",
                 "Enforce persistent Cargo bounds",
                 "Restore persistent runner workspace ownership",
             ],

@@ -7,6 +7,7 @@ the UI design reference (§3.1) · **Merges:** Fable's proposal (`78179bc`) and 
 (`ba92eb2`) · **Agreed in:** effort rooms `R-837FFB16` (13 of 13 decision
 points) and `R-89D7CE84` (revision 4) · **Held to:** `docs/clients/UI-DESIGN-REFERENCE.md`
 and the Marquee design contract, both of 2026-12-06 · **Written:** 2026-12-12
+· **Amended by:** [finding](PLAYBACK-INFO-FINDING-AMENDMENT.md)
 · **Scope:** the design; the build order and file ownership are in the
 implementation plan
 

@@ -429,7 +429,8 @@ jobs:
           path: release-source/release-bin
           if-no-files-found: error
           compression-level: 0
-          retention-days: 1
+          # Forgejo keeps an artifact one day less than it is asked to.
+          retention-days: 2
       - name: Bind release packaging to the selected runtime digest
         env:
           RUNTIME_REF: ${{ steps.runtime.outputs.ref }}
@@ -519,7 +520,10 @@ jobs:
           name: release-image-digest-${{ matrix.arch }}
           path: digests
           if-no-files-found: error
-          retention-days: 1
+          # The alias job reads both digests after the slower platform finishes.
+          # Forgejo keeps an artifact one day less than it is asked to, so one
+          # day expired the faster platform's digest as it was uploaded.
+          retention-days: 14
 
   reuse:
     name: verify existing release (${{ matrix.arch }})
@@ -775,7 +779,12 @@ jobs:
               [[ "$arch_revision" =~ ^[0-9a-f]{40}$ ]]
               test "$arch_source" = "$SOURCE_URL"
               test "$(docker run --rm --platform "linux/$arch" "$image_ref" --version)" = "plurxd $arch_value (v$arch_value)"
-              scripts/container-smoke "$image_ref" >&2
+              # This job runs on X64 and plurxd cannot start under QEMU. Both
+              # platforms were smoked natively before their version index was
+              # created, and the alias must equal that index below.
+              if [ "$arch" = amd64 ]; then
+                scripts/container-smoke "$image_ref" >&2
+              fi
               if [ -z "$value" ]; then
                 value="$arch_value"
                 revision="$arch_revision"

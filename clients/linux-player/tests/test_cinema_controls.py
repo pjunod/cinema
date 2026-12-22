@@ -447,7 +447,7 @@ class CinemaControls(LauncherCase):
         return [c[2] for c in self.mpv.commands() if c[:2] == ['set_property', 'user-data/cinema']]
 
     def saved_choices(self):
-        key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 0, ["panel"], "speakers")
+        key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 0, ["panel"], "speakers", "tv")
         return TitleChoices(Path(self.config), key)
 
     def saved_quality(self):
@@ -510,6 +510,313 @@ class CinemaControls(LauncherCase):
         self.assertEqual(self.playback_commands("set_property", "video-zoom")[-1][2], 0)
         self.assertTrue(self.chrome()[-1]["output"][0]["selected"])
 
+    def chain_choices(self, chain):
+        key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 0, ["panel"], "speakers", chain)
+        return TitleChoices(Path(self.config), key)
+
+    def test_title_receiver_on_the_same_port_and_sink_has_its_own_choices(self):
+        self.advertise_quality()
+        self.server.redeem_body.update(audio=1, subtitle=2)
+        self.saved_choices().save(zoom=0.2)
+        self.chain_choices("avr").save(quality="1080", zoom=0.5)
+        self.clock.at(3, lambda: self.mpv.props(time_pos=20))
+        self.clock.at(4, lambda: setattr(self, "chain", "avr"))
+        # Before the change settles, a pick must not be saved for the TV.
+        self.intent_at(4.5, "cinema-title", "zoom:+")
+        self.clock.at(16, lambda: setattr(self, "chain", "tv"))
+        self.close_at(30)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertTrue(any("Output changed" in (c["error"] or "") for c in self.chrome()))
+        creates = [r["body"] for r in self.server.calls("POST", pattern=r"/hls/sessions$")]
+        self.assertEqual([c.get("height") for c in creates], [None, 1080, None])
+        self.assertEqual({c.get("audio") for c in creates}, {creates[0].get("audio")})
+        self.assertEqual(creates[1]["start"], 80.0, "60 s origin + 20 s into the session")
+        zooms = [c[2] for c in self.playback_commands("set_property", "video-zoom")]
+        self.assertEqual([z for i, z in enumerate(zooms) if i == 0 or z != zooms[i - 1]], [0.2, 0.5, 0.2])
+        self.assertEqual(self.saved_choices().values, {"zoom": 0.2})
+        self.assertEqual(self.chain_choices("avr").values, {"quality": "1080", "zoom": 0.5})
+
+    def test_title_brief_loss_of_display_identity_changes_nothing(self):
+        self.advertise_quality()
+        self.saved_choices().save(quality="1080", zoom=0.2)
+        self.clock.at(8, lambda: setattr(self, "chain", None))
+        self.clock.at(10, lambda: setattr(self, "chain", "tv"))
+        self.close_at(20)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(len(self.server.calls("POST", pattern=r"/hls/sessions$")), 2)
+        self.assertTrue(self.chrome()[-1]["remember"])
+
+    def test_title_unidentified_equipment_is_not_remembered(self):
+        self.advertise_quality()
+        self.chain = None
+        self.intent_at(4, "cinema-title", "zoom:+")
+        self.close_at(9)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertFalse(self.chrome()[-1]["remember"])
+        self.assertFalse((Path(self.config) / "titles").exists())
+
+    def heights(self):
+        return [r["body"].get("height") for r in self.server.calls("POST", pattern=r"/hls/sessions$")]
+
+    def zooms(self):
+        values = [c[2] for c in self.playback_commands("set_property", "video-zoom")]
+        return [z for i, z in enumerate(values) if i == 0 or z != values[i - 1]]
+
+    def test_title_new_sink_never_borrows_the_old_equipments_choices(self):
+        self.advertise_quality()
+        self.saved_choices().save(zoom=0.2)
+        for chain, choices in (("tv", {"zoom": 0.7}), ("avr", {"quality": "1080", "zoom": 0.5})):
+            key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 0, ["panel"], "receiver", chain)
+            TitleChoices(Path(self.config), key).save(**choices)
+
+        def switch():
+            self.routes.current, self.chain = Route("receiver"), None
+        self.clock.at(4, switch)
+        self.clock.at(6, lambda: setattr(self, "chain", "avr"))
+        self.close_at(18)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.zooms(), [0.2, 0.5])
+        self.assertEqual(self.heights(), [None, 1080])
+
+    def test_title_superseded_route_still_restores_the_receivers_quality(self):
+        self.advertise_quality()
+        self.chain_choices("avr").save(quality="1080")
+
+        def switch():
+            self.routes.current, self.chain = Route("speakers", 8), "avr"
+        self.clock.at(4, switch)
+        request, moved = Http.request, []
+
+        def move_again(client, method, path, body=None, **kwargs):
+            if "/decision" in path and self.clock() > 4 and not moved:
+                moved.append(self.clock())
+                self.routes.current = Route("speakers", 6)
+            return request(client, method, path, body, **kwargs)
+        self.close_at(18)
+        with (mock.patch.object(Http, "request", move_again),
+              mock.patch("plurx_player.launcher.scoped_cinema", return_value=True)):
+            self.assertEqual(self.run_launcher(), 0)
+        self.assertTrue(moved)
+        self.assertEqual(self.heights(), [None, 1080])
+
+    def test_title_late_identity_restores_saved_tracks_unless_picked(self):
+        for pick, audio in ((None, 0), ("audio:7", 1)):
+            with self.subTest(pick=pick):
+                self.tearDown()
+                self.setUp()
+                self.advertise_quality()
+                self.server.redeem_body.update(audio=None, subtitle=None)
+                self.server.decision["audio"][1]["language"] = "pt-BR"
+                first = self.server.decision["audio"][0]
+                self.saved_choices().save(quality="1080", audio=track_ref(first))
+                self.chain = None
+                self.clock.at(5, lambda: setattr(self, "chain", "tv"))
+                if pick:
+                    self.mpv.props(track_list=[{"type": "audio", "id": 7, "selected": False}])
+                    with mock.patch("plurx_player.title_controls.source_index", return_value=1):
+                        self.intent_at(3, "cinema-title", pick)
+                        self.close_at(16)
+                        self.assertEqual(self.run_launcher(), 0)
+                else:
+                    self.close_at(16)
+                    self.assertEqual(self.run_launcher(), 0)
+                create = self.server.calls("POST", pattern=r"/hls/sessions$")[-1]["body"]
+                self.assertEqual((create["height"], create["audio"]), (1080, audio))
+
+    def test_title_equipment_off_for_a_while_keeps_the_stream(self):
+        self.advertise_quality()
+        self.saved_choices().save(quality="1080", zoom=0.2)
+
+        def off():
+            self.chain = None
+            self.mpv.props(display_names=[])
+        self.clock.at(6, off)
+        # Unidentified by now: a pick works, but only for the session.
+        self.intent_at(12, "cinema-title", "zoom:+")
+
+        def on():
+            self.chain = "tv"
+            self.mpv.props(display_names=["panel"])
+        self.clock.at(15, on)
+        self.close_at(24)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.heights(), [None, 1080])
+        self.assertTrue(any(not c["remember"] for c in self.chrome()))
+        self.assertTrue(self.chrome()[-1]["remember"])
+        self.assertEqual(self.zooms(), [0.2, 0.3, 0.2])
+        self.assertEqual(self.saved_choices().values, {"quality": "1080", "zoom": 0.2})
+
+    def test_title_window_moved_by_a_short_hotplug_does_not_reopen(self):
+        self.advertise_quality()
+        self.saved_choices().save(quality="1080")
+        for when, display in ((6, "laptop"), (8.8, "panel")):
+            self.clock.at(when, lambda display=display: self.mpv.props(display_names=[display]))
+            self.clock.at(when, lambda: self.mpv.emit({"event": "property-change", "name": "display-names"}))
+        self.close_at(16)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.heights(), [None, 1080])
+
+    def test_title_refused_picks_do_not_postpone_the_new_equipment(self):
+        self.advertise_quality()
+        self.chain_choices("avr").save(zoom=0.5)
+        self.clock.at(4, lambda: setattr(self, "chain", "avr"))
+        # Each refused pick asks for a refresh, also after the change is due.
+        for when in range(5, 14):
+            self.intent_at(when, "cinema-title", "sub_delay:+")
+        adopted = []
+        self.clock.at(10, lambda: adopted.extend(self.zooms()))
+        self.close_at(17)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertIn(0.5, adopted)
+
+    def test_title_edition_resume_is_not_saved_for_other_equipment(self):
+        self.advertise_quality()
+        self.server.decision.update(method="direct_play", delivery={
+            "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
+        self.mpv.props(edition_list=[{}, {}], edition="auto", current_edition=0)
+        self.saved_choices().save(resume=31_000)
+        self.clock.at(9, lambda: setattr(self, "chain", "avr"))
+        self.close_at(11)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.saved_choices().values, {"resume": 31_000})
+
+    def receiver_choices(self, **choices):
+        key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 0, ["panel"], "receiver", "avr")
+        TitleChoices(Path(self.config), key).save(**choices)
+
+    def with_route_claims(self):
+        with mock.patch("plurx_player.launcher.scoped_cinema", return_value=True):
+            self.assertEqual(self.run_launcher(), 0)
+
+    def test_title_receiver_with_new_formats_reopens_once_when_identified(self):
+        self.advertise_quality()
+        self.receiver_choices(quality="1080")
+
+        def switch():
+            self.routes.current, self.chain = Route("receiver", 8), None
+        self.clock.at(4, switch)
+        self.clock.at(6, lambda: setattr(self, "chain", "avr"))
+        self.close_at(18)
+        self.with_route_claims()
+        self.assertEqual(self.heights(), [None, 1080])
+
+    def test_title_route_claim_does_not_wait_forever_for_equipment(self):
+        self.advertise_quality()
+        self.clock.at(4, lambda: setattr(self.routes, "current", Route("receiver", 8)))
+        for when in range(4, 30):
+            self.clock.at(when, lambda when=when: setattr(self, "chain", f"flapping {when}"))
+        seen = []
+        self.clock.at(16, lambda: seen.extend(self.heights()))
+        self.close_at(31)
+        self.with_route_claims()
+        self.assertEqual(len(seen), 2)
+
+    def test_title_route_superseded_while_loading_keeps_the_restored_quality(self):
+        self.advertise_quality()
+        self.chain_choices("avr").save(quality="1080")
+
+        def switch():
+            self.routes.current, self.chain = Route("speakers", 8), "avr"
+        self.clock.at(4, switch)
+        settle, moved = Playback.settle_quality, []
+
+        def move_again(player, error=None):
+            if player.pending_quality["route_key"] and not moved:
+                moved.append(True)
+                self.routes.current = Route("speakers", 6)
+            return settle(player, error)
+        self.close_at(24)
+        with mock.patch.object(Playback, "settle_quality", move_again):
+            self.with_route_claims()
+        self.assertTrue(moved)
+        self.assertEqual(self.heights()[-1], 1080)
+        self.assertEqual(self.chrome()[-1]["quality"]["selected"], "1080")
+
+    def test_title_superseded_route_keeps_session_choices_on_unidentified_output(self):
+        self.advertise_quality()
+        self.saved_choices().save(quality="1080", zoom=0.2)
+        self.clock.at(6, lambda: setattr(self, "chain", None))
+        self.clock.at(12, lambda: setattr(self.routes, "current", Route("speakers", 8)))
+        request, moved = Http.request, []
+
+        def move_again(client, method, path, body=None, **kwargs):
+            if "/decision" in path and self.clock() > 12 and not moved:
+                moved.append(True)
+                self.routes.current = Route("speakers", 6)
+            return request(client, method, path, body, **kwargs)
+        self.close_at(26)
+        with mock.patch.object(Http, "request", move_again):
+            self.with_route_claims()
+        self.assertTrue(moved)
+        self.assertEqual(set(self.heights()[1:]), {1080})
+        self.assertEqual(self.zooms(), [0.2])
+
+    def test_title_short_hotplug_moving_sound_and_picture_does_not_reopen(self):
+        self.advertise_quality()
+        self.saved_choices().save(quality="1080")
+
+        def move(sink, display, chain):
+            self.routes.current, self.chain = sink, chain
+            self.mpv.props(display_names=[display])
+            self.mpv.emit({"event": "property-change", "name": "display-names"})
+        self.clock.at(8, lambda: move(Route("builtin", 2), "laptop", "panel"))
+        self.clock.at(10, lambda: move(Route("speakers"), "panel", "tv"))
+        self.close_at(20)
+        self.with_route_claims()
+        self.assertEqual(self.heights(), [None, 1080])
+
+    def test_title_identity_long_after_the_start_keeps_the_playing_tracks(self):
+        self.advertise_quality()
+        self.server.redeem_body.update(audio=None, subtitle=None)
+        self.server.decision["audio"][1]["language"] = "pt-BR"
+        self.saved_choices().save(zoom=0.2, audio=track_ref(self.server.decision["audio"][0]))
+        self.chain = None
+        self.clock.at(20, lambda: setattr(self, "chain", "tv"))
+        self.close_at(30)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.heights(), [None])
+        self.assertEqual(self.zooms()[-1], 0.2)
+
+    def test_title_superseded_late_track_restore_is_retried_past_the_limit(self):
+        self.advertise_quality()
+        self.server.redeem_body.update(audio=None, subtitle=None)
+        self.server.decision["audio"][1]["language"] = "pt-BR"
+        self.saved_choices().save(audio=track_ref(self.server.decision["audio"][0]))
+        self.chain = None
+
+        def identify():
+            self.routes.current, self.chain = Route("speakers", 8), "tv"
+        self.clock.at(10.6, identify)
+        request, moved = Http.request, []
+
+        def move_again(client, method, path, body=None, **kwargs):
+            if "/decision" in path and self.clock() > 11 and not moved:
+                moved.append(True)
+                self.clock.sleep(3)
+                self.routes.current = Route("speakers", 6)
+            return request(client, method, path, body, **kwargs)
+        self.close_at(28)
+        with mock.patch.object(Http, "request", move_again):
+            self.with_route_claims()
+        self.assertTrue(moved)
+        create = self.server.calls("POST", pattern=r"/hls/sessions$")[-1]
+        self.assertGreater(create["at"], 15)
+        self.assertEqual(create["body"]["audio"], 0)
+
+    def test_title_session_choices_survive_a_gap_in_the_active_edition(self):
+        self.advertise_quality()
+        self.server.decision.update(method="direct_play", delivery={
+            "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
+        self.mpv.props(edition_list=[{}, {}], edition="auto", current_edition=0)
+        self.chain = None
+        self.intent_at(4, "cinema-title", "zoom:+")
+        for when, edition in ((6, None), (8, 0)):
+            self.clock.at(when, lambda edition=edition: self.mpv.props(current_edition=edition))
+            self.clock.at(when, lambda: self.mpv.emit({"event": "property-change", "name": "current-edition"}))
+        self.close_at(12)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.zooms()[-1], 0.1)
+
     def test_title_unavailable_quality_can_be_forgotten_without_a_restart(self):
         self.advertise_quality()
         self.saved_choices().save(quality="720")
@@ -528,7 +835,7 @@ class CinemaControls(LauncherCase):
                        track_list=[{"type": "audio", "id": 3}, {"type": "audio", "id": 7}])
         self.mpv.props(edition="auto", current_edition=0, duration=148.0)
         self.clock.at(5, lambda: self.mpv.props(current_edition=1))
-        key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 1, ["panel"], "speakers")
+        key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 1, ["panel"], "speakers", "tv")
         TitleChoices(Path(self.config), key).save(resume=147_000, zoom=0.3)
         self.intent_at(4, "cinema-title", "edition:1")
         # A previous seek may finish before the new cut loads.
@@ -586,7 +893,7 @@ class CinemaControls(LauncherCase):
 
     def test_title_saved_quality_joins_settled_route_replacement(self):
         self.advertise_quality()
-        key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 0, ["panel"], "receiver")
+        key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 0, ["panel"], "receiver", "tv")
         TitleChoices(Path(self.config), key).save(quality="1080")
         self.clock.at(4, lambda: setattr(self.routes, "current", Route("receiver", 8)))
         self.close_at(14)
