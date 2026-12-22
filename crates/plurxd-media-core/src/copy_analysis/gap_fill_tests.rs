@@ -295,6 +295,7 @@ fn set_for(
         rows.source_origin,
         rows.canonical_title_start,
         &rows.promotion,
+        rows.retains_parameter_sets,
     )
     .expect("an empty set of this source")
 }
@@ -696,6 +697,7 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
         inspection: whole.inspection.clone(),
         row_inspections: whole.row_inspections.clone(),
         promotion: whole.promotion.clone(),
+        retains_parameter_sets: whole.retains_parameter_sets,
     };
     assert!(matches!(
         set.observe_analysis(&phase, &contradiction),

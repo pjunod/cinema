@@ -109,9 +109,17 @@ fn set_of(init: &Arc<Init>, rows: &[IndexRow], eof: bool) -> CopyObservationSet 
         time_base_den: timescale,
     };
     let promotion = PromotionInputs::default();
-    let mut set =
-        CopyObservationSet::empty(NAMESPACE, &source(), init, timescale, origin, 0, &promotion)
-            .expect("an empty set of this source");
+    let mut set = CopyObservationSet::empty(
+        NAMESPACE,
+        &source(),
+        init,
+        timescale,
+        origin,
+        0,
+        &promotion,
+        false,
+    )
+    .expect("an empty set of this source");
     let row_inspections = inspections(rows);
     let inspection = plurx_core::hevc_configuration::RangeInspection {
         packets: 2 * rows.len() as u64,

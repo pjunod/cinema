@@ -1788,7 +1788,7 @@ fn a_live_copy_transcoding_truehd_inspects_its_hevc_from_the_tap() {
         );
 
         let mut tap =
-            crate::hevc_configuration::RangeTap::for_copy(video.promotes_parameter_sets());
+            crate::hevc_configuration::RangeTap::for_copy(video.promotes_parameter_sets(), false);
         let mut inspected = Vec::new();
         for chunk in std::fs::read(out("tap.mp4"))
             .expect("tap")

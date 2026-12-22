@@ -330,21 +330,15 @@ async fn a_title_shorter_than_the_window_starts_once_complete() {
     assert!(window.produced_ms < 48_000);
 }
 
-/// A Family Affair (shared-library file 7018, 2026-11-28, HDR10 copy for Chrome): its
-/// census recorded `Varying` (6 of 7 keyframes differ) and the copy's own
-/// HEVC inspection then refused the start as `hevc_configuration_unsupported`,
-/// now from its source tap.
-/// The fixture is two HEVC encodes with different parameter sets joined
-/// into one title, copied with the retained-parameter-set recipe a
-/// `Varying` census selects.
-#[tokio::test]
-async fn a_title_whose_parameter_sets_change_is_refused_hevc_configuration_unsupported() {
+/// Two 12 s HEVC encodes joined into one title, and the copy recipe a
+/// `Varying` census selects for it: its in-band parameter sets are kept.
+fn varying_title(first: &str, second: &str) -> (tempfile::TempDir, MediaFile, CopyVideoOptions) {
     plurx_core::testfixtures::require_ffmpeg();
     let fixture = crate::test_tempdir().expect("fixture directory");
     let common = "keyint=48:min-keyint=48:open-gop=0:scenecut=0:repeat-headers=1:log-level=none:pools=1:frame-threads=1";
     for (name, params) in [
-        ("a.mkv", format!("{common}:bframes=0:ref=1")),
-        ("b.mkv", format!("{common}:bframes=3:ref=4")),
+        ("a.mkv", format!("{common}:{first}")),
+        ("b.mkv", format!("{common}:{second}")),
     ] {
         encode(
             &fixture.path().join(name),
@@ -390,9 +384,113 @@ async fn a_title_whose_parameter_sets_change_is_refused_hevc_configuration_unsup
         video.retains_hevc_parameter_sets(),
         "a Varying census keeps the in-band parameter sets"
     );
+    (fixture, file, video)
+}
+
+/// The film A Family Affair (shared-library file 7018): its PPS changes under
+/// one id at chunk boundaries and every keyframe carries its own. Its census
+/// recorded `Varying` and chose a copy that keeps those sets, which decodes;
+/// the copy's own inspection refused the change all the same, as
+/// `hevc_configuration_unsupported`, for every client (2026-12-21).
+#[tokio::test]
+async fn a_title_that_redefines_its_pps_starts_when_its_copy_keeps_the_sets() {
+    let (_fixture, file, video) = varying_title(
+        "bframes=0:ref=1:cbqpoffs=-6:crqpoffs=-6",
+        "bframes=0:ref=1:cbqpoffs=-1:crqpoffs=-2",
+    );
+    // The change is 12 s in; the hls.js window needs 16 s.
+    let window = rehearse(&file, video, 0.0, 16_000, None)
+        .await
+        .expect("a kept redefinition starts");
+    assert!(window.produced_ms >= 16_000);
+    // A seek past the change starts on the second definition.
+    rehearse(&file, video, 14.0, 4_000, None)
+        .await
+        .expect("a seek past the redefinition starts");
+    // The recipe that deletes the sets would decode the rest against the
+    // first definition: still refused.
+    let refused = rehearse(
+        &file,
+        CopyVideoOptions::from_probe(&file, None, false, false),
+        0.0,
+        16_000,
+        None,
+    )
+    .await
+    .expect_err("a deleted redefinition refuses the start");
+    assert_eq!(refused, "hevc_configuration_unsupported");
+}
+
+/// A new SPS is a different stream from the one the init promised, whatever
+/// the copy keeps.
+#[tokio::test]
+async fn a_title_whose_sps_changes_is_refused_hevc_configuration_unsupported() {
+    let (_fixture, file, video) = varying_title("bframes=0:ref=1", "bframes=3:ref=4");
     // The change is 12 s in; the hls.js window needs 16 s.
     let refused = rehearse(&file, video, 0.0, 16_000, None)
         .await
         .expect_err("a configuration change refuses the start");
     assert_eq!(refused, "hevc_configuration_unsupported");
+}
+
+/// A film whose first picture comes after `seconds` of uncompressed audio, at
+/// about 6 MB a second: every byte before it has to be read, whichever ffmpeg
+/// opens the file.
+fn late_picture(fixture: &Path, seconds: f64) -> MediaFile {
+    let path = fixture.join("late.mkv");
+    let mut command = std::process::Command::new(plurx_core::testfixtures::ffmpeg());
+    command
+        .args(["-nostdin", "-v", "error", "-y", "-itsoffset"])
+        .arg(seconds.to_string())
+        .args(["-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=2"])
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!("anullsrc=r=192000:cl=7.1:d={seconds}"))
+        .args(["-map", "0:v", "-map", "1:a", "-c:v", "libx264"])
+        .args(["-preset", "ultrafast", "-g", "24", "-c:a", "pcm_s32le"])
+        .args(["-f", "matroska"])
+        .arg(&path);
+    plurx_core::testfixtures::run(&mut command);
+    media_file(path, "h264", "Constrained Baseline", 8_500)
+}
+
+async fn head_census(file: &MediaFile) -> Result<(), String> {
+    let bytes = std::fs::read(&file.path).expect("bounded fixture bytes");
+    let cache = crate::test_tempdir().expect("runtime cache");
+    let object_version = crate::fragment_index_cluster::inspect_source(file)
+        .await
+        .expect("fixture object version");
+    let (input, _held) = SourceInput::qualification_fixture(&bytes).await;
+    run_source_census(
+        input,
+        object_version,
+        file,
+        CopyVideoOptions::new(false, false),
+        CopyGenerationOwner::Rehearsal,
+        Arc::new(ProducerSlot::new()),
+        cache.path(),
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// A census that spends its read ceiling used to say
+/// `copy_head_missing_fragment`: ffmpeg takes the refused read for the end of
+/// the file and exits 0 with no packet, so the start blamed the file. The film
+/// A Family Affair answered that on 11 of 20 starts (2026-12-21).
+#[tokio::test]
+async fn a_spent_head_ceiling_is_named_and_a_late_picture_fits_it() {
+    plurx_core::testfixtures::require_ffmpeg();
+    let fixture = crate::test_tempdir().expect("fixture directory");
+    // 21 MB to the first picture: past the former 16 MiB, inside today's 32.
+    let near = late_picture(fixture.path(), 3.5);
+    assert!(near.size > 20 << 20, "{} bytes", near.size);
+    head_census(&near).await.expect("a late picture is found");
+    let far = late_picture(fixture.path(), 6.5);
+    assert!(far.size > 36 << 20, "{} bytes", far.size);
+    assert_eq!(
+        head_census(&far).await.expect_err("past the ceiling"),
+        "copy_head_read_limit"
+    );
 }

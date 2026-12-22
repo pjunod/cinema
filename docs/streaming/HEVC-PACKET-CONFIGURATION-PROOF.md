@@ -126,6 +126,24 @@ gone. The pass stays bound by reading the source.
 | A non-promoting copy's `hvcC` lacks a VPS, SPS or PPS at the first packet | `source extradata lacks a complete decoder configuration` | configuration |
 | A packet has no slice; a NAL overruns its sample; a header or id fails to parse or is out of range; a reserved picture type (10–15, 22–31) appears; a bound is exceeded | specific text | inspection |
 
+**A live copy that keeps its sets** (`CopyVideoOptions::retains_hevc_parameter_sets`,
+the recipe a `varying` census selects) reads the same tap under one looser
+rule, `Scan::for_range_copy`. Its PPS may be redefined under the same id and
+SPS, before the first slice of a packet, because every definition ships with
+the pictures that use it. Once the PPS has two definitions, every random
+access packet must carry its own; a seek to one that does not would decode
+with whichever definition came last. Everything else in the table still
+refuses, a changed VPS or SPS included: they describe the stream the init
+promised. A range of a film that promotes its sets cannot see the record, so
+there every random access packet must carry its PPS from the start. The
+range's digest then covers the VPS, the SPS and the PPS's ids under its own
+domain, `plurx.hevc-configuration.retained.v1`, so ranges agree wherever they
+start and never pass for a range of constant sets. An index sealed from such
+rows records the refusal the index pass would (`Proof::of_changing_sets`). A
+retaining copy asks for no permit, and no other copy may take one from it.
+Before 2026-12-21 the live copy applied the table unchanged and refused the
+film A Family Affair for every client, though its recipe kept every set.
+
 **Comparison.** "Differs" compares the NAL unit's bytes with trailing zero
 bytes removed. This is stricter than the trace's field-by-field comparison,
 with one exception. The trace refused a set that CBS could not decode to its

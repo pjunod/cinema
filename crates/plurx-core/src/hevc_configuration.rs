@@ -182,6 +182,18 @@ fn is_zero(value: &u32) -> bool {
 }
 
 impl Proof {
+    /// This proof for a copy that keeps its in-band sets: complete, and
+    /// refused, because it was selected for a film whose sets change. The
+    /// index pass writes the same for such a film. Nothing asks a retaining
+    /// copy for a permit, and no other copy may take one from its rows.
+    pub fn of_changing_sets(self) -> Self {
+        Self {
+            refusal: Some(PARAMETER_SETS_CHANGE.to_owned()),
+            parser: PARSER,
+            ..self
+        }
+    }
+
     /// Requested heap capacity retained by this attestation, excluding its
     /// inline value.
     pub fn requested_heap_bytes(&self) -> Option<usize> {

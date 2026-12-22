@@ -17,14 +17,14 @@ pub struct RangeTap {
 }
 
 impl RangeTap {
-    /// `promotes_parameter_sets` as for [`Scan::for_copy`].
-    pub fn for_copy(promotes_parameter_sets: bool) -> Self {
+    /// Both as for [`Scan::for_range_copy`].
+    pub fn for_copy(promotes_parameter_sets: bool, retains_parameter_sets: bool) -> Self {
         let mut units = FragmentReader::new();
         units.reject_reinitialization();
         Self {
             units,
             track: None,
-            scan: Scan::for_copy(promotes_parameter_sets),
+            scan: Scan::for_range_copy(promotes_parameter_sets, retains_parameter_sets),
         }
     }
 
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn a_tap_read_in_any_chunking_emits_every_packet_in_order() {
         for chunk in [1, 7, 4096, REPEATED.len()] {
-            let mut tap = RangeTap::for_copy(false);
+            let mut tap = RangeTap::for_copy(false, false);
             let emitted = read(&mut tap, REPEATED, chunk).expect("tap reads");
             assert_eq!(emitted.len(), 24, "chunk {chunk}");
             assert!(emitted
@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn a_changed_sps_ends_the_range_as_a_configuration_refusal() {
-        let mut tap = RangeTap::for_copy(false);
+        let mut tap = RangeTap::for_copy(false, false);
         let emitted = read(&mut tap, SPS_CHANGE, 4096).expect("tap reads");
         assert!(!emitted.is_empty());
         assert!(tap.refused_configuration());
@@ -154,7 +154,7 @@ mod tests {
 
     #[test]
     fn a_short_or_oversized_tap_is_no_evidence() {
-        let mut short = RangeTap::for_copy(false);
+        let mut short = RangeTap::for_copy(false, false);
         read(&mut short, &REPEATED[..REPEATED.len() - 9], 4096).expect("prefix reads");
         assert!(!short.refused_configuration());
         assert_eq!(
@@ -163,7 +163,7 @@ mod tests {
         );
         // A box that is not an init: the reader refuses it, or the tap ends
         // with no init read. Either way the range is no evidence.
-        let mut garbage = RangeTap::for_copy(false);
+        let mut garbage = RangeTap::for_copy(false, false);
         let junk = [0, 0, 0, 12, b'm', b'o', b'o', b'f', 0, 0, 0, 0];
         if garbage.feed(&junk, 1 << 20, |_| {}).is_ok() {
             assert_eq!(
@@ -171,7 +171,7 @@ mod tests {
                 Some("the HEVC source tap ended early")
             );
         }
-        let mut large = RangeTap::for_copy(false);
+        let mut large = RangeTap::for_copy(false, false);
         assert!(large.feed(REPEATED, 64, |_| {}).is_err());
     }
 }

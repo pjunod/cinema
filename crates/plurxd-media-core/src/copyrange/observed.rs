@@ -221,7 +221,12 @@ impl ObservedCopyMux {
             pending_clock: VecDeque::new(),
             queued_bytes: 0,
             queued_fragments: 0,
-            tap: inspect_hevc.then(|| RangeTap::for_copy(video.promotes_parameter_sets())),
+            tap: inspect_hevc.then(|| {
+                RangeTap::for_copy(
+                    video.promotes_parameter_sets(),
+                    video.retains_hevc_parameter_sets(),
+                )
+            }),
             faults: SourceFaults::for_live_copy(),
             inspected: VecDeque::new(),
             inspection: None,
@@ -1679,7 +1684,9 @@ mod hold_tests {
 
     fn tapped(mux: &mut ObservedCopyMux) {
         mux.inspect_hevc = true;
-        mux.tap = Some(plurx_core::hevc_configuration::RangeTap::for_copy(false));
+        mux.tap = Some(plurx_core::hevc_configuration::RangeTap::for_copy(
+            false, false,
+        ));
         mux.tap_eof = false;
     }
 

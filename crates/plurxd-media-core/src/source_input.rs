@@ -714,7 +714,6 @@ impl SourceInput {
     }
     /// Finite renderer ranges must not acquire a sequential window beyond
     /// one transport chunk; their exact HTTP Range length remains the bound.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn without_prefetch(self) -> Self {
         self.limit_to_transport_chunk();
         self
@@ -862,6 +861,11 @@ impl SourceInput {
             Some(source.object_version().to_owned())
         })
     }
+    /// How this input's reads ended, for an owner that hands the input itself
+    /// to the child's custody. It keeps neither the source nor the listener.
+    pub(crate) fn read_outcome(&self) -> SourceReadOutcome {
+        SourceReadOutcome(Arc::clone(&self.state))
+    }
     /// Whether any read this input served to its consumer failed.
     pub(crate) fn source_read_failed(&self) -> bool {
         self.state
@@ -992,6 +996,18 @@ impl Drop for SourceInput {
         drop(self.observer_publication.take());
         self.revoke_broker();
         self.close.cancel();
+    }
+}
+
+pub(crate) struct SourceReadOutcome(Arc<InputState>);
+impl SourceReadOutcome {
+    pub(crate) fn failed(&self) -> bool {
+        self.0.read_failed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub(crate) fn ceiling_exhausted(&self) -> bool {
+        self.0
+            .read_ceiling_exhausted
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

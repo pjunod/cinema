@@ -399,6 +399,7 @@ where
         inspection,
         row_inspections,
         promotion: contract.promotion().clone(),
+        retains_parameter_sets: video.retains_hevc_parameter_sets(),
     })
 }
 

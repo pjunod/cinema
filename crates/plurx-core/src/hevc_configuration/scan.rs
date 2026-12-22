@@ -51,6 +51,15 @@ pub struct Scan {
     /// The digest of the one VPS, SPS and PPS, sealed by the first packet
     /// that has all three ([`Scan::inspect_packet`]).
     configuration_sha256: Option<String>,
+    /// The copy keeps its in-band parameter sets ([`Scan::for_range_copy`]).
+    retains: bool,
+    /// The PPS was redefined: by a packet, or against the record.
+    redefined: bool,
+    /// A random access packet carried no PPS of its own.
+    bare_entry: bool,
+    /// What the packet being read has carried so far.
+    packet_pps: bool,
+    packet_slice: bool,
 }
 
 /// The domain of [`Scan`]'s configuration digest: the raw bytes of the VPS,
@@ -58,6 +67,10 @@ pub struct Scan {
 /// retired trace reader's `v1` digest was over FFmpeg's printed fields, so a `v1` and a
 /// `v2` digest of one source never agree.
 const CONFIGURATION_DOMAIN: &[u8] = b"plurx.hevc-configuration.v2\0";
+/// The domain of a retaining copy's digest: the VPS and SPS bytes and the
+/// identity (id and SPS) of its one PPS, whose content may change. Ranges of
+/// one film agree on it wherever they start.
+const RETAINED_DOMAIN: &[u8] = b"plurx.hevc-configuration.retained.v1\0";
 
 impl Scan {
     /// The scan for a copy recipe; `promotes_parameter_sets` is
@@ -67,6 +80,21 @@ impl Scan {
         Self {
             in_band_first: promotes_parameter_sets,
             ..Self::default()
+        }
+    }
+
+    /// The scan for one range of a live copy. `retains_parameter_sets` is
+    /// `CopyVideoOptions::retains_hevc_parameter_sets`: such a copy ships
+    /// every in-band set, so its PPS may be redefined under the same id and
+    /// SPS, as chunk-encoded films do at their shot boundaries. It may not
+    /// where a player could enter the film without the definition: once the
+    /// PPS has two definitions, every random access packet must carry its own,
+    /// or a seek there would decode with whichever came last. The VPS and SPS
+    /// describe the stream the init promised and still may never change.
+    pub fn for_range_copy(promotes_parameter_sets: bool, retains_parameter_sets: bool) -> Self {
+        Self {
+            retains: retains_parameter_sets,
+            ..Self::for_copy(promotes_parameter_sets)
         }
     }
 
@@ -151,6 +179,8 @@ impl Scan {
             return;
         }
         self.packets += 1;
+        self.packet_pps = false;
+        self.packet_slice = false;
         let before = self.slices;
         let mut rest = sample;
         while !rest.is_empty() && self.refusal.is_none() {
@@ -170,6 +200,12 @@ impl Scan {
         }
         if self.refusal.is_none() && self.slices == before {
             self.reject("video packet has no inspected slices");
+        }
+        // A promoting copy's record is the head's first packet, which a seeked
+        // range never reads, so its range cannot tell a redefinition from the
+        // record and always needs the entry's own PPS.
+        if self.retains && self.bare_entry && (self.redefined || self.in_band_first) {
+            self.reject(PARAMETER_SETS_CHANGE);
         }
     }
 
@@ -218,11 +254,19 @@ impl Scan {
             return;
         }
         let kind = usize::from(nal_type - VPS);
+        self.packet_pps |= nal_type == PPS;
+        let mut redefines = None;
         if let Some(previous) = &self.sets[kind] {
-            if previous.bytes != bytes {
-                self.reject(PARAMETER_SETS_CHANGE);
+            if previous.bytes == bytes {
+                return;
             }
-            return;
+            // Within one record (no packet read yet), or after a slice of the
+            // picture it would apply to, a second definition is malformed.
+            if !self.retains || nal_type != PPS || self.packets == 0 || self.packet_slice {
+                self.reject(PARAMETER_SETS_CHANGE);
+                return;
+            }
+            redefines = Some((previous.id, previous.parent));
         }
         let mut bits = Bits::new(bytes.get(2..).unwrap_or_default());
         let ids = match nal_type {
@@ -237,6 +281,13 @@ impl Scan {
             self.reject("malformed parameter set");
             return;
         };
+        if let Some(previous) = redefines {
+            if previous != (id, parent) {
+                self.reject(PARAMETER_SETS_CHANGE);
+                return;
+            }
+            self.redefined = true;
+        }
         self.sets[kind] = Some(ParameterSet {
             bytes: bytes.to_vec(),
             id,
@@ -263,6 +314,10 @@ impl Scan {
         if pps_set.id != pps || pps_set.parent != Some(sps.id) || sps.parent != Some(vps.id) {
             self.reject(UNPROVED_SLICE_CONFIGURATION);
             return;
+        }
+        if !self.packet_slice {
+            self.packet_slice = true;
+            self.bare_entry |= (16..=21).contains(&nal_type) && !self.packet_pps;
         }
         self.slices += 1;
     }
@@ -293,11 +348,21 @@ impl Scan {
         if self.configuration_sha256.is_none() {
             use sha2::{Digest, Sha256};
             let mut digest = Sha256::new();
-            digest.update(CONFIGURATION_DOMAIN);
-            for set in &self.sets {
+            digest.update(if self.retains {
+                RETAINED_DOMAIN
+            } else {
+                CONFIGURATION_DOMAIN
+            });
+            let constant = if self.retains { 2 } else { 3 };
+            for set in &self.sets[..constant] {
                 let bytes = &set.as_ref()?.bytes;
                 digest.update((bytes.len() as u64).to_be_bytes());
                 digest.update(bytes);
+            }
+            if self.retains {
+                let pps = self.sets[2].as_ref()?;
+                digest.update(pps.id.to_be_bytes());
+                digest.update(pps.parent?.to_be_bytes());
             }
             self.configuration_sha256 = Some(format!("{:x}", digest.finalize()));
         }
@@ -333,6 +398,10 @@ impl Scan {
     pub fn finish(mut self, source_object_version: String, stream_index: u32) -> Proof {
         if self.slices == 0 || self.packets == 0 || self.sets.iter().any(Option::is_none) {
             self.reject("no complete pre-filter HEVC configuration scan");
+        }
+        // The proof says the sets never change, whatever the copy may keep.
+        if self.redefined {
+            self.reject(PARAMETER_SETS_CHANGE);
         }
         let parser = if self.refusal.is_some() { PARSER } else { 0 };
         Proof {
@@ -653,6 +722,137 @@ mod tests {
         let mut empty = Scan::for_copy(false);
         empty.configuration_record(&record);
         assert!(empty.finish_range().is_err(), "a range of no packets");
+    }
+
+    /// `samples` with every random access packet's PPS replaced by `pps`, or
+    /// dropped, and the packets from `from` on left out of the change before
+    /// it: a film whose second chunk redefines its PPS.
+    fn entries(samples: &[Vec<u8>], from: usize, pps: Option<&[u8]>) -> Vec<Vec<u8>> {
+        let mut out = samples.to_vec();
+        for sample in &mut out[from..] {
+            let changed: Vec<Vec<u8>> = units(sample)
+                .into_iter()
+                .filter_map(|unit| {
+                    if (unit[0] >> 1) & 0x3f != PPS {
+                        return Some(unit.to_vec());
+                    }
+                    pps.map(<[u8]>::to_vec)
+                })
+                .collect();
+            *sample = length_prefixed(&changed.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        }
+        out
+    }
+
+    fn unit_of(sample: &[u8], kind: u8) -> Vec<u8> {
+        units(sample)
+            .into_iter()
+            .find(|unit| (unit[0] >> 1) & 0x3f == kind)
+            .expect("unit of that type")
+            .to_vec()
+    }
+
+    fn range(
+        mut scan: Scan,
+        record: &[u8],
+        samples: &[Vec<u8>],
+    ) -> Result<RangeInspection, String> {
+        scan.configuration_record(record);
+        for sample in samples {
+            if scan.inspect_packet(sample).is_none() {
+                break;
+            }
+        }
+        scan.finish_range()
+    }
+
+    /// The film A Family Affair: PPS 0 has two definitions, and every keyframe
+    /// carries its own. A copy that keeps them decodes; one that deletes them,
+    /// and the whole-source proof, still refuse.
+    #[test]
+    fn a_copy_that_keeps_its_sets_may_redefine_its_pps_at_every_entry() {
+        let (record, samples) = tap(REPEATED);
+        let second = samples
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, sample)| {
+                units(sample)
+                    .iter()
+                    .any(|unit| (unit[0] >> 1) & 0x3f == PPS)
+            })
+            .map(|(at, _)| at)
+            .expect("a second keyframe");
+        let mut other = unit_of(&samples[second], PPS);
+        *other.last_mut().expect("PPS payload") ^= 0x40;
+        let film = entries(&samples, second, Some(&other));
+
+        assert_eq!(
+            range(Scan::for_range_copy(false, false), &record, &film)
+                .err()
+                .as_deref(),
+            Some(PARAMETER_SETS_CHANGE),
+            "a copy that deletes its sets is still refused"
+        );
+        let whole = range(Scan::for_range_copy(false, true), &record, &film).expect("kept");
+        assert_eq!(whole.packets, film.len() as u64);
+        // A seek into the second chunk meets its definition against the
+        // record, and is the same film.
+        let seeked =
+            range(Scan::for_range_copy(false, true), &record, &film[second..]).expect("seeked");
+        assert_eq!(seeked.configuration_sha256, whole.configuration_sha256);
+        // A retained digest never passes for one of constant sets.
+        let constant = range(Scan::for_range_copy(false, false), &record, &samples).expect("same");
+        assert_ne!(constant.configuration_sha256, whole.configuration_sha256);
+        // And a retaining scan is never a proof that they do not change.
+        let proof = scan(Scan::for_range_copy(false, true), &record, &film);
+        assert_eq!(proof.refusal.as_deref(), Some(PARAMETER_SETS_CHANGE));
+
+        // An entry without its own PPS would decode with whichever came last:
+        // refused whether the redefinition is before or after it.
+        let mut after = film.clone();
+        after.extend(entries(&samples[..second], 0, None));
+        let mut before = entries(&samples[..second], 0, None);
+        before.extend(film[second..].iter().cloned());
+        for film in [after, before] {
+            assert_eq!(
+                range(Scan::for_range_copy(false, true), &record, &film)
+                    .err()
+                    .as_deref(),
+                Some(PARAMETER_SETS_CHANGE)
+            );
+        }
+        // Without a redefinition the record serves every entry, as before.
+        let bare = entries(&samples, 0, None);
+        assert!(range(Scan::for_range_copy(false, true), &record, &bare).is_ok());
+    }
+
+    #[test]
+    fn a_copy_that_keeps_its_sets_still_refuses_another_stream_or_a_malformed_change() {
+        let (record, samples) = tap(SPS_CHANGE);
+        assert_eq!(
+            range(Scan::for_range_copy(false, true), &record, &samples)
+                .err()
+                .as_deref(),
+            Some(PARAMETER_SETS_CHANGE),
+            "a new SPS is not the stream the init promised"
+        );
+        let (record, samples) = tap(REPEATED);
+        let mut other = unit_of(&samples[0], PPS);
+        *other.last_mut().expect("PPS payload") ^= 0x40;
+        // The definition changes after the picture's first slice.
+        let mut late = samples.clone();
+        late[0].extend(length_prefixed(&[&other]));
+        // A second PPS id: first_byte 0x44, then ue(1) ue(0).
+        let renumbered = entries(&samples, 0, Some(&[0x44, 0x01, 0x58]));
+        for film in [late, renumbered] {
+            assert_eq!(
+                range(Scan::for_range_copy(false, true), &record, &film)
+                    .err()
+                    .as_deref(),
+                Some(PARAMETER_SETS_CHANGE)
+            );
+        }
     }
 
     #[test]

@@ -13,7 +13,13 @@ use plurx_core::{
 };
 use std::{path::Path, sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
-pub(super) const MAX_CENSUS_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+/// Every byte the head census may read. Opening a file is its header (cover art
+/// and fonts included), ffmpeg's five-MB stream probe, and, at each jump to an
+/// element at the tail and back, the response frames the dropped connection had
+/// already been sent. A model of a film with a four-MiB header and two tail
+/// elements spent all of the former 16 MiB in four-MiB windows and at most 16
+/// in transport chunks, so 32 leaves such a file room.
+const MAX_CENSUS_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_HEAD_MP4: usize = 4 * 1024 * 1024;
 const MAX_HEAD_CLOCK: usize = 64 * 1024;
 
@@ -306,6 +312,12 @@ pub(crate) async fn run_source_census(
         let _ = input.close_and_wait().await;
         return Err(error);
     }
+    // Opening a file jumps between its head, its tail and its first cluster,
+    // and a jump discards the read window whose bytes the ceiling already
+    // counted. Each read here is one transport chunk, so the ceiling counts
+    // close to what the child asked for.
+    let input = input.without_prefetch();
+    let reads = input.read_outcome();
     let mut args =
         match plurx_core::transcode::copy_head_census_args(file, video, "pipe:6", "pipe:7") {
             Ok(args) => args,
@@ -380,9 +392,20 @@ pub(crate) async fn run_source_census(
     if !receipt.exit_success() {
         return Err("copy_head_child_failed".into());
     }
-    let (raw_canonical_init, raw_canonical_fragment) = one_fragment(&canonical)?;
-    let (raw_av_init, _) = one_fragment(&av)?;
-    let packet = one_clock(&clock)?;
+    // ffmpeg ends a refused read as end of file and exits 0 with no packet:
+    // name the read, not the file it never saw.
+    let head = |error: String| {
+        if reads.ceiling_exhausted() {
+            "copy_head_read_limit".to_owned()
+        } else if reads.failed() {
+            "copy_head_read_failed".to_owned()
+        } else {
+            error
+        }
+    };
+    let (raw_canonical_init, raw_canonical_fragment) = one_fragment(&canonical).map_err(head)?;
+    let (raw_av_init, _) = one_fragment(&av).map_err(head)?;
+    let packet = one_clock(&clock).map_err(head)?;
     let video_track = raw_canonical_init
         .video()
         .ok_or("copy_head_missing_video")?;

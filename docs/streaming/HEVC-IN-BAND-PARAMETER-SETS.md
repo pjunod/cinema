@@ -179,6 +179,7 @@ copies that actually delete something:
 | VOD, census says they repeat the record | deleted (today's bytes) | #535's proof, or the Developer override |
 | Rolling (the fallback while a title is unproven) | always kept | no proof, no override |
 | Progressive `stream.mp4` | always kept | no proof, no override |
+| Shared growing copy, census says they vary | kept | no proof; its own scan still requires each random access packet to carry a redefined PPS ([packet proof](HEVC-PACKET-CONFIGURATION-PROOF.md) §3) |
 
 So an unanalysed title plays with correct colour through the rolling
 fallback instead of being refused, UNABOMBER plays through VOD once its
