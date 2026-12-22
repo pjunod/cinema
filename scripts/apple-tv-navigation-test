@@ -54,6 +54,7 @@ REQUIRED = [
     "TVSecondaryNavigationTests/testMovieAboutReadsFinalRegionAndRestoresMovie",
     "TVSecondaryNavigationTests/testEpisodeDetailsDoNotStartPlayback",
     "TVSecondaryNavigationTests/testHoldMenuActsOnPosterAndPlays",
+    "TVSecondaryNavigationTests/testTopShelfTitleOpensOverAPlayer",
     "TVSecondaryNavigationTests/testSettingsPickerHelpReportAndExactReturn",
     "TVSecondaryNavigationTests/testSearchKeyboardBackRetrySameQueryAndResultReturn",
     "TVHomeNavigationTests/testStandardNativeTabsReturnAfterLeavingLibrary",

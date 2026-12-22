@@ -15,7 +15,13 @@ enum Phase: Equatable {
 /// request, image, and media URL at once.
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var phase: Phase = .loading
+    @Published var phase: Phase = .loading {
+        didSet {
+            #if os(tvOS)
+            shareSignInWithTopShelf()
+            #endif
+        }
+    }
     @Published var busy = false
     @Published var authError: String?
 
@@ -81,6 +87,11 @@ final class AppModel: ObservableObject {
     private let makeAPI: (String) -> PlurxAPI
     private let findSavedServers: (() async -> [DiscoveredServer])?
     private let logoutRequest: ((String, String) async throws -> Void)?
+    #if os(tvOS)
+    var topShelf = TopShelfPublisher()
+    /// A title chosen on the home screen, held until the app can open it.
+    @Published private(set) var topShelfRequest: TopShelfLink?
+    #endif
     private var authenticationGeneration: UInt64 = 0
     private var transientAuthentication = false
     #if DEBUG
@@ -532,6 +543,9 @@ final class AppModel: ObservableObject {
             hubs = loadedHubs
             libraries = loadedLibraries
             showLists(watchlist: ownWatchlist, favorites: ownFavorites, revision: listRead)
+            #if os(tvOS)
+            refreshTopShelf()
+            #endif
             // Paint as soon as the responses that make a home screen useful
             // have arrived, not once the last shelf preview has.
             homeLoading = false
@@ -688,6 +702,48 @@ final class AppModel: ObservableObject {
         authError = message
         phase = .needLogin
     }
+
+    #if os(tvOS)
+    /// Every sign-in settles in `.ready` with its address and bearer saved,
+    /// and every sign-out in one of the two sign-in screens. A launch still
+    /// connecting, or one that cannot reach the server, changes nothing.
+    private func shareSignInWithTopShelf() {
+        guard !transientAuthentication else { return }
+        switch phase {
+        case .ready:
+            if let access = topShelfAccess { topShelf.signedIn(access) }
+        case .needLogin, .needServer:
+            topShelfRequest = nil
+            topShelf.signedOut()
+        case .loading, .reconnectFailed:
+            break
+        }
+    }
+
+    private var topShelfAccess: TopShelfAccess? {
+        guard !settings.origin.isEmpty, let token = settings.token else { return nil }
+        return TopShelfAccess(origin: settings.origin, token: token, instanceId: settings.instanceId,
+                              userId: settings.userId, certificate: ServerTrust.shared.rememberedIdentity(for: settings.origin))
+    }
+
+    /// Titles or progress may have changed, so the home screen should ask again.
+    func refreshTopShelf() {
+        guard phase == .ready, !transientAuthentication else { return }
+        topShelf.changed()
+    }
+
+    func openTopShelf(_ url: URL) {
+        if let link = TopShelfLink(url) { topShelfRequest = link }
+    }
+
+    /// The waiting title, once. Nil when it was chosen under another sign-in,
+    /// whose numbers name different titles here.
+    func takeTopShelfRequest() -> TopShelfLink? {
+        defer { topShelfRequest = nil }
+        guard let topShelfRequest, topShelfRequest.account == topShelfAccess?.account else { return nil }
+        return topShelfRequest
+    }
+    #endif
 
     /// The server's own ceiling for one list.
     private static let watchlistLimit = 500

@@ -880,6 +880,9 @@ struct DetailView: View {
                 tvDetailAuthorizationGeneration = authorizationGeneration
                 #endif
                 detail = loaded
+                #if os(tvOS)
+                let inputOnArrival = remoteNavigation.physicalInputRevision
+                #endif
                 loadError = nil
                 if loaded.item.kind == "movie" || loaded.item.kind == "show" {
                     let id = loaded.item.id
@@ -916,6 +919,16 @@ struct DetailView: View {
                     // short by a dismissal would otherwise spend the one
                     // chance this view has to place focus.
                     hasClaimedTVFocus = true
+                } else if !hasClaimedTVFocus {
+                    // Without a Play button nothing else claims focus, and a
+                    // page opened from the home screen inherits none: Back
+                    // would do nothing until the viewer pressed a direction.
+                    // One who already has is left where they are, for good.
+                    hasClaimedTVFocus = true
+                    try? await Task.sleep(for: .milliseconds(120))
+                    if !Task.isCancelled, remoteNavigation.physicalInputRevision == inputOnArrival {
+                        remoteNavigation.focusControl(scope: "item:\(itemId)", key: "detail:more")
+                    }
                 }
                 #endif
             } catch {

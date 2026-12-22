@@ -140,6 +140,41 @@ final class TVSecondaryNavigationTests: TVNavigationTestCase {
         XCTAssertTrue(app.buttons["player-play-pause"].waitForExistence(timeout: 20), app.debugDescription)
     }
 
+    /// The home screen hands the app a title from the Top Shelf. It must open
+    /// over whatever was on screen, a running player included.
+    func testTopShelfTitleOpensOverAPlayer() throws {
+        let server = try TVNavigationServer(includeShows: true, playableTitles: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openSignIn(origin: origin)
+        defer { app.terminate() }
+        signInToFixture(in: app)
+        XCTAssertTrue(app.viewerTab("Settings").waitForExistence(timeout: 15), app.debugDescription)
+        // TopShelfAccess.account for the fixture server and its viewer.
+        let account = "ba8c1f03e5f9f29e"
+        func open(_ rest: String) { app.open(URL(string: "noirrcinema://title/" + rest)!) }
+
+        open("1?account=someone-else&play=1")
+        open("1?account=\(account)&play=1")
+        XCTAssertTrue(app.buttons["player-play-pause"].waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertEqual(server.requestCount("GET /api/v1/items/1"), 1, "Another viewer's title must not open")
+
+        // Back to the page the player was opened from, then Play it again.
+        remote.press(.menu)
+        waitUntil("The player closed onto its title page", app: app, timeout: 15) {
+            !app.buttons["player-play-pause"].exists && app.buttons["detail:more"].exists
+        }
+        open("1?account=\(account)&play=1")
+        XCTAssertTrue(app.buttons["player-play-pause"].waitForExistence(timeout: 20), "Play works on the page already open: \(app.debugDescription)")
+
+        open("10001?account=\(account)")
+        XCTAssertTrue(app.staticTexts["Fixture show"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(app.buttons["player-play-pause"].exists, "The player underneath must be gone")
+        assertFocus(app.buttons["detail:more"], in: app, context: "A page without Play starts on More")
+        remote.press(.menu)
+        XCTAssertTrue(app.viewerTab("Settings").waitForExistence(timeout: 10), "Back leads to Home: \(app.debugDescription)")
+    }
+
     func testSettingsPickerHelpReportAndExactReturn() throws {
         let server = try TVNavigationServer()
         let origin = try server.start()

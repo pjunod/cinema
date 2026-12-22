@@ -2015,6 +2015,7 @@ paths = [
   "clients/apple/README.md",
   "clients/apple/Sources/**",
   "clients/apple/Resources/**",
+  "clients/apple/TopShelf/**",
   "clients/apple/project.yml",
   "docs/clients/APPLE-CLIENT-PARITY.md",
   "docs/STATUS.html",

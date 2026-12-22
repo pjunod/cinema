@@ -181,7 +181,11 @@ BUILD_SPECS = {
     # all are in-tree under clients/apple/UITests, which plurx-tvOSUITests
     # already builds whole. No script, flag, package or outside path changes.
     # release: v0.12.0 changes only MARKETING_VERSION "0.11.0" -> "0.12.0".
-    'clients/apple/project.yml': '9521525ec8edf052ef4574363c6cf37d3f87c8ab418f4016d062b15cf0c90671',
+    # Top Shelf adds the plurx-tvOSTopShelf extension target, embedded in
+    # plurx-tvOS, with its own copy of the build-number phase, an app-group
+    # entitlement on both, and a URL scheme. Every source is in-tree under
+    # clients/apple; no package or outside path changes.
+    'clients/apple/project.yml': '66154c2abd0c6836631bfaed3a695e06af12d2848e1360c4f98f98f7bf0e3696',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -224,7 +228,7 @@ def producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "4aad98ce3bc74453103eee782edb9a58723e51b6510d68d3aa4e62ed8b2e43bc"
+APPLE_PROJECT_SHAPE = "5119341b498583f72b055f8250d0641b49148bd403f68edc30a0651de7c2b1a3"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 
@@ -595,8 +599,8 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # Reviewed required-journey addition: Playback info topics, paging and Back
 # keep native focus. Selection, parsing and simulator are unchanged; the
 # Makefile pin already separates receipts from before this runner.
-# The hold menu journey is the same kind of addition.
-CASE_RUNNER_SHA256 = 'bb13b03b1dd893e0a069e0aa542678d944761fd585ae6c206cc54214af5050eb'
+# The hold menu and Top Shelf journeys are the same kind of addition.
+CASE_RUNNER_SHA256 = 'b9f5703ab08a011f8556713a219d1454254cb0993088fce22f4c9ed720af8c04'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing
