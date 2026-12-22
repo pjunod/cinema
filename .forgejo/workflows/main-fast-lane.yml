@@ -54,10 +54,10 @@ jobs:
       (github.event.action != 'labeled' && github.event.action != 'label_updated') ||
       (github.event.pull_request.draft == false &&
        contains(github.event.pull_request.labels.*.name, 'lane')) )
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 4g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -113,10 +113,10 @@ jobs:
     if: >-
       github.server_url != 'https://github.com' && (
       github.event.pull_request.draft == false )
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -288,10 +288,10 @@ jobs:
     name: structural gate
     needs: scope
     if: github.server_url != 'https://github.com'
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -320,10 +320,10 @@ jobs:
     # on the merge with the base branch, in about fifteen seconds
     # (docs/ci/PAPERWORK.md), and scripts/land runs it again on the exact
     # landing commit.
-    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 7g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -604,10 +604,10 @@ jobs:
       !cancelled() && needs.scope.result == 'success' &&
       needs.structure.result == 'success' &&
       (needs.scope.outputs.web_layout == 'true') )
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 4g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -833,10 +833,10 @@ jobs:
       - web_compile
       - apple_compile
       - android_compile
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}

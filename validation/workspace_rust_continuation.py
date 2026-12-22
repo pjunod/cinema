@@ -550,9 +550,15 @@ COVERAGE_WORKFLOW_BASES = {
     'aec888f25e9066fcebd982512aa6d21bbb9bdf5ceb73696bb32946a5a3a10e6e': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
-    # The two changes above together: the VOD browser deadline and the coverage
-    # campaign diagnostics. The continued preflight and Rust recipes are unchanged.
-    'cd1c162add008da8e9f11cf629419c15345513588d894f233869ae865b32fcd7': (
+    # The light class changes runner placement and container limits for
+    # existing small jobs. Main's coverage diagnostics and all job steps
+    # are retained.
+    'fa94008112857a9b7269658d449cfbb8eb075b916d6f185bfcd6e55af32f0f63': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The light class above with the VOD browser job's longer deadline (4cc01c8c).
+    # The continued preflight and Rust recipes are unchanged.
+    '92d2954c3524ef5ca634a97736faed6940f9194238790b49831e21e6c24da200': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }
