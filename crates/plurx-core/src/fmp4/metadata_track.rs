@@ -23,12 +23,12 @@
 //! cuts at a keyframe of the metadata track, which need not be one of the
 //! picture's. Such a fragment waits for the next and joins it.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
 use super::{
-    be_u32, build_moof, children, dolby_vision_record, malformed, mp4_box, parse_moof, peek_box,
-    track_id_in_trak, track_projection::project_init, visit_length_prefixed_hevc_nals, Fmp4Error,
-    Fragment, Init, Plan, Track, TrackKind, VideoCodec,
+    be_u32, build_moof, children, malformed, mp4_box, parse_moof, peek_box, track_id_in_trak,
+    visit_length_prefixed_hevc_nals, DolbyVisionRecord, Fmp4Error, Fragment, Init, Plan, Track,
+    TrackKind, VideoCodec,
 };
 
 const RPU: u8 = 62;
@@ -37,6 +37,8 @@ const ENDINGS: [u8; 2] = [36, 37];
 /// The fragments that may wait for an RPU. One keyframe group of lead-in needs
 /// two.
 const MAX_HELD: usize = 32;
+/// What FFmpeg's MP4 muxer writes before each unit when it frames them itself.
+const MUXED_LENGTH_SIZE: u8 = 4;
 
 #[derive(Debug)]
 pub(super) struct MetadataTrack {
@@ -114,7 +116,7 @@ fn metadata_track(init: &Init) -> Result<Option<(&Track, &Track)>, Fmp4Error> {
     if metadata.codec != Some(VideoCodec::Hevc) || !metadata.dolby_vision_config {
         return Ok(None);
     }
-    let record = dolby_vision_record(&project_init(init, metadata.id)?)?;
+    let record = track_record(&init.bytes, metadata.id)?;
     Ok(record
         .is_some_and(|record| {
             record.profile == 7 && record.rpu_present && record.el_present && !record.bl_present
@@ -122,11 +124,64 @@ fn metadata_track(init: &Init) -> Result<Option<(&Track, &Track)>, Fmp4Error> {
         .then_some((picture, metadata)))
 }
 
+/// The Dolby Vision record of track `id`. Read here and not with
+/// [`super::dolby_vision_record`], which refuses an entry whose `hvcC` is
+/// empty.
+fn track_record(bytes: &[u8], id: u32) -> Result<Option<DolbyVisionRecord>, Fmp4Error> {
+    let within = |body: &Range<usize>, kind: &[u8; 4]| -> Result<_, Fmp4Error> {
+        let found = children(&bytes[body.clone()])?.into_iter();
+        let mut found = found.filter(|(header, ..)| header.kind() == kind);
+        Ok(found
+            .next()
+            .map(|(_, start, end)| body.start + start..body.start + end))
+    };
+    let Some(movie) = within(&(0..bytes.len()), b"moov")? else {
+        return Ok(None);
+    };
+    for (header, start, end) in children(&bytes[movie.clone()])? {
+        let mut at = movie.start + start..movie.start + end;
+        if header.kind() != b"trak" || track_id_in_trak(bytes, at.clone())? != Some(id) {
+            continue;
+        }
+        for kind in [b"mdia", b"minf", b"stbl", b"stsd"] {
+            let Some(inner) = within(&at, kind)? else {
+                return Ok(None);
+            };
+            at = inner;
+        }
+        // stsd: version/flags(4) entry_count(4); a visual entry: 78 bytes.
+        if at.len() < 8 {
+            return Ok(None);
+        }
+        let entries = at.start + 8..at.end;
+        let [(_, start, end)] = children(&bytes[entries.clone()])?[..] else {
+            return Ok(None);
+        };
+        if end - start < 78 {
+            return Ok(None);
+        }
+        let entry = entries.start + start + 78..entries.start + end;
+        for kind in [b"dvcC", b"dvvC"] {
+            if let Some(record) = within(&entry, kind)? {
+                return DolbyVisionRecord::parse(&bytes[record]).map(Some);
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Takes the metadata track out of `init`, if it has one.
 pub(super) fn detach(init: Init) -> Result<(Init, Option<MetadataTrack>), Fmp4Error> {
     let Some((picture, metadata)) = metadata_track(&init)? else {
+        if init.tracks.iter().any(|track| track.empty_hvcc) {
+            return malformed("hvcC too short");
+        }
         return Ok((init, None));
     };
+    let (mut metadata, picture) = (metadata.clone(), picture.clone());
+    if metadata.empty_hvcc {
+        metadata.nal_length_size = MUXED_LENGTH_SIZE;
+    }
     if picture.codec != Some(VideoCodec::Hevc)
         || picture.timescale != metadata.timescale
         || !(1..=4).contains(&picture.nal_length_size)
@@ -134,7 +189,6 @@ pub(super) fn detach(init: Init) -> Result<(Init, Option<MetadataTrack>), Fmp4Er
     {
         return refuse("the Dolby Vision metadata track does not match its picture track");
     }
-    let (metadata, picture) = (metadata.clone(), picture.clone());
     let id = metadata.id;
     let bytes = &init.bytes;
     let mut out = Vec::with_capacity(bytes.len());
@@ -509,8 +563,8 @@ fn sequence(fragment: &Fragment) -> Result<u32, Fmp4Error> {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        locate_hvcc, remove_dolby_vision_record, set_dolby_vision_record, DolbyVisionRecord,
-        FragmentReader, Unit,
+        locate_hvcc, remove_dolby_vision_record, set_dolby_vision_record,
+        track_projection::project_init, FragmentReader, Unit,
     };
     use super::*;
 
@@ -880,6 +934,57 @@ mod tests {
             }
         }
         assert_eq!(rows, original.len());
+    }
+
+    /// `media` with track `id`'s `hvcC` emptied, as FFmpeg writes a filtered
+    /// stream whose source keeps its parameter sets in the pictures.
+    fn with_empty_hvcc(media: &[u8], id: u32) -> Vec<u8> {
+        fn rewrite(bytes: &[u8], id: u32, inside: bool) -> Vec<u8> {
+            let mut out = Vec::new();
+            for (header, start, end) in children(bytes).expect("boxes") {
+                let body = &bytes[start..end];
+                let own = header.kind() == b"trak"
+                    && track_id_in_trak(bytes, start..end).expect("trak") == Some(id);
+                let new = match header.kind() {
+                    b"moov" => rewrite(body, id, false),
+                    b"trak" if own => rewrite(body, id, true),
+                    b"mdia" | b"minf" | b"stbl" if inside => rewrite(body, id, true),
+                    b"stsd" if inside => [&body[..8], &rewrite(&body[8..], id, true)].concat(),
+                    b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" if inside => {
+                        [&body[..78], &rewrite(&body[78..], id, true)].concat()
+                    }
+                    b"hvcC" if inside => Vec::new(),
+                    _ => body.to_vec(),
+                };
+                out.extend_from_slice(&mp4_box(header.kind(), &new).expect("box"));
+            }
+            out
+        }
+        rewrite(media, id, false)
+    }
+
+    #[test]
+    fn a_metadata_track_with_an_empty_parameter_record_is_folded() {
+        let (init, original) = joined();
+        let video = init.video().expect("video").clone();
+        assert_eq!(video.nal_length_size, MUXED_LENGTH_SIZE);
+        let media = with_empty_hvcc(&split(&record(false), |_| {}), EXTRA);
+        let (_, fragments) = units(&media).expect("folded");
+        assert_eq!(fragments.len(), original.len());
+        for (folded, original) in fragments.iter().zip(&original) {
+            assert_eq!(pictures(folded, video.id), pictures(original, video.id));
+        }
+    }
+
+    #[test]
+    fn a_picture_track_with_no_parameter_record_is_refused() {
+        let (init, _) = joined();
+        let video = init.video().expect("video").id;
+        let two = split(&record(false), |_| {});
+        let one = include_bytes!("../../tests/fixtures/dv-runtime/authored-with-aac.mp4");
+        assert!(units(&with_empty_hvcc(&two, video)).is_err());
+        let error = units(&with_empty_hvcc(one, video)).expect_err("one track");
+        assert!(error.to_string().contains("hvcC too short"), "{error}");
     }
 
     #[test]

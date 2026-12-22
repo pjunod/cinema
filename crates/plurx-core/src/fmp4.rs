@@ -708,6 +708,9 @@ pub struct Track {
     /// Each sample holds an RPU that came from a separate metadata track
     /// (`metadata_track`), so FFmpeg's own packet for it is that much shorter.
     pub joined_rpus: bool,
+    /// The `hvcC` record is there and empty.
+    /// Refused everywhere but in a metadata track (`metadata_track`).
+    pub empty_hvcc: bool,
     /// Bytes of the length prefix on each NAL unit inside a sample, from
     /// `hvcC`/`avcC`. Zero when the track has no such record.
     pub nal_length_size: u8,
@@ -1738,6 +1741,7 @@ fn parse_trak(payload: &[u8]) -> Result<Track, Fmp4Error> {
         codec: None,
         dolby_vision_config: false,
         joined_rpus: false,
+        empty_hvcc: false,
         nal_length_size: 0,
         default_sample_duration: 0,
         default_sample_size: 0,
@@ -1849,6 +1853,14 @@ fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<(), Fmp4Error> {
                     (b"hvcC", VideoCodec::Hevc) => {
                         // Byte 21 of the HEVCDecoderConfigurationRecord packs
                         // lengthSizeMinusOne into its low two bits.
+                        //
+                        // An empty record is how FFmpeg writes a filtered
+                        // stream whose source record has no parameter sets.
+                        // Only a metadata track may be so (`metadata_track`).
+                        if rec.is_empty() {
+                            track.empty_hvcc = true;
+                            continue;
+                        }
                         if rec.len() < 22 {
                             return malformed("hvcC too short");
                         }
