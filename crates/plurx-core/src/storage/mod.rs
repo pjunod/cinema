@@ -9,6 +9,7 @@ pub mod identity;
 pub mod mode;
 pub mod native;
 mod native_retirement;
+pub mod sqlite_temp;
 
 pub use identity::LocalIdentity;
 pub use native::{
