@@ -138,7 +138,11 @@ pub async fn candidate_in(
         eligible: false,
         replacement: None,
     };
-    if old.state != "queued" || !old.result_cache_key.is_empty() || old.cancel_requested {
+    // A submitted request is decided below: only a retired engine frees it.
+    let submitted = old.state == "submitted" && old.component == "fragment_index";
+    if !(submitted || (old.state == "queued" && old.result_cache_key.is_empty()))
+        || old.cancel_requested
+    {
         row.reason = "worker_owned";
         return Ok(row);
     }
@@ -187,6 +191,11 @@ pub async fn candidate_in(
         row.reason = "worker_unknown";
         return Ok(row);
     };
+    // Its build is a worker's to run while some engine still yields it.
+    if submitted && engines.values().any(|live| live == &old.pipeline_version) {
+        row.reason = "worker_owned";
+        return Ok(row);
+    }
     // The forced-successor uniqueness key deliberately spans target nodes.
     // A same-engine rebuild cannot be replaced while its old slot is active.
     if old.force_rebuild
@@ -392,13 +401,11 @@ pub async fn reconcile_retired_against(
                 subtitles.push(old);
                 continue;
             }
-            // Cheap filters first: only queued, unowned fragment-index rows
-            // can be candidates, and a row some live worker can claim is not
-            // stranded. Neither needs a Store read.
+            // Cheap filters first: a row some live worker can claim is not
+            // stranded (`remedy`), and that needs no Store read. Whether a
+            // submitted row's build is still unclaimed is the write's check.
             if (own_targets_only && old.target_node_id != ctx.node_id)
-                || old.state != "queued"
                 || old.component != "fragment_index"
-                || !old.result_cache_key.is_empty()
                 || old.cancel_requested
             {
                 continue;

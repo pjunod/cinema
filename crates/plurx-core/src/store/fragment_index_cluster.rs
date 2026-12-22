@@ -1623,6 +1623,12 @@ pub(super) fn new_analysis_request_id_is_valid(request_id: &str) -> bool {
 
 pub(super) const ANALYSIS_RECONCILE_SQL: &str = include_str!("analysis_reconcile.sql");
 
+/// Whether the reconcile statements replaced the request: the second of them
+/// is the one that retires it.
+pub(super) fn reconciliation_applied(changed: &[usize]) -> bool {
+    changed.get(1) == Some(&1)
+}
+
 pub(super) fn reconciliation_parameters(
     old: &AnalysisRequest,
     new: &NewAnalysisRequest,
@@ -2049,6 +2055,12 @@ pub(crate) const REMOVED_TARGET_FENCE_PREFIX: &str = "internal.cluster_job_owner
 /// ([`analysis_request_stranded_sql`] in SQL, [`Self::is_stranded`] for a row
 /// in hand). Which remedy applies depends on the target ([`Self::remedy`]).
 ///
+/// The same holds for a `submitted` request while its build waits unclaimed:
+/// the build's pipeline digest covers the engine the request names, and a
+/// worker skips a build whose digest its own engine does not yield. A build
+/// some worker already owns is never stranded. Whether one is owned is a
+/// Store fact, so the SQL half and the reconcile statements check it.
+///
 /// A subtitle-source request names no target: any member running its engine
 /// may claim it, so it is stranded exactly when no live worker's engine
 /// yields its pipeline version ([`subtitle_source_pipeline_version`]). The SQL
@@ -2101,11 +2113,17 @@ impl LiveAnalysisEngines {
     }
 
     /// The row-in-hand half of [`analysis_request_stranded_sql`], short of
-    /// the removed-target fence (a Store fact; the reconcile statements
-    /// refuse a fenced target themselves).
+    /// the removed-target fence and, for a submitted request, whether its
+    /// build is still unclaimed (Store facts; the reconcile statements check
+    /// both themselves).
     #[must_use]
     pub fn is_stranded(&self, request: &AnalysisRequest) -> bool {
-        if request.state != "queued" || !request.result_cache_key.is_empty() {
+        let unclaimed = match request.state.as_str() {
+            "queued" => request.result_cache_key.is_empty(),
+            "submitted" => request.component == "fragment_index",
+            _ => false,
+        };
+        if !unclaimed {
             return false;
         }
         match request.component.as_str() {
@@ -2169,7 +2187,13 @@ pub(crate) fn analysis_request_stranded_sql(live: &str) -> String {
     let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
     let subtitle = subtitle_source_pipeline_version("");
     format!(
-        "({live} IS NOT NULL AND state = 'queued' AND COALESCE(result_cache_key, '') = '' \
+        "({live} IS NOT NULL \
+          AND ((state = 'queued' AND COALESCE(result_cache_key, '') = '') \
+            OR (state = 'submitted' AND component = 'fragment_index' AND request_id IN \
+              (SELECT waiter.request_id FROM background_job_waiters waiter \
+                JOIN background_jobs build ON build.id = waiter.job_id \
+                WHERE waiter.request_scope = 'analysis' AND waiter.state = 'pending' \
+                  AND build.state = 'queued'))) \
           AND ((component = 'fragment_index' \
               AND pipeline_version NOT GLOB '{coordinator}*' \
               AND (pipeline_version NOT IN (SELECT value FROM json_each({live})) \
