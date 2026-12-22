@@ -213,6 +213,11 @@ final class PlayerController: ObservableObject {
         deviceCaptions.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }.store(in: &deviceCaptionObservations)
+        // Download progress and failure, busy, thermal pause and stopping are
+        // said on the player's own notice banner.
+        deviceCaptions.$notice.removeDuplicates().compactMap { $0 }.sink { [weak self] notice in
+            self?.showPlaybackNotice(notice)
+        }.store(in: &deviceCaptionObservations)
         progressiveCaptionObservation = progressiveCaptions.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }
@@ -5254,7 +5259,9 @@ final class PlayerController: ObservableObject {
     /// The soundtrack on-device captions would transcribe. Only this account's
     /// own files: a shared library's audio is not offered.
     private func configureDeviceCaptions() {
-        guard started, let model, fileId > 0, decision != nil, fileContext?.reference == nil,
+        guard started, let model,
+              Self.deviceCaptionsEligible(fileId: fileId, decisionMethod: decision?.method,
+                                          shared: fileContext?.reference != nil),
               let track = audioTracks.first(where: { $0.index == selectedAudio })
                   ?? audioTracks.first(where: \.default) ?? audioTracks.first
         else {
@@ -5268,11 +5275,25 @@ final class PlayerController: ObservableObject {
             durationMs: { [weak self] in self?.knownDurationMs ?? 0 },
             sample: { [weak self] in
                 guard let self else { return .init(position: 0, base: 0, rate: 1, audioOffsetMs: 0) }
-                return .init(position: self.realPositionMs(), base: self.baseMs, rate: Double(self.preferredRate),
-                             audioOffsetMs: self.decision?.audioOffsetMs ?? 0)
+                return .init(position: self.positionForPlaybackIntent(), base: self.baseMs,
+                             rate: Double(self.preferredRate),
+                             audioOffsetMs: Self.deviceCaptionOffsetMs(direct: self.isDirectPlayback,
+                                                                       decided: self.decision?.audioOffsetMs))
             },
             current: { [weak self] in self?.isCurrentLifecycle(lifecycle) == true },
             backend: .live(api: model.requireAPI())))
+    }
+
+    /// This account's own files, played from the server: not a shared
+    /// library's, and not a downloaded copy.
+    nonisolated static func deviceCaptionsEligible(fileId: Int, decisionMethod: String?, shared: Bool) -> Bool {
+        fileId > 0 && !shared && decisionMethod != nil && decisionMethod != "offline"
+    }
+
+    /// The audio offset the viewer hears. Direct play is the file's own bytes,
+    /// so no server offset is in them.
+    nonisolated static func deviceCaptionOffsetMs(direct: Bool, decided: Int?) -> Int {
+        direct ? 0 : decided ?? 0
     }
 
     /// Device captions are offered only when no stored or server-generated
@@ -5298,6 +5319,7 @@ final class PlayerController: ObservableObject {
         }
         guard language != nil || deviceCaptions.language != nil else {
             deviceCaptions.choosingLanguage.toggle()
+            if deviceCaptions.choosingLanguage { deviceCaptions.start() }
             return
         }
         deviceCaptions.choosingLanguage = false

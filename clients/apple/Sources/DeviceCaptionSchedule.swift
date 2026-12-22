@@ -159,6 +159,11 @@ enum DeviceCaptionLanguage {
         "spa": "es", "swe": "sv", "tha": "th", "tur": "tr", "ukr": "uk", "vie": "vi",
     ]
 
+    /// The language codes behind the recognizer's locale identifiers.
+    static func codes(_ locales: [String]) -> [String] {
+        Set(locales.compactMap { Locale(identifier: $0).language.languageCode?.identifier }).sorted()
+    }
+
     /// The language code a container tag names, or nil when it names none.
     static func normalized(_ tag: String?) -> String? {
         guard let primary = tag?.lowercased().split(whereSeparator: { $0 == "-" || $0 == "_" }).first

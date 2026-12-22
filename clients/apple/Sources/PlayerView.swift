@@ -2808,7 +2808,7 @@ struct PlayerView: View {
             controller.selectDeviceCaptions()
         }]
         if session.choosingLanguage {
-            choices += ["en", "de", "es", "fr", "it", "pt", "ja", "ko", "zh"].map { language in
+            choices += session.languages.map { language in
                 RemoteChoice(id: "device-captions-\(language)",
                              label: "Spoken language: \(languageName(language) ?? language)", selected: false) {
                     controller.selectDeviceCaptions(language: language)

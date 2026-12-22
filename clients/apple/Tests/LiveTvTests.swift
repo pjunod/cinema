@@ -821,7 +821,7 @@ final class LiveTvTests: XCTestCase {
     /// proper section with the same saved keys: Shared libraries in Sharing,
     /// the Cinema remote switch and Screen invitations in Remotes & devices,
     /// and the Dolby Vision F+ switches in Playback with their detail collapsed.
-    func testDeveloperIsGoneAndItsCardsLiveInTheirOwnSections() throws {
+    func testDeveloperHoldsOnlyUnbuiltWorkAndFinishedCardsLiveInTheirSections() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../Sources")
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("LiveTvDeveloperView.swift").standardizedFileURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("DolbyVisionRefitDeveloperCard.swift").standardizedFileURL.path))

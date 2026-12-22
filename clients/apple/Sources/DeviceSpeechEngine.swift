@@ -80,7 +80,9 @@ enum DeviceSpeechEngine {
             throw DeviceSpeechError.unsupported
         }
         let buffer = try DeviceCaptionAudio.convert(source, to: format)
-        let analyzer = SpeechAnalyzer(modules: [module])
+        // One analyzer per window; the model itself stays loaded between them.
+        let analyzer = SpeechAnalyzer(modules: [module],
+                                      options: .init(priority: .utility, modelRetention: .lingering))
         let collected = Task { () throws -> [DeviceWord] in
             var words: [DeviceWord] = []
             for try await result in module.results where result.isFinal {
@@ -91,21 +93,38 @@ enum DeviceSpeechEngine {
         let (stream, input) = AsyncStream.makeStream(of: AnalyzerInput.self)
         input.yield(AnalyzerInput(buffer: buffer))
         input.finish()
+        return try await drain(
+            collected,
+            feed: {
+                guard let last = try await analyzer.analyzeSequence(stream) else { return false }
+                try await analyzer.finalizeAndFinish(through: last)
+                return true
+            },
+            abandon: { await analyzer.cancelAndFinishNow() })
+    }
+
+    /// Feed the recognizer and collect its words. The results are awaited only
+    /// after `feed` says it finalized the input, which is what ends them; every
+    /// other way out cancels the collector without waiting for it.
+    static func drain(_ collected: Task<[DeviceWord], Error>,
+                      feed: () async throws -> Bool,
+                      abandon: @escaping @Sendable () async -> Void) async throws -> [DeviceWord] {
         do {
-            try await withTaskCancellationHandler {
-                if let last = try await analyzer.analyzeSequence(stream) {
-                    try await analyzer.finalizeAndFinish(through: last)
-                } else {
-                    await analyzer.cancelAndFinishNow()
+            return try await withTaskCancellationHandler {
+                guard try await feed() else {
+                    collected.cancel()
+                    await abandon()
+                    return []
                 }
+                try Task.checkCancellation()
+                return try await collected.value
             } onCancel: {
-                Task { await analyzer.cancelAndFinishNow() }
+                collected.cancel()
+                Task { await abandon() }
             }
-            try Task.checkCancellation()
-            return try await collected.value
         } catch {
             collected.cancel()
-            await analyzer.cancelAndFinishNow()
+            await abandon()
             throw error
         }
     }

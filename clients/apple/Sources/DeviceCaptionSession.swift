@@ -21,6 +21,10 @@ struct DeviceCaptionBackend {
         return .from(thermal: process.thermalState, lowPower: process.isLowPowerModeEnabled)
     }
     var wait: (_ seconds: Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+    /// Spoken languages the recognizer offers, for a soundtrack that names none.
+    var languages: () async -> [String] = {
+        DeviceCaptionLanguage.codes(await DeviceSpeechEngine.inventory().supported)
+    }
 
     static func live(api: PlurxAPI) -> DeviceCaptionBackend {
         DeviceCaptionBackend(
@@ -49,6 +53,8 @@ enum DeviceCaptionStats {
 @MainActor
 final class DeviceCaptionSession: ObservableObject {
     struct Sample: Equatable {
+        /// Where the viewer is: the destination while a seek is outstanding,
+        /// the player's clock otherwise (`positionForPlaybackIntent`).
         var position: Int
         var base: Int
         var rate: Double
@@ -75,12 +81,16 @@ final class DeviceCaptionSession: ObservableObject {
     @Published private(set) var support: DeviceSpeechSupport?
     /// The menu is asking which language the soundtrack speaks.
     @Published var choosingLanguage = false
+    /// What that question offers.
+    @Published private(set) var languages: [String] = []
 
     private(set) var source: Source?
     private(set) var schedule = DeviceCaptionSchedule()
     private(set) var inFlight: DeviceCaptionWindow?
     private var cues: [CaptionCue] = []
     private var chosenLanguage: String?
+    /// Only the viewer's own choice may start a language model download.
+    private var mayDownload = false
     private var loop: Task<Void, Never>?
     private var probe: Task<Void, Never>?
     private var generation = 0
@@ -94,7 +104,7 @@ final class DeviceCaptionSession: ObservableObject {
             mediaChanged()
             return
         }
-        let resume = selected && source?.fileId == next.fileId
+        let wasSelected = selected && source?.fileId == next.fileId
         retire()
         source = next
         probe = Task { [weak self] in
@@ -103,10 +113,19 @@ final class DeviceCaptionSession: ObservableObject {
             guard !Task.isCancelled, let self, self.source?.audioIndex == next.audioIndex else { return }
             if next.language != nil { self.support = value }
             else if case .unavailable = value { self.support = value }
+            guard next.language == nil else { return }
+            let languages = await next.backend.languages()
+            guard !Task.isCancelled, self.source?.audioIndex == next.audioIndex else { return }
+            self.languages = languages
         }
         // A soundtrack change keeps captions on when the new one says what it
         // speaks; otherwise the viewer has to choose again.
-        if resume, next.language != nil { start() }
+        guard wasSelected else { return }
+        if next.language != nil {
+            select(mayDownload: false)
+        } else {
+            notice = "This soundtrack names no language. Choose Caption on this device again."
+        }
     }
 
     /// The viewer's own choice to caption here. `language` is what they chose
@@ -115,11 +134,24 @@ final class DeviceCaptionSession: ObservableObject {
         guard source != nil else { return }
         if let language { chosenLanguage = language }
         guard self.language != nil else {
+            // Cleared first so that asking again is said again.
+            notice = nil
             notice = "Choose the spoken language."
             return
         }
+        select(mayDownload: true)
+    }
+
+    private func select(mayDownload: Bool) {
+        self.mayDownload = mayDownload
         selected = true
         restart()
+    }
+
+    /// Captions cannot continue: stop showing them as selected and say why.
+    private func stop(_ reason: String) {
+        deselect()
+        notice = reason
     }
 
     func deselect() {
@@ -133,6 +165,7 @@ final class DeviceCaptionSession: ObservableObject {
         deselect()
         probe?.cancel(); probe = nil
         source = nil; support = nil; chosenLanguage = nil; choosingLanguage = false
+        languages = []; mayDownload = false
     }
 
     /// Item attachments, rate and pause changes republish; a viewer seek also
@@ -143,32 +176,35 @@ final class DeviceCaptionSession: ObservableObject {
             let destination = positionMs ?? source.sample().position
             if schedule.seek(to: destination, inFlight: inFlight) {
                 cues = []
-                restart(destination: destination)
+                restart()
             }
         }
         publish()
     }
 
-    private func restart(destination: Int? = nil) {
+    private func restart() {
         generation += 1
         loop?.cancel()
         inFlight = nil
         let captured = generation
-        loop = Task { [weak self] in await self?.run(captured, destination: destination) }
+        loop = Task { [weak self] in await self?.run(captured) }
     }
 
     private func current(_ captured: Int) -> Bool {
         captured == generation && !Task.isCancelled && source?.current() == true
     }
 
-    private func run(_ captured: Int, destination: Int?) async {
+    private func run(_ captured: Int) async {
         guard let source, let language else { return }
-        var destination = destination
         notice = "Preparing captions on this device"
         var value = await source.backend.support(language)
         guard current(captured) else { return }
         support = value
         if case .downloadable(let locale) = value {
+            guard mayDownload else {
+                stop("This soundtrack's language needs a model download. Choose Caption on this device to start it.")
+                return
+            }
             notice = "Downloading the language model"
             do {
                 try await source.backend.install(locale) { [weak self] fraction in
@@ -177,7 +213,7 @@ final class DeviceCaptionSession: ObservableObject {
                 }
             } catch {
                 guard current(captured) else { return }
-                notice = "The language model could not be downloaded: \(error.localizedDescription)"
+                stop("The language model could not be downloaded: \(error.localizedDescription)")
                 return
             }
             guard current(captured) else { return }
@@ -186,16 +222,13 @@ final class DeviceCaptionSession: ObservableObject {
             notice = "Preparing captions on this device"
         }
         guard case .installed(let locale) = value else {
-            if case .unavailable(let reason) = value { notice = reason }
+            if case .unavailable(let reason) = value { stop(reason) }
             return
         }
         var failures = 0
         while current(captured) {
             let sample = source.sample()
-            // Until the player reaches a seek destination its clock still
-            // reports the old place.
-            if let target = destination, abs(sample.position - target) < 2_000 { destination = nil }
-            let position = destination ?? sample.position
+            let position = sample.position
             let pressure = source.backend.pressure()
             let horizon = DeviceCaptionSchedule.horizonMs(rate: sample.rate, pressure: pressure)
             guard let next = schedule.next(positionMs: position, durationMs: source.durationMs(),
@@ -219,7 +252,7 @@ final class DeviceCaptionSession: ObservableObject {
                                           elapsed: ProcessInfo.processInfo.systemUptime - began)
                 let seam = schedule.completed(next)
                 cues = DeviceCaptionSchedule.merge(cues, DeviceCaptionCues.cues(words: words, window: next), seamMs: seam)
-                let floor = schedule.prune(positionMs: destination ?? source.sample().position)
+                let floor = schedule.prune(positionMs: source.sample().position)
                 cues.removeAll { $0.endMs < floor }
                 inFlight = nil
                 failures = 0
@@ -237,11 +270,13 @@ final class DeviceCaptionSession: ObservableObject {
                     return
                 default:
                     failures += 1
-                    if failures >= 3 {
-                        notice = "Captions on this device stopped: \(error.localizedDescription)"
+                    // The playback create ladder: three retries, then say so.
+                    guard failures <= PlaybackCreateRetry.backoffMs.count else {
+                        stop("Captions on this device stopped: \(error.localizedDescription)")
                         return
                     }
-                    do { try await source.backend.wait(Double(failures * 2)) } catch { return }
+                    let delayMs = PlaybackCreateRetry.backoffMs[failures - 1]
+                    do { try await source.backend.wait(Double(delayMs) / 1000) } catch { return }
                 }
             }
         }

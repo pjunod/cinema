@@ -1728,7 +1728,7 @@ commits = ["a1e666719c3f54aaec7a1fc4cddbb78bdfb0e052"]
 source = "clients/apple/Sources/SettingsView.swift"
 source_anchor = "struct SettingsDisclosure<Content: View>: View {"
 test = "clients/apple/Tests/LiveTvTests.swift"
-test_anchor = "testDeveloperIsGoneAndItsCardsLiveInTheirOwnSections"
+test_anchor = "testDeveloperHoldsOnlyUnbuiltWorkAndFinishedCardsLiveInTheirSections"
 
 [[fixes]]
 id = "android.retain-output-mid-playback-explicit-false"
@@ -2257,7 +2257,7 @@ supplements = "https.apple-unit-current-contracts"
 source = "clients/apple/Tests/LiveTvTests.swift"
 source_anchor = 'XCTAssertFalse(settings.contains("case developer"))'
 test = "clients/apple/Tests/LiveTvTests.swift"
-test_anchor = 'testDeveloperIsGoneAndItsCardsLiveInTheirOwnSections'
+test_anchor = 'testDeveloperHoldsOnlyUnbuiltWorkAndFinishedCardsLiveInTheirSections'
 
 [[fixes]]
 id = "https.apple-native-adaptive-sidebar-fixture"
@@ -8420,7 +8420,7 @@ commits = ["7e38cadc0c73de80f73de23e66bd951371a16306"]
 source = 'clients/apple/Sources/SettingsView.swift'
 source_anchor = 'Toggle("Enable Cinema remotes on this installation", isOn: $cinemaRemoteEnabled)'
 test = "clients/apple/Tests/LiveTvTests.swift"
-test_anchor = 'testDeveloperIsGoneAndItsCardsLiveInTheirOwnSections'
+test_anchor = 'testDeveloperHoldsOnlyUnbuiltWorkAndFinishedCardsLiveInTheirSections'
 
 [[fixes]]
 id = "android.dolby-vision-profile-badge-parity"
@@ -9554,7 +9554,7 @@ supplements = "https.qualification-client-corrections"
 source = 'clients/apple/Sources/SettingsView.swift'
 source_anchor = 'DiagnosticReportButton()'
 test = "clients/apple/Tests/LiveTvTests.swift"
-test_anchor = 'testDeveloperIsGoneAndItsCardsLiveInTheirOwnSections'
+test_anchor = 'testDeveloperHoldsOnlyUnbuiltWorkAndFinishedCardsLiveInTheirSections'
 
 [[fixes]]
 id = "https.apple-auto-tick-source-contract-retains-parameterized-function"

@@ -128,15 +128,19 @@ final class DeviceCaptionSessionTests: XCTestCase {
         var fetched: [DeviceCaptionWindow] = []
         var block = false
         var cancelled = 0
+        var failing = false
+        var installs = 0
+        var waits: [Double] = []
     }
 
     private func source(_ world: World, audio: Int = 0, language: String? = "en",
                         support: DeviceSpeechSupport = .installed(Locale(identifier: "en_US"))) -> DeviceCaptionSession.Source {
         var backend = DeviceCaptionBackend(
             support: { _ in support },
-            install: { _, _ in },
+            install: { _, _ in await MainActor.run { world.installs += 1 } },
             fetch: { _, _, window in
                 await MainActor.run { world.fetched.append(window) }
+                if await MainActor.run(body: { world.failing }) { throw DeviceCaptionFetchError.failed(status: 500) }
                 if await MainActor.run(body: { world.block }) {
                     do { try await Task.sleep(for: .seconds(30)) } catch {
                         await MainActor.run { world.cancelled += 1 }
@@ -147,7 +151,11 @@ final class DeviceCaptionSessionTests: XCTestCase {
             },
             transcribe: { _, _ in [DeviceWord(startMs: 1_000, endMs: 2_000, text: "words")] })
         backend.pressure = { .normal }
-        backend.wait = { _ in try await Task.sleep(for: .milliseconds(5)) }
+        backend.wait = { seconds in
+            await MainActor.run { world.waits.append(seconds) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        backend.languages = { DeviceCaptionLanguage.codes(["en_US", "en_GB", "ar_SA"]) }
         return DeviceCaptionSession.Source(
             fileId: 1, audioIndex: audio, language: language, durationMs: { 600_000 },
             sample: { .init(position: world.position, base: 0, rate: 1, audioOffsetMs: 250) },
@@ -212,6 +220,111 @@ final class DeviceCaptionSessionTests: XCTestCase {
         try await settle { world.fetched.count == 8 }
         session.configure(source(world, audio: 2, language: nil))
         XCTAssertFalse(session.selected)
+    }
+
+    /// The player lags behind a seek and then plays past the destination.
+    func testASeekThePlayerNeverSamplesNearTheDestinationKeepsFollowing() async throws {
+        let world = World(), session = DeviceCaptionSession()
+        session.configure(source(world))
+        session.start()
+        try await settle { world.fetched.count == 4 }
+        session.mediaChanged(seek: true, positionMs: 300_000)
+        world.position = 310_000
+        try await settle { world.fetched.contains { $0.fromMs >= 300_000 } }
+        world.position = 500_000
+        try await settle { world.fetched.contains { $0.fromMs <= 500_000 && $0.endMs > 500_000 } }
+    }
+
+    func testASeekThenANudgeInsideTheWindowInFlightKeepsFollowing() async throws {
+        let world = World(), session = DeviceCaptionSession()
+        session.configure(source(world))
+        session.start()
+        try await settle { world.fetched.count == 4 }
+        world.block = true
+        session.mediaChanged(seek: true, positionMs: 300_000)
+        try await settle { world.fetched.count == 5 }
+        world.block = false
+        session.mediaChanged(seek: true, positionMs: 310_000)
+        world.position = 500_000
+        session.mediaChanged(seek: true, positionMs: 310_000)
+        session.configure(source(world))
+        try await settle { world.fetched.contains { $0.fromMs <= 500_000 && $0.endMs > 500_000 } }
+    }
+
+    func testPersistentFailureRetriesOnTheLadderThenStopsVisibly() async throws {
+        let world = World(), session = DeviceCaptionSession()
+        world.failing = true
+        session.configure(source(world))
+        session.start()
+        try await settle { !session.selected }
+        XCTAssertEqual(world.waits, [1, 2, 4])
+        XCTAssertEqual(world.fetched.count, 4)
+        XCTAssertTrue(session.notice?.hasPrefix("Captions on this device stopped") == true)
+    }
+
+    func testASoundtrackChangeNeverDownloadsAModel() async throws {
+        let world = World(), session = DeviceCaptionSession()
+        session.configure(source(world))
+        session.start()
+        try await settle { world.fetched.count == 4 }
+        session.configure(source(world, audio: 1, language: "de",
+                                 support: .downloadable(Locale(identifier: "de_DE"))))
+        try await settle { !session.selected }
+        XCTAssertEqual(world.installs, 0)
+        XCTAssertNotNil(session.notice)
+        session.start()
+        try await settle { world.installs == 1 }
+    }
+
+    func testAnUntaggedSoundtrackOffersTheRecognizersLanguages() async throws {
+        let world = World(), session = DeviceCaptionSession()
+        session.configure(source(world, language: nil))
+        try await settle { session.languages == ["ar", "en"] }
+    }
+
+    func testThePlayerSaysWhatDeviceCaptionsReport() async throws {
+        let world = World(), controller = PlayerController()
+        controller.deviceCaptions.configure(source(world, support: .unavailable("No recognizer here.")))
+        controller.deviceCaptions.start()
+        try await settle { controller.surface.surface.detail == "No recognizer here." }
+        XCTAssertEqual(controller.surface.surface.source, "degraded_notice")
+    }
+
+    func testOfflineAndSharedPlaybackAreExcludedAndDirectPlayHasNoOffset() {
+        func eligible(_ method: String?, shared: Bool = false) -> Bool {
+            PlayerController.deviceCaptionsEligible(fileId: 7, decisionMethod: method, shared: shared)
+        }
+        XCTAssertTrue(eligible("direct_play"))
+        XCTAssertFalse(eligible("offline"))
+        XCTAssertFalse(eligible("direct_play", shared: true))
+        XCTAssertFalse(eligible(nil))
+        XCTAssertEqual(PlayerController.deviceCaptionOffsetMs(direct: true, decided: 250), 0)
+        XCTAssertEqual(PlayerController.deviceCaptionOffsetMs(direct: false, decided: 250), 250)
+    }
+
+    /// Results that never end must not hold a window that consumed no audio.
+    func testAWindowThatFeedsNothingNeverWaitsForResults() async throws {
+        let never = Task<[DeviceWord], Error> {
+            await withCheckedContinuation { (_: CheckedContinuation<Void, Never>) in }
+            return []
+        }
+        var finished = false
+        let run = Task { @MainActor in
+            _ = try await DeviceSpeechEngine.drain(never, feed: { false }, abandon: {})
+            finished = true
+        }
+        try await settle { finished }
+        run.cancel()
+    }
+
+    /// Only `SFSpeechRecognizer.requestAuthorization` uses the speech key.
+    func testNoSpeechPermissionIsDeclaredOrRequested() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("..")
+        for path in ["project.yml", "Sources/DeviceSpeechEngine.swift", "Sources/DeviceCaptionSession.swift"] {
+            let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+            XCTAssertFalse(text.contains("NSSpeechRecognitionUsageDescription"), path)
+            XCTAssertFalse(text.contains("requestAuthorization"), path)
+        }
     }
 
     func testAnUnavailableRecognizerSaysWhyAndFetchesNothing() async throws {
