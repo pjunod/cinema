@@ -15,6 +15,7 @@ root that matches at a path-component boundary. Its key is
 is removed for the root identity except for `/`. Root budgets are shared
 across the cluster; independent roots do not acquire a node-wide cap by
 default.
+
 These limits are replicated state of one cluster. A separate Cinema, such as
 a standalone server, that reads the same library is invisible to them, so a
 limit of one reader per disk holds only while every Cinema reading that disk

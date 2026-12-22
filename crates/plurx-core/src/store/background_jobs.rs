@@ -918,8 +918,7 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     -- phase of an accepted artifact repair, the repair build of a published
     -- fragment index no holder can serve, a follow-on step a running job
     -- enqueues to finish (`enqueue_continuation`), and a title scan a waiting
-    -- viewer starts (`viewer_waited`; its playback waiter is attached after,
-    -- when its insert still applies).
+    -- viewer starts (`viewer_waited`; its playback waiter commits with it).
     WHEN active_job IS NULL AND json_type(body, '$.legacy_key') IS NULL
       AND json_type(body, '$.delivery_parent') IS NULL AND json_type(body, '$.analysis_request') IS NULL
       AND json_type(body, '$.subtitle_request') IS NULL AND json_type(body, '$.offline_join') IS NULL
