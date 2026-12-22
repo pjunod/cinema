@@ -3913,6 +3913,7 @@ while True:
                             native_raster: (64, 64),
                             rate: (24, 1),
                             origin: (0, 1),
+                            enhancement_index: None,
                         },
                         duration_ms: 2000,
                         envelope: plurx_core::transcode::EnhancementRateEnvelope::resolve(
@@ -4091,6 +4092,7 @@ while True:
                 native_raster: (64, 64),
                 rate: (24, 1),
                 origin: (0, 1),
+                enhancement_index: None,
             },
             duration_ms: 2_000,
             envelope: plurx_core::transcode::EnhancementRateEnvelope::resolve(

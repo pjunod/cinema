@@ -98,6 +98,7 @@ pub const LAYERS_FIELD: &str = "plurx_dv_layers_v1";
 
 /// The layers of a source that every playback route can serve: the base is the
 /// first video stream, which `-map 0:v:0` selects, and shows as HDR10 alone.
+/// Both count time alike, so a copy can pair their samples exactly.
 pub fn playable_layers(document: &Value) -> Option<SplitLayers> {
     let layers = split_layers(document)?;
     let first = document
@@ -106,7 +107,18 @@ pub fn playable_layers(document: &Value) -> Option<SplitLayers> {
         .iter()
         .find(|stream| stream.get("codec_type").and_then(Value::as_str) == Some("video"))?;
     let pq = first.get("color_transfer").and_then(Value::as_str) == Some("smpte2084");
-    (index(first) == Some(layers.base) && pq).then_some(layers)
+    let clock = |stream: &Value| {
+        stream
+            .get("time_base")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let enhancement = pictures(document).find(|s| index(s) == Some(layers.enhancement))?;
+    let one_clock = match (clock(first), clock(enhancement)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    (index(first) == Some(layers.base) && pq && one_clock).then_some(layers)
 }
 
 /// [`playable_layers`]' enhancement track, from a stored probe.

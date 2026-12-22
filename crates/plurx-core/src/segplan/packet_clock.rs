@@ -71,7 +71,7 @@ pub struct SourceFragmentClock {
 ///
 /// A sample whose RPU was folded in from a metadata track
 /// (`fmp4::metadata_track`) holds one unit its clock packet never had, so it
-/// also matches, as exactly, by either size without that unit.
+/// matches, as exactly, by either size without that unit.
 pub fn packet_size_frames_sample(
     packet_size: u64,
     sample: &crate::fmp4::Sample,
@@ -93,6 +93,17 @@ fn packet_size_frames_kept_sample(
 ) -> bool {
     let dropped = u64::from(dropped);
     let size = u64::from(sample.size) + dropped;
+    if video.joined_rpus {
+        // An RPU closes its picture, so Annex B gives it a three-byte start code.
+        let width = video.nal_length_size;
+        return bytes.is_some_and(|bytes| {
+            crate::fmp4::sole_rpu_len(bytes, width).is_some_and(|rpu| {
+                packet_size + rpu + u64::from(width) == size
+                    || crate::fmp4::hevc_sample_cbs_annex_b_len(bytes, width)
+                        .is_ok_and(|annex_b| packet_size + rpu + 3 == annex_b as u64 + dropped)
+            })
+        });
+    }
     if packet_size == size {
         return true;
     }
@@ -105,15 +116,7 @@ fn packet_size_frames_kept_sample(
     let Ok(annex_b) = crate::fmp4::hevc_sample_cbs_annex_b_len(bytes, video.nal_length_size) else {
         return false;
     };
-    let annex_b = annex_b as u64 + dropped;
-    if packet_size == annex_b {
-        return true;
-    }
-    // An RPU closes its picture, so Annex B gives it a three-byte start code.
-    crate::fmp4::sole_rpu_len(bytes, video.nal_length_size).is_some_and(|rpu| {
-        packet_size + rpu + u64::from(video.nal_length_size) == size
-            || packet_size + rpu + 3 == annex_b
-    })
+    packet_size == annex_b as u64 + dropped
 }
 
 /// Associate every selected-video sample with its same-input clock packet.

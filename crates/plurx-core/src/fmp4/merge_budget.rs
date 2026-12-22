@@ -331,6 +331,7 @@ mod tests {
                 has_edit_list: false,
                 codec: Some(VideoCodec::H264),
                 dolby_vision_config: false,
+                joined_rpus: false,
                 nal_length_size: 4,
                 default_sample_duration: 3_000,
                 default_sample_size: 4,

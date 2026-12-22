@@ -1254,6 +1254,7 @@ mod tests {
             has_edit_list: false,
             codec: Some(VideoCodec::Hevc),
             dolby_vision_config: true,
+            joined_rpus: false,
             nal_length_size: 4,
             default_sample_duration: 0,
             default_sample_size: 0,

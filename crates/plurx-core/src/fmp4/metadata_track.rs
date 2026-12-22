@@ -18,6 +18,10 @@
 //! first sample of every other track over it. [`MetadataTrack::accept`] holds
 //! the first fragments until the picture's RPU arrives, drops the lead-in, and
 //! gives the tracks the times the same copy has without a metadata track.
+//!
+//! **A fragment may end between a picture and its RPU.** `frag_keyframe` also
+//! cuts at a keyframe of the metadata track, which need not be one of the
+//! picture's. Such a fragment waits for the next and joins it.
 
 use std::collections::BTreeMap;
 
@@ -30,7 +34,8 @@ use super::{
 const RPU: u8 = 62;
 /// End of sequence and end of bitstream: nothing of the picture follows them.
 const ENDINGS: [u8; 2] = [36, 37];
-/// The fragments a start may hold. One keyframe group of lead-in needs two.
+/// The fragments that may wait for an RPU. One keyframe group of lead-in needs
+/// two.
 const MAX_HELD: usize = 32;
 
 #[derive(Debug)]
@@ -39,8 +44,10 @@ pub(super) struct MetadataTrack {
     picture: Track,
     /// The tracks left when the metadata track is gone.
     served: Vec<Track>,
-    /// Fragments waiting for the first picture's RPU. `None` once it was found.
-    held: Option<Vec<Fragment>>,
+    /// Fragments with a picture whose RPU has not arrived.
+    held: Vec<Fragment>,
+    /// The first picture's RPU was found.
+    aligned: bool,
     /// What the lead-in added to every track's times, in seconds.
     lead: Option<Seconds>,
     /// Tracks already served, for a lead that a late track's first sample hides.
@@ -162,6 +169,9 @@ pub(super) fn detach(init: Init) -> Result<(Init, Option<MetadataTrack>), Fmp4Er
     }
     let mut tracks = init.tracks;
     tracks.retain(|track| track.id != id);
+    for track in tracks.iter_mut().filter(|track| track.id == picture.id) {
+        track.joined_rpus = true;
+    }
     let served = tracks.clone();
     Ok((
         Init { bytes: out, tracks },
@@ -169,7 +179,8 @@ pub(super) fn detach(init: Init) -> Result<(Init, Option<MetadataTrack>), Fmp4Er
             metadata,
             picture,
             served,
-            held: Some(Vec::new()),
+            held: Vec::new(),
+            aligned: false,
             lead: None,
             begun: Vec::new(),
         }),
@@ -219,33 +230,44 @@ fn with_rpu(sample: &[u8], length_size: u8, rpu: &[u8]) -> Result<Vec<u8>, Fmp4E
 
 impl MetadataTrack {
     /// The next fragment with each RPU moved into its picture, or `None` while
-    /// the start still waits for the first picture's RPU.
+    /// a picture still waits for its RPU.
     pub(super) fn accept(&mut self, fragment: Fragment) -> Result<Option<Fragment>, Fmp4Error> {
-        let Some(held) = &mut self.held else {
-            let lines = lines(std::slice::from_ref(&fragment))?;
-            return self.join(lines, sequence(&fragment)?).map(Some);
-        };
-        held.push(fragment);
-        if held.len() > MAX_HELD {
-            return refuse("Dolby Vision metadata never reaches its first picture");
+        self.held.push(fragment);
+        if self.held.len() > MAX_HELD {
+            return refuse("Dolby Vision metadata never reaches its picture");
         }
-        let mut lines = lines(held)?;
-        let first = sequence(&held[0])?;
-        if !self.align(&mut lines)? {
+        let last = |id: u32| {
+            let tracks = self.held.iter().rev().filter_map(|held| held.track(id));
+            tracks.filter_map(last_decode).next()
+        };
+        // The two tracks share a timescale, and FFmpeg writes them in decode
+        // order.
+        if last(self.metadata.id) < last(self.picture.id) {
             return Ok(None);
         }
-        self.held = None;
+        let mut lines = lines(&self.held)?;
+        if !self.aligned {
+            if !self.align(&mut lines)? {
+                return Ok(None);
+            }
+            self.aligned = true;
+        }
+        let first = sequence(&self.held[0])?;
+        self.held.clear();
         self.join(lines, first).map(Some)
     }
 
-    /// A stream that ends while its start is still held was never paired.
+    /// Bytes of the fragments waiting for an RPU.
+    pub(super) fn held(&self) -> usize {
+        self.held.iter().map(Fragment::len).sum()
+    }
+
+    /// A stream that ends while a picture still waits was never paired.
     pub(super) fn finish(&self) -> Result<(), Fmp4Error> {
-        match &self.held {
-            Some(held) if !held.is_empty() => {
-                refuse("the copy ended before its first picture's Dolby Vision metadata")
-            }
-            _ => Ok(()),
+        if self.held.is_empty() {
+            return Ok(());
         }
+        refuse("the copy ended before a picture's Dolby Vision metadata")
     }
 
     /// Finds the first picture's RPU and undoes the lead-in before it.
@@ -436,6 +458,15 @@ fn take(rpus: &mut Rpus, picture: &Timed) -> Option<Vec<u8>> {
     rpu.take()
 }
 
+/// When a track's last sample in a fragment decodes.
+fn last_decode(track: &super::TrackFragment) -> Option<u64> {
+    let last = track.samples().last()?;
+    let end = track.samples().fold(track.base_decode_time, |at, sample| {
+        at.saturating_add(u64::from(sample.duration))
+    });
+    Some(end - u64::from(last.duration))
+}
+
 /// Every track's samples across consecutive fragments.
 fn lines(fragments: &[Fragment]) -> Result<Vec<Line>, Fmp4Error> {
     let mut lines: Vec<Line> = Vec::new();
@@ -535,7 +566,14 @@ mod tests {
     /// The fixture as a two-track copy: base pictures in the fixture's video
     /// track, their RPUs in a last track whose record declares `record`.
     fn split(record: &DolbyVisionRecord, edit: impl Fn(&mut Vec<Parts>)) -> Vec<u8> {
-        let (init, fragments) = joined();
+        split_of(joined(), record, edit)
+    }
+
+    fn split_of(
+        (init, fragments): (Init, Vec<Fragment>),
+        record: &DolbyVisionRecord,
+        edit: impl Fn(&mut Vec<Parts>),
+    ) -> Vec<u8> {
         let video = init.video().expect("video").clone();
         let mut extra = project_init(&init, video.id).expect("video alone");
         set_dolby_vision_record(&mut extra, record).expect("record");
@@ -691,6 +729,14 @@ mod tests {
         assert!(error.to_string().contains("ended before"), "{error}");
     }
 
+    fn marked(init: &Init, joined: bool) -> Vec<Track> {
+        let mut tracks = init.tracks.clone();
+        for track in tracks.iter_mut().filter(|t| t.kind == TrackKind::Video) {
+            track.joined_rpus = joined;
+        }
+        tracks
+    }
+
     /// Every sample's times, sync flag and bytes.
     fn pictures(fragment: &Fragment, id: u32) -> Vec<(i128, u32, i64, u32, Vec<u8>)> {
         let lines = lines(std::slice::from_ref(fragment)).expect("samples");
@@ -726,14 +772,17 @@ mod tests {
         assert!(init.track(EXTRA).is_none());
         let mut plain = original_init.clone();
         remove_dolby_vision_record(&mut plain).expect("plain");
-        assert_eq!(init.tracks, plain.tracks);
         assert!(locate_hvcc(&init.bytes).expect("entry").is_some());
         let mut reparsed = FragmentReader::new();
         reparsed.push(&init.bytes);
+        let Some(Unit::Init(reparsed)) = reparsed.next_unit().expect("init") else {
+            panic!("no init");
+        };
         assert_eq!(
-            reparsed.next_unit().expect("init"),
-            Some(Unit::Init(init.clone()))
+            (&reparsed.bytes, &reparsed.tracks),
+            (&init.bytes, &marked(&plain, false))
         );
+        assert_eq!(init.tracks, marked(&plain, true));
 
         assert_eq!(fragments.len(), original.len());
         for (folded, original) in fragments.iter().zip(&original) {
@@ -745,6 +794,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_fragment_cut_before_its_last_rpu_waits_for_it() {
+        let (_, original) = joined();
+        // The metadata track's own keyframe ends the fragment early.
+        let cut = split(&record(false), |all| {
+            let (id, base, samples) = all[0].last_mut().expect("metadata");
+            assert_eq!(*id, EXTRA);
+            let late = samples.pop().expect("sample");
+            let at = samples
+                .iter()
+                .fold(*base, |at, (sample, _)| at + u64::from(sample.duration));
+            match all.get_mut(1) {
+                Some(next) => {
+                    let (_, base, samples) = next.last_mut().expect("metadata");
+                    *base = at;
+                    samples.insert(0, late);
+                }
+                None => all.push(vec![(EXTRA, at, vec![late])]),
+            }
+        });
+        let (init, fragments) = units(&cut).expect("folded");
+        let video = init.video().expect("video").id;
+        let all = |fragments: &[Fragment]| -> Vec<_> {
+            fragments.iter().flat_map(|f| pictures(f, video)).collect()
+        };
+        assert_eq!(all(&fragments), all(&original));
+        assert_eq!(fragments.len(), original.len().max(2) - 1);
+    }
+
+    /// A range copy frames its own fragments and drops their slice data; the
+    /// RPUs still reach their pictures, whose clock counts them without.
+    #[test]
+    fn a_measured_range_joins_its_metadata() {
+        use crate::segplan::{
+            observed_range::{ObservedRangeAssembler, ObservedUnit},
+            ranges::SourceTimestamp,
+        };
+        let source = units(include_bytes!(
+            "../../tests/fixtures/dv-runtime/authored.mp4"
+        ))
+        .expect("fixture");
+        let (init, original) = source.clone();
+        let video = init.video().expect("video").clone();
+        let media = split_of(source, &record(false), |_| {});
+        let mut clock = format!("#tb 0: 1/{}\n#media_type 0: video\n", video.timescale);
+        for fragment in &original {
+            for (decode, duration, cto, _, bytes) in pictures(fragment, video.id) {
+                let packet = apart(&bytes, video.nal_length_size).0.len();
+                let present = decode + i128::from(cto);
+                clock += &format!("0, {decode}, {present}, {duration}, {packet}, 0x00000001\n");
+            }
+        }
+        let origin = SourceTimestamp {
+            dts: 0,
+            time_base_num: 1,
+            time_base_den: video.timescale,
+        };
+        let mut assembler =
+            ObservedRangeAssembler::new(origin, 0, 4096, 1 << 24).expect("assembler");
+        assert_eq!(
+            assembler
+                .feed_clock(clock.as_bytes())
+                .expect("clock")
+                .consumed,
+            clock.len()
+        );
+        let (mut at, mut rows) = (0, 0);
+        while at < media.len() {
+            let fed = assembler.feed_media(&media[at..]).expect("media");
+            at += fed.consumed;
+            if let Some(ObservedUnit::Fragment { fragment, .. }) = fed.event {
+                assert_eq!(fragment.kept().tracks.len(), 1);
+                assert!(fragment.held_len() < original[rows].len());
+                let kept = pictures(fragment.kept(), video.id);
+                for (kept, whole) in kept.iter().zip(pictures(&original[rows], video.id)) {
+                    assert_eq!(
+                        apart(&kept.4, video.nal_length_size).1,
+                        apart(&whole.4, video.nal_length_size).1
+                    );
+                }
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, original.len());
     }
 
     #[test]
@@ -765,7 +900,9 @@ mod tests {
             "{error}"
         );
         let short = split(&record(false), |all| {
-            all[0].last_mut().expect("metadata").2.pop();
+            let samples = &mut all[0].last_mut().expect("metadata").2;
+            let (missing, _) = samples.remove(1);
+            samples[0].0.duration += missing.duration;
         });
         let error = units(&short).expect_err("missing metadata");
         assert!(

@@ -705,6 +705,9 @@ pub struct Track {
     /// the Dolby configuration and RPUs while leaving the file-level `dby1`
     /// compatible brand behind.
     pub dolby_vision_config: bool,
+    /// Each sample holds an RPU that came from a separate metadata track
+    /// (`metadata_track`), so FFmpeg's own packet for it is that much shorter.
+    pub joined_rpus: bool,
     /// Bytes of the length prefix on each NAL unit inside a sample, from
     /// `hvcC`/`avcC`. Zero when the track has no such record.
     pub nal_length_size: u8,
@@ -1335,6 +1338,25 @@ impl FragmentReader {
     /// one segment's worth is a bug, not a busy moment.
     pub fn buffered(&self) -> usize {
         self.buf.len() - self.pos
+            + self
+                .metadata
+                .as_ref()
+                .map_or(0, metadata_track::MetadataTrack::held)
+    }
+
+    /// A fragment framed outside this reader, with the RPUs of its own
+    /// metadata track moved into the picture as [`Self::next_unit`] does;
+    /// `None` while its pictures wait for theirs.
+    pub fn join_metadata(&mut self, fragment: Fragment) -> Result<Option<Fragment>, Fmp4Error> {
+        match &mut self.metadata {
+            Some(metadata) => metadata.accept(fragment),
+            None => Ok(Some(fragment)),
+        }
+    }
+
+    /// Whether this reader's stream has a metadata track to join.
+    pub fn joins_metadata(&self) -> bool {
+        self.metadata.is_some()
     }
 
     /// The next complete unit, or `Ok(None)` when more bytes are needed.
@@ -1469,12 +1491,8 @@ impl FragmentReader {
                     };
                     self.pos = end;
                     self.compact();
-                    let fragment = match &mut self.metadata {
-                        Some(metadata) => match metadata.accept(fragment)? {
-                            Some(fragment) => fragment,
-                            None => continue,
-                        },
-                        None => fragment,
+                    let Some(fragment) = self.join_metadata(fragment)? else {
+                        continue;
                     };
                     return Ok(Some(Unit::Fragment(fragment)));
                 }
@@ -1719,6 +1737,7 @@ fn parse_trak(payload: &[u8]) -> Result<Track, Fmp4Error> {
         has_edit_list: false,
         codec: None,
         dolby_vision_config: false,
+        joined_rpus: false,
         nal_length_size: 0,
         default_sample_duration: 0,
         default_sample_size: 0,
