@@ -42,8 +42,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PLURX_BUILD_REF");
     println!("cargo:rerun-if-env-changed=PLURX_BUILD_SHA");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!("cargo:rerun-if-env-changed=PLURX_BUILD_UNSTAMPED");
     println!("cargo:rerun-if-changed=build_support/source_date.rs");
     println!("cargo:rerun-if-changed=build_support/source_identity.rs");
+    if unstamped() {
+        return;
+    }
     watch_git_head();
 
     let build = std::env::var("PLURX_BUILD_REF")
@@ -65,6 +69,46 @@ fn main() {
         "cargo:rustc-env=PLURX_BUILT_AT={}",
         built_at(build.ends_with("-dirty"))
     );
+}
+
+/// A lint or test build that names no commit: `PLURX_BUILD_UNSTAMPED=1`.
+///
+/// The stamp changes with every commit, and this script watches `.git` so it
+/// cannot go stale. Cargo rebuilds a crate whenever its build script re-runs,
+/// and rebuilds everything that depends on it, so in CI every job recompiled
+/// this crate and then plurxd-app, plurxd-http and plurxd, whatever the commit
+/// had changed. A Clippy or unit-test build ships nothing and no test reads a
+/// real commit out of it, so those lanes ask for the stamp a build without a
+/// checkout already gets (`unknown`) and a fixed date. Nothing from git is
+/// read, so nothing in `.git` is watched, and the crate stays fresh from one
+/// commit to the next.
+///
+/// It cannot reach a shipped binary: a release profile refuses it, and so does
+/// a build that also names a commit, because the two instructions contradict.
+fn unstamped() -> bool {
+    let set = |name: &str| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
+    if !set("PLURX_BUILD_UNSTAMPED") {
+        return false;
+    }
+    assert!(
+        std::env::var("PLURX_BUILD_UNSTAMPED").as_deref() == Ok("1"),
+        "PLURX_BUILD_UNSTAMPED must be 1 or unset"
+    );
+    assert!(
+        !set("PLURX_BUILD_REF") && !set("PLURX_BUILD_SHA") && !set("SOURCE_DATE_EPOCH"),
+        "PLURX_BUILD_UNSTAMPED cannot be combined with PLURX_BUILD_REF, PLURX_BUILD_SHA or SOURCE_DATE_EPOCH"
+    );
+    assert!(
+        std::env::var("PROFILE").as_deref() != Ok("release"),
+        "PLURX_BUILD_UNSTAMPED is for lint and test builds; a release build must be stamped"
+    );
+    println!("cargo:rustc-env=PLURX_BUILD=unknown");
+    println!("cargo:rustc-env=PLURX_SOURCE_COMMIT=unknown");
+    println!(
+        "cargo:rustc-env=PLURX_BUILT_AT={}",
+        source_date::format_utc(0)
+    );
+    true
 }
 
 /// The source date as `YYYY-MM-DDTHH:MM:SSZ`; see `build_support/source_date.rs`.

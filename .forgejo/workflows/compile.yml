@@ -257,6 +257,10 @@ jobs:
           UNITS: ${{ inputs.units }}
           UNITS_SCOPE: ${{ inputs.units_scope || 'targeted' }}
           UNITS_FILTER: ${{ inputs.units_filter }}
+          # Unit tests build unstamped, as the lane's archive does (the Cargo
+          # cache action, "Leave lint and unit-test builds unstamped"). A
+          # `command` build keeps the real stamp: it may be a binary to run.
+          PLURX_BUILD_UNSTAMPED: "1"
         run: |
           set -euo pipefail
           mkdir -p target/rust-units

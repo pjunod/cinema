@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Give unchanged source files the times a persistent Cargo target last saw.
+
+Cargo decides whether a workspace or vendored (path) crate is fresh from file
+modification times alone: a source newer than the crate's last build is a
+changed source. Every CI job is a fresh checkout, so every file is newer than
+everything in the runner's persistent target, and every plurx crate was rebuilt
+in every job however little had changed. Measured on 2026-12-22 over 24 leased
+VM builds: the Rust unit archive took 15.1 min from an empty target and 16.1 min
+from a populated one, which had kept only the registry crates.
+
+A fixed old time for every file would be wrong the other way: a file whose
+content changed would look untouched and Cargo would keep the stale crate. So
+the time follows the content. The target directory keeps a manifest of
+`path -> (git blob, time)`:
+
+``restore``  (after checkout, before the first cargo command)
+    A tracked file whose blob equals the manifest's gets the manifest's time
+    back. Any other file gets one new time, later than everything the target
+    holds, and is recorded with it. The manifest is left *open*.
+
+``seal``  (the job's cache finalizer, which runs after failures too)
+    Drops every entry whose file no longer has the recorded blob and time, so
+    a step that rewrote sources mid-job (the unit lane checks out the merge
+    base to judge a failure) cannot leave an entry naming content the target
+    was not last built from. Then marks the manifest sealed.
+
+A manifest that is not sealed belonged to a job that never reached its
+finalizer; ``restore`` discards it and the job builds as it did before this
+script existed. The same holds for a manifest from another checkout path or
+format, and for any error: this script only ever makes a build cheaper, it
+never fails one, and when in doubt every file keeps its checkout time.
+
+New times never run backwards: a cache disk can move to a VM whose clock is
+behind, so a new time is at least one second past the manifest's own clock
+floor, which ``seal`` takes from the filesystem that holds the target.
+
+Usage::
+
+    scripts/ci-source-times restore --target DIR [--root DIR]
+    scripts/ci-source-times seal --target DIR [--root DIR]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MANIFEST_NAME = ".plurx-source-times.json"
+FORMAT = 1
+SECOND_NS = 1_000_000_000
+
+
+def say(message: str) -> None:
+    print(f"ci-source-times: {message}")
+
+
+def git(root: Path, *args: str) -> bytes:
+    return subprocess.run(
+        ["git", "-c", f"safe.directory={root}", "-C", str(root), *args],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ).stdout
+
+
+def tracked_blobs(root: Path) -> dict[str, str]:
+    """Path -> blob for every tracked regular file whose content is the index's.
+
+    A file that differs from the index has no known content identity, so it is
+    left out: it keeps its own time and is never recorded.
+    """
+    # Refresh the stat cache first; without it `diff-files` reports every file
+    # whose timestamps `restore` changed.
+    subprocess.run(
+        ["git", "-c", f"safe.directory={root}", "-C", str(root), "update-index", "-q", "--refresh"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    dirty = {
+        name
+        for name in git(root, "diff-files", "--name-only", "-z").decode("utf-8", "surrogateescape").split("\0")
+        if name
+    }
+    blobs: dict[str, str] = {}
+    for record in git(root, "ls-files", "-s", "-z").decode("utf-8", "surrogateescape").split("\0"):
+        if not record:
+            continue
+        meta, _, name = record.partition("\t")
+        mode, blob, stage = meta.split(" ")
+        # Regular files only: no symbolic links (120000), no submodules (160000),
+        # and nothing mid-merge.
+        if not mode.startswith("100") or stage != "0" or name in dirty:
+            continue
+        blobs[name] = blob
+    return blobs
+
+
+def manifest_path(target: Path) -> Path:
+    return target / MANIFEST_NAME
+
+
+def load(target: Path) -> dict | None:
+    try:
+        data = json.loads(manifest_path(target).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("format") != FORMAT:
+        return None
+    files = data.get("files")
+    if not isinstance(files, dict) or not isinstance(data.get("clock_floor_ns"), int):
+        return None
+    for entry in files.values():
+        if (
+            not isinstance(entry, list)
+            or len(entry) != 2
+            or not isinstance(entry[0], str)
+            or not isinstance(entry[1], int)
+        ):
+            return None
+    return data
+
+
+def store(target: Path, data: dict) -> None:
+    path = manifest_path(target)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def discard(target: Path) -> None:
+    try:
+        manifest_path(target).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def job_identity() -> str | None:
+    """This job's name for its own open manifest; None outside a CI job."""
+    parts = [os.environ.get(name, "") for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB")]
+    return "/".join(parts) if parts[0] and parts[2] else None
+
+
+def filesystem_now_ns(target: Path) -> int:
+    """The latest of this machine's clock, the target filesystem's, and the
+    newest thing at the top of the target (what a lost manifest leaves to go by).
+    """
+    probe = target / (MANIFEST_NAME + ".clock")
+    probe.write_bytes(b"")
+    try:
+        latest = max(time.time_ns(), probe.stat().st_mtime_ns)
+    finally:
+        probe.unlink()
+    for entry in os.scandir(target):
+        try:
+            latest = max(latest, entry.stat(follow_symlinks=False).st_mtime_ns)
+        except OSError:
+            continue
+    return latest
+
+
+def restore(root: Path, target: Path) -> None:
+    previous = load(target)
+    reason = None
+    if previous is None:
+        reason = "no usable manifest"
+    elif previous.get("root") != str(root):
+        reason = "the manifest is from another checkout path"
+    elif not previous.get("sealed") and (job_identity() is None or previous.get("job") != job_identity()):
+        # Open and not ours: its job never sealed it.
+        reason = "the last job did not seal its manifest"
+    known = {} if reason else previous["files"]
+    floor = 0 if previous is None else previous["clock_floor_ns"]
+    for _, recorded in known.values():
+        floor = max(floor, recorded)
+    new_time = max(filesystem_now_ns(target), floor + SECOND_NS)
+
+    blobs = tracked_blobs(root)
+    # Open before any time changes: a job that dies from here on leaves a
+    # manifest the next job discards.
+    files: dict[str, list] = {}
+    data = {
+        "format": FORMAT,
+        "root": str(root),
+        "sealed": False,
+        "job": job_identity(),
+        "clock_floor_ns": new_time,
+        "files": files,
+    }
+    store(target, data)
+
+    kept = 0
+    for name, blob in blobs.items():
+        entry = known.get(name)
+        when = entry[1] if entry is not None and entry[0] == blob else new_time
+        try:
+            os.utime(root / name, ns=(when, when), follow_symlinks=False)
+        except OSError:
+            continue
+        files[name] = [blob, when]
+        kept += when != new_time
+    store(target, data)
+    if reason:
+        say(f"every source is new to this target ({reason}); {len(files)} files recorded")
+    else:
+        say(f"{kept} of {len(files)} source files keep the time this target last saw")
+
+
+def seal(root: Path, target: Path) -> None:
+    data = load(target)
+    if (
+        data is None
+        or data.get("root") != str(root)
+        or data.get("sealed")
+        or job_identity() is None
+        or data.get("job") != job_identity()
+    ):
+        say("nothing to seal")
+        return
+    blobs = tracked_blobs(root)
+    files = data["files"]
+    dropped = 0
+    for name in list(files):
+        blob, when = files[name]
+        try:
+            same = blobs.get(name) == blob and (root / name).stat(follow_symlinks=False).st_mtime_ns == when
+        except OSError:
+            same = False
+        if not same:
+            del files[name]
+            dropped += 1
+    data["sealed"] = True
+    data["clock_floor_ns"] = max(data["clock_floor_ns"], filesystem_now_ns(target))
+    store(target, data)
+    say(f"sealed {len(files)} source times ({dropped} dropped: changed during the job)")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("action", choices=["restore", "seal"])
+    parser.add_argument("--target", required=True, type=Path, help="the persistent Cargo target directory")
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="the checkout (default: the current directory)")
+    arguments = parser.parse_args()
+    root = arguments.root.resolve()
+    target = arguments.target.resolve()
+    try:
+        if not target.is_dir():
+            say(f"no target directory at {target}; nothing to do")
+            return 0
+        (restore if arguments.action == "restore" else seal)(root, target)
+    except Exception as error:  # noqa: BLE001 - never fail a build over a cache hint
+        detail = error.stderr.decode("utf-8", "replace").strip() if isinstance(error, subprocess.CalledProcessError) else error
+        say(f"skipped, sources keep their checkout times: {detail}")
+        try:
+            discard(target)
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

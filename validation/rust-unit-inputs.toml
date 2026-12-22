@@ -53,6 +53,7 @@ harness = [
     "scripts/ci-runner-cache-audit",
     "scripts/ci-cache-prune",
     "scripts/ci-cargo-cache-prepare",
+    "scripts/ci-source-times",
     "validation/__init__.py",
     "validation/runner.py",
     "validation/evidence.py",
