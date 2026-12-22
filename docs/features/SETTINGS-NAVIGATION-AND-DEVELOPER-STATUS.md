@@ -180,6 +180,10 @@ Developer screens are gone; their items moved the same way.
 
 ## Developer lifecycle — every card graduates
 
+2026-12-22: the Apple apps have a Developer heading again, holding one advisory
+entry with no switch, [On-device captions](DEVICE-CAPTIONS.md). It leaves once
+the feature is measured on devices.
+
 Paul's rule, 2026-09-28: *"If it's a fully active option, then there's no
 reason to have it in the dev tab. If it's still not fully active or tested or
 whatever, then it goes in the dev tab. But everything in the dev tab
