@@ -483,6 +483,92 @@ mod background_pass_tests {
         assert_eq!((again.retired, again.replaced), (0, 0));
     }
 
+    /// The subtitle half of the pass. Backfill rows are retired and left for
+    /// discovery to find again; a viewer's row keeps its demand under a live
+    /// engine; a row whose file changed goes without a successor.
+    #[tokio::test]
+    async fn stranded_subtitle_sources_are_retired_without_losing_a_viewers_demand() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let (live, old) = ("a".repeat(64), "b".repeat(64));
+        let local = state.node_id.clone();
+        let mut rows = Vec::new();
+        for (name, engine, priority) in [
+            ("sub-current", &live, "normal"),
+            ("sub-backfill", &old, "normal"),
+            ("sub-viewer", &old, "foreground"),
+            ("sub-replaced-file", &old, "foreground"),
+        ] {
+            let stamp = plurx_core::store::SubtitleSourceStamp {
+                file_id: fixture_file(&state, name).await,
+                source_size: 100,
+                source_mtime: 1,
+                pipeline_version: plurx_core::store::subtitle_source_pipeline_version(engine),
+            };
+            rows.push(
+                state
+                    .store
+                    .enqueue_or_promote_subtitle_source(&stamp, priority, 10)
+                    .await
+                    .expect("enqueue")
+                    .expect("request"),
+            );
+        }
+        let replaced = state
+            .store
+            .get_file(rows[3].file_id)
+            .await
+            .expect("read")
+            .expect("file");
+        let path = replaced.path.to_str().expect("utf-8");
+        state
+            .store
+            .upsert_file(replaced.item_id, path, 200, 2, &ProbeResult::default())
+            .await
+            .expect("new file bytes");
+        let engines = inventory(&[(local.as_str(), live.as_str())], Some(&[local.as_str()]));
+        let ctx = state.reconcile_context();
+        let mut cursor = String::new();
+        let learner = reconcile_retired_against(ctx, &engines, &mut cursor, 400, true)
+            .await
+            .expect("learner pass");
+        assert_eq!(learner.retired_subtitles, 0, "voters retire these");
+        let mut cursor = String::new();
+        let report = reconcile_retired_against(ctx, &engines, &mut cursor, 400, false)
+            .await
+            .expect("pass");
+        assert_eq!((report.retired_subtitles, report.replaced), (3, 0));
+
+        let page = state
+            .store
+            .analysis_reconciliation_page("", 100)
+            .await
+            .expect("page");
+        let mut left = page
+            .iter()
+            .map(|row| {
+                (
+                    row.file_id,
+                    row.priority.as_str(),
+                    row.pipeline_version.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        left.sort_unstable();
+        let version = plurx_core::store::subtitle_source_pipeline_version(&live);
+        let mut expected = vec![
+            (rows[0].file_id, "normal", version.as_str()),
+            (rows[2].file_id, "foreground", version.as_str()),
+        ];
+        expected.sort_unstable();
+        assert_eq!(left, expected);
+
+        let mut cursor = String::new();
+        let again = reconcile_retired_against(ctx, &engines, &mut cursor, 400, false)
+            .await
+            .expect("pass");
+        assert_eq!(again.retired_subtitles, 0);
+    }
+
     /// No inventory, no retirement: an empty map is unknown, not "every
     /// engine retired".
     #[tokio::test]

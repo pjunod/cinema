@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 
 use plurx_core::store::{
-    AnalysisRequest, LiveAnalysisEngines, NewAnalysisRequest, Store, StrandedRemedy,
+    subtitle_source_pipeline_version, AnalysisRequest, LiveAnalysisEngines, NewAnalysisRequest,
+    Store, StrandedRemedy, SubtitleSourceStamp,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -272,15 +273,22 @@ static RECONCILED_ENGINE_CHANGED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static RECONCILED_TARGET_CHANGED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Stranded subtitle-source requests the background reconciler retired.
+static RETIRED_SUBTITLE_SOURCES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 pub fn prometheus() -> String {
     format!(
         "# HELP plurx_analysis_reconciled_total Pre-worker analysis requests the fragment-index worker replaced onto a live engine, by reason.\n\
          # TYPE plurx_analysis_reconciled_total counter\n\
          plurx_analysis_reconciled_total{{reason=\"{RETIRED_ENGINE_REASON}\"}} {}\n\
-         plurx_analysis_reconciled_total{{reason=\"{ABSENT_TARGET_REASON}\"}} {}\n",
+         plurx_analysis_reconciled_total{{reason=\"{ABSENT_TARGET_REASON}\"}} {}\n\
+         # HELP plurx_analysis_subtitle_sources_retired_total Queued subtitle-source requests retired because no live worker runs their engine.\n\
+         # TYPE plurx_analysis_subtitle_sources_retired_total counter\n\
+         plurx_analysis_subtitle_sources_retired_total {}\n",
         RECONCILED_ENGINE_CHANGED.load(std::sync::atomic::Ordering::Relaxed),
-        RECONCILED_TARGET_CHANGED.load(std::sync::atomic::Ordering::Relaxed)
+        RECONCILED_TARGET_CHANGED.load(std::sync::atomic::Ordering::Relaxed),
+        RETIRED_SUBTITLE_SOURCES.load(std::sync::atomic::Ordering::Relaxed)
     )
 }
 
@@ -303,6 +311,10 @@ pub struct ReconcileReport {
     /// Stranded rows whose target is a member with no fresh engine report:
     /// nothing is retired on the absence of evidence.
     pub skipped_unfresh: usize,
+    /// Stranded subtitle sources retired. Backfill finds the file again from
+    /// coverage; a viewer's or operator's row was re-enqueued under a live
+    /// engine first.
+    pub retired_subtitles: usize,
     /// The cursor reached the end of the table and starts over next pass.
     pub wrapped: bool,
 }
@@ -328,6 +340,11 @@ pub struct ReconcileReport {
 /// Replacement goes through the same `candidate` decision and the same
 /// atomic insert-then-cancel the operator's page uses, so two voters racing
 /// on one row commit exactly one successor.
+///
+/// A stranded subtitle source has the same cause and no target. Its row also
+/// counts against the backfill's queue depth and hides its file from backfill
+/// discovery, so leaving it stops that file's coverage for good. See
+/// [`retire_stranded_subtitles`].
 ///
 /// `cursor` persists across passes so a large table is walked, not re-read
 /// from its first page; `own_targets_only` keeps a learner to the rows that
@@ -367,8 +384,15 @@ pub async fn reconcile_retired_against(
             Some(last) => last.request_id.clone_into(cursor),
             None => cursor.clear(),
         }
+        let mut subtitles = Vec::new();
         for old in &page {
             report.scanned += 1;
+            // A learner's pass covers only rows that name it; a subtitle
+            // source names nobody, so the voters retire those.
+            if !own_targets_only && live.remedy(old) == Some(StrandedRemedy::SubtitleSource) {
+                subtitles.push(old);
+                continue;
+            }
             // Cheap filters first: only queued, unowned fragment-index rows
             // can be candidates, and a row some live worker can claim is not
             // stranded. Neither needs a Store read.
@@ -382,6 +406,8 @@ pub async fn reconcile_retired_against(
             }
             let (reassign, reason, counter) = match live.remedy(old) {
                 None => continue,
+                // Collected above; a subtitle source never gets this far.
+                Some(StrandedRemedy::SubtitleSource) => continue,
                 Some(StrandedRemedy::TargetSilent) => {
                     report.skipped_unfresh += 1;
                     continue;
@@ -410,6 +436,7 @@ pub async fn reconcile_retired_against(
                 }
             }
         }
+        report.retired_subtitles += retire_stranded_subtitles(ctx, live, &subtitles).await?;
         if !full {
             cursor.clear();
             report.wrapped = true;
@@ -417,4 +444,74 @@ pub async fn reconcile_retired_against(
         }
     }
     Ok(report)
+}
+
+/// Retire one page's stranded subtitle sources in one write.
+///
+/// Backfill rows need no successor: that demand is derived from coverage, and
+/// the backfill re-derives it under the live engine at its own queue depth.
+/// Replacing every row instead would refill the queue the depth keeps short.
+/// Anyone else's row is demand somebody expressed, so an equivalent request
+/// under a live engine is secured before the old one goes; if it cannot be
+/// (the queue is full, the repair allowance is spent), the row waits for the
+/// next pass. A row whose file has changed has nothing left to serve.
+async fn retire_stranded_subtitles(
+    ctx: ReconcileContext<'_>,
+    live: &LiveAnalysisEngines,
+    stranded: &[&AnalysisRequest],
+) -> Result<usize, ApiError> {
+    let Some(engine) = live
+        .engines
+        .get(ctx.node_id)
+        .or_else(|| live.engines.values().next())
+    else {
+        return Ok(0);
+    };
+    let mut retire = Vec::with_capacity(stranded.len());
+    for old in stranded {
+        if old.trigger != "background" {
+            let current =
+                ctx.store.get_file(old.file_id).await?.is_some_and(|file| {
+                    file.size == old.source_size && file.mtime == old.source_mtime
+                });
+            if current {
+                let stamp = SubtitleSourceStamp {
+                    file_id: old.file_id,
+                    source_size: old.source_size,
+                    source_mtime: old.source_mtime,
+                    pipeline_version: subtitle_source_pipeline_version(engine),
+                };
+                let priority = if old.priority == "foreground" {
+                    "foreground"
+                } else {
+                    "normal"
+                };
+                match ctx
+                    .store
+                    .enqueue_or_promote_subtitle_source_with(
+                        &stamp,
+                        priority,
+                        crate::clock::clock_ms(),
+                        Some(live),
+                    )
+                    .await
+                {
+                    Ok(Some(_)) => {}
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::warn!(%error, request_id = %old.request_id,
+                            "re-enqueuing a stranded subtitle source");
+                        continue;
+                    }
+                }
+            }
+        }
+        retire.push(old.request_id.clone());
+    }
+    let retired = ctx
+        .store
+        .retire_stranded_subtitle_requests(&retire, live, crate::clock::clock_ms())
+        .await?;
+    RETIRED_SUBTITLE_SOURCES.fetch_add(retired, std::sync::atomic::Ordering::Relaxed);
+    Ok(usize::try_from(retired).unwrap_or(usize::MAX))
 }

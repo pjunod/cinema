@@ -1513,6 +1513,28 @@ impl ClusterFragmentIndexStore for SqliteStore {
         .await
     }
 
+    async fn retire_stranded_subtitle_requests(
+        &self,
+        request_ids: &[String],
+        live: &super::super::LiveAnalysisEngines,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let Some((ids, live)) =
+            super::super::fragment_index_cluster::stranded_subtitle_parameters(request_ids, live)?
+        else {
+            return Ok(0);
+        };
+        let stranded = super::super::fragment_index_cluster::analysis_request_stranded_sql("?3");
+        self.with_conn(move |conn| {
+            let retired = conn.execute(
+                &format!("UPDATE analysis_requests SET state = 'cancelled', fence = fence + 1, cancel_requested = 1, last_error_code = 'engine_changed', updated_at_ms = ?1 WHERE request_id IN (SELECT value FROM json_each(?2)) AND component = 'subtitle_source' AND cancel_requested = 0 AND {stranded}"),
+                params![now_ms, ids, live],
+            )?;
+            Ok(retired as u64)
+        })
+        .await
+    }
+
     async fn reopenable_analysis_requests(
         &self,
         component: Option<&str>,
