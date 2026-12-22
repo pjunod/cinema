@@ -71,6 +71,14 @@ class CheckoutPinTests(unittest.TestCase):
             with self.assertRaisesRegex(ReceiptError, 'Malformed marker'):
                 pins.independent_jobs('ci.yml')
 
+    def test_no_marker_frees_a_job_of_a_fully_pinned_workflow(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(pins, 'ROOT', Path(temporary)):
+            path = Path(temporary) / pins.marker_path('rust-units.yml', 'extra')
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'independent\n')
+            with self.assertRaisesRegex(ReceiptError, 'may have no independent job'):
+                pins.independent_jobs('rust-units.yml')
+
     def test_a_ci_recipe_stands_for_the_baseline_only_when_its_review_says_so(self):
         raw, base = workflow('ci.yml'), workspace.DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE
         self.assertTrue(workspace.pinned_workflow(raw))
@@ -175,7 +183,7 @@ class MakefileTests(unittest.TestCase):
             self.swap(header, header + b'\n# comment\n\t@true\n'),
             self.swap(header, header + b'ifdef X\n\t@true\nendif\n'),
             MAKEFILE.replace(b'\n', b'\r\n'), MAKEFILE + b'\x0b\n', MAKEFILE + '\u2028\n'.encode(), MAKEFILE + b'\xff\n',
-            MAKEFILE + b'# open \\\n', MAKEFILE[:-1], b'\t@true\n' + MAKEFILE, MAKEFILE + b'ifdef X\n', MAKEFILE + b'endif\n',
+            MAKEFILE + b'# open \\\n', MAKEFILE + '# \u00a0\n'.encode(), MAKEFILE[:-1], b'\t@true\n' + MAKEFILE, MAKEFILE + b'ifdef X\n', MAKEFILE + b'endif\n',
         ):
             with self.subTest(tail=raw[-20:]):
                 self.refused(raw)
@@ -255,7 +263,7 @@ class WorkflowTests(unittest.TestCase):
             b'env:\n  A: b\n', b'defaults:\n  run:\n    shell: sh\n', b'jobs:\n  check:\n' + tail, b'"jobs":\n', b'---\n', b'...\n',
             b'    x: "open\n  check:\n' + tail, b"    x: 'open\n", b'    x: [a,\n      b]\n', b'    x: {a: b,\n', b'    x: *a\n',
             b'    x: &a b\n', b'    x: !!str b\n', b'    <<: x\n', b'    odd key: "open\n', b'    - - "open\n', b'\tx: y\n',
-            b'    x: y\n      more\n', b'    x: y\n\n      more\n', b'    x: |\n      a\n       \n', '    x: y\n    \u00a0# z\n'.encode(),
+            b'    x: y\n      more\n', b'    x: y\n\n      more\n', b'    x: y\n      - more\n', b'    - y\n      - more\n', b'    x: |\n      a\n       \n', '    x: y\n    \u00a0# z\n'.encode(),
             b'    x: y\r\n', b'    x: "\xc2\x85"\n', '    x: \u2028\n'.encode(), '\ufeff'.encode() + b'  y: z\n', b'    x: y',
         ):
             with self.subTest(extra=extra):
@@ -381,6 +389,19 @@ class MergeTests(unittest.TestCase):
             [(ci, b'\n  cluster_wal:\n', b'\n  cluster_wal:\n    continue-on-error: false\n'),
              (fast, b'\n  android_compile:\n', b'\n  android_compile:\n    continue-on-error: false\n')])
 
+    def test_a_review_claims_the_baseline_only_when_asked(self):
+        path, base = self.repo / pins.pin_path('ci.yml', 'check'), workspace.DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE
+        before = path.read_bytes()
+        with patch.object(pins, 'ROOT', self.repo), patch('builtins.print'):
+            self.assertEqual(pins.main(['--write', 'ci.yml/check']), 0)
+            self.assertEqual(path.read_bytes(), before[:65])
+            self.assertEqual(pins.main(['--stands-for', base, '--write', 'ci.yml/check']), 0)
+            self.assertEqual(path.read_bytes(), before)
+            for wrong in (['--stands-for', base], ['--stands-for', base[:39], '--write', 'ci.yml/check'],
+                          ['--stands-for', base, '--write', 'Makefile/_frame']):
+                with self.subTest(wrong=wrong), self.assertRaises(ReceiptError):
+                    pins.main(wrong)
+
     def test_two_branches_that_each_add_a_job_merge_and_validate(self):
         ci = WORKFLOWS + 'ci.yml'
 
@@ -391,8 +412,7 @@ class MergeTests(unittest.TestCase):
         def branch(name, edit):
             self.git('checkout', '-q', '-b', name, 'main')
             self.edit(*edit)
-            with self.assertRaisesRegex(ReceiptError, 'neither pinned nor independent'):
-                self.problems()
+            self.assertRegex(' '.join(self.problems()), 'neither pinned nor independent')
             (self.repo / pins.marker_path('ci.yml', name)).write_bytes(b'independent\n')
             self.assertEqual(self.problems(), [])
             self.commit(name)

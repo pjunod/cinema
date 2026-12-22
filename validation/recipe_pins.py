@@ -49,6 +49,8 @@ PINNED_JOBS = {
         'select', 'rust_units_archive', 'shard', 'verdict', 'rust_units_baseline', 'gate',
     }),
 }
+# Every job of these is pinned: a marker file may not free one.
+FULLY_PINNED = frozenset({'rust-units.yml'})
 # Artifacts a pinned job reads as evidence. An independent job may not upload one.
 EVIDENCE_ARTIFACTS = re.compile(r'official-rust|source-gate|effort-qualification|rust-units-'
                                 r'|native-adoption|web-unit-adoption|tv-navigation|formal-model')
@@ -219,6 +221,7 @@ def workflow_slices(raw):
     block = None  # indent of the key that opened the current block scalar
     blank = []  # blank lines count only between two lines of one scalar
     in_jobs = False
+    scalar = None  # indent of the last key or item, once it has a value of its own
     for number, line in enumerate(lines, 1):
         where = f'workflow line {number}'
         indent = len(line) - len(line.lstrip(' '))
@@ -237,6 +240,7 @@ def workflow_slices(raw):
         blank = []
         if line[indent:].startswith('#'):
             continue
+        require(scalar is None or indent <= scalar, where + ' continues a value from the line above')
         content = line[indent:]
         key = _KEY.fullmatch(line)
         value = (key[2] if key else re.sub(r'^(?:- +)+', '', content)) or ''
@@ -268,6 +272,7 @@ def workflow_slices(raw):
         if _BLOCK.fullmatch(value):
             require('+' not in value.split()[0], where + ' keeps trailing blank lines')
             block = len(key[1]) if key else indent
+        scalar = (len(key[1]) if key else indent) if value and not value.startswith('#') else None
         slices[current].append(line)
     require(in_jobs and len(slices) > 1, 'workflow has no jobs')
     require(all(slices[name] for name in slices), 'workflow has an empty section')
@@ -327,7 +332,8 @@ def independent_jobs(workflow):
     found = set()
     for path in folder.glob('*.independent'):
         require_real(path)
-        require(path.read_bytes() == b'independent\n', 'Malformed marker: ' + marker_path(workflow, path.stem))
+        require(workflow not in FULLY_PINNED, workflow + ' may have no independent job')
+        require(path.is_file() and path.read_bytes() == b'independent\n', 'Malformed marker: ' + marker_path(workflow, path.stem))
         found.add(path.stem)
     return frozenset(found)
 
@@ -354,6 +360,7 @@ def read_pin(owner, name, baseline=None):
     require(path.is_file(), 'No reviewed pin: ' + pin_path(owner, name))
     found = re.fullmatch(rb'([0-9a-f]{64})\n(?:stands-for ([0-9a-f]{40})\n)?', path.read_bytes())
     require(found is not None, 'Malformed pin: ' + pin_path(owner, name))
+    require(owner == 'ci.yml' or not found[2], f'Only a ci.yml pin can stand for a baseline: {owner}/{name}')
     require(baseline is None or (found[2] or b'').decode() == baseline,
             f'Pin does not stand for the reviewed baseline: {owner}/{name}')
     return found[1].decode()
@@ -405,7 +412,13 @@ def project_workflow(workflow, raw):
 
 def problems():
     """Stale, missing and orphan pins; empty when the directory is exact."""
-    found = checkout_slices()
+    try:
+        return _problems(checkout_slices())
+    except ReceiptError as error:
+        return [str(error)]
+
+
+def _problems(found):
     result = []
     expected = {pin_path(owner, name) for owner, name in found}
     for workflow in PINNED_JOBS:
@@ -433,7 +446,7 @@ def main(argv=None):
                         help='also record that the written ci.yml slices do what this baseline commit does')
     options = parser.parse_args(argv)
     selected, baseline = options.write, options.stands_for
-    require(baseline is None or (re.fullmatch('[0-9a-f]{40}', baseline)
+    require(baseline is None or (re.fullmatch('[0-9a-f]{40}', baseline) and selected
                                  and all(key.startswith('ci.yml/') for key in selected)),
             '--stands-for takes a full commit and only ci.yml slices')
     found = {owner + '/' + name: (owner, name, raw) for (owner, name), raw in checkout_slices().items()}
@@ -448,9 +461,13 @@ def main(argv=None):
     for problem in remaining:
         print(problem)
     if remaining:
+        print('A form the splitter refuses needs a change to validation/recipe_pins.py; no --write clears it.')
         print('Review each changed recipe, then: python3 -m validation.recipe_pins --write <file>/<slice>')
     return 1 if remaining else 0
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except ReceiptError as refusal:
+        sys.exit(str(refusal))

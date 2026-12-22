@@ -23,6 +23,11 @@ slices. Each protected slice has its own file,
 3. Say in the commit message what changed and why it is sound. There is no
    comment log to extend; `git log` on the pin file is the review history.
 
+If the message is a refusal rather than a mismatch, no `--write` clears it. The
+Makefile splitter accepts plain lower-case rules and simple global lines. A
+pattern rule, a file-path target or a prerequisite from a variable needs a
+reviewed change to `validation/recipe_pins.py` first, or a plainer rule.
+
 Without `--write` the command only lists the pins that do not match.
 
 ### A `ci.yml` pin says one thing more
@@ -64,7 +69,8 @@ A new job is refused until somebody decides what it is.
 - **No receipt relies on its result, outputs or artifacts:** add
   `validation/recipe-pins/<workflow>/<job>.independent` holding the one line
   `independent`. Each job has its own file, so two branches that each add a job
-  do not meet. The job needs a plain-text `name:` and literal artifact names.
+  do not meet. A job's `name:`, if it has one, is plain text, and its artifact
+  names are literal.
 - **A receipt relies on it:** add it to `PINNED_JOBS` and record its pin.
 
 Adding the job to the `needs` of `pr_gate` or `promotion_gate` changes that
