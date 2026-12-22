@@ -270,6 +270,10 @@ struct PlayerSurface: UIViewRepresentable {
     let pictureInPicture: PictureInPictureController
     let pgsOverlay: PGSOverlayWindow?
     var captionWindow: CaptionRenderWindow? = nil
+    /// The Level 5 timeline route for the playing file; nil leaves generated
+    /// captions to the detector alone.
+    var captionHint: CaptionHintSource? = nil
+    var captionPlacementChanged: ((CaptionPlacementReport?) -> Void)? = nil
     var allowsAutomaticPictureInPicture = true
     let allowsPictureInPicture: Bool
     var presentationTargetChanged: ((Int?, Int?) -> Void)? = nil
@@ -297,6 +301,8 @@ struct PlayerSurface: UIViewRepresentable {
         context.coordinator.surfaceChanged = surfaceChanged
         surfaceChanged?(view, true)
         view.applyPGSOverlay(pgsOverlay, to: player.currentItem)
+        view.captionPlacementChanged = captionPlacementChanged
+        view.applyCaptionHintSource(captionHint)
         view.applyCaptionWindow(captionWindow, to: player.currentItem)
         view.applyCaptionClearance(captionClearance, items: [player.currentItem, stagedPlayer?.currentItem])
         if allowsPictureInPicture {
@@ -316,6 +322,8 @@ struct PlayerSurface: UIViewRepresentable {
         context.coordinator.surfaceChanged = surfaceChanged
         surfaceChanged?(view, true)
         view.applyPGSOverlay(pgsOverlay, to: player.currentItem)
+        view.captionPlacementChanged = captionPlacementChanged
+        view.applyCaptionHintSource(captionHint)
         view.applyCaptionWindow(captionWindow, to: player.currentItem)
         view.applyCaptionClearance(captionClearance, items: [player.currentItem, stagedPlayer?.currentItem])
         if allowsPictureInPicture {
@@ -335,6 +343,8 @@ struct PlayerSurface: UIViewRepresentable {
         coordinator.pictureInPicture.detach(resetPublishedState: false)
         view.applyPGSOverlay(nil, to: nil)
         view.applyCaptionWindow(nil, to: nil)
+        view.applyCaptionHintSource(nil)
+        view.captionPlacementChanged = nil
         view.playerLayer.player = nil
         view.stage(nil)
         coordinator.surfaceChanged?(view, false)
@@ -503,9 +513,17 @@ final class PlayerSurfaceView: UIView {
     }
 
     private let barMonitor = CaptionBarMonitor()
-    private var captionInset: CGFloat = 0
+    private var captionInsets = CaptionInsets.zero
     private var captionLayer: AVSynchronizedLayer?
-    private var captionNodes: [(layer: CATextLayer, text: String)] = []
+    /// Each cue's layer, text and visibility interval in item seconds.
+    private var captionNodes: [(layer: CATextLayer, text: String, interval: Range<Double>)] = []
+    /// The confirmed Level 5 timeline whose runs are scheduled on the cues.
+    private var captionHint: DVActiveAreaTimeline?
+    private var captionHintSource: CaptionHintSource?
+    /// The last caption layout, for installing hint animations between passes.
+    private var captionLayoutRect: CGRect?
+    private var captionPlacement: CaptionPlacementReport?
+    var captionPlacementChanged: ((CaptionPlacementReport?) -> Void)?
     private var captionWindow: CaptionRenderWindow?
     private weak var captionItem: AVPlayerItem?
     private var synchronizedLayer: AVSynchronizedLayer?
@@ -557,27 +575,115 @@ final class PlayerSurfaceView: UIView {
     }
 
     private func updateCaptionMonitor() {
-        barMonitor.bind(window != nil && !captionNodes.isEmpty ? captionItem : nil, surface: self)
+        barMonitor.bind(window != nil && !captionNodes.isEmpty ? captionItem : nil, surface: self,
+                        hint: captionHintSource, baseMs: captionWindow?.baseMs ?? 0)
     }
 
-    func setCaptionInset(_ inset: CGFloat) {
-        guard inset != captionInset else { return }
-        captionInset = inset
+    /// Where the caption monitor reads the bound item's Level 5 timeline.
+    func applyCaptionHintSource(_ source: CaptionHintSource?) {
+        let rebind = source?.key != captionHintSource?.key
+        // The newest loader and callbacks always win; only a new file rebinds.
+        captionHintSource = source
+        if rebind { updateCaptionMonitor() }
+    }
+
+    /// The detector's model position. Hint animations override it only
+    /// inside their spans.
+    func setCaptionInsets(_ insets: CaptionInsets) {
+        guard insets != captionInsets else { return }
+        captionInsets = insets
         setNeedsLayout()
+    }
+
+    /// The monitor's trust decision: a confirmed timeline is scheduled on the
+    /// existing caption nodes; nil removes every hint animation. Never by
+    /// re-running `applyCaptionWindow`, which would rebuild the synchronized
+    /// layer partway through a cue (§6.2).
+    func setCaptionHint(_ timeline: DVActiveAreaTimeline?) {
+        guard timeline != captionHint else { return }
+        captionHint = timeline
+        if timeline == nil { removeHintAnimations() } else { installHintAnimations() }
+    }
+
+    func reportCaptionPlacement(_ report: CaptionPlacementReport?) {
+        guard report != captionPlacement else { return }
+        captionPlacement = report
+        // The monitor can unbind inside a SwiftUI update; publish after it.
+        // The callback is captured now so a dismantled surface still
+        // retracts its last report.
+        let callback = captionPlacementChanged
+        DispatchQueue.main.async { [weak self] in
+            if let self, self.captionPlacement != report { return }
+            callback?(report)
+        }
+    }
+
+    private static let hintKeyPrefix = "caption-hint-"
+
+    private func removeHintAnimations() {
+        for node in captionNodes {
+            for key in node.layer.animationKeys() ?? [] where key.hasPrefix(Self.hintKeyPrefix) {
+                node.layer.removeAnimation(forKey: key)
+            }
+        }
+    }
+
+    /// One position animation per hinted run, clipped to each cue, at the
+    /// frame `CaptionPlacement.layout` gives for that run's bottom inset.
+    /// Unknown runs get none, so the detector's model position shows
+    /// through. The values are absolute layer coordinates, so this runs
+    /// again on every caption layout pass.
+    private func installHintAnimations() {
+        removeHintAnimations()
+        guard let hint = captionHint, let window = captionWindow, let videoRect = captionLayoutRect else { return }
+        let safeArea = captionSafeArea
+        let scratch = CATextLayer()
+        for node in captionNodes {
+            var positions: [CGFloat: CGPoint?] = [:]
+            for (index, span) in CaptionHintSchedule.spans(hint, baseMs: window.baseMs, cue: node.interval).enumerated() {
+                let placed: CGPoint?
+                if let known = positions[span.bottom] {
+                    placed = known
+                } else {
+                    let picture = CaptionInsets(top: 0, bottom: span.bottom).picture(in: videoRect)
+                    CaptionPlacement.layout(scratch, text: node.text, video: picture, safeArea: safeArea,
+                                            traits: traitCollection, displayScale: windowScale)
+                    // No visible picture: leave the model position alone.
+                    placed = scratch.bounds.isEmpty ? nil : scratch.position
+                    positions[span.bottom] = placed
+                }
+                guard let position = placed else { continue }
+                let animation = CABasicAnimation(keyPath: "position")
+                animation.fromValue = NSValue(cgPoint: position)
+                animation.toValue = NSValue(cgPoint: position)
+                animation.beginTime = AVCoreAnimationBeginTimeAtZero + span.start
+                animation.duration = span.end - span.start
+                // Outside the span the model (detector) position shows.
+                animation.fillMode = .removed
+                animation.isRemovedOnCompletion = false
+                node.layer.add(animation, forKey: Self.hintKeyPrefix + String(index))
+            }
+        }
+    }
+
+    private var captionSafeArea: CGRect {
+        // Oversized cues may widen into the margins, but never behind Playback Info.
+        let display = captionLayer?.bounds ?? .zero
+        return CaptionClearance.region(videoRect: display.inset(by: safeAreaInsets),
+                                       bounds: display, clearance: captionClearance)
     }
 
     func layoutCaptions(videoRect: CGRect) {
         // Unlike authored objects, generated text may use the display margins.
         captionLayer?.frame = bounds
-        // Oversized cues may widen into the margins, but never behind Playback Info.
-        let display = captionLayer?.bounds ?? .zero
-        let safeArea = CaptionClearance.region(videoRect: display.inset(by: safeAreaInsets),
-                                               bounds: display, clearance: captionClearance)
-        let picture = videoRect.insetBy(dx: 0, dy: videoRect.height * captionInset)
+        let safeArea = captionSafeArea
+        let picture = captionInsets.picture(in: videoRect)
         for node in captionNodes {
             CaptionPlacement.layout(node.layer, text: node.text, video: picture, safeArea: safeArea,
                                     traits: traitCollection, displayScale: windowScale)
         }
+        captionLayoutRect = videoRect
+        if captionHint != nil { installHintAnimations() }
     }
 
     /// Literal text scheduled on AVPlayerItem time, including paused seeks.
@@ -585,13 +691,14 @@ final class PlayerSurfaceView: UIView {
     func applyCaptionWindow(_ window: CaptionRenderWindow?, to item: AVPlayerItem?) {
         guard let window, let item else {
             captionLayer?.removeFromSuperlayer(); captionLayer = nil
-            captionNodes = []; captionWindow = nil; captionItem = nil
+            captionNodes = []; captionWindow = nil; captionItem = nil; captionHint = nil
             updateCaptionMonitor()
             return
         }
         guard captionWindow != window || captionItem !== item else { return }
         captionLayer?.removeFromSuperlayer(); captionNodes = []
         captionWindow = window; captionItem = item
+        // The new nodes take the hint on the next layout pass.
         let synchronized = AVSynchronizedLayer(playerItem: item)
         captionLayer = synchronized; layer.addSublayer(synchronized)
         for cue in window.cues {
@@ -612,11 +719,17 @@ final class PlayerSurfaceView: UIView {
             visibility.isRemovedOnCompletion = false
             text.add(visibility, forKey: "caption-visibility")
             synchronized.addSublayer(text)
-            captionNodes.append((text, cue.text))
+            captionNodes.append((text, cue.text, Double(interval.lowerBound) / 1000 ..< Double(interval.upperBound) / 1000))
         }
         updateCaptionMonitor()
         setNeedsLayout()
     }
+
+    #if DEBUG
+    /// Test seam: the monitor this surface binds its caption item to.
+    var captionMonitorForTesting: CaptionBarMonitor { barMonitor }
+    var captionInsetsForTesting: CaptionInsets { captionInsets }
+    #endif
 
     private var windowScale: CGFloat { window?.screen.scale ?? 2 }
 
