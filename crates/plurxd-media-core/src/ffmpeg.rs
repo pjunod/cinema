@@ -1019,6 +1019,19 @@ pub(crate) async fn held_source_audio_packets(
     .await
 }
 
+/// A payload census authorizes copying the whole track, and the packets
+/// before a break are still contiguous. Without a source input to record a
+/// failed read, FFprobe's own report is the only sign of one.
+fn whole_payload_census(stderr: &[u8]) -> Result<(), HeldPacketProbeError> {
+    if stderr.trim_ascii().is_empty() {
+        return Ok(());
+    }
+    let reason: String = String::from_utf8_lossy(stderr).chars().take(512).collect();
+    Err(HeldPacketProbeError::Source(format!(
+        "the packet census is incomplete: {reason}"
+    )))
+}
+
 async fn held_source_packet_probe(
     source: &std::fs::File,
     request: HeldPacketProbeRequest,
@@ -1111,6 +1124,10 @@ async fn held_source_packet_probe(
         let cap = usize::try_from(max_stdout_bytes.saturating_add(1))
             .map_err(|error| HeldPacketProbeError::Process(error.to_string()))?;
         let output = brokered_packet_probe_output(&mut command, timeout, cap).await;
+        // FFprobe exits successfully when its input ends early, so a failed
+        // read leaves a shorter census that looks complete. The input checks
+        // the source revision around every read and records any failure.
+        let interrupted = input.source_read_failed();
         input.close_and_wait().await.map_err(|error| {
             HeldPacketProbeError::Source(format!("joining packet source input: {error}"))
         })?;
@@ -1126,6 +1143,11 @@ async fn held_source_packet_probe(
         }
         if !output.status.success() {
             return Err(HeldPacketProbeError::exited(output.status, &output.stderr));
+        }
+        if interrupted {
+            return Err(HeldPacketProbeError::Source(
+                "the source could not be read through the packet probe".to_owned(),
+            ));
         }
         return Ok(output.stdout);
     }
@@ -1153,7 +1175,13 @@ async fn held_source_packet_probe(
     };
     let collected = tokio::time::timeout(timeout, collect).await;
     let result = match collected {
-        Ok(Ok((stdout, _stderr, status))) if status.success() => Ok(stdout),
+        Ok(Ok((stdout, stderr, status))) if status.success() => {
+            if payload_hash {
+                whole_payload_census(&stderr).map(|()| stdout)
+            } else {
+                Ok(stdout)
+            }
+        }
         Ok(Ok((_stdout, stderr, status))) => Err(HeldPacketProbeError::exited(status, &stderr)),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(HeldPacketProbeError::Timeout),
@@ -3666,19 +3694,6 @@ pub(crate) async fn probe_ffmpeg(args: &[&str]) -> Result<String, String> {
         Ok(out) => Ok(merged_output(&out.stdout, &out.stderr)),
         Err(error) => Err(error),
     }
-}
-
-/// Read-only Developer advice. A missing measurement is not a save gate.
-pub async fn hevc_header_trace_available() -> Option<bool> {
-    static VALUE: tokio::sync::OnceCell<Option<bool>> = tokio::sync::OnceCell::const_new();
-    *VALUE
-        .get_or_init(|| async {
-            probe_ffmpeg(&["-hide_banner", "-bsfs"])
-                .await
-                .ok()
-                .map(|list| declares_bsf(&list, "trace_headers"))
-        })
-        .await
 }
 
 /// Classify a `-bsfs` listing, including the case where it never arrived.

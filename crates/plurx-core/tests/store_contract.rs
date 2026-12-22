@@ -821,6 +821,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "active_hdr10plus_generation_job",
     "hdr10plus_generation_counts",
     "publish_hdr10plus_generation_job",
+    "dv_active_area",
     "active_audio_equivalence_job",
     "publish_audio_equivalence_job",
     // F+ curve fits: demand, the one-write fenced publication, the current
@@ -858,6 +859,10 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     // and discard_retires_only_this_nodes_stale_boot_provisional_assets_despite_read_leases.
     "promote_translation_source",
     "discard_provisional_translation_sources",
+    // Unconfirmed bindings: subtitle_translation_contract's
+    // unconfirmed_bind_withholds_durable_products_until_the_re_proof_confirms
+    // and the both-backend unconfirmed_bindings_confirm_or_retire_on_every_backend.
+    "confirm_translation_source",
     // text_caption_dispatch_refuses_unowned_work_and_reads_absent_state checks
     // typed dispatch, absent state and invalid-input refusal on every backend.
     // subtitle_text_contract_preserves_receipts_and_immutable_cues additionally
@@ -21521,6 +21526,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "delegation_clients",
             "delegation_codes",
             "delegation_grants",
+            "dv_active_area",
             "dv_conversions",
             "dv_recovery_guards",
             "dvr_recordings",
@@ -23903,7 +23909,19 @@ fn contract_inventory_matches_every_store_method() {
     // that snapshot. Named in `MEDIA_METHODS`, covered on both backends by
     // `authored_hdr10plus_is_fenced_to_the_file_and_gates_generation`.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 701, "review the Store method count");
+    // 701 -> 702: `dv_active_area` reads a title's Level 5 active-area
+    // outcome, which `publish_dv_levels_job` now writes with the levels
+    // graft. Named in BACKGROUND_JOB_METHODS, covered on both backends by
+    // dv_title_probe_provenance::dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
+    // No new trait or supertrait of `Store`.
+    // 702 -> 703: `confirm_translation_source` settles a restarted boot's
+    // unconfirmed binding of a digest-holding asset with its background
+    // re-proof: a match confirms and materializes a finished track, another
+    // digest retires the asset, a gone source discards that boot's unproved
+    // cores. Background-job store, beside `promote_translation_source`;
+    // covered on both backends by
+    // unconfirmed_bindings_confirm_or_retire_on_every_backend.
+    assert_eq!(declared.len(), 703, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

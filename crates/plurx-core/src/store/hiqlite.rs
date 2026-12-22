@@ -2563,6 +2563,7 @@ impl HiqliteAuthStore {
         store.install_dvr_recording_airing_index(None).await?;
         store.install_subtitle_translation_indexes(None).await?;
         store.install_waiter_consumer_index(None).await?;
+        store.install_dv_active_area_schema(None).await?;
         Ok(store)
     }
 
@@ -2814,7 +2815,8 @@ impl HiqliteAuthStore {
                     self.install_background_job_dispatch(admission).await?;
                     self.install_dvr_recording_airing_index(admission).await?;
                     self.install_subtitle_translation_indexes(admission).await?;
-                    return self.install_waiter_consumer_index(admission).await;
+                    self.install_waiter_consumer_index(admission).await?;
+                    return self.install_dv_active_area_schema(admission).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -5184,11 +5186,14 @@ impl HiqliteAuthStore {
         admit_schema_migration(admission)?;
         let bridge = self.ai_subtitle_compat_installed().await?;
         let current = self.subtitle_translation_schema_version().await?;
-        if current == Some(5) && bridge {
+        if current == Some(6) && bridge {
             return Ok(());
         }
         let finish = super::subtitle_translation_schema::finish_statements;
-        let provisional = super::subtitle_translation_schema::provisional_statements;
+        let provisional = || {
+            super::subtitle_translation_schema::provisional_statements()
+                .chain(super::subtitle_translation_schema::unconfirmed_statements())
+        };
         let mut statements = if bridge {
             Vec::new()
         } else {
@@ -5216,11 +5221,12 @@ impl HiqliteAuthStore {
             Some(3) => finish().chain(provisional()).collect(),
             // The finish shape already superseded the legacy jobs.
             Some(4) => provisional().collect(),
-            Some(5) => Vec::new(),
+            Some(5) => super::subtitle_translation_schema::unconfirmed_statements().collect(),
+            Some(6) => Vec::new(),
             _ => super::subtitle_translation_schema::statements(),
         };
         if !migration.is_empty() {
-            let finished = current == Some(4);
+            let finished = matches!(current, Some(4 | 5));
             statements.extend(migration);
             if !finished {
                 statements
@@ -5231,7 +5237,7 @@ impl HiqliteAuthStore {
         let result = self
             .schema_migration_transaction(statements.into_iter().map(|sql| (sql, params!())))
             .await;
-        if self.subtitle_translation_schema_version().await? == Some(5)
+        if self.subtitle_translation_schema_version().await? == Some(6)
             && self.ai_subtitle_compat_installed().await?
         {
             return Ok(());
@@ -6250,6 +6256,48 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "M7 title outcome schema install did not settle".into(),
+        ))
+    }
+
+    async fn has_dv_active_area_schema(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: verify the committed outcome table and file trigger before levels publications write it.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "dv_active_area_schema",
+                super::dv_active_area::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|row| (row.name, row.sql))
+            .collect::<Vec<_>>();
+        super::dv_active_area::has_schema(&shape)
+    }
+
+    /// Each Dolby Vision title's Level 5 active-area outcome: an additive
+    /// table and its file-delete trigger.
+    async fn install_dv_active_area_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_dv_active_area_schema().await? {
+            return Ok(());
+        }
+        let statements = super::dv_active_area::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.has_dv_active_area_schema().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "DV active-area schema install did not settle".into(),
         ))
     }
 

@@ -1699,6 +1699,7 @@ impl JobFence {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn bind_translation_source(
         &self,
         source: plurx_core::store::background_jobs::JobPayload,
@@ -1707,6 +1708,7 @@ impl JobFence {
         content_sha256: Option<String>,
         local_identity: String,
         resolved_language: Option<String>,
+        unconfirmed: bool,
     ) -> Result<bool, StoreError> {
         let mut state = self.0.state.lock().await;
         if !self.0.authority.may_execute_job(self.0.kind).await || !self.may_publish() {
@@ -1724,6 +1726,7 @@ impl JobFence {
                 content_sha256,
                 local_identity,
                 resolved_language,
+                unconfirmed,
                 now_ms: unix_ms()?,
             };
         let result = match self.0.store.bind_translation_source(request.clone()).await {
@@ -1944,6 +1947,7 @@ impl JobFence {
     pub async fn publish_dv_levels(
         &self,
         record: &plurx_core::scan::dv_levels::DvLevelsRecord,
+        active_area: &plurx_core::scan::dv_active_area::StoredOutcome,
     ) -> Result<bool, StoreError> {
         let mut state = self.0.state.lock().await;
         if !self.may_publish() || !self.0.authority.may_execute_job(self.0.kind).await {
@@ -1955,7 +1959,7 @@ impl JobFence {
         let published = self
             .0
             .store
-            .publish_dv_levels_job(token.clone(), record, unix_ms()?)
+            .publish_dv_levels_job(token.clone(), record, active_area, unix_ms()?)
             .await?;
         if published {
             state.logical_closed |= original_claim_binding(&token) == self.0.claim_binding;

@@ -161,7 +161,12 @@ BUILD_SPECS = {
     # native recipe changes.
     # The standalone default build chooses the daemon variant in the docker
     # and docker-up recipes; no native recipe changes.
-    'Makefile': '536ef5b0f3cd934c451f856c2b896d8c2896f61137eb0c596c2b20e215cc2632',
+    # The root layout cleanup moves the isolated Cargo workspaces from spikes/
+    # to tests/workspaces/ (manifest paths and comments only); no native
+    # recipe changes.
+    # Season air dates add their Node test to web-unit-check; no native recipe
+    # changes.
+    'Makefile': '3f80dde42d5a38bf1b76baf6d9af0261cdd795337cb9f0cc123bd023e8b56410',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -175,12 +180,14 @@ BUILD_SPECS = {
     # and the UITests/Fixtures/navigation.mp4 resource to plurx-iOSUITests;
     # all are in-tree under clients/apple/UITests, which plurx-tvOSUITests
     # already builds whole. No script, flag, package or outside path changes.
-    'clients/apple/project.yml': '9b58336a00d4f0505183d8961f656929c84e0974116b71cabc6c552e9e0e80d6',
+    # release: v0.12.0 changes only MARKETING_VERSION "0.11.0" -> "0.12.0".
+    'clients/apple/project.yml': '9521525ec8edf052ef4574363c6cf37d3f87c8ab418f4016d062b15cf0c90671',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
     # PR #1552: the tray build accepts --arch arm64 only (Intel Macs dropped).
-    'clients/server-tray/macos/build': 'c39dcb201d45bbace9cd3bb59dd4ea47620c031b6f4468472978bf3be4fd48ea',
+    # The root layout cleanup reads the icons from docs/brand/export (was brand/).
+    'clients/server-tray/macos/build': '961f9d0126f83664a763e54dcfaa327b63ab607ef05089e899899a0913b2ea23',
 }
 FAMILY_SPECS = {
     'tv_navigation': ['Makefile', 'clients/apple/project.yml', 'scripts/apple-tv-navigation-test',
@@ -192,7 +199,7 @@ INPUTS = {
         'validation/apple_simulator_runtime.py', CASE_TRANSCRIPT,
         *APPLE_EXTERNAL_INPUTS],
     'desktop_macos': COMMON + ['clients/server-tray/macos/**', 'LICENSE', 'VERSION', 'Cargo.toml',
-        'brand/export/icon*'],
+        'docs/brand/export/icon*'],
 }
 
 
@@ -217,7 +224,7 @@ def producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "aad34b2aa8a37c6a995d18715333eb68a2b733ad0f517d3d6f98783b645a23aa"
+APPLE_PROJECT_SHAPE = "4aad98ce3bc74453103eee782edb9a58723e51b6510d68d3aa4e62ed8b2e43bc"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 
@@ -425,7 +432,11 @@ def origin(api, artifact, scope, current, current_run, *, tv_cases=False):
             'Expired/current/future origin')
     run = api.get(f'/actions/runs/{rid}')
     require(run['id'] == rid and run['repository']['id'] == scope['repository'], 'Foreign origin run')
+    require(run.get('event') == 'pull_request', 'Origin run is not a pull request')
+    require(isinstance(run.get('event_payload'), str), 'Origin run lacks a PR event payload')
     event = bounded_json(run['event_payload'].encode())
+    require(isinstance(event, dict) and type(event.get('number')) is int,
+            'Origin PR event lacks an integer pull request number')
     old_scope = {'repository': scope['repository'], 'pr': positive(event['number'])}
     bind_event(run, old_scope)
     commit = run['commit_sha']

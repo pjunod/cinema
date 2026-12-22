@@ -170,7 +170,6 @@ impl RetainedAssetsV2 {
         Ok(())
     }
 
-    // Its one caller is the native indexed reader test, which has this same gate.
     #[cfg(all(
         test,
         feature = "fixtures",

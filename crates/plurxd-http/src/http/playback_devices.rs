@@ -62,6 +62,9 @@ pub struct PlaybackDeviceDto {
     /// The client family that sent the capabilities (`apple`, `android`,
     /// `web`, `linux-player`).
     pub client: Option<String>,
+    /// The system-on-chip the device named, when its platform says. For
+    /// reading the list; nothing is decided from it.
+    pub soc: Option<String>,
     pub last_seen_at: i64,
     /// When these capabilities last changed.
     pub recorded_at: i64,
@@ -88,6 +91,11 @@ fn device(record: PlaybackDeviceCaps) -> Option<(PlaybackDeviceDto, DeviceCaps)>
         user: record.username,
         device: record.device,
         client: caps.client.as_ref().map(|c| c.kind.clone()),
+        soc: caps
+            .client
+            .as_ref()
+            .map(|c| c.soc.clone())
+            .filter(|soc| !soc.is_empty()),
         last_seen_at: record.last_seen_at,
         recorded_at: record.updated_at,
         hdr: device_hdr(&caps),

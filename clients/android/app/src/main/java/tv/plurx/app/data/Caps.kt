@@ -25,6 +25,8 @@ import tv.plurx.app.BuildConfig
 
 internal data class CapabilitySnapshot(
     val legacyQuery: Map<String, String>,
+    /** Probe evidence the server only logs; it rides every decision's query. */
+    val diagnostics: Map<String, String>,
     val document: DeviceCaps,
     val audioOutputRoute: AudioOutputRoute?,
 )
@@ -62,6 +64,9 @@ object Caps {
         // Claiming it lets Live TV copy the broadcast instead of encoding it;
         // [videoCodecCaps] keeps the claim to hardware components.
         "video/mpeg2" to "mpeg2video",
+        // MPEG-4 Part 2. Claimed from a hardware component only, and only for
+        // the packagings Media3 reads it from ([PACKAGED_VIDEO]).
+        "video/mp4v-es" to "mpeg4",
     )
     private val VIDEO_PROBE_SIZES = listOf(
         3840 to 2160,
@@ -98,7 +103,7 @@ object Caps {
         if (videoLimits.none { it.codec == "h264" }) {
             videoLimits += VideoDecoderLimit("h264", 1080)
         }
-        val video = videoCodecCaps(videoLimits)
+        val video = videoCodecCaps(claimableDecoderLimits(videoLimits, Session.capabilityFeatures))
 
         val encodings = sinkEncodings(context)
         val sinkFacts = liveSinkFacts(context)
@@ -111,7 +116,7 @@ object Caps {
         // Media3 applies at playback time, which made capable Google TV boxes
         // under-report Dolby Vision and receive an SDR transcode instead.
         val dolbyVisionDecoderProbe = decoderDolbyVisionProbe()
-        val rawDolbyVisionProfiles = dolbyVisionDecoderProbe.profiles
+        val rawDolbyVisionProfiles = dolbyVisionDecoderProbe.flatMap { it.levels.keys }.distinct()
         val dolbyVisionProfiles = dolbyVisionProfiles(rawDolbyVisionProfiles)
         val dolbyVision = dolbyVisionCaps(
             profiles = dolbyVisionProfiles,
@@ -120,11 +125,15 @@ object Caps {
         val diagnostics = capabilityDiagnostics(
             version = "${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})",
             hdrTypes = hdrTypes,
-            decoderNames = dolbyVisionDecoderProbe.names,
-            rawProfiles = rawDolbyVisionProfiles,
+            decoders = dolbyVisionDecoderProbe,
             claimedProfiles = dolbyVisionProfiles,
         )
 
+        val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            socName(Build.SOC_MANUFACTURER, Build.SOC_MODEL)
+        } else {
+            ""
+        }
         val result = video.queryParams() + mapOf(
             "client" to "android",
             "device" to Build.MODEL,
@@ -136,14 +145,16 @@ object Caps {
         ) + legacyPresentationClaims(video, hdrTypes) + dolbyVision + diagnostics
         Log.i(
             LOG_TAG,
-            "model=${Build.MODEL} hdrTypes=${hdrTypes.sorted()} " +
+            "model=${Build.MODEL} soc=$soc hdrTypes=${hdrTypes.sorted()} " +
                 "audioSinks=${audioSinks.joinToString { "${it.codec}:${it.max_channels}${if (it.passthrough) "p" else ""}" }} " +
-                "dvDecoders=${dolbyVisionDecoderProbe.names} " +
+                "dvDecoders=${dolbyVisionDecoderProbe.map { it.name }} " +
+                "dvLevels=${diagnostics["dvlevels"]} " +
                 "rawDvProfiles=${rawDolbyVisionProfiles.sorted()} " +
                 "claimedDvProfiles=$dolbyVisionProfiles caps=$result",
         )
         return CapabilitySnapshot(
             legacyQuery = result,
+            diagnostics = diagnostics,
             audioOutputRoute = audioOutputRoute(context),
             document = capsDocument(
                 video = video,
@@ -156,6 +167,7 @@ object Caps {
                     kind = "android",
                     build = BuildConfig.VERSION_CODE.toString().take(48),
                     ua = Build.MODEL.take(160),
+                    soc = soc,
                 ),
                 audioSinks = audioSinks,
                 hlsHevcSampleEntries = hlsHevcSampleEntries(context, video),
@@ -578,12 +590,6 @@ object Caps {
         )
     }
 
-    private data class DolbyVisionDecoderProbe(
-        val names: List<String>,
-        val profiles: List<Int>,
-    )
-
-    /** Non-secure, non-tunneled Dolby Vision decoders Media3 can actually select. */
     // The app uses Media3 HlsMediaSource with its fragmented-MP4 extractor.
     // Ask that same decoder selector about every advertised HEVC rectangle and
     // profile; a platform registry entry alone cannot admit this transport.
@@ -617,20 +623,32 @@ object Caps {
         emptyList()
     }
 
-    private fun decoderDolbyVisionProbe(): DolbyVisionDecoderProbe = try {
-        val decoders = MediaCodecUtil.getDecoderInfos(
-            DOLBY_VISION_MIME,
-            /* secure = */ false,
-            /* tunneling = */ false,
-        )
-        DolbyVisionDecoderProbe(
-            names = decoders.map { it.name }.distinct(),
-            profiles = decoders.flatMap { decoder ->
-                decoder.profileLevels.map { it.profile }
-            }.distinct(),
+    /**
+     * Non-secure Dolby Vision decoders Media3 can select without tunnelling,
+     * each with its own profiles, levels and tunnelling support.
+     *
+     * The untunnelled list is the one a claim may rest on. Media3 tunnels a
+     * format only when a tunnelling decoder also admits it, and otherwise
+     * plays it on one of these, so a profile listed here plays either way.
+     * `tunneling` on a row is that decoder's own feature flag, reported so a
+     * device whose Dolby Vision decoder cannot tunnel is visible as such.
+     */
+    private fun decoderDolbyVisionProbe(): List<DolbyVisionDecoderFacts> = try {
+        dolbyVisionDecoderFacts(
+            MediaCodecUtil.getDecoderInfos(
+                DOLBY_VISION_MIME,
+                /* secure = */ false,
+                /* tunneling = */ false,
+            ).map { decoder ->
+                DolbyVisionDecoderRow(
+                    name = decoder.name,
+                    profileLevels = decoder.profileLevels.map { it.profile to it.level },
+                    tunneling = decoder.tunneling,
+                )
+            },
         )
     } catch (_: Exception) {
-        DolbyVisionDecoderProbe(emptyList(), emptyList())
+        emptyList()
     }
 
     /**

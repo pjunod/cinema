@@ -17,7 +17,13 @@ use plurx_core::{
     transcode::audio_packets::{SourceAudioCensus, SourceAudioPacketEvidence},
 };
 use sha2::{Digest, Sha256};
-use std::{io, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    path::Path,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 const LIMIT: u64 = 32 * 1024 * 1024;
@@ -104,45 +110,153 @@ async fn read(runtime: &Path, key: &str, result: &str) -> io::Result<SourceAudio
     .map_err(io::Error::other)?
 }
 
+/// Censuses this process proved while starting a playback. A start that
+/// issues a source copy seals the layout to its proof, so every later attach
+/// of that layout has to prove the same packets again. Keeping the proof
+/// makes that a lookup instead of a second race against the probe window.
+/// A durable job's file stays the authority across a restart.
+#[derive(Default)]
+pub(crate) struct ProvenPackets {
+    proofs: std::sync::Mutex<Vec<(String, Arc<SourceAudioPacketEvidence>)>>,
+    /// Requests proving one track take turns, so a recovering player's
+    /// parallel requests read the source once instead of competing for it.
+    turns: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl ProvenPackets {
+    /// All retained proofs together; the least recently used goes first.
+    /// This is also what one title's soundtracks may hold between them.
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    fn turn(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = turns.get(key).and_then(Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::new(tokio::sync::Mutex::new(()));
+        turns.insert(key.to_owned(), Arc::downgrade(&turn));
+        turn
+    }
+
+    fn bytes(evidence: &SourceAudioPacketEvidence) -> usize {
+        evidence.packets.len() * std::mem::size_of::<([u8; 32], u32)>()
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<SourceAudioPacketEvidence>> {
+        let mut proven = self
+            .proofs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = proven.iter().position(|(found, _)| found == key)?;
+        let entry = proven.remove(at);
+        let evidence = Arc::clone(&entry.1);
+        proven.push(entry);
+        Some(evidence)
+    }
+
+    fn put(&self, key: String, evidence: Arc<SourceAudioPacketEvidence>) {
+        let mut proven = self
+            .proofs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        proven.retain(|(found, _)| *found != key);
+        proven.push((key, evidence));
+        let mut held: usize = proven.iter().map(|(_, proof)| Self::bytes(proof)).sum();
+        while held > Self::MAX_BYTES {
+            held -= Self::bytes(&proven.remove(0).1);
+        }
+    }
+}
+
 enum Status {
     Missing,
     Pending,
     Verified(SourceAudioPacketEvidence),
 }
 
-/// Only verified prepared evidence replaces the bounded probe: a queued or
-/// failed job never does, so a track the probe can census still proves
+/// Only verified evidence replaces the bounded probe, either proven earlier
+/// by this process or prepared by a completed job: a queued or failed job
+/// never does, so a track the probe can census still proves
 /// itself and an issued layout stays exact. On a miss, if the probe has not
 /// finished by an advisory share of the stage deadline, queue the durable
 /// read while the request still has time (a caller that gives up at its own
 /// deadline still leaves it behind). Durable reads and writes share that
 /// deadline; a slow store or cache falls back instead of extending startup.
 /// Never detach a foreground reader.
-pub(crate) async fn foreground(
+///
+/// `window` is what the caller can wait: short when it can deliver another
+/// form, its request's deadline when an issued layout depends on the proof.
+/// `probe` starts only when its turn comes and receives the time left.
+pub(crate) async fn foreground<P>(
+    manager: &TranscodeManager,
+    store: &dyn Store,
+    file: &MediaFile,
+    version: &str,
+    request: Contract,
+    window: Duration,
+    probe: impl FnOnce(Duration) -> P,
+) -> Option<Arc<SourceAudioPacketEvidence>>
+where
+    P: std::future::Future<Output = Result<Vec<u8>, crate::ffmpeg::HeldPacketProbeError>>,
+{
+    // The scanner is not part of this process's key: the hashes describe the
+    // source bytes, and only a proof that outlives the process can meet a
+    // different scanner.
+    let proven = serde_json::to_string(&request)
+        .ok()
+        .and_then(|contract| key(file, version, &contract).ok())?;
+    if let Some(found) = manager.proven_packets.get(&proven) {
+        return Some(found);
+    }
+    let deadline = crate::media_pool::create_stage_deadline(window);
+    let turn = manager.proven_packets.turn(&proven);
+    let _turn = tokio::time::timeout_at(deadline, turn.lock()).await.ok()?;
+    if let Some(found) = manager.proven_packets.get(&proven) {
+        return Some(found);
+    }
+    let found = prove(
+        manager, store, file, version, request, deadline, window, probe,
+    )
+    .await?;
+    let found = Arc::new(found);
+    manager.proven_packets.put(proven, Arc::clone(&found));
+    Some(found)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prove<P>(
     manager: &TranscodeManager,
     store: &dyn Store,
     file: &MediaFile,
     version: &str,
     mut request: Contract,
-    probe: impl std::future::Future<Output = Result<Vec<u8>, crate::ffmpeg::HeldPacketProbeError>>,
-) -> Option<SourceAudioPacketEvidence> {
+    deadline: tokio::time::Instant,
+    window: Duration,
+    probe: impl FnOnce(Duration) -> P,
+) -> Option<SourceAudioPacketEvidence>
+where
+    P: std::future::Future<Output = Result<Vec<u8>, crate::ffmpeg::HeldPacketProbeError>>,
+{
     use crate::ffmpeg::{ffprobe_bin, EncodedExecutable, HeldPacketProbeError};
-    use crate::media_pool::{advisory_share, create_stage_deadline};
-    let deadline = create_stage_deadline(Duration::from_secs(2));
+    use crate::media_pool::advisory_share;
     let mut queue = false;
     if manager.cache_location().is_some() {
-        let found = tokio::time::timeout_at(
-            advisory_share(deadline, Duration::from_millis(250)),
-            async {
-                let scanner = EncodedExecutable::capture_program(&ffprobe_bin())
-                    .await
-                    .ok()?;
-                request.scanner = scanner.digest;
-                lookup(manager, store, file, version, &request, false)
-                    .await
-                    .ok()
-            },
-        )
+        // 250 ms of a fresh start's two seconds. An issued layout can wait
+        // longer for a slow store, but not hold up the read it may still need.
+        let share = (window / 8).min(Duration::from_secs(2));
+        let found = tokio::time::timeout_at(advisory_share(deadline, share), async {
+            let scanner = EncodedExecutable::capture_program(&ffprobe_bin())
+                .await
+                .ok()?;
+            request.scanner = scanner.digest;
+            lookup(manager, store, file, version, &request, false)
+                .await
+                .ok()
+        })
         .await
         .ok()
         .flatten();
@@ -153,16 +267,16 @@ pub(crate) async fn foreground(
         }
     }
     let submit = || async {
-        match tokio::time::timeout_at(
-            deadline,
-            lookup(manager, store, file, version, &request, true),
-        )
-        .await
+        // A finished probe never waits longer than this for the durable write.
+        let limit = deadline.min(tokio::time::Instant::now() + Duration::from_secs(3));
+        match tokio::time::timeout_at(limit, lookup(manager, store, file, version, &request, true))
+            .await
         {
             Ok(Ok(Status::Verified(found))) => Some(found),
             _ => None,
         }
     };
+    let probe = probe(deadline.saturating_duration_since(tokio::time::Instant::now()));
     let bytes = if queue {
         tokio::pin!(probe);
         let queue_at = advisory_share(deadline, Duration::from_millis(350));
@@ -522,6 +636,26 @@ mod tests {
             ticks: 1536,
             clock_reporter: "clock".into(),
             scanner: "scanner".into(),
+        }
+    }
+    #[test]
+    fn proven_packets_keep_the_most_recently_used_within_their_allowance() {
+        let third = ProvenPackets::MAX_BYTES / 3 / std::mem::size_of::<([u8; 32], u32)>();
+        let proof = || {
+            Arc::new(SourceAudioPacketEvidence {
+                packets: vec![([7; 32], 512); third],
+                clock_tolerance: 0,
+            })
+        };
+        let proven = ProvenPackets::default();
+        for key in ["a", "b", "c"] {
+            proven.put(key.into(), proof());
+        }
+        assert!(proven.get("a").is_some());
+        proven.put("d".into(), proof());
+        assert!(proven.get("b").is_none(), "least recently used goes first");
+        for key in ["a", "c", "d"] {
+            assert!(proven.get(key).is_some(), "{key}");
         }
     }
     #[test]

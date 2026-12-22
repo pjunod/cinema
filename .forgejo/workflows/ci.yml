@@ -590,10 +590,10 @@ jobs:
       - name: Require the gate image built from this tree
         run: |
           set -eu
-          want="$(sha256sum Dockerfile.rust-gate | cut -d' ' -f1)"
+          want="$(sha256sum docker/Dockerfile.rust-gate | cut -d' ' -f1)"
           have="$(cat /etc/plurx/rust-gate-input 2>/dev/null || echo none)"
           if [ "$have" != "$want" ]; then
-            echo "::error::The pinned rust-gate image was built from Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
+            echo "::error::The pinned rust-gate image was built from docker/Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
             exit 1
           fi
           rustc --version | grep -F 'rustc 1.97.1 '
@@ -1063,7 +1063,7 @@ jobs:
               fi
             fi
             if [ "$RUN_HIQLITE_SPIKE" = true ]; then
-              cargo clippy --locked --manifest-path spikes/hiqlite-m0/Cargo.toml \
+              cargo clippy --locked --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml \
                 --tests --no-deps -- -D warnings
               make hiqlite-spike
             fi
@@ -1096,7 +1096,7 @@ jobs:
           fi
           if [ "$RUN_HIQLITE_SPIKE" = true ]; then
             receipt+=(
-              --command "cargo clippy --locked --manifest-path spikes/hiqlite-m0/Cargo.toml --tests --no-deps -- -D warnings"
+              --command "cargo clippy --locked --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml --tests --no-deps -- -D warnings"
               --command "make hiqlite-spike"
             )
           fi
@@ -3136,6 +3136,21 @@ jobs:
           output="$GITHUB_WORKSPACE/target/qualification-coverage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           scripts/unit-coverage --qualification --image "$IMAGE" --cache-root "$CACHE_ROOT" --output "$output"
           python3 -m validation.coverage_report stamp "$output/coverage.lcov" workspace
+      # A failed campaign names only its retained run root on the runner,
+      # which no one can read from the forge (run 17940 failed this way), so
+      # keep its log and host receipt with the run. The name stays outside
+      # `rust-coverage-*`, which the report merges as profiles.
+      - name: Keep the failed coverage campaign's log
+        if: failure()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: unit-coverage-campaign-failure
+          path: |
+            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/run-*/campaign.log
+            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/run-*/host.json
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 14
       - name: Keep the workspace profile and its receipt
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
