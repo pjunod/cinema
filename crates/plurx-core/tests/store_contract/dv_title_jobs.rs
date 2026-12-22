@@ -1,7 +1,7 @@
 //! The same source/attempt-fenced title lifecycle on every store backend.
 #[path = "dv_title_probe_provenance.rs"]
 mod probe_provenance;
-use super::{for_each_backend, seed_file};
+use super::{for_each_backend, for_each_fresh_backend, seed_file};
 use plurx_core::{
     domain::{DolbyVisionFacts, MediaFile, ProbeResult},
     scan::dv_title::{DvTitleStats, TitleConstant, PROBE_FIELD},
@@ -9,6 +9,15 @@ use plurx_core::{
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+
+fn encoder_class() -> plurx_core::transcode::dv_fel_qualification::EncoderClass {
+    plurx_core::transcode::dv_fel_qualification::EncoderClass {
+        family: "Vaapi".into(),
+        gpu: "0x1002:0x15bf".into(),
+        driver: "Mesa 26.0".into(),
+        ffmpeg: "FFmpeg 8.0".into(),
+    }
+}
 
 fn probe() -> ProbeResult {
     ProbeResult {
@@ -78,6 +87,15 @@ async fn enqueue(
     scanner: &str,
     now: i64,
 ) -> EnqueueOutcome {
+    enqueue_at(store, demand, scanner, now, now).await
+}
+async fn enqueue_at(
+    store: &Arc<dyn Store>,
+    demand: &TitleDemand,
+    scanner: &str,
+    now: i64,
+    not_before: i64,
+) -> EnqueueOutcome {
     let identity = hex::encode(Sha256::digest(
         serde_json::to_vec(&(
             "dv-title-v1",
@@ -99,7 +117,7 @@ async fn enqueue(
             },
             dedupe_key: format!("dv-title:{identity}"),
             priority: 0,
-            not_before_ms: now,
+            not_before_ms: not_before,
             now_ms: now,
             request: JobRequest {
                 scope: "dv-title".into(),
@@ -240,6 +258,95 @@ async fn title_publication_is_atomic_idempotent_and_never_self_enqueues() {
     })
     .await;
 }
+#[tokio::test]
+async fn maintenance_title_scan_waits_for_a_pending_index_pass_of_the_same_file() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let indexed = seed(&store, "title-waits-for-index").await;
+        let other = seed(&store, "title-without-index").await;
+        let pending = |store: Arc<dyn Store>, scanner: String| async move {
+            store
+                .dv_title_demands(&scanner, 0, 1_000)
+                .await
+                .expect("demands")
+                .into_iter()
+                .map(|demand| demand.file_id)
+                .collect::<Vec<_>>()
+        };
+        let before = pending(Arc::clone(&store), scanner.clone()).await;
+        assert!(
+            before.contains(&indexed.id) && before.contains(&other.id),
+            "{backend}"
+        );
+        store
+            .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+                request_id: "title-ride-index".into(),
+                file_id: indexed.id,
+                source_size: indexed.size,
+                source_mtime: indexed.mtime,
+                component: "fragment_index".into(),
+                pipeline_version: "b".repeat(64),
+                video_identity: String::new(),
+                requested_generation: "title-ride".into(),
+                priority: "normal".into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: "title-node".into(),
+                not_before_ms: 1_000,
+                created_at_ms: 1_000,
+            })
+            .await
+            .expect("enqueue index pass");
+        let during = pending(Arc::clone(&store), scanner.clone()).await;
+        assert!(
+            !during.contains(&indexed.id),
+            "{backend}: the index pass's ride reads this title; a maintenance scan must wait"
+        );
+        assert!(
+            during.contains(&other.id),
+            "{backend}: other titles are unaffected"
+        );
+        let stale = store
+            .dv_title_demands(&scanner, 0, 1_000 + 86_400_001)
+            .await
+            .expect("demands a day later")
+            .into_iter()
+            .map(|demand| demand.file_id)
+            .collect::<Vec<_>>();
+        assert!(
+            stale.contains(&indexed.id),
+            "{backend}: a pass queued for a day no longer holds the scan back"
+        );
+        let backed_off = seed(&store, "title-index-in-backoff").await;
+        store
+            .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+                request_id: "title-ride-index-backoff".into(),
+                file_id: backed_off.id,
+                source_size: backed_off.size,
+                source_mtime: backed_off.mtime,
+                component: "fragment_index".into(),
+                pipeline_version: "b".repeat(64),
+                video_identity: String::new(),
+                requested_generation: "title-ride".into(),
+                priority: "normal".into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: "title-node".into(),
+                not_before_ms: 600_000,
+                created_at_ms: 1_000,
+            })
+            .await
+            .expect("enqueue backed-off pass");
+        assert!(
+            pending(Arc::clone(&store), scanner.clone())
+                .await
+                .contains(&backed_off.id),
+            "{backend}: a pass in retry backoff does not read now; the scan may"
+        );
+    })
+    .await;
+}
+
 async fn demand_for(store: &Arc<dyn Store>, file: i64, scanner: &str) -> i64 {
     demand(store, file, scanner).await.probe_revision
 }
@@ -621,9 +728,182 @@ async fn title_demand_and_manual_cancel_suppression_survive_store_reopen() {
 }
 
 #[tokio::test]
+async fn admin_title_priority_preserves_retry_timing_and_selects_the_exact_job() {
+    for_each_fresh_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let ordinary = seed(&store, "ordinary-title").await;
+        let expedited = seed(&store, "expedited-title").await;
+        let normal_demand = bound(&store, ordinary.id, &scanner).await;
+        let demand = bound(&store, expedited.id, &scanner).await;
+        assert!(matches!(
+            enqueue(&store, &normal_demand, &scanner, 1_001).await,
+            EnqueueOutcome::Accepted { .. }
+        ));
+        let EnqueueOutcome::Accepted { job_id, .. } =
+            enqueue_at(&store, &demand, &scanner, 1_002, 2_000).await
+        else {
+            panic!("{backend}: expected queued title");
+        };
+        let baseline = store
+            .background_job(&job_id)
+            .await
+            .expect("job lookup")
+            .expect("job");
+        assert!(store
+            .prioritize_enhancement_job(&job_id, 1_500)
+            .await
+            .expect("promote"));
+        assert_eq!(
+            store
+                .enhancement_job_priority(&job_id)
+                .await
+                .expect("read preference"),
+            Some(true)
+        );
+        assert!(store
+            .prioritize_enhancement_job(&job_id, 1_600)
+            .await
+            .expect("repeat"));
+        let promoted = store
+            .background_job(&job_id)
+            .await
+            .expect("job lookup")
+            .expect("job");
+        assert_eq!(promoted.priority, baseline.priority);
+        assert_eq!(promoted.revision, baseline.revision);
+        assert_eq!(promoted.updated_at_ms, baseline.updated_at_ms);
+        assert_eq!(promoted.not_before_ms, 2_000);
+        assert_eq!(promoted.failed_attempts, 0);
+        assert!(promoted.token.is_none());
+        assert!(store
+            .prioritized_enhancement_jobs("title-node", "", 1_999)
+            .await
+            .expect("priority page")
+            .is_empty());
+        assert_eq!(
+            store
+                .prioritized_enhancement_jobs("title-node", "", 2_000)
+                .await
+                .expect("priority page"),
+            vec![PrioritizedEnhancementJob {
+                id: job_id.clone(),
+                file_id: expedited.id,
+                kind: JobKind::DvTitleScan
+            }]
+        );
+        assert!(store
+            .prioritized_enhancement_jobs("title-node", &job_id, 2_000)
+            .await
+            .expect("past priority job")
+            .is_empty());
+        let running = claim(&store, &job_id, 2_000).await;
+        assert_eq!(
+            store
+                .enhancement_job_priority(&job_id)
+                .await
+                .expect("read preference after claim"),
+            Some(false)
+        );
+        assert!(!store
+            .prioritize_enhancement_job(&job_id, 2_001)
+            .await
+            .expect("repeat after claim"));
+        let after_claim = store
+            .background_job(&job_id)
+            .await
+            .expect("job lookup")
+            .expect("job");
+        assert_eq!(after_claim.priority, baseline.priority);
+        assert_eq!(after_claim.revision, running.revision);
+        assert_eq!(after_claim.token, running.token);
+    })
+    .await;
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test]
+async fn queued_title_remains_visible_before_replica_priority_schema_arrives() {
+    let _case = super::HIQLITE_CASE.lock().await;
+    let cluster = super::ContractCluster::start().await;
+    let store: Arc<dyn Store> = Arc::new(super::open_contract_hiqlite_store(&cluster).await);
+    let scanner = "a".repeat(64);
+    let file = seed(&store, "title-priority-rollout").await;
+    let demand = bound(&store, file.id, &scanner).await;
+    let EnqueueOutcome::Accepted { job_id, .. } = enqueue(&store, &demand, &scanner, 1_001).await
+    else {
+        panic!("expected queued title");
+    };
+    let client = super::Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        super::CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("connect isolated reader");
+    // Recreate the preceding additive catalogue on this disposable cluster.
+    client
+        .execute(
+            "DROP TABLE background_job_admin_priorities",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("preference table removed");
+    let reader = super::HiqliteAuthStore::open(
+        client,
+        &cluster._root.path().join("priority-reader-telemetry.db"),
+    )
+    .await
+    .expect("open without schema migrations");
+    assert!(reader
+        .background_job(&job_id)
+        .await
+        .expect("job lookup")
+        .is_some());
+    assert_eq!(
+        reader
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read capability"),
+        None
+    );
+    assert!(!reader
+        .prioritize_enhancement_job(&job_id, 1_002)
+        .await
+        .expect("prioritize unavailable"));
+    assert!(reader
+        .prioritized_enhancement_jobs("title-node", "", 1_002)
+        .await
+        .expect("priority poll")
+        .is_empty());
+
+    let _voter = super::open_contract_hiqlite_store(&cluster).await;
+    assert_eq!(
+        reader
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read capability after migration"),
+        Some(false)
+    );
+    assert!(reader
+        .prioritize_enhancement_job(&job_id, 1_003)
+        .await
+        .expect("prioritize available"));
+    assert_eq!(
+        reader
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read marked preference"),
+        Some(true)
+    );
+}
+
+#[tokio::test]
 async fn title_priority_observation_requires_live_higher_priority_same_node_work() {
     use plurx_core::store::background_jobs_probe::{generation, ProbeCoordinator};
-    for_each_backend(|store, backend| async move {
+    for_each_fresh_backend(|store, backend| async move {
         // One background reader per node beside the live slot: the numbers this
         // contract was written against.
         store
@@ -632,7 +912,21 @@ async fn title_priority_observation_requires_live_higher_priority_same_node_work
             .expect("source readers per root");
         let scanner = "a".repeat(64);
         let file = seed(&store, "title-priority").await;
-        let (_, title) = active(&store, file.id, &scanner, 1_000).await;
+        let demand = bound(&store, file.id, &scanner).await;
+        let EnqueueOutcome::Accepted { job_id, .. } =
+            enqueue(&store, &demand, &scanner, 1_000).await
+        else {
+            panic!("{backend}: expected queued title");
+        };
+        assert!(store
+            .prioritize_enhancement_job(&job_id, 1_000)
+            .await
+            .expect("prioritize the queued job"));
+        let title = claim(&store, &job_id, 1_000).await;
+        assert_eq!(
+            title.priority, 0,
+            "{backend}: scheduling preference leaves running priority intact"
+        );
         let plurx_core::cluster::coordination::LeaseClaim::Acquired(lease) = store
             .acquire_lease("repair:probe", "coordinator", 1_000, 60_000)
             .await
@@ -851,7 +1145,7 @@ async fn title_priority_observation_requires_live_higher_priority_same_node_work
 }
 
 #[tokio::test]
-async fn a_fel_verdict_lives_with_the_title_facts_and_requalification_reruns_the_title() {
+async fn a_fel_verdict_lives_with_the_title_facts_and_goes_stale_with_its_identity() {
     use plurx_core::transcode::dv_fel_qualification::{self as q, FelVerdict};
     for_each_backend(|store, backend| async move {
         let scanner = "a".repeat(64);
@@ -881,7 +1175,7 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_requalification_reruns_the
         let identity = q::identity(
             &scanner,
             plurx_core::transcode::RECONSTRUCTED_P81_RECIPE,
-            &q::encoder_identity("ffmpeg", "Mesa (radeonsi)", "/dev/dri/renderD128"),
+            &encoder_class(),
         );
         let verdict = FelVerdict {
             schema: q::SCHEMA,
@@ -896,6 +1190,8 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_requalification_reruns_the
             p99_tolerance: 0.0,
             measured_at_ms: 2_000,
             windows: Vec::new(),
+            derived_from: None,
+            refused: None,
         };
         let value = serde_json::to_value(&verdict).expect("verdict");
         // Another source generation never receives this verdict.
@@ -948,7 +1244,7 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_requalification_reruns_the
         // it is what a renderer change re-qualifies.
         assert!(
             store
-                .dv_fel_stale_titles(&identity, 16)
+                .dv_fel_stale_titles(&identity, &scanner, "title-node", 2_000, 16)
                 .await
                 .expect("current")
                 .is_empty(),
@@ -956,51 +1252,25 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_requalification_reruns_the
         );
         assert_eq!(
             store
-                .dv_fel_stale_titles(&"b".repeat(64), 16)
+                .dv_fel_stale_titles(&"b".repeat(64), &scanner, "title-node", 2_000, 16)
                 .await
                 .expect("stale"),
             vec![file.id],
             "{backend}"
         );
-        assert!(store.dv_fel_stale_titles(&identity, 0).await.is_err());
-        // The settled title has no demand until a play asks for it again.
         assert!(store
-            .dv_title_demands(&scanner, 0, 1_000)
+            .dv_fel_stale_titles(&identity, &scanner, "title-node", 2_000, 0)
             .await
-            .expect("settled")
-            .is_empty());
+            .is_err());
+        // Another scanner's settled title is not one a head measurement here
+        // can reopen.
         assert!(
             store
-                .request_dv_fel_requalification(file.id, &scanner, 1)
+                .dv_fel_stale_titles(&"b".repeat(64), &"c".repeat(64), "title-node", 2_000, 16)
                 .await
-                .expect("requalify"),
+                .expect("other scanner")
+                .is_empty(),
             "{backend}"
-        );
-        let rerun = demand(&store, file.id, &scanner).await;
-        assert!(rerun.probe_revision > scanned.probe_revision, "{backend}");
-        // While a title job for it is queued or running, a request is a
-        // no-op: rotating the demand would cancel that attempt.
-        let (attempt, attempt_job) = active(&store, file.id, &scanner, 3_000).await;
-        assert!(
-            !store
-                .request_dv_fel_requalification(file.id, &scanner, 1)
-                .await
-                .expect("requalify during a scan"),
-            "{backend}"
-        );
-        assert_eq!(
-            store
-                .background_job(&attempt_job.id)
-                .await
-                .expect("job")
-                .expect("job")
-                .state,
-            JobState::Running,
-            "{backend}: the in-flight scan keeps running"
-        );
-        assert_eq!(
-            demand(&store, file.id, &scanner).await.probe_revision,
-            attempt.probe_revision
         );
         // A verdict is never written for a title without an enhancement layer.
         let plain = seed(&store, "title-fel-verdict-mel").await;
@@ -1284,6 +1554,7 @@ async fn fel_recipe_variants_preserve_peers_and_late_requests_reopen_the_title_o
                 at,
             ),
             request,
+            encoder: Some(encoder_class()),
         };
         assert!(store
             .put_dv_fel_verdict(
@@ -1874,7 +2145,9 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
             request: recipe.clone(),
             measure_if_missing: false,
             now_ms,
-            deadline_ms: now_ms + 120_000,
+            purpose: FelHeadPurpose::Viewer {
+                deadline_ms: now_ms + 120_000,
+            },
         };
         assert!(
             !store
@@ -1909,7 +2182,8 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
                 file.mtime,
                 &serde_json::json!(q::FelRecipeVerdict {
                     request: recipe.clone(),
-                    verdict
+                    verdict,
+                    encoder: Some(encoder_class()),
                 }),
             )
             .await
@@ -2059,6 +2333,624 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
     .await;
 }
 
+/// The stale-verdict sweep's reopen is this node's maintenance work: a
+/// `fel_requalification` waiter with no deadline. On 2026-12-10 every
+/// 30-minute sweep reopen on one live node lapsed unclaimed behind the
+/// per-root reader cap. It now waits for a reader as long as it takes, and
+/// only its target claims it. It is paused like any maintenance, a viewer
+/// may join it, and it ends when its target leaves the cluster or can no
+/// longer measure, or when the scanner changes.
+#[tokio::test]
+async fn stale_sweep_reopen_waits_for_its_node_without_lapsing() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let file = seed_playback(&store, "title-fel-durable").await;
+        let (settled, ordinary) = active(&store, file.id, &scanner, 1_000).await;
+        let recipe = playback_recipe(&settled);
+        assert!(matches!(
+            store
+                .publish_dv_title_job(publication(&settled, &ordinary, &scanner, 1_001))
+                .await
+                .expect("settle original title scan"),
+            JobPublishOutcome::Published { .. }
+        ));
+        let request = |node: &str, now_ms: i64, purpose: FelHeadPurpose| FelHeadRequest {
+            file_id: file.id,
+            node: node.into(),
+            scanner_digest: scanner.clone(),
+            request: recipe.clone(),
+            measure_if_missing: true,
+            now_ms,
+            purpose,
+        };
+        let try_claim = |id: String, node: &'static str, now_ms: i64| {
+            let store = store.clone();
+            async move {
+                let job = store.background_job(&id).await.expect("job").expect("job");
+                let outcome = store
+                    .claim_job(ClaimJob {
+                        job_id: id,
+                        expected_revision: job.revision,
+                        node_id: node.into(),
+                        boot_id: uuid::Uuid::new_v4().to_string(),
+                        claim_id: uuid::Uuid::new_v4().to_string(),
+                        kind: JobKind::DvTitleScan,
+                        payload_version: 1,
+                        now_ms,
+                        dispatched_at_ms: now_ms,
+                    })
+                    .await
+                    .expect("authoritative claim");
+                matches!(outcome, ClaimOutcome::Claimed { .. })
+            }
+        };
+        let open_job = |now_ms: i64| {
+            let store = store.clone();
+            let scanner = scanner.clone();
+            async move {
+                store
+                    .dv_title_demand_for_file(&scanner, 1, file.id, now_ms)
+                    .await
+                    .expect("read the title")
+                    .filter(|demand| demand.active_job_id.is_some())
+            }
+        };
+        let sweep = request("title-node", 1_002, FelHeadPurpose::Requalification);
+        assert!(
+            store
+                .request_dv_fel_head(sweep.clone())
+                .await
+                .expect("sweep reopen"),
+            "{backend}"
+        );
+        assert!(!store
+            .request_dv_fel_head(sweep)
+            .await
+            .expect("deduplicated sweep reopen"));
+
+        // Well past any viewer deadline, and after queue upkeep has run.
+        let later = 1_002 + 6 * 60 * 60 * 1000;
+        store.maintain_jobs(later).await.expect("queue upkeep");
+        let open = open_job(later).await.expect("the reopen has not lapsed");
+        assert_eq!(
+            open.fel_head_target.as_deref(),
+            Some("title-node"),
+            "{backend}"
+        );
+        assert_eq!(
+            open.fel_head_recipe.as_deref(),
+            Some(recipe.identity.as_str())
+        );
+        let id = open.active_job_id.clone().expect("queued sweep job");
+
+        // Maintenance, not a viewer: a pause holds it, and only its target
+        // may take it.
+        store
+            .put_setting("jobs.paused.all", "true")
+            .await
+            .expect("pause background work");
+        assert!(
+            !try_claim(id.clone(), "title-node", later).await,
+            "{backend}: a paused sweep reopen was claimed"
+        );
+        store
+            .put_setting("jobs.paused.all", "false")
+            .await
+            .expect("resume background work");
+        assert!(
+            !try_claim(id.clone(), "other-node", later).await,
+            "{backend}"
+        );
+
+        // A viewer joins the queued reopen and is served first; when the
+        // viewer lapses the reopen is this node's again.
+        assert!(
+            store
+                .request_dv_fel_head(request(
+                    "viewer-node",
+                    later,
+                    FelHeadPurpose::Viewer {
+                        deadline_ms: later + 60_000
+                    },
+                ))
+                .await
+                .expect("viewer joins the sweep reopen"),
+            "{backend}"
+        );
+        let joined = open_job(later).await.expect("joined title");
+        assert_eq!(joined.fel_head_target.as_deref(), Some("viewer-node"));
+        assert_eq!(joined.active_job_id.as_deref(), Some(id.as_str()));
+        assert!(
+            !try_claim(id.clone(), "title-node", later).await,
+            "{backend}: the sweep's node took a job a viewer is waiting on"
+        );
+        store
+            .maintain_jobs(later + 60_001)
+            .await
+            .expect("viewer lapses");
+        let resumed = open_job(later + 60_002).await.expect("still open");
+        assert_eq!(resumed.fel_head_target.as_deref(), Some("title-node"));
+        assert_eq!(
+            store
+                .background_job(&id)
+                .await
+                .expect("job")
+                .expect("job")
+                .state,
+            JobState::Queued,
+            "{backend}"
+        );
+
+        // The target leaves the cluster: upkeep ends its reopen and the
+        // title settles again.
+        let gone = later + 120_000;
+        assert!(try_claim(id.clone(), "title-node", gone).await, "{backend}");
+        store
+            .put_setting("internal.cluster_job_owner_removed.title-node", "1")
+            .await
+            .expect("remove the target node");
+        store.maintain_jobs(gone + 1).await.expect("queue upkeep");
+        assert!(
+            matches!(
+                store
+                    .background_job(&id)
+                    .await
+                    .expect("job")
+                    .expect("job")
+                    .state,
+                JobState::Cancelling | JobState::Cancelled
+            ),
+            "{backend}"
+        );
+
+        // A node that can no longer measure ends its own reopen.
+        let mut retire_at = gone + 24 * 60 * 60 * 1000;
+        store.maintain_jobs(retire_at).await.expect("settle");
+        assert!(
+            store
+                .request_dv_fel_head(request(
+                    "node-b",
+                    retire_at,
+                    FelHeadPurpose::Requalification
+                ))
+                .await
+                .expect("node-b reopen"),
+            "{backend}"
+        );
+        let node_b_job = open_job(retire_at)
+            .await
+            .expect("node-b reopen")
+            .active_job_id
+            .expect("node-b job");
+        retire_at += 1;
+        assert_eq!(
+            store
+                .retire_dv_fel_requalification("node-b", retire_at, 16)
+                .await
+                .expect("retire node-b"),
+            1,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .background_job(&node_b_job)
+                .await
+                .expect("job")
+                .expect("job")
+                .state,
+            JobState::Cancelled,
+            "{backend}"
+        );
+
+        // A queued sweep reopen never holds back a scanner change.
+        retire_at += 1;
+        assert!(store
+            .request_dv_fel_head(request(
+                "node-c",
+                retire_at,
+                FelHeadPurpose::Requalification
+            ))
+            .await
+            .expect("node-c reopen"));
+        let node_c = open_job(retire_at).await.expect("node-c reopen");
+        assert!(
+            store
+                .bind_dv_title_demand(node_c.probe_revision, &"b".repeat(64), 2, retire_at + 1)
+                .await
+                .expect("bind a new scanner")
+                .is_some(),
+            "{backend}: a sweep reopen held the scanner back"
+        );
+        assert_eq!(
+            store
+                .background_job(node_c.active_job_id.as_deref().expect("node-c job"))
+                .await
+                .expect("job")
+                .expect("job")
+                .state,
+            JobState::Cancelled,
+            "{backend}: the old scanner's reopen survived the change"
+        );
+    })
+    .await;
+}
+
+/// The stale listing remembers a sweep reopen from its durable waiter, not
+/// the node's memory: a claim the reader cap refused, or a restart, must not
+/// leave the title to a days-behind maintenance walk (file 6781 waited 4.5
+/// days from 2026-12-13). Listed for its own node only, while that node may
+/// claim it.
+#[tokio::test]
+async fn a_queued_sweep_reopen_stays_listed_for_its_node_while_it_may_claim_it() {
+    use plurx_core::transcode::dv_fel_qualification::{self as q, FelVerdict};
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let (_, id) = seed_file(&store, "title-fel-own-reopen").await;
+        let file = store.get_file(id).await.expect("file").expect("file");
+        let mut fel = probe();
+        fel.dolby_vision.el_present = Some(true);
+        store
+            .upsert_file(
+                file.item_id,
+                file.path.to_str().expect("path"),
+                file.size,
+                file.mtime,
+                &fel,
+            )
+            .await
+            .expect("FEL probe");
+        let file = store.get_file(id).await.expect("file").expect("file");
+        let (scanned, job) = active(&store, file.id, &scanner, 1_000).await;
+        assert!(matches!(
+            store
+                .publish_dv_title_job(publication(&scanned, &job, &scanner, 1_001))
+                .await
+                .expect("publish"),
+            JobPublishOutcome::Published { .. }
+        ));
+        let measured = q::identity(
+            &scanner,
+            plurx_core::transcode::RECONSTRUCTED_P81_RECIPE,
+            &encoder_class(),
+        );
+        let verdict = FelVerdict {
+            schema: q::SCHEMA,
+            identity: measured,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            admitted: false,
+            served_mean: 2.9,
+            dropped_mean: 1.79,
+            served_p99: 7.78,
+            dropped_p99: 9.6,
+            p99_tolerance: 0.0,
+            measured_at_ms: 1_001,
+            windows: Vec::new(),
+            derived_from: None,
+            refused: None,
+        };
+        assert!(store
+            .put_dv_fel_verdict(
+                file.id,
+                file.size,
+                file.mtime,
+                &serde_json::to_value(&verdict).expect("verdict"),
+            )
+            .await
+            .expect("store the verdict"));
+        // This node's identity differs from the one measured: stale.
+        let current = "b".repeat(64);
+        let listed = |node: &'static str, now_ms: i64| {
+            let store = store.clone();
+            let current = current.clone();
+            let scanner = scanner.clone();
+            async move {
+                store
+                    .dv_fel_stale_titles(&current, &scanner, node, now_ms, 16)
+                    .await
+                    .expect("stale listing")
+            }
+        };
+        assert_eq!(
+            listed("title-node", 1_002).await,
+            vec![file.id],
+            "{backend}"
+        );
+        assert!(store
+            .dv_fel_stale_titles(&current, &scanner, "", 1_002, 16)
+            .await
+            .is_err());
+
+        let recipe = playback_recipe(&scanned);
+        let request = |node: &str, now_ms: i64, purpose: FelHeadPurpose| FelHeadRequest {
+            file_id: file.id,
+            node: node.into(),
+            scanner_digest: scanner.clone(),
+            request: recipe.clone(),
+            measure_if_missing: true,
+            now_ms,
+            purpose,
+        };
+        assert!(
+            store
+                .request_dv_fel_head(request(
+                    "title-node",
+                    1_003,
+                    FelHeadPurpose::Requalification
+                ))
+                .await
+                .expect("sweep reopen"),
+            "{backend}"
+        );
+        // Its job is queued (the reader cap refused the turn's claim): still
+        // listed for its own node, hours later too, and for no other.
+        assert_eq!(
+            listed("title-node", 1_004).await,
+            vec![file.id],
+            "{backend}"
+        );
+        let hours = 1_004 + 5 * 60 * 60 * 1000;
+        store.maintain_jobs(hours).await.expect("queue upkeep");
+        assert_eq!(
+            listed("title-node", hours).await,
+            vec![file.id],
+            "{backend}"
+        );
+        assert!(listed("other-node", hours).await.is_empty(), "{backend}");
+        // The claim's own job gates apply: a paused reopen is not offered
+        // (its turn would be refused every backoff), and is again on resume.
+        store
+            .put_setting("jobs.paused.all", "true")
+            .await
+            .expect("pause background work");
+        assert!(listed("title-node", hours).await.is_empty(), "{backend}");
+        store
+            .put_setting("jobs.paused.all", "false")
+            .await
+            .expect("resume background work");
+        assert_eq!(
+            listed("title-node", hours).await,
+            vec![file.id],
+            "{backend}"
+        );
+
+        // A viewer joins and is served first: not this node's to take while
+        // the viewer waits; listed again once it lapses.
+        assert!(
+            store
+                .request_dv_fel_head(request(
+                    "viewer-node",
+                    hours,
+                    FelHeadPurpose::Viewer {
+                        deadline_ms: hours + 60_000
+                    },
+                ))
+                .await
+                .expect("viewer joins"),
+            "{backend}"
+        );
+        assert!(
+            listed("title-node", hours + 1).await.is_empty(),
+            "{backend}"
+        );
+        store
+            .maintain_jobs(hours + 60_001)
+            .await
+            .expect("viewer lapses");
+        assert_eq!(
+            listed("title-node", hours + 60_002).await,
+            vec![file.id],
+            "{backend}"
+        );
+
+        // A node that can no longer measure ends its reopen: no waiter is
+        // left for the listing to offer it.
+        let reopen = store
+            .dv_title_demand_for_file(&scanner, 1, file.id, hours + 60_002)
+            .await
+            .expect("read the title")
+            .and_then(|demand| demand.active_job_id)
+            .expect("queued reopen");
+        assert_eq!(
+            store
+                .retire_dv_fel_requalification("title-node", hours + 60_003, 16)
+                .await
+                .expect("retire"),
+            1,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .background_job(&reopen)
+                .await
+                .expect("job")
+                .expect("job")
+                .state,
+            JobState::Cancelled,
+            "{backend}"
+        );
+    })
+    .await;
+}
+
+/// An older binary's claim gate reads a requalification-only job as
+/// unrestricted and would measure its own recipe in the target's place. The
+/// sweep therefore asks only once every node still in the cluster proves,
+/// in its current heartbeat, that it honours the target.
+#[tokio::test]
+async fn stale_sweep_asks_only_once_every_node_honours_its_target() {
+    let directory = tempfile::tempdir().expect("contract directory");
+    let path = directory.path().join("plurx.db");
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open(&path).expect("store"));
+    let scanner = "a".repeat(64);
+    let file = seed_playback(&store, "title-fel-rollout").await;
+    let (settled, ordinary) = active(&store, file.id, &scanner, 1_000).await;
+    let recipe = playback_recipe(&settled);
+    assert!(matches!(
+        store
+            .publish_dv_title_job(publication(&settled, &ordinary, &scanner, 1_001))
+            .await
+            .expect("settle original title scan"),
+        JobPublishOutcome::Published { .. }
+    ));
+    let request = |now_ms: i64, purpose: FelHeadPurpose| FelHeadRequest {
+        file_id: file.id,
+        node: "title-node".into(),
+        scanner_digest: scanner.clone(),
+        request: recipe.clone(),
+        measure_if_missing: true,
+        now_ms,
+        purpose,
+    };
+    let raw = rusqlite::Connection::open(&path).expect("raw handle");
+    raw.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("busy timeout");
+    raw.execute_batch(
+        "CREATE TABLE cluster_nodes(node_id TEXT PRIMARY KEY,last_seen_at INTEGER,removed_at INTEGER);
+         CREATE TABLE cluster_node_capabilities(node_id TEXT,capability TEXT,last_seen_at INTEGER,
+           PRIMARY KEY(node_id,capability));
+         INSERT INTO cluster_nodes VALUES('title-node',50,NULL),('old-node',60,NULL),('gone-node',10,20);",
+    )
+    .expect("a cluster roster");
+    let prove = |node: &str, seen: i64| {
+        raw.execute(
+            "INSERT OR REPLACE INTO cluster_node_capabilities VALUES(?1,?2,?3)",
+            rusqlite::params![node, FEL_REQUALIFICATION_CAPABILITY, seen],
+        )
+        .expect("heartbeat proof");
+    };
+    prove("title-node", 50);
+    // old-node's proof is from an earlier heartbeat, not its current binary.
+    prove("old-node", 59);
+    assert!(!store
+        .request_dv_fel_head(request(1_002, FelHeadPurpose::Requalification))
+        .await
+        .expect("refused while a node runs an older binary"));
+    // A removed node is not asked. The refusal opened nothing, so the title
+    // is still settled and can be reopened.
+    prove("old-node", 60);
+    assert!(store
+        .request_dv_fel_head(request(1_003, FelHeadPurpose::Requalification))
+        .await
+        .expect("admitted once every node proves it"));
+    drop(directory);
+}
+
+/// Retiring pre-v4 FEL state removes, a bounded page of titles at a time,
+/// every verdict row with no encoder class and the v1 verdict, and keeps v4
+/// rows answering their requests. A title that held a verdict keeps an
+/// (emptied) variants object, its once-qualified mark. Repeating it is a
+/// no-op.
+#[tokio::test]
+async fn pre_v4_fel_verdicts_are_retired_in_bounded_pages() {
+    use plurx_core::transcode::dv_fel_qualification as q;
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let file = seed_playback(&store, "title-fel-legacy").await;
+        let demand = demand(&store, file.id, &scanner).await;
+        let request = playback_recipe(&demand);
+        let pre_v4_request = q::FelRecipeRequest::new(
+            "c".repeat(64),
+            request.source_size,
+            request.source_mtime,
+            request.envelope,
+            request.output,
+        );
+        let pre_v4 = q::FelRecipeVerdict {
+            verdict: q::FelVerdict::unmeasurable(
+                pre_v4_request.identity.clone(),
+                file.size,
+                file.mtime,
+                900,
+            ),
+            request: pre_v4_request,
+            encoder: None,
+        };
+        let current = q::FelRecipeVerdict {
+            verdict: q::FelVerdict::unmeasurable(
+                request.identity.clone(),
+                file.size,
+                file.mtime,
+                1_000,
+            ),
+            request: request.clone(),
+            encoder: Some(encoder_class()),
+        };
+        for row in [&pre_v4, &current] {
+            assert!(store
+                .put_dv_fel_verdict(
+                    file.id,
+                    file.size,
+                    file.mtime,
+                    &serde_json::to_value(row).expect("row")
+                )
+                .await
+                .expect("store row"));
+        }
+        // A second title holds only a v1 verdict.
+        let v1_file = seed_playback(&store, "title-fel-v1").await;
+        let v1 = q::FelVerdict::unmeasurable("d".repeat(64), v1_file.size, v1_file.mtime, 800);
+        assert!(store
+            .put_dv_fel_verdict(
+                v1_file.id,
+                v1_file.size,
+                v1_file.mtime,
+                &serde_json::to_value(&v1).expect("v1")
+            )
+            .await
+            .expect("store v1"));
+        assert!(store.retire_obsolete_dv_fel(0).await.is_err(), "{backend}");
+        assert_eq!(
+            store.retire_obsolete_dv_fel(1).await.expect("page"),
+            1,
+            "{backend}"
+        );
+        assert_eq!(
+            store.retire_obsolete_dv_fel(8).await.expect("page"),
+            1,
+            "{backend}"
+        );
+        assert_eq!(
+            store.retire_obsolete_dv_fel(8).await.expect("drained"),
+            0,
+            "{backend}"
+        );
+        let stored = store
+            .get_file_probe_json(file.id)
+            .await
+            .expect("probe")
+            .expect("probe");
+        let document: serde_json::Value = serde_json::from_str(&stored).expect("json");
+        let variants = document["plurx_dv_fel_variants_v3"]
+            .as_object()
+            .expect("variants");
+        assert_eq!(
+            variants.keys().collect::<Vec<_>>(),
+            vec![&current.request.identity],
+            "{backend}"
+        );
+        assert_eq!(
+            q::verdict_for(Some(&stored), &current.request),
+            q::VerdictState::Current(current.verdict.clone()),
+            "{backend}"
+        );
+        let stored = store
+            .get_file_probe_json(v1_file.id)
+            .await
+            .expect("probe")
+            .expect("probe");
+        let document: serde_json::Value = serde_json::from_str(&stored).expect("json");
+        assert!(document.get(q::PROBE_KEY).is_none(), "{backend}");
+        assert_eq!(
+            document["plurx_dv_fel_variants_v3"],
+            serde_json::json!({}),
+            "{backend}"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn title_consumed_playback_recipe_returns_to_ordinary_paging() {
     use plurx_core::transcode::dv_fel_qualification as q;
@@ -2082,7 +2974,12 @@ async fn title_consumed_playback_recipe_returns_to_ordinary_paging() {
                 file.id,
                 file.size,
                 file.mtime,
-                &serde_json::to_value(q::FelRecipeVerdict { request, verdict }).expect("receipt")
+                &serde_json::to_value(q::FelRecipeVerdict {
+                    request,
+                    verdict,
+                    encoder: Some(encoder_class()),
+                })
+                .expect("receipt")
             )
             .await
             .expect("independent quality receipt"));
@@ -2200,6 +3097,7 @@ async fn title_viewer_bootstraps_current_work_and_keeps_recipe_interest_exact() 
                 file.mtime,
                 1_005,
             ),
+            encoder: Some(encoder_class()),
         };
         assert!(store
             .put_dv_fel_verdict(
@@ -3727,6 +4625,248 @@ async fn a_title_stranded_on_a_same_generation_digest_returns_after_an_advance()
             "{backend}: the previous scanner's job is not reused"
         );
         assert_eq!(title.scanner_digest.as_deref(), Some(installed.as_str()));
+    })
+    .await;
+}
+
+fn prepare(file: &MediaFile, now: i64, limit: i64) -> PrepareTitleRequest {
+    PrepareTitleRequest {
+        file_id: file.id,
+        source_size: file.size,
+        source_mtime: file.mtime,
+        now_ms: now,
+        ttl_ms: 10_000,
+        limit,
+    }
+}
+
+/// Prepare records one expiring request on the title's demand row: a repeat
+/// joins it, the cluster-wide cap refuses a new one, a scanner rotation
+/// carries it, and publication answers it.
+#[tokio::test]
+async fn title_prepare_request_joins_caps_rides_rotation_and_ends_at_publication() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let successor = "b".repeat(64);
+        let file = seed(&store, "title-prepare").await;
+        let other = seed(&store, "title-prepare-other").await;
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 1_000, 1))
+                .await
+                .expect("request"),
+            PrepareTitleOutcome::Requested { until_ms: 11_000 },
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 2_000, 1))
+                .await
+                .expect("repeat"),
+            PrepareTitleOutcome::Joined { until_ms: 11_000 },
+            "{backend}: a repeat keeps the standing expiry"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&other, 2_000, 1))
+                .await
+                .expect("capped"),
+            PrepareTitleOutcome::QueueFull,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .dv_title_prepare_until(other.id, 2_000)
+                .await
+                .expect("lookup"),
+            None,
+            "{backend}: a refusal writes nothing"
+        );
+        let changed = PrepareTitleRequest {
+            source_size: other.size + 1,
+            ..prepare(&other, 2_000, 2)
+        };
+        assert_eq!(
+            store
+                .request_dv_title_prepare(changed)
+                .await
+                .expect("changed source"),
+            PrepareTitleOutcome::SourceChanged,
+            "{backend}"
+        );
+        let listed = store
+            .dv_title_prepared_files((0, 0), 2_000, 16)
+            .await
+            .expect("prepared");
+        assert_eq!(listed.len(), 1, "{backend}");
+        assert_eq!(listed[0].file_id, file.id);
+        assert_eq!(listed[0].prepare_until_ms, 11_000);
+        assert!(
+            store
+                .dv_title_prepared_files(
+                    (listed[0].prepare_until_ms, listed[0].revision),
+                    2_000,
+                    16
+                )
+                .await
+                .expect("after cursor")
+                .is_empty(),
+            "{backend}: the cursor moves past what it read"
+        );
+
+        // A scanner rotation replaces the demand row and keeps the request.
+        let first = bound(&store, file.id, &scanner).await;
+        let rotated = store
+            .bind_dv_title_demand(first.probe_revision, &successor, 2, 2_000)
+            .await
+            .expect("rotate")
+            .expect("unowned title rotates");
+        assert!(rotated > first.probe_revision, "{backend}");
+        assert_eq!(
+            store
+                .dv_title_prepare_until(file.id, 2_000)
+                .await
+                .expect("lookup"),
+            Some(11_000),
+            "{backend}: rotation carries the request"
+        );
+
+        // Publication answers it; a later Prepare finds the title ready.
+        let (demand, job) = {
+            let demand = demand(&store, file.id, &successor).await;
+            let EnqueueOutcome::Accepted { job_id, .. } =
+                enqueue(&store, &demand, &successor, 2_000).await
+            else {
+                panic!("{backend}: rotated title enqueues");
+            };
+            let job = claim(&store, &job_id, 2_000).await;
+            (demand, job)
+        };
+        assert!(matches!(
+            store
+                .publish_dv_title_job(publication(&demand, &job, &successor, 2_001))
+                .await
+                .expect("publish"),
+            JobPublishOutcome::Published { .. }
+        ));
+        assert_eq!(
+            store
+                .dv_title_prepare_until(file.id, 2_002)
+                .await
+                .expect("lookup"),
+            None,
+            "{backend}: publication clears the request"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 2_002, 64))
+                .await
+                .expect("ready"),
+            PrepareTitleOutcome::Ready,
+            "{backend}"
+        );
+        // The cap counted only a standing request; it is free again.
+        assert!(matches!(
+            store
+                .request_dv_title_prepare(prepare(&other, 2_002, 1))
+                .await
+                .expect("request other"),
+            PrepareTitleOutcome::Requested { .. }
+        ));
+    })
+    .await;
+}
+
+/// A settled generation ends its request and refuses a new one; an expired
+/// request no longer counts, lists or shows, and a fresh one replaces it. A
+/// file the scan does not read is refused without a write.
+#[tokio::test]
+async fn title_prepare_request_expires_ends_at_settlement_and_refuses_non_titles() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let file = seed(&store, "title-prepare-settled").await;
+        assert!(matches!(
+            store
+                .request_dv_title_prepare(prepare(&file, 1_000, 64))
+                .await
+                .expect("request"),
+            PrepareTitleOutcome::Requested { .. }
+        ));
+        assert!(store
+            .dv_title_prepared_files((0, 0), 11_000, 16)
+            .await
+            .expect("expired")
+            .is_empty());
+        assert_eq!(
+            store
+                .dv_title_prepare_until(file.id, 11_000)
+                .await
+                .expect("expired lookup"),
+            None,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 11_000, 1))
+                .await
+                .expect("fresh request"),
+            PrepareTitleOutcome::Requested { until_ms: 21_000 },
+            "{backend}: an expired request neither joins nor holds the cap"
+        );
+        let (_, job) = active(&store, file.id, &scanner, 11_000).await;
+        assert_eq!(
+            store
+                .active_file_job(JobKind::DvTitleScan, file.id, file.size, file.mtime)
+                .await
+                .expect("in-flight job")
+                .map(|active| active.id),
+            Some(job.id.clone()),
+            "{backend}: the Picture row's job lookup finds the running scan"
+        );
+        store
+            .cancel_job(CancelJob {
+                job_id: job.id.clone(),
+                now_ms: 11_001,
+            })
+            .await
+            .expect("cancel");
+        assert_eq!(
+            store
+                .dv_title_prepare_until(file.id, 11_002)
+                .await
+                .expect("lookup"),
+            None,
+            "{backend}: settlement clears the request"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 11_002, 64))
+                .await
+                .expect("settled"),
+            PrepareTitleOutcome::Settled,
+            "{backend}"
+        );
+        let (_, plain) = super::seed_file(&store, "title-prepare-plain").await;
+        let plain = store.get_file(plain).await.expect("file").expect("file");
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&plain, 11_002, 64))
+                .await
+                .expect("plain"),
+            PrepareTitleOutcome::NotApplicable,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(PrepareTitleRequest {
+                    file_id: i64::MAX,
+                    ..prepare(&plain, 11_002, 64)
+                })
+                .await
+                .expect("missing"),
+            PrepareTitleOutcome::NotApplicable,
+            "{backend}"
+        );
     })
     .await;
 }

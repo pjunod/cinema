@@ -108,7 +108,7 @@ fn assert_original_pending(cell: &SourceCell, task_id: tokio::task::Id, operatio
 
 #[tokio::test]
 async fn cancelled_direct_parent_close_resumes_original_job_and_never_closes_twice() {
-    let directory = tempfile::tempdir().expect("durable fixture");
+    let directory = crate::test_tempdir().expect("durable fixture");
     let path = directory.path().join("source");
     std::fs::write(&path, b"actual original parent").unwrap();
     let mut cell = held_parent(&path);
@@ -137,7 +137,7 @@ async fn cancelled_direct_parent_close_resumes_original_job_and_never_closes_twi
 
 #[tokio::test]
 async fn direct_parent_failed_or_unknown_closer_cannot_become_success_from_empty_file_slot() {
-    let directory = tempfile::tempdir().expect("durable fixture");
+    let directory = crate::test_tempdir().expect("durable fixture");
     let path = directory.path().join("source");
     std::fs::write(&path, b"terminal close state fixture").unwrap();
     let mut cell = held_parent(&path);
@@ -165,7 +165,7 @@ async fn direct_parent_failed_or_unknown_closer_cannot_become_success_from_empty
 #[tokio::test]
 async fn cancelled_never_root_parent_close_resumes_original_job_under_original_graph_proof() {
     use crate::adaptive_resources::{Metric, ResourceLedger, ResourceVector, WorkloadDemand};
-    let directory = tempfile::tempdir().expect("durable fixture");
+    let directory = crate::test_tempdir().expect("durable fixture");
     let path = directory.path().join("source");
     std::fs::write(&path, b"original unspawned source").unwrap();
     let mut cell = held_parent(&path);

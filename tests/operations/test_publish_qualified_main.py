@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 import zipfile
 
+from validation import landing
 from validation import publish_qualified_main as publisher
 from validation import python_unit_receipts as receipts
 from validation import qualification
@@ -23,6 +24,18 @@ class PublishQualifiedMainCase(unittest.TestCase):
         self.patch = patch.object(qualification, 'git_object', side_effect=lambda _, ref: self.refs[ref])
         self.patch.start()
         self.addCleanup(self.patch.stop)
+        # (ancestor, descendant) pairs the checkout's history contains.
+        self.history = {(self.base, self.base), (self.base, self.head)}
+        # (first parent, second parent) -> the tree a clean merge of them writes.
+        self.merges = {(self.base, self.head): self.tree}
+        ancestry = patch.object(qualification, 'is_ancestor',
+                                side_effect=lambda _, older, newer: (older, newer) in self.history)
+        ancestry.start()
+        self.addCleanup(ancestry.stop)
+        merge = patch.object(landing, 'merge_tree',
+                             side_effect=lambda _, first, second: (self.merges.get((first, second)), True))
+        merge.start()
+        self.addCleanup(merge.stop)
         binding = {'promotion_pr': '19', 'promotion_head_sha': self.head,
                    'promotion_base_sha': self.base}
         self.pr = {'number': 19, 'state': 'closed', 'merged': True, 'merge_commit_sha': self.landing,
@@ -40,7 +53,7 @@ class PublishQualifiedMainCase(unittest.TestCase):
         self.record = {'schema': 1, 'kind': 'effort-qualification', 'repository': self.slug,
                        'pull_request': 19, 'head_ref': self.branch, 'base_ref': 'main',
                        'head_sha': self.head, 'base_sha': self.base, 'tested_sha': self.head,
-                       'tested_tree': self.tree, 'workflow_ref': self.slug + '/.github/workflows/ci.yml@refs/heads/' + self.branch,
+                       'tested_tree': self.tree, 'workflow_ref': self.slug + '/.forgejo/workflows/ci.yml@refs/heads/' + self.branch,
                        'run_id': '32', 'run_attempt': '1', 'jobs': dict.fromkeys(qualification.REQUIRED_JOBS, 'success'),
                        'retained_unit_evidence': None, 'binding_mode': 'authenticated-manual-promotion'}
         self.archive()
@@ -61,9 +74,38 @@ class PublishQualifiedMainCase(unittest.TestCase):
     def test_publishes_only_the_tree_from_the_native_qualification(self):
         self.assertEqual(publisher.verify(self.api, self.env), self.landing)
 
-    def test_refuses_a_different_merge_tree(self):
-        self.refs['HEAD^{tree}'] = '0' * 40
-        with self.assertRaisesRegex(receipts.ReceiptError, 'tree differs'):
+    def test_publishes_a_clean_merge_into_a_main_that_moved_past_the_qualified_base(self):
+        # Since 2026-12-20 (#2734) an effort lands on a later main through a
+        # conflict-free merge; the receipt still describes the head's own tree.
+        later = 'e' * 40
+        self.refs.update({'HEAD^1': later, 'HEAD^{tree}': '0' * 40})
+        self.history.add((self.base, later))
+        self.merges[(later, self.head)] = '0' * 40
+        self.assertEqual(publisher.verify(self.api, self.env), self.landing)
+
+    def test_refuses_a_merge_commit_that_is_not_the_clean_merge_of_its_parents(self):
+        self.refs['HEAD^{tree}'] = '9' * 40
+        with self.assertRaisesRegex(receipts.ReceiptError, 'not the clean merge'):
+            publisher.verify(self.api, self.env)
+        self.refs['HEAD^{tree}'] = self.tree
+        del self.merges[(self.base, self.head)]
+        with self.assertRaisesRegex(receipts.ReceiptError, 'not the clean merge'):
+            publisher.verify(self.api, self.env)
+
+    def test_refuses_a_first_parent_that_does_not_contain_the_qualified_base(self):
+        self.refs['HEAD^1'] = 'e' * 40
+        self.merges[('e' * 40, self.head)] = self.tree
+        with self.assertRaisesRegex(receipts.ReceiptError, 'base both merge parents contain'):
+            publisher.verify(self.api, self.env)
+
+    def test_refuses_a_second_parent_other_than_the_promotion_head(self):
+        self.refs['HEAD^2'] = 'f' * 40
+        with self.assertRaisesRegex(receipts.ReceiptError, 'second parent is not the promotion head'):
+            publisher.verify(self.api, self.env)
+
+    def test_refuses_a_receipt_for_another_tree(self):
+        self.refs['HEAD^2^{tree}'] = '0' * 40
+        with self.assertRaisesRegex(receipts.ReceiptError, 'does not describe'):
             publisher.verify(self.api, self.env)
 
     def test_refuses_a_receipt_for_another_pull_request(self):

@@ -31,7 +31,7 @@ PYTHON = {'sha256': 'e75639ed83941e3be2aeca57c6a6c7e5c919ea5d91533445e149a11a8df
 # Filled only after reviewing the final package fix and terminal lane records.
 REVIEWED_BUILD_TREE = '950f4942e612d23eba31e94f0685d366735cd34fb33351ab7a76e7b9497ad7e9'
 CONTROL_PATHS = frozenset({
-    '.github/workflows/cinema-main-publish.yml',
+    '.forgejo/workflows/cinema-main-publish.yml',
     'validation/publish_cinema_main.py',
 })
 JOBS = [

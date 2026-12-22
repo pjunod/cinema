@@ -6,6 +6,74 @@ fn evaluate(conn: &rusqlite::Connection, predicate: &str) -> bool {
         .expect("exact schema predicate")
 }
 
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test]
+async fn validation_reset_clears_closed_history_but_refuses_partial_adaptive_schema() {
+    let (store, claim) = fixture().await;
+    store
+        .claim_adaptive_attempt(&claim)
+        .await
+        .expect("create fixture history");
+    store
+        .with_conn(|conn| {
+            let layout = schema::Layout::Legacy;
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            let seed = conn.unchecked_transaction()?;
+            // Seed audit rows without launching a worker or owning a real source.
+            for (name, _) in schema::trigger_objects(layout) {
+                seed.execute(&format!("DROP TRIGGER {name}"), [])?;
+            }
+            seed.execute("UPDATE media_resource_attempts SET phase='closed'", [])?;
+            seed.execute(
+                "INSERT INTO media_resource_close_operations
+                 SELECT ?1, owner_key, request_id, request_incarnation_id,
+                        attempt_id, 'close', payload_digest, request_sequence, attempt_sequence
+                 FROM media_resource_operations",
+                [Uuid::new_v4().to_string()],
+            )?;
+            for (_, sql) in schema::trigger_objects(layout) {
+                seed.execute(&sql, [])?;
+            }
+            seed.commit()?;
+            assert!(schema::sqlite_ready(conn, layout)?);
+
+            let reset = conn.unchecked_transaction()?;
+            for sql in validation::reset_statements(layout) {
+                reset.execute(&sql, [])?;
+            }
+            reset.commit()?;
+            assert!(schema::sqlite_ready(conn, layout)?);
+            assert!(evaluate(
+                conn,
+                "NOT EXISTS(SELECT 1 FROM media_resource_close_operations)
+                 AND NOT EXISTS(SELECT 1 FROM media_resource_operations)
+                 AND NOT EXISTS(SELECT 1 FROM media_resource_attempts)
+                 AND NOT EXISTS(SELECT 1 FROM media_resource_requests)"
+            ));
+
+            conn.execute("CREATE TABLE media_resource_unexpected (value INTEGER)", [])?;
+            conn.execute(
+                "INSERT INTO settings (key,value,updated_at) VALUES ('fixture.reset-marker','1',1)",
+                [],
+            )?;
+            let partial = conn.unchecked_transaction()?;
+            let mut statements = validation::reset_statements(layout);
+            statements.push("DELETE FROM settings WHERE key='fixture.reset-marker'".into());
+            assert!(statements
+                .iter()
+                .try_for_each(|sql| partial.execute(sql, []).map(|_| ()))
+                .is_err());
+            partial.rollback()?;
+            assert!(evaluate(
+                conn,
+                "EXISTS(SELECT 1 FROM settings WHERE key='fixture.reset-marker')"
+            ));
+            Ok(())
+        })
+        .await
+        .expect("validation reset transaction");
+}
+
 #[tokio::test]
 async fn synthetic_closed_audit_keeps_three_worker_sequence_and_epoch_bound() {
     let (store, first) = fixture().await;

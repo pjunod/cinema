@@ -29,6 +29,7 @@ INPUTS = (
     'refit_compose.h',
     'refit_exact.h',
     'refit_mode.h',
+    'refit_picture.h',
     'refit_topleft.h',
     'rgb48.h',
     'scan_title.c',

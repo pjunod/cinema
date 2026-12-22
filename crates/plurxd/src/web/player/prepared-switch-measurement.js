@@ -211,10 +211,13 @@ function rollbackPreparedReplacement(p,state,successor){
   p.deliveredRange=predecessor.deliveredRange;
   if(p.mediaAttachment){
     p.mediaAttachment.qualityRange=predecessor.qualityRange??null;
+    p.mediaAttachment.qualityHdr10Plus=predecessor.qualityHdr10Plus??null;
     p.mediaAttachment.nativeSubtitles=predecessor.nativeSubtitles;
   }
   p.deliveredDvProfile=predecessor.deliveredDvProfile??null;
+  p.deliveredHdr10Plus=predecessor.deliveredHdr10Plus??null;
   p.enhancement=predecessor.enhancement||null;
+  p.hdr10plus=predecessor.hdr10plus||null;
   // Transport intent belongs to the viewer, including commands made while
   // the successor was awaiting its first frame. Rollback restores media only.
   p.health=predecessor.health;
@@ -259,7 +262,7 @@ function rollbackPreparedReplacement(p,state,successor){
 function adoptPlaybackMediaElement(p,v){
   if(!p||!v) return;
   wirePlayerMedia(v);
-  try{ v.onended=()=>{ handleEnded(p.fileId).catch(()=>{}); }; }catch(e){}
+  try{ v.onended=()=>{ handleEnded(p.fileId,v).catch(()=>{}); }; }catch(e){}
   try{ v.addEventListener("loadedmetadata",probeDecode,{once:true}); }catch(e){}
   armHitchDetector(v);
   setupAirplay(v);
@@ -377,7 +380,7 @@ function preparedFirstFrame(p,state,element,onFrame,onTimeout){
   element.addEventListener("timeupdate",state.frameListener);
 }
 
-function failPreparedReplacement(p,state,detail){
+function failPreparedReplacement(p,state,detail,reasonCode,driftMs){
   if(preparedState(p)!==state) return;
   // A commit that began and never exposed the successor is the seam's
   // `refused`: nothing the viewer sees or hears has changed.
@@ -385,10 +388,12 @@ function failPreparedReplacement(p,state,detail){
   state.state="failed";
   queuePlaybackControlAcknowledgement(p,state.actionId,"failed");
   clientLog(Object.assign({level:"warn",event:"prepared_replacement",detail:"failed",
-    message:`preparation of ${state.sessionId} failed: ${detail}`},playbackContext()));
+    message:`preparation of ${state.sessionId} failed: ${detail} (reason_code=${reasonCode})`},playbackContext()));
   // §3.3 row 18, the same reason as the abandonment above: the successor never
   // took the picture, so nothing the viewer can see has changed.
   raisePlaybackSurface("log_only",{attached:playbackSurfaceGeneration(p)});
+  if(typeof declinePreparedEnhancement==="function")
+    declinePreparedEnhancement(p,state,reasonCode,driftMs);
   freePreparedReplacement(p,state);
   // Until now this only acknowledged, logged and freed -- which was right
   // while a preparation was something the server started on its own. A
@@ -416,6 +421,8 @@ function abandonPreparedReplacement(p,ackState,reason){
     // tell them — so the ledger row IS the trace, and the fence keeps it so.
     raisePlaybackSurface("log_only",{attached:playbackSurfaceGeneration(p)});
   }
+  if(state.enhancementStatus&&p.enhancementStatus===state.enhancementStatus)
+    setPlayerEnhancementStatus(p,null);
   freePreparedReplacement(p,state);
   return true;
 }
@@ -426,6 +433,8 @@ function freePreparedReplacement(p,state){
   markPreparedSettlement(p,state.actionId);
   if(state.deadline) clearPreparedDeadline(state);
   const spare=preparedVideoElement();
+  state.restorePreparedFrameRate?.();
+  state.restorePreparedFrameRate=null;
   restorePreparedOverlap(state);
   if(state.frameTimer!=null){ clearTimeout(state.frameTimer); state.frameTimer=null; }
   state.frameBudgetUpdate=null;
@@ -492,8 +501,8 @@ async function sendPlaybackControl(url,body,signal,linkReceipt=null){
   }
   return response.json();
 }
-function stopPlaybackControl(p){
-  clearEffectiveProcessing(p);
+function stopPlaybackControl(p,keepEnhancementStatus=false){
+  clearEffectiveProcessing(p,keepEnhancementStatus);
   // Settle first, then flush, then stop — in that order, because each step
   // destroys the means of the one before it. `abandonPreparedReplacement`
   // queues the settlement; `flushPreparedSettlement` is what actually gets it

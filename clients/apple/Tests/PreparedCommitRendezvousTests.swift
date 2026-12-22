@@ -596,6 +596,14 @@ final class PreparedCommitRendezvousTests: XCTestCase {
         let restoreObserver = try XCTUnwrap(body.range(of: "installItemObserver(for: incumbent)"))
         XCTAssertTrue(restore.lowerBound < restoreObserver.lowerBound && restoreSession.lowerBound < restoreObserver.lowerBound,
             "failed first-frame proof restores both incumbent identities before its observation resumes")
+        let saveHDR10Plus = try XCTUnwrap(body.range(of: "hdr10PlusRows: hdr10PlusRows"))
+        let adoptSuccessor = try XCTUnwrap(body.range(of: "adoptPlaybackEnhancement(action.enhancement)"))
+        let restoreHDR10Plus = try XCTUnwrap(body.range(of: "hdr10PlusRows = incumbentState.hdr10PlusRows"))
+        XCTAssertTrue(saveHDR10Plus.lowerBound < adoptSuccessor.lowerBound,
+            "capture the incumbent HDR10+ row before adopting the successor's presentation")
+        XCTAssertTrue(restoreSession.lowerBound < restoreHDR10Plus.lowerBound
+            && restoreHDR10Plus.lowerBound < restoreObserver.lowerBound,
+            "restore the incumbent HDR10+ row before observing the restored session")
     }
 
     func testCadencePreparationFinishesBeforeOneTargetIsFrozenAndDisposalCancelsIt() throws {

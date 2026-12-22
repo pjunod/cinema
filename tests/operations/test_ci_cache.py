@@ -70,7 +70,7 @@ def duplicate_mapping_keys(path: Path) -> list[tuple[int, str]]:
 
 class CiCacheContractCase(unittest.TestCase):
     def test_github_yaml_has_no_duplicate_mapping_keys(self):
-        paths = sorted((ROOT / ".github/workflows").glob("*.y*ml"))
+        paths = sorted((ROOT / ".forgejo/workflows").glob("*.y*ml"))
         paths.extend(sorted((ROOT / ".github/actions").glob("*/action.y*ml")))
         failures = {
             str(path.relative_to(ROOT)): duplicates
@@ -86,7 +86,7 @@ class CiCacheContractCase(unittest.TestCase):
         prepare = (ROOT / "scripts/ci-cargo-cache-prepare").read_text(
             encoding="utf-8"
         )
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
 
         # The bound cannot be conditional on a rollout flag. It was, and the
         # flag was never set, so every job took the unbounded hosted path into
@@ -123,15 +123,15 @@ class CiCacheContractCase(unittest.TestCase):
         )
         self.assertNotIn("persistent-eligible", workflow)
         for caller in (
-            ".github/workflows/ci.yml",
-            ".github/workflows/effort-ci.yml",
-            ".github/workflows/store-shards.yml",
-            ".github/workflows/cluster-store-backstop.yml",
+            ".forgejo/workflows/ci.yml",
+            ".forgejo/workflows/effort-ci.yml",
+            ".forgejo/workflows/store-shards.yml",
+            ".forgejo/workflows/cluster-store-backstop.yml",
         ):
             text = (ROOT / caller).read_text(encoding="utf-8")
             self.assertNotIn("persistent-eligible", text)
             self.assertNotIn("          execution-mode:", text)
-        effort = (ROOT / ".github/workflows/effort-ci.yml").read_text(
+        effort = (ROOT / ".forgejo/workflows/effort-ci.yml").read_text(
             encoding="utf-8"
         )
         self.assertEqual(
@@ -146,6 +146,18 @@ class CiCacheContractCase(unittest.TestCase):
             "cluster-daemon",
         ):
             self.assertIn(f"lane: {lane}", workflow)
+
+    def test_host_workspace_coverage_sets_up_rust_before_cargo_cache(self):
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
+        job = workflow.split("\n  rust_coverage:\n", 1)[1].split(
+            "\n  rust_coverage_report:\n", 1
+        )[0]
+        self.assertRegex(
+            job,
+            r"(?s)uses: https://github\.com/dtolnay/rust-toolchain@[0-9a-f]{40}"
+            r"[^\n]*\n.*?uses: \./\.github/actions/cargo-cache\n"
+            r"        with:\n          lane: coverage\n",
+        )
 
     def test_cache_pruner_is_bounded_to_the_runner_tool_cache(self):
         script = ROOT / "scripts/ci-cache-prune"
@@ -383,7 +395,11 @@ class CiCacheContractCase(unittest.TestCase):
                 )
                 self.assertEqual(list(victim_directory.iterdir()), [])
 
-    def test_cache_pruner_fails_when_pressure_cannot_be_restored(self):
+    def test_cache_pruner_reports_a_reserve_it_cannot_restore(self):
+        """Every Cargo byte this root may delete goes, and the shortfall that
+        remains is reported, not made a red job: what holds the rest of the
+        disk is outside this cache, and the build is guarded by
+        `ci-require-disk` before it starts."""
         script = ROOT / "scripts/ci-cache-prune"
         with tempfile.TemporaryDirectory() as raw_directory:
             tool_cache = Path(raw_directory) / "tool"
@@ -421,8 +437,9 @@ class CiCacheContractCase(unittest.TestCase):
                 text=True,
             )
 
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("below reserve", result.stderr)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("::warning::", result.stdout)
+            self.assertIn("reserve after the Cargo cache gave up everything it may", result.stdout)
             self.assertFalse((runner_root / "rust-1.96.0").exists())
             self.assertFalse(target.exists())
 
@@ -481,6 +498,63 @@ class CiCacheContractCase(unittest.TestCase):
 
             self.assertFalse(stale_target.exists())
             self.assertTrue(hot_target.is_dir())
+
+    def test_cache_pruner_drops_the_compiler_cache_after_lane_targets(self):
+        script = ROOT / "scripts/ci-cache-prune"
+        with tempfile.TemporaryDirectory() as raw_directory:
+            tool_cache = Path(raw_directory) / "tool"
+            fake_bin = tool_cache / "bin"
+            fake_bin.mkdir(parents=True)
+            (fake_bin / "df").write_text(
+                "#!/bin/sh\n"
+                "printf '%s\\n' "
+                "'Filesystem 1024-blocks Used Available Capacity Mounted' "
+                "'fixture 524288000 104857600 419430400 20% /fixture'\n",
+                encoding="utf-8",
+            )
+            # Over budget while either the lane target or sccache remains.
+            (fake_bin / "du").write_text(
+                "#!/bin/sh\n"
+                "if [ -d \"$LANE_TARGET\" ] || [ -d \"$SCCACHE\" ]; then\n"
+                "  printf '2097152 %s\\n' \"$2\"\n"
+                "else\n"
+                "  printf '1 %s\\n' \"$2\"\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            for tool in ("df", "du"):
+                (fake_bin / tool).chmod(0o755)
+            cache_root = tool_cache / "plurx-ci/cargo/runner-01/rust-1.97.1"
+            lane_target = cache_root / "compile/target"
+            sccache = cache_root / "sccache"
+            registry = cache_root / "cargo-home/registry/cache"
+            for path in (lane_target, sccache, registry):
+                path.mkdir(parents=True)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "LANE_TARGET": str(lane_target),
+                    "SCCACHE": str(sccache),
+                    "PATH": f"{fake_bin}{os.pathsep}{environment['PATH']}",
+                    "RUNNER_TOOL_CACHE": str(tool_cache),
+                }
+            )
+
+            subprocess.run([str(script), str(cache_root), "1"], check=True, env=environment)
+
+            self.assertFalse(lane_target.exists())
+            self.assertFalse(sccache.exists())
+            self.assertTrue(registry.is_dir())
+
+            # Lane targets go first: when dropping the target is enough, the
+            # compiler cache stays.
+            lane_target.mkdir(parents=True)
+            sccache.mkdir()
+            environment["SCCACHE"] = str(cache_root / "absent")
+            subprocess.run([str(script), str(cache_root), "1"], check=True, env=environment)
+
+            self.assertFalse(lane_target.exists())
+            self.assertTrue(sccache.is_dir())
 
     def _shared_budget_fixture(self, directory, sizes_kb):
         """A runner whose job container (uid0) and host executor (uid1000) keep
@@ -603,7 +677,7 @@ class CiCacheContractCase(unittest.TestCase):
         action = (ROOT / ".github/actions/buildx-cache/action.yml").read_text(
             encoding="utf-8"
         )
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
 
         self.assertIn("keep-state: true", action)
         self.assertIn('"${RUNNER_ENVIRONMENT:-}" = github-hosted', action)
@@ -697,12 +771,14 @@ class CiCacheContractCase(unittest.TestCase):
                 str(50 * 1024**3),
             )
             self.assertIn("--min-free-space", arguments)
+            # 20 % of this 1 TiB disk would be 205 GiB, more than a builder
+            # cache can free; capped at 40 GiB as `ci-cache-prune` caps it.
             self.assertEqual(
                 arguments[arguments.index("--min-free-space") + 1],
-                str(((1073741824 + 4) // 5) * 1024),
+                str(40 * 1024**3),
             )
             self.assertIn(
-                "filesystem floor: 214748365 KiB", summary.read_text()
+                "filesystem floor: 41943040 KiB", summary.read_text()
             )
 
             # A small host can lower the lane limit, and a larger setting
@@ -834,6 +910,88 @@ class CiCacheContractCase(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("remains over", failed.stderr)
 
+    def test_buildkit_reserve_is_measured_in_the_builder_and_never_below_a_job(self):
+        """`gha-lab1-plurx-heavy-01`, 2026-12-19: the runner could not enter
+        the Docker root, so the builder was held to its 50 GiB budget with no
+        reserve at all, and on a 117 GiB guest it left 22G free. Every Rust
+        job after it was refused for want of 25. The reserve is read where
+        BuildKit writes -- inside its own container -- and is at least the 25
+        GiB a job needs; a shortfall left after pruning is a warning about the
+        host, never a red packaging job."""
+        script = ROOT / "scripts/ci-buildkit-prune"
+        with tempfile.TemporaryDirectory() as raw_directory:
+            fixture = Path(raw_directory)
+            fake_bin = fixture / "bin"
+            fake_bin.mkdir()
+            marker = fixture / "pruned"
+            log = fixture / "docker.log"
+            fake_docker = fake_bin / "docker"
+            fake_docker.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = info ]; then\n"
+                "  printf '%s\\n' \"$DOCKER_ROOT_FIXTURE\"\n"
+                "elif [ \"$1 $2\" = 'exec buildx_buildkit_plurx-runner-010' ]; then\n"
+                "  [ \"$3 $4 $5\" = 'df -Pk /var/lib/buildkit' ] || exit 96\n"
+                "  if [ -f \"$DOCKER_PRUNED\" ]; then available=$AFTER_AVAILABLE_KB; "
+                "else available=23068672; fi\n"
+                "  printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n"
+                "  printf '/dev/sda2 122683392 1 %s 80%% /etc/resolv.conf\\n' \"$available\"\n"
+                "elif [ \"$1 $2\" = 'buildx du' ]; then\n"
+                "  if [ -f \"$DOCKER_PRUNED\" ]; then size=$DU_AFTER_BYTES; "
+                "else size=$DU_BEFORE_BYTES; fi\n"
+                "  printf '{\"Size\":\"%s\"}\\n' \"$size\"\n"
+                "elif [ \"$1 $2\" = 'buildx prune' ]; then\n"
+                "  printf '%s\\n' \"$@\" > \"$DOCKER_LOG\"\n"
+                "  touch \"$DOCKER_PRUNED\"\n"
+                "else\n"
+                "  exit 97\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            fake_docker.chmod(0o755)
+            summary = fixture / "summary.md"
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "AFTER_AVAILABLE_KB": str(30 * 1024 * 1024),
+                    "DOCKER_LOG": str(log),
+                    "DOCKER_PRUNED": str(marker),
+                    # Not enterable, as on every runner whose jobs run as `runner`.
+                    "DOCKER_ROOT_FIXTURE": str(fixture / "unreadable/docker"),
+                    "DU_AFTER_BYTES": str(20 * 1024**3),
+                    "DU_BEFORE_BYTES": str(34 * 1024**3),
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                    "PATH": f"{fake_bin}{os.pathsep}{environment['PATH']}",
+                }
+            )
+
+            result = subprocess.run(
+                [str(script), "plurx-runner-01", "50"],
+                env=environment, capture_output=True, text=True,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            arguments = log.read_text(encoding="utf-8").splitlines()
+            # 20 % of 117 GiB is 23.4; the reserve is the job's 25 instead.
+            self.assertEqual(
+                arguments[arguments.index("--min-free-space") + 1],
+                str(25 * 1024**3),
+            )
+            self.assertIn("space measured from: builder", summary.read_text())
+            self.assertNotIn("::warning::", result.stdout)
+
+            # Pruned to the reserve and still short: the rest of the disk is
+            # held elsewhere. Reported; the packaging job stays green.
+            marker.unlink()
+            environment["AFTER_AVAILABLE_KB"] = str(22 * 1024 * 1024)
+            short = subprocess.run(
+                [str(script), "plurx-runner-01", "50"],
+                env=environment, capture_output=True, text=True,
+            )
+            self.assertEqual(short.returncode, 0, short.stderr)
+            self.assertIn("::warning::", short.stdout)
+            self.assertIn("22 GiB free against a 25 GiB reserve", short.stdout)
+
     def test_buildkit_budget_holds_when_the_docker_root_is_unreadable(self):
         """The runner can talk to the daemon and still not enter its directory.
 
@@ -906,7 +1064,7 @@ class CiCacheContractCase(unittest.TestCase):
             self.assertNotIn("--min-free-space", arguments)
             report = summary.read_text()
             self.assertIn("not enforced", report)
-            self.assertIn("not readable by this user", report)
+            self.assertIn("neither the builder nor the Docker root could be measured", report)
 
             # The budget still discriminates: a builder that stays over it
             # fails, unreadable filesystem or not.
@@ -969,7 +1127,7 @@ class CiCacheContractCase(unittest.TestCase):
                     os.environ["CARGO_TARGET_DIR"] = previous
 
     def test_scope_outputs_are_only_read_by_direct_dependents(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
         matches = list(re.finditer(r"(?m)^  ([A-Za-z0-9_]+):\n", workflow))
         for index, match in enumerate(matches):
             end = matches[index + 1].start() if index + 1 < len(matches) else len(workflow)
@@ -1002,7 +1160,7 @@ class CiCacheContractCase(unittest.TestCase):
         self.assertIn("scripts/ci-cargo-cache-refresh", finalizer)
         self.assertIn('touch -- "$last_used"', refresh)
         self.assertIn("always() && steps.cargo-cache.outputs.local == 'true'", (
-            ROOT / ".github/workflows/ci.yml"
+            ROOT / ".forgejo/workflows/ci.yml"
         ).read_text(encoding="utf-8"))
         self.assertIn('marker="$(dirname -- "$target_dir")/.last-used"', pruner)
         self.assertIn("cache remains over budget", pruner)
@@ -1034,8 +1192,8 @@ class CiCacheContractCase(unittest.TestCase):
         self.assertEqual(invalid.stdout.strip(), "legacy")
         self.assertIn("::warning::Unknown CI_EXECUTION_MODE", invalid.stderr)
 
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        effort = (ROOT / ".github/workflows/effort-ci.yml").read_text(
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
+        effort = (ROOT / ".forgejo/workflows/effort-ci.yml").read_text(
             encoding="utf-8"
         )
         for text in (workflow, effort):
@@ -1091,8 +1249,29 @@ class CiCacheContractCase(unittest.TestCase):
             self.assertTrue(target.is_dir())
             report = summary.read_text()
             self.assertIn("prune decision: `within-budget`", report)
-            # 20 % of 78 GiB, and demonstrably less than the whole filesystem.
-            self.assertIn("filesystem floor: 15 GiB", report)
+            # 20 % of 78 GiB is 15.6, under the 25 GiB a job is refused for
+            # not having, so the reserve is the 25 -- still demonstrably less
+            # than the whole filesystem, and under half of it.
+            self.assertIn("filesystem floor: 25 GiB", report)
+
+            # On a disk too small to free a job's 25 GiB the demand is dropped,
+            # not chased: 20 % of 40 GiB is 8, floored at the 10 GiB minimum.
+            fake_df.write_text(
+                "#!/bin/sh\n"
+                "printf '%s\\n' "
+                "'Filesystem 1024-blocks Used Available Capacity Mounted' "
+                "'fixture 41943040 20971520 20971520 50% /fixture'\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [str(script), str(cache_root), "30"],
+                env=environment,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(target.is_dir())
+            self.assertIn("filesystem floor: 10 GiB", summary.read_text().split("### Cargo cache")[-1])
 
     def test_cache_floor_is_satisfiable_on_the_largest_runner_disk(self):
         """The mirror image: a share of a large filesystem is also unmeetable.
@@ -1323,15 +1502,228 @@ class CiCacheContractCase(unittest.TestCase):
                 if "=" in line
             )
             self.assertEqual(outputs["local"], "true")
+            self.assertNotIn("compiler_cache_dir", outputs)
             # Unique per runner INSTANCE, not per host: media1 runs four runners
             # and lab5 five, and two sharing a Cargo root would prune each
             # other's target directories mid-build.
             self.assertIn("forgejo-runner-03", outputs["cache_root"])
             self.assertTrue(outputs["cache_root"].startswith(str(tool_cache.resolve())))
+            self.assertTrue(outputs["target_dir"].startswith(outputs["cache_root"]))
             self.assertTrue(Path(outputs["target_dir"]).is_dir())
             written = (fixture / "env").read_text()
             self.assertIn(f"CARGO_HOME={outputs['cache_root']}/cargo-home", written)
             self.assertIn("CARGO_INCREMENTAL=0", written)
+
+    def _configure(self, fixture, environment):
+        block = self._composite_run_block(
+            ".github/actions/cargo-cache/action.yml", "Select and bound"
+        )
+        result = subprocess.run(
+            ["bash", "-c", block], env=environment, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outputs = dict(
+            line.split("=", 1)
+            for line in (fixture / "output").read_text().splitlines()
+            if "=" in line
+        )
+        (fixture / "output").unlink()
+        return result, outputs
+
+    def test_a_firecracker_cache_disk_keeps_all_but_a_cold_lane_s_room(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture, _, environment = self._runner_fixture(directory)
+            du = fixture / "bin" / "du"
+            du.write_text("#!/bin/sh\necho \"${FAKE_DU_KIB:-0} $2\"\n", encoding="utf-8")
+            du.chmod(0o755)
+            # A shared runner keeps the configured budget.
+            result, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["budget_gb"], "30")
+            self.assertNotIn("CI Fleet cache disk", result.stdout)
+            # The fixture disk is 78 GiB with 20 GiB used. When all 20 GiB is
+            # Cargo, the VM's own cache disk keeps everything but the 25 GiB a
+            # cold lane needs and a 1 GiB margin.
+            environment["RUNNER_NAME"] = "ci-fleet-firecracker"
+            environment["FAKE_DU_KIB"] = str(20 * 1024 * 1024)
+            result, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["budget_gb"], "52")
+            self.assertIn("Cargo cache budget: 52 GiB of the 78 GiB CI Fleet cache disk (0 GiB other content)",
+                          result.stdout)
+            # Content outside the Cargo roots is charged, so pruning still frees the room.
+            environment["FAKE_DU_KIB"] = str(12 * 1024 * 1024)
+            _, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["budget_gb"], "44")
+            # A disk too small to beat the configured budget leaves it alone.
+            environment["DISK_GB"] = "55"
+            _, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["budget_gb"], "30")
+
+    def test_the_compiler_cache_is_opt_in_and_shared_by_every_lane(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture, _, environment = self._runner_fixture(directory)
+            # Model an empty cache consistently. An empty directory can use
+            # blocks on Linux, dropping the rounded GiB budget by one.
+            du = fixture / "bin" / "du"
+            du.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+            du.chmod(0o755)
+            environment["COMPILER_CACHE"] = "false"
+            _, outputs = self._configure(fixture, environment)
+            self.assertNotIn("compiler_cache_dir", outputs)
+
+            environment["COMPILER_CACHE"] = "true"
+            seen = set()
+            for lane in ("compile", "rust-gate"):
+                environment["CACHE_LANE"] = lane
+                _, outputs = self._configure(fixture, environment)
+                self.assertEqual(
+                    Path(outputs["compiler_cache_dir"]),
+                    Path(outputs["cache_root"]) / "sccache",
+                )
+                self.assertTrue(Path(outputs["compiler_cache_dir"]).is_dir())
+                # 58 GiB free less the pruner's 25 GiB reserve and this job's
+                # own 25: tighter than the 30 GiB budget less a full 21 GiB
+                # debug tree for the empty lane target.
+                self.assertEqual(outputs["compiler_cache_gb"], "8")
+                seen.add(outputs["compiler_cache_dir"])
+            self.assertEqual(len(seen), 1)
+
+    def test_the_compiler_cache_fits_inside_the_pruners_budget_and_floor(self):
+        gib = 1024 * 1024
+        # (free GiB, lane target KiB, runner root KiB, expected bound)
+        cases = (
+            (60, 0, 0, "9"),               # budget: 30 - 21 reserved for the target
+            (60, 21 * gib, 25 * gib, "5"),  # budget: 30 - 25 already used
+            (55, 0, 0, "5"),               # disk: 55 - 25 floor - 25 for the job
+            (50, 0, 0, None),              # disk: nothing left after floor and job
+        )
+        for free_gib, target_kib, root_kib, expected in cases:
+            with self.subTest(free_gib=free_gib, target_kib=target_kib, root_kib=root_kib):
+                with tempfile.TemporaryDirectory() as directory:
+                    fixture, _, environment = self._runner_fixture(directory)
+                    environment["COMPILER_CACHE"] = "true"
+                    environment["FAKE_TARGET_KIB"] = str(target_kib)
+                    environment["FAKE_ROOT_KIB"] = str(root_kib)
+                    (fixture / "bin" / "df").write_text(
+                        "#!/bin/sh\n"
+                        "printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted'\n"
+                        f"printf 'fixture 81788928 0 {free_gib * gib} 0%% /fixture\\n'\n",
+                        encoding="utf-8",
+                    )
+                    du = fixture / "bin" / "du"
+                    du.write_text(
+                        "#!/bin/sh\n"
+                        'case "$2" in\n'
+                        '  */target) size=$FAKE_TARGET_KIB ;;\n'
+                        '  */sccache) size=0 ;;\n'
+                        '  */plurx-ci/cargo/*-uid[0-9]*) size=$FAKE_ROOT_KIB ;;\n'
+                        "  *) size=0 ;;\n"
+                        "esac\n"
+                        'printf "%s\\t%s\\n" "$size" "$2"\n',
+                        encoding="utf-8",
+                    )
+                    du.chmod(0o755)
+                    result, outputs = self._configure(fixture, environment)
+                    self.assertIn("Cargo target cache: runner-local", result.stdout)
+                    if expected is None:
+                        self.assertNotIn("compiler_cache_dir", outputs)
+                        self.assertIn("Cargo compiler cache: none", result.stdout)
+                    else:
+                        self.assertEqual(outputs["compiler_cache_gb"], expected)
+
+    def test_compiler_cache_shares_the_runner_budget_across_uids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture, _, environment = self._runner_fixture(directory)
+            environment["COMPILER_CACHE"] = "false"
+            _, outputs = self._configure(fixture, environment)
+            root = Path(outputs["cache_root"]).parent
+            sibling = root.with_name(root.name.rsplit("-uid", 1)[0] + "-uid987654")
+            sibling.mkdir()
+            environment["COMPILER_CACHE"] = "true"
+            du = fixture / "bin" / "du"
+            du.write_text(
+                '#!/bin/sh\ncase "$2" in\n'
+                '  *-uid987654) echo 8388608 ;;\n'
+                '  *) echo 0 ;;\nesac\n',
+                encoding="utf-8",
+            )
+            du.chmod(0o755)
+            _, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["compiler_cache_gb"], "1")  # 30 - 21 - 8
+            du.write_text('#!/bin/sh\ncase "$2" in *-uid987654) exit 1 ;; *) echo 0 ;; esac\n')
+            _, outputs = self._configure(fixture, environment)
+            self.assertNotIn("compiler_cache_dir", outputs)
+
+    def test_reserved_names_are_not_lanes(self):
+        for lane in ("sccache", "cargo-home"):
+            with self.subTest(lane=lane):
+                with tempfile.TemporaryDirectory() as directory:
+                    fixture, tool_cache, environment = self._runner_fixture(directory)
+                    result = subprocess.run(
+                        [str(ROOT / "scripts/ci-cargo-cache-prepare"), str(tool_cache),
+                         "runner-01", "1.97.1", lane],
+                        env=environment, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("reserved", result.stderr)
+
+    def test_cargo_cache_checks_workspace_target_when_persistent_target_is_too_small(self):
+        block = self._composite_run_block(
+            ".github/actions/cargo-cache/action.yml", "Select and bound"
+        )
+        for workspace_target_gib in (29, 24):
+            with self.subTest(workspace_target_gib=workspace_target_gib):
+                with tempfile.TemporaryDirectory() as directory:
+                    fixture, tool_cache, environment = self._runner_fixture(directory)
+                    workspace = fixture / "workspace"
+                    workspace.mkdir()
+                    (workspace / "scripts").symlink_to(
+                        ROOT / "scripts", target_is_directory=True
+                    )
+                    environment["GITHUB_WORKSPACE"] = str(workspace)
+                    environment["COMPILER_CACHE"] = "true"
+                    (fixture / "bin" / "df").write_text(
+                        "#!/bin/sh\n"
+                        'case "$2" in\n'
+                        "  */tool-cache/*) total=25165824; available=15728640 ;;\n"
+                        f"  */workspace/target) total=37748736; "
+                        f"available={workspace_target_gib * 1024 * 1024} ;;\n"
+                        "  *) total=37748736; available=30408704 ;;\n"
+                        "esac\n"
+                        "printf '%s\\n' 'Filesystem 1024-blocks Used "
+                        "Available Capacity Mounted'\n"
+                        'printf "fixture %s 0 %s 0%% /fixture\\n" '
+                        '"$total" "$available"\n',
+                        encoding="utf-8",
+                    )
+                    result = subprocess.run(
+                        ["bash", "-c", block],
+                        env=environment,
+                        capture_output=True,
+                        text=True,
+                    )
+                    target = workspace / "target"
+                    if workspace_target_gib < 25:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f"24G available at {target}, need 25G", result.stderr)
+                        self.assertFalse((fixture / "env").exists())
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn(f"29G available at {target} (need 25G)", result.stdout)
+                        written = (fixture / "env").read_text(encoding="utf-8")
+                        outputs = (fixture / "output").read_text(encoding="utf-8")
+                        self.assertIn(f"CARGO_TARGET_DIR={target}\n", written)
+                        self.assertIn(f"CARGO_HOME={tool_cache.resolve()}/", written)
+                        self.assertIn(f"target_dir={target}\n", outputs)
+                        self.assertIn("local=true\n", outputs)
+                        values = dict(line.split("=", 1) for line in outputs.splitlines())
+                        # The compiler cache stays on the runner cache when
+                        # the target spills; there it may use what is free.
+                        self.assertEqual(
+                            Path(values["compiler_cache_dir"]),
+                            Path(values["cache_root"]) / "sccache",
+                        )
+                        # Free 15 GiB less the 24 GiB disk's 6 GiB floor.
+                        self.assertEqual(values["compiler_cache_gb"], "9")
 
     def test_the_buildkit_path_runs_without_a_RUNNER_NAME(self):
         block = self._composite_run_block(

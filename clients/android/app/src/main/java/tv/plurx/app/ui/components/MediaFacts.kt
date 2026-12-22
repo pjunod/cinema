@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -70,14 +71,18 @@ internal data class MediaFact(
     val activeLabel: String? = null,
 )
 
-/** Compact media facts using Google's Material icons rather than emoji. */
+/**
+ * Compact media facts using Google's Material icons rather than emoji.
+ * [ground] is what the chip sits on: the brand colours are pale for video and
+ * dark rooms, and take their deep variants on a light page.
+ */
 @Composable
-internal fun MediaFactChip(fact: MediaFact, modifier: Modifier = Modifier) {
+internal fun MediaFactChip(fact: MediaFact, ground: Color, modifier: Modifier = Modifier) {
     // A downgraded chip keeps its border and dims its content — the same "off"
     // treatment as the web player's `.vbadge.off`, so the row reads at a glance
     // as "these are lit, that one isn't".
     val alpha = if (fact.state == FactState.Downgraded) 0.45f else 1f
-    val color = fact.brandColor.copy(alpha = alpha)
+    val color = fact.brandColor(lightGround = ground.luminance() > 0.5f).copy(alpha = alpha)
     Row(
         modifier = modifier
             .background(color.copy(alpha = 0.12f), CircleShape)
@@ -113,6 +118,9 @@ internal val MediaFact.chipText: String
  *   the open session's answer. Null on a server that doesn't send it — the
  *   dynamic-range chip then stays source-only, exactly as before this feature.
  * @param rendered [tv.plurx.app.player.renderedRange]'s verdict for this device.
+ * @param deliveredHdr10Plus `delivered_hdr10plus`, overridden the same way.
+ *   Decides only whether an `"hdr10"` grade is spelled HDR10 or HDR10+; null
+ *   (or a value this client does not know) leaves the chip as it was.
  */
 internal fun playerMediaFacts(
     file: MediaFileDto?,
@@ -126,15 +134,20 @@ internal fun playerMediaFacts(
     selectedCodecMime: String? = null,
     toneMapPeakNits: Long? = null,
     toneMapPeakSource: String? = null,
+    toneMapped: Boolean? = null,
+    deliveredHdr10Plus: String? = null,
 ): List<MediaFact> = buildList {
     resolutionFact(file)?.let(::add)
-    dynamicRangeFact(file, delivered, rendered, deliveredDolbyVisionProfile, effectiveProcessing, activeGeneration)?.let(::add)
+    dynamicRangeFact(file, delivered, rendered, deliveredDolbyVisionProfile, effectiveProcessing, activeGeneration, deliveredHdr10Plus)?.let(::add)
     addAll(enhancementFacts(enhancement?.shown(effectiveProcessing, activeGeneration, delivered, rendered, selectedCodecMime)))
-    val cpuMapping = (toneMapPeakNits ?: 0) > 0 &&
-        toneMapPeakSource?.lowercase(java.util.Locale.US) in setOf("cll", "mdcv", "default")
+    // The session's own word decides: every pipeline that maps HDR to SDR sets
+    // it, while only some graphs expose a peak. A server too old to send it
+    // is read from the peak it does send.
+    val serverMapping = toneMapped ?: ((toneMapPeakNits ?: 0) > 0 &&
+        toneMapPeakSource?.lowercase(java.util.Locale.US) in setOf("cll", "mdcv", "default"))
     val effectiveMapping = effectiveProcessing?.takeIf { it.matches(activeGeneration, delivered) }
         ?.appliedOperations?.any { it == "TargetMapping" || it.startsWith("DisplayTargetMapping:") } == true
-    if (cpuMapping || effectiveMapping) {
+    if (serverMapping || effectiveMapping) {
         add(MediaFact(MediaFactKind.ToneMapping, "Tone mapping", "Cinema tone mapping active", FactState.Active))
     }
 
@@ -197,6 +210,13 @@ private fun dvInfoRow(labels: List<String>, texts: List<String?>, value: String?
     return DvInfoRow(value ?: return null, labels.zip(texts).joinToString("\n") { (label, text) -> "$label: $text" })
 }
 
+internal val Hdr10PlusSubRowLabels = listOf("Delivered", "For the display")
+
+/** The HDR10+ metadata row: the delivered text, with both sub-rows as its note. */
+internal fun hdr10plusInfoRow(texts: tv.plurx.app.data.Hdr10PlusTexts?): DvInfoRow? = texts?.let {
+    dvInfoRow(Hdr10PlusSubRowLabels, listOf(it.delivered, it.forDisplay), dvRowText(it.delivered))
+}
+
 /**
  * The Dolby Vision metadata and display target rows. A processed delivery's come
  * only from its current, generation-matching report; any other delivery's
@@ -238,19 +258,19 @@ private val MediaFact.icon: ImageVector?
         MediaFactKind.Enhancement, MediaFactKind.ToneMapping -> null
     }
 
-private val MediaFact.brandColor: Color
-    get() = when (kind) {
-        MediaFactKind.Resolution -> Color(0xFF66A8FF)
-        MediaFactKind.Video -> Color(0xFFABB6CA)
+/** Each kind's colour; on a light ground the same hue deep enough to read (4.5:1). */
+private fun MediaFact.brandColor(lightGround: Boolean): Color = when (kind) {
+        MediaFactKind.Resolution -> if (lightGround) Color(0xFF1A55AB) else Color(0xFF66A8FF)
+        MediaFactKind.Video -> if (lightGround) Color(0xFF4F5869) else Color(0xFFABB6CA)
         MediaFactKind.DynamicRange -> if (label.startsWith("Dolby Vision")) {
-            Color(0xFFE7B94D)
+            if (lightGround) Color(0xFF7A5300) else Color(0xFFE7B94D)
         } else {
-            Color(0xFF62CBBE)
+            if (lightGround) Color(0xFF0A625A) else Color(0xFF62CBBE)
         }
-        MediaFactKind.Container -> Color(0xFFABB6CA)
-        MediaFactKind.Audio -> Color(0xFFA9B5FF)
+        MediaFactKind.Container -> if (lightGround) Color(0xFF4F5869) else Color(0xFFABB6CA)
+        MediaFactKind.Audio -> if (lightGround) Color(0xFF3B47B8) else Color(0xFFA9B5FF)
         // The single active accent: every enhancement pill is the same teal.
-        MediaFactKind.Enhancement, MediaFactKind.ToneMapping -> Color(0xFF62CBBE)
+        MediaFactKind.Enhancement, MediaFactKind.ToneMapping -> if (lightGround) Color(0xFF0A625A) else Color(0xFF62CBBE)
     }
 
 private fun resolutionFact(file: MediaFileDto?): MediaFact? {
@@ -296,8 +316,10 @@ private fun dynamicRangeFact(
     deliveredDolbyVisionProfile: Int? = null,
     effectiveProcessing: tv.plurx.app.data.EffectiveProcessingReport? = null,
     activeGeneration: String? = null,
+    deliveredHdr10Plus: String? = null,
 ): MediaFact? {
     val value = file?.hdr_format ?: file?.hdr ?: return null
+    val plusAttribute = tv.plurx.app.data.Hdr10PlusDelivery.normalized(deliveredHdr10Plus)
     val source = sourceDynamicRange(file) ?: return null
     val (label, spoken) = if (source == DynamicRange.DOLBY_VISION) {
         val profile = sourceDolbyVisionProfile(file)
@@ -315,7 +337,15 @@ private fun dynamicRangeFact(
             if (source == DynamicRange.HDR10) FactState.Active else FactState.Downgraded,
             if (source == delivered) null else effectiveProcessing.mark)
     }
-    if (onScreen == source) {
+    // HDR10 and HDR10+ share the grade `"hdr10"`, so the grade alone cannot say
+    // a re-encode dropped the metadata. Only when the server answered
+    // `delivered_hdr10plus` does the comparison look closer: an HDR10+ source
+    // is then HDR10+ and the screen is HDR10+ only when the metadata is on the
+    // wire. Without the answer both sides stay plain grades, as before.
+    val sourceGrade = if (plusAttribute != null && source == DynamicRange.HDR10 &&
+        value.equals("HDR10+", ignoreCase = true)) tv.plurx.app.data.Hdr10PlusDelivery.HDR10_PLUS else source
+    val onScreenGrade = tv.plurx.app.data.Hdr10PlusDelivery.grade(onScreen, plusAttribute)
+    if (onScreenGrade == sourceGrade) {
         // Same grade — but possibly not the same profile. A Profile 7 disc
         // remux reaching a device that takes 8 is converted on the fly: every
         // picture byte is copied and only the per-frame metadata is rewritten,
@@ -338,7 +368,7 @@ private fun dynamicRangeFact(
         }
         return MediaFact(MediaFactKind.DynamicRange, label, spoken, FactState.Active)
     }
-    val arrow = dynamicRangeLabel(onScreen)
+    val arrow = dynamicRangeLabel(onScreenGrade)
     return MediaFact(
         kind = MediaFactKind.DynamicRange,
         label = label,
@@ -419,6 +449,9 @@ internal fun sourceDynamicRange(file: MediaFileDto?): String? {
 internal fun dynamicRangeLabel(range: String?): String = when (range) {
     DynamicRange.DOLBY_VISION -> "Dolby Vision"
     DynamicRange.HDR10 -> "HDR10"
+    // Not a wire grade (that is `"hdr10"` plus `delivered_hdr10plus`); the
+    // spelling a caller composes, and what a raw value renders as if one leaks.
+    tv.plurx.app.data.Hdr10PlusDelivery.HDR10_PLUS -> "HDR10+"
     DynamicRange.HLG -> "HLG"
     DynamicRange.SDR -> "SDR"
     else -> range?.replace('_', ' ')?.uppercase().orEmpty().ifBlank { "Unknown" }
@@ -470,20 +503,4 @@ private fun videoCodecLabel(codec: String): String = when (codec.lowercase()) {
     "vc1" -> "VC-1"
     "mpeg2video" -> "MPEG-2"
     else -> codec.uppercase()
-}
-
-/**
- * One device's line under a version: who it is and how the version plays
- * there, both as the server judged and worded them. [caution] marks a
- * fallback or a dropped enhancement layer, matching the web's
- * `plays-caution` rows.
- */
-internal data class PlaysOnLine(val device: String, val outcome: String, val caution: Boolean)
-
-internal fun playsOnLines(file: MediaFileDto): List<PlaysOnLine> = file.plays_on.map {
-    PlaysOnLine(
-        device = it.device ?: it.client ?: "Device",
-        outcome = it.label,
-        caution = !it.full_quality || it.el_dropped,
-    )
 }

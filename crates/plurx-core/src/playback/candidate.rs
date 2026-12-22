@@ -248,6 +248,10 @@ pub struct QualityCandidate {
     pub sustainable: bool,
 }
 
+/// Codec description for an ordinary AVC encode with a Constrained Baseline
+/// sample envelope. Full recipe equality remains the execution authority.
+pub const CONSTRAINED_BASELINE_CODEC: &str = "h264-constrained-baseline";
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CandidateRoute {

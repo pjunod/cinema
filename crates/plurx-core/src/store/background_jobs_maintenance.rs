@@ -2,7 +2,7 @@
 //! there are no expired interests, abandoned cancellations or old receipts.
 
 pub(super) const CANCEL_WAITER_SQL: &str = r#"
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_waiter_cancel_commands (id, operation, request_json, result_json)
 SELECT json_extract($1, '$.request_id'), 'cancel_waiter', $1,
   json_object('job_id', job_id, 'cancelled', json(
     CASE WHEN state IN ('pending','awaiting_hydration','cancelled') THEN 'true' ELSE 'false' END))
@@ -112,7 +112,7 @@ WHERE job.kind = 'transcode_prepare' AND job.state = 'succeeded' AND location.co
 "#;
 
 pub(super) const MAINTENANCE_SQL: &str = r#"
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_maintenance_commands (id, operation, request_json, result_json)
 VALUES (json_extract($1, '$.command_id'), 'maintain', $1, '{}')
 RETURNING result_json
 "#;

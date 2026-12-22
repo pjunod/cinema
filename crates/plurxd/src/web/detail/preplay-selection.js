@@ -463,7 +463,11 @@ function itemPageModel(id,d,libs){
     meta: playerMeta(it, ancestors),
     // Metadata editing is a home-library affair: elsewhere the provider agent
     // owns the fields and would overwrite a hand edit on the next refresh.
-    editable: !!(ME&&ME.is_admin&&lib&&lib.kind==="home")};
+    editable: !!(ME&&ME.is_admin&&lib&&lib.kind==="home"),
+    canFixMatch: !!(ME&&ME.is_admin&&lib&&(
+      (it.kind==="movie"&&lib.kind==="movies") ||
+      (it.kind==="show"&&lib.kind==="shows"&&!lib.anime)
+    ))};
 }
 
 // Player metadata for an audiobook carries the complete ordered part list.
@@ -680,7 +684,7 @@ async function pollDvFileActions(files,generation,force=false){
   DV_FILE_POLLING=flight;
   flight.promise=(async()=>{
     try{
-      const results=await Promise.all([hydrateDvFileActions(files,generation),hydrateMediaPreparation(files,generation)]);
+      const results=await Promise.all([hydrateDvFileActions(files,generation),hydrateMediaPreparation(files,generation),hydratePicture(files,generation)]);
       if(DV_FILE_POLLING!==flight||generation!==PAGE_RENDER_GENERATION) return;
       if(results.some(Boolean)) armDvFilePoll(files,generation);
       else { clearInterval(PAGE_TIMER); PAGE_TIMER=null; }
@@ -871,7 +875,7 @@ function classicItemBody(p){
   return `<div class="hero">${bg}
     <div class="dwrap">
       <div class="poster">${artHtml(it)}</div>
-      <div class="dhead">${crumbs}<h1>${esc(it.title)}${editable?` <button class="ghost sm" title="Edit details" aria-label="Edit details" onclick='openEdit(${esc(JSON.stringify(it))})'>✎ Edit</button>`:''}${artBtn}</h1>${bookByline(it)}
+      <div class="dhead">${crumbs}<h1>${esc(it.title)}${editable?` <button class="ghost sm" title="Edit details" aria-label="Edit details" onclick='openEdit(${esc(JSON.stringify(it))})'>✎ Edit</button>`:''}${artBtn}${p.canFixMatch?fixMatchButton(p):""}</h1>${bookByline(it)}
         <div class="chips">${chips.join("")}</div>
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

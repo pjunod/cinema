@@ -8,23 +8,26 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE = "/workspace/noirr/plurx"
 TOKEN = "ec88db3044acd17c4a43814d7e48fff6"
+DOCKER_ROOTS = ("/var/lib/docker", "/docker")
 
 
 def row(mid, root, path, options="rw", device="259:4"):
     return f"{mid} 1 {device} {root} {path} {options},relatime - ext4 /dev/test rw"
 
 
-def mounted():
+def mounted(docker_root=DOCKER_ROOTS[0], *, act_root=None):
+    if act_root is None:
+        act_root = docker_root
     return "\n".join((
-        row(101, f"/var/lib/docker/volumes/{TOKEN}/_data", WORKSPACE),
-        row(102, f"/var/lib/docker/volumes/{TOKEN}-env/_data", "/run/act"),
+        row(101, f"{docker_root}/volumes/{TOKEN}/_data", WORKSPACE),
+        row(102, f"{act_root}/volumes/{TOKEN}-env/_data", "/run/act"),
     ))
 
 
 class RunnerWorkspaceCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        cls.workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text()
         cls.blocks = re.findall(r"          import os\n(.*?)          PYTHON\n", cls.workflow, re.S)
         assert len(cls.blocks) == 4
         code = textwrap.dedent("          import os\n" + cls.blocks[0])
@@ -39,24 +42,42 @@ class RunnerWorkspaceCase(unittest.TestCase):
                              {"ACT": "true", "FORGEJO_ACTIONS": "true"} if env is None else env)
 
     def test_exact_paired_forgejo_workspace_uses_provisioner_cleanup(self):
-        self.assertTrue(self.classify_mounts(mounted()))
+        for docker_root in DOCKER_ROOTS:
+            with self.subTest(docker_root=docker_root):
+                self.assertTrue(self.classify_mounts(mounted(docker_root)))
         self.assertEqual(len(set(self.blocks)), 1)
         self.assertEqual(self.workflow.count("PLURX_WORKSPACE_MODE=forgejo-ephemeral"), 4)
         self.assertEqual(self.workflow.count("echo 'HOST_WORKSPACE_OWNER='"), 4)
 
-    def test_host_bind_and_persistent_named_volume_are_not_ephemeral(self):
-        for root in ("/opt/runner/_work/noirr/plurx", "/var/lib/docker/volumes/plurx-persistent/_data", "/"):
-            with self.subTest(root=root):
-                info = mounted().replace(f"/var/lib/docker/volumes/{TOKEN}/_data", root)
-                self.assertFalse(self.classify_mounts(info))
-
-    def test_missing_foreign_duplicate_and_readonly_mounts_refuse(self):
-        for info in (mounted().splitlines()[0], mounted().replace(TOKEN + "-env", "f" * 32 + "-env"),
-                     mounted() + "\n" + mounted().splitlines()[0], mounted().replace("rw,relatime", "ro,relatime"),
-                     mounted().replace("102 1 259:4", "102 1 259:5"),
-                     mounted().replace("/run/act", "/run/foreign")):
+    def test_mixed_and_unknown_docker_roots_are_not_ephemeral(self):
+        conventional, dedicated = DOCKER_ROOTS
+        for info in (mounted(conventional, act_root=dedicated),
+                     mounted(dedicated, act_root=conventional),
+                     mounted("/other/docker")):
             with self.subTest(info=info):
                 self.assertFalse(self.classify_mounts(info))
+
+    def test_host_bind_and_persistent_named_volume_are_not_ephemeral(self):
+        for docker_root in DOCKER_ROOTS:
+            for root in ("/opt/runner/_work/noirr/plurx",
+                         f"{docker_root}/volumes/plurx-persistent/_data", "/"):
+                with self.subTest(root=root):
+                    info = mounted(docker_root).replace(f"{docker_root}/volumes/{TOKEN}/_data", root)
+                    self.assertFalse(self.classify_mounts(info))
+
+    def test_missing_foreign_duplicate_and_readonly_mounts_refuse(self):
+        for docker_root in DOCKER_ROOTS:
+            info = mounted(docker_root)
+            workspace, act = info.splitlines()
+            for altered in (workspace, info + "\n" + workspace,
+                            info.replace(TOKEN + "-env", "f" * 32 + "-env"),
+                            info.replace("rw,relatime", "ro,relatime"),
+                            info.replace("102 1 259:4", "102 1 259:5"),
+                            workspace + "\n" + act.replace("/dev/test", "/dev/foreign"),
+                            workspace + "\n" + act.replace(" ext4 ", " xfs "),
+                            info.replace("/run/act", "/run/foreign")):
+                with self.subTest(info=altered):
+                    self.assertFalse(self.classify_mounts(altered))
 
     def test_unknown_provisioner_and_malformed_mountinfo_refuse(self):
         for env in ({}, {"ACT": "true"}, {"ACT": "false", "FORGEJO_ACTIONS": "true"}):

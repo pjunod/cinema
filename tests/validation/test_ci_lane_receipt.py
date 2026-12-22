@@ -19,7 +19,7 @@ class CiLaneReceiptCase(unittest.TestCase):
             "GITHUB_REPOSITORY": "pjunod/plurx",
             "GITHUB_SHA": "a" * 40,
             "GITHUB_WORKFLOW_REF": (
-                "pjunod/plurx/.github/workflows/ci.yml@refs/pull/1/merge"
+                "pjunod/plurx/.forgejo/workflows/ci.yml@refs/pull/1/merge"
             ),
             "GITHUB_RUN_ID": "123",
             "GITHUB_RUN_ATTEMPT": "1",

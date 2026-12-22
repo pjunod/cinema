@@ -76,7 +76,7 @@ class SelectedNodePreflightTests(unittest.TestCase):
         from validation import workspace_rust_continuation as workspace
 
         raw = mirror_guard.read_file(
-            Path(__file__).resolve().parents[2] / '.github/workflows/ci.yml', binary=True)
+            Path(__file__).resolve().parents[2] / '.forgejo/workflows/ci.yml', binary=True)
         projected = workspace.selected_preflight_projection(raw)
         self.assertNotIn(b'root_ownership_retained', projected)
         self.assertNotIn(b'NODE_SELECTION', projected)

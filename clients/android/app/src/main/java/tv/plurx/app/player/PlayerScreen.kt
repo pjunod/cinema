@@ -32,6 +32,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
@@ -51,16 +53,20 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VerticalSplit
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.HorizontalDivider
@@ -75,6 +81,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.rememberCoroutineScope
@@ -106,6 +113,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntOffset
@@ -126,9 +135,6 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.core.app.PictureInPictureModeChangedInfo
 import androidx.core.util.Consumer
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
@@ -149,6 +155,7 @@ import tv.plurx.app.data.DeviceCaps
 import tv.plurx.app.data.Marker
 import tv.plurx.app.data.MediaFileDto
 import tv.plurx.app.data.PlaybackSessionStatus
+import tv.plurx.app.data.SentStream
 import tv.plurx.app.data.PlaybackQuality
 import tv.plurx.app.data.Rung
 import tv.plurx.app.data.Session
@@ -158,6 +165,7 @@ import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.PlaybackTarget
 import tv.plurx.app.ui.catchingUnlessCancelled
 import tv.plurx.app.ui.currentFormFactor
+import tv.plurx.app.ui.components.EnhancementJobRef
 import tv.plurx.app.ui.components.LoadingBox
 import tv.plurx.app.ui.components.MediaFact
 import tv.plurx.app.ui.components.MediaFactChip
@@ -175,6 +183,7 @@ import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Surface
+import tv.plurx.app.ui.theme.VideoChrome
 
 // Each accepted load owns a new controller, even when a refreshed session's
 // decision fields match and only its newly generated HLS master has changed.
@@ -195,6 +204,7 @@ private class Plan(
     override val preserveDolbyVision: Boolean,
     override val deliveredDynamicRange: String?,
     override val deliveredDolbyVisionProfile: Int?,
+    override val deliveredHdr10Plus: String? = null,
     override val enhancement: tv.plurx.app.data.PlaybackEnhancement?,
     /** Both protocol spellings from the route probe that produced the plan. */
     val legacyCaps: Map<String, String>,
@@ -224,6 +234,13 @@ private class Plan(
     override val isAudioOnly: Boolean,
     /** Quality captured by the exact request that produced this plan. */
     override val requestedQuality: PlaybackQuality,
+    /**
+     * The decision's `sent_stream` (API §9.7): what a direct-play response
+     * sends. HLS sessions describe theirs on the session status instead.
+     */
+    val decisionSentStream: kotlinx.serialization.json.JsonElement? = null,
+    /** The poster the listening view shows. */
+    val artwork: String? = null,
 ) : PlanLike {
     fun globalPosition(localPositionMs: Long): Long =
         audiobookGlobalPosition(localPositionMs, progressOffsetMs)
@@ -294,6 +311,7 @@ private suspend fun loadPlan(
                 ?: decision.preserve_dolby_vision,
             deliveredDynamicRange = decision.delivered_dynamic_range,
             deliveredDolbyVisionProfile = decision.delivered_dolby_vision_profile,
+            deliveredHdr10Plus = decision.delivered_hdr10plus,
             enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(decision.enhancement),
             legacyCaps = playbackDecision.capabilities.legacyQuery,
             decisionCaps = playbackDecision.capabilities.document,
@@ -320,6 +338,8 @@ private suspend fun loadPlan(
             } else null,
             isAudioOnly = detail.item.isAudiobook,
             requestedQuality = requestedQuality,
+            decisionSentStream = decision.sent_stream,
+            artwork = tv.plurx.app.ui.components.imageUrl(detail.item.poster ?: detail.item.backdrop),
         )
     }
 }
@@ -362,6 +382,15 @@ internal fun playerRuntimeLabel(milliseconds: Long): String {
 }
 
 internal enum class PlayerPanel { Tracks, Settings, Info }
+internal enum class TrackMenuOrigin {
+    Local, Companion;
+
+    // The physical D-pad needs TrackMenu, which loads AI options. Only the
+    // paired companion uses the TV's restricted list of remote choices.
+    fun remoteMenu(television: Boolean): RemoteTrackMenuKind? =
+        if (this == Companion && television) RemoteTrackMenuKind.All else null
+}
+
 internal enum class RemoteTrackMenuKind(val wireName: String) {
     All("all"), Audio("audio"), Subtitles("subtitles"), Quality("quality");
     companion object { fun fromWire(kind: String) = entries.firstOrNull { it != All && it.wireName == kind } }
@@ -424,14 +453,6 @@ internal enum class PlaybackStatsMode(val storageValue: String, val label: Strin
             it.storageValue == value
         } ?: Standard
     }
-}
-
-internal enum class PlaybackStatTone(val color: Color) {
-    Neutral(Color(0xFFEEEEF2)),
-    Muted(Color(0xFF9697A2)),
-    Good(Color(0xFF6DDB98)),
-    Warning(Color(0xFFFFBD4A)),
-    Critical(Color(0xFFFF6268)),
 }
 
 private const val MAX_PIP_ASPECT_RATIO = 2.39
@@ -519,6 +540,9 @@ fun PlayerScreen(
             detail = playbackExitDetail(origin), ua = "Android Media3"))
         onExit()
     }
+    // The sleep timer, listening and the bedside view live as long as this
+    // screen, through loading and every replan; the next item continues them.
+    HoldPlaybackCarry()
     val presentationLifecycle = LocalLifecycleOwner.current
     var presentationTarget by remember(itemId, fileId) { mutableStateOf<PresentationTarget?>(null) }
     var presentationRevision by remember(itemId, fileId) { mutableLongStateOf(0L) }
@@ -558,7 +582,7 @@ fun PlayerScreen(
         PlaybackIntent(initialQuality = vm.preferences.value.playbackQuality)
     }
 
-    ImmersivePlaybackEffect()
+    tv.plurx.app.ui.ImmersiveSystemBars()
 
     LaunchedEffect(itemId, fileId, generation) {
         failed = false
@@ -675,7 +699,10 @@ fun PlayerScreen(
                     plan = null
                     generation++
                 },
-                onPlayNext = onPlayNext,
+                onPlayNext = { target ->
+                    PlaybackCarry.handOn()
+                    onPlayNext(target)
+                },
                 onExit = onExit,
             )
         }
@@ -684,50 +711,6 @@ fun PlayerScreen(
                 onClick = onReturnToChannel,
                 modifier = Modifier.align(Alignment.TopEnd).padding(16.dp),
             ) { Text("Return to channel") }
-        }
-    }
-}
-
-@Composable
-private fun ImmersivePlaybackEffect() {
-    val activity = androidx.activity.compose.LocalActivity.current ?: return
-    val lifecycleOwner = LocalLifecycleOwner.current
-
-    DisposableEffect(activity, lifecycleOwner) {
-        val window = activity.window
-        val decorView = window.decorView
-        val insetsController = WindowCompat.getInsetsController(window, decorView)
-        var active = true
-
-        val enterImmersiveMode = Runnable {
-            if (!active) return@Runnable
-            WindowCompat.setDecorFitsSystemWindows(window, false)
-            insetsController.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            insetsController.hide(WindowInsetsCompat.Type.systemBars())
-        }
-        val focusListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
-            if (hasFocus) decorView.post(enterImmersiveMode)
-        }
-        val lifecycleObserver = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) decorView.post(enterImmersiveMode)
-        }
-
-        decorView.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
-        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
-        // Waiting for the decor view's next frame prevents the initial request from
-        // being lost while Compose and PlayerView are still taking window focus.
-        decorView.post(enterImmersiveMode)
-
-        onDispose {
-            active = false
-            decorView.removeCallbacks(enterImmersiveMode)
-            if (decorView.viewTreeObserver.isAlive) {
-                decorView.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
-            }
-            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
-            insetsController.show(WindowInsetsCompat.Type.systemBars())
-            WindowCompat.setDecorFitsSystemWindows(window, true)
         }
     }
 }
@@ -936,17 +919,17 @@ private fun PlayerContent(
     var pendingMs by remember(controller) { mutableStateOf<Long?>(null) }
     var timelineFocused by remember { mutableStateOf(false) }
     var isPlaying by remember(controller) { mutableStateOf(playbackIntent.playbackRequested) }
-    var controlsVisible by remember { mutableStateOf(true) }
-    // Height of the bottom control block as it was last laid out. The info
-    // panel has to clear that block, but the block is a title, chips, a context
-    // line, an overview and a transport row — its height is content, not a
-    // constant — and it is only on screen while `controlsVisible`. Measuring it
-    // is the only way to reserve the right amount, and zero the rest of the time.
-    var transportHeightPx by remember { mutableIntStateOf(0) }
+    // What the viewer asked for; what is on screen is `controlsVisible` below.
+    val chromeRequest = remember { mutableStateOf(true) }
     var panel by remember { mutableStateOf<PlayerPanel?>(null) }
     var statsMode by remember(preferences.playbackInfoMode) {
         mutableStateOf(PlaybackStatsMode.fromStorage(preferences.playbackInfoMode))
     }
+    // The stats strip is pinned for this playback only (design §3, "Stats strip").
+    var stripPinned by remember { mutableStateOf(false) }
+    // A fresh navigator each time Info opens; see [infoOpening].
+    var infoNavigator by remember { mutableStateOf(PlaybackInfoNavigator()) }
+    val playbackOpenedAtMs = remember(controller) { android.os.SystemClock.elapsedRealtime() }
     var lastFocusedControl by rememberSaveable { mutableStateOf(PlayerControlId.PlayPause) }
     var panelOpener by rememberSaveable { mutableStateOf(PlayerControlId.PlayPause) }
     var focusAfterComposition by remember { mutableStateOf<PlayerControlId?>(null) }
@@ -960,7 +943,7 @@ private fun PlayerContent(
     val controlFocus = remember { PlayerControlFocus() }
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
     val screenOn = remember(controller) {
-        PlayerScreenOn(view = { playerView }, player = { controller.player }, isVideo = !plan.isAudioOnly)
+        PlayerScreenOn(view = { playerView }, player = { controller.player }, isVideo = !plan.isAudioOnly, listening = { PlaybackCarry.listen != null })
     }
     var isInPip by remember(activity) {
         mutableStateOf(
@@ -988,11 +971,87 @@ private fun PlayerContent(
         java.util.UUID.randomUUID().toString()
     }
     var findingNext by remember { mutableStateOf(false) }
+    // Where the picture and the transport sit on a foldable or a tall window
+    // (PlayerStage.kt). The same video surface in every arrangement: only its
+    // padding changes.
+    val (stageNodeModifier, stageNode) = tv.plurx.app.ui.rememberNodeFold()
+    val television = isTelevision(context)
+    val stageEdges = stageInsets.asPaddingValues()
+    fun stageFor(companionShown: Boolean): PlayerStage = stageNode?.let { node ->
+        playerStage(
+            node.width, node.height, node.span, videoAspectRatio, television, isInPip, plan.isAudioOnly, companionShown,
+            cutoutTop = stageEdges.calculateTopPadding(), cutoutBottom = stageEdges.calculateBottomPadding(),
+        )
+    } ?: PlayerStage.Overlay
+    val stage = stageFor(preferences.playerCompanion).withTouchpad(preferences.playerTouchpad)
+    val touchpad = rememberDockTouchpad(
+        stage, preferences.playerTouchpad, vm::setPlayerTouchpad,
+        onScrubCancel = { pendingMs = null; lastInteraction += 1 },
+        chapters = plan.source?.chapters.orEmpty(), fileId = plan.fileId,
+    )
+    val dimmer = remember { DockDimmer() }
+    // A stage change disposes the timeline a finger may be dragging, and the
+    // drag then never ends. Nothing was chosen, so the preview is dropped.
+    LaunchedEffect(stage::class) { pendingMs = null }
+    val shortOverlay = stage == PlayerStage.Overlay && stageNode != null && shortWindow(stageNode.width, stageNode.height, television)
+    // The sleep timer, the bedside view and listening (PlayerNight.kt).
+    val coverWindow = stageNode != null && shortWindow(stageNode.width, stageNode.height, television)
+    val night = rememberFoldNight(
+        target = remember(controller) {
+            object : ListenTarget {
+                override fun setListening(on: Boolean) {
+                    controller.setListening(on)
+                    screenOn.sync()
+                }
+                override fun holdBackground(hold: Boolean) = controller.holdBackgroundService(hold)
+            }
+        },
+        eligible = !television && !plan.isAudioOnly,
+        coverWindow = coverWindow,
+        pictureInPicture = isInPip,
+        behaviour = preferences.closeBehaviour,
+        bedsideOnTent = preferences.bedsideOnTent,
+    )
+    val bedsideUp = PlaybackCarry.bedside != null && coverWindow && PlaybackCarry.listen == null
+    val sleepItem = sleepItemNoun(episode = plan.subtitle != null, audio = plan.isAudioOnly)
+    val sleepTarget = remember(controller) {
+        object : SleepTarget {
+            override val positionMs get() = controller.realPosition()
+            // The player's own length where it knows it: the plan's is the
+            // catalogue's, and an end-of-item timer must stop where the item does.
+            override val durationMs get() = controller.knownDurationMs() ?: plan.durationMs
+            override val playing get() = controller.player.isPlaying
+            override var volume: Float
+                get() = controller.player.volume
+                set(value) { controller.player.volume = value }
+            override fun pause() { if (playbackIntent.playbackRequested) controller.playPause() }
+        }
+    }
+    if (!television) SleepTimerDriver(sleepTarget)
+    val companionHidden = !stage.hasCompanion && stageFor(companionShown = true).hasCompanion
+    // The transport is on screen while docked or while the viewer's chrome is
+    // up. Read through a State, so a timer or callback started in another
+    // stage sees the stage as it is now (docs/clients/ANDROID-FOLDABLES.md §3).
+    val dockedNow = rememberUpdatedState(stage.docked)
+    val dockedChrome = remember { DockedChrome(chromeRequest, dockedNow) }
+    var controlsVisible by dockedChrome
+    // Leaving a docked stage shows the overlay chrome, and the idle timer
+    // below hides it again.
+    LaunchedEffect(stage.docked) { if (!stage.docked) controlsVisible = true }
+    // On a table the dock offers the next episode, found by the same lookup
+    // autoplay uses; nothing is offered for a film or a last episode, nor
+    // where the season itself is in the dock.
+    val offersNext = stage is PlayerStage.Tabletop && !stage.hasCompanion
+    val tabletopNext by produceState<PlaybackTarget?>(null, itemId, offersNext) {
+        value = if (offersNext && plan.nextAudiobookPartId == null) {
+            catchingUnlessCancelled { vm.nextEpisode(itemId) }.getOrNull()
+        } else null
+    }
     // The panel, its quality chip, and the wait overlay consume session status.
     // Prepared replacement is also checked by the controller itself.
     SideEffect {
         controller.statusPollingVisible = {
-            !isInPip && (panel != null || controlsVisible || findingNext || progressFault != null)
+            !isInPip && (panel != null || stripPinned || controlsVisible || findingNext || progressFault != null)
         }
     }
 
@@ -1072,7 +1131,7 @@ private fun PlayerContent(
 
     fun inputState(): PlayerInputState = when {
         blockingFault != null -> PlayerInputState.Failed
-        panel == PlayerPanel.Info && statsMode != PlaybackStatsMode.Mini -> PlayerInputState.Info
+        panel == PlayerPanel.Info -> PlayerInputState.Info
         panel != null && panel != PlayerPanel.Info -> PlayerInputState.Menu
         // Chrome-hidden outranks the timeline flag. `hide` removes Controls
         // from composition, and the flag is cleared by a focus callback the
@@ -1098,8 +1157,9 @@ private fun PlayerContent(
         focusRequestTicket += 1
     }
 
-    fun applyOutcome(outcome: PlayerInputOutcome, input: PlayerContractInput,
+    fun applyOutcome(routed: PlayerInputOutcome, input: PlayerContractInput,
         exitOrigin: PlaybackExitOrigin = PlaybackExitOrigin.Input): Boolean {
+        val outcome = if (dockedNow.value) dockedOutcome(routed, input) else routed
         fun commitPreview() {
             pendingMs?.let(::seekWithMarkerUndo)
             pendingMs = null
@@ -1215,9 +1275,6 @@ private fun PlayerContent(
                 true
             }
             PlayerInputOutcome.Hide -> {
-                if (panel == PlayerPanel.Info && statsMode == PlaybackStatsMode.Mini) {
-                    panel = null
-                }
                 controlsVisible = false
                 focusAfterComposition = null
                 true
@@ -1381,6 +1438,7 @@ private fun PlayerContent(
     DisposableEffect(controller, playbackLifecycleOwner, componentActivity) {
         val lifecycle = playbackLifecycleOwner.lifecycle
         fun updateForeground() {
+            night.beforeForeground(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
             controller.setPresentationForeground(
                 lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED),
                 inPictureInPicture = componentActivity?.let(::isInPictureInPicture) == true,
@@ -1392,10 +1450,14 @@ private fun PlayerContent(
         onDispose { lifecycle.removeObserver(observer) }
     }
     DisposableEffect(controller) {
+        fun saveWatchProgress() {
+            val position = controller.watchPositionAfterOpeningMs() ?: return
+            vm.postProgress(itemId, plan.globalPosition(position), plan.progressDurationMs, method = controller.deliveryMode)
+        }
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                if (!playing) vm.postProgress(itemId, plan.globalPosition(controller.realPosition()), plan.progressDurationMs, method = controller.deliveryMode)
+                if (!playing) saveWatchProgress()
             }
 
             override fun onPlaybackStateChanged(state: Int) {
@@ -1404,7 +1466,10 @@ private fun PlayerContent(
                 if (state == Player.STATE_ENDED) {
                     vm.postProgress(itemId, plan.globalPosition(plan.durationMs), plan.progressDurationMs, method = controller.deliveryMode)
                     controlsVisible = true
-                    if (plan.nextAudiobookPartId != null) {
+                    // A sleep timer set for the end of this item stops here.
+                    sleepTarget.take(sleepItemEnded(PlaybackCarry.sleep))
+                    if (PlaybackCarry.sleep.holdsNext) Unit
+                    else if (plan.nextAudiobookPartId != null) {
                         playNext(PlaybackTarget(itemId, plan.nextAudiobookPartId, 0))
                     } else if (autoplayNext && !findingNext) {
                         findingNext = true
@@ -1438,7 +1503,7 @@ private fun PlayerContent(
         controller.startAt(startMs, startReason, attemptOpenedAtMs)
         onDispose {
             controller.reportScreenDisposed()
-            vm.postProgress(itemId, plan.globalPosition(controller.realPosition()), plan.progressDurationMs, method = controller.deliveryMode)
+            saveWatchProgress()
             controller.removePlayerListener(listener)
             controller.removePlayerListener(screenOn)
             controller.release()
@@ -1452,7 +1517,7 @@ private fun PlayerContent(
         return pictureInPictureParams(pipAspectRatio, sourceRect, autoEnter)
     }
 
-    val canEnterPip = canUsePip && !controller.pgsOverlayIsActive
+    val canEnterPip = canUsePip && pictureCanFloat(controller.pgsOverlayIsActive, PlaybackCarry.listen)
 
     DisposableEffect(componentActivity, canEnterPip) {
         if (!canEnterPip || componentActivity == null) {
@@ -1548,12 +1613,15 @@ private fun PlayerContent(
     LaunchedEffect(controller) {
         while (true) {
             delay(10_000)
-            if (isPlaying) vm.reportProgress(itemId, plan.globalPosition(controller.realPosition()), plan.progressDurationMs, method = controller.deliveryMode)
+            if (isPlaying) {
+                controller.watchPositionAfterOpeningMs()?.let { position ->
+                    vm.reportProgress(itemId, plan.globalPosition(position), plan.progressDurationMs, method = controller.deliveryMode)
+                }
+            }
         }
     }
-    LaunchedEffect(lastInteraction, isPlaying, panel, pendingMs, blockingFault) {
-        val miniInfo = panel == PlayerPanel.Info && statsMode == PlaybackStatsMode.Mini
-        if (isPlaying && (panel == null || miniInfo) && pendingMs == null && blockingFault == null) {
+    LaunchedEffect(lastInteraction, isPlaying, panel, pendingMs, blockingFault, stage.docked) {
+        if (idleHideArmed(isPlaying, panel != null, pendingMs != null, blockingFault != null, stage.docked)) {
             delay(PlayerInputPolicy.HIDE_AFTER_MS)
             applyOutcome(
                 PlayerInputPolicy.route(
@@ -1605,12 +1673,73 @@ private fun PlayerContent(
         }
     }
 
+    val infoSurface = rememberInfoSurface()
+    fun storeInfoMode(mode: PlaybackStatsMode) {
+        if (mode == statsMode) return
+        statsMode = mode
+        vm.setPlaybackInfoMode(mode.storageValue)
+    }
+    val infoOpen = panel == PlayerPanel.Info && !isInPip && blockingFault == null
+    // The phone sheet leaves the picture clear and the picture refits above it;
+    // the television panel lies over the picture and only moves captions.
+    val stageInsets = if (bedsideUp) androidx.compose.foundation.layout.PaddingValues() else stage.pictureInsets(stageNode?.height ?: 0.dp)
+    val pictureInsets = combinedInsets(stageInsets, playbackInfoPictureInsets(infoOpen, infoSurface))
+    val captionInsets = playbackInfoCaptionInsets(infoOpen, infoSurface)
+    // A progressive remux describes what it sends at /stream/{id}/status, keyed
+    // to the id this player opened it with. Read while the panel or strip
+    // shows, and only until the first description arrives: that assumes every
+    // value in it is planned (the server records a remux's plan once and
+    // samples nothing today). Once the server samples a remux, poll it.
+    val progressiveStreamId = controller.progressiveStreamId
+    var progressiveSent by remember { mutableStateOf<SentStream?>(null) }
+    // The open remux's status has answered (with or without a description) or failed.
+    var progressiveAnswered by remember(progressiveStreamId) { mutableStateOf(false) }
+    LaunchedEffect(progressiveStreamId, infoOpen || stripPinned) {
+        if (progressiveSent?.forSession("progressive", progressiveStreamId) == null) progressiveSent = null
+        val id = progressiveStreamId ?: return@LaunchedEffect
+        while ((infoOpen || stripPinned) && progressiveSent == null) {
+            val answer = try {
+                vm.progressiveStreamStatus(id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            progressiveAnswered = true
+            progressiveSent = SentStream.fromJson(answer?.sent_stream)?.forSession("progressive", id)
+            if (progressiveSent == null) delay(2_000)
+        }
+    }
+    val playbackInfo = if (infoOpen || stripPinned) {
+        val startingMs = (android.os.SystemClock.elapsedRealtime() - playbackOpenedAtMs)
+            .takeIf { !controller.presentedFirstFrame }
+        playerPlaybackInfo(
+            plan = plan,
+            controller = controller,
+            positionMs = positionMs,
+            displayHdrTypes = displayHdrTypes,
+            phase = playerInfoPhase(
+                failed = blockingFault != null,
+                presented = controller.presentedFirstFrame,
+                buffering = progressFault?.cls == SurfaceClass.Buffering,
+                ended = controller.player.playbackState == Player.STATE_ENDED,
+                playing = isPlaying,
+            ),
+            startingElapsedMs = startingMs,
+            waitingFor = progressFault?.detail?.takeIf { (startingMs ?: 0L) >= 10_000L },
+            progressiveSent = progressiveSent,
+            progressiveAnswered = progressiveAnswered,
+        )
+    } else null
     Box(
         Modifier.fillMaxSize()
+            .then(stageNodeModifier)
             .semantics { testTagsAsResourceId = true }
             .testTag(controller.lastTimeToFirstFrameMs?.let { "plurx-first-frame-$it" } ?: "plurx-first-frame-pending")
+            .sleepTimerTouches { sleepTarget }
             .focusRequester(surfaceFocusRequester)
             .focusable()
+            .dockDimInput(dimmer)
             .playerInputAdapter(surface = playerSurface, state = ::inputState) { outcome, input, repeats ->
                 repeatCount = repeats
                 applyOutcome(outcome, input)
@@ -1642,12 +1771,20 @@ private fun PlayerContent(
                 }
                 screenOn.sync(view)
                 playerView = view
+                // The bedside view's picture fills the window under its scrim.
+                view.resizeMode = if (bedsideUp) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+                // On a television the panel covers the trailing 40%: the
+                // player's own captions move into what stays visible.
+                val captionEnd = (captionInsets.calculateEndPadding(LayoutDirection.Ltr).value * view.resources.displayMetrics.density).roundToInt()
+                view.subtitleView?.let { if (it.paddingEnd != captionEnd) it.setPaddingRelative(0, 0, captionEnd, 0) }
             },
-            modifier = Modifier.fillMaxSize(),
+            // The refit changes this view's size only; the player, its track
+            // selection and its position are untouched (design §1, rule 6).
+            modifier = Modifier.fillMaxSize().padding(pictureInsets),
         )
 
         if (!isInPip && controller.progressiveCaptions.text.isNotEmpty()) {
-            Box(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 48.dp)) {
+            Box(Modifier.fillMaxSize().padding(pictureInsets).padding(captionInsets).padding(horizontal = 24.dp, vertical = 48.dp)) {
                 Text(controller.progressiveCaptions.text, modifier = Modifier.align(Alignment.BottomCenter)
                     .background(Color.Black.copy(alpha = 0.75f)).padding(8.dp), color = Color.White,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -1655,10 +1792,12 @@ private fun PlayerContent(
             }
         }
         if (!isInPip) {
-            PGSBitmapOverlay(
-                frame = controller.pgsOverlayFrame,
-                videoAspectRatio = videoAspectRatio,
-            )
+            Box(Modifier.fillMaxSize().padding(pictureInsets).padding(captionInsets)) {
+                PGSBitmapOverlay(
+                    frame = controller.pgsOverlayFrame,
+                    videoAspectRatio = videoAspectRatio,
+                )
+            }
         }
 
         if (!isInPip && blockingFault == null) {
@@ -1699,7 +1838,7 @@ private fun PlayerContent(
                 // "Buffering…" once a started stream has run dry.
                 else -> waiting.title
             }
-            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.align(Alignment.Center).padding(stageInsets), horizontalAlignment = Alignment.CenterHorizontally) {
                 CircularProgressIndicator(color = Accent)
                 Text(
                     title,
@@ -1718,7 +1857,25 @@ private fun PlayerContent(
             }
         }
 
-        if (!isInPip && controlsVisible && blockingFault == null && activeMarker != null && pendingMs == null &&
+        if (stage.docked && !isInPip && !bedsideUp) PlayerDockBackdrop(stage)
+        if (stage.hasCompanion && !isInPip && panel == null && blockingFault == null) {
+            PlayerCompanionPanel(
+                vm = vm,
+                itemId = itemId,
+                heading = playerHeading(plan.title, plan.subtitle),
+                context = playerContextLine(plan.releaseDate, plan.durationMs.takeIf { it > 0 }?.let(::playerRuntimeLabel)),
+                overview = plan.overview,
+                positionMs = positionMs,
+                durationMs = plan.durationMs,
+                onHide = { vm.setPlayerCompanion(false) },
+                onPlayEpisode = onPlayNext,
+                modifier = stage.companionModifier(),
+            )
+        }
+
+        // Not while a panel is open: like the transport row, the chip would be
+        // a focus target outside the panel (on a television, under it).
+        if (!isInPip && controlsVisible && panel == null && blockingFault == null && activeMarker != null && pendingMs == null &&
             !(preferences.autoSkip && activeMarker.isAutoSkipEligible)
         ) {
             TvButton(
@@ -1731,7 +1888,15 @@ private fun PlayerContent(
                 },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 28.dp, bottom = 112.dp)
+                    .padding(stageInsets)
+                    .padding(
+                        end = 28.dp,
+                        bottom = when {
+                            stage.docked -> 16.dp
+                            shortOverlay -> CoverTransportHeight + stageEdges.calculateBottomPadding() + 16.dp
+                            else -> 112.dp
+                        },
+                    )
                     .focusRequester(controlFocus.marker)
                     .onFocusChanged {
                         if (it.isFocused) lastFocusedControl = PlayerControlId.Marker
@@ -1739,8 +1904,25 @@ private fun PlayerContent(
             ) { Text(activeMarker.displayLabel, fontWeight = FontWeight.SemiBold) }
         }
 
-        if (playbackTransportOnScreen(isInPip, controlsVisible, panel, statsMode, blockingFault != null)) {
+        // A job reference, never message text: the sheet reads the job itself.
+        var enhancementJob by remember { mutableStateOf<EnhancementJobRef?>(null) }
+        enhancementJob?.let { job ->
+            tv.plurx.app.ui.components.EnhancementWorkSheet(
+                jobId = job.id,
+                load = vm::enhancementWork,
+                prioritize = vm::prioritizeEnhancementWork,
+                cancel = vm::cancelEnhancementWork,
+                onDismiss = { enhancementJob = null },
+            )
+        }
+        if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null) && !nightCovers(coverWindow)) {
             Controls(
+                stage = stage,
+                foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, stage.docked && stage !is PlayerStage.Cover), night.propped, vm::setBedsideOnTent),
+                window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,
+                onNextEpisode = tabletopNext?.let { next -> { playNext(next) } },
+                onShowCompanion = if (companionHidden) { { vm.setPlayerCompanion(true) } } else null,
+                touchpad = touchpad,
                 diagnosticGeneration = controller.diagnosticAuthorizationGeneration,
                 title = plan.title,
                 subtitle = plan.subtitle,
@@ -1774,14 +1956,20 @@ private fun PlayerContent(
                         hdrTypes = displayHdrTypes,
                     ),
                     deliveredDolbyVisionProfile = controller.deliveredDolbyVisionProfile,
+                    deliveredHdr10Plus = controller.deliveredHdr10Plus,
                     effectiveProcessing = controller.effectiveProcessing,
                     activeGeneration = controller.effectiveProcessingGeneration,
                     enhancement = controller.enhancement,
                     selectedCodecMime = controller.selectedVideoCodecMime,
                     toneMapPeakNits = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_nits,
                     toneMapPeakSource = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_source,
+                    toneMapped = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_mapped,
                 ),
-                onTransportHeight = { transportHeightPx = it },
+                enhancementStatus = controller.enhancementStatus,
+                onViewJob = { enhancementJob = EnhancementJobRef(it) },
+                marquee = preferences.layout == tv.plurx.app.data.ViewerLayout.Marquee,
+                playbackMethod = tv.plurx.app.ui.playbackMethod(controller.deliveryMode),
+                playbackReasons = plan.reasons,
                 // The arrow is the `close` control, not the BACK key: `Back`
                 // in `Transport` is `Hide`, so the arrow hid the chrome it was
                 // drawn in. `closeSteps` closes what is open, then exits.
@@ -1801,17 +1989,24 @@ private fun PlayerContent(
                     pendingMs = null
                     poke()
                 },
-                onTracks = {
+                onTracks = { origin ->
                     panelOpener = PlayerControlId.Tracks
-                    if (isTelevision(context)) remoteTrackMenu = RemoteTrackMenuKind.All else panel = PlayerPanel.Tracks
+                    val menu = origin.remoteMenu(isTelevision(context))
+                    if (menu != null) remoteTrackMenu = menu else panel = PlayerPanel.Tracks
                 },
                 onSettings = {
                     panelOpener = PlayerControlId.Settings
                     panel = PlayerPanel.Settings
                 },
                 onInfo = {
-                    panelOpener = PlayerControlId.Info
-                    panel = PlayerPanel.Info
+                    when (val opening = infoOpening(statsMode, isTelevision(context), live = false, pages = InfoPage.entries)) {
+                        InfoOpening.PinStrip -> stripPinned = true
+                        is InfoOpening.Open -> {
+                            infoNavigator = PlaybackInfoNavigator(opening.page)
+                            panelOpener = PlayerControlId.Info
+                            panel = PlayerPanel.Info
+                        }
+                    }
                 },
                 onPip = if (canUsePip && activity != null) {
                     {
@@ -1826,6 +2021,30 @@ private fun PlayerContent(
                 } else null,
             )
         }
+
+        DockDimLayer(
+            dimmer,
+            armed = dockDimArmed(
+                tabletop = stage is PlayerStage.Tabletop, playing = isPlaying,
+                waiting = findingNext || progressFault != null, failed = blockingFault != null,
+                panelOpen = panel != null || PlaybackCarry.listen != null || remoteTrackMenu != null || enhancementJob != null || stripPinned,
+                scrubbing = pendingMs != null,
+                skipOffered = activeMarker != null && !(preferences.autoSkip && activeMarker.isAutoSkipEligible),
+                touchExploration = touchExplorationOn(),
+            ),
+            interaction = lastInteraction, stage = stage, title = playerHeading(plan.title, plan.subtitle),
+            positionMs = positionMs, durationMs = plan.durationMs, touchpad = touchpad.on,
+        )
+        if (!isInPip && blockingFault == null && !television) PlayerNightLayer(
+            night = night,
+            coverWindow = coverWindow,
+            playback = NightPlayback(
+                title = plan.title, series = plan.subtitle, artwork = plan.artwork, item = sleepItem,
+                positionMs = positionMs, durationMs = plan.durationMs, isPlaying = isPlaying,
+                onPlayPause = { controller.playPause() }, onSeekBy = controller::seekBy,
+            ),
+            onRememberBedside = vm::setBedsideOnTent,
+        )
 
         when (if (isInPip || blockingFault != null) null else panel) {
             PlayerPanel.Tracks -> TrackMenu(
@@ -1886,29 +2105,60 @@ private fun PlayerContent(
                     poke()
                     focus(panelOpener)
                 },
-            )
-            PlayerPanel.Info -> PlayerInfo(
-                plan = plan,
-                controller = controller,
-                positionMs = positionMs,
-                displayHdrTypes = displayHdrTypes,
-                transportReserve = playbackTransportReserve(
-                    playbackTransportOnScreen(isInPip, controlsVisible, panel, statsMode, blockingFault != null),
-                    transportHeightPx,
-                    LocalDensity.current,
-                ),
-                mode = statsMode,
-                onMode = {
-                    statsMode = it
-                    vm.setPlaybackInfoMode(it.storageValue)
+                extra = {
+                    if (!television) NightSettings(
+                        hinge = night.hinge, item = sleepItem,
+                        behaviour = preferences.closeBehaviour, onBehaviour = vm::setCloseBehaviour,
+                        onTimerChosen = { choice ->
+                            if (bedsideAfterTimer(choice, night.hinge, coverWindow, PlaybackCarry.listen != null)) {
+                                PlaybackCarry.bedside = BedsideReason.Manual
+                                vm.setBedsideOnTent(true)
+                            }
+                        },
+                        onDismiss = { panel = null },
+                    )
                 },
-                onDismiss = {
+            )
+            PlayerPanel.Info -> if (playbackInfo != null) PlaybackInfoHost(
+                info = playbackInfo,
+                navigator = infoNavigator,
+                onClose = {
                     panel = null
                     poke()
                     focus(PlayerControlId.Info)
                 },
-            )
+                surface = infoSurface,
+                stripPinned = stripPinned,
+                onToggleStrip = { stripPinned = !stripPinned },
+                onPin = {
+                    stripPinned = true
+                    storeInfoMode(storedModeAfterPin(true))
+                    panel = null
+                    poke()
+                    focus(PlayerControlId.Info)
+                },
+                onVisit = { page -> storeInfoMode(storedModeAfterVisit(page, statsMode, isTelevision(context))) },
+            ) else Unit
             null -> Unit
+        }
+
+        // The pinned strip stays over the picture; on a phone the open sheet replaces it.
+        if (playbackInfo != null && stripPinned && !isInPip && blockingFault == null &&
+            !(panel == PlayerPanel.Info && infoSurface != InfoSurface.Television)
+        ) {
+            PlaybackStatsStrip(
+                info = playbackInfo,
+                surface = infoSurface,
+                onExpand = {
+                    infoNavigator = PlaybackInfoNavigator(InfoPage.Overview)
+                    panelOpener = PlayerControlId.Info
+                    panel = PlayerPanel.Info
+                },
+                onClose = {
+                    stripPinned = false
+                    if (infoSurface != InfoSurface.Television) storeInfoMode(storedModeAfterPin(false))
+                },
+            )
         }
 
         blockingFault?.let { fault ->
@@ -2002,6 +2252,18 @@ internal fun PGSBitmapOverlay(
 
 @Composable
 internal fun Controls(
+    /** Where the transport sits: over the picture, or docked in regions of its own (PlayerStage.kt, PlayerDock.kt). */
+    stage: PlayerStage = PlayerStage.Overlay,
+    /** The player's own size, which the docked regions divide. */
+    window: DpSize = DpSize.Zero,
+    /** Shown when the companion panel would fit but the viewer hid it. */
+    onShowCompanion: (() -> Unit)? = null,
+    /** Tabletop, for an episode with a next one. */
+    onNextEpisode: (() -> Unit)? = null,
+    /** Tabletop: the switch to the touchpad and the pad's state (PlayerTouchpad.kt). */
+    touchpad: DockTouchpad? = null,
+    /** A foldable's Listen and Bedside (PlayerNight.kt): in the overlay's options and the cover's buttons row. */
+    foldOptions: List<PlayerOption> = emptyList(),
     diagnosticGeneration: Long? = null,
     title: String,
     subtitle: String? = null,
@@ -2016,6 +2278,9 @@ internal fun Controls(
     initialFocus: PlayerControlId = PlayerControlId.PlayPause,
     focusRequestTicket: Int = 0,
     mediaFacts: List<MediaFact> = emptyList(),
+    /** The pending upgrade's stage; its one chip sits with the facts until active or declined. */
+    enhancementStatus: tv.plurx.app.data.EnhancementStatus? = null,
+    onViewJob: ((String) -> Unit)? = null,
     markerAvailable: Boolean = false,
     focus: PlayerControlFocus? = null,
     lastFocusedControl: PlayerControlId = PlayerControlId.PlayPause,
@@ -2029,15 +2294,29 @@ internal fun Controls(
     onSeekForward30: () -> Unit,
     onScrub: (Long) -> Unit,
     onScrubEnd: () -> Unit,
-    onTracks: (() -> Unit)?,
+    onTracks: ((TrackMenuOrigin) -> Unit)?,
     onSettings: (() -> Unit)?,
     onInfo: () -> Unit,
     onPip: (() -> Unit)?,
-    onTransportHeight: (Int) -> Unit = {},
+    /**
+     * Marquee layout: title, quality pills and the playback-method badge sit
+     * top-leading on their own scrim and show and hide with these controls.
+     * Placement only — every value comes from state the player already holds.
+     */
+    marquee: Boolean = false,
+    playbackMethod: tv.plurx.app.ui.PlaybackMethod? = null,
+    playbackReasons: List<String> = emptyList(),
 ) {
+    // Set by the buttons row (see Buttons): a row too narrow for the ±30 s
+    // skips leaves them out, and the remote's order must not keep keys that
+    // nothing on screen answers to, or navigating past ±10 s stops on nothing.
+    var transportCompact by remember { mutableStateOf(false) }
     RemoteOrder(buildList {
         if (durationMs > 0) add("player:Timeline")
-        addAll(listOf("SkipBack30", "SkipBack", "PlayPause", "SkipForward", "SkipForward30").map { "player:$it" })
+        addAll(
+            (if (transportCompact) listOf("SkipBack", "PlayPause", "SkipForward")
+            else listOf("SkipBack30", "SkipBack", "PlayPause", "SkipForward", "SkipForward30")).map { "player:$it" },
+        )
         if (onTracks != null) add("player:Tracks")
     })
     val ownFocus = remember { PlayerControlFocus() }
@@ -2054,7 +2333,9 @@ internal fun Controls(
     // The timeline row is composed only when a duration is known, so pointing
     // `up` at its requester on an unknown-duration stream aimed focus at a
     // node that was never attached.
-    val upFromTransport = if (durationMs > 0L) resolvedFocus.timeline else FocusRequester.Cancel
+    val pad = touchpad?.takeIf { stage is PlayerStage.Tabletop }
+    // The pad's thin timeline takes no focus.
+    val upFromTransport = if (durationMs > 0L && pad?.on != true) resolvedFocus.timeline else FocusRequester.Cancel
 
     @Composable
     fun transportModifier(control: PlayerControlId): Modifier = Modifier
@@ -2062,81 +2343,179 @@ internal fun Controls(
         .focusProperties { up = upFromTransport }
         .onFocusChanged { if (it.isFocused) onControlFocused(control) }
 
+    // The shared Tracks → Settings → Info → PiP transport order, once for
+    // every arrangement.
+    // Keep the shared transport options contiguous in their contract
+    // order; reporting follows them without intercepting D-pad steps.
+    val tracksOption = onTracks?.let { tracks ->
+        PlayerOption(
+            Icons.Filled.ClosedCaption, "Audio and subtitles", "Subtitles",
+            transportModifier(PlayerControlId.Tracks).remoteAction("player:Tracks", "Audio and subtitles") {
+                tracks(TrackMenuOrigin.Companion)
+                RemoteOutcome.Applied
+            },
+            { tracks(TrackMenuOrigin.Local) },
+        )
+    }
+    val nextOption = onNextEpisode?.let { PlayerOption(Icons.Filled.SkipNext, "Next episode", "Next", onClick = it) }
+    val options = buildList {
+        tracksOption?.let(::add)
+        onSettings?.let { add(PlayerOption(Icons.Filled.Tune, "Playback settings", "Settings", transportModifier(PlayerControlId.Settings), it)) }
+        add(PlayerOption(Icons.Filled.Info, "Playback info", "Info", transportModifier(PlayerControlId.Info), onInfo))
+        onPip?.let { add(PlayerOption(Icons.Filled.PictureInPictureAlt, "Picture in picture", "Mini", transportModifier(PlayerControlId.PictureInPicture), it)) }
+    }
+    val dockExtras = buildList {
+        nextOption?.let(::add)
+        onShowCompanion?.let { add(PlayerOption(Icons.Filled.VerticalSplit, "Show panel", "Panel", onClick = it)) }
+    }
+
     @Composable
     fun TransportOptions() {
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (onTracks != null) {
-                TvIconButton(
-                    onClick = onTracks,
-                    modifier = transportModifier(PlayerControlId.Tracks).remoteAction("player:Tracks", "Audio and subtitles") { onTracks(); RemoteOutcome.Applied },
-                ) {
-                    Icon(Icons.Filled.ClosedCaption, contentDescription = "Audio and subtitles", tint = Color.White)
+            (options + dockExtras + foldOptions).forEach { option ->
+                TvIconButton(onClick = option.onClick, modifier = option.modifier) {
+                    Icon(option.icon, contentDescription = option.description, tint = Color.White)
                 }
             }
-            if (onSettings != null) {
-                TvIconButton(
-                    onClick = onSettings,
-                    modifier = transportModifier(PlayerControlId.Settings),
-                ) {
-                    Icon(Icons.Filled.Tune, contentDescription = "Playback settings", tint = Color.White)
-                }
-            }
-            TvIconButton(
-                onClick = onInfo,
-                modifier = transportModifier(PlayerControlId.Info),
-            ) {
-                Icon(Icons.Filled.Info, contentDescription = "Playback info", tint = Color.White)
-            }
-            if (onPip != null) {
-                TvIconButton(
-                    onClick = onPip,
-                    modifier = transportModifier(PlayerControlId.PictureInPicture),
-                ) {
-                    Icon(Icons.Filled.PictureInPictureAlt, contentDescription = "Picture in picture", tint = Color.White)
-                }
-            }
-            // Preserve the shared Tracks → Settings → Info → PiP transport order.
-            // Keep the shared transport options contiguous in their contract
-            // order; reporting follows them without intercepting D-pad steps.
             tv.plurx.app.diagnostics.DiagnosticReportButton(category="playback",positiveTitle=title,generation=diagnosticGeneration)
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
-        Row(
-            Modifier.align(Alignment.TopStart).fillMaxWidth().padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TvIconButton(
-                onClick = onClose,
-                modifier = Modifier.focusProperties {
-                    canFocus = formFactor != FormFactor.Television
+    @Composable
+    fun Timeline(touchHeight: Dp, modifier: Modifier = Modifier) {
+        if (durationMs > 0L) {
+            TimelineRow(
+                positionMs = positionMs,
+                durationMs = durationMs,
+                pendingMs = pendingMs,
+                focusRequester = resolvedFocus.timeline,
+                upRequester = if (markerAvailable) resolvedFocus.marker else FocusRequester.Cancel,
+                downRequester = resolvedFocus.requester(
+                    lastFocusedControl.takeIf { it.isTransport } ?: PlayerControlId.PlayPause,
+                ),
+                onFocusChanged = { focused ->
+                    onTimelineFocused(focused)
+                    if (focused) onControlFocused(PlayerControlId.Timeline)
                 },
-            ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close", tint = Color.White)
-            }
+                onTouchPreview = onScrub,
+                onTouchCommit = onScrubEnd,
+                touchHeight = touchHeight,
+                modifier = modifier.remoteAction("player:Timeline", "Playback timeline") { RemoteOutcome.Unsupported },
+            )
         }
+    }
 
+    @Composable
+    fun Buttons(scale: Float = 1f, filled: Boolean = false, compact: Boolean = false) {
+        SideEffect { transportCompact = compact }
+        TransportButtons(
+            scale = scale,
+            filled = filled,
+            compact = compact,
+            isPlaying = isPlaying,
+            timelineAbove = durationMs > 0L,
+            focus = resolvedFocus,
+            onFocused = onControlFocused,
+            onPlayPause = onPlayPause,
+            onSeekBack30 = onSeekBack30,
+            onSeekBack = onSeekBack,
+            onSeekForward = onSeekForward,
+            onSeekForward30 = onSeekForward30,
+        )
+    }
+
+    val context = playerContextLine(releaseDate, runtimeLabel)
+    val notice: @Composable () -> Unit = {
+        enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, ringOnly = true, onViewJob = onViewJob) }
+    }
+    if (stage.docked) {
+        val report = PlayerOption(
+            Icons.Filled.Flag, "Report a problem", "Report", Modifier.testTag("diagnostics-open"),
+        ) { tv.plurx.app.diagnostics.openDiagnosticReport("playback", title, diagnosticGeneration) }
+        val switchInRow = pad != null && !pad.on && touchpadSwitchInRow(window.width - 48.dp, options.size + dockExtras.size + 1)
+        DockedTransport(
+            stage = stage,
+            window = window,
+            onClose = onClose,
+            // A cover screen has room for the options beside the title only.
+            options = when {
+                stage is PlayerStage.Cover -> options
+                pad?.on == true -> listOfNotNull(tracksOption, nextOption, touchpadSwitch(pad))
+                switchInRow -> options + dockExtras + report + touchpadSwitch(pad!!)
+                else -> options + dockExtras + report
+            },
+            title = playerHeading(title, subtitle),
+            heading = { modifier, wide ->
+                DockHeading(
+                    title = playerHeading(title, subtitle),
+                    context = context,
+                    // The panel beside or under the dock already tells the story.
+                    overview = overview.takeUnless { stage.hasCompanion },
+                    wide = wide,
+                    onClose = onClose,
+                    modifier = modifier,
+                    hasFacts = mediaFacts.isNotEmpty() || enhancementStatus != null || marquee && playbackMethod != null,
+                    action = pad?.takeIf { !it.on && !switchInRow }?.let(::touchpadSwitch),
+                ) {
+                    mediaFacts.forEach { if (marquee) tv.plurx.app.ui.QualityPill(it, VideoChrome.text) else MediaFactChip(it, ground = VideoChrome.background) }
+                    if (marquee) playbackMethod?.let { tv.plurx.app.ui.PlaybackMethodBadge(it, playbackReasons, VideoChrome) }
+                    enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
+                }
+            },
+            timeline = { Timeline(it) },
+            buttons = { scale -> if (stage is PlayerStage.Cover) ButtonsBetween(foldOptions) { compact -> Buttons(scale, filled = true, compact = compact) } else Buttons(scale, filled = true) },
+            notice = notice,
+            pad = pad?.takeIf { it.on }?.let { touch ->
+                { modifier ->
+                    TouchPad(
+                        positionMs, durationMs, pendingMs, isPlaying, onScrub, onScrubEnd, touch.onScrubCancel,
+                        onPlayPause, onSeekBack, onSeekForward, touch.brightness,
+                        transportModifier(PlayerControlId.PlayPause), modifier,
+                    )
+                }
+            },
+            thinTimeline = { ThinTimeline(positionMs, durationMs, pendingMs, it) },
+            preview = pendingMs?.takeIf { stage is PlayerStage.Tabletop }?.let { target ->
+                { modifier -> ScrubPreviewCard(target, positionMs, pad?.chapterAt?.invoke(target), modifier) }
+            },
+        )
+        return
+    }
+    if (shortWindow(window.width, window.height, formFactor == FormFactor.Television) && window != DpSize.Zero) {
+        // Too short for the ordinary transport and no strip to dock in: the
+        // short one over the picture, on solid ground.
+        Box(Modifier.fillMaxSize()) {
+            ShortTransport(
+                title = playerHeading(title, subtitle),
+                onClose = onClose,
+                options = options,
+                timeline = { Timeline(it) },
+                buttons = { scale -> ButtonsBetween(foldOptions) { compact -> Buttons(scale, filled = true, compact = compact) } },
+                notice = notice,
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(VideoChrome.background),
+            )
+        }
+        return
+    }
+
+    @Composable
+    fun OverlayTransport(modifier: Modifier) {
         Column(
-            Modifier
-                .align(Alignment.BottomCenter)
+            modifier
                 .fillMaxWidth()
-                // Reported so the playback info panel can reserve exactly this
-                // block's height instead of guessing at it.
-                .onSizeChanged { onTransportHeight(it.height) }
                 .background(
                     Brush.verticalGradient(
                         listOf(Color.Transparent, Color.Black.copy(alpha = 0.9f)),
                     ),
                 )
                 .padding(horizontal = if (formFactor == FormFactor.Compact) 12.dp else 28.dp)
-                .padding(top = 72.dp, bottom = 22.dp),
+                .padding(top = if (marquee && formFactor != FormFactor.Television) 24.dp else 72.dp, bottom = 22.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
+            if (!marquee) Text(
                 playerHeading(title, subtitle),
                 color = Color.White,
                 style = MaterialTheme.typography.headlineSmall,
@@ -2144,18 +2523,23 @@ internal fun Controls(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (mediaFacts.isNotEmpty()) {
+            // Under Marquee the facts move up beside the title; the pending
+            // enhancement chip (an action) stays here with the controls.
+            if (marquee && enhancementStatus != null) {
+                tv.plurx.app.ui.components.EnhancementPendingChip(enhancementStatus, onViewJob = onViewJob)
+            } else if (!marquee && (mediaFacts.isNotEmpty() || enhancementStatus != null)) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    mediaFacts.forEach { fact -> MediaFactChip(fact) }
+                    mediaFacts.forEach { fact -> MediaFactChip(fact, ground = VideoChrome.background) }
+                    enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
                 }
             }
 
-            playerContextLine(releaseDate, runtimeLabel)?.let { context ->
+            context?.let {
                 Text(
-                    context,
+                    it,
                     color = Color.White.copy(alpha = 0.74f),
                     style = MaterialTheme.typography.bodyMedium,
                     maxLines = 1,
@@ -2163,79 +2547,73 @@ internal fun Controls(
             }
 
             overview?.trim()?.takeIf { it.isNotEmpty() }?.let { summary ->
-                Text(
+                // Gives up its lines before the controls give up any height.
+                FittedText(
                     summary,
                     color = Color.White.copy(alpha = 0.88f),
                     style = MaterialTheme.typography.bodyMedium,
                     maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 980.dp),
+                    modifier = Modifier.weight(1f, fill = false).widthIn(max = 980.dp),
                 )
             }
 
-            if (durationMs > 0L) {
-                TimelineRow(
-                    positionMs = positionMs,
-                    durationMs = durationMs,
-                    pendingMs = pendingMs,
-                    focusRequester = resolvedFocus.timeline,
-                    upRequester = if (markerAvailable) resolvedFocus.marker else FocusRequester.Cancel,
-                    downRequester = resolvedFocus.requester(
-                        lastFocusedControl.takeIf { it.isTransport } ?: PlayerControlId.PlayPause,
-                    ),
-                    onFocusChanged = { focused ->
-                        onTimelineFocused(focused)
-                        if (focused) onControlFocused(PlayerControlId.Timeline)
-                    },
-                    onTouchPreview = onScrub,
-                    onTouchCommit = onScrubEnd,
-                    modifier = Modifier.padding(top = 4.dp).remoteAction("player:Timeline", "Playback timeline") { RemoteOutcome.Unsupported },
-                )
-            }
+            Timeline(24.dp, Modifier.padding(top = 4.dp))
 
             BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 4.dp)) {
-                val splitTransport = formFactor == FormFactor.Compact && maxWidth < 700.dp
-                if (!splitTransport) {
+                if (formFactor != FormFactor.Compact || maxWidth >= 700.dp) {
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        TransportButtons(
-                            isPlaying = isPlaying,
-                            timelineAbove = durationMs > 0L,
-                            focus = resolvedFocus,
-                            onFocused = onControlFocused,
-                            onPlayPause = onPlayPause,
-                            onSeekBack30 = onSeekBack30,
-                            onSeekBack = onSeekBack,
-                            onSeekForward = onSeekForward,
-                            onSeekForward30 = onSeekForward30,
-                        )
+                        Buttons()
                         Spacer(Modifier.weight(1f))
                         TransportOptions()
                     }
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                            TransportButtons(
-                                isPlaying = isPlaying,
-                                timelineAbove = durationMs > 0L,
-                                focus = resolvedFocus,
-                                onFocused = onControlFocused,
-                                onPlayPause = onPlayPause,
-                                onSeekBack30 = onSeekBack30,
-                                onSeekBack = onSeekBack,
-                                onSeekForward = onSeekForward,
-                                onSeekForward30 = onSeekForward30,
-                            )
-                        }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                            TransportOptions()
-                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) { Buttons() }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) { TransportOptions() }
                     }
                 }
             }
+        }
+    }
+
+    if (marquee) {
+        // One column, so the transport starts where the heading ends whatever
+        // height its pills take.
+        Column(Modifier.fillMaxSize()) {
+            MarqueePlayerHeading(
+                title = title,
+                subtitle = subtitle,
+                mediaFacts = mediaFacts,
+                method = playbackMethod,
+                reasons = playbackReasons,
+                television = formFactor == FormFactor.Television,
+                compact = formFactor == FormFactor.Compact,
+                onClose = onClose,
+            )
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
+                OverlayTransport(Modifier)
+            }
+        }
+    } else {
+        Box(Modifier.fillMaxSize()) {
+            Row(
+                Modifier.align(Alignment.TopStart).fillMaxWidth().padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TvIconButton(
+                    onClick = onClose,
+                    modifier = Modifier.focusProperties {
+                        canFocus = formFactor != FormFactor.Television
+                    },
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close", tint = Color.White)
+                }
+            }
+            OverlayTransport(Modifier.align(Alignment.BottomCenter))
         }
     }
 }
@@ -2251,8 +2629,8 @@ internal fun playerContextLine(releaseDate: String?, runtimeLabel: String?): Str
     ).takeIf { it.isNotEmpty() }?.joinToString("   ·   ")
 
 @Composable
-private fun SeekArrows(count: Int, backward: Boolean, label: String) {
-    Canvas(Modifier.size(34.dp).semantics { contentDescription = label }) {
+private fun SeekArrows(count: Int, backward: Boolean, label: String, extent: Dp = 34.dp) {
+    Canvas(Modifier.size(extent).semantics { contentDescription = label }) {
         val scale = size.width / 32f
         val top = (size.height - 24f * scale) / 2f
         fun x(value: Float): Float = (if (backward) 32f - value else value) * scale
@@ -2271,6 +2649,16 @@ private fun SeekArrows(count: Int, backward: Boolean, label: String) {
 
 @Composable
 private fun TransportButtons(
+    /** 1 everywhere but a roomy dock; see PlayerStage.transportScale. */
+    scale: Float = 1f,
+    /** In a dock the play button is the screen's one primary action and carries the accent. */
+    filled: Boolean = false,
+    /**
+     * Too narrow for all five ([transportCompact]): the ±30 s skips are left
+     * out and their focus requesters move onto the ±10 s ones, so focus sent
+     * to a ±30 s skip (restored, or from the timeline) lands beside it.
+     */
+    compact: Boolean = false,
     isPlaying: Boolean,
     timelineAbove: Boolean,
     focus: PlayerControlFocus,
@@ -2282,7 +2670,7 @@ private fun TransportButtons(
     onSeekForward30: () -> Unit,
 ) {
     @Composable
-    fun modifier(control: PlayerControlId, size: Dp): Modifier = Modifier
+    fun modifier(control: PlayerControlId, size: Dp, standsIn: PlayerControlId? = null): Modifier = Modifier
         .remoteAction("player:${control.name}", when (control) { PlayerControlId.SkipBack30 -> "Back 30 seconds"; PlayerControlId.SkipBack -> "Back 10 seconds"; PlayerControlId.PlayPause -> if (isPlaying) "Pause" else "Play"; PlayerControlId.SkipForward -> "Forward 10 seconds"; PlayerControlId.SkipForward30 -> "Forward 30 seconds"; else -> "Playback control" }) {
             when (control) {
                 PlayerControlId.SkipBack30 -> onSeekBack30()
@@ -2296,50 +2684,58 @@ private fun TransportButtons(
         }
         .size(size)
         .focusRequester(focus.requester(control))
+        .then(standsIn?.let { Modifier.focusRequester(focus.requester(it)) } ?: Modifier)
         .focusProperties { up = if (timelineAbove) focus.timeline else FocusRequester.Cancel }
         .onFocusChanged { if (it.isFocused) onFocused(control) }
 
+    val skip = transportSkipSize(scale)
+    val arrows = 34.dp * (skip / 48.dp)
     Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp * scale),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TvIconButton(onClick = onSeekBack30, modifier = modifier(PlayerControlId.SkipBack30, 48.dp)) {
+        if (!compact) TvIconButton(onClick = onSeekBack30, modifier = modifier(PlayerControlId.SkipBack30, skip)) {
             SeekArrows(
                 count = 3,
                 backward = true,
                 label = "Back 30 seconds",
+                extent = arrows,
             )
         }
-        TvIconButton(onClick = onSeekBack, modifier = modifier(PlayerControlId.SkipBack, 48.dp)) {
+        TvIconButton(onClick = onSeekBack, modifier = modifier(PlayerControlId.SkipBack, skip, PlayerControlId.SkipBack30.takeIf { compact })) {
             SeekArrows(
                 count = 2,
                 backward = true,
                 label = "Back 10 seconds",
+                extent = arrows,
             )
         }
         TvIconButton(
             onClick = onPlayPause,
-            modifier = modifier(PlayerControlId.PlayPause, 56.dp),
+            modifier = modifier(PlayerControlId.PlayPause, 56.dp * scale)
+                .then(if (filled) Modifier.background(MaterialTheme.colorScheme.primary, CircleShape) else Modifier),
         ) {
             Icon(
                 if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                 contentDescription = if (isPlaying) "Pause" else "Play",
-                tint = Color.White,
-                modifier = Modifier.size(42.dp),
+                tint = if (filled) MaterialTheme.colorScheme.onPrimary else Color.White,
+                modifier = Modifier.size((if (filled) 32.dp else 42.dp) * scale),
             )
         }
-        TvIconButton(onClick = onSeekForward, modifier = modifier(PlayerControlId.SkipForward, 48.dp)) {
+        TvIconButton(onClick = onSeekForward, modifier = modifier(PlayerControlId.SkipForward, skip, PlayerControlId.SkipForward30.takeIf { compact })) {
             SeekArrows(
                 count = 2,
                 backward = false,
                 label = "Forward 10 seconds",
+                extent = arrows,
             )
         }
-        TvIconButton(onClick = onSeekForward30, modifier = modifier(PlayerControlId.SkipForward30, 48.dp)) {
+        if (!compact) TvIconButton(onClick = onSeekForward30, modifier = modifier(PlayerControlId.SkipForward30, skip)) {
             SeekArrows(
                 count = 3,
                 backward = false,
                 label = "Forward 30 seconds",
+                extent = arrows,
             )
         }
     }
@@ -2359,6 +2755,8 @@ private fun PlayerSettings(
     retainOutput: Boolean,
     onRetainOutput: (Boolean, () -> Unit) -> Unit,
     onDismiss: () -> Unit,
+    /** The sleep timer and, on a foldable, Listen and the close preference. */
+    extra: @Composable ColumnScope.() -> Unit = {},
 ) {
     val preferences by vm.preferences.collectAsStateWithLifecycle()
     var retain by remember(retainOutput) { mutableStateOf(retainOutput) }
@@ -2419,6 +2817,7 @@ private fun PlayerSettings(
         if (retainFailed) {
             Text("Could not update this playback. Playback continues.", color = Muted, style = MaterialTheme.typography.labelMedium)
         }
+        extra()
     }
 }
 
@@ -2427,37 +2826,49 @@ internal fun playerSettingsFocusIndex(
     qualityOptions: List<QualityOption>,
 ): Int = qualityOptions.indexOfFirst { it.quality == storedQuality }.coerceAtLeast(0)
 
+/**
+ * The library player's readings, as the playback-info model takes them. The
+ * session kind comes from what is attached: direct play, a copy (remux), or a
+ * transcode, which is a cached transcode when the session's first status
+ * answer shows a finished, admitted VOD encode ([librarySessionKind]). The sent stream is the session's own description,
+ * checked against the session being played, and never filled from the player.
+ */
 @Composable
-private fun PlayerInfo(
+private fun playerPlaybackInfo(
     plan: Plan,
     controller: Controller,
     positionMs: Long,
     displayHdrTypes: Set<Int>,
-    transportReserve: Dp,
-    mode: PlaybackStatsMode,
-    onMode: (PlaybackStatsMode) -> Unit,
-    onDismiss: () -> Unit,
-) {
+    phase: InfoPhase,
+    startingElapsedMs: Long?,
+    waitingFor: String?,
+    progressiveSent: SentStream? = null,
+    progressiveAnswered: Boolean = false,
+): PlaybackInfo {
     val player = controller.player
-    // The ledger's SURFACE section.
+    // Diagnostics' Surface group.
     val surface by controller.surface.collectAsStateWithLifecycle()
     val surfaceFault = surface.fault
     // `surfaceRevision` is Compose state and moves on every ring change, which
     // the collected surface does not: a fault cleared underneath the one being
-    // drawn changes the history and nothing else, and Playback debug has to
-    // show that.
+    // drawn changes the history and nothing else.
     val surfaceRevision = controller.surfaceRevision
     val surfaceHistory = remember(surfaceRevision) { controller.surfaceHistory }
-    val selectedAudio = player.audioFormat?.let(::audioLabel)
-        ?: plan.audio.firstOrNull { it.index == controller.selectedAudio }?.let(::serverAudioLabel)
-        ?: plan.audio.firstOrNull { it.default }?.let(::serverAudioLabel)
-    val selectedSubtitle = controller.progressiveCaptions.selected?.let {
+    val selectedAudio = player.audioFormat?.let { format ->
+        val playing = audioLabel(format)
+        controller.confirmedSplitAudio?.let { "$playing · a$it" } ?: playing
+    }
+    // The track playing, on a split session the confirmed one: a requested
+    // switch is not what the server's description is compared against yet.
+    val playingAudio = playingAudioIndex(controller.confirmedSplitAudio, controller.selectedAudio)
+    val selectedServerAudio = plan.audio.firstOrNull { it.index == playingAudio }
+        ?: plan.audio.firstOrNull { it.default }
+    val captions = controller.progressiveCaptions.selected
+    val burntSubtitle = plan.subtitles.firstOrNull { it.index == controller.selectedSubtitle }
+        ?.takeIf { controller.deliveryMode == "transcode" && !it.text }
+    val selectedSubtitle = captions?.let {
         "${if (it.task == "transcribe") "Generated captions" else "English translation"} (${it.spokenLanguage}) · ${controller.progressiveCaptions.status}"
-    } ?: selectedSubtitleLabel(
-        player,
-        plan.subtitles,
-        controller.selectedSubtitle,
-    ).let { label ->
+    } ?: selectedSubtitleLabel(player, plan.subtitles, controller.selectedSubtitle).let { label ->
         controller.pgsOverlayStatus.label?.let { "$label · $it" } ?: label
     }
     val videoFormat = player.videoFormat
@@ -2474,178 +2885,153 @@ private fun PlayerInfo(
         rendered,
         controller.selectedVideoCodecMime,
     )
-    val source = plan.source
-    val clientLoadedSeconds = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0) / 1_000.0
-    val method = playbackDeliverySummary(
-        mode = controller.deliveryMode,
-        encoder = controller.encoder,
-        measuredHeight = player.videoSize.takeIf {
-            it.width > 0 && it.height > 0 && it.unappliedRotationDegrees == 0
-        }?.height,
-        plannedHeight = controller.sessionStatus?.target_height,
-    )
-    PlaybackInfoOverlay(
-        details = PlaybackInfoDetails(
-            title = plan.title,
-            fileId = plan.fileId,
-            delivery = method,
-            position = "${formatTime(positionMs)} / ${formatTime(plan.durationMs)}",
-            clientLoadedSeconds = clientLoadedSeconds,
-            presentationAgeMs = controller.presentationProgressAgeMs,
-            statusAgeMs = controller.sessionStatusAgeMs,
-            videoHealth = videoHealthSummary(player),
-            frames = videoFramesSummary(player),
-            sourceFile = source?.filename,
-            sourceVideo = sourceVideoCodecSummary(source),
-            sourceResolution = if (source?.width != null && source.height != null) {
-                "${source.width}×${source.height}"
-            } else null,
-            sourceBitrate = source?.bitrate?.takeIf { it > 0 }?.let(::formatBitrate),
-            container = source?.container?.uppercase(),
-            sourceAudio = sourceAudioSummary(source),
-            playingVideo = videoFormatSummary(videoFormat),
-            streamFrame = player.videoSize.takeIf { it.width > 0 && it.height > 0 && it.unappliedRotationDegrees == 0 }
-                ?.let { "${it.width}×${it.height}" },
-            streamPixelAspect = player.videoSize.takeIf { it.width > 0 && it.height > 0 && it.unappliedRotationDegrees == 0 }
-                ?.pixelWidthHeightRatio?.takeIf { it.isFinite() && it > 0f }
-                ?.let { if (it == 1f) "1:1" else String.format(Locale.US, "≈%.4f:1", it) },
-            playingAudio = selectedAudio,
-            dynamicRange = dynamicRangeSummary(
-                source = sourceDynamicRange(plan.source),
-                delivered = controller.deliveredRange,
-                rendered = rendered,
-                reasons = plan.reasons,
-                effectiveProcessing = controller.effectiveProcessing,
-                activeGeneration = controller.effectiveProcessingGeneration,
-            ),
-            enhancementSummary = enhancementSummary(shownEnhancement),
-            enhancement = enhancementLines(shownEnhancement),
-            dvRows = tv.plurx.app.ui.components.dvInfoRows(
-                controller.enhancement,
-                controller.effectiveProcessing,
-                controller.effectiveProcessingGeneration,
-                controller.deliveredRange,
-            ),
-            subtitles = selectedSubtitle,
-            decoder = videoFormat?.codecs ?: videoFormat?.sampleMimeType,
-            stalls = "${controller.playbackStallCount} (${controller.playbackStallCount} supply · 0 decode)",
-            observedRate = controller.observedBitsPerSecond?.let(::formatBitrate),
-            streamRate = videoFormat?.bitrate?.takeIf { it != Format.NO_VALUE && it > 0 }
-                ?.toLong()?.let(::formatBitrate),
-            startedIn = controller.lastTimeToFirstFrameMs?.let {
-                String.format(Locale.US, "%.1f s", it / 1_000.0)
-            },
-            encoder = controller.encoder,
-            audioSync = controller.audioOffsetMs.takeIf { it != 0L }?.let(::offsetLabel),
-            build = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-            transport = if (controller.currentSessionId != null) {
-                "Segmented HLS · Android Media3"
-            } else {
-                "Continuous file · range requests · Android Media3"
-            },
-            sessionId = controller.currentSessionId,
-            sessionStatus = controller.sessionStatus,
-            playerState = playerStateLabel(player),
-            control = controller.currentSessionId?.let { "Client reporting active" },
-            surfaceKind = surfaceKindLabel(surface),
-            surfaceClass = surfaceFault?.cls?.wire,
-            surfaceSource = surfaceFault?.source,
-            surfaceIds = surfaceFault?.let { fault ->
-                "${fault.attached} / ${fault.intent?.toString() ?: "—"}"
-            },
-            surfaceHistory = surfaceHistoryLine(surfaceHistory),
-            preparedSwitch = controller.preparedSwitchReading,
-        ),
+    val file = plan.source
+    val sessionId = controller.currentSessionId
+    val kind = librarySessionKind(controller.deliveryMode, sessionId, controller.currentSessionIsVod, controller.serverStatus)
+    // Direct play describes its response on the decision; an HLS session on its
+    // status, for the rendition presenting when the player knows it; a
+    // progressive remux on /stream/{id}/status, keyed to its own stream id.
+    val sentStream = when {
+        kind == SessionKind.DirectPlay ->
+            SentStream.fromJson(plan.decisionSentStream)?.forSession("direct_file", plan.fileId.toString())
+        sessionId != null ->
+            SentStream.fromJson(controller.sessionStatus?.sent_stream)?.forSession("hls", sessionId, controller.presentingRenditionId)
+        // Discarded unless it describes the remux open now (design §2.7, late).
+        else -> progressiveSent?.forSession("progressive", controller.progressiveStreamId)
+    }
+    val sentStreamGap = when {
+        sentStream != null -> null
+        kind == SessionKind.DirectStream && sessionId == null && controller.progressiveStreamId == null ->
+            "This player has no stream id for the progressive copy, so what it sends is not described."
+        else -> null
+    }
+    val sourceStreams = file?.audio_streams.orEmpty()
+    val sourceTrack = selectedServerAudio?.let { selected -> sourceStreams.firstOrNull { it.index == selected.index } }
+        ?: sourceStreams.firstOrNull { it.default } ?: sourceStreams.firstOrNull()
+    val details = PlaybackInfoDetails(
+        kind = kind,
+        title = plan.title,
+        phase = phase,
+        startingElapsedMs = startingElapsedMs,
+        waitingFor = waitingFor,
+        fileId = plan.fileId,
         reasons = plan.reasons,
-        mode = mode,
-        onMode = onMode,
-        onDismiss = onDismiss,
-        transportReserve = transportReserve,
+        position = "${formatTime(positionMs)} / ${formatTime(plan.durationMs)}",
+        clientLoadedSeconds = ((player.bufferedPosition - player.currentPosition).coerceAtLeast(0) / 1_000.0)
+            .takeIf { phase != InfoPhase.Starting || player.bufferedPosition > 0 },
+        presentationAgeMs = controller.presentationProgressAgeMs,
+        frames = videoFramesSummary(player),
+        sourceFile = file?.filename,
+        source = file?.let {
+            SourcePicture(
+                width = it.width,
+                height = it.height,
+                codec = it.video_codec,
+                profile = it.video_profile?.takeIf(String::isNotBlank),
+                bitDepth = it.bit_depth?.takeIf { depth -> depth > 0 },
+                range = sourceDynamicRange(it) ?: it.hdr?.takeIf { hdr -> hdr.equals("sdr", ignoreCase = true) }?.let { "sdr" },
+                hdr10plus = it.hdr_format.equals("HDR10+", ignoreCase = true),
+                dolbyVisionProfile = it.dv_profile,
+                bitrateBps = it.bitrate?.takeIf { rate -> rate > 0 },
+                container = it.container,
+                frameRate = plan.sourceFrameRate,
+            )
+        },
+        sourceAudio = sourceTrack?.let {
+            SourceAudioTrack(index = it.index, codec = it.codec, channels = it.channels, language = it.language, title = it.title)
+        },
+        sourceAudioTracks = sourceStreams.size,
+        playerSize = pictureReadings(player.videoSize).playerSize,
+        renderedRange = rendered,
+        deliveredHdr10Plus = controller.deliveredHdr10Plus,
+        streamPixelAspect = pictureReadings(player.videoSize).streamPixelAspect,
+        // What the player decodes, once it has reported a format. Not the
+        // plan's track label: that names the source track, and before the
+        // first audio format it would stand in for what is delivered.
+        playerAudio = selectedAudio,
+        deviceAudio = controller.currentDeviceAudio,
+        deliveredAudio = controller.deliveredAudio,
+        subtitles = selectedSubtitle,
+        subtitlesShownBy = when {
+            selectedSubtitle == "Off" -> null
+            burntSubtitle != null -> "Burned in by the server"
+            else -> "Drawn by this device"
+        },
+        toneMapNote = toneMapPeakSummary(controller.sessionStatus),
+        enhancementSummary = enhancementSummary(shownEnhancement),
+        enhancement = enhancementLines(shownEnhancement),
+        dvRows = tv.plurx.app.ui.components.dvInfoRows(
+            controller.enhancement,
+            controller.effectiveProcessing,
+            controller.effectiveProcessingGeneration,
+            controller.deliveredRange,
+        ),
+        hdr10plusRow = tv.plurx.app.ui.components.hdr10plusInfoRow(controller.hdr10plus),
+        decoder = videoFormat?.codecs ?: videoFormat?.sampleMimeType,
+        stalls = controller.playbackStallCount,
+        observedRate = controller.observedBitsPerSecond?.let(::formatBitrate),
+        streamRate = videoFormat?.bitrate?.takeIf { it != Format.NO_VALUE && it > 0 }?.toLong()?.let(::formatBitrate),
+        startedIn = controller.lastTimeToFirstFrameMs?.let { String.format(Locale.US, "%.1f s", it / 1_000.0) },
+        encoder = controller.sessionStatus?.encoder ?: controller.encoder,
+        audioSync = controller.audioOffsetMs.takeIf { it != 0L }?.let(::offsetLabel),
+        build = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+        transport = if (sessionId != null) "Segmented HLS · Android Media3" else "Continuous file · range requests · Android Media3",
+        sessionId = sessionId,
+        sentStream = sentStream,
+        sentStreamGap = sentStreamGap,
+        sentStreamAnswered = sentStreamAnswered(
+            kind, sessionId, controller.sessionStatus?.id,
+            failedSessionId = controller.serverStatus.sessionId.takeIf { controller.serverStatus.failed },
+            progressiveAnswered = progressiveAnswered,
+        ),
+        control = sessionId?.let { "Client reporting active" },
+        surfaceKind = surfaceKindLabel(surface),
+        surfaceClass = surfaceFault?.cls?.wire,
+        surfaceSource = surfaceFault?.source,
+        surfaceIds = surfaceFault?.let { fault -> "${fault.attached} / ${fault.intent?.toString() ?: "—"}" },
+        surfaceHistory = surfaceHistoryLine(surfaceHistory),
+        preparedSwitch = controller.preparedSwitchReading,
     )
+    // The server status sample, its age and a failed last request (design §2.7).
+    return buildPlaybackInfo(details.withServerStatus(controller.serverStatus))
 }
 
 /**
- * Whether the bottom transport block ([Controls]) is composed right now. This
- * is the one predicate both the composition and the playback-info reserve read,
- * so they cannot disagree: opening the info panel in any mode but Mini removes
- * the transport while `controlsVisible` stays true, and a reserve keyed on
- * `controlsVisible` alone kept subtracting the transport's last measured
- * height (~300 dp of a 540 dp-tall Android TV frame) from a panel that had the
- * whole screen to itself — which squashed the info body down to its header.
+ * Whether the bottom transport block ([Controls]) is composed right now. Any
+ * open panel replaces it, playback info included; the pinned stats strip does
+ * not.
  */
 internal fun playbackTransportOnScreen(
     isInPip: Boolean,
     controlsVisible: Boolean,
     panel: PlayerPanel?,
-    statsMode: PlaybackStatsMode,
     faulted: Boolean,
-): Boolean {
-    val miniInfo = panel == PlayerPanel.Info && statsMode == PlaybackStatsMode.Mini
-    return !isInPip && controlsVisible && (panel == null || miniInfo) && !faulted
-}
+): Boolean = !isInPip && controlsVisible && panel == null && !faulted
 
-/**
- * How much of the bottom of the screen the transport block is occupying right
- * now. Zero when the transport is not composed — the common case, since every
- * info mode but Mini hides it — the measured height once it has been laid out,
- * and only a floor in the window between the two.
- */
-internal fun playbackTransportReserve(transportOnScreen: Boolean, measuredPx: Int, density: Density): Dp = when {
-    !transportOnScreen -> 0.dp
-    measuredPx > 0 -> with(density) { measuredPx.toDp() }
-    else -> PlaybackTransportReserveFallback
-}
-
-internal data class PlaybackInfoDetails(
-    val preparedSwitch: PreparedSwitchReading = PreparedSwitchReading.unmeasured,
-    val title: String,
-    val fileId: Long,
-    val delivery: String,
-    val position: String,
-    val clientLoadedSeconds: Double,
-    val presentationAgeMs: Long? = null,
-    val statusAgeMs: Long? = null,
-    val videoHealth: String? = null,
-    val frames: String? = null,
-    val sourceFile: String? = null,
-    val sourceVideo: String? = null,
-    val sourceResolution: String? = null,
-    val sourceBitrate: String? = null,
-    val container: String? = null,
-    val sourceAudio: String? = null,
-    val playingVideo: String? = null,
-    val decodeResolution: String? = null,
+internal data class PictureReadings(
+    /** The picture the stream carries: the decoder's cropped output, in coded pixels. */
     val streamFrame: String? = null,
     val streamPixelAspect: String? = null,
-    val playingAudio: String? = null,
-    val dynamicRange: String? = null,
-    /** Active enhancement badges ("FEL · RPU"), or "None active"; null hides the row. */
-    val enhancementSummary: String? = null,
-    /** Server-computed Dolby Vision enhancement, one sentence per line. */
-    val enhancement: List<String>? = null,
-    /** Server-written Dolby Vision metadata and display target rows; null value hides each. */
-    val dvRows: tv.plurx.app.ui.components.DvInfoRows = tv.plurx.app.ui.components.DvInfoRows(),
-    val subtitles: String = "Off",
-    val decoder: String? = null,
-    val stalls: String? = null,
-    val observedRate: String? = null,
-    val streamRate: String? = null,
-    val startedIn: String? = null,
-    val encoder: String? = null,
-    val audioSync: String? = null,
-    val build: String = "development",
-    val transport: String = "Android Media3",
-    val sessionId: String? = null,
-    val sessionStatus: PlaybackSessionStatus? = null,
-    val playerState: String = "Unknown",
-    val control: String? = null,
-    /** SURFACE: what is drawn over the picture, and why (contract §5). */
-    val surfaceKind: String = "None",
-    val surfaceClass: String? = null,
-    val surfaceSource: String? = null,
-    val surfaceIds: String? = null,
-    val surfaceHistory: String? = null,
+    /** The size the player presents that picture at, pixel aspect applied. */
+    val playerSize: String? = null,
 )
+
+/**
+ * What an attached player's video size says, kept as separate facts.
+ *
+ * Neither is read from `player.videoFormat`: on HLS, Media3 replaces that
+ * format's width and height with the master playlist's `RESOLUTION`, which is
+ * an advertisement rather than a measurement.
+ */
+internal fun pictureReadings(size: VideoSize): PictureReadings {
+    if (size.width <= 0 || size.height <= 0 || size.unappliedRotationDegrees != 0) return PictureReadings()
+    val ratio = size.pixelWidthHeightRatio.takeIf { it.isFinite() && it > 0f }
+    return PictureReadings(
+        streamFrame = "${size.width}×${size.height}",
+        streamPixelAspect = ratio?.let { if (it == 1f) "1:1" else String.format(Locale.US, "≈%.4f:1", it) },
+        playerSize = ratio?.let { "${(size.width * it).roundToInt()}×${size.height}" },
+    )
+}
 
 internal data class PlaybackWaitPresentation(
     val title: String,
@@ -2675,583 +3061,6 @@ internal fun playbackWaitPresentation(
     )
 }
 
-/** Bounded overlay: controls stay outside the scrolling content on every device. */
-@Composable
-internal fun PlaybackInfoOverlay(
-    details: PlaybackInfoDetails,
-    reasons: List<String>,
-    mode: PlaybackStatsMode,
-    onMode: (PlaybackStatsMode) -> Unit,
-    onDismiss: () -> Unit,
-    transportReserve: Dp = 0.dp,
-) {
-    BoxWithConstraints(
-        Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
-            .then(if (mode == PlaybackStatsMode.Mini) Modifier else Modifier.clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onDismiss))
-            .padding(PlaybackOverlayInset),
-    ) {
-        val panelHeight = (maxHeight - transportReserve).coerceAtLeast(minOf(maxHeight, PlaybackPanelMinHeight))
-        val facts = playbackInfoRows(details, reasons).mapNotNull { row ->
-            row.value?.let { value ->
-                PlaybackInfoFact(row.id, row.label, value,
-                    listOfNotNull(playbackInfoExplanation(row.id), row.note).joinToString(" ").ifEmpty { null },
-                    playbackInfoGroup(row.section), PlaybackStatsMode.Standard !in row.modes)
-            }
-        }
-        PlaybackInfoPanel(
-            title = details.title, facts = facts, mode = mode, onMode = onMode, onClose = onDismiss,
-            modifier = Modifier.align(Alignment.TopEnd).widthIn(max = 900.dp).fillMaxWidth().heightIn(max = panelHeight)
-                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = {}),
-        )
-    }
-}
-
-private val PlaybackOverlayInset = 12.dp
-
-/**
- * Only used for the frame or two between the controls appearing and their first
- * layout pass; after that the real measurement replaces it. Derived from the
- * fixed chrome of the bottom control block in [Controls]: 72.dp top padding +
- * one headlineSmall title line (~32.dp) + 6.dp spacing + the 56.dp transport
- * row + 22.dp bottom padding = 188.dp, rounded up. That is the block's floor;
- * with chips, a context line and a three-line overview it is closer to 318.dp,
- * which is exactly why this is a fallback and not the reserve.
- */
-internal val PlaybackTransportReserveFallback = 192.dp
-private val PlaybackPanelMinHeight = 180.dp
-/**
- * A source value is a run of separator-joined facts, sometimes with a clause
- * hung off the end ("+250 ms — audio plays later"). The leading facts are a
- * datum and belong in the grid; the clause, or a tail longer than the eye can
- * scan in a single line, is prose and belongs in the notes strip. Returns the
- * head and, when there is one, the tail — between them they still spell out
- * every fact in the original value.
- */
-private fun splitLedgerValue(value: String, facts: Int = 3): Pair<String, String?> {
-    val clause = value.indexOf(" — ")
-    if (clause >= 0) return value.take(clause) to value.substring(clause + 3)
-    val parts = value.split(" · ")
-    if (parts.size <= facts) return value to null
-    return parts.take(facts).joinToString(" · ") to parts.drop(facts).joinToString(" · ")
-}
-
-internal data class InfoRow(
-    val id: String,
-    val label: String,
-    val section: String,
-    val modes: Set<PlaybackStatsMode>,
-    val value: String?,
-    val note: String? = null,
-    val placement: String = "grid",
-    val tone: PlaybackStatTone = PlaybackStatTone.Neutral,
-)
-
-private val StandardAndDebug = setOf(PlaybackStatsMode.Standard, PlaybackStatsMode.Details, PlaybackStatsMode.Debug)
-private val DetailsAndDebug = setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug)
-private val AllInfoModes = PlaybackStatsMode.entries.toSet()
-
-/** Android's fixture-order row model. Platform-exclusive web/Apple fields are absent. */
-internal fun playbackInfoRows(
-    details: PlaybackInfoDetails,
-    reasons: List<String>,
-): List<InfoRow> {
-    val status = details.sessionStatus
-    val speed = status?.recent_speed ?: status?.speed
-    val subtitleParts = splitLedgerValue(details.subtitles, facts = 1)
-    val fetchReserveNote = buildList {
-        if (status?.suspended == true) add("Holding buffer")
-        status?.resume_below_seconds?.let { add("releases below $it s") }
-        status?.suspend_count?.let { add("$it suspends") }
-    }.takeIf { it.isNotEmpty() }?.joinToString(" · ")
-    return listOf(
-        InfoRow("method", "Method", "PLAYBACK", StandardAndDebug, details.delivery),
-        InfoRow("position", "Position", "PLAYBACK", StandardAndDebug, details.position),
-        InfoRow(
-            "reason",
-            "Reason",
-            "PLAYBACK",
-            StandardAndDebug,
-            reasons.takeIf { it.isNotEmpty() }?.joinToString(" · "),
-            placement = "notes",
-            tone = PlaybackStatTone.Muted,
-        ),
-        InfoRow("build", "Build", "PLAYBACK", setOf(PlaybackStatsMode.Debug), details.build.ifBlank { "—" }),
-        InfoRow("transport", "Transport", "PLAYBACK", setOf(PlaybackStatsMode.Debug), details.transport, placement = "notes"),
-        InfoRow("file_id", "File ID", "PLAYBACK", setOf(PlaybackStatsMode.Debug), "#${details.fileId}"),
-        InfoRow("session", "Session", "PLAYBACK", setOf(PlaybackStatsMode.Debug), details.sessionId, placement = "notes"),
-        InfoRow("source_video", "Original video", "SOURCE", StandardAndDebug, details.sourceVideo, placement = "notes"),
-        InfoRow("source_resolution", "Source frame", "SOURCE", StandardAndDebug, details.sourceResolution),
-        InfoRow("source_pixel_aspect", "Source pixel aspect", "SOURCE", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Unavailable"),
-        InfoRow("source_display_aspect", "Source display aspect", "SOURCE", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Unavailable"),
-        InfoRow("source_bitrate", "Source bitrate", "SOURCE", StandardAndDebug, details.sourceBitrate),
-        InfoRow("container", "Container", "SOURCE", StandardAndDebug, details.container),
-        InfoRow("source_audio", "Source audio track", "SOURCE", StandardAndDebug, details.sourceAudio, placement = "notes"),
-        InfoRow("source_file", "File", "SOURCE", setOf(PlaybackStatsMode.Debug), details.sourceFile, placement = "notes"),
-        InfoRow("av_offset", "AV offset", "SOURCE", setOf(PlaybackStatsMode.Debug), details.audioSync ?: "0 ms"),
-        InfoRow("decode_resolution", "Player display size", "NOW DECODING", AllInfoModes, "Unavailable", note = "Not reported by this player"),
-        InfoRow("stream_frame", "Stream frame", "NOW DECODING", AllInfoModes, details.streamFrame ?: "Unavailable", note = if (details.streamFrame != null) "Measured stream · decoded/cropped frame" else "Unavailable"),
-        InfoRow("stream_pixel_aspect", "Stream pixel aspect", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), details.streamPixelAspect ?: "Not measured"),
-        InfoRow("frame_comparison", "Frame comparison", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Unavailable"),
-        InfoRow("aspect_comparison", "Aspect comparison", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Not verified"),
-        InfoRow("stream_format", "Stream format", "NOW DECODING", StandardAndDebug, details.playingVideo ?: "Not reported"),
-        InfoRow("device_audio", "Device audio output", "NOW DECODING", StandardAndDebug, "Not reported"),
-        InfoRow(
-            "dynamic_range",
-            "Dynamic range",
-            "NOW DECODING",
-            StandardAndDebug,
-            details.dynamicRange,
-            note = toneMapPeakSummary(status),
-            placement = "notes",
-        ),
-        InfoRow(
-            "enhancement",
-            "Enhancement",
-            "NOW DECODING",
-            StandardAndDebug,
-            details.enhancementSummary,
-            note = details.enhancement?.joinToString("\n"),
-            placement = "notes",
-            tone = PlaybackStatTone.Muted,
-        ),
-        InfoRow("dv_metadata", "Dolby Vision metadata", "NOW DECODING", DetailsAndDebug,
-            details.dvRows.metadata?.value, note = details.dvRows.metadata?.note, placement = "notes"),
-        InfoRow("display_target", "Display target", "NOW DECODING", DetailsAndDebug,
-            details.dvRows.target?.value, note = details.dvRows.target?.note, placement = "notes"),
-        InfoRow("decode_audio", "Stream audio track", "NOW DECODING", StandardAndDebug, details.playingAudio, placement = "notes"),
-        InfoRow("frames", "Frames", "NOW DECODING", StandardAndDebug, details.frames, tone = videoHealthTone(details.videoHealth)),
-        InfoRow(
-            "player_state",
-            "Player state",
-            "NOW DECODING",
-            AllInfoModes,
-            details.playerState,
-            tone = playerStateTone(details.playerState),
-        ),
-        InfoRow("decoder", "Decoder", "NOW DECODING", setOf(PlaybackStatsMode.Debug), details.decoder),
-        InfoRow("stalls", "Buffering interruptions", "NOW DECODING", StandardAndDebug, details.stalls),
-        InfoRow("subtitles", "Subtitles", "NOW DECODING", StandardAndDebug, subtitleParts.first, subtitleParts.second),
-        InfoRow(
-            "source_read",
-            "Source read",
-            "BUFFERING / DELIVERY",
-            setOf(PlaybackStatsMode.Debug),
-            "Unavailable",
-            tone = PlaybackStatTone.Muted,
-        ),
-        InfoRow(
-            "server_ready",
-            "Ready on server",
-            "BUFFERING / DELIVERY",
-            StandardAndDebug,
-            serverReadyValue(status),
-            tone = serverReadyTone(status),
-        ),
-        InfoRow(
-            "ready_state",
-            "Ready state",
-            "BUFFERING / DELIVERY",
-            setOf(PlaybackStatsMode.Debug),
-            status?.server_ready_state?.replaceFirstChar { it.uppercase() } ?: "Unavailable",
-            tone = serverReadyTone(status),
-        ),
-        InfoRow(
-            "ready_anchor",
-            "Ready anchor",
-            "BUFFERING / DELIVERY",
-            setOf(PlaybackStatsMode.Debug),
-            status?.server_ready_anchor_ms?.let { "$it ms" },
-        ),
-        InfoRow(
-            "ready_end",
-            "Ready end",
-            "BUFFERING / DELIVERY",
-            setOf(PlaybackStatsMode.Debug),
-            status?.server_ready_end_ms?.let { "$it ms" },
-        ),
-        InfoRow(
-            "later_ready",
-            "Later ready",
-            "BUFFERING / DELIVERY",
-            setOf(PlaybackStatsMode.Debug),
-            laterReadyValue(status),
-            placement = "notes",
-        ),
-        InfoRow(
-            "http_wait",
-            "HTTP wait",
-            "BUFFERING / DELIVERY",
-            StandardAndDebug,
-            status?.http_wait_count?.let(::httpWaitValue),
-            note = httpWaitNote(status),
-            tone = httpWaitTone(status?.http_wait_count),
-        ),
-        InfoRow(
-            "client_loaded",
-            "Buffered on device",
-            "BUFFERING / DELIVERY",
-            AllInfoModes,
-            formatSeconds(details.clientLoadedSeconds),
-            tone = bufferTone(details.clientLoadedSeconds),
-        ),
-        InfoRow(
-            "presentation",
-            "Presentation",
-            "BUFFERING / DELIVERY",
-            StandardAndDebug,
-            presentationValue(details.playerState),
-            tone = playerStateTone(details.playerState),
-        ),
-        InfoRow(
-            "presentation_age",
-            "Last advance",
-            "BUFFERING / DELIVERY",
-            StandardAndDebug,
-            details.presentationAgeMs?.let { "$it ms" },
-        ),
-        InfoRow(
-            "delivery_rate",
-            "Server response rate",
-            "BUFFERING / DELIVERY",
-            StandardAndDebug,
-            status?.delivered_bps?.let(::formatBitrate),
-            note = status?.delivered_idle_ms?.takeIf { it > 0 }?.let { "idle for $it ms" },
-            tone = networkTone(details),
-        ),
-        InfoRow("delivered", "Server responses completed", "BUFFERING / DELIVERY", StandardAndDebug, status?.delivered_bytes?.let(::formatBytes)),
-        InfoRow(
-            "delivery_idle",
-            "Delivery idle",
-            "BUFFERING / DELIVERY",
-            setOf(PlaybackStatsMode.Debug),
-            status?.delivered_idle_ms?.let { "$it ms" },
-            tone = idleTone(status?.delivered_idle_ms, status?.suspended == true),
-        ),
-        InfoRow(
-            "status_age",
-            "Status sample age",
-            "BUFFERING / DELIVERY",
-            setOf(PlaybackStatsMode.Debug),
-            details.statusAgeMs?.let { "$it ms" },
-        ),
-        InfoRow("observed_rate", "Observed download rate", "NETWORK", StandardAndDebug, details.observedRate),
-        InfoRow("stream_rate", "Stream rate", "NETWORK", StandardAndDebug, details.streamRate),
-        InfoRow("started_in", "Started in", "NETWORK", setOf(PlaybackStatsMode.Debug), details.startedIn),
-        InfoRow(
-            "status",
-            "Server state",
-            "SERVER",
-            StandardAndDebug,
-            when {
-                status == null -> "No server-side session"
-                status.suspended == true -> "Holding buffer"
-                else -> "Active"
-            },
-            tone = if (status == null) PlaybackStatTone.Muted else PlaybackStatTone.Good,
-        ),
-        InfoRow("encoder", "Encoder", "SERVER", StandardAndDebug, status?.encoder ?: details.encoder),
-        InfoRow(
-            "encode_speed",
-            "Encode speed",
-            "SERVER",
-            StandardAndDebug,
-            speed?.let { String.format(Locale.US, "%.2f×", it) },
-            note = if (status?.recent_speed == null && status?.speed != null) "average" else null,
-            tone = speed?.let { encodeTone(it, status) } ?: PlaybackStatTone.Muted,
-        ),
-        InfoRow(
-            "production_actual",
-            "Production actual",
-            "SERVER",
-            StandardAndDebug,
-            status?.production_ahead_seconds?.let { formatSeconds(it.toDouble()) },
-            tone = bufferTone(status?.production_ahead_seconds?.toDouble(), status?.suspended == true),
-        ),
-        InfoRow(
-            "production_target",
-            "Production target",
-            "SERVER",
-            StandardAndDebug,
-            status?.production_target_seconds?.let { formatSeconds(it.toDouble()) },
-            note = status?.production_policy,
-        ),
-        InfoRow("producer_state", "Producer", "SERVER", StandardAndDebug, status?.producer_state),
-        InfoRow(
-            "fetch_reserve",
-            "Fetch reserve",
-            "SERVER",
-            setOf(PlaybackStatsMode.Debug),
-            status?.ahead_seconds?.let { formatSeconds(it.coerceAtLeast(0).toDouble()) },
-            note = fetchReserveNote,
-            tone = bufferTone(status?.ahead_seconds?.toDouble(), status?.suspended == true),
-        ),
-        InfoRow("ahead_bytes", "Fetch reserve bytes", "SERVER", setOf(PlaybackStatsMode.Debug), status?.ahead_bytes?.let(::formatBytes)),
-        InfoRow("produced", "Produced", "SERVER", setOf(PlaybackStatsMode.Debug), status?.out_time_ms?.let(::formatTime)),
-        InfoRow("pacing", "Pacing", "SERVER", setOf(PlaybackStatsMode.Debug), status?.readrate?.let { String.format(Locale.US, "%.2f×", it) }),
-        InfoRow("held", "Held", "SERVER", setOf(PlaybackStatsMode.Debug), status?.let { if (it.suspended == true) "Yes" else "No" }),
-        InfoRow("hold_reason", "Hold reason", "SERVER", setOf(PlaybackStatsMode.Debug), status?.hold_reason),
-        InfoRow("suspend_count", "Suspend count", "SERVER", setOf(PlaybackStatsMode.Debug), status?.suspend_count?.toString()),
-        InfoRow("request_idle", "Request idle", "SERVER", setOf(PlaybackStatsMode.Debug), status?.idle_seconds?.let { String.format(Locale.US, "%.1f s", it.toDouble()) }),
-        InfoRow("last_request", "Last request", "SERVER", setOf(PlaybackStatsMode.Debug), status?.last_request, placement = "notes"),
-        InfoRow("playlist", "Playlist", "SERVER", setOf(PlaybackStatsMode.Debug), status?.playlist_shape),
-        InfoRow("published_end", "Published end", "SERVER", setOf(PlaybackStatsMode.Debug), status?.published_end_ms?.let { "$it ms" }),
-        InfoRow("fetched_end", "Fetched end", "SERVER", setOf(PlaybackStatsMode.Debug), status?.fetched_end_ms?.let { "$it ms" }),
-        InfoRow("control", "Control", "SERVER", StandardAndDebug, details.control),
-        InfoRow("surface_kind", "Surface", "SURFACE", StandardAndDebug, details.surfaceKind),
-        InfoRow("surface_class", "Fault", "SURFACE", StandardAndDebug, details.surfaceClass),
-        InfoRow(
-            "surface_source",
-            "Source",
-            "SURFACE",
-            setOf(PlaybackStatsMode.Debug),
-            details.surfaceSource,
-        ),
-        InfoRow(
-            "surface_ids",
-            "Attached/intent",
-            "SURFACE",
-            setOf(PlaybackStatsMode.Debug),
-            details.surfaceIds,
-        ),
-        InfoRow(
-            "surface_history",
-            "History",
-            "SURFACE",
-            setOf(PlaybackStatsMode.Debug),
-            details.surfaceHistory,
-            placement = "notes",
-        ),
-        // PREPARED SWITCH (M3). Debug only, and always a string: "Not measured"
-        // and "0 dropped" are different facts and the row has to be able to say
-        // which. Nothing on these rows is read back by anything.
-        InfoRow(
-            "switch_frames",
-            "Frames at the switch",
-            "PREPARED SWITCH",
-            setOf(PlaybackStatsMode.Debug),
-            details.preparedSwitch.frames,
-        ),
-        InfoRow(
-            "switch_audio",
-            "Audio at the switch",
-            "PREPARED SWITCH",
-            setOf(PlaybackStatsMode.Debug),
-            details.preparedSwitch.audio,
-        ),
-        InfoRow(
-            "switch_visible_in",
-            "Tap to new quality",
-            "PREPARED SWITCH",
-            setOf(PlaybackStatsMode.Debug),
-            details.preparedSwitch.visibleIn,
-        ),
-    )
-}
-
-private fun videoHealthTone(summary: String?): PlaybackStatTone = when {
-    summary == null -> PlaybackStatTone.Muted
-    summary.contains(" 0 dropped") -> PlaybackStatTone.Good
-    summary.contains(" max streak 1") -> PlaybackStatTone.Warning
-    else -> PlaybackStatTone.Critical
-}
-
-private fun bufferTone(
-    seconds: Double?,
-    suspended: Boolean = false,
-): PlaybackStatTone = when {
-    suspended -> PlaybackStatTone.Good
-    seconds == null -> PlaybackStatTone.Muted
-    seconds < 2 -> PlaybackStatTone.Critical
-    seconds < 5 -> PlaybackStatTone.Warning
-    else -> PlaybackStatTone.Good
-}
-
-private fun formatSeconds(seconds: Double): String =
-    String.format(Locale.US, "%.1f s", seconds.coerceAtLeast(0.0))
-
-private fun serverReadyValue(status: PlaybackSessionStatus?): String = when (
-    status?.server_ready_state?.lowercase(Locale.US)
-) {
-    "ready" -> status.server_ready_seconds?.let(::formatSeconds) ?: "Unavailable"
-    "missing" -> "0.0 s"
-    else -> "Unavailable"
-}
-
-private fun serverReadyTone(status: PlaybackSessionStatus?): PlaybackStatTone = when (
-    status?.server_ready_state?.lowercase(Locale.US)
-) {
-    "ready" -> bufferTone(status.server_ready_seconds)
-    "missing" -> PlaybackStatTone.Critical
-    else -> PlaybackStatTone.Muted
-}
-
-private fun laterReadyValue(status: PlaybackSessionStatus?): String? {
-    val start = status?.server_next_ready_start_ms ?: return null
-    val end = status.server_next_ready_end_ms ?: return null
-    return "$start–$end ms (not current runway)"
-}
-
-private fun httpWaitValue(count: Long): String = when (val waits = count.coerceAtLeast(0)) {
-    0L -> "0 active"
-    1L -> "1 active"
-    else -> "$waits active"
-}
-
-private fun httpWaitNote(status: PlaybackSessionStatus?): String? = buildList {
-    status?.http_wait_oldest_ms?.let { add("oldest $it ms") }
-    status?.http_wait_segment?.let { add("segment $it") }
-}.takeIf { it.isNotEmpty() }?.joinToString(" · ")
-
-private fun httpWaitTone(count: Long?): PlaybackStatTone = when {
-    count == null -> PlaybackStatTone.Muted
-    count > 0 -> PlaybackStatTone.Warning
-    else -> PlaybackStatTone.Good
-}
-
-private fun presentationValue(playerState: String): String = when (playerState) {
-    "Playing" -> "Advancing"
-    "Buffering" -> "Waiting"
-    else -> playerState
-}
-
-private fun networkTone(details: PlaybackInfoDetails): PlaybackStatTone {
-    val status = details.sessionStatus ?: return PlaybackStatTone.Muted
-    return idleTone(status.delivered_idle_ms, status.suspended == true).let {
-        if (it == PlaybackStatTone.Neutral && (status.delivered_bps ?: 0) > 0) {
-            PlaybackStatTone.Good
-        } else {
-            it
-        }
-    }
-}
-
-private fun encodeTone(
-    speed: Double,
-    status: PlaybackSessionStatus?,
-): PlaybackStatTone {
-    if (status?.suspended == true) return PlaybackStatTone.Good
-    val ahead = status?.ahead_seconds ?: 0
-    return when {
-        speed < 0.65 && ahead < 2 -> PlaybackStatTone.Critical
-        speed < 1.0 && ahead < 10 -> PlaybackStatTone.Warning
-        else -> PlaybackStatTone.Good
-    }
-}
-
-private fun playerStateTone(state: String): PlaybackStatTone {
-    val normalized = state.lowercase()
-    return when {
-        "error" in normalized || "fail" in normalized -> PlaybackStatTone.Critical
-        "buffer" in normalized || "wait" in normalized -> PlaybackStatTone.Warning
-        "ready" in normalized || "play" in normalized -> PlaybackStatTone.Good
-        else -> PlaybackStatTone.Neutral
-    }
-}
-
-private fun idleTone(milliseconds: Long?, suspended: Boolean): PlaybackStatTone = when {
-    suspended -> PlaybackStatTone.Good
-    milliseconds == null -> PlaybackStatTone.Muted
-    milliseconds > 20_000 -> PlaybackStatTone.Critical
-    milliseconds > 8_000 -> PlaybackStatTone.Warning
-    else -> PlaybackStatTone.Neutral
-}
-
-private fun requestIdleTone(seconds: Long, suspended: Boolean): PlaybackStatTone = when {
-    suspended -> PlaybackStatTone.Good
-    seconds > 20 -> PlaybackStatTone.Critical
-    seconds > 8 -> PlaybackStatTone.Warning
-    else -> PlaybackStatTone.Neutral
-}
-
-/** The initial server target can outlive an in-place quality change. */
-internal fun playbackDeliverySummary(
-    mode: String,
-    encoder: String?,
-    measuredHeight: Int?,
-    plannedHeight: Long?,
-): String = buildList {
-    add(deliveryLabel(mode))
-    if (mode == "transcode") {
-        encoder?.takeIf { it.isNotBlank() }?.let(::add)
-        val measured = measuredHeight?.takeIf { it > 0 }
-        if (measured != null) add("${measured}p")
-        else plannedHeight?.takeIf { it > 0 }?.let { add("Planned ${it}p") }
-    }
-}.joinToString(" · ")
-
-internal fun deliveryLabel(mode: String): String = when (mode) {
-    "direct" -> "Direct play"
-    "remux" -> "Remux"
-    "transcode" -> "Transcode"
-    else -> mode.ifBlank { "Unknown" }.replace('_', ' ').replaceFirstChar { it.uppercase() }
-}
-
-internal fun sourceVideoSummary(file: MediaFileDto?): String? {
-    if (file == null) return null
-    return listOfNotNull(
-        file.video_codec?.uppercase(),
-        file.video_profile?.takeIf { it.isNotBlank() },
-        if (file.width != null && file.height != null) "${file.width}×${file.height}" else file.height?.let { "${it}p" },
-        (file.hdr_format ?: file.hdr)?.takeIf { it.isNotBlank() },
-        file.bit_depth?.takeIf { it > 0 }?.let { "${it}-bit" },
-        file.bitrate?.takeIf { it > 0 }?.let(::formatBitrate),
-    ).joinToString(" · ").ifBlank { null }
-}
-
-private fun sourceVideoCodecSummary(file: MediaFileDto?): String? {
-    if (file == null) return null
-    return listOfNotNull(
-        file.video_codec?.uppercase(),
-        file.video_profile?.takeIf { it.isNotBlank() },
-        file.bit_depth?.takeIf { it > 0 }?.let { "${it}-bit" },
-        (file.hdr_format ?: file.hdr)?.takeIf { it.isNotBlank() },
-    ).joinToString(" · ").ifBlank { null }
-}
-
-internal fun sourceAudioSummary(file: MediaFileDto?): String? {
-    val streams = file?.audio_streams.orEmpty()
-    val stream = streams.firstOrNull { it.default } ?: streams.firstOrNull() ?: return null
-    val base = listOfNotNull(
-        stream.codec?.uppercase(),
-        stream.channels?.let(::channelLabel),
-        languageName(stream.language),
-        stream.title?.takeIf { it.isNotBlank() },
-    ).distinct().joinToString(" · ")
-    val others = streams.size - 1
-    return if (others > 0) "$base · +$others track${if (others == 1) "" else "s"}" else base
-}
-
-/**
- * The info panel's "Dynamic range" row — the chip's arrow, in words, with the
- * server's own reason for it where one exists.
- *
- * ```
- * Dolby Vision (rendering)
- * HDR10 — Dolby Vision metadata removed for this device; compatible HDR base kept
- * SDR — tone-mapped from HDR10
- * ```
- */
-internal fun dynamicRangeSummary(
-    source: String?,
-    delivered: String?,
-    rendered: String?,
-    reasons: List<String>,
-    effectiveProcessing: tv.plurx.app.data.EffectiveProcessingReport? = null,
-    activeGeneration: String? = null,
-): String? {
-    if (source == null) return null
-    if (delivered == null) return dynamicRangeLabel(source)
-    val onScreen = rendered ?: delivered
-    if (effectiveProcessing?.matches(activeGeneration, delivered) == true && onScreen == delivered)
-        return "${effectiveProcessing.mark} — ${effectiveProcessing.detail}"
-    if (onScreen == source) return "${dynamicRangeLabel(source)} (rendering)"
-    val why = reasons.firstOrNull { reason ->
-        reason.contains("dolby vision", ignoreCase = true) || reason.contains("hdr", ignoreCase = true) ||
-            reason.contains("tone", ignoreCase = true)
-    } ?: "${dynamicRangeLabel(source)} source is not what this session is putting on screen"
-    return "${dynamicRangeLabel(onScreen)} — $why"
-}
-
 internal fun toneMapPeakSummary(status: PlaybackSessionStatus?): String? {
     val nits = status?.tone_map_peak_nits?.takeIf { it > 0 } ?: return null
     val provenance = when (status.tone_map_peak_source?.lowercase(Locale.US)) {
@@ -3261,11 +3070,6 @@ internal fun toneMapPeakSummary(status: PlaybackSessionStatus?): String? {
         else -> return null
     }
     return "Tone-map peak ${String.format(Locale.US, "%,d", nits)} nits · $provenance"
-}
-
-private fun videoFormatSummary(format: Format?): String? {
-    if (format == null) return null
-    return codecShort(format.sampleMimeType) ?: format.codecs?.takeIf { it.isNotBlank() }
 }
 
 private fun selectedSubtitleLabel(
@@ -3285,28 +3089,10 @@ private fun selectedSubtitleLabel(
     return "Off"
 }
 
-private fun channelLabel(channels: Int): String = when (channels) {
-    1 -> "Mono"
-    2 -> "Stereo"
-    6 -> "5.1"
-    8 -> "7.1"
-    else -> "${channels}ch"
-}
-
 internal fun formatBitrate(bitsPerSecond: Long): String = when {
     bitsPerSecond >= 10_000_000 -> String.format(Locale.US, "%.0f Mb/s", bitsPerSecond / 1_000_000.0)
     bitsPerSecond >= 1_000_000 -> String.format(Locale.US, "%.1f Mb/s", bitsPerSecond / 1_000_000.0)
     else -> String.format(Locale.US, "%.0f kb/s", bitsPerSecond / 1_000.0)
-}
-
-private fun formatBytes(bytes: Long): String {
-    val value = bytes.coerceAtLeast(0)
-    return when {
-        value >= 1_000_000_000 -> String.format(Locale.US, "%.1f GB", value / 1_000_000_000.0)
-        value >= 1_000_000 -> String.format(Locale.US, "%.1f MB", value / 1_000_000.0)
-        value >= 1_000 -> String.format(Locale.US, "%.1f KB", value / 1_000.0)
-        else -> "$value B"
-    }
 }
 
 internal fun playerStateLabel(player: Player): String = when (player.playbackState) {
@@ -3317,42 +3103,13 @@ internal fun playerStateLabel(player: Player): String = when (player.playbackSta
     else -> "Unknown"
 }
 
-private fun videoHealthSummary(player: ExoPlayer): String? {
-    val counters = player.videoDecoderCounters ?: return null
-    counters.ensureUpdated()
-    return videoHealthSummary(
-        renderedFrames = counters.renderedOutputBufferCount,
-        droppedFrames = counters.droppedBufferCount,
-        maxConsecutiveDroppedFrames = counters.maxConsecutiveDroppedBufferCount,
-    )
-}
-
-private fun videoFramesSummary(player: ExoPlayer): String? {
+internal fun videoFramesSummary(player: ExoPlayer): String? {
     val counters = player.videoDecoderCounters ?: return null
     counters.ensureUpdated()
     val dropped = counters.droppedBufferCount.coerceAtLeast(0)
     val total = dropped.toLong() + counters.renderedOutputBufferCount.coerceAtLeast(0)
     fun count(value: Long): String = String.format(Locale.US, "%,d", value).replace(',', ' ')
     return "${count(dropped.toLong())} / ${count(total)} frames"
-}
-
-internal fun videoHealthSummary(
-    renderedFrames: Int,
-    droppedFrames: Int,
-    maxConsecutiveDroppedFrames: Int,
-): String {
-    val rendered = renderedFrames.coerceAtLeast(0)
-    val dropped = droppedFrames.coerceAtLeast(0)
-    val total = rendered.toLong() + dropped
-    val dropRate = if (total == 0L) 0.0 else dropped * 100.0 / total
-    return String.format(
-        Locale.US,
-        "%,d rendered · %,d dropped (%.1f%%) · max streak %,d",
-        rendered,
-        dropped,
-        dropRate,
-        maxConsecutiveDroppedFrames.coerceAtLeast(0),
-    )
 }
 
 @Composable
@@ -3561,4 +3318,42 @@ private fun SharedChoiceMenu(
             }
         }
     }
+}
+
+/**
+ * Whether the status a description of the sent stream comes from has
+ * answered, so a missing description is missing rather than pending (§2.7).
+ * Only this session's status counts, and only this session's failed poll:
+ * an answer or a failure left from the previous session is not one for this
+ * session (design §4). [failedSessionId] is the session whose poll failed.
+ */
+/**
+ * The library player's session kind (design §2.7). A whole-file (VOD) HLS
+ * encode is a cached transcode only when its session's first status answer
+ * was already a finished, admitted encode, decided once for [sessionId]: VOD
+ * says how the server encodes, not that it has finished. Before that answer
+ * the session reads as a transcode, and a previous session's answer never
+ * decides it. The web decides the same way (`cachedTranscodeSessions`).
+ */
+internal fun librarySessionKind(
+    deliveryMode: String,
+    sessionId: String?,
+    sessionIsVod: Boolean,
+    status: ServerStatusSample,
+): SessionKind = when (deliveryMode) {
+    "direct" -> SessionKind.DirectPlay
+    "remux" -> SessionKind.DirectStream
+    else -> if (sessionIsVod && status.finishedAtFirstAnswer(sessionId)) SessionKind.CachedTranscode else SessionKind.Transcode
+}
+
+internal fun sentStreamAnswered(
+    kind: SessionKind,
+    sessionId: String?,
+    statusSessionId: String?,
+    failedSessionId: String?,
+    progressiveAnswered: Boolean,
+): Boolean = when {
+    kind == SessionKind.DirectPlay -> true
+    sessionId != null -> statusSessionId == sessionId || failedSessionId == sessionId
+    else -> progressiveAnswered
 }

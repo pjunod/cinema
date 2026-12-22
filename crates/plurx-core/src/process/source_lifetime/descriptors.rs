@@ -107,6 +107,24 @@ impl CommandBinding {
     }
 }
 
+/// A Windows named-pipe path (`\\.\pipe\name`, with either slash and any
+/// host component). Opening one, even only to stat it, connects to the pipe
+/// as a client and takes its one instance from the child it was made for, so
+/// nothing but that child may open it. Platform-neutral, so the launch
+/// policy recognises one on every build.
+pub fn named_pipe_path(value: &str) -> bool {
+    let value = value.replace('/', "\\");
+    let Some(rest) = value.strip_prefix(r"\\") else {
+        return false;
+    };
+    let mut parts = rest.splitn(3, '\\');
+    let (Some(host), Some(namespace), Some(name)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !host.is_empty() && namespace.eq_ignore_ascii_case("pipe") && !name.is_empty()
+}
+
 /// The builder owns this manifest through the exact final launcher scope.
 /// Stdio facts must describe the builder's actual Command configuration;
 /// the source census forbids file stdio and descriptor pre_exec elsewhere.
@@ -116,6 +134,11 @@ pub struct DescriptorManifest {
     pub(super) cwd_target: Option<i32>,
     /// Constrains argument grammar only; it is never proof of source identity.
     pub(super) argument_profile: ArgumentProfile,
+    /// Named pipes the parent serves for this child to open as outputs: the
+    /// extra-output transport where a child cannot inherit descriptors
+    /// (Windows). Each is a [`named_pipe_path`]; the launch policy accepts a
+    /// pipe argument only when it is listed here, and never opens one.
+    pipe_outputs: Vec<String>,
     binding: OnceLock<CommandBinding>,
 }
 impl DescriptorManifest {
@@ -198,8 +221,25 @@ impl DescriptorManifest {
             stdio,
             cwd_target,
             argument_profile,
+            pipe_outputs: Vec::new(),
             binding: OnceLock::new(),
         })
+    }
+
+    /// Register the named pipes this child writes its extra outputs to,
+    /// before the manifest is bound or shared.
+    pub fn with_pipe_outputs(mut self, names: Vec<String>) -> io::Result<Self> {
+        if let Some(name) = names.iter().find(|name| !named_pipe_path(name)) {
+            return Err(io::Error::other(format!(
+                "{name:?} is not a named pipe path"
+            )));
+        }
+        self.pipe_outputs = names;
+        Ok(self)
+    }
+
+    pub fn pipe_outputs(&self) -> &[String] {
+        &self.pipe_outputs
     }
 
     /// Freeze after wiring the final Command, immediately before the launch

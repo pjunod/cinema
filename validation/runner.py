@@ -1538,6 +1538,9 @@ def changed_paths(repo_root: Path, mode: str, base: str | None = None) -> tuple[
             "git",
             "diff",
             "--name-only",
+            # A rename reports both sides, so a selector sees the path that
+            # went away (ci_scope keeps the Rust lane for a vanished helper).
+            "--no-renames",
             "-z",
             "--diff-filter=ACMRD",
             f"{base}...HEAD",

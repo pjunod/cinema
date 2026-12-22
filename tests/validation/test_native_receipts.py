@@ -109,10 +109,29 @@ class NativeReceiptTests(unittest.TestCase):
             with self.subTest(log=log), self.assertRaises(ReceiptError):
                 native.verify_desktop(log)
 
+    def test_origin_rejects_non_pr_runs_and_invalid_pr_numbers(self):
+        artifact = {'id': 3, 'name': 'tv-navigation-10-1', 'run_id': 10, 'expired': False}
+        for event, payload, reason in [
+            ('workflow_dispatch', {'inputs': {}, 'ref': 'effort/example'}, 'Origin run is not a pull request'),
+            ('pull_request_target', {'number': 12}, 'Origin run is not a pull request'),
+            ('pull_request', {}, 'Origin PR event lacks an integer pull request number'),
+            ('pull_request', {'number': '12'}, 'Origin PR event lacks an integer pull request number'),
+            ('pull_request', {'number': True}, 'Origin PR event lacks an integer pull request number'),
+            ('pull_request', [], 'Origin PR event lacks an integer pull request number'),
+        ]:
+            class API:
+                def get(self, path):
+                    return {'id': 10, 'repository': {'id': 1}, 'event': event,
+                            'event_payload': json.dumps(payload)}
+
+            with self.subTest(event=event, payload=payload), self.assertRaisesRegex(ReceiptError, reason):
+                native.origin(API(), artifact, {'repository': 1, 'pr': 13}, 'current', 20)
+
     def test_origin_api_binds_ready_event_job_publication_and_merge_ancestry(self):
         commit = 'a' * 40
         event = {'number': 12}
-        run = {'id': 10, 'repository': {'id': 1}, 'event_payload': json.dumps(event), 'commit_sha': commit}
+        run = {'id': 10, 'repository': {'id': 1}, 'event': 'pull_request',
+               'event_payload': json.dumps(event), 'commit_sha': commit}
         pull = {'merged': True, 'state': 'closed', 'head': {'sha': commit, 'repo': {'id': 1}},
                 'base': {'repo': {'id': 1}, 'ref': 'main'}, 'merge_commit_sha': 'b' * 40}
         job = {'id': 8, 'run_id': 10, 'repo_id': 1, 'attempt': 1, 'status': 'success',
@@ -330,7 +349,8 @@ class NativeCaseReceiptTests(unittest.TestCase):
                     ('clients/apple/project.yml', b'\n  - path: "../../extra/F.swift"\n'),
                     ('clients/apple/project.yml', b'\npackages: {Extra: ../Extra}\n'),
                     ('clients/apple/project.yml', b'\npreBuildScripts: [{script: cat ../../extra/file}]\n'),
-                    ('Makefile', b'\napple-tv-navigation-test:\n\t@echo unreviewed\n')]:
+                    ('Makefile', b'\napple-tv-navigation-test:\n\t@echo unreviewed\n'),
+                    ('scripts/apple-tv-navigation-test', b'\nREQUIRED.append("Unreviewed/testJourney")\n')]:
                 with self.subTest(path=extended_path, extension=extension), self.assertRaisesRegex(
                         ReceiptError, '^Unreviewed native build specification: ' + extended_path.replace('.', '[.]') + '$'):
                     native.case_input_compatibility('original', 'current')
@@ -412,6 +432,36 @@ class NativeCaseReceiptTests(unittest.TestCase):
                 with self.assertRaisesRegex(ReceiptError, 'Legacy native receipt cannot prove a named timeout'):
                     native.verify_tv_cases({**receipt, 'schema': 1}, log, 'a' * 40)
 
+    def test_named_runner_termination_retains_only_reconciled_passes(self):
+        receipt = self.receipt()
+        restart = 'Restarting after unexpected exit, crash, or test timeout; summary will include totals from previous launches.'
+        log = self.log().rsplit('\n', 2)[0] + '\n' + restart + '\n'
+        failure = {'targetName': 'plurx-tvOSUITests', 'testIdentifierString': 'Suite/testTwo()',
+                   'failureText': 'Test crashed with signal term.'}
+        receipt['test_summary']['testFailures'] = [failure]
+        with patch.object(native, 'required_tests', return_value=receipt['required_tests']), \
+                patch.object(native, 'full_source_digest', return_value='digest'):
+            self.assertEqual(native.verify_tv_cases(receipt, log, 'a' * 40), {'Suite/testOne'})
+            for broken in (log.replace(restart, ''), restart + '\n' + log, log + self.log()):
+                with self.subTest(log=broken), self.assertRaises(ReceiptError):
+                    native.verify_tv_cases(receipt, broken, 'a' * 40)
+            other_signal = {**failure, 'failureText': 'Test crashed with signal kill.'}
+            for failures in ([], [failure, failure], [{**failure, 'targetName': 'other'}],
+                             [{**failure, 'testIdentifierString': 'Suite/testOne()'}],
+                             [other_signal], [failure, other_signal], [other_signal, failure]):
+                with self.subTest(failures=failures), self.assertRaises(ReceiptError):
+                    wrong = {**receipt['test_summary'], 'testFailures': failures}
+                    native.verify_tv_cases({**receipt, 'test_summary': wrong}, log, 'a' * 40)
+
+            legacy = {**receipt, 'case_results': {}, 'error': 'Native named outcomes and result summary disagree'}
+            runner, old_parser = b'pinned runner', b'pinned parser before termination support'
+            with patch.object(native, 'CASE_RUNNER_SHA256', hashlib.sha256(runner).hexdigest()), \
+                    patch.object(native, 'CASE_TIMEOUT_TRANSCRIPT_SHA256', hashlib.sha256(old_parser).hexdigest()), \
+                    patch.object(native.subprocess, 'check_output', side_effect=[runner, old_parser, runner, b'new parser']):
+                self.assertEqual(native.verify_tv_cases(legacy, log, 'a' * 40), {'Suite/testOne'})
+                with self.assertRaisesRegex(ReceiptError, 'Unsupported producer'):
+                    native.verify_tv_cases(legacy, log, 'a' * 40)
+
     def test_legacy_failed_source_requires_the_exact_reviewed_full_producer(self):
         receipt = self.receipt()
         receipt['schema'] = 1
@@ -432,10 +482,12 @@ class NativeCaseReceiptTests(unittest.TestCase):
         trees = [f'100644 blob {oid}\t{path}\0' for oid in ('a' * 40, 'b' * 40)]
         with patch.object(native, 'regular_inputs'), \
                 patch.object(native, 'FAMILY_SPECS', {'tv_navigation': []}), \
-                patch.object(native, 'FIXTURE_TRANSITIONS', {path: pair}):
+                patch.object(native, 'FIXTURE_TRANSITIONS',
+                             {path: {pair: native.HISTORICAL_FIXTURE_INVALIDATIONS}}):
             with patch.object(native, 'git', side_effect=trees), \
                     patch.object(native.subprocess, 'check_output', side_effect=[old, new]):
-                self.assertEqual(native.case_input_compatibility('old', 'new'), native.TRANSITION_INVALIDATES)
+                self.assertEqual(native.case_input_compatibility('old', 'new'),
+                                 native.HISTORICAL_FIXTURE_INVALIDATIONS)
             with patch.object(native, 'git', side_effect=trees), \
                     patch.object(native.subprocess, 'check_output', side_effect=[old, new + b' extra']), \
                     self.assertRaises(ReceiptError):
@@ -443,6 +495,86 @@ class NativeCaseReceiptTests(unittest.TestCase):
             with patch.object(native, 'git', side_effect=[trees[0], trees[1].replace('100644', '100755')]), \
                     self.assertRaises(ReceiptError):
                 native.case_input_compatibility('old', 'new')
+
+    def test_navigation_cases_accept_only_the_reviewed_make_help_transition(self):
+        before = b'reviewed previous Makefile'
+        after = b'reviewed current Makefile'
+        pair = tuple(hashlib.sha256(data).hexdigest() for data in (before, after))
+        trees = [f'100644 blob {oid}\tMakefile\0' for oid in ('a' * 40, 'b' * 40)]
+
+        def show(command, timeout):
+            revision, path = command[-1].split(':', 1)
+            self.assertEqual(path, 'Makefile')
+            return versions[revision]
+
+        with patch.object(native, 'regular_inputs'), \
+                patch.object(native, 'FAMILY_SPECS', {'tv_navigation': ['Makefile']}), \
+                patch.object(native, 'CASE_MAKEFILE_TRANSITION', pair), \
+                patch.dict(native.BUILD_SPECS, {'Makefile': pair[1]}), \
+                patch.object(native.subprocess, 'check_output', side_effect=show):
+            versions = {'old': before, 'new': after}
+            with patch.object(native, 'git', side_effect=trees):
+                self.assertEqual(native.case_input_compatibility('old', 'new'), set())
+            with patch.object(native, 'git', side_effect=list(reversed(trees))), self.assertRaises(ReceiptError):
+                native.case_input_compatibility('new', 'old')
+            with patch.object(native, 'git', return_value=trees[0]), self.assertRaises(ReceiptError):
+                native.case_input_compatibility('old', 'old')
+            versions['new'] += b'\nunreviewed recipe'
+            with patch.object(native, 'git', side_effect=trees), self.assertRaises(ReceiptError):
+                native.case_input_compatibility('old', 'new')
+
+    def test_fixture_transitions_invalidate_only_their_affected_journeys(self):
+        shared = 'clients/apple/UITests/TVSharedPlaybackNavigationTests.swift'
+        historical = 'clients/apple/UITests/TVNavigationTestCase.swift'
+        meridian = 'clients/apple/Tests/MeridianTests.swift'
+        timeline = 'clients/apple/UITests/TVPlaybackNavigationTests.swift'
+        affected = {
+            shared: {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'},
+            historical: native.HISTORICAL_FIXTURE_INVALIDATIONS,
+            meridian: set(),
+            timeline: {'TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease'},
+        }
+        for path, journeys in affected.items():
+            self.assertEqual(list(native.FIXTURE_TRANSITIONS[path].values()), [journeys], path)
+
+        def contents(path, revision):
+            return f'{path} {revision}'.encode()
+
+        approved = {
+            path: {(hashlib.sha256(contents(path, 'old')).hexdigest(),
+                    hashlib.sha256(contents(path, 'new')).hexdigest()): journeys}
+            for path, journeys in affected.items()
+        }
+        for changed in ({shared}, {meridian}, {timeline}, set(affected)):
+            def tree(*args):
+                return ''.join(
+                    f"100644 blob {('b' if args[-1] == 'new' and path in changed else 'a') * 40}\t{path}\0"
+                    for path in affected
+                )
+
+            def show(command, timeout):
+                revision, path = command[-1].split(':', 1)
+                return contents(path, revision)
+
+            with self.subTest(changed=changed), patch.object(native, 'regular_inputs'), \
+                    patch.object(native, 'FAMILY_SPECS', {'tv_navigation': []}), \
+                    patch.object(native, 'FIXTURE_TRANSITIONS', approved), \
+                    patch.object(native, 'git', side_effect=tree), \
+                    patch.object(native.subprocess, 'check_output', side_effect=show):
+                self.assertEqual(native.case_input_compatibility('old', 'new'),
+                                 set().union(*(affected[path] for path in changed)))
+
+    def test_live_navigation_transitions_keep_distinct_evidence_requirements(self):
+        path = 'clients/apple/UITests/TVLiveNavigationTests.swift'
+        historical = ('464293ad77eaabb18cd3e53eddfb0e99a44b8e8da20b07bfe1a83e209f373873',
+                      'ee78be532ccdd614ec4acd108b4191345b817f065d332de6ffa68cd768956846')
+        guide = ('94f6780e4f74ca7d54d055e4941667310f97d4399448613522fea91eb99de064',
+                 '262c0ce08352fa66582aeaa926f6cb47e8dae7311e904004677ca1c7e76e1371')
+        transitions = native.FIXTURE_TRANSITIONS[path]
+        self.assertEqual(transitions[historical], native.HISTORICAL_FIXTURE_INVALIDATIONS)
+        self.assertEqual(transitions[guide],
+                         {'TVLiveNavigationTests/testGuide77ChannelsKeepsNativeFocusVisibleAndResponsive'})
+        self.assertNotIn((historical[0], guide[1]), transitions)
 
     def test_local_resume_plan_requires_reauthenticated_original_records(self):
         plan = {'scope': {'pr': 1}, 'current_commit': 'current', 'current_run': 2,

@@ -3,6 +3,7 @@
 use super::super::finite_vod::FiniteApplicationLease;
 use super::*;
 use bytes::Bytes;
+use std::sync::atomic::AtomicUsize;
 
 pub const ATTEMPT_SLOTS: usize = 64;
 pub const ENTRY_BYTES: usize = 16 * 1024;
@@ -11,6 +12,13 @@ pub const CONTROL_BYTES: usize = 256 * 1024;
 pub const ENVELOPE_BYTES: usize = 256 * 1024;
 pub const CLAIM_BYTES: usize = 32 * 1024;
 pub const SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
+// The public Create owns a snapshot, its file/plan projection and the
+// bounded input frames until the selected worker or fallback owns the request.
+const ORIGIN_PLAN_BYTES: usize = if cfg!(all(target_arch = "x86_64", target_env = "gnu")) {
+    2 * SNAPSHOT_BYTES + 2 * ENVELOPE_BYTES + COORDINATOR_BYTES
+} else {
+    0
+};
 pub const REPLY_BYTES: usize = 96 * 1024;
 pub const REPLY_PREVIEW_BYTES: usize = 32 * 1024;
 pub const REPLY_WIRE_BYTES: usize = 256 * 1024;
@@ -78,6 +86,7 @@ struct Payload {
     identity: SupportIdentity,
     admission: Mutex<()>,
     records: [Mutex<Record>; ATTEMPT_SLOTS],
+    origin_plans: AtomicUsize,
     replies: [Mutex<ReplyRecord>; REPLY_SLOTS],
     sealed: AtomicBool,
     stop: AtomicBool,
@@ -102,7 +111,8 @@ impl StoredPayload for Storage {
 
 pub(in crate::adaptive_resources) fn requested_storage_bytes() -> Result<usize, AdmissionRefusal> {
     std::mem::size_of::<SupportState>()
-        .checked_add(std::mem::size_of::<SupportPayload<Payload>>())
+        .checked_add(ATTEMPT_SLOTS * ORIGIN_PLAN_BYTES)
+        .and_then(|n| n.checked_add(std::mem::size_of::<SupportPayload<Payload>>()))
         .and_then(|n| n.checked_add(std::mem::size_of::<Storage>()))
         .and_then(|n| n.checked_add(SERVICE_BYTES))
         .and_then(|n| n.checked_add(8 * std::mem::size_of::<usize>()))
@@ -130,6 +140,29 @@ pub struct AttemptRootLifecycle {
 pub struct AttemptRootClient {
     payload: SupportPayloadRef<Payload>,
 }
+/// Holds pre-reserved Create capacity and the same live support payload.
+pub struct OriginPlanPermit {
+    client: AttemptRootClient,
+}
+
+impl std::fmt::Debug for OriginPlanPermit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OriginPlanPermit")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for OriginPlanPermit {
+    fn drop(&mut self) {
+        self.client
+            .payload
+            .origin_plans
+            .fetch_sub(1, Ordering::AcqRel);
+        self.client.payload.changed.notify_one();
+    }
+}
+
 /// Original generation is paid before allocation is possible. Losing an
 /// unallocated permit is the sole no-allocation path; no task/Arc exists yet.
 pub struct AttemptPermit {
@@ -265,6 +298,25 @@ impl AttemptPermit {
     }
 }
 impl AttemptRootClient {
+    pub fn reserve_origin_plan(&self) -> Result<OriginPlanPermit, AdmissionRefusal> {
+        let _admission = self
+            .payload
+            .admission
+            .lock()
+            .map_err(|_| AdmissionRefusal::Unavailable)?;
+        if ORIGIN_PLAN_BYTES == 0
+            || self.payload.sealed.load(Ordering::Acquire)
+            || self.payload.marker.ledger.load(Ordering::Acquire)
+            || self.payload.origin_plans.load(Ordering::Acquire) >= ATTEMPT_SLOTS
+        {
+            return Err(AdmissionRefusal::Unavailable);
+        }
+        self.payload.origin_plans.fetch_add(1, Ordering::AcqRel);
+        Ok(OriginPlanPermit {
+            client: self.clone(),
+        })
+    }
+
     pub fn reserve(&self) -> Result<AttemptPermit, AdmissionRefusal> {
         let _admission = self
             .payload
@@ -454,6 +506,7 @@ impl AttemptRootLifecycle {
             move || Payload {
                 identity,
                 admission: Mutex::new(()),
+                origin_plans: AtomicUsize::new(0),
                 records: std::array::from_fn(|_| {
                     Mutex::new(Record {
                         generation: 0,
@@ -494,7 +547,10 @@ impl AttemptRootLifecycle {
             // transport aliases drain. Cancellation or expiry leaves this
             // exact lease/client available for a later shutdown observer.
             tokio::time::timeout_at(deadline.into(), async {
-                while client.held() != 0 || replies_held(&client.payload) != 0 {
+                while client.held() != 0
+                    || replies_held(&client.payload) != 0
+                    || client.payload.origin_plans.load(Ordering::Acquire) != 0
+                {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
@@ -681,6 +737,7 @@ pub async fn bookkeeping_fixture() -> (
             move || Payload {
                 identity,
                 admission: Mutex::new(()),
+                origin_plans: AtomicUsize::new(0),
                 records: std::array::from_fn(|_| {
                     Mutex::new(Record {
                         generation: 0,
@@ -841,6 +898,29 @@ mod tests {
         );
         assert!(root.shutdown(Instant::now()).await.is_err());
     }
+    #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+    #[tokio::test]
+    async fn paid_origin_plan_slots_refuse_overflow_and_wait_for_live_permits() {
+        let (_dir, _runtime, mut root, client) = bookkeeping_fixture().await;
+        let mut permits = (0..ATTEMPT_SLOTS)
+            .map(|_| client.reserve_origin_plan().expect("paid origin slot"))
+            .collect::<Vec<_>>();
+        assert!(client.reserve_origin_plan().is_err());
+        drop(permits.pop());
+        permits.push(
+            client
+                .reserve_origin_plan()
+                .expect("reclaimed original slot"),
+        );
+        assert!(root.shutdown(Instant::now()).await.is_err());
+        assert!(client.reserve_origin_plan().is_err());
+        drop(permits);
+        drop(client);
+        root.shutdown(Instant::now() + std::time::Duration::from_secs(2))
+            .await
+            .expect("all origin plans released before support");
+    }
+
     #[tokio::test]
     async fn preallocation_cancellation_and_seal_refuse_all_new_attempt_and_reply_allocations() {
         let (_dir, _runtime, mut root, client) = bookkeeping_fixture().await;

@@ -23,7 +23,7 @@
   const PREPARE_ACTION_TAG = "prepare";
   // Bounds the server already enforces, restated here so a malformed
   // preparation is refused before it reaches a second decode pipeline rather
-  // than after. Sources: crates/plurxd/src/transcode.rs MAX_HEIGHT, and
+  // than after. Sources: crates/plurxd-media-core/src/transcode.rs MAX_HEIGHT, and
   // playback_control.rs MAX_MEDIA_MILLIS / EffectiveSelection / is_node_relative_playlist.
   const MAX_HEIGHT = 2160;
   const MAX_MEDIA_MS = 366 * 24 * 60 * 60 * 1_000;
@@ -405,6 +405,7 @@
       // marked on it, and each exchange reports that mark as `sent`.
       this.clock = value.clock || null;
       this.onExchange = typeof value.onExchange === "function" ? value.onExchange : function () {};
+      this.onAuthorityLost = typeof value.onAuthorityLost === "function" ? value.onAuthorityLost : function () {};
       this.sequence = 0;
       this.acceptedSequence = 0;
       this.inFlight = false;
@@ -477,12 +478,16 @@
         // A late cadence timer is a clock discontinuity; its owner may already
         // have started the exchange that revalidates.
         if (armed) this.clock.fired(armed);
-        if (!this.inFlight) this.notify();
+        if (this.inFlight) return;
+        // A retry is the exact request already on the wire, not a new
+        // observation. A stopping or detached reporter has no fresh capture
+        // to offer, and its uncertain request must still be resent.
+        if (!this.notify() && this.retryRequest !== null) this.drain();
       }, delay);
     }
 
     async drain() {
-      if (this.stopped || this.inFlight || !this.pending) return;
+      if (this.stopped || this.inFlight || (!this.pending && this.retryRequest === null)) return;
       const now = this.now();
       const rateAllowedAt = this.lastStartedAt === null
         ? 0 : this.lastStartedAt + MIN_EXCHANGE_MS;
@@ -586,6 +591,7 @@
             || (response.action.type === "terminal"
               && sameAttachment(requestCapture, this.capture()))) {
           this.stop();
+          this.onAuthorityLost();
           return;
         }
       } catch (error) {
@@ -608,6 +614,7 @@
             || (status === 503 && ["control_unavailable", "serving_fenced"].includes(reportedError.code));
           const retryableTransport = status === 408 || status === 0 || !Number.isFinite(status);
           if (ownerChanged) {
+            this.onAuthorityLost();
             this.nextAllowedAt = this.now() + retryDelay(reportedError, MIN_EXCHANGE_MS);
           } else if (!terminalProtocolError && (retryableControl || retryableTransport)) {
             this.retryRequest = request;
@@ -616,6 +623,7 @@
             this.nextAllowedAt = this.now() + retryDelay(reportedError, fallback);
           } else if (status !== 410 || sameAttachment(requestCapture, this.capture())) {
             this.stop();
+            this.onAuthorityLost();
           } else {
             // Definitive death belongs to the old attachment, including any
             // retry it left queued. The successor keeps its whole capture.

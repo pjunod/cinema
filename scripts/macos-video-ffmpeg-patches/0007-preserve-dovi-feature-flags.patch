@@ -1,0 +1,30 @@
+Carry the ten dv_feature_flags bits after dv_md_compression through the
+shared MOV and Matroska configuration record (Dolby Vision ISOBMFF 2.7.1).
+av_dovi_alloc zero-initializes the record. Older, short configurations and
+newly generated configurations therefore start with no feature flags.
+
+--- a/libavutil/dovi_meta.h
++++ b/libavutil/dovi_meta.h
+@@ -49,2 +49,3 @@
+  * uint8_t  dv_md_compression, the compression method in use
++ * uint16_t dv_feature_flags, the 10 feature flags in bitstream order
+  * @endcode
+@@ -64,2 +65,3 @@
+     uint8_t dv_md_compression;
++    uint16_t dv_feature_flags;
+ } AVDOVIDecoderConfigurationRecord;
+--- a/libavformat/dovi_isom.c
++++ b/libavformat/dovi_isom.c
+@@ -62,2 +62,4 @@
+         dovi->dv_md_compression = (buf >> 2) & 0x03; // 2 bits
++        if (size >= 6)
++            dovi->dv_feature_flags = ((buf & 0x03) << 8) | *buf_ptr;
+     } else {
+@@ -104,4 +106,5 @@
+     put_bits(&pb, 2, dovi->dv_md_compression & 0x03);
++    put_bits(&pb, 10, dovi->dv_feature_flags & 0x3ff);
+-
+-    put_bits(&pb, 26, 0); /* reserved */
++
++    put_bits(&pb, 16, 0); /* reserved */
+     put_bits32(&pb, 0); /* reserved */

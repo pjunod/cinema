@@ -14,8 +14,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
+import math
 from pathlib import Path
 import re
+import shlex
 import tomllib
 
 # Existing GitHub-style rows inherit platform labels by default. Dedicated
@@ -24,15 +26,37 @@ IMPLICIT = "self-hosted"
 # These repository-scoped Forgejo workers advertise exact role labels, without
 # GitHub's implicit generic labels. Only these reviewed local selector shapes
 # are accepted; an unknown or mixed alias cannot disappear from fleet checks.
+# Label sets only a scaler-launched VM carries (the roster's `scaler_pools`). No runner row may
+# carry them: FORGEJO_ROLE_LABELS leaves them out, so `rostered_runners` refuses such a row.
+SCALER_LABEL_SETS = frozenset({("ci-nonvoter-archive-amd64",)})
+# `ci-nonvoter-heavy-amd64` is the multi-host heavy test pool;
+# `ci-nonvoter-release-amd64` applies the same bounds to qualified publishing hosts.
 FORGEJO_ROLE_LABEL_SETS = frozenset({
+    ("ci-nonvoter-release-amd64",),
     ("ci-nonvoter-heavy-amd64",),
+    ("ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64"),
     ("ci-nonvoter-compile-amd64",),
     ("ci-nonvoter-store",),
     ("incus", "ci-nonvoter-heavy-amd64"),
-})
+}) | SCALER_LABEL_SETS
 FORGEJO_ROLE_LABELS = frozenset({
     "ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store",
+    "ci-nonvoter-release-amd64",
 })
+RUST_PARTITION_RUNS_ON = re.compile(
+    r"(?m)^ +runs-on: \$\{\{ fromJSON\(needs\.scope\.outputs\.execution_mode"
+    r" == 'official-image' && (?:needs\.scope\.outputs\.measure_coverage != 'true' && )?"
+    r"\(matrix\.partition == 'core' \|\| matrix\.partition == 'store'\)"
+    r" && '(\[[^'\n]*\])'"
+    r" \|\| '(\[[^'\n]*\])'\) \}\}$"
+)
+
+
+# The Rust unit archive job: the AWS archive pool or the compile pool, as a repository variable says.
+ARCHIVE_RUNS_ON = re.compile(
+    r"(?m)^ +runs-on: \$\{\{ fromJSON\(vars\.RUST_UNITS_ARCHIVE == 'aws'"
+    r" && '(\[[^'\n]*\])' \|\| '(\[[^'\n]*\])'\) \}\}$"
+)
 
 
 def load_roster(source: str | Path) -> dict:
@@ -65,12 +89,8 @@ def rostered_runners(roster: dict) -> tuple[tuple[str, frozenset[str]], ...]:
     return tuple(result)
 
 
-def self_hosted_label_sets(block: str) -> list[tuple[str, ...]]:
-    """Every self-hosted label set a job's `runs-on` can resolve to.
-
-    A job either names the labels as a YAML flow sequence or reads the same
-    sequence from a matrix key. Parse the arrays that are actually there.
-    """
+def workflow_label_sets(block: str) -> list[tuple[str, ...]]:
+    """Read literal labels, matrix label arrays and the bounded Rust selector."""
     direct = [
         tuple(part.strip().strip("\"'") for part in literal.split(","))
         for literal in re.findall(r"(?m)^ +runs-on: \[([^]]+)\]$", block)
@@ -79,8 +99,189 @@ def self_hosted_label_sets(block: str) -> list[tuple[str, ...]]:
         tuple(json.loads(literal))
         for literal in re.findall(r"(?m)^ +runs_on: '(\[[^']*\])'$", block)
     ]
+    routed = [tuple(json.loads(literal))
+              for pattern in (RUST_PARTITION_RUNS_ON, ARCHIVE_RUNS_ON)
+              for branches in pattern.findall(block) for literal in branches]
+    return direct + matrix + routed
+
+
+def scaler_pools(roster: dict) -> tuple[dict, ...]:
+    """The roster's `scaler_pools`: label sets no machine carries until a job asks for them.
+
+    ci-fleet's AWS overflow scaler launches a VM for each waiting job that asks for exactly these
+    labels. A pool names the one job that may ask, so nothing else can be routed to a label that
+    has no runner to fall back to.
+    """
+    pools = []
+    for pool in roster.get("scaler_pools", []):
+        labels = pool.get("labels")
+        if (set(pool) != {"name", "labels", "workflow", "job"}
+                or not all(isinstance(pool[key], str) and pool[key] for key in ("name", "workflow", "job"))
+                or not isinstance(labels, list) or not labels or len(labels) != len(set(labels))
+                or not all(isinstance(label, str) for label in labels)
+                or tuple(labels) not in SCALER_LABEL_SETS):
+            raise ValueError("a scaler pool is {name, labels, workflow, job} with a reviewed scaler label set")
+        pools.append(dict(pool))
+    if len({pool["name"] for pool in pools}) != len(pools):
+        raise ValueError("scaler pool names must be unique")
+    return tuple(pools)
+
+
+# A label class's runner label, as ci-fleet's placement accepts it.
+CLASS_LABEL = re.compile(r"[a-zA-Z0-9_.-]{1,128}")
+LABEL_CLASS_FIELDS = {"label", "max_vcpus", "max_memory_mib", "max_disk_gib", "guest_overhead_mib"}
+# A declared container below this is not a usable job (ci-fleet's catalog ignores it too).
+MIN_DECLARED_MIB = 128
+
+
+def label_classes(roster: dict) -> tuple[dict, ...]:
+    """The roster's `label_classes`: Firecracker label classes and the largest job each runs.
+
+    ci-fleet places every job whose `runs-on` is exactly a class's label in a
+    one-job VM no larger than the class's `max_profile` (its controller config),
+    and refuses a job that needs more. A row repeats that ceiling here, with the
+    memory the guest keeps for itself, so `class_ceiling_breaches` can refuse the
+    workflow change that outgrows its class on the pull request that makes it.
+    ci-fleet's drift reports a row that disagrees with the live controller.
+    """
+    rows = roster.get("label_classes", [])
+    if not isinstance(rows, list):
+        raise ValueError("label_classes is a list of [[label_classes]] rows")
+    classes = []
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != LABEL_CLASS_FIELDS
+                or not isinstance(row["label"], str) or not CLASS_LABEL.fullmatch(row["label"])
+                or any(type(row[key]) is not int or not 0 < row[key] < 2**31
+                       for key in LABEL_CLASS_FIELDS - {"label"})):
+            raise ValueError("a label class is {label, max_vcpus, max_memory_mib, max_disk_gib, "
+                             "guest_overhead_mib} with positive whole numbers")
+        classes.append(dict(row))
+    if len({row["label"] for row in classes}) != len(classes):
+        raise ValueError("label class labels must be unique")
+    return tuple(classes)
+
+
+def _mib(value: str) -> int | None:
+    match = re.fullmatch(r"(\d{1,8})([kmg]?)", value.lower())
+    if not match:
+        return None
+    amount, unit = int(match[1]), match[2]
+    numerator, denominator = {"": (1, 2**20), "k": (1, 1024), "m": (1, 1), "g": (1024, 1)}[unit]
+    return (amount * numerator + denominator - 1) // denominator
+
+
+def container_limits(options: str) -> dict:
+    """`vcpus` (float) and `memory_mib` a job's container `options` declare, as
+    ci-fleet's catalog reads them (`--cpus`, `--memory`); absent when undeclared."""
+    limits = {}
+    try:
+        words = iter(shlex.split(options or ""))
+        for word in words:
+            flag, equals, value = word.partition("=")
+            if flag in ("--cpus", "--memory"):
+                limits[flag] = value if equals else next(words, "")
+    except ValueError:
+        return {}
+    result = {}
+    cpu, memory = limits.get("--cpus", ""), _mib(limits.get("--memory", ""))
+    if re.fullmatch(r"\d{1,5}(?:\.\d{1,6})?", cpu) and float(cpu) > 0:
+        result["vcpus"] = float(cpu)
+    if memory:
+        result["memory_mib"] = memory
+    return result
+
+
+def unreadable_container(options: str | None) -> str | None:
+    """Why a job's container `options` cannot be judged, or None when they can.
+
+    `None` options (an expression, a folded or inline mapping, an unbalanced
+    quote) cannot be read; nor can a `--memory`/`-m`/`--cpus` the catalog would
+    not read (bytes, `GB`, an expression). A class check passes such a job only
+    by refusing it, so it says why."""
+    if options is None:
+        return "its container options are not one plain `options:` line or a simple folded `>-` value"
+    if "${{" in options:
+        return "its container options use an expression"
+    try:
+        words = shlex.split(options)
+    except ValueError:
+        return "its container options do not parse"
+    read = container_limits(options)
+    for word in words:
+        flag = word.partition("=")[0]
+        cluster = re.match(r"-([A-Za-z]+)", word) if not word.startswith("--") else None
+        if cluster and "m" in cluster[1]:
+            return "its container options set memory with -m; write --memory"
+        if flag == "--memory" and "memory_mib" not in read:
+            return "its container --memory is not a whole number with an optional k, m or g"
+        if flag == "--cpus" and "vcpus" not in read:
+            return "its container --cpus is not a number"
+    return None
+
+
+def declared_guest(job: WorkflowJob, overhead_mib: int) -> tuple[int, int]:
+    """`(vCPUs, MiB)` of the smallest guest a job's declared container fits: whole
+    vCPUs for `--cpus` and `--memory` plus the guest's own `overhead_mib`. An
+    undeclared dimension is 0. ci-fleet sizes a class job with the same arithmetic."""
+    limits = container_limits(job.container_options or "")
+    memory = limits.get("memory_mib", 0)
+    return (math.ceil(limits.get("vcpus", 0)), memory + overhead_mib if memory >= MIN_DECLARED_MIB else 0)
+
+
+def class_ceiling_breaches(workflows: list[Workflow], roster: dict) -> list[str]:
+    """Jobs whose declared container needs more than their label class's maximum.
+
+    ci-fleet refuses such a job when it is queued, and it waits until someone
+    acts, so the workflow change that makes it is refused here instead. Each
+    entry names the job, what it needs, the class maximum and the fixes. A job
+    that names a class label in a `runs-on` this reader cannot resolve, or whose
+    container it cannot read, is refused too: the check fails closed. Disk is
+    not judged: the cargo cache's `disk-gb` is free space it prefers, not a need.
+    """
+    found = []
+    fix = ("Shrink the container, move the job to a larger class, or raise this class's max_profile in "
+           "the ci-fleet controller config (a reviewed ci-fleet change) and then its [[label_classes]] row "
+           "in validation/runner-fleet.toml.")
+    for row in label_classes(roster):
+        label, ceiling = row["label"], (row["max_vcpus"], row["max_memory_mib"])
+        mention = re.compile(r"(?<![\w.-])" + re.escape(label) + r"(?![\w.-])")
+        for workflow in workflows:
+            if mention.search(workflow.text) and not any(mention.search(job.block) for job in workflow.jobs):
+                # Named outside every job this reader parsed: CRLF line endings, another indent.
+                found.append(f"{workflow.file} names label class `{label}` outside any job this check can read "
+                             f"(it reads two-space job keys and LF line endings), so its jobs cannot be checked.")
+                continue
+            for job in workflow.jobs:
+                named = (label,) in job.literal_label_sets
+                where = f"{workflow.file} job `{job.key}` ({job.name})"
+                if not named:
+                    if mention.search(job.block):
+                        found.append(f"{where} names label class `{label}` in a form this check cannot read. "
+                                     f"Write `runs-on: {label}` (or `[{label}]`) so its container is checked.")
+                    continue
+                if not job.has_container:
+                    continue
+                reason = unreadable_container(job.container_options)
+                if reason:
+                    found.append(f"{where} runs on label class `{label}` but {reason}, so its size cannot be "
+                                 f"checked against the class maximum. Write one plain `options:` line with "
+                                 f"--cpus and --memory.")
+                    continue
+                needed = declared_guest(job, row["guest_overhead_mib"])
+                if all(need <= limit for need, limit in zip(needed, ceiling)):
+                    continue
+                found.append(
+                    f"{where} runs on label class `{label}` and declares a container that needs {needed[0]} vCPU / "
+                    f"{needed[1]} MiB (container --memory plus the guest's {row['guest_overhead_mib']} MiB); the "
+                    f"class maximum is {ceiling[0]} vCPU / {ceiling[1]} MiB. ci-fleet would refuse every attempt. "
+                    + fix)
+    return found
+
+
+def self_hosted_label_sets(block: str) -> list[tuple[str, ...]]:
+    """Every self-hosted label set a job's `runs-on` can resolve to."""
     result = []
-    for labels in (*direct, *matrix):
+    for labels in workflow_label_sets(block):
         if not all(isinstance(label, str) and label for label in labels):
             raise ValueError("runner selector labels must be nonempty strings")
         dedicated = any(label.startswith("ci-nonvoter-") for label in labels)
@@ -103,6 +304,13 @@ class WorkflowJob:
     conditional: bool
     condition: str = ""
     uses: str = ""  # a reusable workflow this job calls, by file name
+    # Every label set `runs-on` can name, a bare scalar label included (a label class's).
+    literal_label_sets: tuple[tuple[str, ...], ...] = ()
+    # The job container's plain `options:` line ("" without one), or None when the job has
+    # a container whose options are not one plain line (folded, inline, an expression).
+    container_options: str | None = ""
+    has_container: bool = False
+    block: str = field(default="", repr=False, compare=False)  # the job's own text
 
     @property
     def runs_after_failure(self) -> bool:
@@ -123,6 +331,7 @@ class Workflow:
     file: str
     jobs: list[WorkflowJob] = field(default_factory=list)
     schedules: list[str] = field(default_factory=list)
+    text: str = field(default="", repr=False)  # the file as read
 
 
 def parse_workflow(file: str, text: str) -> Workflow:
@@ -133,7 +342,7 @@ def parse_workflow(file: str, text: str) -> Workflow:
     contract tests already rely on, so this reads it with the same regexes
     rather than adding a YAML dependency to the collector host.
     """
-    workflow = Workflow(file=file)
+    workflow = Workflow(file=file, text=text)
     workflow.schedules = re.findall(r"(?m)^\s*- cron: [\"']([^\"']+)[\"']", text)
     body = re.split(r"(?m)^jobs:\n", text, maxsplit=1)
     if len(body) != 2:
@@ -145,7 +354,10 @@ def parse_workflow(file: str, text: str) -> Workflow:
         key = start.group(1)
         name = re.search(r"(?m)^    name: (.+)$", block)
         condition = re.search(r"(?m)^    if: ?(.*)\n((?:      .*\n)*)", block + "\n")
-        uses = re.search(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)", block)
+        uses = re.search(r"(?m)^    uses: \./\.(?:forgejo|github)/workflows/([^\s@]+)", block)
+        scalar = re.search(r"""(?m)^    runs-on: +(["']?)([A-Za-z0-9_.-]+)\1(?: +#.*)? *$""", block)
+        literal_label_sets = [*workflow_label_sets(block), *([(scalar[2],)] if scalar else [])]
+        container = _container_options(block)
         workflow.jobs.append(
             WorkflowJob(
                 workflow=file,
@@ -156,9 +368,95 @@ def parse_workflow(file: str, text: str) -> Workflow:
                 conditional=condition is not None,
                 condition=" ".join((condition.group(1) + " " + condition.group(2)).split()) if condition else "",
                 uses=uses.group(1) if uses else "",
+                literal_label_sets=tuple(literal_label_sets),
+                container_options=container[1],
+                has_container=container[0],
+                block=block,
             )
         )
     return workflow
+
+
+# The keys a job container may set for the class check to read it; the nested ones hold mappings or lists.
+CONTAINER_KEYS = frozenset({"image", "options", "credentials", "env", "volumes", "ports"})
+NESTED_CONTAINER_KEYS = frozenset({"credentials", "env", "volumes", "ports"})
+
+
+def _plain_value(value: str) -> str | None:
+    """A one-line YAML value as written, unquoted, without a trailing comment;
+    None for anything else (an alias, anchor, tag, block or flow value)."""
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        inner = value[1:-1]
+        return None if value[0] in inner else inner
+    if not value or value[0] in "'\"*&!>|{[%@`":
+        return None
+    return re.sub(r"\s+#.*$", "", value)
+
+
+def _container_options(block: str) -> tuple[bool, str | None]:
+    """`(has a container, its options)` for one job's text.
+
+    The class check reads one shape only, the one this repository writes: a
+    `container:` block whose children sit two spaces deeper, are keys from
+    CONTAINER_KEYS, and give `options:` on one plain line or as a folded
+    (`>` or `>-`) value whose lines share one deeper indent, joined by spaces.
+    Options are "" when the container sets none, and None for anything else
+    (an inline mapping, an alias or merge key, a literal or continued value,
+    another indent), which the check refuses rather than guess at.
+    """
+    head = re.search(r"(?m)^    container:(.*)$", block)
+    if not head:
+        return False, ""
+    inline = head.group(1).strip()
+    if inline and not inline.startswith("#"):
+        # `container: image` sets no options; anything else inline is not read.
+        image = _plain_value(inline)
+        return True, "" if image is not None and re.fullmatch(r"[A-Za-z0-9_./:@-]+", image) else None
+    options, nested = "", False
+    seen_options = False
+    folded: list[str] | None = None  # the lines of a folded (`>-`) options value being read
+    fold_indent = 0
+    for line in block[head.end():].splitlines()[1:]:
+        indent = len(line) - len(line.lstrip(" "))
+        if folded is not None:
+            if line.strip() and indent > 6 and (not folded or indent == fold_indent):
+                if line.lstrip().startswith("#") or "\t" in line:
+                    return True, None  # text, not a comment, inside a folded value: not read
+                fold_indent = indent
+                folded.append(line.strip())
+                continue
+            if not line.strip() or not folded:
+                return True, None  # a blank line keeps a newline in the value; an empty fold is not read
+            options, folded = " ".join(folded), None
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if indent <= 4 and line[indent:indent + 1] != "\t":
+            break
+        if indent == 6:
+            key = re.fullmatch(r"      ([a-z]+):(.*)", line)
+            if not key or key[1] not in CONTAINER_KEYS:
+                return True, None
+            nested = key[1] in NESTED_CONTAINER_KEYS
+            if key[1] == "options":
+                if seen_options:
+                    return True, None
+                seen_options = True
+                if re.fullmatch(r"\s*>-?\s*", key[2]):
+                    folded = []  # a folded value: its lines joined by spaces
+                    continue
+                value = _plain_value(key[2])
+                if value is None:
+                    return True, None
+                options = value
+            continue
+        if not nested:
+            return True, None  # a deeper line under image or options: a continued or block value
+    if folded is not None:
+        if not folded:
+            return True, None
+        options = " ".join(folded)
+    return True, options
 
 
 def _needs(block: str) -> tuple[str, ...]:

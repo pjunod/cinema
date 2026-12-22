@@ -133,6 +133,11 @@ def git(*arguments):
     return subprocess.check_output(["git", *arguments], text=True, timeout=10).strip()
 
 
+def read_workflow(commit, path, read=git):
+    """Read a producer from its exact commit in either workflow layout."""
+    return read("show", commit + ":" + mirror_guard.git_workflow_path(commit, path))
+
+
 def commit_available(commit):
     """A force push can remove a journal's commit from this checkout.
 
@@ -366,7 +371,7 @@ def authenticate_journal(api, scope, artifact, env, candidates, skipped_history)
     # Before any git read: the PR #997 force push left a journal whose commit
     # was gone, and reading its workflow crashed prepare outright.
     require(commit_available(commit), f"commit {commit} is not available in this checkout")
-    producer_commands = run_commands(mirror_guard.strip(git("show", commit + ":.github/workflows/main-fast-lane.yml")))
+    producer_commands = run_commands(mirror_guard.strip(read_workflow(commit, ".forgejo/workflows/main-fast-lane.yml", git)))
     require(adapter_workflow(producer_commands)
             and journal["producer_blob"] == git("rev-parse", commit + ":validation/main_preflight_adoption.py")
             and journal["manifest_blob"] == git("rev-parse", commit + ":" + str(MANIFEST)),

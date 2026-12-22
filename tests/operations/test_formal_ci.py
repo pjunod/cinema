@@ -10,9 +10,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = (
-    ".github/workflows/ci.yml",
-    ".github/workflows/effort-ci.yml",
-    ".github/workflows/main-fast-lane.yml",
+    ".forgejo/workflows/ci.yml",
+    ".forgejo/workflows/effort-ci.yml",
+    ".forgejo/workflows/main-fast-lane.yml",
 )
 
 
@@ -98,8 +98,9 @@ class FormalWorkflowContracts(unittest.TestCase):
                 labels = {value.strip() for value in selector.group(1).split(",")}
                 self.assertTrue({"self-hosted", "Linux", "X64", "lab", "general"}.issubset(labels))
                 self.assertIn("high-cpu", labels)
-                _, history = step_block(preflight, "Audit corrective-history evidence")
-                self.assertIn("run: make history-check", history)
+                if not path.endswith("main-fast-lane.yml"):
+                    _, history = step_block(preflight, "Audit corrective-history evidence")
+                    self.assertIn("run: make history-check", history)
                 _, smoke = step_block(preflight, "Complete the bounded formal smoke configuration")
                 self.assertRegex(smoke, r"(?m)^\s*run: python3 scripts/check-formal smoke --package durable-jobs --cache-dir target/formal-toolchain$")
         # Placement buys capacity; the model's required completion bound stays
@@ -127,9 +128,9 @@ class FormalWorkflowContracts(unittest.TestCase):
 
     def test_final_gate_still_requires_preflight(self) -> None:
         expected = {
-            ".github/workflows/ci.yml": "Main promotion gate",
-            ".github/workflows/effort-ci.yml": "Effort development gate",
-            ".github/workflows/main-fast-lane.yml": "Main promotion gate",
+            ".forgejo/workflows/ci.yml": "Main promotion gate",
+            ".forgejo/workflows/effort-ci.yml": "Effort development gate",
+            ".forgejo/workflows/main-fast-lane.yml": "Main promotion gate",
         }
         for path, name in expected.items():
             with self.subTest(workflow=path):

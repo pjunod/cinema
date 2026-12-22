@@ -8,6 +8,7 @@ import configparser
 import glob
 import hashlib
 import importlib.util
+import io
 import os
 import re
 import shutil
@@ -43,6 +44,49 @@ class Packaging(unittest.TestCase):
             release.companion_assets([asset, asset], origin)
         with self.assertRaises(ValueError):
             release.companion_assets([{**asset, "uuid": "../wrong"}], origin)
+
+    def test_companion_oidc_reads_only_scoped_attachments(self):
+        path = os.path.join(ROOT, "packaging/attach-apt-release.py")
+        spec = importlib.util.spec_from_file_location("attach_apt_release", path)
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+        origin = "https://forge.invalid"
+        endpoint = f"{origin}/api/actions/_apis/pipelines/workflows/41/idtoken"
+        attachment = f"{origin}/attachments/01234567-89ab-cdef-0123-456789abcdef"
+        environment = {
+            "CINEMA_RELEASE_ATTACHMENT_AUDIENCE": "u:1:01234567-89ab-cdef-0123-456789abcdef",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": f"{endpoint}?placeholder=true",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "oidc-request-test-token",
+        }
+        opener = mock.Mock()
+        opener.open.side_effect = [io.BytesIO(b'{"value":"test.read.token"}'),
+                                   io.BytesIO(b"staged manifest")]
+        with mock.patch.dict(os.environ, environment):
+            read_attachment = release.oidc_attachment_reader(opener, origin)
+            with read_attachment(attachment) as response:
+                self.assertEqual(response.read(), b"staged manifest")
+            for invalid in (attachment.replace(origin, "https://other.invalid"),
+                            f"{origin}/api/v1/repos/o/r/releases", attachment + "?foo=bar"):
+                with self.assertRaisesRegex(ValueError, "protected byte route"):
+                    read_attachment(invalid)
+
+        mint, download = [call.args[0] for call in opener.open.call_args_list]
+        self.assertEqual(
+            mint.full_url,
+            f"{endpoint}?placeholder=true&audience=u%3A1%3A01234567-89ab-cdef-0123-456789abcdef",
+        )
+        self.assertEqual(mint.get_header("Authorization"), "Bearer oidc-request-test-token")
+        self.assertEqual(download.full_url, attachment)
+        self.assertEqual(download.get_header("Authorization"), "Bearer test.read.token")
+        self.assertEqual(download.get_method(), "GET")
+
+        opener.reset_mock()
+        for invalid in (f"https://other.invalid{endpoint.removeprefix(origin)}",
+                        f"{origin}/other/path", f"{endpoint}?audience=already-set"):
+            with mock.patch.dict(os.environ, environment | {"ACTIONS_ID_TOKEN_REQUEST_URL": invalid}):
+                with self.assertRaisesRegex(ValueError, "Unexpected Forgejo Actions OIDC endpoint"):
+                    release.oidc_attachment_reader(opener, origin)
+        opener.open.assert_not_called()
 
     def test_desktop_entry_handles_the_scheme(self):
         entry = configparser.ConfigParser(interpolation=None)
@@ -92,11 +136,44 @@ class Packaging(unittest.TestCase):
 
 class BinarySelection(unittest.TestCase):
     @mock.patch.dict(os.environ, {}, clear=True)
-    def test_system_mpv_wins_even_when_legacy_bundle_is_executable(self):
+    def test_cinema_jellyfin_wrapper_wins_over_system_mpv(self):
         with mock.patch.object(mpv.os, "access", return_value=True) as access, \
+                mock.patch.object(mpv, "_probe_version", return_value="") as probe, \
+                mock.patch.object(mpv.shutil, "which") as which:
+            self.assertEqual(mpv.resolve_binary(), "/usr/lib/plurx/cinema-jellyfin/mpv")
+        access.assert_called_once_with("/usr/lib/plurx/cinema-jellyfin/mpv", os.X_OK)
+        probe.assert_called_once_with("/usr/lib/plurx/cinema-jellyfin/mpv")
+        which.assert_not_called()
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_implicit_incompatible_companion_falls_back_but_explicit_path_stays_strict(self):
+        version = "List of enabled features: native-dovi-api-1"
+        with mock.patch.object(mpv.os, "access", return_value=True), \
+                mock.patch.object(mpv, "_probe_version", side_effect=[None, version, None]) as probe:
+            self.assertEqual(mpv.resolve_renderer(), (mpv.DEFAULT_BINARY, True))
+            self.assertEqual(mpv.resolve_renderer(mpv.JELLYFIN_BINARY), (mpv.JELLYFIN_BINARY, False))
+        self.assertEqual(probe.call_args_list, [
+            mock.call(mpv.JELLYFIN_BINARY), mock.call(mpv.DEFAULT_BINARY), mock.call(mpv.JELLYFIN_BINARY),
+        ])
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_renderer_reuses_the_companion_compatibility_probe_for_dolby_vision(self):
+        version = "List of enabled features: native-dovi-api-1"
+        with mock.patch.object(mpv.os, "access", return_value=True), \
+                mock.patch.object(mpv, "_probe_version", return_value=version) as probe:
+            self.assertEqual(mpv.resolve_renderer(), (mpv.JELLYFIN_BINARY, True))
+        probe.assert_called_once_with(mpv.JELLYFIN_BINARY)
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_system_mpv_wins_even_when_legacy_bundle_is_executable(self):
+        with mock.patch.object(mpv.os, "access",
+                               side_effect=lambda path, mode: path != mpv.JELLYFIN_BINARY) as access, \
                 mock.patch.object(mpv.shutil, "which") as which:
             self.assertEqual(mpv.resolve_binary(), "/usr/bin/mpv")
-        access.assert_called_once_with("/usr/bin/mpv", os.X_OK)
+        self.assertEqual(access.call_args_list, [
+            mock.call("/usr/lib/plurx/cinema-jellyfin/mpv", os.X_OK),
+            mock.call("/usr/bin/mpv", os.X_OK),
+        ])
         which.assert_not_called()
 
     @mock.patch.dict(os.environ, {"PLURX_PLAYER_MPV": "/custom/env-mpv"}, clear=True)
@@ -122,6 +199,21 @@ class RendererCapability(unittest.TestCase):
         with mock.patch.object(mpv.subprocess, "run", return_value=result) as run:
             capable = mpv.native_dovi_capable("/chosen/mpv")
         return capable, run
+
+    def test_pipewire_output_is_read_from_the_driver_list(self):
+        listing = "Available audio outputs:\n  pipewire        PipeWire audio output\n  pulse           PulseAudio audio output\n"
+        with mock.patch.object(mpv.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, stdout=listing)) as run:
+            self.assertTrue(mpv.pipewire_output("/chosen/mpv"))
+        self.assertEqual(run.call_args.args[0], ["/chosen/mpv", "--no-config", "--ao=help"])
+        # mpv 0.34 has no PipeWire output; a failed or missing probe is not one.
+        for result in (subprocess.CompletedProcess([], 0, stdout="Available audio outputs:\n  pulse  PulseAudio\n"),
+                       subprocess.CompletedProcess([], 1, stdout=listing), OSError("missing"),
+                       subprocess.TimeoutExpired("mpv", 3)):
+            with self.subTest(result=result), mock.patch.object(
+                    mpv.subprocess, "run",
+                    **({"side_effect": result} if isinstance(result, Exception) else {"return_value": result})):
+                self.assertFalse(mpv.pipewire_output("/chosen/mpv"))
 
     def test_compiled_capability_marker_enables_native_dolby_vision(self):
         capable, run = self.probe("mpv v0.42.0\nList of enabled features: lua native-dovi-api-1 vulkan\n")
@@ -259,7 +351,12 @@ class PrivateBuild(unittest.TestCase):
     def test_package_ships_only_the_frontend_and_depends_on_system_mpv(self):
         control = read("debian/control")
         depends = re.search(r"^Depends: (.*)$", control, re.M).group(1).split(", ")
-        self.assertIn("mpv", depends)
+        # The launcher drives mpv through user-data/ properties, which mpv
+        # 0.36 introduced; an older system mpv (Debian 12 ships 0.35.1)
+        # refuses the first set_property and every play exits 5.
+        self.assertIn("mpv (>= 0.36)", depends)
+        recommends = re.search(r"^Recommends: (.*)$", control, re.M).group(1).split(", ")
+        self.assertIn("plurx-cinema-jellyfin-runtime", recommends)
         self.assertNotIn("Built-Using:", control)
         self.assertNotIn("libdovi", control)
         rules = read("debian/rules")
@@ -272,6 +369,8 @@ class PrivateBuild(unittest.TestCase):
             "plurx-player usr/bin/",
             "plurx-player.desktop usr/share/applications/",
             "plurx_player/scripts/*.lua usr/lib/plurx-player/plurx_player/scripts/",
+            "plurx-setup.desktop usr/share/applications/",
+            "plurx_player/checks/* usr/lib/plurx-player/plurx_player/checks/",
         ])
         verify = read("packaging/verify-in-container.sh")
         self.assertIn('dpkg-query -L plurx-player', verify)
@@ -283,7 +382,9 @@ class PrivateBuild(unittest.TestCase):
         self.assertIn("wp_color_manager_v1 in HDR mode", control)
         self.assertIn("reports the panel's real luminance", control)
         self.assertIn("require the native-dovi-api-1 compiled capability", control)
-        self.assertIn("Recommends: desktop-file-utils, mesa-vulkan-drivers | vulkan-icd", control)
+        recommends = re.search(r"^Recommends: (.*)$", control, re.M).group(1).split(", ")
+        self.assertIn("desktop-file-utils", recommends)
+        self.assertIn("mesa-vulkan-drivers | vulkan-icd", recommends)
 
     def test_libplacebo_is_linked_in_renamed_and_hidden(self):
         # The system FFmpeg's libavfilter loads the system libplacebo into
@@ -509,6 +610,24 @@ class PatchSeries(unittest.TestCase):
         with open(os.path.join(self.tree, "a.txt"), encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "one\n2\nthree\n")
         self.assertRegex(self.describe(), r"^v1\.2\.3-plurx-2-g[0-9a-f]+$")
+
+    def test_a_last_series_entry_without_a_newline_is_still_applied(self):
+        self.patch("0001-only.patch", diff("two", "2"))
+        with open(os.path.join(self.patches, "series"), "w", encoding="utf-8") as handle:
+            handle.write("# comment\n0001-only.patch")
+        result = self.apply()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with open(os.path.join(self.tree, "a.txt"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "one\n2\nthree\n")
+
+    def test_the_script_runs_on_bash_3_2_and_bsd_find(self):
+        # macOS ships bash 3.2 and BSD find, and Linux CI has neither, so the
+        # constructs they lack are refused here rather than on a Mac.
+        with open(os.path.join(ROOT, "packaging/apply-series.sh"), encoding="utf-8") as handle:
+            code = "\n".join(line.split("#", 1)[0] if line.lstrip().startswith("#") else line
+                             for line in handle.read().splitlines())
+        for construct in ("mapfile", "readarray", "-printf", "declare -A", "${listed[@]}\""):
+            self.assertNotIn(construct, code.replace('${listed[@]+"${listed[@]}"}', ""))
 
     def test_a_patch_whose_context_does_not_match_fails(self):
         self.patch("0001-fuzzy.patch", diff("zwei", "2"))

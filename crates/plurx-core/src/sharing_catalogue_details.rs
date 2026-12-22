@@ -134,6 +134,17 @@ impl CatalogueRevisionKey {
         context.update(bytes);
         context.sign()
     }
+    /// Bind the advertised poster and the bytes selected later without exposing
+    /// the local filename, even when two replacements share an update second.
+    pub fn poster_revision(&self, updated_at: i64, filename: &str) -> String {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.key);
+        let mut context = ring::hmac::Context::with_key(&key);
+        context.update(b"plurx.sharing.poster-revision.v1\0");
+        context.update(&updated_at.to_be_bytes());
+        context.update(filename.as_bytes());
+        hex(context.sign().as_ref())
+    }
+
     /// Cryptographic factory only. Qualified schema activation owns durable
     /// insertion; catalogue reads must never call this factory to repair state.
     pub fn generate_sealed(
@@ -207,6 +218,20 @@ impl CatalogueRevisionKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sharing_poster_revision_changes_for_same_second_replacements() {
+        let key = CatalogueRevisionKey {
+            server: Uuid::new_v4(),
+            epoch: Uuid::new_v4(),
+            key: [13; 32],
+        };
+        let first = key.poster_revision(42, "poster-v1.jpg");
+        assert_eq!(first, key.poster_revision(42, "poster-v1.jpg"));
+        assert_ne!(first, key.poster_revision(42, "poster-v2.jpg"));
+        assert_ne!(first, key.poster_revision(43, "poster-v1.jpg"));
+        assert_eq!(first.len(), 64);
+    }
+
     #[test]
     fn sharing_detail_presentation_accepts_legacy_and_bounds_cached_ratings() {
         let legacy = serde_json::json!({"item":{"item_id":"1","library_id":"2","parent_id":null,"kind":"movie","title":"Movie","sort_title":"Movie","year":2024,"overview":null,"genres":[],"season_number":null,"episode_number":null},"files":[]});
@@ -509,6 +534,13 @@ pub struct SourceSkipRegion {
     pub start_ms: i64,
     pub end_ms: i64,
 }
+/// The Source's Dolby Vision record facts, for a receiver's labels only.
+///
+/// No receiver routes a shared file from these: the Source plans every shared
+/// decision and Start from its own store, which also holds facts this closed
+/// shape leaves out, such as `DolbyVisionFacts::in_band_only`. Do not build a
+/// receiver-side routing decision on them; one would need those facts on the
+/// wire first, as an explicitly requested extension older receivers never see.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceDolbyVision {

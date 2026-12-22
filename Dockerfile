@@ -2,33 +2,52 @@
 
 ARG PLURX_MEDIA_RUNTIME_REPOSITORY=ghcr.io/pjunod/cinema-media-runtime
 
-# Pinned by digest: `1-bookworm` floats, and what floats with it is this
-# image's Debian system libraries and its own rustup. The compiler is not
-# pinned here -- the toolchain layer below installs what rust-toolchain.toml
-# names -- so this digest is the system-library
-# pin, nothing more. `scripts/image-base-drift` prints this digest beside
-# the current upstream one; the weekly Rust dependency audit runs it.
-FROM rust:1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS build
+# The compiler the daemon is built with: the pinned Debian base plus the
+# toolchain rust-toolchain.toml names, and nothing of the source tree. It is a
+# stage of its own so that it can be published once and pulled, instead of
+# downloaded from static.rust-lang.org inside a build. `1-bookworm` floats, and
+# what floats with it is this image's Debian system libraries and its own
+# rustup, so the base is pinned by digest; `scripts/image-base-drift` prints
+# that digest beside the current upstream one and the weekly Rust dependency
+# audit runs it.
+#
+# Full CI's `package and smoke` does not execute this stage. It passes the
+# published copy as the named build context `build-toolchain`, which BuildKit
+# substitutes for the stage, so that build downloads no compiler and pulls no
+# base from docker.io. A runner's BuildKit cache cannot be what keeps the
+# toolchain: the arm64 packaging guest prunes its builder to a budget smaller
+# than one build, and the prune evicted this layer after every job
+# (docs/ci/RUST-TOOLCHAIN-IMAGE.md). A build given no such context (the
+# release publisher, `make docker-up` on a node, the public mirror) runs the
+# stage as written.
+#
+# The two lines below are the pin: the sha256 of this stage's instructions and
+# rust-toolchain.toml, and the index published from them. Change either input
+# and a contract fails until a pin made for the new sha256 is recorded;
+# `scripts/rust-toolchain-image pin` takes that sha256 from the publish run
+# and refuses any other. The image records it too, and the job compares the
+# pulled image's record with this tree before it compiles.
+# build-toolchain-recipe-sha256: 97d92d63413179e968a5a4c4bd4d85e3ec0753125404707454b147dd05f8f9ee
+# build-toolchain-image: noirr/plurx-rust-toolchain@sha256:9a21aba629df31b047e725d034c7df5acf0b0c330f5b079d2c7fd7e1712c29ed
+FROM rust:1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS build-toolchain
 WORKDIR /src
-# The pinned compiler is fetched here, in a layer keyed only on
-# rust-toolchain.toml, and never by the compile below. The base image's own
-# toolchain is whatever `1-bookworm` shipped; without this layer the first
-# `cargo` in the compile RUN saw rust-toolchain.toml name 1.97.1 plus
-# rustfmt/clippy, and rustup downloaded them from static.rust-lang.org inside
-# every build whose source changed (CI run 9051 failed on one network blip
-# there). BuildKit reuses this layer from the runner's persistent builder
-# (.github/actions/buildx-cache) until the toolchain file or the base digest
-# changes, so a source change no longer touches static.rust-lang.org at all.
-# It comes before every ARG and ENV below: those carry the commit (its SHA,
-# ref and time), and an instruction after a changed one misses the cache.
 COPY rust-toolchain.toml ./
 # Keep the manager provided by the pinned image while installing the toolchain.
 RUN rustup toolchain install --profile minimal --no-self-update \
     && rustc --version | grep -F "rustc $(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml) "
+
+FROM build-toolchain AS build
 # From here a missing toolchain or component is a build error, not a silent
-# download (rustup 1.28+). `COPY . .` re-copies the identical file, so the
-# toolchain installed above is the one every later cargo resolves.
+# download (rustup 1.28+).
 ENV RUSTUP_AUTO_INSTALL=0
+# The stage above, or the published image standing in for it, must carry the
+# compiler this checkout names. Checked here, offline, before any per-commit
+# ARG or ENV: those carry the commit (its SHA, ref and time), and an
+# instruction after a changed one misses the cache.
+COPY rust-toolchain.toml ./
+RUN rustc --version | grep -F "rustc $(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml) " \
+    || { echo 'FATAL: the build-toolchain stage does not carry the compiler rust-toolchain.toml names.' >&2; \
+         echo 'Publish and pin a new toolchain image: docs/ci/RUST-TOOLCHAIN-IMAGE.md.' >&2; exit 1; }
 # `.git` is not in the build context (see .dockerignore), so the build script
 # can't derive the commit itself — CI passes it in, e.g.
 #   docker build --build-arg PLURX_BUILD_REF="$(git describe --tags --always --dirty)"
@@ -39,7 +58,7 @@ ENV PLURX_BUILD_REF=${PLURX_BUILD_REF}
 ARG PLURX_BUILD_SHA=""
 ENV PLURX_BUILD_SHA=${PLURX_BUILD_SHA}
 # The commit's committer time, so two builds of one commit stamp the same
-# `built_at` into plurxd (crates/plurxd/build_support/source_date.rs) and
+# `built_at` into plurxd (crates/plurxd-version/build_support/source_date.rs) and
 # BuildKit writes the same image timestamps. Every caller derives it:
 #   docker build --build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
 # Left unset, build.rs falls back to the compile clock, because this context
@@ -51,6 +70,15 @@ ARG TARGETARCH
 # passes `--build-arg CARGO_BUILD_JOBS=N` (ARG values reach RUN as environment).
 # CI does not build this stage; its compiles are bounded in the workflows.
 ARG CARGO_BUILD_JOBS
+# Which daemon this image carries. `standalone` is SQLite-only: no Hiqlite,
+# Hiqlite-WAL or OpenRaft, and no plurx-cluster-check. `cluster` compiles in
+# cluster support and the stopped-node tooling, for an installation that is
+# configured for a cluster. `make docker-up` asks scripts/plurxd-variant;
+# release, CI and fleet images pass `cluster` explicitly
+# (docs/cluster/STANDALONE-SQLITE-PORT.md §3). An empty value means
+# standalone: deploy/docker-compose.yml passes the argument through empty when
+# .env does not set it, so scripts/plurxd-variant can tell "unset" from a choice.
+ARG PLURXD_VARIANT=standalone
 COPY . .
 # The target dirs below are cache mounts that outlive any one checkout, and
 # cargo decides a path crate is fresh from file mtimes, not contents. A node
@@ -63,14 +91,22 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
     --mount=type=cache,id=plurx-target-plurxd-${TARGETARCH},sharing=locked,target=/src/target-plurxd \
     --mount=type=cache,id=plurx-target-cluster-check-${TARGETARCH},sharing=locked,target=/src/target-cluster-check \
     find crates vendor -type f -exec touch {} + \
-    && ! cargo tree --locked -p plurxd -e features \
+    && ! cargo tree --locked -p plurxd -e features --features cluster \
         | grep -q 'cluster-read-cost-validation' \
-    && CARGO_TARGET_DIR=/src/target-plurxd cargo build --locked --release -p plurxd \
+    && case "${PLURXD_VARIANT:-standalone}" in \
+         standalone) set -- ;; \
+         cluster) set -- --features cluster ;; \
+         *) echo "FATAL: PLURXD_VARIANT must be standalone or cluster, not '$PLURXD_VARIANT'." >&2; exit 1 ;; \
+       esac \
+    && CARGO_TARGET_DIR=/src/target-plurxd cargo build --locked --release -p plurxd "$@" \
     && cp target-plurxd/release/plurxd /plurxd \
     && cp target-plurxd/release/plurxd.dwp /plurxd.dwp \
-    && CARGO_TARGET_DIR=/src/target-cluster-check cargo build --locked --release -p plurx-cluster-check \
-    && cp target-cluster-check/release/plurx-cluster-check /plurx-cluster-check \
-    && cp target-cluster-check/release/plurx-cluster-check.dwp /plurx-cluster-check.dwp
+    && mkdir /cluster-tools \
+    && if [ "$PLURXD_VARIANT" = cluster ]; then \
+         CARGO_TARGET_DIR=/src/target-cluster-check cargo build --locked --release -p plurx-cluster-check \
+         && cp target-cluster-check/release/plurx-cluster-check /cluster-tools/plurx-cluster-check \
+         && cp target-cluster-check/release/plurx-cluster-check.dwp /cluster-tools/plurx-cluster-check.dwp; \
+       fi
 
 # The DV helper bundle is application source: plurxd compiles the identity of
 # tools/dv_processing into itself and refuses a bundle built from any other
@@ -82,17 +118,18 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
 # The line below identifies the dependency stage of Dockerfile.media-runtime
 # (its base, Debian snapshot and package list included) that this image was
 # published from. A contract fails when that recipe changes without a pin.
-# dv-dependency-recipe-sha256: a96a1717d7c66025e783e12e1e8c384d954d77a3fe4bdbb6352f93d8ff04bb4c
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:dfeb835a147680db0fb90826f99cb4f0a41467c8c42ce1718786686a10bbe066 AS dv-processing-dependencies
+# dv-dependency-recipe-sha256: 9872101c8f80468c5e841938d57c8b4582ac8d0c4369aa8130f03ff2f420d280
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:b272a13b6e345c496cf9b3943eefdb11bf5cab99c6fc99bcc99d1508c1a3263e AS dv-processing-dependencies
 
 # These stages sit before runtime-assets so release packaging keeps them
 # (validation/release_dockerfile.py); they see no daemon source.
 FROM dv-processing-dependencies AS dv-processing-helpers
-ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:9c76fad57add425e5f0311165f8378dba071e8a79df361a8f6016a2f3476c102"
-COPY tools/dv_quality/backends/parsed-rpu/fetch_parser.py tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock /build-inputs/parsed-rpu/
+ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:dcade695d329d79557ee5af0ef3cb8d11bcf4f55fd6aff9e06bae8e656ae05d3"
+COPY vendor/dolby_vision /build-inputs/vendor/dolby_vision/
+COPY vendor/bitvec_helpers /build-inputs/vendor/bitvec_helpers/
 COPY tools/dv_processing /build-inputs/dv_processing
 COPY LICENSE NOTICE /build-inputs/project-notices/
-ENV PLURX_DV_PROJECT_NOTICES=/build-inputs/project-notices
+ENV PLURX_DV_PROJECT_NOTICES=/build-inputs/project-notices PLURX_DV_VENDOR=/build-inputs/vendor
 # The published prefix records the files it was built from. Refuse it when
 # this tree's decoder patch, source pins or dependency recipe differ: the
 # answer is a new dependency publication, never a bundle that claims sources
@@ -114,18 +151,52 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
         $(PKG_CONFIG_PATH="$placebo_pc" pkg-config --cflags --libs libplacebo) -lm \
         -o /build-inputs/test_dm_active_area \
     && LD_LIBRARY_PATH=/opt/dv-bundle/lib /build-inputs/test_dm_active_area
+# The closed-form display-management control: family and trim selection on the
+# committed RPU tags through the patched parser, range and monotonicity at
+# every bucket, and the model's pinned golden values. CPU only, the flags of
+# build_target_controls.sh; a model change that moves the goldens fails here.
+RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplacebo.pc -print)") \
+    && cc -O2 -fno-math-errno -std=c11 -Wall -Wextra -Werror -I/opt/dv-dependencies/include \
+        /build-inputs/dv_processing/controls/test_dv_dm.c /opt/dv-dependencies/lib/libdovi.a \
+        $(PKG_CONFIG_PATH="$placebo_pc" pkg-config --cflags --libs libplacebo) -lm -lpthread -ldl \
+        -o /build-inputs/test_dv_dm \
+    && LD_LIBRARY_PATH=/opt/dv-bundle/lib /build-inputs/test_dv_dm /build-inputs/dv_processing/controls/tags
+# libdovi.a is built from plurx's patched parser (vendor/dolby_vision), so
+# every RPU of the SYNTHETIC CM4+ vectors parses and writes back byte for
+# byte, and keeps its unknown extension levels through the conversion
+# author_p81 runs; check_unknown_levels.py judges the result independently.
+COPY crates/plurx-core/tests/fixtures/dv-synthetic/ /build-inputs/dv-synthetic/
+RUN cc -std=c11 -O2 -Wall -Wextra -Werror -I/opt/dv-dependencies/include \
+        /build-inputs/dv_processing/controls/test_libdovi_unknown_levels.c /opt/dv-dependencies/lib/libdovi.a \
+        -lm -lpthread -ldl -o /build-inputs/test_libdovi_unknown_levels \
+    && for name in p81 p7-fel; do \
+        /build-inputs/test_libdovi_unknown_levels /build-inputs/dv-synthetic/SYNTHETIC-cm4plus-$name.hevc \
+            /build-inputs/libdovi-$name.hevc \
+        && python3 /build-inputs/dv_processing/controls/check_unknown_levels.py \
+            /build-inputs/dv-synthetic/SYNTHETIC-cm4plus-$name.manifest.json /build-inputs/libdovi-$name.hevc \
+        || exit 1; \
+    done \
+    && rm /build-inputs/test_libdovi_unknown_levels /build-inputs/libdovi-*.hevc
 # The title scanner's untagged-Matroska completeness controls run the scanner
 # just built over byte-edited copies of a committed fixture. Demux only, so
 # CPU only: a failing case fails the image.
 RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
         /build-inputs/dv_processing/controls/test_scan_segment_endpoint.py \
         --scanner /opt/dv-bundle/bin/scan_title
+# The F+ statistics pass classes an access unit without its enhancement-layer
+# picture as a pairing refusal (exit 4), not a generic decode failure. Its
+# --refit-stats mode decodes in software, so CPU only.
+RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
+        /build-inputs/dv_processing/controls/test_refit_pairing_exit.py \
+        --helper /opt/dv-bundle/bin/segment_decode_render
 # The base reconstruction control drives the production base renderer, which
 # needs a Vulkan device. This stage has the compiler and headers but no
 # Vulkan driver, so it only compiles the control, with the helper's own
 # flags; the runtime stage below runs it on that image's software device.
 RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplacebo.pc -print)") \
     && mkdir /opt/dv-controls \
+    && sh /build-inputs/dv_processing/dovi-tool-inputs.sh /build-inputs/dv_processing /build-inputs/vendor \
+        > /opt/dv-controls/dovi-tool-inputs.sha256 \
     && cc -O2 -fno-math-errno -frounding-math -ffp-contract=off -std=c11 -Wall -Wextra -Werror -Wno-unused-function \
         -I/opt/dv-dependencies/include \
         /build-inputs/dv_processing/controls/test_base_master_black.c /opt/dv-dependencies/lib/libdovi.a \
@@ -133,11 +204,13 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
         $(PKG_CONFIG_PATH="$placebo_pc" pkg-config --cflags --libs libplacebo) -lm -lpthread -ldl \
         -o /opt/dv-controls/test_base_master_black
 
-# Published media dependencies are independent of application source.
-# A base published before 2026-11-12 still carries a DV helper bundle of its
-# own. The runtime stage below discards it and installs the one built from
-# this context, so this pin never needs to follow tools/dv_processing.
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:4ec79d58de22ebb0cb09889de57f245cdd56a884ebec3a5327a90662ce12e6c9 AS runtime-assets
+# Published media dependencies are independent of application source, but
+# for one thing: dovi_tool is built from the parser sources
+# (tools/dv_processing/dovi-tool-inputs.sh), and the runtime stage refuses a
+# pin whose dovi_tool came from others. A base published before 2026-11-12
+# still carries a DV helper bundle of its own. The runtime stage below
+# discards it and installs the one built from this context.
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2 AS runtime-assets
 
 # M5's CI image uses the shipped runtime's media assets, not a second ffmpeg
 # install on a persistent runner. These two tool images are pinned by index
@@ -217,7 +290,7 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
     && /opt/playwright-venv/bin/python3 -m playwright install --with-deps chromium \
     # Debian's python3 (3.11) stays installed for the packages that depend on
     # it, but nothing in this image may reach it: scripts that name
-    # /usr/bin/python3 (install-sharing-host, prepare-linux-dolby-sdk's meson
+    # /usr/bin/python3 (uninstall-sharing-host, prepare-linux-dolby-sdk's meson
     # launcher, evaluation_isolation) and any job with a reset PATH get 3.12.
     # After the last apt step so no package install puts 3.11 back.
     && ln -sf /opt/python/bin/python3 /usr/bin/python3 \
@@ -244,13 +317,16 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
 # runtime assertions could report a result.
 FROM runtime-assets AS runtime
 ARG PLURX_BUILD_SHA=""
-ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:4ec79d58de22ebb0cb09889de57f245cdd56a884ebec3a5327a90662ce12e6c9"
+ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2"
 ENV PLURX_MEDIA_RUNTIME_DIGEST=${PLURX_MEDIA_RUNTIME_DIGEST}
 # The fleet rollout inspects this label on the pulled image ID before it trusts
 # checkout-owned deployment policy. Redeclare the build arg in this final stage:
 # Docker build args are stage-scoped, and a label inherited only by the build
 # stage would leave the shipped runtime unverifiable.
 LABEL org.opencontainers.image.revision="${PLURX_BUILD_SHA}"
+# Which daemon is inside; scripts/shared-image and the fleet rollout match it.
+ARG PLURXD_VARIANT=standalone
+LABEL tv.plurx.plurxd-variant="${PLURXD_VARIANT:-standalone}"
 # Apache-2.0 sec. 4(a)/4(d) and the OFL both condition redistribution on the
 # license text and notices travelling with the work. The web UI is compiled
 # into the binary, fonts and all, so an image carrying only /plurxd
@@ -268,11 +344,17 @@ COPY LICENSE NOTICE THIRD-PARTY-NOTICES.md /usr/share/doc/plurx/
 COPY licenses/ /usr/share/doc/plurx/licenses/
 COPY --from=build /plurxd /usr/local/bin/plurxd
 COPY --from=build /plurxd.dwp /usr/local/bin/plurxd.dwp
-# Stopped-node recovery and cluster validation tooling. The WAL inspector is
-# read-only, refuses a live lock, and lets an operator diagnose the same image
-# that produced the on-disk state without installing Rust on the host.
-COPY --from=build /plurx-cluster-check /usr/local/bin/plurx-cluster-check
-COPY --from=build /plurx-cluster-check.dwp /usr/local/bin/plurx-cluster-check.dwp
+# Stopped-node recovery and cluster validation tooling, in cluster images
+# only (empty for standalone). The WAL inspector is read-only, refuses a live
+# lock, and lets an operator diagnose the same image that produced the
+# on-disk state without installing Rust on the host.
+COPY --from=build /cluster-tools/ /usr/local/bin/
+# Cinema's own Tailscale node for sharing from a container
+# (docs/features/SHARING-OWN-NODE.md): only the static tailscale and tailscaled
+# binaries from Tailscale's pinned multi-arch image. plurxd runs tailscaled
+# only while sharing is on, as this container's user, in userspace networking
+# mode: no host component and no added capability.
+COPY --from=tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4 /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
 # The DV helper bundle built above from this context's tools/dv_processing.
 # This stage owns the directory outright: a media base that still carries a
 # bundle of its own contributes no file to it. Each helper must then load
@@ -296,6 +378,15 @@ RUN --mount=type=bind,from=dv-processing-helpers,source=/opt/dv-controls,target=
     && test -n "$icd" \
     && VK_ICD_FILENAMES="$icd" LD_LIBRARY_PATH=/usr/lib/plurx/dv-processing/lib \
         /opt/dv-controls/test_base_master_black
+
+# The runtime's dovi_tool must have been built from this tree's parser
+# (tools/dv_processing/dovi-tool-inputs.sh): a stale runtime pin would ship a
+# parser that drops unknown extension levels under the same version string.
+RUN --mount=type=bind,from=dv-processing-helpers,source=/opt/dv-controls,target=/opt/dv-controls \
+    cmp /opt/dv-controls/dovi-tool-inputs.sha256 /usr/share/doc/dovi_tool/build-inputs.sha256 \
+    || { echo 'FATAL: the pinned media runtime built dovi_tool from another parser than this tree.' >&2; \
+         diff /usr/share/doc/dovi_tool/build-inputs.sha256 /opt/dv-controls/dovi-tool-inputs.sha256 >&2; \
+         echo 'Publish a new media runtime and pin it: docs/ci/MEDIA-RUNTIME.md.' >&2; exit 1; }
 
 # NVIDIA Container Toolkit must also mount the video encode/decode libraries.
 # This default covers direct Docker users; GPU device access is still runtime

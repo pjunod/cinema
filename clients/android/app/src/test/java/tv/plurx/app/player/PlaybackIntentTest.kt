@@ -19,6 +19,17 @@ import tv.plurx.app.data.PresentationTarget
 import tv.plurx.app.data.VideoEntry
 
 class PlaybackIntentTest {
+    @Test fun retryPreservesAnUnpresentedResumeAndHonorsANewerSeek() {
+        val intent = PlaybackIntent(initialQuality = PlaybackQuality.Auto)
+        val resumeAt = 1_915_914L
+
+        assertEquals(resumeAt, intent.positionForPlaybackIntent(observedMs = 0, openingDestinationMs = resumeAt))
+        assertEquals(1_920_000L, intent.positionForPlaybackIntent(observedMs = 1_920_000))
+
+        intent.beginSeek(0, resumeAt)
+        assertEquals(0L, intent.positionForPlaybackIntent(observedMs = 1_920_000, openingDestinationMs = resumeAt))
+    }
+
     private val caps = DeviceCaps(
         v = 2, client = ClientInfo("android", "test", "owned test device"),
         video = listOf(VideoEntry(codec = "h264", present = listOf("sdr"))),
@@ -144,6 +155,24 @@ class PlaybackIntentTest {
         }
         assertNull(body.intent)
         assertEquals(1L, intent.mediaIntent(selection(QualitySelection.Original)).recipe_revision)
+    }
+
+    @Test fun routeReevaluationDoesNotLeakTheIncumbentCandidateOrHeight() {
+        val intent = PlaybackIntent(initialQuality = PlaybackQuality.Auto)
+        val old = "b".repeat(32)
+        intent.requestAutomaticCandidate(old, 720)
+        val body = CreateSessionReq(playback_id = intent.playbackId, caps = caps)
+        val next = intent.bindSessionIntent(body, caps, "route-v1", "route-v1", true,
+            selection(QualitySelection.AutoCandidate(720, old)), null, freshRoute = true)
+        assertEquals(QualitySelection.Auto, next.intent?.selection?.quality)
+        assertNull(next.height)
+        assertEquals(old, intent.automaticCandidateId)
+        assertEquals(720, intent.automaticCandidateHeight)
+        val manual = PlaybackIntent(initialQuality = PlaybackQuality.Original)
+        val original = manual.bindSessionIntent(body.copy(height = 2160), caps, "route-v1", "route-v1",
+            true, selection(QualitySelection.Original), null, freshRoute = true)
+        assertEquals(2160, original.height)
+        assertEquals(QualitySelection.Original, original.intent?.selection?.quality)
     }
 
     @Test fun onlyEnabledAutoRebindsTheCandidateHeightAndMeasuredDisplay() {

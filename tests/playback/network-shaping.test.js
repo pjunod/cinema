@@ -341,13 +341,19 @@ test("steady frame window excludes preload time but preserves later and switch g
     "no new callback after the origin remains an open blackout");
 });
 
-test("VOD readiness requires a pass that stored an index", () => {
-  const empty = { message: "fragment indexing pass finished attempted=1 built=0" };
-  const ready = { message: "fragment indexing pass finished attempted=2 built=1" };
-  assert.equal(lab.completedFragmentIndexPass([empty]), null,
-    "an attempted but empty pass cannot make a VOD player ready");
-  assert.equal(lab.completedFragmentIndexPass([empty, ready]), ready);
-  assert.equal(lab.completedFragmentIndexPass(null), null);
+test("VOD readiness without filenames requires an indexed scanned copy candidate", async () => {
+  const files = new Map([
+    ["encoded.mp4", {item_id: 3, id: 30, video_codec: "mpeg4"}],
+    ["avc.mp4", {item_id: 4, id: 40, video_codec: "h264"}],
+    ["hevc.mp4", {item_id: 5, id: 50, video_codec: "hevc"}],
+  ]);
+  const targets = lab.fragmentIndexTargets(files, []);
+  await assert.rejects(lab.requireFragmentIndexes([], false, async () => ({})), /no eligible/);
+  assert.deepEqual(targets.map(file => file.id), [40, 50]);
+  const other = async () => ({files: [{id: 30, vod_index_status: "indexed"}]});
+  await assert.rejects(lab.requireFragmentIndexes(targets, false, other), /40=missing.*50=missing/);
+  const ready = async id => ({files: [{id: 50, vod_index_status: id === 5 ? "indexed" : "pending"}]});
+  assert.equal(await lab.requireFragmentIndexes(targets, false, ready), true);
 });
 
 // ---------------------------------------------------------------- profiles
@@ -2872,16 +2878,29 @@ test("API parsing preserves opaque 64-bit ids for later routes", () => {
   assert.equal(parsed.nested.item_id, "-9007199254740993");
 });
 
-test("VOD readiness waits for the exact file built by an indexing pass", () => {
-  const pass = {
-    message: "fragment indexing pass finished attempted=2 built=2 built_files=[1, 42]",
+test("VOD readiness requires exact indexed files together and reads each item once", async () => {
+  const large = "8622887431169855001";
+  const targets = [{item_id: large, id: 4}, {item_id: large, id: large}, {item_id: 2, id: 8}];
+  const reads = [];
+  let status = "partial";
+  const detail = async id => {
+    reads.push(id);
+    if (id === 2) return {files: [{id: 8, vod_index_status: "indexed"}]};
+    return {files: [
+      {id: 42, vod_index_status: "indexed"},
+      {id: "4", vod_index_status: "indexed"},
+      {id: "8622887431169855000", vod_index_status: "indexed"},
+      {id: large, vod_index_status: status},
+    ]};
   };
-  assert.equal(lab.fragmentIndexPassBuiltFile(pass, 42), true);
-  assert.equal(lab.fragmentIndexPassBuiltFile(pass, 4), false);
-  assert.equal(lab.fragmentIndexPassBuiltFile(pass, 420), false);
-  assert.equal(lab.fragmentIndexPassBuiltFile({
-    message: "fragment indexing pass finished attempted=1 built=1",
-  }, 42), false);
+  await assert.rejects(lab.requireFragmentIndexes(targets, true, detail), /8622887431169855001=partial/);
+  status = "indexed";
+  reads.length = 0;
+  assert.equal(await lab.requireFragmentIndexes(targets, true, detail), true);
+  assert.deepEqual(reads, [large, 2]);
+  await assert.rejects(lab.requireFragmentIndexes(targets, true, async () => ({files: [
+    {id: large, vod_index_status: "indexed"}, {id: 42, vod_index_status: "indexed"},
+  ]})), /4=missing.*8=missing/);
 });
 
 test("actual Auto pressure uses the profile's own links, never rates derived from the costs", () => {
@@ -2909,6 +2928,7 @@ test("encoded-only qualification does not wait for an impossible copy fragment i
     ["unknown.mp4", {id: 4}],
   ]);
   assert.deepEqual(lab.fragmentIndexTargets(files, ["encoded.mp4"]), []);
+  assert.deepEqual(lab.fragmentIndexTargets(files, []).map(file => file.id), [2, 3]);
   assert.deepEqual(lab.fragmentIndexTargets(files, ["encoded.mp4", "avc.mp4", "hevc.mp4"])
     .map(file => file.id), [2, 3]);
   assert.throws(() => lab.fragmentIndexTargets(files, ["unknown.mp4"]), /video codec/);
@@ -2920,7 +2940,7 @@ test("VOD acceptance pauses startup indexing until its fixture scan is complete"
   const start = source.indexOf("async function startServer");
   const end = source.indexOf("\nfunction cdpBrowserArgs", start);
   const server = source.slice(start, end);
-  const pause = server.indexOf("body: { vod_index_mins: 0 }");
+  const pause = server.indexOf('body: { group: "analysis", paused: true }');
   const library = server.indexOf('const library = await api(baseUrl, "/libraries"');
   const scan = server.indexOf('"fixture scan"', library);
   const enable = server.indexOf("vod_presentation: true");
@@ -2929,7 +2949,9 @@ test("VOD acceptance pauses startup indexing until its fixture scan is complete"
   assert.ok(pause >= 0, "the startup indexer is explicitly paused");
   assert.ok(pause < library, "indexing is paused before the fixture library can scan");
   assert.ok(library < scan, "the fixture library reaches its explicit scan wait");
+  const run = server.indexOf('body: { group: "analysis", paused: false }', scan);
   assert.ok(scan < enable, "indexing is re-enabled only after the scan wait");
+  assert.ok(enable < run, "analysis runs again only after the scan wait");
 });
 
 test("the manifest keeps the stall-recovery suite reviewable and opt-in", () => {

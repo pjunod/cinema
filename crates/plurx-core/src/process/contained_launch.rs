@@ -13,15 +13,24 @@ use super::containment::OwnedNativeDomain;
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 mod finite_profile;
 mod linux;
+mod pipes;
 mod sandbox;
-pub(crate) use finite_profile::{FiniteNativeAllowance, FiniteNativeProfile};
+pub(super) use finite_profile::interpreter_path;
+pub(crate) use finite_profile::{
+    FiniteNativeAllowance, FiniteNativeCommand, FiniteNativeProfile, FixedEngineCommand,
+};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use finite_profile::{
+    FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES,
+};
+pub(crate) use pipes::{install_native_stderr, install_native_stdout};
 
 const MAX_ROOTS: usize = 16;
 // Ordinary two-input AVC/AAC VOD uses 88 argv entries plus the fixed
@@ -43,11 +52,12 @@ pub(super) struct SealedLaunchSpec {
     environment: Vec<CString>,
     sandbox: Option<sandbox::PreparedSandbox>,
     finite_inputs: Vec<File>,
+    inherit_executable: bool,
 }
 
 impl SealedLaunchSpec {
     #[cfg(test)]
-    fn test_executable(
+    pub(super) fn test_executable(
         executable: File,
         input: File,
         arguments: Vec<CString>,
@@ -77,6 +87,7 @@ impl SealedLaunchSpec {
             arguments,
             environment,
             sandbox: None,
+            inherit_executable: true,
             finite_inputs: Vec::new(),
         };
         spec.validate()?;
@@ -84,7 +95,7 @@ impl SealedLaunchSpec {
     }
 
     #[cfg(test)]
-    fn test_finite_executable(
+    pub(super) fn test_finite_executable(
         executable: File,
         inputs: Vec<File>,
         arguments: Vec<CString>,
@@ -114,10 +125,27 @@ impl SealedLaunchSpec {
             arguments,
             environment,
             sandbox: None,
+            inherit_executable: true,
             finite_inputs: inputs,
         };
         spec.validate()?;
         Ok(spec)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_restrict_engine_objects(
+        &mut self,
+        interpreter: &[File],
+        libraries: &[File],
+    ) -> io::Result<()> {
+        let read_only: Vec<_> = libraries.iter().chain(&self.finite_inputs).collect();
+        sandbox::PreparedSandbox::prepare_in_place(
+            &mut self.sandbox,
+            &self.executable,
+            &self.input,
+            interpreter,
+            &read_only,
+        )
     }
 
     fn validate(&self) -> io::Result<()> {
@@ -354,22 +382,24 @@ fn reaper() -> io::Result<&'static Arc<Reaper>> {
             std::thread::Builder::new()
                 .name("contained-native-reaper".into())
                 .stack_size(REAPER_STACK_BYTES)
-                .spawn(move || loop {
-                    let mut pending = worker
-                        .pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if pending.is_empty() {
-                        (pending, _) = worker
-                            .changed
-                            .wait_timeout(pending, Duration::from_millis(20))
+                .spawn(move || {
+                    loop {
+                        let mut pending = worker
+                            .pending
+                            .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if pending.is_empty() {
+                            (pending, _) = worker
+                                .changed
+                                .wait_timeout(pending, Duration::from_millis(20))
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        // Every queued or retained custodian still owns one of
+                        // MAX_ROOTS slots. Appending cannot grow this allocation.
+                        retained.append(&mut pending);
+                        drop(pending);
+                        retained.retain_mut(|custody| !matches!(custody.try_close(), Ok(true)));
                     }
-                    // Every queued or retained custodian still owns one of
-                    // MAX_ROOTS slots. Appending cannot grow this allocation.
-                    retained.append(&mut pending);
-                    drop(pending);
-                    retained.retain_mut(|custody| !matches!(custody.try_close(), Ok(true)));
                 })
                 .ok()
                 .map(|_| original)
@@ -707,27 +737,118 @@ pub(super) fn launch(
     launch_borrowed(domain, &spec, None)
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn fixed_version_domain_projection() -> (u64, u64) {
+    let requested_bytes = crate::process::containment::NativeDomainRoot::domain_projection()
+        + std::mem::size_of::<LaunchScratch>()
+        + std::mem::size_of::<linux::PreparedChild<'static>>();
+    // Sixteen retained interfaces, three transient verification readers,
+    // the entry seed, original and reader pidfds, two pipe pairs, and the
+    // child's high copies of null, stdout and the exec report writer.
+    let handles = 16 + 3 + 1 + 2 + 2 * 2 + 3;
+    (requested_bytes as u64, handles)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(
+    clippy::result_large_err,
+    reason = "Keep the original domain inline on launch refusal."
+)]
+pub(super) fn launch_fixed_probe(
+    domain: OwnedNativeDomain,
+    probe: &super::fixed_probe::NativeFixedProbe,
+) -> Result<OwnedContainedChild, LaunchFailure> {
+    if let Err(error) = prepare_reaper() {
+        return Err(LaunchFailure {
+            domain,
+            reason: LaunchRefusal::Unavailable(error),
+            setup_close_uncertain: false,
+        });
+    }
+    launch_prepared(domain, EntryProgram::FixedProbe(probe))
+}
+
+enum EntryProgram<'a> {
+    Finite(&'a SealedLaunchSpec, Option<super::priority::ChildClass>),
+    #[cfg(target_arch = "x86_64")]
+    FixedProbe(&'a super::fixed_probe::NativeFixedProbe),
+}
+
+impl EntryProgram<'_> {
+    fn validate(&self) -> io::Result<()> {
+        match self {
+            Self::Finite(spec, _) => spec.validate(),
+            #[cfg(target_arch = "x86_64")]
+            Self::FixedProbe(_) => Ok(()),
+        }
+    }
+
+    fn has_stderr_pipe(&self) -> bool {
+        match self {
+            Self::Finite(_, _) => true,
+            #[cfg(target_arch = "x86_64")]
+            Self::FixedProbe(probe) => probe.has_stderr_pipe(),
+        }
+    }
+}
+
 #[allow(
     clippy::result_large_err,
     reason = "Failures return their exact original domain without a new allocation after entry."
 )]
 fn launch_borrowed(
-    mut domain: OwnedNativeDomain,
+    domain: OwnedNativeDomain,
     spec: &SealedLaunchSpec,
     class: Option<super::priority::ChildClass>,
 ) -> Result<OwnedContainedChild, LaunchFailure> {
+    launch_prepared(domain, EntryProgram::Finite(spec, class))
+}
+
+/// A prepared root handed to the child-owner thread for its fork only.
+struct OwnerFork<'child, 'spec>(&'child linux::PreparedChild<'spec>);
+
+// SAFETY: `PreparedChild` holds raw descriptors and pointers into argument,
+// environment, sandbox and probe data that the caller owns and keeps alive and
+// unchanged for the whole blocking `run_on_owner` call. `spawn` only reads it
+// to fork; nothing in it is tied to the thread that prepared it.
+unsafe impl Send for OwnerFork<'_, '_> {}
+
+impl OwnerFork<'_, '_> {
+    fn spawn(self, domain: BorrowedFd<'_>) -> io::Result<(libc::pid_t, OwnedFd)> {
+        self.0.spawn(domain)
+    }
+}
+
+#[allow(
+    clippy::result_large_err,
+    reason = "The original inline domain remains owned if any preparation fails."
+)]
+fn launch_prepared(
+    mut domain: OwnedNativeDomain,
+    program: EntryProgram<'_>,
+) -> Result<OwnedContainedChild, LaunchFailure> {
     let mut scratch = LaunchScratch::new();
     let prepared = (|| {
-        spec.validate()?;
+        program.validate()?;
         let reaper = REAPER
             .get()
             .and_then(Option::as_ref)
             .ok_or_else(reaper_unavailable)?;
         let slot = Slot::acquire()?;
         scratch.pipe(0)?;
-        scratch.pipe(2)?;
+        if program.has_stderr_pipe() {
+            scratch.pipe(2)?;
+        }
         scratch.pipe(4)?;
-        let child = linux::PreparedChild::new(spec, &mut scratch, class)?;
+        let child = match program {
+            EntryProgram::Finite(spec, class) => {
+                linux::PreparedChild::new(spec, &mut scratch, class)?
+            }
+            #[cfg(target_arch = "x86_64")]
+            EntryProgram::FixedProbe(probe) => {
+                linux::PreparedChild::new_fixed_probe(probe, &mut scratch)?
+            }
+        };
         Ok::<_, io::Error>((slot, child, Arc::clone(reaper)))
     })();
     let (slot, child, reaper) = match prepared {
@@ -752,7 +873,12 @@ fn launch_borrowed(
             });
         }
     };
-    let result = child.spawn(seed.directory_fd());
+    // The root installs PDEATHSIG, which Linux binds to the forking thread:
+    // fork on the process-lifetime owner thread, never a retiring worker.
+    let fork = OwnerFork(&child);
+    let directory = seed.directory_fd();
+    let result =
+        crate::process::run_on_owner(move || fork.spawn(directory)).and_then(|spawned| spawned);
     scratch.close_uncertain |= seed.close_original().is_err();
     domain.seal_entry();
     match result {
@@ -1068,7 +1194,60 @@ mod tests {
             unsafe {
                 libc::_exit(0);
             }
+        } else if mode == "linger" {
+            use std::io::Write;
+            println!("contained-lingering");
+            std::io::stdout().flush().unwrap();
+            loop {
+                unsafe {
+                    libc::pause();
+                }
+            }
         }
+    }
+
+    #[test]
+    #[ignore = "requires explicit delegated cgroup2 root and clone3; proves the root outlives its launching thread"]
+    fn delegated_root_outlives_the_thread_that_launched_it() {
+        // PDEATHSIG follows the forking thread. A root launched from a thread
+        // that then exits (as an idle Tokio blocking worker does) must live on.
+        // Background is a production class: the root installs PDEATHSIG.
+        // The launching thread stays alive until the root has printed after
+        // exec, so PDEATHSIG is installed before that thread exits; otherwise
+        // the thread could exit first and the test would pass without the fix.
+        let (child_sender, child_receiver) = std::sync::mpsc::channel();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel::<()>();
+        let launcher = std::thread::spawn(move || {
+            child_sender
+                .send(delegated_child_as(
+                    "linger",
+                    64 * 1024 * 1024,
+                    8,
+                    Some(crate::process::priority::ChildClass::Background),
+                ))
+                .expect("hand the root to the test thread");
+            let _ = release_receiver.recv();
+        });
+        let mut child = child_receiver.recv().expect("launching thread");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut output = String::new();
+        while !output.contains("contained-lingering") {
+            match child.stdout().unwrap().read_to_string(&mut output) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("private output: {error}"),
+            }
+            assert!(Instant::now() < deadline, "lingering root start deadline");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(release_sender);
+        launcher.join().expect("launching thread");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            child.try_wait().unwrap(),
+            None,
+            "the root must not die with the thread that launched it"
+        );
     }
 
     #[test]
@@ -1389,6 +1568,16 @@ mod tests {
     }
 
     fn delegated_child(mode: &str, memory: u64, tasks: u32) -> OwnedContainedChild {
+        delegated_child_as(mode, memory, tasks, None)
+    }
+
+    /// `class` selects the production priority setup, which installs PDEATHSIG.
+    fn delegated_child_as(
+        mode: &str,
+        memory: u64,
+        tasks: u32,
+        class: Option<crate::process::priority::ChildClass>,
+    ) -> OwnedContainedChild {
         let root =
             std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("explicit delegated root required");
         let root = NativeDomainRoot::open(Path::new(&root)).unwrap();
@@ -1414,7 +1603,8 @@ mod tests {
                 &mode,
             ],
         );
-        match launch(domain, spec) {
+        prepare_reaper().expect("bounded reaper");
+        match launch_borrowed(domain, &spec, class) {
             Ok(child) => child,
             Err(failure) => panic!(
                 "actual delegated launch required: {}",

@@ -261,6 +261,7 @@ def prepare_pi_runtime(profile: str | None = None) -> dict:
     loader = importlib.machinery.SourceFileLoader('pi_compose_setup', str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module.prepare_compose_runtime(Path(profile) if profile else None)
 

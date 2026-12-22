@@ -71,6 +71,11 @@ def select(args):
     packages = {p['id']: p for p in metadata['packages'] if p['id'] in workspace}
     excluded = {key for key, package in packages.items() if package['name'] in args.exclude}
     selected = workspace - excluded
+    requested = set(getattr(args, 'package', []))
+    if requested:
+        selected = {key for key in selected if packages[key]['name'] in requested}
+        if {packages[key]['name'] for key in selected} != requested:
+            raise ValueError('coverage selected an unknown workspace package')
     objects = {}
     targets = []
     finished = False
@@ -94,6 +99,11 @@ def select(args):
         if 'custom-build' in target['kind']:
             continue
         observed.add(record['package_id'])
+        if (record['profile']['test'] and 'lib' in target['kind']
+                and packages[record['package_id']]['name'] in args.omit_test_lib):
+            # Built only because Cargo applies --lib to every selected package;
+            # the campaign never executes this harness.
+            continue
         paths = []
         if record.get('executable'):
             paths.append(record['executable'])
@@ -211,6 +221,15 @@ def export(args):
     new_text(output / 'export-command.json', json.dumps(command, indent=2) + '\n')
     with report.open('x') as handle, (output / 'export.log').open('x') as log:
         subprocess.run(command, stdout=handle, stderr=log, check=True)
+    if getattr(args, 'lcov', False):
+        # Export lines for union with other jobs' profiles without transferring
+        # their large instrumented executables or counting shared lines twice.
+        lcov_command = [item for item in command if item != '--summary-only']
+        lcov_command[2] = '-format=lcov'
+        # Line records only: per-instantiation function records add no line identity.
+        lcov_command.insert(3, '-skip-functions')
+        with (output / 'coverage.lcov').open('x') as handle, (output / 'lcov.log').open('x') as log:
+            subprocess.run(lcov_command, stdout=handle, stderr=log, check=True)
     result = json.loads(report.read_text())
     lines = result['data'][0]['totals']['lines']
     print(json.dumps({'report': str(report), 'lines': lines}))
@@ -250,6 +269,9 @@ def main():
     choose.add_argument('--cargo-home', required=True)
     choose.add_argument('--rustup-home', required=True)
     choose.add_argument('--exclude', action='append', default=['plurx-cluster-check'], choices=['plurx-cluster-check'])
+    choose.add_argument('--package', action='append', default=[])
+    choose.add_argument('--omit-test-lib', action='append', default=[],
+                        help='package whose lib test harness is built but never executed')
     choose.add_argument('--hash-objects', action='store_true')
     choose.add_argument('--snapshot-normal-bins', action='store_true')
     choose.add_argument('--source-sha256', help='SHA-256 of the exact frozen source archive shared by feature variants')
@@ -263,6 +285,7 @@ def main():
     report.add_argument('--llvm-cov', required=True)
     report.add_argument('--output', required=True)
     report.add_argument('--full', action='store_true')
+    report.add_argument('--lcov', action='store_true')
     report.add_argument('--compare')
     report.set_defaults(run=export)
     args = parser.parse_args()

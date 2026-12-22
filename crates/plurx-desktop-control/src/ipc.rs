@@ -150,16 +150,16 @@ impl BoundDaemon {
         }
         Ok(p)
     }
-    pub fn commit(&mut self, p: ShutdownPreparedV1) -> Result<ShutdownCommittedV1> {
+    pub fn commit(&mut self, p: &ShutdownPreparedV1) -> Result<ShutdownCommittedV1> {
         self.revalidate()?;
         self.stream
             .set_read_timeout(Some(Duration::from_secs(75)))?;
         let request = ShutdownCommitRequestV1 {
             schema_version: 1,
-            operation_id: p.operation_id,
-            process_nonce: p.process_nonce,
-            generation: p.generation,
-            owner_capability: p.owner_capability,
+            operation_id: p.operation_id.clone(),
+            process_nonce: p.process_nonce.clone(),
+            generation: p.generation.clone(),
+            owner_capability: p.owner_capability.clone(),
         };
         let committed: ShutdownCommittedV1 = self.post(COMMIT_PATH, &request)?;
         if committed.schema_version != 1

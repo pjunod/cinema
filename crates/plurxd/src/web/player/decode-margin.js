@@ -435,12 +435,14 @@ function beginPlaybackMediaAttachment(p,{sourceVideo=false}={}){
   if(typeof translationAttachmentWillChange==="function")translationAttachmentWillChange(p);
   if(typeof sharedCaptionAttachmentWillChange==="function")sharedCaptionAttachmentWillChange(p);
   clearEffectiveProcessing(p);
+  p.selectedAudioRendition=null;
   // A Shared direct session is read by exactly one attachment; any new one on
   // this player, whatever its route, ends it.
   if(p.sharedDirect)releaseSharedDirect(p);
   const token={id:(p._mediaAttachmentOrdinal||0)+1,audioOrdinal:typeof selectedAudioIndex==="function"?selectedAudioIndex(p):p.audio?.[p.curAudio]?.index,captionPositionReady:false,captionPositionApplied:false,
     nativeSubtitles:(p.subs||[]).filter(track=>track.native===true),
-    qualityRange:sourceVideo?p.sourceVideoRange||null:null};
+    qualityRange:sourceVideo?p.sourceVideoRange||null:null,
+    qualityHdr10Plus:sourceVideo?p.sourceVideoHdr10Plus??null:null};
   p._mediaAttachmentOrdinal=token.id;
   (p.mediaAttachment||p.retainedCaptionAttachment)?.captionReadyCleanup?.();
   p.retainedCaptionAttachment=null;
@@ -625,6 +627,7 @@ function handlePlaybackTransportEvent(v,p,event){
   }else if(event==="play"){
     const record=playbackTransportEvents(v).play.shift();
     if(record){logPlaybackTransportRecord(record,true,v);return;}
+    if(p.mediaAttachment?.naturalEndMs!=null) return;
     const observed=playbackTransportRecord(v,p,"play","native_unknown","unmatched_media_event");
     const presented=p.transportPresentation;
     const presenting=!!p.mediaAttachment&&presented?.attachment===p.mediaAttachment&&presented.element===v

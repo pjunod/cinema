@@ -3,6 +3,7 @@
 //! These serde values are audit data, NOT native acquisition/closure authority.
 pub(crate) mod bootstrap;
 mod fold;
+pub(crate) mod indexed_recovery;
 mod output_view;
 pub(crate) use fold::ScratchFold;
 use output_view::{validate_outputs_limits, OutputPlanView};
@@ -69,6 +70,18 @@ pub(crate) enum OutputKey {
     CompleteArtifactManifest,
 }
 impl OutputKey {
+    /// The published name of this output inside its rendition directory.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn file_name(self) -> String {
+        match self {
+            Self::Init => "init.mp4".into(),
+            Self::Segment { index } => crate::fmp4::segment_name(u64::from(index)),
+            Self::Playlist => "index.m3u8".into(),
+            Self::IdentityMetadata => "identity.json".into(),
+            Self::EncodedProcessMetadata => "encoded-process".into(),
+            Self::CompleteArtifactManifest => "complete-v1.json".into(),
+        }
+    }
     /// Fixed-name metadata outputs. They publish through the metadata entry
     /// and are journaled as `PublishMetadata`; every other output is media.
     /// Runtime emission and the fold must classify from this one definition.

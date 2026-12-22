@@ -1,9 +1,9 @@
 {
-  "binary_sha256": "f03d1940a77083c6981bfa48f08f6afcd171b3328578e618a27977b18fbf5a62",
-  "frontend_sha256": "e697f0c155331f70a4f22be86264321db3f225f174fdd359b04b1fe36b10f829",
-  "manifest_sha256": "0b611b2ea123652d2aaae152523359bd4d81bbef84b7f3569a52738e5eaee8dc",
+  "binary_sha256": "83001c6bbd683d22b56921812d898101847797f9787f86e4f71a4829c99151a0",
+  "frontend_sha256": "81927e500b899dbb2ac87c23b823f54074c2949e4645950aa39f199c22af6bd7",
+  "manifest_sha256": "9f8b1fea602d02e556bd868e7c14cc071f0212e3b1df2581cf6a6afbd6becc0e",
   "mpv_version": "0.42.0-0ubuntu0+rogdv5.10+apt1",
-  "qualification_sha256": "188e24a5e226a876dc7a0af47a219e9c1004d706822f1eeeb6fbca2c26ec5c68",
-  "qualified_source": "2029f6c29f4ada360891883bbafc8f24147d9086",
-  "version": "8.1.3-1+plurx1"
+  "qualification_sha256": "668a438e042d02e9b9af037ead31b625b18733b159c6cffcf5c1d249f0fc288b",
+  "qualified_source": "00ca5dcd0f756b26cb5607270fea5751d6b3dc2c",
+  "version": "8.1.3-1+plurx4"
 }

@@ -186,7 +186,7 @@ no second recovery controller or directory-accounting authority.
 | Web intent / recovery | [player.js](../../crates/plurxd/src/web/player/player.js), [decode-margin.js](../../crates/plurxd/src/web/player/decode-margin.js), [transport.js](../../crates/plurxd/src/web/player/transport.js), [directed-change.js](../../crates/plurxd/src/web/player/directed-change.js), [measurements.js](../../crates/plurxd/src/web/player/measurements.js), [stall-diagnosis.js](../../crates/plurxd/src/web/player/stall-diagnosis.js), [surface.js](../../crates/plurxd/src/web/player/surface.js) | Intent provenance, paused reopen, recovery episodes and working actions |
 | Control exchange lifetime | [playback-control.js](../../crates/plurxd/src/web/playback-control.js), reporter `drain` error classification / retry scheduling | Retry temporary authority refusal; preserve authoritative terminal facts across later intent changes |
 | Policy / initialization | [playback-policy.js](../../crates/plurxd/src/web/playback-policy.js), [decode-tiers.js](../../crates/plurxd/src/web/player/decode-tiers.js) | Pure recovery policy and per-player state |
-| Persisted client evidence | [system.rs](../../crates/plurxd/src/http/system.rs), `client_log`; [telemetry.rs](../../crates/plurxd/src/telemetry.rs) | Validate and retain bounded causal fields using existing storage |
+| Persisted client evidence | [system.rs](../../crates/plurxd/src/http/system.rs), `client_log`; [telemetry.rs](../../crates/plurxd-telemetry/src/telemetry.rs) | Validate and retain bounded causal fields using existing storage |
 | Delivery / capability display | [watch-browser.js](../../crates/plurxd/src/web/detail/watch-browser.js), `watchDeliveryRow`; [browse.rs](../../crates/plurxd/src/http/browse.rs), file `vod_index_status`; [VOD creation](../../crates/plurxd/src/vod/serve/create.rs) and [cluster index lookup](../../crates/plurxd/src/vod/serve/construct.rs) | Distinguish attached delivery from file capability and reconcile legacy/cluster index knowledge |
 | Activity VOD diagnostics | [rolling/session.rs](../../crates/plurxd/src/transcode/rolling/session.rs), `vod_delivery_session_info`; [delivery.rs](../../crates/plurxd/src/vod/serve/delivery.rs), `delivery_infos_bounded`; [vodserve.rs](../../crates/plurxd/src/vodserve.rs), `VodDeliveryInfo`; [internal_activity.rs](../../crates/plurxd/src/http/internal_activity.rs), `ActivityDelivery`; [activity-stream.js](../../crates/plurxd/src/web/pages/activity-stream.js); [helpers.js](../../crates/plurxd/src/web/detail/helpers.js), `fmtBytes` | Cheap observations and explicit unknowns through local/peer inventory; no manifest reads or selected-session endpoint |
 
@@ -795,7 +795,7 @@ different effort's handoff.
    and index-publication lifecycle separately. Do not create a review loop
    for every checkpoint.
 4. Mark ready once to start
-   [main-fast-lane.yml](../../.github/workflows/main-fast-lane.yml). It already
+   [main-fast-lane.yml](../../.forgejo/workflows/main-fast-lane.yml). It already
    owns affected compilation/static checks, Windows compilation when selected,
    workspace Clippy and `make unit` on the pinned FFmpeg 6 surface. Draft
    allocates no jobs; returning to draft cancels the obsolete run. There is
@@ -809,8 +809,8 @@ different effort's handoff.
    `MergeMessageField`, since its default merge body drops them.
 7. Build/deploy through the existing explicit artifact path and record the
    resulting source SHA and image digest. Merge itself does not build or
-   deploy. [ci.yml](../../.github/workflows/ci.yml) runs on manual dispatch or
-   release tags; [effort-ci.yml](../../.github/workflows/effort-ci.yml) is
+   deploy. [ci.yml](../../.forgejo/workflows/ci.yml) runs on manual dispatch or
+   release tags; [effort-ci.yml](../../.forgejo/workflows/effort-ci.yml) is
    manual. Do not restore automatic full sweeps, runtime schedules or add a
    new qualification bureaucracy for this repair. Existing required checks
    and deployment authorization still apply.

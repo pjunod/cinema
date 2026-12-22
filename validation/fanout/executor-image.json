@@ -1,0 +1,9 @@
+{
+  "bake_instance": "i-0d96e533403f8d8d9",
+  "base": "ami-09b36b21bdba133c7",
+  "ci_image": "noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d",
+  "image": "ami-0998fbb55f254866c",
+  "name": "plurx-fanout-20261203-204015",
+  "nextest": "0.9.151",
+  "sccache": "0.20.1"
+}

@@ -327,6 +327,20 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         shape: TransactionShape::BatchWrite,
     },
     SqliteTransactionSite {
+        module: "native_source.rs",
+        method: "publish_native_source_authority",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::ReadBranchWrite,
+    },
+    SqliteTransactionSite {
+        module: "background_jobs.rs",
+        method: "install_enhancement_admin_priority_schema",
+        is_async: false,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::ReadBranchWrite,
+    },
+    SqliteTransactionSite {
         module: "live_tv_resource.rs",
         method: "commit_ledger",
         is_async: true,
@@ -1178,6 +1192,7 @@ fn first_forbidden_identifier(sql: &str) -> Option<String> {
 /// The identifiers of `sql` in order, lowercased, as `(start, end, name)`
 /// byte ranges: bare words and `"…"`, `` `…` `` and `[…]` quoted names.
 /// String literals and comments are skipped.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn sql_identifiers(sql: &str) -> Vec<(usize, usize, String)> {
     let bytes = sql.as_bytes();
     let mut index = 0;
@@ -1242,6 +1257,7 @@ pub(crate) fn sql_identifiers(sql: &str) -> Vec<(usize, usize, String)> {
 /// floor) only closes a node-local view for about one watermark period on a
 /// false positive, while a false negative would let a lagging replica answer
 /// a read this process's own write must already show.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn writes_table(sql: &str, table: &str) -> bool {
     let bytes = sql.as_bytes();
     // Most statements never name the table: one scan, no allocation.
@@ -1280,6 +1296,7 @@ pub(crate) fn writes_table(sql: &str, table: &str) -> bool {
 /// `REPLACE INTO` / `INSERT OR REPLACE INTO`, or an `UPDATE OR REPLACE` (a
 /// replace deletes the row it conflicts with). The same scan and over-approximation as [`writes_table`];
 /// the files floor uses it for the tables whose deletes cascade into `files`.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn deletes_rows_of(sql: &str, table: &str) -> bool {
     let bytes = sql.as_bytes();
     if !bytes
@@ -1399,8 +1416,11 @@ mod tests {
             "live_tv_resource.rs",
             include_str!("sqlite/live_tv_resource.rs"),
         ),
+        ("lifecycle.rs", include_str!("sqlite/lifecycle.rs")),
         ("media.rs", include_str!("sqlite/media.rs")),
         ("mod.rs", include_str!("sqlite/mod.rs")),
+        ("native_backup.rs", include_str!("sqlite/native_backup.rs")),
+        ("native_source.rs", include_str!("sqlite/native_source.rs")),
         ("offline.rs", include_str!("sqlite/offline.rs")),
         ("outbox.rs", include_str!("sqlite/outbox.rs")),
         (
@@ -1492,6 +1512,15 @@ mod tests {
             .unwrap_or_else(|| panic!("unregistered SQLite module {module}"))
     }
 
+    fn without_visibility(line: &str) -> &str {
+        if let Some(declaration) = line.strip_prefix("pub ") {
+            return declaration;
+        }
+        line.strip_prefix("pub(")
+            .and_then(|restricted| restricted.split_once(") "))
+            .map_or(line, |(_, declaration)| declaration)
+    }
+
     fn method_source(site: &SqliteTransactionSite) -> &'static str {
         let source = source_for(site.module);
         let keyword = if site.is_async { "async fn" } else { "fn" };
@@ -1499,12 +1528,12 @@ mod tests {
         let start = source
             .match_indices(&declaration)
             .find_map(|(start, _)| {
-                (source[..start]
+                let prefix = source[..start]
                     .rsplit('\n')
                     .next()
                     .unwrap_or_default()
-                    .trim()
-                    .is_empty()
+                    .trim_start();
+                (without_visibility(prefix).trim().is_empty()
                     && matches!(
                         source.as_bytes().get(start + declaration.len()),
                         Some(b'(' | b'<')
@@ -1520,11 +1549,14 @@ mod tests {
         let tail = &source[start + declaration.len()..];
         // Classify the actual boundary owner, including the shared free
         // activation/renewal helpers, rather than their delegating methods.
-        let end = ["\n    async fn ", "\n    fn ", "\nasync fn ", "\nfn "]
-            .map(|declaration| tail.find(declaration))
-            .into_iter()
-            .flatten()
-            .min()
+        let end = tail
+            .match_indices('\n')
+            .map(|(newline, _)| newline + 1)
+            .find(|next| {
+                let line = tail[*next..].lines().next().unwrap_or_default();
+                let declaration = without_visibility(line.strip_prefix("    ").unwrap_or(line));
+                declaration.starts_with("fn ") || declaration.starts_with("async fn ")
+            })
             .map_or(source.len(), |offset| start + declaration.len() + offset);
         &source[start..end]
     }
@@ -1678,7 +1710,9 @@ mod tests {
         // Curation adds three: tag merge, bulk membership, suggestion rejections.
         // Adaptive resources add three: the attempt authority's read snapshot
         // and statement batch, and the guarded resource-capacity update.
-        assert_eq!(methods.len(), 123);
+        // Enhancement admin priority adds one atomic catalogue check and install.
+        // Native Source startup checks the layout before publishing authority.
+        assert_eq!(methods.len(), 125);
     }
 
     mod source_inventory {

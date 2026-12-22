@@ -273,6 +273,55 @@ JVM_PLAYBACK_ADAPTIVE_FILES = {
 }
 
 
+# The desktop child-reaping merge changes only the server ownership ledger.
+# Android's playback fixture bytes are identical in these two trees.
+JVM_PLAYBACK_DESKTOP_CHILDREN_TREES = ('30473fe22258cd9fe0b4ad11ef6727007920d95f',
+                                      '699b85d1011eaec930928313d1514d1f675a0796')
+JVM_PLAYBACK_DESKTOP_CHILDREN_FILES = {
+    'rolling-producer-owners.toml': (
+        'd22accd39effb6076da9fb4aded8f06ed95996a49113e74538039a10ceba1b5f',
+        'e2afb009642587223672ba6b4b480f33cd567c7fe4a5aadbc39c9e9cf2dba706'),
+}
+
+
+# PR #2346 updates task and timer counts for the Rust FFmpeg tests in the
+# server ownership ledger. Android JVM fixtures retain their exact bytes.
+JVM_PLAYBACK_FFMPEG_OWNERSHIP_TREES = ('c152b66c5402d7c5ee103006806882a093102329',
+                                      '0bc3e68657534f30aed388306e4d34fa10db5616')
+JVM_PLAYBACK_FFMPEG_OWNERSHIP_FILES = {
+    'rolling-producer-owners.toml': (
+        'f6b0c463c5f7c21f510a05e93a8fa90a8258e57df685e910d9086c767a521b7f',
+        'd4cdfdfbb8cb4b84f86795ff06c4b7b50b8a9de816a9efe0af5e2bc7136f588f'),
+}
+
+
+# The shared index rollout updates two Node test scripts and the Rust
+# ownership ledger. Android still reads the same fixture bytes.
+JVM_PLAYBACK_INDEX_READINESS_TREES = ('c152b66c5402d7c5ee103006806882a093102329',
+                                      '35ab70205af97d91db2e14614f3054178daf20eb')
+JVM_PLAYBACK_INDEX_READINESS_FILES = {
+    'network-shaping.test.js': (
+        '4f0ec7e26b29e80f4ad441adbce9d1395d5cbe279030198ace48c43fac2a6f0f',
+        'b88f8d11e820c1c356a2030fa00f3a3ffead743f1ff063ddd0f33042b3ce8133'),
+    'rolling-producer-owners.toml': (
+        'f6b0c463c5f7c21f510a05e93a8fa90a8258e57df685e910d9086c767a521b7f',
+        'b25b69d1a1c514d7e74ec9be70d20dcfdb3a89041f4a71524264902c254d2e34'),
+    'web-policy.test.js': (
+        '5435efa9e64ccea969141ae231819b8603b75bf94fd3d52344f1bd09ae0d35f1',
+        '7b10b07ce2f3757032a14f738c9fe4ff412b87639120fcecc13adfe5e58f3a51'),
+}
+
+
+# #2591 changes the Node VOD readiness test only. The JVM classpath's
+# named fixture data is unchanged between the two reviewed playback trees.
+JVM_PLAYBACK_VOD_READINESS_TREES = ('35c5d98f2df255a3e1d3b3501f6de3ee5a999809',
+                                    'cd950f433da8af75b805de31361df9f3ef7c5a25')
+JVM_PLAYBACK_VOD_READINESS_FILES = {
+    'network-shaping.test.js': (
+        'b88f8d11e820c1c356a2030fa00f3a3ffead743f1ff063ddd0f33042b3ce8133',
+        'da742b06b4a5a90daf1837d256669551d30be871cd63f4de18dde5838e397fc8'),
+}
+
 def same_jvm_fixture_tree(prior, candidate, path, read_source):
     trees = tree_id(prior, path), tree_id(candidate, path)
     if trees[0] == trees[1]:
@@ -284,6 +333,10 @@ def same_jvm_fixture_tree(prior, candidate, path, read_source):
         JVM_PLAYBACK_TAGS_OWNERSHIP_TREES: JVM_PLAYBACK_TAGS_OWNERSHIP_FILES,
         JVM_PLAYBACK_HEVC_OWNERSHIP_TREES: JVM_PLAYBACK_HEVC_OWNERSHIP_FILES,
         JVM_PLAYBACK_ADAPTIVE_TREES: JVM_PLAYBACK_ADAPTIVE_FILES,
+        JVM_PLAYBACK_DESKTOP_CHILDREN_TREES: JVM_PLAYBACK_DESKTOP_CHILDREN_FILES,
+        JVM_PLAYBACK_FFMPEG_OWNERSHIP_TREES: JVM_PLAYBACK_FFMPEG_OWNERSHIP_FILES,
+        JVM_PLAYBACK_INDEX_READINESS_TREES: JVM_PLAYBACK_INDEX_READINESS_FILES,
+        JVM_PLAYBACK_VOD_READINESS_TREES: JVM_PLAYBACK_VOD_READINESS_FILES,
     }.get(trees)
     if reviewed_files is not None:
         return all(tuple(hashlib.sha256(raw).hexdigest() if raw is not None else None
@@ -302,6 +355,31 @@ def same_jvm_fixture_tree(prior, candidate, path, read_source):
 ANDROID_MAKEFILE_EQUIVALENTS = {
     'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0':
     '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # E-3EDECE2CA6 adds the HDR10+ metadata row's Node test to web-unit-check
+    # only; Android recipes, variables and includes are identical.
+    'f95b11e94a85a647feabb26cbb6a95fa4d7f185290c59b27e70225c01834ee9f':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # The pending-enhancement chip test joins web-unit-check; Android recipes,
+    # variables and includes are identical.
+    'cd5e2ecdd8aef4385143a76adf3dabfcbb9e056053c0d6e9078538c8868cb978':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # The merged Node inventory carries both additions.
+    '8c5cf62e8045316a67659a96a270245564ca7c1df82c383f0c68724a6cf644bf':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # The slow-apply diagnostics extend cluster-wal-check on main and in
+    # the merged HDR10+ tree. Neither change reaches an Android recipe.
+    'f1e4647e887e5aa7dc69c4a6035eab8d7588700d1ae0366e3c5ba7b89f2b024a':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    '39f814e56977b4a11edd2ec7ca0a8bdf3a4b24f1be5658a37ca0456a9448fa20':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # PR #2195 adds the cluster features test to web-unit-check; Android
+    # recipes, variables and includes are those of PR #2179's Makefile.
+    '89660ff26242e06fd96d921e6a218ddcd2fc125d96f81a8c0072b7bc021782f7':
+    '70075f01eb63e9cae2927db260d470a3b5df20981fcf239a0ed2036e78d4605a',
+    # The Store query-efficiency merge adds only the writer plan contract
+    # to cluster-wal-check. Every Android Make assignment and recipe matches.
+    'd55ce38c1033752385b63775663b110e77dcd06ae9f8c42196bd748c359bad7c':
+        'fe74c2db29e569e655d1380a21e5f0769e8fc5cac796cdb46a4cb624ef4ea3ee',
 }
 
 

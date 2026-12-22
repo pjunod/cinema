@@ -249,7 +249,7 @@ final class EffectiveProcessingPresentationTests: XCTestCase {
             effectiveProcessing: nil, activeGeneration: nil, delivered: "dolby_vision"))
         let field = try XCTUnwrap(applePlaybackInfoFields.first { $0.id == "enhancement" })
         XCTAssertEqual(field.label, "Enhancement")
-        XCTAssertEqual(field.section, "NOW DECODING")
+        XCTAssertEqual(field.home, .picture)
         let ids = applePlaybackInfoFields.map(\.id)
         XCTAssertEqual(ids.firstIndex(of: "enhancement"), ids.firstIndex(of: "dynamic_range").map { $0 + 1 })
     }
@@ -283,20 +283,34 @@ final class EffectiveProcessingPresentationTests: XCTestCase {
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         let fields = try XCTUnwrap(root["fields"] as? [[String: Any]])
         let ids = fields.compactMap { $0["id"] as? String }
-        XCTAssertEqual(applePlaybackInfoFields.map(\.id), ids.filter { id in
-            applePlaybackInfoFields.contains { $0.id == id } })
-        for id in ["dv_metadata", "display_target"] {
+        let listed = applePlaybackInfoFields.filter { !$0.planned }
+        XCTAssertEqual(listed.map(\.id), ids)
+        for id in ["dv_metadata", "display_target", "hdr10plus_metadata"] {
             let contract = try XCTUnwrap(fields.first { $0["id"] as? String == id })
             let ours = try XCTUnwrap(applePlaybackInfoFields.first { $0.id == id })
             XCTAssertEqual(ours.label, contract["label"] as? String)
-            XCTAssertEqual(ours.section, contract["section"] as? String)
+            XCTAssertEqual(ours.home.rawValue, contract["home"] as? String)
             XCTAssertEqual(ours.subRows, contract["sub_rows"] as? [String])
-            XCTAssertEqual(ours.modes.map(\.rawValue).sorted(), (contract["modes"] as? [String])?.sorted())
-            XCTAssertEqual(ours.placement == .notes, contract["placement"] as? String == "notes")
         }
         let order = applePlaybackInfoFields.map(\.id)
         let start = try XCTUnwrap(order.firstIndex(of: "enhancement"))
-        XCTAssertEqual(Array(order[start...(start + 3)]), ["enhancement", "dv_metadata", "display_target", "dv_refit"])
+        XCTAssertEqual(Array(order[start...(start + 4)]),
+                       ["enhancement", "dv_metadata", "display_target", "hdr10plus_metadata", "dv_refit"])
+    }
+
+    func testHdr10PlusRowDecodesLenientlyAndShowsTheContractSubRows() throws {
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let rows = try decoder.decode(Hdr10PlusRows.self, from: Data("""
+        {"delivered":{"carried":true,"text":"Copied from the file, unchanged"},
+         "for_display":{"carried":false,"text":"Unknown: this player cannot ask its display about HDR10+"}}
+        """.utf8))
+        let row = try XCTUnwrap(PlayerView.dvRow("hdr10plus_metadata", value: rows.delivered?.text, texts: rows.texts))
+        XCTAssertEqual(row.value, "Copied from the file, unchanged")
+        XCTAssertEqual(row.note, "Delivered: Copied from the file, unchanged\n"
+            + "For the display: Unknown: this player cannot ask its display about HDR10+")
+        // An unreadable row decodes to no texts rather than failing its response.
+        let broken = try decoder.decode(Hdr10PlusRows.self, from: Data(#"{"delivered":7}"#.utf8))
+        XCTAssertNil(PlayerView.dvRow("hdr10plus_metadata", value: broken.delivered?.text, texts: broken.texts))
     }
 
     func testProcessedDvRowsComeOnlyFromTheCurrentReport() throws {

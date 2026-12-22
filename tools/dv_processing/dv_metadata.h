@@ -70,7 +70,7 @@ static inline bool dv_map_metadata(const AVDOVIMetadata *data, size_t size,
       h->vdr_rpu_normalized_idc != 1 ||
       h->bl_video_full_range_flag != (profile == 5) ||
       h->chroma_resampling_explicit_filter_flag || h->spatial_resampling_filter_flag ||
-      h->ext_mapping_idc_0_4 || h->ext_mapping_idc_5_7 ||
+      h->ext_mapping_idc_0_4 ||
       (profile != 7 && !h->disable_residual_flag) ||
       m->mapping_color_space != 0 || m->mapping_chroma_format_idc != 0 ||
       m->num_x_partitions != 1 || m->num_y_partitions != 1 ||

@@ -197,6 +197,7 @@ mod tests {
 
     fn media() -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 42,
             item_id: 7,
@@ -218,6 +219,7 @@ mod tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: Some(60_000_000),
             audio_streams: vec![],
             subtitle_streams: vec![],
@@ -742,6 +744,7 @@ mod tests {
         }];
         let mut o = TranscodeOptions::default();
         let audio = AudioDelivery {
+            source_index: None,
             action: AudioAction::Encode {
                 codec: "aac".into(),
                 channels: 6,
@@ -781,6 +784,7 @@ mod tests {
             Recipe::new(&d, &layout, false).hash()
         );
         o.set_audio_delivery(AudioDelivery {
+            source_index: None,
             action: AudioAction::Copy {
                 codec: "aac".into(),
                 channels: 6,
@@ -814,6 +818,7 @@ mod tests {
         let hash_for = |downmix: Option<DownmixMatrix>| {
             let mut o = TranscodeOptions::default();
             o.set_audio_delivery(AudioDelivery {
+                source_index: None,
                 action: AudioAction::Encode {
                     codec: "aac".into(),
                     channels: 2,

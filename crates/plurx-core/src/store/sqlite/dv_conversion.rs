@@ -1003,6 +1003,7 @@ mod tests {
                         bl_compat_id: Some(compat_id),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -1813,6 +1814,50 @@ mod tests {
             "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity",
             // v150 repairs rolling AI settings. The shared rewind removes its bridge.
             "The checked legacy settings bridge is installed by apply_migration_step",
+            // v151 adds the Prepare column and its index to the title demand
+            // table. The guarded title rewind removes the entire v4 extension.
+            "ADD COLUMN prepare_until_ms",
+            // The source-tail rewind removes empty access-token tables.
+            "CREATE TABLE IF NOT EXISTS access_tokens_schema",
+            // v153 replaces background_job_required_resources with the per-job
+            // view. The source-tail rewind steps its ordinal back and the lease
+            // rewind restores the published view by name.
+            "resource.value AS resource_key FROM background_jobs job",
+            // v154 adds the apply-path index extension; the source-tail rewind
+            // drops its three indexes and marker.
+            "CREATE TABLE IF NOT EXISTS apply_indexes_schema",
+            // v155 adds the terminal history sweep; the source-tail rewind
+            // drops its cursor and marker and restores the v67 trigger.
+            "CREATE TABLE IF NOT EXISTS analysis_history_sweep_schema",
+            // v156 replaces the F+ publish and prune triggers; the
+            // source-tail rewind restores the version-1 triggers and marker.
+            "INSERT INTO background_dv_refit_schema VALUES (1, 2)",
+            // v157 adds the provisional source proof columns; the source-tail
+            // rewind drops them while no local proof exists.
+            "ADD COLUMN promoted_sha256",
+            // v158 carries the whole retention rule in the history sweep; the
+            // source-tail rewind restores the version-1 trigger and marker.
+            "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 2)",
+            // v159 adds the Activity later-run indexes; the source-tail
+            // rewind drops both.
+            "CREATE INDEX IF NOT EXISTS background_jobs_later_run",
+            // v160 installs command dispatch. Both historical fixtures use
+            // the shared rewind to remove its exact empty catalogue first.
+            "CREATE TABLE job_dispatch_schema",
+            // v161 adds only the DVR paging index; the fixture drops it before v160.
+            "CREATE INDEX dvr_recordings_airing_page",
+            // v162 adds the empty native identity table.
+            "CREATE TABLE storage_identity",
+            // v163 and v164 add only subtitle scheduling indexes; the
+            // fixture rewind drops both before the native identity table.
+            "CREATE INDEX live_subtitle_translation_operations",
+            "CREATE INDEX background_jobs_subtitle_operation",
+            // v165 adds only the waiter consumer index; the fixture rewind
+            // drops it with the subtitle scheduling indexes.
+            "CREATE INDEX background_job_waiters_consumer",
+            // v166 adds the empty DV active-area table; the shared rewind
+            // drops it before v165.
+            "CREATE TABLE dv_active_area",
         ];
 
         assert!(

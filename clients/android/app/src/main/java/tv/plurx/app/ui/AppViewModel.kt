@@ -19,6 +19,7 @@ import kotlinx.coroutines.withContext
 import retrofit2.HttpException
 import java.net.URI
 import tv.plurx.app.data.ItemAnnotations
+import tv.plurx.app.data.Picture
 import tv.plurx.app.data.OffloadAnswer
 import tv.plurx.app.data.RetainOutputReq
 import tv.plurx.app.data.offloadAnswerOrThrow
@@ -247,6 +248,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 Session.autoAbr = recovered.info.playback_auto_abr
                                 Session.displayAwareAutoProtocol = recovered.info.display_aware_auto_protocol
                                 Session.decoderCompactionContract = recovered.info.decoder_compaction_contract
+                                Session.capabilityFeatures = recovered.info.capability_features
                                 settings.saveServerIdentity(
                                     recovered.origin,
                                     recovered.info.instance_id,
@@ -560,6 +562,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         Session.autoAbr = false
         Session.displayAwareAutoProtocol = null
         Session.decoderCompactionContract = null
+        Session.capabilityFeatures = emptyList()
         currentUser = null
         currentUserId = null
         serverInstanceId = null
@@ -600,6 +603,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setAutoplayNext(enabled: Boolean) = updatePreferences { copy(autoplayNext = enabled) }
 
     fun setPlaybackInfoMode(mode: String) = updatePreferences { copy(playbackInfoMode = mode) }
+    fun setPlayerCompanion(shown: Boolean) = updatePreferences { copy(playerCompanion = shown) }
+    fun setPlayerTouchpad(on: Boolean) = updatePreferences { copy(playerTouchpad = on) }
+    fun setCloseBehaviour(behaviour: tv.plurx.app.data.CloseBehaviour) = updatePreferences { copy(closeBehaviour = behaviour) }
+    fun setBedsideOnTent(remember: Boolean) = updatePreferences { copy(bedsideOnTent = remember) }
 
     /**
      * Settings → Playback → "Prepared replacement".
@@ -900,7 +907,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             preplayQueryParams(tracks) + if (Session.displayAwareAuto && Session.displayAwareAutoProtocol == "route-v1")
                 mapOf("audio_offset_ms" to audioOffsetMs.toString()) else emptyMap()
         val decision = try {
-            api().decisionV2ForContext(fileContext, request, DecisionCapsReq(snapshot.document), validLinkReceipt(linkReceipt))
+            api().decisionV2ForContext(
+                fileContext,
+                tv.plurx.app.data.decisionDocumentQuery(request, snapshot.diagnostics),
+                DecisionCapsReq(snapshot.document),
+                validLinkReceipt(linkReceipt),
+            )
         } catch (error: HttpException) {
             if (!shouldFallBackToLegacyDecision(error.code(), snapshot.document)) throw error
             api().decisionForContext(fileContext, snapshot.legacyQuery + request)
@@ -948,6 +960,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun setListed(itemId: Long, list: String, listed: Boolean) {
         if (listed) api().addToList(itemId, list) else api().removeFromList(itemId, list)
     }
+
+    /**
+     * Ask the server to prepare this file's enhancements (a one-time title
+     * scan request). 200 and 202 are both acceptance; the Picture row is then
+     * re-asked rather than guessed.
+     */
+    internal suspend fun prepareEnhancements(fileId: Long): tv.plurx.app.ui.components.PrepareOutcome {
+        val response = api().prepareEnhancements(fileId)
+        return if (response.isSuccessful) tv.plurx.app.ui.components.PrepareOutcome(true, null)
+        else tv.plurx.app.ui.components.PrepareOutcome(false, tv.plurx.app.ui.components.prepareRefusalMessage(
+            runCatching { response.errorBody()?.string() }.getOrNull()))
+    }
+
+    /**
+     * This device's Picture row, planned by the server from stored evidence
+     * (nothing is probed by opening an item). Null for a file without video.
+     */
+    suspend fun picture(fileId: Long): Picture? =
+        api().picture(fileId, DecisionCapsReq(Caps.snapshot(getApplication<Application>()).document)).picture
+
+    suspend fun enhancementWork(jobId: String): tv.plurx.app.data.EnhancementWork = api().enhancementWork(jobId)
+
+    suspend fun prioritizeEnhancementWork(jobId: String): Boolean = api().prioritizeClusterJob(jobId).isSuccessful
+
+    suspend fun cancelEnhancementWork(jobId: String): Boolean = api().cancelClusterJob(jobId).isSuccessful
 
     suspend fun setWatched(itemId: Long, watched: Boolean): Int = if (watched) {
         api().markWatched(itemId).updated
@@ -1095,6 +1132,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun hlsSessionStatus(sessionId: String) = api().hlsSessionStatus(sessionId)
 
+    suspend fun progressiveStreamStatus(streamId: String) = api().progressiveStreamStatus(streamId)
+
     /** Throws on failure; the caller decides how small the notice is. */
     suspend fun retainHlsOutputOff(sessionId: String) {
         api().retainHlsOutput(sessionId, RetainOutputReq(retain_output = false))
@@ -1159,6 +1198,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         Session.autoAbr = info.playback_auto_abr
         Session.displayAwareAutoProtocol = info.display_aware_auto_protocol
         Session.decoderCompactionContract = info.decoder_compaction_contract
+        Session.capabilityFeatures = info.capability_features
         settings.saveOrigin(normalized, info.instance_id)
         _phase.value = Phase.NeedLogin
     }
@@ -1216,6 +1256,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 Session.autoAbr = info.playback_auto_abr
                 Session.displayAwareAutoProtocol = info.display_aware_auto_protocol
                 Session.decoderCompactionContract = info.decoder_compaction_contract
+                Session.capabilityFeatures = info.capability_features
                 settings.saveServerIdentity(expectedOrigin, info.instance_id, expectedOrigin = expectedOrigin)
                 refreshClusterIngress()
             },

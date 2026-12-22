@@ -378,7 +378,7 @@ pass before merging. A changed candidate needs fresh affected evidence and
 the fast lane again, not another adversarial campaign.
 
 The September 13 correction in DEVELOPMENT_PIPELINE.md and
-[main-fast-lane.yml](../../.github/workflows/main-fast-lane.yml) supersede the
+[main-fast-lane.yml](../../.forgejo/workflows/main-fast-lane.yml) supersede the
 older automatic Effort development gate / Main promotion gate / full-suite
 receipt descriptions. Do not restore them in this effort. Full CI and runtime
 sweeps remain separate manual or release work. No force push to main, bypassed

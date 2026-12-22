@@ -30,6 +30,14 @@ impl MemoryClaim {
             } | Self::PlanningMetadata
         )
     }
+    /// A rootless role, such as a direct read's domain or source: known
+    /// bounded bytes and no process, so no native peak. Its bytes stay
+    /// charged, but neither an unknown producer peak nor finalization
+    /// support's cohort serializes against it. The ledger and the custody
+    /// journal both decide this here, so their rules cannot drift.
+    pub(crate) fn is_processless_known(self, processes: u64) -> bool {
+        self == Self::default() && processes == 0
+    }
     pub(crate) fn sql_key(self) -> &'static str {
         match self {
             Self::KnownBounded {

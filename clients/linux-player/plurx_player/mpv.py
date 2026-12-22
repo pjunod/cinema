@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import socket
 import subprocess
@@ -16,6 +17,7 @@ import threading
 import time
 
 DEFAULT_BINARY = "/usr/bin/mpv"
+JELLYFIN_BINARY = "/usr/lib/plurx/cinema-jellyfin/mpv"
 # Plan section 4.2: vo=gpu-next on Vulkan, which receives the compositor's
 # preferred colour description through Wayland colour management and
 # presents PQ, with libplacebo mapping.
@@ -41,50 +43,112 @@ class MpvError(Exception):
     pass
 
 
-def resolve_binary(explicit=None):
-    """Explicit override, then the system executable, then mpv on PATH.
+class MpvTooOld(MpvError):
+    """The renderer is a release without the properties Cinema relies on."""
 
-    Ignore a legacy Cinema-bundled executable even when it is still present:
-    the qualified system renderer owns HDR and Dolby Vision updates.
-    """
+    def __init__(self, message, release):
+        super().__init__(message)
+        self.release = release  # (major, minor), never a path
+
+
+def resolve_binary(explicit=None):
+    """Return the explicit override or the first usable default renderer."""
+    return _resolve_binary(explicit)[0]
+
+
+def _resolve_binary(explicit):
     for candidate in (explicit, os.environ.get("PLURX_PLAYER_MPV")):
         if candidate:
-            return candidate
+            return candidate, None
+    if os.access(JELLYFIN_BINARY, os.X_OK):
+        version = _probe_version(JELLYFIN_BINARY)
+        if version is not None:
+            return JELLYFIN_BINARY, version
     if os.access(DEFAULT_BINARY, os.X_OK):
-        return DEFAULT_BINARY
-    return shutil.which("mpv")
+        return DEFAULT_BINARY, None
+    return shutil.which("mpv"), None
 
 
 NATIVE_DOVI_FEATURE = "native-dovi-api-1"
+
+# mpv 0.36 introduced the user-data/ properties that the launcher and the
+# Cinema script share. Keep in step with debian/control's Depends.
+MINIMUM_MPV = (0, 36)
+
+
+def mpv_release(version):
+    """(major, minor) from mpv's mpv-version, e.g. "mpv 0.35.1" or "mpv v0.40.0-1-gabc"."""
+    match = re.search(r"\bv?(\d+)\.(\d+)", version) if isinstance(version, str) else None
+    return (int(match.group(1)), int(match.group(2))) if match else None
 
 
 def loader_environment():
     return {key: value for key, value in os.environ.items() if key not in LOADER_OVERRIDES}
 
 
-def native_dovi_capable(binary):
-    """Read the compiled renderer contract, never infer it from a version.
-
-    Missing/failed/older probes negotiate server conversion. They neither
-    reject the selected binary nor change the user's playback choices.
-    """
+def _probe_version(binary):
     try:
         version = subprocess.run([binary, "--no-config", "--version"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  text=True, encoding="utf-8", errors="replace",
                                  env=loader_environment(), timeout=3, check=False)
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    if version.returncode != 0:
-        return False
+        return None
+    return version.stdout if version.returncode == 0 else None
+
+
+def _native_dovi_feature(version):
     return any(NATIVE_DOVI_FEATURE in line.partition(":")[2].split()
-               for line in version.stdout.splitlines()
+               for line in (version or "").splitlines()
                if line.startswith("List of enabled features:"))
 
 
+def pipewire_output(binary):
+    """Whether this mpv build lists PipeWire audio output (mpv 0.35+ built with it)."""
+    try:
+        listing = subprocess.run([binary, "--no-config", "--ao=help"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 text=True, encoding="utf-8", errors="replace",
+                                 env=loader_environment(), timeout=3, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return listing.returncode == 0 and any(line.split()[:1] == ["pipewire"]
+                                           for line in listing.stdout.splitlines()[1:])
+
+
+def audio_driver_for(route, pipewire):
+    """mpv's ao for a route: PipeWire when PipeWire reports the route and mpv
+    has that output, otherwise empty, which keeps mpv's own driver list.
+
+    The claim's passthrough codecs (audio-spdif) and the speaker path name
+    PipeWire sinks. Left to probe, an encoded stream whose PipeWire link was
+    late moved to pulse with the same format and skipped mpv's PCM fallback.
+    Pinning PipeWire without a route, or into an mpv without it, would be
+    silent: mpv does not probe past a one-entry list.
+    """
+    return "pipewire" if pipewire and route.sink is not None else ""
+
+
+def native_dovi_capable(binary):
+    """Read the compiled renderer contract, even for an explicit override."""
+    return _native_dovi_feature(_probe_version(binary))
+
+
+def resolve_renderer(explicit=None):
+    """Select the renderer and use its compatibility probe for Dolby Vision caps."""
+    binary, version = _resolve_binary(explicit)
+    if binary and version is None:
+        version = _probe_version(binary)
+    return binary, _native_dovi_feature(version)
+
+
 class Mpv:
-    def __init__(self, binary, socket_path, title="plurx Player", config_dir=None):
+    def __init__(self, binary, socket_path, title="plurx Player", config_dir=None, audio_driver=None):
         self.binary = binary
+        # mpv's first audio output (see audio_driver_for); playback follows
+        # the route by setting the ao property afterwards. None or empty
+        # lets mpv probe its own list.
+        self.audio_driver = audio_driver
         # plurx Player's own mpv configuration directory instead of the
         # user's ~/.config/mpv: a stray vo= or tone-mapping= there would
         # silently defeat the mapping. Cinema supplies the on-screen controls;
@@ -105,7 +169,8 @@ class Mpv:
     def args(self):
         # Keep the window alive at EOF: the launcher owns next-episode transitions.
         config = [f"--config-dir={self.config_dir}"] if self.config_dir else []
-        return [self.binary, *config, "--idle=yes", "--keep-open=yes", "--force-window=yes", "--no-terminal",
+        audio = [f"--ao={self.audio_driver}"] if self.audio_driver else []
+        return [self.binary, *config, *audio, "--idle=yes", "--keep-open=yes", "--force-window=yes", "--no-terminal",
                 f"--input-ipc-server={self.socket_path}", f"--title={self.title}",
                 *VIDEO_ARGS, *SEEK_ARGS, *SAFETY_ARGS,
                 "--osc=no", f"--script={CINEMA_SCRIPT}"]
@@ -129,6 +194,25 @@ class Mpv:
                 time.sleep(0.02)
         self._sock = sock
         threading.Thread(target=self._read, name="mpv-ipc", daemon=True).start()
+        self._require_release()
+
+    def _require_release(self):
+        """Refuse an mpv without the user-data properties Cinema talks through.
+
+        The package depends on mpv 0.36, but a checkout run or an explicit
+        --mpv/PLURX_PLAYER_MPV renderer can still be older: without this, every
+        play fails later with "set_property: property not found".
+        """
+        version = self.get("mpv-version")
+        release = mpv_release(version)
+        if release is not None and release < MINIMUM_MPV:
+            self.kill()
+            floor = f"{MINIMUM_MPV[0]}.{MINIMUM_MPV[1]}"
+            # The Jellyfin companion runs the system mpv with its own FFmpeg,
+            # so only a newer mpv (or pointing --mpv at one) helps.
+            raise MpvTooOld(f"{self.binary} is {version}; plurx Player needs mpv {floor} or newer. "
+                            f"Install mpv {floor} or newer, or point --mpv or PLURX_PLAYER_MPV at one.",
+                            release)
 
     def _read(self):
         buffer = b""

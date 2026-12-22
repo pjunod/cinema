@@ -37,6 +37,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import vector_metrics as vm  # noqa: E402  (BT.2124 on 16-bit PQ R'G'B')
+from fel_reference_params import params_text  # noqa: E402, F401 (also imported by capture tools)
 
 BANDS = [(0, 0.1), (0.1, 1), (1, 10), (10, 100), (100, None)]
 Y_WEIGHTS = np.array((.2627, .6780, .0593))
@@ -100,27 +101,6 @@ def el_chroma_x(n, s):
 
 def el_chroma_y(n, s):
     return el_luma_y(n, s) / 2.0
-
-
-def params_text(meta):
-    hd, mp = meta['header'], meta['mapping']
-    assert mp['num_x_partitions'] == 1 and mp['num_y_partitions'] == 1 and mp['nlq_method_idc'] == 0
-    out = ['frc1', hd['coef_log2_denom'], hd['bl_bit_depth'], hd['el_bit_depth'],
-           hd['vdr_bit_depth'], hd['disable_residual_flag']]
-    for curve in mp['curves']:
-        out += [len(curve['pivots']), *curve['pivots']]
-        for piece in curve['pieces']:
-            # RPU field -> CCM 001 parameter (reading R9): mapping_idc,
-            # poly_order = poly_order_minus1 + 1, fp poly coefficients.
-            c = list(piece['poly_coef']) + [0] * (3 - len(piece['poly_coef']))
-            if piece['mapping_idc'] == 0:
-                out += [0, piece['poly_order'], *c[:3], 1, 0] + [0] * 21
-            else:
-                # mmr_order = mmr_order_minus1 + 1; fp coefficients [order][7].
-                assert 'mmr_coef' in piece, 'MMR pieces need their coefficients in the capture'
-                out += [1, 1, 0, 0, 0, piece['mmr_order'], piece['mmr_constant'], *piece['mmr_coef']]
-        out += [curve['nlq_offset'], curve['slope'], curve['threshold'], curve['vdr_in_max']]
-    return ' '.join(map(str, out)) + '\n'
 
 
 def today_composition(meta, bl, el, w, h, ew):

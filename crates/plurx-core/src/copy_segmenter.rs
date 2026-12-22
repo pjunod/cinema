@@ -234,8 +234,18 @@ impl From<std::io::Error> for PublishError {
 }
 
 pub trait CopyPublicationSink {
+    /// Physical limit on one serialized media segment, independent of cut policy.
+    fn max_segment_bytes(&self) -> usize {
+        usize::MAX
+    }
+
     fn first_media_sequence(&self) -> u64 {
         0
+    }
+
+    /// Authenticate the input init before any metadata normalization.
+    fn validate_opening_init(&self, _init: &Init) -> Result<(), &'static str> {
+        Ok(())
     }
 
     /// Observe the original first fragment before any video conversion.
@@ -243,14 +253,31 @@ pub trait CopyPublicationSink {
         &mut self,
         _init: &Init,
         _fragment: &fmp4::Fragment,
-    ) -> impl std::future::Future<Output = ()> + Send {
-        async {}
+    ) -> impl std::future::Future<Output = Result<(), &'static str>> + Send {
+        async { Ok(()) }
     }
 
     fn observe_dv_enhancement_layer(
         &mut self,
         _layer: crate::transcode::dvconvert::EnhancementLayer,
-    ) {
+    ) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    /// Whether this sink rewrites fragments before they are segmented.
+    fn rewrites_fragments(&self) -> bool {
+        false
+    }
+
+    /// Rewrite a fragment's samples after any video conversion and before
+    /// the segmenter (the rolling writers of HDR10+, E-3EDECE2CA6). `init` is
+    /// the session's video init as the muxer wrote it.
+    fn rewrite_fragment(
+        &mut self,
+        _init: &Init,
+        _fragment: &mut fmp4::Fragment,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        async {}
     }
 
     fn torn_down(&self) -> impl std::future::Future<Output = bool> + Send;
@@ -267,7 +294,8 @@ pub trait CopyPublicationSink {
     fn verify_endlist(&self) -> impl std::future::Future<Output = std::io::Result<bool>> + Send;
 }
 
-fn converted_dolby_vision_record(file: &MediaFile) -> Result<fmp4::DolbyVisionRecord, String> {
+/// Describe the Profile 8.1 output using the source's stored Dolby Vision level.
+pub fn converted_dolby_vision_record(file: &MediaFile) -> Result<fmp4::DolbyVisionRecord, String> {
     let level = file
         .dolby_vision
         .level
@@ -356,6 +384,8 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     // ffmpeg may put HDR10's static SEIs only in that sample; Apple needs the
     // same records in hvcC before it will accept a PQ HLS variant.
     let mut pending_init: Option<(Init, fmp4::CutPolicy)> = None;
+    // The init a rewriting sink is given once the segmenter owns the muxer's.
+    let mut rewrite_init: Option<Init> = None;
     let mut segmenter: Option<Segmenter> = None;
     let mut guarded_dvh1_init: Option<Init> = None;
     let mut converter: Option<crate::vod_generation::conversion::Converter> = None;
@@ -437,6 +467,14 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                         return Outcome::InvalidHevcConfiguration(
                             "rolling dvh1 decoder configuration changed after publication".into(),
                         );
+                    }
+                    if segmenter.is_none() {
+                        if let Err(reason) = sink.validate_opening_init(&init) {
+                            return Outcome::ReaderFailed {
+                                reason: reason.to_owned(),
+                                counts: SegmentCounts::default(),
+                            };
+                        }
                     }
                     let Some(init_video) = init.video() else {
                         return Outcome::Unsupported("the pipe's moov has no video track".into());
@@ -568,7 +606,12 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                 }
                 Unit::Fragment(mut fragment) => {
                     if let Some((init, _)) = pending_init.as_ref() {
-                        sink.observe_first_fragment(init, &fragment).await;
+                        if let Err(reason) = sink.observe_first_fragment(init, &fragment).await {
+                            return Outcome::ReaderFailed {
+                                reason: reason.to_owned(),
+                                counts: SegmentCounts::default(),
+                            };
+                        }
                     }
                     if let Some(converter) = converter.as_mut() {
                         let before = converter.report().source_profile;
@@ -589,7 +632,11 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                             );
                         }
                         if before.is_none() && report.source_profile.is_some() {
-                            sink.observe_dv_enhancement_layer(report.enhancement_layer);
+                            if let Err(reason) =
+                                sink.observe_dv_enhancement_layer(report.enhancement_layer)
+                            {
+                                return Outcome::InvalidHevcConfiguration(reason.to_owned());
+                            }
                             tracing::info!(
                                 session = %session_id,
                                 source_profile = report.source_profile,
@@ -597,6 +644,14 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                                 "converting Dolby Vision to Profile 8.1: {}",
                                 report.enhancement_layer.reason()
                             );
+                        }
+                    }
+                    if sink.rewrites_fragments() {
+                        if rewrite_init.is_none() {
+                            rewrite_init = pending_init.as_ref().map(|(init, _)| init.clone());
+                        }
+                        if let Some(init) = rewrite_init.as_ref() {
+                            sink.rewrite_fragment(init, &mut fragment).await;
                         }
                     }
                     if segmenter.is_none() {
@@ -699,21 +754,26 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                                 }
                             };
                         }
-                        let candidate = if let Some((pending, max_bytes)) =
-                            pending_reservation.take()
-                        {
-                            match Segmenter::new_copy_bounded(init, policy, pending, max_bytes) {
-                                Ok(segmenter) => segmenter,
-                                Err(error) => {
-                                    return Outcome::ReaderFailed {
-                                        reason: format!("bounded copy segmenter: {error}"),
-                                        counts: SegmentCounts::default(),
+                        let candidate =
+                            if let Some((pending, max_bytes)) = pending_reservation.take() {
+                                match Segmenter::new_copy_bounded(
+                                    init,
+                                    policy,
+                                    pending,
+                                    max_bytes,
+                                    sink.max_segment_bytes(),
+                                ) {
+                                    Ok(segmenter) => segmenter,
+                                    Err(error) => {
+                                        return Outcome::ReaderFailed {
+                                            reason: format!("bounded copy segmenter: {error}"),
+                                            counts: SegmentCounts::default(),
+                                        }
                                     }
                                 }
-                            }
-                        } else {
-                            Segmenter::starting_at(init, policy, sink.first_media_sequence())
-                        };
+                            } else {
+                                Segmenter::starting_at(init, policy, sink.first_media_sequence())
+                            };
                         segmenter = Some(candidate.retaining_hevc_parameter_sets(
                             retain_hevc_parameter_sets && !guard_dvh1,
                         ));

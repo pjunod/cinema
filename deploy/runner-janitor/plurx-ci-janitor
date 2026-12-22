@@ -201,7 +201,7 @@ unit_is_idle() {
 }
 
 # And the half the cgroup cannot see, which on this fleet is the larger half.
-# Lanes in `.github/workflows/` declare `container: ubuntu:24.04`, so the job
+# Lanes in `.forgejo/workflows/` declare `container: ubuntu:24.04`, so the job
 # is a Docker container: its processes live under Docker's cgroup and never
 # under the runner unit's, and `unit_is_idle` reads a daemon sitting alone
 # while a twenty-minute `cargo test` is in flight. That read cost four jobs
@@ -526,6 +526,52 @@ if command -v "$DOCKER" >/dev/null 2>&1 && docker_bounded info >/dev/null 2>&1; 
   fi
 fi
 
+# Idle named BuildKit state, the last thing the Docker pass may take.
+#
+# A packaging job's `plurx-<runner>` builder is a `docker-container` buildx
+# builder started with `keep-state: true`: when the job ends, setup-buildx's
+# post step removes the builder container and keeps its state volume,
+# `buildx_buildkit_plurx-<runner>0_state`, for the next job's warm start. So
+# between jobs that volume belongs to no container, and nothing on the host but
+# the next packaging job can shrink it: `ci-buildkit-prune` runs inside that
+# job, and `docker builder prune` reaches only the daemon's own builder.
+#
+# On 2026-12-19 `gha-lab1-plurx-heavy-01` held a 34G one on a 117G guest. It
+# refused every Rust job at 22G free against the 25G reserve while this pass
+# pruned everything else it may, reported "cannot reach it by pruning", and the
+# runner got no packaging job to run the in-job pruner. Below the reserve every
+# job on this host is refused anyway, so a warm builder is worth less than a
+# runnable host. The next packaging job starts cold and recreates the volume.
+#
+# Safe beside running work for the reason the orphaned job volumes are: Docker
+# refuses to remove a volume any container references, and a builder in use is
+# a container that mounts it. Only until the reserve is met, in order of
+# `CreatedAt` -- when the volume was last made cold, not when it was last used,
+# so a long-warm builder can go before a younger one. There is one builder per
+# runner instance and one packaging runner on most hosts, so the order rarely
+# decides anything; a last-used time is not something Docker records.
+builder_states=0
+reclaim_idle_builder_state() {
+  local root floor volume created
+  root=$1
+  floor=$2
+  while read -r created volume; do
+    [ "$(available_kb_for "$root")" -lt "$floor" ] || break
+    if if command -v timeout >/dev/null 2>&1; then
+        timeout "$ORPHAN_VOLUME_RM_TIMEOUT" "$DOCKER" volume rm "$volume"
+      else
+        "$DOCKER" volume rm "$volume"
+      fi >/dev/null 2>&1; then
+      builder_states=$((builder_states + 1))
+      say "removed idle BuildKit state $volume (created $created); its builder starts cold"
+    fi
+  done < <(docker_bounded volume ls -q --filter dangling=true 2>/dev/null |
+    grep -E '^buildx_buildkit_plurx-[a-z0-9][a-z0-9_.-]*0_state$' |
+    while read -r volume; do
+      docker_bounded volume inspect --format '{{.CreatedAt}} {{.Name}}' "$volume" 2>/dev/null || true
+    done | sort)
+}
+
 # Docker last, and only under pressure. Nothing bounds the image store: every
 # packaging job loads a new `plurx/plurxd:ci-<arch>`, and media1 was carrying
 # 101G of images with four of a hundred and thirty-one in use. The named
@@ -574,8 +620,10 @@ elif command -v "$DOCKER" >/dev/null 2>&1 && "$DOCKER" info >/dev/null 2>&1; the
         # dangling images. That is not the packaging lane's warm state -- the
         # named `plurx-<runner>` builders are `docker-container` buildx builders
         # (the workflows refuse any other driver), whose cache lives in their
-        # own containers and which `docker builder prune` does not reach.
-        # In-use BuildKit records and images a container uses are never pruned.
+        # own state volumes and which `docker builder prune` does not reach;
+        # if this still leaves the host short, `reclaim_idle_builder_state`
+        # takes the idle ones. In-use BuildKit records, images a container
+        # uses and a running builder's state are never pruned.
         # Re-checked first: a job may have been created since the guard above.
         if [ "$after_kb" -lt "$floor_kb" ]; then
           if containerised_job_running; then
@@ -587,6 +635,10 @@ elif command -v "$DOCKER" >/dev/null 2>&1 && "$DOCKER" info >/dev/null 2>&1; the
             "$DOCKER" builder prune -af >/dev/null || true
             "$DOCKER" image prune -f >/dev/null || true
             after_kb=$(available_kb_for "$root")
+            if [ "$after_kb" -lt "$floor_kb" ]; then
+              reclaim_idle_builder_state "$root" "$floor_kb"
+              after_kb=$(available_kb_for "$root")
+            fi
             exhausted+=("$root|$floor_kb|Docker")
           fi
         fi
@@ -622,11 +674,11 @@ done
 # at, what it decided, and what that cost.
 if [ "$dry_run" != true ]; then
   mkdir -p "$STATE_DIR"
-  printf '{"finished":"%s","host":"%s","instances":%d,"over_budget":%d,"reset":%d,"short_after":%d,"demand_dropped":%d,"orphan_volumes":%d,"reclaimed_gb":%d,"docker_pruned":%s,"budget_gb":%d,"required_gb":%d}\n' \
+  printf '{"finished":"%s","host":"%s","instances":%d,"over_budget":%d,"reset":%d,"short_after":%d,"demand_dropped":%d,"orphan_volumes":%d,"builder_states":%d,"reclaimed_gb":%d,"docker_pruned":%s,"budget_gb":%d,"required_gb":%d}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(hostname -s)" \
     "$instances" "$over_budget" "$reset_count" "$short_after" "$demand_dropped" \
-    "$orphan_volumes" "$((reclaimed_kb / 1024 / 1024))" \
+    "$orphan_volumes" "$builder_states" "$((reclaimed_kb / 1024 / 1024))" \
     "$docker_pruned" "$BUDGET_GB" "$REQUIRED_GB" \
     > "$STATE_DIR/last-run.json"
 fi
-say "done: $instances runner cache servers, $over_budget over budget, $reset_count reset, $short_after still short, $demand_dropped on the percentage rule, $orphan_volumes orphaned job volumes, $((reclaimed_kb / 1024 / 1024))G reclaimed"
+say "done: $instances runner cache servers, $over_budget over budget, $reset_count reset, $short_after still short, $demand_dropped on the percentage rule, $orphan_volumes orphaned job volumes, $builder_states idle BuildKit states, $((reclaimed_kb / 1024 / 1024))G reclaimed"

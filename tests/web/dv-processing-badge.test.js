@@ -57,7 +57,8 @@ test('accepted current controls adopt late processing and omission clears the sa
   Object.assign(context,{window:{},CONTROL_CLIENT_ID:'client',
     stopPlaybackControl:()=>{},playbackOwnsAttachedMedia:()=>true,
     continueStoppingPlaybackControl:()=>false,settlePlaybackControlWaiters:()=>{},
-    settlePlaybackControlAcknowledgement:()=>{},notePreparedDeadlineReply:()=>{}});
+    settlePlaybackControlAcknowledgement:()=>{},notePreparedDeadlineReply:()=>{},raisePlaybackSurface:()=>{},
+    playbackSurfaceGeneration:()=>null,clientLog:()=>{},PlaybackPolicy:{isPauseGraceExpiry:()=>false}});
   class Reporter {
     constructor(options){this.bootstrap=options.bootstrap;this.exchange=options.onExchange;}
     start(){}
@@ -72,9 +73,18 @@ test('accepted current controls adopt late processing and omission clears the sa
   p.effectiveProcessing=null;
   const reporter=context.startPlaybackControl(null,p,{generation});
   assert.ok(reporter);
-  const exchange=response=>reporter.exchange({request:{},response,capture:{owner:p.controlOwner,intentGeneration:0}});
+  const exchange=(response,error=null,intent=0)=>reporter.exchange({request:{},response,error,
+    capture:{owner:p.controlOwner,intentGeneration:intent}});
+  p.enhancement={el_kind:'fel',active:[]};
+  const pending={generation,stage:'preparing'};
+  exchange({generation,enhancement_status:pending});
+  exchange({generation});
+  assert.equal(p.enhancementStatus.stage,'preparing');
+  exchange({generation,effective_processing:{...report(),fel_contributed:false}});
+  assert.equal(p.enhancementStatus.stage,'preparing');
   exchange({generation,effective_processing:report()});
   assert.equal(badge(context).arrow,'HDR10-E');
+  assert.equal(p.enhancementStatus,null);
   exchange({generation});
   assert.equal(p.effectiveProcessing,null);
   exchange({generation,effective_processing:report()});
@@ -84,6 +94,13 @@ test('accepted current controls adopt late processing and omission clears the sa
   p.controlIntentGeneration=0;
   exchange({generation,effective_processing:{...report(),generation:'22222222-2222-4222-8222-222222222222'}});
   assert.equal(p.effectiveProcessing,null);
+  exchange({generation,enhancement_status:pending});
+  p.controlIntentGeneration=1;
+  exchange({generation},null,1);
+  assert.equal(p.enhancementStatus,null,'a fresh intent cannot inherit the old stage');
+  exchange({generation,enhancement_status:pending},null,1);
+  exchange(null,Object.assign(new Error('gone'),{status:410}),1);
+  assert.equal(p.enhancementStatus,null,'the prepared stage retires with its control session');
 });
 
 // ---- Dolby Vision enhancement pills (StartResponse.enhancement) ----------
@@ -144,19 +161,21 @@ test('an empty active list or an absent field renders nothing extra',()=>{
 test('the Enhancement info row lists each details[].text on its own neutral line',()=>{
   const context=enhancementSetup(nativeEnhancement);
   const statsSource=fs.readFileSync(path.join(root,'player/stats.js'),'utf8');
-  vm.runInContext(statsSource.slice(statsSource.indexOf('const PLAYBACK_INFO_FIELDS='),
-    statsSource.indexOf('function playbackInfoOverview(')),context);
+  context.esc=value=>String(value??'');
+  vm.runInContext(statsSource.slice(0,statsSource.indexOf('\n}\n',statsSource.indexOf('\nfunction playbackInfoWire('))+3),context);
   const row=context.playerEnhancementRow(context.PLAYER);
-  const telemetry={enhancement:row.value,enhancement_note:row.note};
-  const rendered=context.playbackInfoRows('details',telemetry).find(r=>r.id==='enhancement');
-  assert.ok(rendered,'the shared contract row reaches the web ledger');
+  const model=context.playbackInfoModel({kind:'T',methodKind:'T',state:'playing',source:{},sent:null,
+    values:{enhancement:row.value},notes:{enhancement:row.note}});
+  const group=model.pages.find(page=>page.id==='picture').groups.find(g=>g.title==='Dolby Vision');
+  const rendered=group&&group.rows.find(r=>r.id==='enhancement');
+  assert.ok(rendered,'the shared contract row reaches the web panel');
   assert.equal(rendered.label,'Enhancement');
   assert.equal(rendered.value,'DYN');
   assert.deepEqual(rendered.note.split('\n'),nativeEnhancement.details.map(d=>d.text));
-  assert.equal(rendered.tone,'','neutral, never warn/bad');
+  assert.equal(rendered.role,'','neutral, never warn/bad');
   assert.match(statsSource,/enhancement_note:enhancement\?enhancement\.note:null/,'telemetry carries the lines');
   const css=fs.readFileSync(path.join(root,'app.css'),'utf8');
-  assert.match(css,/\.pi-row small\[data-stats-note="enhancement"\]\{white-space:pre-line\}/);
+  assert.match(css,/\.pi-v small\{[^}]*white-space:pre-line\}/);
   assert.match(css,/\.vbadge\.enh,\.vbadge\.tonemap\{[^}]*var\(--enhance\)/);
 });
 test('every session attach replaces the enhancement; prepared swaps adopt the successor own, never the predecessor one',()=>{
@@ -165,7 +184,7 @@ test('every session attach replaces the enhancement; prepared swaps adopt the su
   const attach=directed.slice(start,directed.indexOf('\nfunction ',start+1));
   assert.match(attach,/t\.enhancement=playbackEnhancementFromWire\(info\.enhancement\);/);
   assert.match(fs.readFileSync(path.join(root,'player/prepared-replacement.js'),'utf8'),
-    /clearEffectiveProcessing\(p\);\n[^]*?p\.enhancement=state\.enhancement\|\|null;\n {2}p\.hls=state\.hls;/);
+    /clearEffectiveProcessing\(p,enhancesPicture\);\n[^]*?p\.enhancement=state\.enhancement\|\|null;\n {2}p\.hls=state\.hls;/);
   assert.match(fs.readFileSync(path.join(root,'player/prepared-switch-measurement.js'),'utf8'),
     /p\.enhancement=predecessor\.enhancement\|\|null;/);
 });
@@ -349,6 +368,15 @@ test('Tone mapping pill follows current server telemetry and confirmed display m
     p.health=health;
     assert.doesNotMatch(context.playerFactBadges(),/>Tone mapping<\/span>/);
   }
+  // VA-API/QSV/libplacebo map HDR to SDR with no peak: the session's flag
+  // awards the pill, and its false is not overruled by a peak.
+  p.health={id:'active',tone_mapped:true};
+  assert.equal(context.playerToneMapping(p),true,'tone_mapped without a peak');
+  p.health={id:'active',tone_mapped:false,tone_map_peak_nits:1000,tone_map_peak_source:'cll'};
+  assert.equal(context.playerToneMapping(p),false,'the flag decides when present');
+  p.health={id:'retired',tone_mapped:true};
+  assert.equal(context.playerToneMapping(p),false,'another session\'s flag');
+  p.health=null;
   p.deliveredRange='sdr';
   assert.equal(context.playerToneMapping(p),false,'HDR source and SDR delivery alone do not award the pill');
   p.deliveredRange='hdr10';p.effectiveProcessing=report();
@@ -369,6 +397,7 @@ test('closed playback info still samples attached session facts and repaints the
     playbackFileContextForPlayer:()=>({source_ref:{kind:'local'}}),
     api:async()=>{requests++;return {id:'active',tone_map_peak_nits:1000,tone_map_peak_source:'mdcv'};},
     performance:{now:()=>1},updateStats:()=>{},renderPlayerInfo:()=>{repaints++;},
+    PI_PLAYER:{open:false},playbackInfoStripOn:()=>false,
   });
   const stats=fs.readFileSync(path.join(root,'player/stats.js'),'utf8');
   vm.runInContext(stats.slice(stats.indexOf('function statsStreamFormat('),stats.indexOf('function statsToneMapPeak(')),context);

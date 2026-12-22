@@ -21,9 +21,10 @@ from typing import Callable, Optional
 from . import DEVICE_NAME, VERSION
 from .api import ApiError, Http, error_text
 from .audio_route import RouteMonitor
+from .output_chain import output_chain
 from .caps import device_caps
 from .handoff import HandoffUrlError, normalize_origin, parse_handoff_url
-from .mpv import Mpv, MpvError, native_dovi_capable, resolve_binary
+from .mpv import Mpv, MpvError, audio_driver_for, pipewire_output, resolve_renderer
 from .playback import Playback, PlaybackError, Timing
 from .trust import TrustStore, default_config_dir, ensure_trusted, zenity_confirm, zenity_error
 
@@ -93,6 +94,8 @@ class Deps:
     # The audio output follower (audio_route.RouteMonitor): what the current
     # output accepts decides mpv's local audio-spdif option.
     audio_routes: Callable[[], object] = lambda: RouteMonitor(lambda route: None)
+    # What is connected behind mpv's display names (output_chain.output_chain).
+    output_chain: Callable[[object], Optional[str]] = output_chain
 
 
 class Terminated(BaseException):
@@ -136,12 +139,15 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="plurx-player",
         description="Play a plurx title handed over by the plurx web app (plurx-player://play?...).")
-    parser.add_argument("url", help="the plurx-player:// URL the web app opened")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check-setup", action="store_true", help="check speakers and picture using local clips")
+    mode.add_argument("url", nargs="?", help="the plurx-player:// URL the web app opened")
     parser.add_argument("--ca", metavar="FILE",
                         help="extra CA certificate for a server with a private certificate; "
                              "remembered for that server")
     parser.add_argument("--mpv", metavar="PATH",
-                        help="mpv binary (default: /usr/bin/mpv, then mpv on PATH)")
+                        help="mpv binary (default: compatible Cinema Jellyfin wrapper when installed, "
+                             "then /usr/bin/mpv, then mpv on PATH)")
     parser.add_argument("--version", action="version", version=f"plurx-player {VERSION}")
     return parser.parse_args(argv)
 
@@ -152,6 +158,23 @@ def main(argv=None, deps=None):
     adopted = adopt_session_display(os.environ, deps.session_environment)
     if adopted:
         log(f"no display in this process's environment; using the desktop session's {', '.join(adopted)}")
+    if args.check_setup:
+        return _with_signals(deps, lambda gate: _check_setup(args, deps, gate))
+    return _open_link(args, deps)
+
+
+def _check_setup(args, deps, gate):
+    from . import setup_guide
+    gate.arm()
+    try:
+        setup_guide.run(args.mpv, _runtime_base(deps), deps)
+    except (PlaybackError, OSError):
+        deps.error("Cinema setup needs Zenity, a desktop session and a writable runtime directory.")
+        return EXIT_PLAYBACK
+    return EXIT_OK
+
+
+def _open_link(args, deps):
     try:
         handoff = parse_handoff_url(args.url)
     except HandoffUrlError as error:
@@ -167,12 +190,16 @@ def main(argv=None, deps=None):
         return EXIT_UNTRUSTED
     ca = args.ca or (store.entry(handoff.server) or {}).get("ca")
     http = Http(handoff.server, ca_file=ca, user_agent=f"plurx-player/{VERSION}")
+    return _with_signals(deps, lambda gate: _redeem_and_play(args, deps, handoff, http, gate))
+
+
+def _with_signals(deps, run):
     gate = SignalGate()
     previous = {}
     if deps.install_signals and threading.current_thread() is threading.main_thread():
         previous = {sig: signal.signal(sig, gate.handler) for sig in SIGNALS}
     try:
-        code = _redeem_and_play(args, deps, handoff, http, gate)
+        code = run(gate)
         if gate.deferred is not None and not gate.armed:
             # Stopped during a redeem that gave no token: nothing to revoke.
             log(f"stopped by signal {gate.deferred}")
@@ -209,28 +236,46 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         http.token = redeemed.pop("token")
         gate.arm()
         _check_redeemed(redeemed, handoff.server)
-        binary = resolve_binary(args.mpv)
+        binary, native_dovi = resolve_renderer(args.mpv)
         if not binary:
             raise PlaybackError("mpv is not installed")
-        native_dovi = native_dovi_capable(binary)
-        caps = device_caps(VERSION, native_dovi=native_dovi)
+        # Only the fixed companion launcher has verified split TrueHD carriage
+        # with the scoped Jellyfin runtime. The ordinary split transport
+        # also supports mpv builds without that TrueHD sample entry.
+        split_truehd = scoped_cinema(binary)
+
+        def caps_for(route):
+            return device_caps(VERSION, native_dovi=native_dovi, split_truehd=split_truehd,
+                               route=route)
+
         routes = deps.audio_routes()
-        routes.start()  # Reads the output once, then follows it.
+        # Reads the output once, then follows it. mpv opens audio on the
+        # route's driver first; playback re-applies it on each route change.
+        routes.start()
+        pipewire = pipewire_output(binary)
+        audio_driver = audio_driver_for(routes.current, pipewire)
         runtime = tempfile.mkdtemp(prefix=RUNTIME_PREFIX, dir=_runtime_base(deps))
         mpv = Mpv(binary, os.path.join(runtime, SOCKET_NAME),
-                  config_dir=os.path.join(deps.config_dir or default_config_dir(), "mpv"))
+                  config_dir=os.path.join(deps.config_dir or default_config_dir(), "mpv"),
+                  audio_driver=audio_driver)
         mpv.start()
         from .cinema import Preferences
         preferences = Preferences(deps.config_dir or default_config_dir())
         while True:
-            playback = Playback(http, mpv, redeemed, caps, deps.clock, deps.sleep,
+            # All renderers follow PipeWire. Only the qualified renderer
+            # advertises the extra HLS sample entries.
+            playback = Playback(http, mpv, redeemed, caps_for(routes.current), deps.clock, deps.sleep,
                                 deps.timing, log, preferences,
-                                routes=routes)
+                                pipewire_output=pipewire, audio_driver=audio_driver,
+                                output_chain=deps.output_chain,
+                                routes=routes, caps_for=caps_for)
             code = playback.run()
+            audio_driver = playback.audio_driver
             if playback.next_handoff is None or mpv.closed:
                 break
             redeemed = playback.next_handoff
             playback.finish()
+            playback.title.prepare_next()
     except (PlaybackError, MpvError) as error:
         if playback is not None and playback.failure is None:
             playback.failure = str(error)
@@ -251,6 +296,14 @@ def _redeem_and_play(args, deps, handoff, http, gate):
     if failure:
         deps.error(failure)
     return code
+
+
+SCOPED_MPV = "/usr/lib/plurx/cinema-jellyfin/mpv"
+
+
+def scoped_cinema(binary):
+    """Only the fixed companion launcher has verified split TrueHD carriage."""
+    return os.path.abspath(binary) == SCOPED_MPV
 
 
 def _check_redeemed(redeemed, server):

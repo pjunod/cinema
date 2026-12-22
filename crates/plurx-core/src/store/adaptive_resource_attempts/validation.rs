@@ -111,13 +111,14 @@ pub fn reset_statements_for(layout: schema::Layout, outage: schema::OutageFence)
     );
     for table in [
         "media_resource_operations",
+        "media_resource_close_operations",
         "media_resource_attempts",
         "media_resource_requests",
     ] {
         statements.push(format!("DELETE FROM {table}"));
     }
     statements.push(
-        "UPDATE media_resource_schema SET revision=0 WHERE singleton=1 AND mutation_claim IS NULL"
+        "UPDATE media_resource_schema SET revision=1 WHERE singleton=1 AND mutation_claim IS NULL"
             .into(),
     );
     statements.extend(

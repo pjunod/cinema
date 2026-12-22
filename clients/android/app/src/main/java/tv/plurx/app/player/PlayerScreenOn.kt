@@ -11,10 +11,12 @@ internal class PlayerScreenOn(
     private val view: () -> PlayerView?,
     private val player: () -> Player,
     private val isVideo: Boolean,
+    /** With the picture off the screen may sleep, as it does for an audiobook. */
+    private val listening: () -> Boolean = { false },
 ) : Player.Listener {
     fun sync(target: PlayerView? = view()) {
         val current = player()
-        target?.keepScreenOn = isVideo &&
+        target?.keepScreenOn = isVideo && !listening() &&
             (current.isPlaying || (current.playWhenReady && current.playbackState == Player.STATE_BUFFERING))
     }
 

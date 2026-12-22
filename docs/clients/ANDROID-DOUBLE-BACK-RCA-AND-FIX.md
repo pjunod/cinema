@@ -246,7 +246,7 @@ green. `--offline` assumes cached dependencies.
 
 ### 5.1 CI includes the regression in the full instrumented gate
 
-[ci.yml](../../.github/workflows/ci.yml) builds the app and test APKs and
+[ci.yml](../../.forgejo/workflows/ci.yml) builds the app and test APKs and
 runs the entire instrumented suite on a disposable Android TV API 36
 emulator through `make android-instrumentation-run`. That
 [Makefile target](../../Makefile) applies no test-class filter, so it includes
@@ -255,7 +255,7 @@ job; the workflow retries only emulator startup failures before tests begin.
 The regression is therefore a full-CI gate, not local-only evidence.
 
 Trigger scope matters: full CI runs by manual dispatch or a release tag.
-The ordinary [PR fast lane](../../.github/workflows/main-fast-lane.yml)
+The ordinary [PR fast lane](../../.forgejo/workflows/main-fast-lane.yml)
 compiles the affected Android app but does not run this instrumented suite.
 The existence of the gate does not claim that CI has executed this candidate.
 

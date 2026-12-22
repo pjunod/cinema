@@ -51,7 +51,7 @@ verified before any rollout.
 
 ## What changed
 
-- `.github/workflows/ci.yml` has a `publish_main` job that runs only for a push
+- `.forgejo/workflows/ci.yml` has a `publish_main` job that runs only for a push
   to `refs/heads/main`.
 - The publisher waits for the complete post-merge validation fan-out and fails
   closed if any required job fails or is cancelled.

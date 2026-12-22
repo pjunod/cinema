@@ -690,9 +690,9 @@ helper lint cleanup is isolated in commit `480390aa`.
 
 The **September 10 correction at the top** of
 [DEVELOPMENT_PIPELINE.md](../DEVELOPMENT_PIPELINE.md) and the actual
-[main fast lane](../../.github/workflows/main-fast-lane.yml) supersede that
+[main fast lane](../../.forgejo/workflows/main-fast-lane.yml) supersede that
 file's older automatic qualification instructions. The
-[effort workflow](../../.github/workflows/effort-ci.yml) is manual-only. Do not
+[effort workflow](../../.forgejo/workflows/effort-ci.yml) is manual-only. Do not
 reintroduce automatic effort runs, full-suite promotion receipts, scheduled
 runtime sweeps, post-merge image builds, or a disabled pre-commit hook.
 

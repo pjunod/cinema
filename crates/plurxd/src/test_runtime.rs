@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use anyhow::Context;
 use plurx_core::adaptive_resources::runtime::NodeResourceRuntime;
 
 use crate::playback_cache::PlaybackCacheBudget;
@@ -17,6 +18,10 @@ pub(crate) struct RealRuntime {
     runtime: Arc<NodeResourceRuntime>,
     // The global playback budgets this fixture registered; the registry
     // holds them weakly, so the fixture keeps them for its whole life.
+    #[allow(
+        dead_code,
+        reason = "The shared fixture retains playback budgets for media-core's standalone finite-serving tests."
+    )]
     playback_budgets: Mutex<Vec<Arc<PlaybackCacheBudget>>>,
     // Field order is drop order: custody goes before the lock that owns it,
     // and the lock before the directory that holds both.
@@ -33,10 +38,23 @@ impl RealRuntime {
         let mut selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
             .await
             .expect("actual selected local voter");
-        let runtime = crate::resource_runtime::open_before_cleanup(&mut selected, &config)
-            .await
-            .expect("production custody startup")
-            .expect("custody runtime");
+        let custody =
+            crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)
+                .await
+                .and_then(|runtime| runtime.context("custody runtime unavailable"));
+        let runtime = match custody {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                // The fixture does not exist yet. Drain the selected voter
+                // before releasing its daemon lock and removing the directory.
+                if let Err(shutdown_error) = selected.shutdown().await {
+                    panic!(
+                        "production custody startup: {error:#}. Selected voter shutdown: {shutdown_error}"
+                    );
+                }
+                panic!("production custody startup: {error:#}");
+            }
+        };
         Self {
             runtime,
             playback_budgets: Mutex::default(),
@@ -55,12 +73,16 @@ impl RealRuntime {
     /// operator quota from it (`playback_cache::reserve_finite`); register the
     /// serve or manager as its owner, as `AppState` does. It lives as long as
     /// this fixture.
+    #[allow(
+        dead_code,
+        reason = "Standalone media-core fixtures register their own budget; daemon fixtures use AppState's budget."
+    )]
     pub(crate) fn playback_budget(
         &self,
         store: Arc<dyn plurx_core::store::Store>,
         roots: Vec<PathBuf>,
     ) -> Arc<PlaybackCacheBudget> {
-        let budget = PlaybackCacheBudget::new(store, roots);
+        let budget = crate::playback_cache::authority_budget_fixture(store, roots);
         self.playback_budgets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

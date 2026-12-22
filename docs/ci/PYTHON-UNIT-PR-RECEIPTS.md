@@ -49,7 +49,7 @@ are gone. One rule covers every case.
 ## Main-lane live identity
 
 Main fast-lane jobs test the PR head, not a merge preview. The
-[workflow's reviewed head-only gate](../../.github/workflows/main-fast-lane.yml)
+[workflow's reviewed head-only gate](../../.forgejo/workflows/main-fast-lane.yml)
 records Paul's 2026-10-11 decision: a base-tip advance alone does not invalidate
 that execution. The live PR must still be open, ready, from the same head/base
 repositories, targeting `main`, and at the exact checkout/event/API-run head.

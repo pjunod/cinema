@@ -265,7 +265,7 @@ this repair.
 
 ### 3.3 Busy playback can turn a 15-minute job into minute-by-minute cleanup
 
-[The scheduler](../../crates/plurxd/src/schedule.rs) sees fragment indexing
+[The scheduler](../../crates/plurxd-base/src/schedule.rs) sees fragment indexing
 as due after `playback.vod_index_mins`, configured to 15. Its scheduler tick
 runs every 60 seconds. Discovery acquires one of two cluster-wide permits,
 `media:fragment-index:{0,1}`, so at most two nodes prune concurrently. The

@@ -4,6 +4,8 @@ pub mod cli;
 #[cfg(unix)]
 pub mod controller;
 #[cfg(unix)]
+pub mod descendants;
+#[cfg(unix)]
 pub mod installation;
 #[cfg(unix)]
 pub mod ipc;
@@ -30,6 +32,8 @@ pub mod source_install;
 pub mod supervisor;
 #[cfg(unix)]
 pub mod transaction;
+#[cfg(unix)]
+pub mod uninstall;
 #[cfg(unix)]
 pub mod update;
 

@@ -261,10 +261,11 @@ def git_bytes(commit, path):
     r.require(isinstance(path, str) and path and not path.startswith('/')
               and all(part not in ('', '.', '..') for part in path.split('/')),
               'Unsafe evidence source path')
-    result = subprocess.run(['git', 'show', commit + ':' + path], capture_output=True)
+    source_path = mirror_guard.git_workflow_path(commit, path)
+    result = subprocess.run(['git', 'show', commit + ':' + source_path], capture_output=True)
     if result.returncode:
         return None
-    return mirror_guard.strip_if_workflow(path, result.stdout)
+    return mirror_guard.strip_if_workflow(source_path, result.stdout)
 
 
 @lru_cache(maxsize=256)
@@ -862,8 +863,13 @@ def verify_identity(api, raw, expected_digest, binding, candidate, attachment_id
         else:
             r.require(candidate == binding['head_sha'], 'Post-merge evidence source is neither parent nor landing')
     else:
+        # An effort promotion's live main may have moved past the bound base
+        # during the run; qualification proves main still contains it (the
+        # caller's `main_may_move` binding). An ordinary PR's base stays exact.
+        from validation.qualification import promotion_ref
+
         r.require(candidate == binding['head_sha'] and pull['state'] == 'open' and pull.get('merged') is False
-                  and pull['base']['sha'] == binding['base_sha'],
+                  and (pull['base']['sha'] == binding['base_sha'] or promotion_ref(binding['head_ref'])),
                   'Retention live promotion identity mismatch')
     r.require(pull['head']['repo']['id'] == repository == pull['base']['repo']['id']
               and pull['head']['sha'] == binding['head_sha']

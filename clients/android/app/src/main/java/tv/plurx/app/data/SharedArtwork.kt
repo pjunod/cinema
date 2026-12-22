@@ -19,7 +19,13 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 
 @Serializable
-internal data class SharedArtworkDescriptor(val kind: String, val variant: String, val url: String) {
+internal data class SharedArtworkDescriptor(
+    val kind: String, val variant: String, val url: String, val cache_key: String? = null
+) {
+    val posterRevision: String?
+        get() = cache_key?.takeIf { kind == "poster" && variant == "w300" && cacheKeyPattern.matches(it) }
+
+
     fun validate(reference: SharedPlaybackReference) {
         reference.validate()
         val prefix = "/api/v1/shared/imports/${reference.import_id}/art/"
@@ -27,6 +33,7 @@ internal data class SharedArtworkDescriptor(val kind: String, val variant: Strin
         require(url.startsWith(prefix) && Regex("[A-Za-z0-9_-]{272}").matches(url.removePrefix(prefix)))
     }
     companion object {
+        private val cacheKeyPattern = Regex("[0-9a-f]{64}")
         fun validate(rows: List<SharedArtworkDescriptor>?, poster: String?, backdrop: String?, reference: SharedPlaybackReference) {
             val values = rows.orEmpty()
             require(values.size <= 8 && values.map { it.kind to it.variant }.toSet().size == values.size)
@@ -64,7 +71,7 @@ internal class SharedArtworkBudget(private val limit: Long, private val operatio
 
 /** Raw bytes remain private; only the admitted thumbnail decoder borrows them. */
 internal class SharedArtworkPayload private constructor(private var data: ByteArray?, val length: Int, val mime: String,
-    private var admission: SharedArtworkBudget.Lease?) : Closeable {
+    val cacheKey: String?, private var admission: SharedArtworkBudget.Lease?) : Closeable {
     @Synchronized fun thumbnail(maximum: Int): SharedArtworkBitmap {
         require(maximum == 300 || maximum == 780)
         val bytes = requireNotNull(data)
@@ -133,7 +140,8 @@ internal class SharedArtworkPayload private constructor(private var data: ByteAr
                             require(length > 0 && source.exhausted()) { "Shared artwork exceeds its bound" }
                             currentCoroutineContext().ensureActive(); plan.requireCurrent()
                             transferred = true
-                            SharedArtworkPayload(bytes, length, requireNotNull(mime), admission).also { pending.set(it) }
+                            SharedArtworkPayload(bytes, length, requireNotNull(mime), response.header("X-Plurx-Art-Cache-Key"), admission)
+                                .also { pending.set(it) }
                         }
                     } catch (error: Exception) {
                         currentCoroutineContext().ensureActive(); throw error
@@ -154,6 +162,7 @@ internal class SharedArtworkBitmap private constructor(private val record: Recor
     fun retireUnpublished() { record.retire() }
     val width: Int get() = record.bitmap.width
     val height: Int get() = record.bitmap.height
+    val byteCount: Int get() = record.bitmap.allocationByteCount
     fun draw(canvas: Canvas, paint: Paint) { synchronized(record) { check(!record.bitmap.isRecycled); canvas.drawBitmap(record.bitmap, 0f, 0f, paint) } }
     private class Record(val bitmap: Bitmap, val credit: SharedArtworkBudget.Lease) {
         fun retire(): Boolean = synchronized(this) {

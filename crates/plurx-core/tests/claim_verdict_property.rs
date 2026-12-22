@@ -93,12 +93,13 @@ fn claim_body(job: &str, kind: &str, revision: i64, now: i64) -> String {
     .to_string()
 }
 
+// The three property queries reuse compiled SQL across the generated states.
 /// Whether `CLAIM_SQL` updates the row, rolled back.
 fn statement_admits(db: &rusqlite::Connection, body: &str) -> usize {
     db.execute_batch("SAVEPOINT statement").expect("savepoint");
     let updated = {
         let mut statement = db
-            .prepare(&format!("{CLAIM_SQL} RETURNING id"))
+            .prepare_cached(&format!("{CLAIM_SQL} RETURNING id"))
             .expect("claim statement");
         let mut rows = statement.query([body]).expect("claim");
         let mut count = 0;
@@ -113,7 +114,7 @@ fn statement_admits(db: &rusqlite::Connection, body: &str) -> usize {
 }
 
 fn verdict(db: &rusqlite::Connection, body: &str) -> Option<serde_json::Value> {
-    let mut statement = db.prepare(CLAIM_VERDICT_SQL).expect("verdict");
+    let mut statement = db.prepare_cached(CLAIM_VERDICT_SQL).expect("verdict");
     let mut rows = statement.query([body]).expect("verdict query");
     rows.next().expect("verdict row").map(|row| {
         serde_json::from_str(&row.get::<_, String>(0).expect("verdict text")).expect("verdict json")
@@ -126,7 +127,9 @@ fn listed(db: &rusqlite::Connection, job: &str, kind: &str, now: i64) -> bool {
         "limit": 128, "admissible_only": true,
     })
     .to_string();
-    let mut statement = db.prepare(&candidate_listing_sql(true)).expect("listing");
+    let mut statement = db
+        .prepare_cached(&candidate_listing_sql(true))
+        .expect("listing");
     let mut rows = statement.query([body]).expect("listing query");
     while let Some(row) = rows.next().expect("listing row") {
         let value: serde_json::Value =

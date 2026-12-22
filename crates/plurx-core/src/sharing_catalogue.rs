@@ -292,6 +292,9 @@ pub struct SourceCatalogueItem {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub art: Vec<crate::sharing_artwork::SourceArtwork>,
+    /// Replicated artwork invalidator, emitted only for receivers that support it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_revision: Option<String>,
     pub item_id: SourceId,
     pub library_id: SourceId,
     pub parent_id: Option<SourceId>,
@@ -402,6 +405,8 @@ pub struct SourceCatalogueRecord {
     pub boundary_sort_key: String,
     pub poster_filename: Option<String>,
     pub backdrop_filename: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
     /// Best stored file height; presented only to browse v2 receivers.
     #[serde(default)]
     pub resolution: Option<i32>,

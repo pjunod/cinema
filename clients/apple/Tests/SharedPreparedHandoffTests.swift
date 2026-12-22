@@ -58,11 +58,13 @@ final class SharedPreparedHandoffTests: XCTestCase {
             "subtitles": [["index": 3, "codec": "subrip", "default": false, "forced": false, "text": true, "native": true]],
             "delivered_dynamic_range": "sdr"]))
     }
-    private func started() async throws -> (SharedStartedPlayback, SharedPlaybackPlan, SharedDecisionClient) {
+    private func started(vod: Bool = true, mediaOriginMs: Int? = nil, startSeconds: Double = 0) async throws -> (SharedStartedPlayback, SharedPlaybackPlan, SharedDecisionClient) {
         let context = try await context()
-        let reply = try JSONSerialization.data(withJSONObject: ["session_id": predecessor, "playlist_url": "/api/v1/hls/\(predecessor)/master.m3u8", "vod": true,
-            "start_seconds": 0.0, "duration_ms": 600_000, "control": ["protocol": "plurx-playback-control-v1", "url": "/api/v1/hls/\(predecessor)/control",
-            "generation": generation, "control_epoch": 4, "next_exchange_ms": 5_000, "lease_timeout_ms": 300_000]])
+        var object: [String: Any] = ["session_id": predecessor, "playlist_url": "/api/v1/hls/\(predecessor)/master.m3u8", "vod": vod,
+            "start_seconds": startSeconds, "duration_ms": 600_000, "control": ["protocol": "plurx-playback-control-v1", "url": "/api/v1/hls/\(predecessor)/control",
+            "generation": generation, "control_epoch": 4, "next_exchange_ms": 5_000, "lease_timeout_ms": 300_000]]
+        if let mediaOriginMs { object["media_origin_ms"] = mediaOriginMs }
+        let reply = try JSONSerialization.data(withJSONObject: object)
         PreparedHTTP.answer = { _, _ in (200, reply) }
         let caps = Caps.snapshot(displayPeak: .auto).document
         let request = CreateSessionRequest(playbackId: "shared-player", requestId: "dddddddd-dddd-4ddd-8ddd-ddddddddddd0", qualityAuto: false, start: 0, copy: true, caps: caps)
@@ -239,6 +241,39 @@ final class SharedPreparedHandoffTests: XCTestCase {
         XCTAssertNil(off.subtitle); XCTAssertNil(off.nativeSubtitles); XCTAssertEqual(off.copy, true); XCTAssertEqual(off.qualityAuto, false)
         XCTAssertThrowsError(try SharedPreparedHandoff.successorRequest(plan.request, selection: .object(["quality": .object(["mode": .string("burn")])]), positionMs: 0))
     }
+    /// Shared cues and the Level 5 timeline are on the source timeline: a
+    /// ranged session maps them by its media origin, never by zero, and only
+    /// a server-exact origin carries the hint (DV-LEVEL5-CAPTION-HINT.md §6.1).
+    func testSharedCaptionWindowUsesTheSessionMediaOrigin() async throws {
+        let asset = try JSONDecoder.snake.decode(SharedCaptionAsset.self, from: JSONSerialization.data(withJSONObject: [
+            "asset_id": String(repeating: "a", count: 64), "profile_id": String(repeating: "b", count: 64), "model_id": "small",
+            "model_sha256": String(repeating: "c", count: 64), "content_revision": String(repeating: "d", count: 64), "audio_index": 1,
+            "spoken_language": "de", "output_language": "en", "task": "translate", "duration_ms": 900_000]))
+        let cue = CaptionCue(cueId: String(repeating: "e", count: 64), startMs: 610_000, endMs: 612_500, text: "Ranged")
+        PreparedHTTP.answer = { _, _ in (409, Data("{}".utf8)) }
+        let (playback, plan, client) = try await started(vod: false, mediaOriginMs: 600_000, startSeconds: 600.4)
+        let controller = SharedPlayerController(testConfiguration: configuration)
+        try controller.seedCaptionPlaybackForTesting(plan: plan, playback: playback, client: client, item: AVPlayerItem(asset: AVMutableComposition()))
+        controller.captions.publishForTesting(asset, cues: [cue])
+        let window = try XCTUnwrap(controller.captions.window)
+        XCTAssertEqual(window.baseMs, 600_000)
+        XCTAssertEqual(CaptionRenderWindow.itemInterval(cue, baseMs: window.baseMs, offsetMs: window.offsetMs), 10_000..<12_500)
+        XCTAssertNotNil(controller.captionHintSource)
+        await controller.stop()
+
+        // B never starts a ranged shared session without its integer origin;
+        // were the origin ever the start-seconds echo, the hint is withheld.
+        do {
+            _ = try await started(vod: false, mediaOriginMs: nil, startSeconds: 600.4)
+            XCTFail("a ranged shared start without media_origin_ms was accepted")
+        } catch {}
+        let echoed = SharedPlaybackTimeline(vod: false, mediaOriginMs: nil, startSeconds: 600.4, requestedStartMs: 600_000)
+        XCTAssertEqual(echoed.mediaOriginMs, 600_400)
+        XCTAssertFalse(echoed.originExact)
+        XCTAssertTrue(SharedPlaybackTimeline(vod: false, mediaOriginMs: 600_000, startSeconds: 600.4, requestedStartMs: 600_000).originExact)
+        XCTAssertTrue(SharedPlaybackTimeline(vod: true, mediaOriginMs: nil, startSeconds: 0, requestedStartMs: 0).originExact)
+    }
+
     func testRefusedSharedBurnRemovalCannotSelectPublishedCaptions() async throws {
         let (playback,plan,client)=try await started()
         var request=plan.request;request.copy=false;request.subtitleBurn=3;request.audio=1
@@ -342,4 +377,8 @@ private final class DeadlineHost: PreparedSuccessorHost {
     func preparedSuccessorOwesAnExchange() {}
     func notePreparedSuccessorAbandoned(_ reason: PreparedReplacementAbandonment) {}
     func recordPreparedFallbackInterruption(ms: Int) {}
+}
+
+private extension JSONDecoder {
+    static var snake: JSONDecoder { let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase; return decoder }
 }

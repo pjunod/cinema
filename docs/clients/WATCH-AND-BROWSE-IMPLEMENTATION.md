@@ -82,10 +82,26 @@ as well. The size preference is `plurx_watch_player_size=compact|wide`.
 
 Larger only changes geometry. Fullscreen uses the existing browser APIs on
 `#player`, retaining the Safari video-only fallback. `fullscreenchange`
-restores size, scroll and focus. Slotless finite playback uses page-filling
-full mode without automatically requesting browser fullscreen; its return
-outcome exits through the existing owner and preserves Library Channel return
-context. There is no VOD dock or sticky picture.
+restores size, scroll and focus.
+
+Library channel playback (Tune in or Watch from start) begun on
+`#/library-channels` mounts a channel stage at the top of that page: the same
+`#watch-slot` beside a now panel (programme, channel, times), flat with a
+hairline rule. `WATCH.channel` names that host, `watchSlotMounted()` accepts
+either host, and `watchBrowserMounted()` stays the item browser's (chapters,
+seasons, ledger, remote focus). Larger and Smaller change geometry only;
+leaving fullscreen returns to the stage. The stage is one node kept apart from
+the page's own repaints (refresh timer, favourites, rebuilds, editor), which
+put it back on top, so the slot identity the picture follows survives them. A
+re-tune (programme boundary, another channel, Watch from start) closes with
+`keepChannelStage` and the replacement play takes the same stage; any other
+close removes it, and leaving the route closes as an item page does.
+
+Only playback with no host page stays page-filling, without automatically
+requesting browser fullscreen; there the size control is not offered, because
+the one thing a Smaller could do is close. Its return outcome exits through the
+existing owner and preserves Library Channel return context. There is no VOD
+dock or sticky picture.
 
 Episode details and season selection do not play. A separate Play/Resume
 action runs the full item loader before `play`; its current-request guard

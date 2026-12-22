@@ -546,7 +546,7 @@ pub(super) async fn write_configuration<T: QueueSql>(
             "subtitle configuration exceeds bound".into(),
         ));
     }
-    let sql = r#"INSERT INTO background_job_commands(id,operation,request_json,result_json)
+    let sql = r#"INSERT INTO background_job_subtitle_commands(id,operation,request_json,result_json)
  SELECT json_extract($1,'$.revision'),'subtitle_managed_config',$1,
  CASE WHEN json_type($1,'$.expected_revision')='null'
  OR (COALESCE((SELECT CASE WHEN json_valid(value) THEN json_extract(value,'$.revision') END

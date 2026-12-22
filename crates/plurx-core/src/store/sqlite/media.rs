@@ -16,14 +16,14 @@ use crate::domain::{
 use crate::error::StoreError;
 use crate::mediafacts::{FactsRow, MediaFacts};
 use crate::store::{
-    directory_matches_movie_path, directory_matches_show_path, directory_path_bounds,
-    item_sort_order_by, normalized_directory, show_directory_identity, show_directory_path_bounds,
-    ArtworkInventoryItem, ArtworkRepairFence, IdentityRepairBlocker, IdentityRepairFile,
-    IdentityRepairItem, IdentityRepairSnapshot, IdentityRepairWatch, MediaStore, MissingFieldOrder,
-    MissingVideoCodecTag, ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome,
-    SeriesHintOutcome, IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX,
-    IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN,
-    IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
+    directory_family_identity, directory_family_path_bounds, directory_matches_movie_path,
+    directory_matches_show_path, item_sort_order_by, normalized_directory, ArtworkInventoryItem,
+    ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, DvPacketSampleCandidate,
+    IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
+    IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ReconcileOutcome,
+    RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, IDENTITY_REPAIR_EPISODES_MAX,
+    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
+    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
 };
 
 pub(super) fn identity_repair_snapshot(
@@ -143,7 +143,7 @@ pub(super) fn identity_repair_snapshot(
                 })
                 .ok()
                 .and_then(|parsed| parsed.source_directory)
-                .map(|path| show_directory_identity(&path.to_string_lossy()))
+                .map(|path| directory_family_identity(&path.to_string_lossy()))
         })
         .collect::<Vec<_>>();
     directories.sort();
@@ -151,7 +151,7 @@ pub(super) fn identity_repair_snapshot(
     let mut directory_owner_ids = Vec::new();
     let mut directory_guard_rows = Vec::new();
     for directory in &directories {
-        let (lower, upper) = show_directory_path_bounds(directory)?;
+        let (lower, upper) = directory_family_path_bounds(directory)?;
         let mut statement = conn.prepare(
             "SELECT f.path, show.id
                FROM files f INDEXED BY sqlite_autoindex_files_1
@@ -454,6 +454,76 @@ fn library_page_statements(order: &str, presence: crate::domain::ItemPresence) -
     )
 }
 
+impl SqliteStore {
+    async fn read_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+        bounded: bool,
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        use crate::store::planning_capacity as capacity;
+        if bounded && !capacity::bounded_key_sizes_fit(keys) {
+            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded);
+        }
+        let selected = capacity::CAPACITY_KEYS;
+        let mut observed = keys.to_vec();
+        observed.extend(selected);
+        observed.sort_unstable();
+        observed.dedup();
+        self.note_settings_read(&observed);
+        let keys = capacity::selected_keys(keys)?;
+        self.with_read(move |conn| {
+            let read = |fallback| {
+                conn.query_row(
+                    &if bounded {
+                        capacity::bounded_statement(FILE_COLS, fallback)
+                    } else {
+                        capacity::statement(FILE_COLS, fallback)
+                    },
+                    params![file_id, keys],
+                    |row| {
+                        if row.get::<_, i64>("planning_capacity_ok")? == 0 {
+                            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded);
+                        }
+                        let encoded: String = row.get("planning_settings")?;
+                        let settings = serde_json::from_str(&encoded).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })?;
+                        let catalog: String = row.get("planning_capacity_catalog")?;
+                        let marker: Option<String> = row.get("planning_capacity_marker")?;
+                        let capacity = crate::store::PlanningCapacity::from_statement(
+                            &settings,
+                            &catalog,
+                            marker.as_deref(),
+                        );
+                        let snapshot = crate::store::PlaybackPlanningSnapshot {
+                            file: file_from_row(row)?,
+                            probe_json: row.get("planning_probe")?,
+                            settings,
+                            capacity,
+                            generation: row.get("planning_generation")?,
+                            item_title: row.get("planning_item_title")?,
+                        };
+                        Ok(BoundedPlaybackPlanningSnapshot::Found(Box::new(snapshot)))
+                    },
+                )
+                .optional()
+            };
+            let snapshot = match read(false) {
+                Ok(snapshot) => snapshot,
+                Err(error) if capacity::sqlite_missing_optional(&error) => read(true)?,
+                Err(error) => return Err(StoreError::from(error)),
+            };
+            Ok(snapshot.unwrap_or(BoundedPlaybackPlanningSnapshot::Missing))
+        })
+        .await
+    }
+}
+
 #[async_trait]
 impl MediaStore for SqliteStore {
     async fn identity_repair_snapshot(
@@ -607,8 +677,8 @@ impl MediaStore for SqliteStore {
         library_id: i64,
         directory: &str,
     ) -> Result<Vec<Item>, StoreError> {
-        let directory = normalized_directory(directory)?.to_owned();
-        let (lower, upper) = directory_path_bounds(&directory)?;
+        let directory = directory_family_identity(normalized_directory(directory)?);
+        let (lower, upper) = directory_family_path_bounds(&directory)?;
         self.with_conn(move |conn| {
             let item_columns = item_cols("movie");
             let mut statement = conn.prepare(&format!(
@@ -697,7 +767,7 @@ impl MediaStore for SqliteStore {
         season_number: i32,
     ) -> Result<Vec<Item>, StoreError> {
         let directory = normalized_directory(directory)?.to_owned();
-        let (lower, upper) = show_directory_path_bounds(&directory)?;
+        let (lower, upper) = directory_family_path_bounds(&directory)?;
         self.with_conn(move |conn| {
             let item_columns = item_cols("show");
             let mut statement = conn.prepare(&format!(
@@ -1011,27 +1081,7 @@ impl MediaStore for SqliteStore {
     ) -> Result<Vec<HomePreviewPage>, StoreError> {
         let limit_per_library = limit_per_library.clamp(1, 24);
         self.with_read(move |conn| {
-            let sql = format!(
-                "WITH ranked AS (
-                     SELECT id, library_id,
-                            COUNT(*) OVER (PARTITION BY library_id) AS library_total,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY library_id
-                                ORDER BY added_at DESC, id DESC
-                            ) AS preview_rank
-                       FROM items
-                      WHERE {TOP_LEVEL_ITEM_PREDICATE}
-                 ), selected AS (
-                     SELECT id, library_id, library_total, preview_rank
-                       FROM ranked
-                      WHERE preview_rank <= ?1
-                 )
-                 SELECT {}, selected.library_total
-                   FROM selected
-                   JOIN items i ON i.id = selected.id
-                  ORDER BY selected.library_id, selected.preview_rank",
-                item_cols("i")
-            );
+            let sql = crate::store::home_preview_sql(&item_cols("i"), "?1");
             super::trace_statement("home_preview_pages", &sql);
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
@@ -1943,56 +1993,18 @@ impl MediaStore for SqliteStore {
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<crate::store::PlaybackPlanningSnapshot>, StoreError> {
-        use crate::store::planning_capacity as capacity;
-        let selected = capacity::CAPACITY_KEYS;
-        let mut observed = keys.to_vec();
-        observed.extend(selected);
-        observed.sort_unstable();
-        observed.dedup();
-        self.note_settings_read(&observed);
-        let keys = capacity::selected_keys(keys)?;
-        self.with_read(move |conn| {
-            let read = |fallback| {
-                conn.query_row(
-                    &capacity::statement(FILE_COLS, fallback),
-                    params![file_id, keys],
-                    |row| {
-                        let encoded: String = row.get("planning_settings")?;
-                        let settings = serde_json::from_str(&encoded).map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                0,
-                                rusqlite::types::Type::Text,
-                                Box::new(error),
-                            )
-                        })?;
-                        let catalog: String = row.get("planning_capacity_catalog")?;
-                        let marker: Option<String> = row.get("planning_capacity_marker")?;
-                        let capacity = crate::store::PlanningCapacity::from_statement(
-                            &settings,
-                            &catalog,
-                            marker.as_deref(),
-                        );
-                        Ok(crate::store::PlaybackPlanningSnapshot {
-                            file: file_from_row(row)?,
-                            probe_json: row.get("planning_probe")?,
-                            settings,
-                            capacity,
-                            generation: row.get("planning_generation")?,
-                            item_title: row.get("planning_item_title")?,
-                        })
-                    },
-                )
-                .optional()
-            };
-            match read(false) {
-                Ok(snapshot) => Ok(snapshot),
-                Err(error) if capacity::sqlite_missing_optional(&error) => {
-                    read(true).map_err(StoreError::from)
-                }
-                Err(error) => Err(StoreError::from(error)),
-            }
-        })
-        .await
+        self.read_playback_planning_snapshot(file_id, keys, false)
+            .await?
+            .into_unbounded()
+    }
+
+    async fn bounded_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        self.read_playback_planning_snapshot(file_id, keys, true)
+            .await
     }
 
     async fn get_file(&self, id: i64) -> Result<Option<MediaFile>, StoreError> {
@@ -2168,6 +2180,28 @@ impl MediaStore for SqliteStore {
         .await
     }
 
+    async fn files_missing_audio_equivalence(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {FILE_COLS} FROM files
+                  WHERE probe_json IS NOT NULL AND {needs}
+                    AND id > ?1
+                  ORDER BY id LIMIT ?2",
+                needs = crate::scan::audio_equivalence::needs_measure_sql!(
+                    "probe_json",
+                    "audio_streams"
+                ),
+            ))?;
+            let rows = stmt.query_map(params![after_id, limit.max(0)], file_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
     async fn files_missing_dv_levels(
         &self,
         after_id: i64,
@@ -2179,10 +2213,11 @@ impl MediaStore for SqliteStore {
                   WHERE video_codec = 'hevc' AND dv_profile IN (5,7,8)
                     AND dv_rpu_present = 1
                     AND probe_json IS NOT NULL
-                    AND json_type(probe_json, '$.plurx_dv_levels_v1') IS NULL
+                    AND {needs_read}
                     AND id > ?1
                   ORDER BY id
-                  LIMIT ?2"
+                  LIMIT ?2",
+                needs_read = crate::scan::dv_levels::needs_read_sql!("probe_json"),
             ))?;
             let files = stmt
                 .query_map(params![after_id, limit.max(0)], file_from_row)?
@@ -2466,6 +2501,258 @@ impl MediaStore for SqliteStore {
                     candidate.probe_json
                 ],
             )? == 1)
+        })
+        .await
+    }
+
+    async fn files_with_plain_hdr10(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError> {
+        self.with_conn(move |conn| {
+            let rows = conn
+                .prepare(
+                    "SELECT id, path, size, mtime, probe_json FROM files
+                      WHERE hdr = 'hdr10' AND hdr_format = 'HDR10'
+                        AND video_codec IN ('hevc', 'av1')
+                        AND probe_json IS NOT NULL AND id > ?1
+                      ORDER BY id LIMIT ?2",
+                )?
+                .query_map(params![after_id, limit.max(0)], |row| {
+                    Ok(MissingVideoCodecTag {
+                        id: row.get(0)?,
+                        path: row.get(1)?,
+                        size: row.get(2)?,
+                        mtime: row.get(3)?,
+                        probe_json: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn set_file_hdr10plus(
+        &self,
+        candidate: &MissingVideoCodecTag,
+    ) -> Result<bool, StoreError> {
+        let candidate = candidate.clone();
+        self.with_conn(move |conn| {
+            Ok(conn.execute(
+                "UPDATE files SET hdr_format = 'HDR10+'
+                  WHERE id = ?1 AND path = ?2 AND size = ?3 AND mtime = ?4
+                    AND probe_json = ?5 AND hdr = 'hdr10' AND hdr_format = 'HDR10'",
+                params![
+                    candidate.id,
+                    candidate.path,
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.probe_json
+                ],
+            )? == 1)
+        })
+        .await
+    }
+
+    async fn hdr10plus_authored_candidates(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError> {
+        self.with_conn(move |conn| {
+            let rows = conn
+                .prepare(crate::store::hdr10plus_authored::CANDIDATES)?
+                .query_map(params![after_id, limit.max(0)], |row| {
+                    Ok(MissingVideoCodecTag {
+                        id: row.get(0)?,
+                        path: row.get(1)?,
+                        size: row.get(2)?,
+                        mtime: row.get(3)?,
+                        probe_json: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn put_hdr10plus_authored(
+        &self,
+        candidate: &MissingVideoCodecTag,
+        authored: bool,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let candidate = candidate.clone();
+        self.with_conn(move |conn| {
+            Ok(conn.execute(
+                crate::store::hdr10plus_authored::UPSERT,
+                params![
+                    i64::from(authored),
+                    now,
+                    candidate.id,
+                    candidate.path,
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.probe_json
+                ],
+            )? == 1)
+        })
+        .await
+    }
+
+    async fn files_awaiting_dv_packet_sample(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<DvPacketSampleCandidate>, StoreError> {
+        self.with_conn(move |conn| {
+            let rows = conn
+                .prepare(
+                    "SELECT id, path, size, mtime, scanned_at, probe_json FROM files \
+          WHERE video_codec = 'hevc' AND (bit_depth IS NULL OR bit_depth >= 10) \
+            AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision') \
+            AND probe_json IS NOT NULL \
+            AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 \
+            AND id > ?1 \
+          ORDER BY id LIMIT ?2",
+                )?
+                .query_map(params![after_id, limit.max(0)], |row| {
+                    Ok(DvPacketSampleCandidate {
+                        id: row.get(0)?,
+                        path: row.get(1)?,
+                        size: row.get(2)?,
+                        mtime: row.get(3)?,
+                        scanned_at: row.get(4)?,
+                        probe_json: row.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn set_file_packet_sample_dolby_vision(
+        &self,
+        candidate: &DvPacketSampleCandidate,
+        promotion: &crate::scan::probe::PacketSamplePromotion,
+        scanned_at: i64,
+    ) -> Result<bool, StoreError> {
+        let candidate = candidate.clone();
+        let promotion = promotion.clone();
+        self.with_conn(move |conn| {
+            let facts = promotion.dolby_vision;
+            Ok(conn.execute(
+                "UPDATE files SET probe_json = json_set(probe_json, '$.plurx_dv_packet_sample_v1', json(?1)), hdr = 'dolby_vision', hdr_format = ?2, dv_profile = ?3, dv_level = ?4, dv_bl_compat_id = ?5, dv_el_present = ?6, dv_rpu_present = ?7, max_cll = ?8, max_fall = ?9, mastering_max_luminance = ?10, luminance_source = ?11, scanned_at = ?12 WHERE id = ?13 AND path = ?14 AND size = ?15 AND mtime = ?16 AND scanned_at = ?17 AND json_valid(probe_json) AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision')",
+                params![
+                    promotion.graft,
+                    promotion.hdr_format,
+                    facts.profile,
+                    facts.level,
+                    facts.bl_compat_id,
+                    facts.el_present.map(i64::from),
+                    facts.rpu_present.map(i64::from),
+                    promotion.max_cll,
+                    promotion.max_fall,
+                    promotion.mastering_max_luminance,
+                    promotion.luminance_source,
+                    scanned_at,
+                    candidate.id,
+                    candidate.path,
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.scanned_at,
+                ],
+            )? == 1)
+        })
+        .await
+    }
+
+    async fn hdr10plus_generation_candidates(
+        &self,
+        after_id: i64,
+        version: &str,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError> {
+        let version = version.to_owned();
+        self.with_conn(move |conn| {
+            let rows = conn
+                .prepare(crate::store::hdr10plus_generated::CANDIDATES)?
+                .query_map(params![after_id, version, limit.max(0)], |row| {
+                    Ok(MissingVideoCodecTag {
+                        id: row.get(0)?,
+                        path: row.get(1)?,
+                        size: row.get(2)?,
+                        mtime: row.get(3)?,
+                        probe_json: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn put_hdr10plus_generation(
+        &self,
+        generation: &crate::store::hdr10plus_generated::Hdr10PlusGeneration,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let shots = generation.shots_text()?;
+        let generation = generation.clone();
+        self.with_conn(move |conn| {
+            Ok(conn.execute(
+                crate::store::hdr10plus_generated::UPSERT,
+                params![
+                    generation.version,
+                    generation.digest,
+                    generation.time_base_text(),
+                    shots,
+                    generation.failure,
+                    now,
+                    generation.file_id,
+                    generation.size,
+                    generation.mtime
+                ],
+            )? == 1)
+        })
+        .await
+    }
+
+    async fn hdr10plus_generation(
+        &self,
+        file_id: i64,
+        version: &str,
+    ) -> Result<Option<crate::store::hdr10plus_generated::Hdr10PlusGeneration>, StoreError> {
+        let version = version.to_owned();
+        self.with_conn(move |conn| {
+            let row = conn
+                .prepare(crate::store::hdr10plus_generated::CURRENT)?
+                .query_map(params![file_id, version], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                })?
+                .next()
+                .transpose()?;
+            row.map(
+                |(id, size, mtime, version, digest, time_base, shots, failure)| {
+                    crate::store::hdr10plus_generated::Hdr10PlusGeneration::from_row(
+                        id, size, mtime, version, digest, &time_base, &shots, failure,
+                    )
+                },
+            )
+            .transpose()
         })
         .await
     }
@@ -2858,14 +3145,14 @@ impl MediaStore for SqliteStore {
             )? as u64;
             pruned_items += tx.execute(
                 "DELETE FROM items WHERE library_id = ?1 AND kind = 'season' \
-                 AND id NOT IN (SELECT parent_id FROM items \
-                                WHERE kind = 'episode' AND parent_id IS NOT NULL)",
+                 AND NOT EXISTS (SELECT 1 FROM items child \
+                                WHERE child.parent_id = items.id AND child.kind = 'episode')",
                 params![library_id],
             )? as u64;
             pruned_items += tx.execute(
                 "DELETE FROM items WHERE library_id = ?1 AND kind = 'show' \
-                 AND id NOT IN (SELECT parent_id FROM items \
-                                WHERE kind = 'season' AND parent_id IS NOT NULL)",
+                 AND NOT EXISTS (SELECT 1 FROM items child \
+                                WHERE child.parent_id = items.id AND child.kind = 'season')",
                 params![library_id],
             )? as u64;
             let empty_folders: i64 = tx.query_row(
@@ -2989,14 +3276,14 @@ pub(super) fn prune_empty_items_in(tx: &Connection, library_id: i64) -> Result<u
     )? as u64;
     removed += tx.execute(
         "DELETE FROM items WHERE library_id = ?1 AND kind = 'season'
-         AND id NOT IN (SELECT parent_id FROM items
-                        WHERE kind = 'episode' AND parent_id IS NOT NULL)",
+         AND NOT EXISTS (SELECT 1 FROM items child
+                        WHERE child.parent_id = items.id AND child.kind = 'episode')",
         params![library_id],
     )? as u64;
     removed += tx.execute(
         "DELETE FROM items WHERE library_id = ?1 AND kind = 'show'
-         AND id NOT IN (SELECT parent_id FROM items
-                        WHERE kind = 'season' AND parent_id IS NOT NULL)",
+         AND NOT EXISTS (SELECT 1 FROM items child
+                        WHERE child.parent_id = items.id AND child.kind = 'season')",
         params![library_id],
     )? as u64;
     // Folders nest arbitrarily deep, so one pass only strips the

@@ -19,7 +19,7 @@ class NativeMakefileCompatibilityCase(unittest.TestCase):
         cls.merged = subprocess.check_output(['git', 'rev-parse', MERGED], text=True).strip()
         cls.old = retention.git_bytes(PRIOR, 'Makefile')
         cls.new = retention.git_bytes(cls.merged, 'Makefile')
-        cls.workflow = retention.git_bytes(PRIOR, '.github/workflows/ci.yml').decode()
+        cls.workflow = retention.git_bytes(PRIOR, '.forgejo/workflows/ci.yml').decode()
 
     def android_inputs(self, makefile):
         def source(commit, path):
