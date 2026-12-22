@@ -193,7 +193,7 @@ field has none, has a group its page lacks, or names an unknown session kind.
 
 | Surface | Container | Moving between pages | Closing |
 |---|---|---|---|
-| Web | Panel docked on the right, 456 px, when at least 900 px of player remains; otherwise the phone sheet | Tab row: Overview, Picture, Audio, Health, Live, Diagnostics. Overview rows also open their topic. A tab appears only once its page has a reading | `i`, Escape, close button. Focus returns to Info |
+| Web | Panel docked on the right, 456 px, when at least 900 px of player remains; otherwise the phone sheet | Tab row: Overview, Picture, Audio, Health, Live, Diagnostics. Overview rows also open their topic. A tab appears only once its page has a reading. Up, Down and the page keys read a page longer than the panel | `i`, Escape, close button. Focus returns to Info |
 | iPad | Docked inspector, 440 pt, in regular width when at least 480 pt of picture remains beside it (920 pt of width); otherwise the phone's bottom sheet, which is what portrait gets on every iPad narrower than 920 pt | Same tab row | Close button, Escape on a keyboard |
 | iPhone and Android phone, portrait | Bottom sheet with a grabber below the picture | Overview row opens a topic; the on-screen chevron returns to Overview | Swipe down, close button. System Back closes the sheet from any depth |
 | Phones, short landscape | Side sheet, 364 pt | Same as portrait | Same as portrait |
