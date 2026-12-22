@@ -63,18 +63,25 @@ missed; "container" is the job's `memory.peak`, page cache included.
 | Cargo jobs | Gates | Guest used, peak | Container peak | Time |
 |---|---|---|---|---|
 | 1 | about 160 in 48 h to 2026-12-21 | 7.3 GiB p50, 7.4 p95 | not reported | about 21 min |
+| 2 (16 GiB container) | 1, 2026-12-22, fresh Cargo target, 18 GiB VM | 11.1 GiB | 13.5 GiB | 14.1 min |
 | 4 (20 GiB container) | 6, 2026-12-21 and 22 | 13.0–15.9 GiB | 14.0–18.0 GiB | 11.5–12.9 min |
 
-- **Four jobs do not fit 16 GiB.** One of six guests used 15.9 GiB, page cache
-  not counted, and the container has no swap.
-- **Two jobs are bounded.** One job's guest peak covers the largest single
+- **Four jobs do not fit 16 GiB.** One of the six guests above used
+  15.9 GiB, page cache not counted, and the highest of 93 later gates, whose job
+  counts were not separated, used 16.6. The container has no swap.
+- **Two jobs should fit.** The one measured run used 11.1 GiB. As an estimate for
+  the rest, one job's guest peak covers the largest single
   compiler plus the system, so two together stay under 2 × 7.4 = 14.8 GiB.
   This rests on the p95 of one-job gates and assumes a compiler does not grow
-  when it runs beside another. Two jobs were not measured when this was written.
+  when it runs beside another, so it is an estimate and not a limit.
 - **Three jobs have neither** a bound under 16 GiB nor a measurement.
 
 `Report the build's memory use` prints the container peak and any OOM kill of
-every gate. An OOM kill there means that this size is wrong: go back to 20 GiB.
+every lane gate; the image probe in `rust-gate-image.yml` has no such step. An OOM kill there means that this size is wrong: go back to 20 GiB.
+
+CI Fleet shrinks a gate's VM to 18 GiB by itself, from the container size that the
+head declares. Keep its catalog profile for this gate at 22 GiB until no open head
+still asks for 20 GiB: a VM can be made smaller than the profile, never larger.
 
 ## Bumping the image (one command per step)
 
@@ -120,7 +127,7 @@ gate there would only turn every run that lands on media1 red. No existing
 label selects lab5's high-CPU runners without also selecting media1.
 
 The gate therefore stays on `ci-nonvoter-compile-amd64` and gains from the
-image, the single type-check and `-j4`. Using the high-CPU runners needs a
+image, the single type-check and more than one Cargo job. Using the high-CPU runners needs a
 host-side change first: their runner or Docker has to apply the job's
 `--cpus`, `--pids-limit` and `--memory-swap`. Once a probe there prints
 those limits back, moving the gate is a `runs-on` change in the two lanes and

@@ -72,7 +72,7 @@ ARCHIVE_SPLIT_MEMORY = ARCHIVE_SPLIT_MEMORY_GIB * 1024**3
 ARCHIVE_SPLIT_MAX_JOBS = 4
 # The fast gate's container (2026-12-21). A whole guest running the gate used 7.4 GiB
 # (p95) with one job, so two compilers, each no larger than the largest one, stay
-# under 14.8 GiB. That is a bound, not a measurement of two jobs. Six gates with four
+# under 14.8 GiB. That is an estimate; the one two-job run measured used 11.1. Six gates with four
 # jobs used 13.0 to 15.9 GiB of a 21.5 GiB guest, which leaves 16 GiB no room; three
 # jobs have no bound under 16 GiB and no measurement.
 CHECK_PAIR_MEMORY_GIB = 16
