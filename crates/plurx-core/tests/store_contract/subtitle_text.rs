@@ -507,50 +507,117 @@ async fn text_recipe_joins_across_nodes_and_publishes_for_the_remaining_viewer()
 async fn a_full_translation_queue_still_admits_the_model_check_it_waits_for() {
     for_each_backend(|store, backend| async move {
         let (_, file_id) = seed_file(&store, "text-full-queue").await;
-        let admin = store.create_user("text-full-admin", "hash", true).await.expect("admin");
-        let file = store.get_file(file_id).await.expect("file lookup").expect("file");
-        store.upsert_file(
-            file.item_id, &file.path.to_string_lossy(), file.size, file.mtime,
-            &plurx_core::domain::ProbeResult { raw_json: Some("{}".into()), ..Default::default() },
-        ).await.expect("source probe");
-        store.put_setting("subtitles.ai.v1", r#"{"version":1,"translate_text":true,"from_audio":true,"who":"admins"}"#)
-            .await.expect("text enabled");
+        let admin = store
+            .create_user("text-full-admin", "hash", true)
+            .await
+            .expect("admin");
+        let file = store
+            .get_file(file_id)
+            .await
+            .expect("file lookup")
+            .expect("file");
+        store
+            .upsert_file(
+                file.item_id,
+                &file.path.to_string_lossy(),
+                file.size,
+                file.mtime,
+                &plurx_core::domain::ProbeResult {
+                    raw_json: Some("{}".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("source probe");
+        store
+            .put_setting(
+                "subtitles.ai.v1",
+                r#"{"version":1,"translate_text":true,"from_audio":true,"who":"admins"}"#,
+            )
+            .await
+            .expect("text enabled");
         let enqueue = |payload, key: String, scope: String| EnqueueJob {
-            id: uuid::Uuid::new_v4().to_string(), payload, dedupe_key: key, priority: 1,
-            not_before_ms: 1_000, now_ms: 1_000,
+            id: uuid::Uuid::new_v4().to_string(),
+            payload,
+            dedupe_key: key,
+            priority: 1,
+            not_before_ms: 1_000,
+            now_ms: 1_000,
             request: JobRequest {
-                scope, request_id: uuid::Uuid::new_v4().to_string(),
-                request_digest: "d".repeat(64), consumer_kind: "subtitle_text_translation".into(),
-                consumer_ref: "full-queue".into(), target_node_id: Some("text-worker".into()),
-                deadline_ms: Some(86_400_000), retain_identity: false,
+                scope,
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "d".repeat(64),
+                consumer_kind: "subtitle_text_translation".into(),
+                consumer_ref: "full-queue".into(),
+                target_node_id: Some("text-worker".into()),
+                deadline_ms: Some(86_400_000),
+                retain_identity: false,
             },
         };
-        let translation = |index: i64| enqueue(
-            JobPayload::SubtitleTextTranslateArtifact {
-                file_id, source_size: file.size, source_mtime: file.mtime, subtitle_index: index,
-                input_sha256: "a".repeat(64), source_language: "de".into(), target_language: "en".into(),
-                engine_sha256: "e".repeat(64), model_id: "opus-mt-mul-en".into(),
-                model_sha256: "b".repeat(64), adapter_contract: "candle-marian-0.11-v1".into(),
-                target_node_id: "text-worker".into(), admin_user_id: admin.id,
-            },
-            format!("subtitle-text:full:{index}"), format!("subtitle-text-user:{}", admin.id),
-        );
+        let translation = |index: i64| {
+            enqueue(
+                JobPayload::SubtitleTextTranslateArtifact {
+                    file_id,
+                    source_size: file.size,
+                    source_mtime: file.mtime,
+                    subtitle_index: index,
+                    input_sha256: "a".repeat(64),
+                    source_language: "de".into(),
+                    target_language: "en".into(),
+                    engine_sha256: "e".repeat(64),
+                    model_id: "opus-mt-mul-en".into(),
+                    model_sha256: "b".repeat(64),
+                    adapter_contract: "candle-marian-0.11-v1".into(),
+                    target_node_id: "text-worker".into(),
+                    admin_user_id: admin.id,
+                },
+                format!("subtitle-text:full:{index}"),
+                format!("subtitle-text-user:{}", admin.id),
+            )
+        };
         for index in 0..32 {
-            assert!(matches!(store.enqueue_job(translation(index)).await.expect("fill the queue"),
-                EnqueueOutcome::Accepted { .. }), "{backend}: {index}");
+            assert!(
+                matches!(
+                    store
+                        .enqueue_job(translation(index))
+                        .await
+                        .expect("fill the queue"),
+                    EnqueueOutcome::Accepted { .. }
+                ),
+                "{backend}: {index}"
+            );
         }
-        assert!(matches!(store.enqueue_job(translation(32)).await.expect("one too many"),
-            EnqueueOutcome::QueueFull), "{backend}");
-        let check = store.enqueue_job(enqueue(
-            JobPayload::SubtitleTextModelOperation {
-                action: plurx_core::store::background_jobs_transcription::ModelAction::Install,
-                model_id: "opus-mt-mul-en".into(), catalog_revision: "fixture".into(),
-                model_sha256: "b".repeat(64), adapter_contract: "candle-marian-0.11-v1".into(),
-                target_node_id: "text-worker".into(), target_boot_id: uuid::Uuid::new_v4().to_string(),
-                admin_user_id: 0,
-            },
-            "subtitle-text:self-install".into(), "subtitle-text-self-install".into(),
-        )).await.expect("model check");
-        assert!(matches!(check, EnqueueOutcome::Accepted { .. }), "{backend}: {check:?}");
-    }).await;
+        assert!(
+            matches!(
+                store
+                    .enqueue_job(translation(32))
+                    .await
+                    .expect("one too many"),
+                EnqueueOutcome::QueueFull
+            ),
+            "{backend}"
+        );
+        let check = store
+            .enqueue_job(enqueue(
+                JobPayload::SubtitleTextModelOperation {
+                    action: plurx_core::store::background_jobs_transcription::ModelAction::Install,
+                    model_id: "opus-mt-mul-en".into(),
+                    catalog_revision: "fixture".into(),
+                    model_sha256: "b".repeat(64),
+                    adapter_contract: "candle-marian-0.11-v1".into(),
+                    target_node_id: "text-worker".into(),
+                    target_boot_id: uuid::Uuid::new_v4().to_string(),
+                    admin_user_id: 0,
+                },
+                "subtitle-text:self-install".into(),
+                "subtitle-text-self-install".into(),
+            ))
+            .await
+            .expect("model check");
+        assert!(
+            matches!(check, EnqueueOutcome::Accepted { .. }),
+            "{backend}: {check:?}"
+        );
+    })
+    .await;
 }
