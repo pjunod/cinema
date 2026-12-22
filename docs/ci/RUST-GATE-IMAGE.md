@@ -1,6 +1,6 @@
 # The Rust gate's image, pool and parallelism
 
-**Status:** built · Added 2026-11-12 (PR #1550) · Owner: `Dockerfile.rust-gate`,
+**Status:** built · Added 2026-11-12 (PR #1550) · Owner: `docker/Dockerfile.rust-gate`,
 `.forgejo/workflows/rust-gate-image.yml`, `scripts/rust-gate-image`
 
 The main fast lane, the full CI workflow, and the effort compile lane
@@ -16,16 +16,18 @@ registry.
    FFmpeg 6, Node 22.23.4 and Rust 1.97.1 with rustfmt and clippy, so the job
    no longer runs `apt-get` or downloads a toolchain.
 3. **Refuses a stale image.** The image records the sha256 of the
-   `Dockerfile.rust-gate` it was built from; the job compares it with the file
+   `docker/Dockerfile.rust-gate` it was built from; the job compares it with the file
    in the checkout and fails with the bump instructions when they differ.
-4. **Sizes Cargo from the container.** `scripts/ci-cargo-jobs` reads the
-   job's own `cpu.max` and `memory.max` and sets
-   `CARGO_BUILD_JOBS = max(1, min(CPUs, memory / 12 GiB))`. The 20 GiB gate
-   runs one Cargo job at a time. Full CI pins the same single-job limit. On a shared carrier, concurrent Clippy
-   drivers exhausted host memory before reaching the container limit.
-   The Rust unit archive build has its own profile (`--profile archive`,
-   [RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md)): 4 jobs in 20 GiB since
-   the crate split, measured; nothing here uses it.
+4. **Sizes Cargo from the container.** `scripts/ci-cargo-jobs --profile check`
+   reads the job's own `cpu.max` and `memory.max` and sets
+   `CARGO_BUILD_JOBS`. Where the container has at least 90% of the machine's
+   memory, as in a leased VM, that is up to 4 jobs in 20 GiB, the point
+   measured for the unit archive build of the same split workspace
+   ([RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md)). On a runner that
+   shares its machine or slice it stays at one job per 12 GiB, so one:
+   concurrent Clippy drivers have exhausted a shared carrier's memory. A step
+   after the build, failed or not, prints its jobs, peak memory (page cache
+   included), OOM kills and memory stall time. Full CI (`ci.yml`) pins one job.
 5. **Type-checks once.** The fast gate runs `make fast-rust-gate`: format and
    spike-lock checks, one all-target Clippy pass with `-D warnings`, and the
    vendored hiqlite Clippy. It used to run `cargo check --all-targets` first
@@ -50,7 +52,7 @@ per-run apt and toolchain provisioning whether the cache is warm or cold.
 
 ## Bumping the image (one command per step)
 
-Edit `Dockerfile.rust-gate`, commit and push the branch, then:
+Edit `docker/Dockerfile.rust-gate`, commit and push the branch, then:
 
 ```sh
 scripts/rust-gate-image publish          # dispatches rust-gate-image.yml on this branch, waits, prints the digest

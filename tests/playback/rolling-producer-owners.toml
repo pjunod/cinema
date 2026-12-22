@@ -3198,6 +3198,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Each moves the job's lease, single-flight guard and running mark into the
 # task, which releases them when the run settles. No process or source owner.
 # chunk_01.rs 7 -> 11 (#2393 terminal producer verdict): the lease loop and request-hammer tasks of the verdict tests, aborted at test end. Test-only.
+# Unconfirmed AI subtitle resume (#2709): the foreground source verifier and its paused-verification task are gone (production -1); +1 test-only deadline in the background re-proof test. No new task, timer task or process: subtitle_translation/runtime.rs 3 -> 2.
 # Copied-audio clock (#2653): one evidence pass per source path, spawned once
 # under the process-wide single-flight set and bounded by the PASSES semaphore;
 # its `Running` drop guard clears the registration on completion or panic. Two
@@ -3340,7 +3341,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # mount can block it; awaited by the connection-monitored locate future.
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 9
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 41
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 45
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 2
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 1
@@ -3460,7 +3461,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/subtitle_transcription.rs" = 4
 "crates/plurxd-media-core/src/subtitle_translation/promotion.rs" = 1
 "crates/plurxd-media-core/src/subtitle_translation/read_attestation.rs" = 3
-"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 3
+"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 2
 "crates/plurxd-media-core/src/subtitles.rs" = 11
 "crates/plurxd-media-core/src/subtitles/tests.rs" = 12
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 4
@@ -4755,6 +4756,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 
 [[module_structures]]
 id = "method-spawn"
+# No-fork copy root (#2736): deny_process_creation only configures a caller-owned
+# Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
+# /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
 # Main PR915: +2 finite VOD test children; ChildJob registration owns both
 # through retirement, writer settlement and confirmed reap with real admission.
 # Shared H2 drain: the HTTP server JoinSet owns every accepted driver through
@@ -4979,6 +4983,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurx-core/src/process/fixed_probe/macos_wasm.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
 "crates/plurx-core/src/process/mod.rs" = 4
+"crates/plurx-core/src/process/no_fork_root.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 1
 "crates/plurx-core/src/process/reaped.rs" = 1
 "crates/plurx-core/src/process/spawn_faults.rs" = 1
@@ -5246,6 +5251,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # removes the driver obligation; the test bounds it with its own deadline. It
 # decides nothing and owns no task, timer task or process.
 # chunk_01.rs 8 -> 18 (#2393 terminal producer verdict): deadlines and polling sleeps in the verdict tests. Test-only; no production timer.
+# Unconfirmed AI subtitle resume (#2709): the foreground source verifier and its paused-verification task are gone (production -1); +1 test-only deadline in the background re-proof test. No new task, timer task or process: subtitle_translation/runtime.rs 14 -> 13, subtitle_translation/runtime_tests.rs 6 -> 7.
 # Copied-audio clock (#2653): the evidence pass's 120 s no-progress timeout;
 # the test's two sleeps poll a publication.
 # hls/preparation.rs 13 -> 14 (Safari prepared FEL decoder identity): one tokio::time::timeout
@@ -5431,7 +5437,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 26
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 8
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 7
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 66
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 70
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 2
@@ -5558,9 +5564,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/subtitle_translation/promotion.rs" = 2
 "crates/plurxd-media-core/src/subtitle_translation/read_attestation.rs" = 6
 # The cancellation regression waits for the decoder fixture to signal startup.
-"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 14
+"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 13
 # Two waits use the same deadline for the owned phase and clock reads. A test bounds slot reuse.
-"crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 6
+"crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 7
 "crates/plurxd-media-core/src/subtitles.rs" = 9
 "crates/plurxd-media-core/src/subtitles/tests.rs" = 10
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 28
@@ -7448,6 +7454,9 @@ pattern = "use\\s+tokio::time"
 
 [[module_structures]]
 id = "process-command-construction"
+# No-fork copy root (#2736): deny_process_creation only configures a caller-owned
+# Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
+# /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
 # Sharing own node: sharing_node.rs supervises one reaped tailscaled child (spawn_job_reaped) with a bounded restart backoff.
 # Soundtrack packet proof (#2675): one ffprobe census over the held brokered
 # source input, killed on drop and closed with the input on every path.
@@ -7980,6 +7989,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # Native-root PDEATHSIG fix: run_on_owner replaces the moved-command placeholders
 # (two fewer Command::new("")); its unit test adds one caller thread.
 "crates/plurx-core/src/process/mod.rs" = 7
+"crates/plurx-core/src/process/no_fork_root.rs" = 3
 "crates/plurx-core/src/process/observation.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 4
 "crates/plurx-core/src/process/reaped.rs" = 3
@@ -8114,7 +8124,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/vod/tests/finite_software_restart.rs" = 4
 "crates/plurxd-media-core/src/vod/tests/retained_durable.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/source_lifetime.rs" = 4
-"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 21
+# Unproven-soundtrack split fixtures synchronously reap one FFmpeg and one FFprobe child.
+"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 23
 "crates/plurxd-media-core/src/vodencode_tests.rs" = 25
 # Test-only ffmpeg -version is synchronously reaped, as in transcode/test_support.
 "crates/plurxd-media-core/src/vodgen.rs" = 12
@@ -8126,6 +8137,9 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 
 [[module_structures]]
 id = "process-capable-launch-method"
+# No-fork copy root (#2736): deny_process_creation only configures a caller-owned
+# Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
+# /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
 # Sharing own node: +1 lexical match, the own-node removal route reads sharing.status().
 # The plan-refusal response status() assertion moves with the daemon HTTP test.
 # The Cinema remux regression adds a status() assertion on the Axum response.
@@ -8180,6 +8194,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurx-core/src/process/fixed_probe/macos_wasm.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 3
 "crates/plurx-core/src/process/mod.rs" = 4
+"crates/plurx-core/src/process/no_fork_root.rs" = 3
 "crates/plurx-core/src/process/priority.rs" = 1
 "crates/plurx-core/src/process/reaped.rs" = 1
 "crates/plurx-core/src/process/rlimit.rs" = 2
@@ -8292,7 +8307,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 14
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 9
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 88
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 90
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 2
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 1
@@ -8421,7 +8436,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Test-only ffmpeg -version is synchronously reaped, as in transcode/test_support.
 "crates/plurxd-media-core/src/vod/tests/retained_durable.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/source_store.rs" = 1
-"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 19
+# Unproven-soundtrack split fixtures synchronously reap one FFmpeg and one FFprobe child.
+"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 21
 "crates/plurxd-media-core/src/vodencode_tests.rs" = 32
 "crates/plurxd-media-core/src/vodgen.rs" = 3
 "crates/plurxd-media/src/decoder_health.rs" = 1
@@ -9214,6 +9230,9 @@ pattern = "(?:[A-Za-z_]\\w*::)*syscall\\s*\\(\\s*(?:[A-Za-z_]\\w*::)*SYS_(?:clon
 
 [[module_structures]]
 id = "process-lifecycle-method"
+# No-fork copy root (#2736): deny_process_creation only configures a caller-owned
+# Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
+# /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
 # Sharing own node: sharing_node.rs supervises one reaped tailscaled child (spawn_job_reaped) with a bounded restart backoff.
 # AI subtitle read attestation (#2348): the hash lane awaits its own cancellable
 # spawn_blocking chunk; no OS process is started.
@@ -9261,6 +9280,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurx-core/src/process/fixed_probe/native_version.rs" = 3
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
 "crates/plurx-core/src/process/mod.rs" = 5
+"crates/plurx-core/src/process/no_fork_root.rs" = 2
 "crates/plurx-core/src/process/observation.rs" = 2
 "crates/plurx-core/src/process/priority.rs" = 10
 "crates/plurx-core/src/process/reaped.rs" = 8
@@ -9286,7 +9306,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 2
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 6
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 25
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 26
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 1
 "crates/plurxd-http/src/http/source_voter_fixture.rs" = 2
 "crates/plurxd-http/src/http/stream.rs" = 4
@@ -9657,6 +9677,9 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 
 [[module_structures]]
 id = "free-or-ufcs-process-lifecycle"
+# No-fork copy root (#2736): deny_process_creation only configures a caller-owned
+# Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
+# /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
 # AI subtitle read attestation (#2348): YieldSignal wait/clear calls on the hash lane
 # match this shape; they are in-process signals, not process lifecycle.
 # The closure observer wait declaration moves from lib.rs to
@@ -9749,6 +9772,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurx-core/src/process/fixed_probe.rs" = 4
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
 "crates/plurx-core/src/process/mod.rs" = 5
+"crates/plurx-core/src/process/no_fork_root.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 4
 "crates/plurx-core/src/process/reaped.rs" = 3
 "crates/plurx-core/src/scan/probe.rs" = 1
@@ -9803,6 +9827,9 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 
 [[module_structures]]
 id = "kill-on-drop-construction"
+# No-fork copy root (#2736): deny_process_creation only configures a caller-owned
+# Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
+# /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
 # Soundtrack packet proof (#2675): the census child dies with its owning job.
 # Source-budget audit (8ab61a779 -> bbc5c1664): +2 shell-fixture backstops.
 # Group/QualificationStage owns explicit kill/quiescence/reap and broker close;
@@ -9978,6 +10005,7 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 1
 "crates/plurx-core/src/process/fixed_probe.rs" = 5
 "crates/plurx-core/src/process/mod.rs" = 1
+"crates/plurx-core/src/process/no_fork_root.rs" = 1
 "crates/plurx-core/src/process/observation.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 1
 "crates/plurx-core/src/process/reaped.rs" = 2

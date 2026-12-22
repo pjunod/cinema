@@ -216,6 +216,15 @@ extension CaptionPlacementTests {
         return pixels
     }
 
+    func testCaptionAnalysisRequestsReadableHDRPixelBuffers() throws {
+        let settings = CaptionBarMonitor.analysisOutputSettings
+        let formats = try XCTUnwrap(settings[kCVPixelBufferPixelFormatTypeKey as String] as? [OSType])
+        XCTAssertEqual(formats.first, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        XCTAssertTrue(formats.contains(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange))
+        XCTAssertFalse(formats.contains(kCVPixelFormatType_Lossless_420YpCbCr10PackedBiPlanarVideoRange))
+        XCTAssertEqual(settings[AVVideoAllowWideColorKey] as? Bool, true)
+    }
+
     func testBarEvidenceRejectsDarkFramesAsymmetryAndWrongAspect() throws {
         for depth in [false, true] {
             for full in [false, true] {
@@ -265,7 +274,7 @@ extension CaptionPlacementTests {
         let scope = try raster(top: 48, bottom: 48)
         func present(_ buffer: CVPixelBuffer, _ time: Double) {
             bars.observe(CaptionBars.measure(buffer, aspect: 16.0 / 9), at: time)
-            surface.setCaptionInset(bars.inset)
+            surface.setCaptionInsets(CaptionInsets(uniform: bars.inset))
             surface.layoutCaptions(videoRect: surface.bounds)
         }
         present(scope, 0)
@@ -374,5 +383,620 @@ extension CaptionPlacementTests {
                                CGRect(x: 300, y: object.y, width: 400, height: 50))
             }
         }
+    }
+}
+
+// MARK: - Dolby Vision Level 5 caption hint (docs/clients/DV-LEVEL5-CAPTION-HINT.md §6)
+
+extension CaptionPlacementTests {
+    private static let generation = String(repeating: "ab", count: 32)
+
+    /// Runs in seconds on the source timeline, `bottom` nil for unknown;
+    /// 24000 ticks a second, frames of 1001 ticks, a 16:9 3840×2160 frame.
+    private func hintTimeline(_ runs: [(start: Double, end: Double, bottom: Double?)],
+                              top: Double? = nil, malformed: UInt64 = 0) -> DVActiveAreaTimeline {
+        DVActiveAreaTimeline(
+            format: DVActiveAreaTimeline.format, generation: Self.generation,
+            frame: .init(width: 3840, height: 2160), timeBase: .init(num: 1, den: 24000),
+            runs: runs.map { run in
+                DVActiveAreaTimeline.Run(
+                    start: Int64((run.start * 24000).rounded()), end: Int64((run.end * 24000).rounded()), step: 1001,
+                    area: run.bottom.map { .init(top: top ?? $0, bottom: $0, left: 0, right: 0) })
+            },
+            malformed: malformed)
+    }
+
+    private static let halfFrame = 1001.0 / 24000 / 2
+
+    private func hintAnimations(_ layer: CALayer) -> [(begin: Double, end: Double, position: CGPoint)] {
+        (layer.animationKeys() ?? []).filter { $0.hasPrefix("caption-hint-") }.compactMap { key in
+            guard let animation = layer.animation(forKey: key) as? CABasicAnimation,
+                  let position = (animation.toValue as? NSValue)?.cgPointValue else { return nil }
+            XCTAssertEqual(animation.keyPath, "position")
+            XCTAssertEqual(animation.fillMode, .removed)
+            XCTAssertEqual((animation.fromValue as? NSValue)?.cgPointValue, position)
+            return (animation.beginTime - AVCoreAnimationBeginTimeAtZero,
+                    animation.beginTime - AVCoreAnimationBeginTimeAtZero + animation.duration, position)
+        }.sorted { $0.begin < $1.begin }
+    }
+
+    /// Where `CaptionPlacement.layout` puts the text for a bottom inset.
+    private func expectedPosition(_ text: String, bottom: CGFloat, in surface: PlayerSurfaceView) -> CGPoint {
+        let node = CATextLayer()
+        CaptionPlacement.layout(node, text: text, video: CaptionInsets(top: 0, bottom: bottom).picture(in: surface.bounds),
+                                safeArea: surface.bounds, traits: surface.traitCollection, displayScale: 2)
+        return node.position
+    }
+
+    private func hintedSurface(text: String = "Ahead of the detector", startMs: Int = 2000, endMs: Int = 12000,
+                               baseMs: Int = 2000) throws -> (PlayerSurfaceView, CATextLayer, AVPlayerItem) {
+        let surface = PlayerSurfaceView(frame: CGRect(x: 0, y: 0, width: 1280, height: 720))
+        let item = AVPlayerItem(asset: AVMutableComposition())
+        let cue = CaptionCue(cueId: "hint", startMs: startMs, endMs: endMs, text: text)
+        // A subtitle offset delays the cue; it never moves the picture's runs.
+        surface.applyCaptionWindow(.init(revision: 1, baseMs: baseMs, offsetMs: 0, cues: [cue]), to: item)
+        let layer = try XCTUnwrap(surface.layer.sublayers?.compactMap { $0 as? AVSynchronizedLayer }.first)
+        let label = try XCTUnwrap(layer.sublayers?.first as? CATextLayer)
+        surface.layoutCaptions(videoRect: surface.bounds)
+        return (surface, label, item)
+    }
+
+    func testHintKeytimesAreRunBoundariesWithAHalfFrameLeadOnExpansion() throws {
+        let text = "Ahead of the detector"
+        let (surface, label, _) = try hintedSurface(text: text)
+        // Source 2 s is item zero. A 2.39 bar, an expansion to a thin bar,
+        // then a contraction with two seconds left.
+        let timeline = hintTimeline([(2, 6, 0.12), (6, 10, 0.05), (10, 12, 0.12)])
+        surface.setCaptionHint(timeline)
+        let model = label.position
+        let spans = hintAnimations(label)
+        XCTAssertEqual(spans.count, 3)
+        XCTAssertEqual(spans[0].begin, 0, accuracy: 1e-9)
+        XCTAssertEqual(spans[1].begin, 4 - Self.halfFrame, accuracy: 1e-9)
+        // The outgoing span hands over at the same moment: no overlap.
+        XCTAssertEqual(spans[0].end, spans[1].begin, accuracy: 1e-9)
+        // A contraction starts half a frame late; the thinner bar's position,
+        // still clear of the new picture, covers the half frame.
+        XCTAssertEqual(spans[1].end, 8 + Self.halfFrame, accuracy: 1e-9)
+        XCTAssertEqual(spans[2].begin, 8 + Self.halfFrame, accuracy: 1e-9)
+        XCTAssertEqual(spans[2].end, 10, accuracy: 1e-9)
+        XCTAssertEqual(spans[0].position, expectedPosition(text, bottom: 0.12, in: surface))
+        XCTAssertEqual(spans[1].position, expectedPosition(text, bottom: 0.05, in: surface))
+        XCTAssertEqual(spans[2].position, spans[0].position)
+        XCTAssertGreaterThan(spans[0].position.y, spans[1].position.y)
+        // The model position stays the detector's (no bar here).
+        XCTAssertEqual(model, expectedPosition(text, bottom: 0, in: surface))
+
+        // Rebuilt on relayout, in the new absolute coordinates.
+        let narrower = CGRect(x: 0, y: 0, width: 1280, height: 600)
+        surface.layoutCaptions(videoRect: narrower)
+        XCTAssertEqual(hintAnimations(label).count, 3)
+        XCTAssertLessThan(hintAnimations(label)[0].position.y, spans[0].position.y)
+        surface.setCaptionHint(nil)
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+        XCTAssertNotNil(label.animation(forKey: "caption-visibility"))
+    }
+
+    func testContractionNeedsOneSecondLeftAndAShortInsertKeepsThePreviousPosition() {
+        // A half-second letterbox insert inside a thin bar: no jump down and back.
+        let insert = hintTimeline([(0, 4, 0.05), (4, 4.5, 0.12), (4.5, 8, 0.05)])
+        XCTAssertEqual(CaptionHintSchedule.spans(insert, baseMs: 0, cue: 1..<7), [
+            CaptionHintSpan(start: 1, end: 4.5, bottom: 0.05), CaptionHintSpan(start: 4.5, end: 7, bottom: 0.05)
+        ])
+        // A contraction counts the time left when the cue starts showing.
+        let grow = hintTimeline([(0, 4, 0.05), (4, 6, 0.12), (6, 8, 0.05)])
+        XCTAssertEqual(CaptionHintSchedule.spans(grow, baseMs: 0, cue: 3.5..<7).map(\.start),
+                       [3.5, 4 + Self.halfFrame, 6 - Self.halfFrame])
+        let late = CaptionHintSchedule.spans(grow, baseMs: 0, cue: 5.2..<7.5)
+        XCTAssertEqual(late, [CaptionHintSpan(start: 6, end: 7.5, bottom: 0.05)])
+        // Exactly one second is enough.
+        XCTAssertEqual(CaptionHintSchedule.spans(grow, baseMs: 0, cue: 5..<5.5).map(\.bottom), [0.12])
+    }
+
+    func testUnknownRunsLeaveTheDetectorInCharge() throws {
+        let text = "Unknown span"
+        let (surface, label, _) = try hintedSurface(text: text, startMs: 0, endMs: 6000, baseMs: 0)
+        surface.setCaptionInsets(CaptionInsets(uniform: 0.1))
+        surface.layoutCaptions(videoRect: surface.bounds)
+        surface.setCaptionHint(hintTimeline([(0, 2, 0.12), (2, 4, nil), (4, 6, 0.12)]))
+        let spans = hintAnimations(label)
+        // Known after unknown starts half a frame late.
+        XCTAssertEqual(spans.map(\.begin), [0, 4 + Self.halfFrame])
+        XCTAssertEqual(spans.map(\.end), [2, 6])
+        // Between 2 and 4 s the model (detector) position shows through.
+        XCTAssertEqual(label.position, expectedPosition(text, bottom: 0.1, in: surface))
+        // A gap between runs is unknown too.
+        let gap = hintTimeline([(0, 2, 0.12), (3, 6, 0.12)])
+        XCTAssertEqual(CaptionHintSchedule.spans(gap, baseMs: 0, cue: 0..<6).map(\.start), [0, 3 + Self.halfFrame])
+        // A zero run after an unknown one still leads: withdrawing is always safe.
+        let withdraw = hintTimeline([(0, 2, nil), (2, 6, 0)])
+        XCTAssertEqual(CaptionHintSchedule.spans(withdraw, baseMs: 0, cue: 0..<6).map(\.start), [2 - Self.halfFrame])
+    }
+
+    private func boundMonitor(_ surface: PlayerSurfaceView, _ item: AVPlayerItem,
+                              timeline: DVActiveAreaTimeline?) -> CaptionBarMonitor {
+        let monitor = CaptionBarMonitor()
+        monitor.bind(item, surface: surface, baseMs: 2000)
+        monitor.adoptForTesting(timeline)
+        // Retire the display link and the item output with the test.
+        addTeardownBlock { MainActor.assumeIsolated { monitor.bind(nil, surface: surface) } }
+        return monitor
+    }
+
+    /// The raster helper's 48-row bars in 360 lines.
+    private static let rasterBar = 48.0 / 360
+
+    /// Frames every 1/16 s, exact in binary, from `start` through `end`.
+    private func feed(_ monitor: CaptionBarMonitor, _ pixels: CVPixelBuffer, from start: Double, to end: Double) {
+        var index = 0.0
+        while start + index / 16 <= end {
+            monitor.observeForTesting(pixels, aspect: 16.0 / 9, at: start + index / 16)
+            index += 1
+        }
+    }
+
+    func testPictureConfirmsAClaimedBarAndABlackOpeningDoesNot() throws {
+        let (surface, label, item) = try hintedSurface()
+        let monitor = boundMonitor(surface, item, timeline: hintTimeline([(2, 12, Self.rasterBar)]))
+        // Studio logos: nothing inside the claimed area, so nothing confirms.
+        feed(monitor, try raster(top: 0, bottom: 0, picture: 16), from: 0, to: 1)
+        XCTAssertEqual(monitor.trustStateForTesting, .unconfirmed)
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+        // After a seek: picture inside the claimed area and nothing in the
+        // band, within the same 0.5 s of frames.
+        monitor.resetForTesting()
+        let scope = try raster(top: 48, bottom: 48)
+        feed(monitor, scope, from: 0, to: 0.4375)
+        XCTAssertEqual(monitor.trustStateForTesting, .unconfirmed)
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+        monitor.observeForTesting(scope, aspect: 16.0 / 9, at: 0.5)
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        XCTAssertEqual(hintAnimations(label).count, 1)
+        XCTAssertEqual(hintAnimations(label).first?.begin ?? -1, 0, accuracy: 1e-9)
+        XCTAssertEqual(hintAnimations(label).first?.position, expectedPosition("Ahead of the detector", bottom: Self.rasterBar, in: surface))
+    }
+
+    func testBrightRowsInTheClaimedBandForHalfASecondDistrustTheTimeline() throws {
+        let (surface, label, item) = try hintedSurface()
+        // The second run claims a 20% bar over a picture that has 13%.
+        let monitor = boundMonitor(surface, item, timeline: hintTimeline([(2, 5, Self.rasterBar), (5, 12, 0.2)]))
+        let scope = try raster(top: 48, bottom: 48)
+        feed(monitor, scope, from: 0, to: 0.6)
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        XCTAssertFalse(hintAnimations(label).isEmpty)
+        feed(monitor, scope, from: 3.0, to: 3.4375)
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        monitor.observeForTesting(scope, aspect: 16.0 / 9, at: 3.5)
+        guard case .distrusted = monitor.trustStateForTesting else { return XCTFail("not distrusted") }
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+        // Distrust holds for the rest of the item.
+        feed(monitor, scope, from: 3.5625, to: 4.5)
+        monitor.resetForTesting()
+        feed(monitor, scope, from: 0, to: 1)
+        guard case .distrusted = monitor.trustStateForTesting else { return XCTFail("trusted again") }
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+    }
+
+    func testZeroRunWithdrawsAndThenDistrustsAgainstALargerDetectorBar() throws {
+        let text = "Zero"
+        let (surface, label, item) = try hintedSurface(text: text)
+        let timeline = hintTimeline([(2, 4, Self.rasterBar), (4, 12, 0)])
+        let monitor = boundMonitor(surface, item, timeline: timeline)
+        let scope = try raster(top: 48, bottom: 48)
+        feed(monitor, scope, from: 0, to: 0.6)
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        // The zero run withdraws: inset 0, inside the picture, half a frame early.
+        let spans = hintAnimations(label)
+        XCTAssertEqual(spans.map(\.begin).last ?? -1, 2 - Self.halfFrame, accuracy: 1e-9)
+        XCTAssertEqual(spans.last?.position, expectedPosition(text, bottom: 0, in: surface))
+        // The picture keeps its bars: the detector's stable bar (250 ms) is
+        // larger than the zero run's, and 0.5 s of it distrusts the timeline.
+        let start = 2.0625
+        feed(monitor, scope, from: start, to: start + 0.6875)
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        feed(monitor, scope, from: start + 0.75, to: start + 0.8125)
+        guard case .distrusted(let reason) = monitor.trustStateForTesting else { return XCTFail("not distrusted") }
+        XCTAssertTrue(reason.contains("larger bar"))
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+        // Captions now follow the detector into its bar.
+        XCTAssertGreaterThan(surface.captionInsetsForTesting.bottom, 0)
+    }
+
+    func testUnreadableFrameSuspendsAConfirmedHintUntilFramesReadAgain() throws {
+        let (surface, label, item) = try hintedSurface()
+        let monitor = boundMonitor(surface, item, timeline: hintTimeline([(2, 12, Self.rasterBar)]))
+        let scope = try raster(top: 48, bottom: 48)
+        feed(monitor, scope, from: 0, to: 0.6)
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        // An unsupported pixel format: neither the detector nor the probe reads it.
+        var raw: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 640, 360, kCVPixelFormatType_32ARGB, nil, &raw), kCVReturnSuccess)
+        monitor.observeForTesting(try XCTUnwrap(raw), aspect: 16.0 / 9, at: 0.6875)
+        XCTAssertEqual(monitor.trustStateForTesting, .suspended)
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+        monitor.observeForTesting(scope, aspect: 16.0 / 9, at: 0.75)
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        XCTAssertEqual(hintAnimations(label).count, 1)
+        // A frame whose aspect is not the timeline's (§5) is unreadable for the hint.
+        let square = hintTimeline([(2, 12, Self.rasterBar)])
+        let other = DVActiveAreaTimeline(format: square.format, generation: square.generation,
+                                         frame: .init(width: 1440, height: 1080), timeBase: square.timeBase,
+                                         runs: square.runs, malformed: 0)
+        monitor.adoptForTesting(other)
+        monitor.observeForTesting(scope, aspect: 16.0 / 9, at: 0.8125)
+        XCTAssertEqual(monitor.trustStateForTesting, .suspended)
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+    }
+
+    func testResetWritesZeroAndTheHintStillCoversItsSpans() throws {
+        let text = "After a seek"
+        let (surface, label, item) = try hintedSurface(text: text)
+        let monitor = boundMonitor(surface, item, timeline: hintTimeline([(2, 6, Self.rasterBar), (6, 12, nil)]))
+        let scope = try raster(top: 48, bottom: 48)
+        feed(monitor, scope, from: 0, to: 0.6)
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        XCTAssertGreaterThan(surface.captionInsetsForTesting.bottom, 0)
+        let before = hintAnimations(label)
+        monitor.resetForTesting()
+        surface.layoutCaptions(videoRect: surface.bounds)
+        // The model returns to 0 so a stale detector inset cannot show in the
+        // unknown span; the hint recomputes the same spans from the timeline.
+        XCTAssertEqual(surface.captionInsetsForTesting, .zero)
+        XCTAssertEqual(label.position, expectedPosition(text, bottom: 0, in: surface))
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        let after = hintAnimations(label)
+        XCTAssertEqual(after.count, 1)
+        XCTAssertEqual(after.map(\.begin), before.map(\.begin))
+        XCTAssertEqual(after.map(\.position), before.map(\.position))
+        XCTAssertEqual(after.first?.position, expectedPosition(text, bottom: Self.rasterBar, in: surface))
+    }
+
+    func testWithoutATimelineTheDetectorPathIsUnchanged() throws {
+        let (surface, label, item) = try hintedSurface(startMs: 0, endMs: 10000, baseMs: 0)
+        let monitor = boundMonitor(surface, item, timeline: nil)
+        var bars = CaptionBars()
+        let scope = try raster(top: 48, bottom: 48)
+        for (index, pixels) in [scope, scope, scope, scope, scope, scope, try raster(top: 0, bottom: 0), scope].enumerated() {
+            let time = Double(index) * 0.1
+            monitor.observeForTesting(pixels, aspect: 16.0 / 9, at: time)
+            bars.observe(CaptionBars.measure(pixels, aspect: 16.0 / 9), at: time)
+            XCTAssertEqual(surface.captionInsetsForTesting, CaptionInsets(uniform: bars.inset))
+        }
+        XCTAssertEqual(monitor.trustStateForTesting, .unconfirmed)
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+    }
+
+    func testProbeReadsTheClaimedBandAndTheEdgeInsideIt() throws {
+        let scope = try raster(top: 48, bottom: 48)
+        let area = { (bottom: Double) in DVActiveAreaTimeline.Area(top: bottom, bottom: bottom, left: 0, right: 0) }
+        XCTAssertEqual(CaptionBars.probe(scope, aspect: 16.0 / 9, area: area(Self.rasterBar)),
+                       CaptionHintProbe(pictureAtEdge: true, pictureInBand: false))
+        // A Level 5 a few rows inside the matte stays clear of the 1% margin.
+        XCTAssertEqual(CaptionBars.probe(scope, aspect: 16.0 / 9, area: area(50.0 / 360))?.pictureInBand, false)
+        XCTAssertEqual(CaptionBars.probe(scope, aspect: 16.0 / 9, area: area(0.2))?.pictureInBand, true)
+        XCTAssertEqual(CaptionBars.probe(scope, aspect: 16.0 / 9, area: nil), .empty)
+        XCTAssertEqual(CaptionBars.probe(scope, aspect: 16.0 / 9, area: area(0)), .empty)
+        XCTAssertNil(CaptionBars.probe(scope, aspect: 4.0 / 3, area: area(Self.rasterBar)))
+    }
+}
+
+// MARK: - Fetching the timeline (§4, §6.4)
+
+extension CaptionPlacementTests {
+    private static let servedBody = """
+    {"format":"dv-active-area-v1","generation":"\(String(repeating: "ab", count: 32))",
+     "frame":{"width":3840,"height":2160},"time_base":{"num":1,"den":24000},
+     "runs":[{"start":0,"end":1950000,"step":1001,"area":{"top":0.1204,"bottom":0.1204,"left":0,"right":0}},
+             {"start":1950000,"end":2316000,"step":1001,"area":null}],
+     "malformed":3}
+    """
+
+    func testServedTimelineReadsAndEveryStatusHasItsMeaning() throws {
+        guard case .timeline(let timeline) = try DVActiveAreaFetch.read(status: 200, data: Data(Self.servedBody.utf8)) else {
+            return XCTFail("not a timeline")
+        }
+        XCTAssertEqual(timeline.runs.count, 2)
+        XCTAssertEqual(timeline.runs[0].area?.bottom, 0.1204)
+        XCTAssertNil(timeline.runs[1].area)
+        XCTAssertEqual(timeline.malformed, 3)
+        XCTAssertEqual(timeline.itemSeconds(1950000, baseMs: 1000), 1950000.0 / 24000 - 1, accuracy: 1e-9)
+        XCTAssertEqual(timeline.run(atItemSeconds: 80, baseMs: 1000)?.start, 0)
+        XCTAssertEqual(timeline.run(atItemSeconds: 81.25, baseMs: 0)?.start, 1950000)
+        XCTAssertNil(timeline.run(atItemSeconds: 97, baseMs: 0))
+        XCTAssertEqual(try DVActiveAreaFetch.read(status: 304, data: Data()), .notModified)
+        XCTAssertEqual(try DVActiveAreaFetch.read(status: 202, data: Data(#"{"state":"preparing"}"#.utf8)), .preparing)
+        XCTAssertEqual(try DVActiveAreaFetch.read(status: 404, data: Data(), refusalCode: "no_active_area"),
+                       .absent(code: "no_active_area"))
+        XCTAssertThrowsError(try DVActiveAreaFetch.read(status: 404, data: Data()))
+        XCTAssertThrowsError(try DVActiveAreaFetch.read(status: 500, data: Data()))
+        for broken in [Self.servedBody.replacingOccurrences(of: "dv-active-area-v1", with: "dv-active-area-v2"),
+                       Self.servedBody.replacingOccurrences(of: #""end":1950000"#, with: #""end":0"#),
+                       Self.servedBody.replacingOccurrences(of: #""bottom":0.1204"#, with: #""bottom":0.7"#)] {
+            XCTAssertThrowsError(try DVActiveAreaFetch.read(status: 200, data: Data(broken.utf8)))
+        }
+    }
+
+    func testTimelineRejectsAnUnrepresentableRunDuration() {
+        let timeline = DVActiveAreaTimeline(
+            format: DVActiveAreaTimeline.format, generation: Self.generation,
+            frame: .init(width: 3840, height: 2160), timeBase: .init(num: 1, den: 24000),
+            runs: [.init(start: .min, end: .max, step: 1001, area: nil)],
+            malformed: 0
+        )
+        XCTAssertThrowsError(try timeline.validated()) { error in
+            XCTAssertTrue(error is DVActiveAreaError)
+        }
+    }
+
+    func testBindReadKeepsTheGenerationAndAnythingButACurrentOneMeansNoHint() async throws {
+        guard case .timeline(let timeline) = try DVActiveAreaFetch.read(status: 200, data: Data(Self.servedBody.utf8)) else {
+            return XCTFail("not a timeline")
+        }
+        let cache = DVActiveAreaCache()
+        var answers: [Result<DVActiveAreaFetch, Error>] = [
+            .success(.timeline(timeline)), .success(.notModified), .failure(APIError.http(503)),
+            .success(.preparing), .failure(APIError.http(503)), .success(.absent(code: "refused")),
+        ]
+        var sent: [String?] = []
+        let source = CaptionHintSource(key: "local:7", cache: cache, fetch: { tag in
+            sent.append(tag)
+            return try answers.removeFirst().get()
+        })
+        let tag = DVActiveAreaFetch.entityTag(timeline.generation)
+        var outcomes: [CaptionHintSource.Revalidation] = []
+        for _ in 0..<6 {
+            outcomes.append(await source.revalidate())
+            if outcomes.count == 3 { XCTAssertEqual(source.cached, timeline) }
+            if outcomes.count == 4 { XCTAssertNil(source.cached) }
+        }
+        // An error keeps the cached copy; a 202 drops it and is asked again
+        // later; a typed 404 is kept so the player does not ask again.
+        XCTAssertEqual(outcomes, [.replace(timeline), .keep, .keep, .drop, .drop, .drop])
+        XCTAssertTrue(source.knownAbsent)
+        XCTAssertEqual(sent, [nil, tag, tag, tag, nil, nil])
+    }
+
+    func testPlacementReportWordsMatchPlaybackInfo() {
+        XCTAssertEqual(CaptionPlacementReport(mode: .detector).value, "Detector")
+        XCTAssertNil(CaptionPlacementReport(mode: .detector).note)
+        XCTAssertEqual(CaptionPlacementReport(mode: .confirmed, malformed: 1).value, "Level 5 confirmed")
+        XCTAssertEqual(CaptionPlacementReport(mode: .confirmed, malformed: 1).note, "1 malformed Level 5 picture")
+        let distrusted = CaptionPlacementReport(mode: .distrusted, malformed: 2, distrust: "Reason")
+        XCTAssertEqual(distrusted.value, "Level 5 distrusted")
+        XCTAssertEqual(distrusted.note, "Reason · 2 malformed Level 5 pictures")
+    }
+}
+
+// MARK: - The real bind and fetch path, flicker, offset (review round 1)
+
+/// A scripted active-area route: answers in order, records the entity tag
+/// each request carried, and can hold a request open.
+@MainActor
+private final class ScriptedActiveArea {
+    var answers: [Result<DVActiveAreaFetch, Error>] = []
+    var sent: [String?] = []
+    var held: CheckedContinuation<DVActiveAreaFetch, Error>?
+    var hold = false
+    var distrusts: [CaptionHintDistrust] = []
+
+    /// The held request, once the bind's read has actually sent it.
+    func heldRequest() async -> CheckedContinuation<DVActiveAreaFetch, Error> {
+        while held == nil { await Task.yield() }
+        defer { held = nil }
+        return held!
+    }
+
+    func source(_ key: String, cache: DVActiveAreaCache) -> CaptionHintSource {
+        CaptionHintSource(key: key, cache: cache, fetch: { [self] tag in
+            sent.append(tag)
+            if hold {
+                hold = false
+                return try await withCheckedThrowingContinuation { held = $0 }
+            }
+            return try answers.removeFirst().get()
+        }, distrusted: { [self] in distrusts.append($0) })
+    }
+}
+
+extension CaptionPlacementTests {
+    private func other(_ timeline: DVActiveAreaTimeline, generation: String) -> DVActiveAreaTimeline {
+        DVActiveAreaTimeline(format: timeline.format, generation: generation, frame: timeline.frame,
+                             timeBase: timeline.timeBase, runs: timeline.runs, malformed: timeline.malformed)
+    }
+
+    private func bind(_ monitor: CaptionBarMonitor, _ item: AVPlayerItem?, _ surface: PlayerSurfaceView,
+                      _ hint: CaptionHintSource?) {
+        monitor.bind(item, surface: surface, hint: hint, baseMs: 2000)
+    }
+
+    private func liveMonitor(_ surface: PlayerSurfaceView) -> CaptionBarMonitor {
+        let monitor = CaptionBarMonitor()
+        addTeardownBlock { MainActor.assumeIsolated { monitor.bind(nil, surface: surface) } }
+        return monitor
+    }
+
+    func testFlickeringPictureInTheBandDistrustsAtThreeQuarters() throws {
+        let (surface, label, item) = try hintedSurface()
+        let monitor = boundMonitor(surface, item, timeline: hintTimeline([(2, 5, Self.rasterBar), (5, 12, 0.2)]))
+        let scope = try raster(top: 48, bottom: 48)
+        feed(monitor, scope, from: 0, to: 0.5)
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        // Three frames in four show picture inside the claimed 20% band. A
+        // contiguous "sustained" rule never fires on this; the leaky window does.
+        let matte = try raster(top: 80, bottom: 80)
+        for index in 0...7 {
+            monitor.observeForTesting(index % 4 == 3 ? matte : scope, aspect: 16.0 / 9, at: 3 + Double(index) / 16)
+        }
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        monitor.observeForTesting(scope, aspect: 16.0 / 9, at: 3.5)
+        guard case .distrusted = monitor.trustStateForTesting else { return XCTFail("flicker not distrusted") }
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+
+        // Below three quarters it is not a contradiction.
+        let (calmSurface, _, calmItem) = try hintedSurface()
+        let calm = boundMonitor(calmSurface, calmItem, timeline: hintTimeline([(2, 5, Self.rasterBar), (5, 12, 0.2)]))
+        feed(calm, scope, from: 0, to: 0.5)
+        for index in 0...24 {
+            calm.observeForTesting(index % 2 == 0 ? matte : scope, aspect: 16.0 / 9, at: 3 + Double(index) / 16)
+        }
+        XCTAssertEqual(calm.trustStateForTesting, .confirmed)
+        // A gap only ages the evidence; unknown or unreadable frames add none.
+        var raw: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 640, 360, kCVPixelFormatType_32ARGB, nil, &raw), kCVReturnSuccess)
+        calm.observeForTesting(try XCTUnwrap(raw), aspect: 16.0 / 9, at: 4.625)
+        XCTAssertEqual(calm.trustStateForTesting, .suspended)
+    }
+
+    func testBindAdoptsTheCachedCopyAtOnceKeepsTrustAndRevalidates() async throws {
+        let (surface, label, item) = try hintedSurface()
+        let timeline = hintTimeline([(2, 12, Self.rasterBar)])
+        let cache = DVActiveAreaCache()
+        let script = ScriptedActiveArea()
+        let source = script.source("local:7", cache: cache)
+        let monitor = liveMonitor(surface)
+        script.answers = [.success(.timeline(timeline))]
+        bind(monitor, item, surface, source)
+        XCTAssertNil(monitor.timelineForTesting)
+        await monitor.settleForTesting()
+        XCTAssertEqual(monitor.timelineForTesting, timeline)
+        feed(monitor, try raster(top: 48, bottom: 48), from: 0, to: 0.5)
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+
+        // A seek empties the window and the monitor unbinds; the rebind
+        // adopts the cached copy before any answer, so the hint never drops.
+        bind(monitor, nil, surface, nil)
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+        script.hold = true
+        bind(monitor, item, surface, source)
+        XCTAssertEqual(monitor.timelineForTesting, timeline)
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        XCTAssertEqual(hintAnimations(label).count, 1)
+        // A transport error keeps the cached copy.
+        (await script.heldRequest()).resume(throwing: URLError(.timedOut))
+        await monitor.settleForTesting()
+        XCTAssertEqual(monitor.timelineForTesting, timeline)
+        XCTAssertEqual(hintAnimations(label).count, 1)
+
+        // 304 keeps it; a new generation replaces it and must be confirmed again.
+        bind(monitor, nil, surface, nil)
+        script.answers = [.success(.notModified)]
+        bind(monitor, item, surface, source)
+        await monitor.settleForTesting()
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        bind(monitor, nil, surface, nil)
+        let newer = other(timeline, generation: String(repeating: "cd", count: 32))
+        script.answers = [.success(.timeline(newer))]
+        bind(monitor, item, surface, source)
+        await monitor.settleForTesting()
+        XCTAssertEqual(monitor.timelineForTesting, newer)
+        XCTAssertEqual(monitor.trustStateForTesting, .unconfirmed)
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+        let tag = DVActiveAreaFetch.entityTag(timeline.generation)
+        XCTAssertEqual(script.sent, [nil, tag, tag, tag])
+    }
+
+    func testAStaleOrCancelledReadNeverLandsAndAKeyChangeStartsTrustOver() async throws {
+        let (surface, label, item) = try hintedSurface()
+        let timeline = hintTimeline([(2, 12, Self.rasterBar)])
+        let cache = DVActiveAreaCache()
+        let script = ScriptedActiveArea()
+        let monitor = liveMonitor(surface)
+        // The first file's read is held open, then the item's file changes.
+        script.hold = true
+        bind(monitor, item, surface, script.source("local:7", cache: cache))
+        script.answers = [.success(.timeline(timeline))]
+        bind(monitor, item, surface, script.source("local:8", cache: cache))
+        await monitor.settleForTesting()
+        XCTAssertEqual(monitor.timelineForTesting, timeline)
+        feed(monitor, try raster(top: 48, bottom: 48), from: 0, to: 0.5)
+        XCTAssertEqual(monitor.trustStateForTesting, .confirmed)
+        let stale = other(timeline, generation: String(repeating: "ef", count: 32))
+        (await script.heldRequest()).resume(returning: .timeline(stale))
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertEqual(monitor.timelineForTesting, timeline)
+        XCTAssertEqual(hintAnimations(label).count, 1)
+
+        // Same item, same generation, another file key: trust starts over.
+        cache.store(timeline, for: "shared:x")
+        script.answers = [.success(.notModified)]
+        bind(monitor, item, surface, script.source("shared:x", cache: cache))
+        XCTAssertEqual(monitor.trustStateForTesting, .unconfirmed)
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+        await monitor.settleForTesting()
+
+        // Unbinding cancels an open read; its late answer is dropped.
+        script.hold = true
+        bind(monitor, nil, surface, nil)
+        bind(monitor, item, surface, script.source("local:9", cache: cache))
+        bind(monitor, nil, surface, nil)
+        (await script.heldRequest()).resume(returning: .timeline(timeline))
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertNil(monitor.timelineForTesting)
+    }
+
+    func testDistrustOutlivesTheItemAndAbsenceIsNotAskedAgain() async throws {
+        let (surface, label, item) = try hintedSurface()
+        let timeline = hintTimeline([(2, 5, Self.rasterBar), (5, 12, 0.2)])
+        let cache = DVActiveAreaCache()
+        let script = ScriptedActiveArea()
+        let source = script.source("local:7", cache: cache)
+        let monitor = liveMonitor(surface)
+        script.answers = [.success(.timeline(timeline))]
+        bind(monitor, item, surface, source)
+        await monitor.settleForTesting()
+        let scope = try raster(top: 48, bottom: 48)
+        feed(monitor, scope, from: 0, to: 0.5)
+        feed(monitor, scope, from: 3, to: 3.5)
+        guard case .distrusted(let reason) = monitor.trustStateForTesting else { return XCTFail("not distrusted") }
+        XCTAssertEqual(script.distrusts, [CaptionHintDistrust(key: "local:7", generation: timeline.generation,
+                                                              reason: reason, itemSeconds: 3.5)])
+        // A reopen, quality switch or repair is a new item: still distrusted.
+        let reopened = AVPlayerItem(asset: AVMutableComposition())
+        surface.applyCaptionWindow(.init(revision: 2, baseMs: 2000, offsetMs: 0,
+                                         cues: [CaptionCue(cueId: "hint", startMs: 2000, endMs: 12000, text: "Ahead of the detector")]),
+                                   to: reopened)
+        let relabel = try XCTUnwrap(surface.layer.sublayers?.compactMap { $0 as? AVSynchronizedLayer }.last?.sublayers?.first as? CATextLayer)
+        surface.layoutCaptions(videoRect: surface.bounds)
+        script.answers = [.success(.notModified)]
+        bind(monitor, reopened, surface, source)
+        await monitor.settleForTesting()
+        guard case .distrusted = monitor.trustStateForTesting else { return XCTFail("re-trusted on a new item") }
+        feed(monitor, scope, from: 0, to: 1)
+        XCTAssertTrue(hintAnimations(relabel).isEmpty)
+        XCTAssertTrue(hintAnimations(label).isEmpty)
+        XCTAssertEqual(script.distrusts.count, 1)
+
+        // A typed 404 is kept for the player; a 202 is asked again.
+        script.answers = [.success(.absent(code: "no_active_area"))]
+        bind(monitor, nil, surface, nil)
+        bind(monitor, item, surface, script.source("local:20", cache: cache))
+        await monitor.settleForTesting()
+        bind(monitor, nil, surface, nil)
+        bind(monitor, item, surface, script.source("local:20", cache: cache))
+        await monitor.settleForTesting()
+        script.answers = [.success(.preparing), .success(.preparing)]
+        bind(monitor, nil, surface, nil)
+        bind(monitor, item, surface, script.source("local:21", cache: cache))
+        await monitor.settleForTesting()
+        bind(monitor, nil, surface, nil)
+        bind(monitor, item, surface, script.source("local:21", cache: cache))
+        await monitor.settleForTesting()
+        XCTAssertNil(monitor.timelineForTesting)
+        XCTAssertEqual(script.sent.count, 5)
+        XCTAssertTrue(script.answers.isEmpty)
+    }
+
+    func testASubtitleOffsetDelaysTheCueButNotThePicturesRuns() throws {
+        let surface = PlayerSurfaceView(frame: CGRect(x: 0, y: 0, width: 1280, height: 720))
+        let item = AVPlayerItem(asset: AVMutableComposition())
+        let cue = CaptionCue(cueId: "late", startMs: 2000, endMs: 12000, text: "Offset")
+        surface.applyCaptionWindow(.init(revision: 1, baseMs: 2000, offsetMs: 500, cues: [cue]), to: item)
+        let label = try XCTUnwrap(surface.layer.sublayers?.compactMap { $0 as? AVSynchronizedLayer }.first?.sublayers?.first as? CATextLayer)
+        surface.layoutCaptions(videoRect: surface.bounds)
+        surface.setCaptionHint(hintTimeline([(2, 6, 0.12), (6, 12, 0.05)]))
+        let spans = hintAnimations(label)
+        // The cue shows over item 0.5–10.5; the runs stay at 0–4 and 4–10.
+        XCTAssertEqual(spans.map(\.begin), [0.5, 4 - Self.halfFrame])
+        XCTAssertEqual(spans.map(\.end), [4 - Self.halfFrame, 10])
     }
 }

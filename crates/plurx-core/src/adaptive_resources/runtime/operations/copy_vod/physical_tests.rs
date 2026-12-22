@@ -5,6 +5,8 @@ use crate::adaptive_resources::physical_graph::copy_vod::{
     CopyFixtureFault, CopyStartDisposition, CopyTaskHoldReason, CopyTaskTerminal,
 };
 use crate::adaptive_resources::runtime::copy_vod::{CopyPipeCommand, CopyVodOwner, CopyVodRequest};
+use crate::adaptive_resources::AdmissionRefusal;
+use crate::process::observation::Metric;
 use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
@@ -110,6 +112,59 @@ async fn finish_positive(mut owner: CopyVodOwner, runtime: Arc<NodeResourceRunti
         runtime.accounting().expect("same ledger").used,
         ResourceVector::default()
     );
+}
+/// The live journal record of the sole unsettled unknown-peak copy
+/// obligation: its stored full R. Demotion is ledger-only, so this record
+/// keeps full R and its unknown-peak claim until settlement.
+pub(super) fn durable_copy_r(root: &Path) -> ResourceVector {
+    let journal = rusqlite::Connection::open_with_flags(
+        root.join("resource-custody/obligations.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("read only the committed fixture journal");
+    let mut statement = journal
+        .prepare(
+            "SELECT resources FROM obligations \
+             WHERE phase<>'settled' AND memory_claim='unknown_producer'",
+        )
+        .expect("copy obligation query");
+    let rows = statement
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .expect("copy obligation rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("copy obligation bytes");
+    let [bytes] = rows.as_slice() else {
+        panic!(
+            "expected one unsettled unknown-peak copy record, got {}",
+            rows.len()
+        );
+    };
+    let mut parts = [0u64; 7];
+    assert_eq!(bytes.len(), 56, "stored ResourceVector width");
+    for (part, chunk) in parts.iter_mut().zip(bytes.chunks_exact(8)) {
+        *part = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+    }
+    let [cpu_ns_per_second, peak_memory_bytes, handles, processes, hardware_slots, tuner_slots, scratch_bytes] =
+        parts;
+    ResourceVector {
+        cpu_ns_per_second,
+        peak_memory_bytes,
+        handles,
+        processes,
+        hardware_slots,
+        tuner_slots,
+        scratch_bytes,
+    }
+}
+/// Ledger use after a joined entered copy demotes: everything else the
+/// ledger held, plus the copy's extinct-copy charge (the restart path's
+/// projection of its unchanged durable R).
+pub(super) fn extinct_copy_used(used: ResourceVector, durable: ResourceVector) -> ResourceVector {
+    let charge = crate::resource_custody::extinct_rolling_copy_capacity(durable)
+        .expect("one-root rolling copy R has an extinct-copy charge");
+    used.checked_sub(durable)
+        .and_then(|rest| rest.checked_add(charge))
+        .expect("the copy's durable R is inside ledger use")
 }
 
 #[tokio::test]
@@ -554,12 +609,14 @@ async fn parser_failure_kills_same_epipe_ignoring_root_before_stderr_join() {
             matches!(closure.terminal(), CopyTaskTerminal::Entered(summary) if !summary.completed)
         );
     }
+    // The matched closure retires the process, CPU and unknown peak from
+    // admission; memory, handles and scratch stay charged until settlement.
     assert_eq!(
         runtime
             .accounting()
-            .expect("native closure alone held")
+            .expect("native closure keeps the extinct-copy charge")
             .used,
-        charge
+        extinct_copy_used(charge, durable_copy_r(root.path()))
     );
     drop(preparation); // final settlement requires destruction of SAME selector aliases
     finish_positive(owner, runtime).await;
@@ -611,12 +668,348 @@ async fn actual_entered_sink_can_publish_while_join_holds_only_graph_members() {
     assert_eq!(
         runtime
             .accounting()
-            .expect("P/parser closure is not R refund")
+            .expect("P/parser closure keeps the extinct-copy charge")
             .used,
-        charge
+        extinct_copy_used(charge, durable_copy_r(root.path()))
     );
     drop(preparation); // final settlement requires destruction of SAME selector aliases
     finish_positive(owner, runtime).await;
+}
+
+/// The next copy-shaped unknown-peak producer, admitted on the same ledger.
+fn reserve_next_copy(
+    runtime: &NodeResourceRuntime,
+    durable: ResourceVector,
+    epoch: u64,
+) -> Result<
+    Vec<(
+        crate::adaptive_resources::ResourceReservation,
+        crate::adaptive_resources::CleanupAuthority,
+    )>,
+    AdmissionRefusal,
+> {
+    use crate::adaptive_resources::{FamilyDemand, FamilyRole, FamilyRoleDemand, MemoryClaim};
+    let roles = [FamilyRoleDemand {
+        role: FamilyRole::Video,
+        demand: crate::adaptive_resources::WorkloadDemand {
+            resources: Metric::Known(durable),
+            limit_epoch: epoch,
+            trial: false,
+        },
+        retained: None,
+    }];
+    runtime.ledger.reserve_families_claiming(
+        &[FamilyDemand {
+            identity: runtime.ledger.new_family()?,
+            roles: &roles,
+        }],
+        Some(&[MemoryClaim::UnknownProducerPeak]),
+    )
+}
+
+/// A real copy under the positive publication limits, run to its natural
+/// end and joined: `Entered { completed: true }`, its uncontained root
+/// launched through the filtered path. Returns the R charged before the join.
+async fn completed_copy(
+    root: &Path,
+    withhold_no_fork_filter: bool,
+) -> (
+    Arc<NodeResourceRuntime>,
+    CopyVodOwner,
+    OwnedPreparation,
+    ResourceVector,
+) {
+    let (runtime, request) = positive_publication_request(root).await;
+    let mut owner = bounded(runtime.prepare_copy_vod(request, deadline()))
+        .await
+        .expect("actual positive copy R");
+    let preparation = NodeResourceRuntime::fixture_copy_original_preparation(&owner);
+    preparation.state.lock().await.roles[0]
+        .copy_vod
+        .as_mut()
+        .expect("same copy")
+        .withhold_no_fork_filter = withhold_no_fork_filter;
+    bounded(owner.start(deadline()))
+        .await
+        .expect("real entered copy");
+    {
+        let bundle = preparation.state.lock().await;
+        let copy = bundle.roles[0].copy_vod.as_ref().expect("same copy");
+        assert!(copy.native_plan.is_none(), "an uncontained copy root");
+        assert_eq!(copy.root_process_creation_denied, !withhold_no_fork_filter);
+    }
+    let charge = runtime.accounting().expect("original R").used;
+    let result = bounded(owner.stop_producer(false))
+        .await
+        .expect("same original producer joined");
+    assert!(
+        result.completed && result.segments > 0,
+        "the copy ran to its natural end: {result:?}"
+    );
+    (runtime, owner, preparation, charge)
+}
+
+/// A real copy on the shared negative fixture, entered and then killed and
+/// joined by a client DELETE (`stop_producer(true)`): `Entered { completed:
+/// false }`. Returns the R charged before the join.
+async fn deleted_copy(
+    root: &Path,
+    withhold_no_fork_filter: bool,
+) -> (
+    Arc<NodeResourceRuntime>,
+    CopyVodOwner,
+    OwnedPreparation,
+    ResourceVector,
+) {
+    let (runtime, mut owner, preparation) = original(root).await;
+    preparation.state.lock().await.roles[0]
+        .copy_vod
+        .as_mut()
+        .expect("same copy")
+        .withhold_no_fork_filter = withhold_no_fork_filter;
+    bounded(owner.start(deadline()))
+        .await
+        .expect("real entered copy");
+    {
+        let bundle = preparation.state.lock().await;
+        let copy = bundle.roles[0].copy_vod.as_ref().expect("same copy");
+        assert!(copy.native_plan.is_none(), "an uncontained copy root");
+        assert_eq!(copy.root_process_creation_denied, !withhold_no_fork_filter);
+    }
+    let charge = runtime.accounting().expect("original R").used;
+    let result = bounded(owner.stop_producer(true))
+        .await
+        .expect("same original producer joined");
+    assert!(!result.completed, "the DELETE cut the copy off: {result:?}");
+    (runtime, owner, preparation, charge)
+}
+
+/// The joined role's closure carries the filtered root's group, observed
+/// empty, and no hold: what `joined_copy_extinct` accepts.
+async fn assert_extinct_shape(preparation: &OwnedPreparation, completed: bool) {
+    let bundle = preparation.state.lock().await;
+    let copy = bundle.roles[0].copy_vod.as_ref().expect("same copy");
+    assert!(matches!(
+        copy.terminal,
+        Some(CopyTaskTerminal::Entered(summary)) if summary.completed == completed
+    ));
+    let closure = copy.process_closure.as_ref().expect("original closure");
+    let group = closure.no_fork_group().expect("filtered root group");
+    assert!(crate::process::no_fork_root::process_group_absent(group));
+    assert!(copy.permanent_hold.is_none() && copy.retryable_hold.is_none());
+}
+
+/// The demoted copy spends only its extinct-copy charge, keeps its full-R
+/// journal record, and no longer serializes the next uncontained copy,
+/// which itself serializes the one after it.
+fn assert_next_copy_admitted(runtime: &NodeResourceRuntime, root: &Path, charge: ResourceVector) {
+    use crate::adaptive_resources::{MemoryClaim, TaskClaim};
+    let unknown = (
+        MemoryClaim::UnknownProducerPeak,
+        TaskClaim::UnknownProducerPeak,
+    );
+    let durable = durable_copy_r(root);
+    let extinct = extinct_copy_used(charge, durable);
+    let accounting = runtime.accounting().expect("demoted accounting");
+    assert_eq!(accounting.used, extinct);
+    assert_eq!(accounting.used.processes, charge.processes - 1);
+    assert_eq!(accounting.unknown_peak_producers, 0);
+    assert_eq!(accounting.unknown_task_peak_producers, 0);
+    {
+        let state = runtime.ledger.inner.lock().unwrap();
+        assert!(state.memory_claims_fit(&[unknown]).is_ok());
+        assert!(state.task_claims_fit(&[unknown]).is_ok());
+    }
+    // Room for a second copy-sized R beside the copy's retained bytes.
+    runtime
+        .update_capacity(
+            2,
+            Metric::Known(
+                durable
+                    .checked_add(durable)
+                    .expect("two copy-sized vectors"),
+            ),
+        )
+        .expect("fixture capacity for a second copy");
+    let mut next =
+        reserve_next_copy(runtime, durable, 2).expect("the next uncontained copy is admitted");
+    assert_eq!(
+        runtime.accounting().unwrap().used,
+        extinct.checked_add(durable).unwrap()
+    );
+    assert!(matches!(
+        reserve_next_copy(runtime, durable, 2),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+    drop(next.pop());
+    assert_eq!(runtime.accounting().unwrap().used, extinct);
+    // Ledger-only: the durable record keeps full R and its unknown peak, so
+    // restart derives its charge from its own proof as before.
+    assert_eq!(durable_copy_r(root), durable);
+}
+
+/// F4: on a node without delegated containment a client DELETE kills and
+/// joins the copy within a second, but its unknown peak used to serialize
+/// every next producer until the retired presentation's grace ended and
+/// settlement ran. The killed root ran under kernel-denied process creation,
+/// so it could have no descendants: waited, joined, pipes closed and its
+/// group empty, the role now spends only the extinct-copy charge.
+#[tokio::test]
+async fn a_deleted_copy_stops_serializing_the_next_copy() {
+    let root = crate::test_tempdir().expect("fixture root");
+    let (runtime, mut owner, preparation, charge) = deleted_copy(root.path(), false).await;
+    assert_extinct_shape(&preparation, false).await;
+    // A re-entered join returns the same terminal and changes nothing.
+    let again = bounded(owner.stop_producer(true))
+        .await
+        .expect("same cached terminal");
+    assert!(!again.completed);
+    assert_next_copy_admitted(&runtime, root.path(), charge);
+}
+
+/// The same for a copy that ran to its natural end; its FFmpeg ran its
+/// threads under the filter.
+#[tokio::test]
+async fn a_joined_copy_producer_stops_serializing_the_next_copy() {
+    let root = crate::test_tempdir().expect("fixture root");
+    let (runtime, mut owner, preparation, charge) = completed_copy(root.path(), false).await;
+    assert_extinct_shape(&preparation, true).await;
+    let again = bounded(owner.stop_producer(false))
+        .await
+        .expect("same cached terminal");
+    assert!(again.completed);
+    assert_next_copy_admitted(&runtime, root.path(), charge);
+}
+
+/// A root launched without the no-new-process filter (a kernel without
+/// seccomp errno filters) may have left descendants a root wait cannot see:
+/// a joined copy keeps full R, completed or killed.
+#[tokio::test]
+async fn a_copy_without_the_no_fork_filter_keeps_full_r() {
+    for deleted in [false, true] {
+        let root = crate::test_tempdir().expect("fixture root");
+        let (runtime, _owner, preparation, charge) = if deleted {
+            deleted_copy(root.path(), true).await
+        } else {
+            completed_copy(root.path(), true).await
+        };
+        {
+            let bundle = preparation.state.lock().await;
+            let copy = bundle.roles[0].copy_vod.as_ref().expect("same copy");
+            assert!(matches!(copy.terminal, Some(CopyTaskTerminal::Entered(_))));
+            let closure = copy.process_closure.as_ref().expect("original closure");
+            assert_eq!(closure.no_fork_group(), None);
+            assert!(copy.permanent_hold.is_none() && copy.retryable_hold.is_none());
+        }
+        assert_eq!(
+            runtime.accounting().expect("full R").used,
+            charge,
+            "deleted={deleted}"
+        );
+        assert_eq!(runtime.accounting().unwrap().unknown_peak_producers, 1);
+    }
+}
+
+/// Every condition of the live extinction decision is required on its own.
+#[test]
+fn joined_copy_extinction_requires_every_fact() {
+    use crate::adaptive_resources::physical_graph::copy_vod::CopyTaskSummary;
+    let done = CopyTaskTerminal::Entered(CopyTaskSummary {
+        completed: true,
+        segments: 3,
+    });
+    let killed = CopyTaskTerminal::Entered(CopyTaskSummary {
+        completed: false,
+        segments: 0,
+    });
+    let absent = |_: u32| true;
+    // Completed or killed: a filtered root could have no descendants.
+    assert!(super::joined_copy_extinct(done, Some(7), false, absent));
+    assert!(super::joined_copy_extinct(killed, Some(7), false, absent));
+    // A non-empty (or unobservable) process group.
+    assert!(!super::joined_copy_extinct(killed, Some(7), false, |_| {
+        false
+    }));
+    // No filter, so no group was recorded; the probe is never consulted.
+    assert!(!super::joined_copy_extinct(
+        killed,
+        None,
+        false,
+        |_: u32| -> bool { panic!("no group to probe") }
+    ));
+    assert!(!super::joined_copy_extinct(
+        CopyTaskTerminal::NeverEntered,
+        Some(7),
+        false,
+        absent
+    ));
+    assert!(!super::joined_copy_extinct(killed, Some(7), true, absent));
+}
+
+/// Any cleanup hold, retryable or permanent, keeps the joined copy's full R.
+#[tokio::test]
+async fn a_held_joined_copy_keeps_full_r() {
+    use crate::adaptive_resources::runtime::copy_vod::CopyCleanupHoldReason;
+    let root = crate::test_tempdir().expect("fixture root");
+    let (runtime, mut owner, preparation) = original(root.path()).await;
+    bounded(owner.start(deadline()))
+        .await
+        .expect("real entered copy");
+    let charge = runtime.accounting().expect("original R").used;
+    preparation.state.lock().await.roles[0]
+        .copy_vod
+        .as_mut()
+        .expect("same copy")
+        .retryable_hold = Some(CopyCleanupHoldReason::ValidationRejected);
+    bounded(owner.stop_producer(true))
+        .await
+        .expect("join proceeds under a retryable hold");
+    {
+        let bundle = preparation.state.lock().await;
+        let copy = bundle.roles[0].copy_vod.as_ref().expect("same copy");
+        assert!(matches!(copy.terminal, Some(CopyTaskTerminal::Entered(_))));
+        assert!(copy.process_closure.is_some());
+    }
+    assert_eq!(
+        runtime.accounting().expect("held copy").used,
+        charge,
+        "a held copy keeps full R"
+    );
+    assert_eq!(runtime.accounting().unwrap().unknown_peak_producers, 1);
+}
+
+/// A contradictory closed source fact after the closure is minted is a
+/// permanent hold: no demotion, full R.
+#[tokio::test]
+async fn a_joined_copy_with_a_failed_source_close_keeps_full_r() {
+    use crate::adaptive_resources::runtime::copy_vod::CopyCleanupHoldReason;
+    let root = crate::test_tempdir().expect("fixture root");
+    let (runtime, mut owner, preparation) = original(root.path()).await;
+    bounded(owner.start(deadline()))
+        .await
+        .expect("real entered copy");
+    let charge = runtime.accounting().expect("original R").used;
+    preparation.state.lock().await.roles[0]
+        .copy_vod
+        .as_mut()
+        .expect("same copy")
+        .post_mint_source_collision = true;
+    assert!(bounded(owner.stop_producer(true)).await.is_err());
+    {
+        let bundle = preparation.state.lock().await;
+        let copy = bundle.roles[0].copy_vod.as_ref().expect("same copy");
+        assert!(copy.process_closure.is_some() && copy.terminal.is_none());
+        assert_eq!(
+            copy.permanent_hold,
+            Some(CopyCleanupHoldReason::TerminalIdentityMismatch)
+        );
+    }
+    assert_eq!(
+        runtime.accounting().expect("held copy").used,
+        charge,
+        "a failed source close keeps full R"
+    );
+    assert_eq!(runtime.accounting().unwrap().unknown_peak_producers, 1);
 }
 
 #[test]

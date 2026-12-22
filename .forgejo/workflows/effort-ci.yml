@@ -288,17 +288,17 @@ jobs:
       - name: Require the gate image built from this tree
         run: |
           set -eu
-          want="$(sha256sum Dockerfile.rust-gate | cut -d' ' -f1)"
+          want="$(sha256sum docker/Dockerfile.rust-gate | cut -d' ' -f1)"
           have="$(cat /etc/plurx/rust-gate-input 2>/dev/null || echo none)"
           if [ "$have" != "$want" ]; then
-            echo "::error::The pinned rust-gate image was built from Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
+            echo "::error::The pinned rust-gate image was built from docker/Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
             exit 1
           fi
           rustc --version | grep -F 'rustc 1.97.1 '
           cargo clippy --version
           node --version | grep -Fx 'v22.23.4'
       - name: Size Cargo parallelism from the container's limits
-        run: python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"
+        run: python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV"
       - name: Restore the effort Rust cache
         id: cargo-cache
         uses: ./.github/actions/cargo-cache
@@ -308,6 +308,9 @@ jobs:
         run: |
           make effort-rust-check
           make hiqlite-vendor-clippy
+      - name: Report the build's memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         uses: ./.github/actions/cargo-cache-finalize
