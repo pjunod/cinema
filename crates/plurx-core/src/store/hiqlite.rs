@@ -5600,21 +5600,26 @@ impl HiqliteAuthStore {
     }
 
     async fn analysis_history_sweep_schema_version(&self) -> Result<Option<i64>, StoreError> {
-        let rows = self
-            .client()
-            // authority: committed history-sweep shape fences extension migration and admission.
-            .query_consistent_map::<RemoteShapeRow, _>(
-                "analysis_history_sweep_schema_version",
-                super::analysis_history_sweep::SHAPE_SQL,
-                params!(),
-            )
-            .await?;
-        let shape = rows
-            .into_iter()
-            .map(|r| (r.name, r.sql))
-            .collect::<Vec<_>>();
-        let version = super::analysis_history_sweep::version(&shape)?;
-        if let Some(version) = version {
+        // A concurrent upgrade can commit between the catalogue and the
+        // marker read; such a read sees an older shape with a newer marker,
+        // and reads both again once.
+        for _ in 0..2 {
+            let rows = self
+                .client()
+                // authority: committed history-sweep shape fences extension migration and admission.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "analysis_history_sweep_schema_version",
+                    super::analysis_history_sweep::SHAPE_SQL,
+                    params!(),
+                )
+                .await?;
+            let shape = rows
+                .into_iter()
+                .map(|r| (r.name, r.sql))
+                .collect::<Vec<_>>();
+            let Some(version) = super::analysis_history_sweep::version(&shape)? else {
+                return Ok(None);
+            };
             let rows = self
                 .client()
                 // authority: admission must observe the committed marker and cursor paired with the shape.
@@ -5624,13 +5629,15 @@ impl HiqliteAuthStore {
                     params!(),
                 )
                 .await?;
-            if !matches!(rows.as_slice(), [row] if row.count == version) {
-                return Err(StoreError::Migration(
-                    "terminal history sweep marker or cursor missing".into(),
-                ));
+            match rows.as_slice() {
+                [row] if row.count == version => return Ok(Some(version)),
+                [row] if row.count > version => continue,
+                _ => break,
             }
         }
-        Ok(version)
+        Err(StoreError::Migration(
+            "terminal history sweep marker or cursor missing".into(),
+        ))
     }
 
     /// Terminal analysis history swept behind a replicated cursor. It
