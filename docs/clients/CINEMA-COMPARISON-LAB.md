@@ -3,9 +3,11 @@
 **Status:** open
 
 `E-7E65CF2210` owns the offline comparison and this device matrix. The
-Cinema Playback Info redesign (`E-2A5AF04859`, `E-D2DB493A02`) owns the
-viewer-facing summary, diagnostic fields and consent flow. Linux presentation
-instrumentation is tracked by `E-894C3D034C`.
+Cinema Playback Info redesign (designed in `E-2A5AF04859` and `E-D2DB493A02`,
+built in `E-F6110C5275`) owns the viewer-facing readings. Its checks on real
+devices are tracked by `E-76AF3CAC62`. Linux presentation instrumentation came
+from `E-894C3D034C`. What each surface shows today, and what is still missing,
+is under [What the clients show](#what-the-clients-show-21-december-2026).
 
 ## Compare the same frame locally
 
@@ -73,8 +75,22 @@ sharing it. The local lab export covers offline parity only.
 See the [Playback Info hierarchy](PLAYBACK-INFO-REDESIGN.md), the
 [DV provenance plan](PLAYBACK-INFO-DV-PROVENANCE-PLAN.md) and the
 [web frame-drop recorder](FRAME-DROP-RECORDER.md). Keep unsupported or stale
-measurements explicit in diagnostic availability. Rendering the diagnostic
-surface and verifying a native share action remain Playback Info work.
+measurements explicit in diagnostic availability.
+
+### What the clients show, 21 December 2026
+
+Read from the source on `main` at `91ad50e3c`. This is what the code does, not
+a device result.
+
+| Asked for | On `main` | Still missing |
+| --- | --- | --- |
+| One status sentence, and a correction | The Linux setup guide gives a correction for each failed check. | No client turns its playback readings into a finding such as “Frames keep dropping during playback.” The agreed Playback Info design does not include one. |
+| Sustained drops | Dropped and total frames on web and Android. Separate decoder and output drops on Linux. The web recorder keeps a window around each increase. | Apple shows no count in Playback Info, although its diagnostic report already records the one in AVPlayer's access log. The totals are cumulative and no client judges whether drops are sustained. |
+| Queues | Device buffer, server-ready media and transfer rate are separate readings. | — |
+| Renderer and signal | Linux reports the renderer, decoder and output target. | The other clients do not report a renderer. No client measures the transmitted signal. |
+| Metadata actually used | Dolby Vision metadata lists what is in the file, what Cinema applied and what is left for the display. | What the display does with the remainder is not observable from a client. |
+| Passthrough versus PCM, speakers | The device's output route, only where the platform reports it. Linux adds the output audio format. | No client knows which speakers are driven. |
+| Redacted export with consent | “Report a problem” on Android and Apple previews the most recent captured events (Apple lists their field names), leaves the title out unless it is switched on, and sends nothing by itself. The Linux setup guide previews its text and saves only to a file the viewer picks. | Copy report and Share report in Playback Info act only on a press, but their text includes the title. They are not redacted exports. |
 
 ## Device results matrix
 
@@ -88,15 +104,26 @@ its own instrument or downstream witness and must identify what it observed.
 
 | Device and path | Builds and output chain | Synthetic | Captured output | Visible playback | Independently observed |
 | --- | --- | --- | --- | --- | --- |
-| Host CPU arithmetic replay | Cinema shader CPU port and independent CCM 001 reference, executable digests in the receipt. Renderer driver and display do not participate. | Seeded controls plus malformed-capture and truncated-output regressions. | Three archived 4K frames matched the CPU reference across 37,324,800 component samples. | Open for a player path. | Open for a device path. |
+| Host CPU arithmetic replay | Cinema shader CPU port and independent CCM 001 reference, executable digests in the receipt. Renderer driver and display do not participate. | Seeded controls plus malformed-capture and truncated-output regressions. The enhancement-only pattern and its neutral pair matched the frozen reference in both texture layouts, and disabling the residual gave the neutral picture (`EV-90cb61205c`). | Five archived 4K frames matched the CPU reference across 62,208,000 component samples (`EV-5632c04255`, `EV-2c957a3f1d`). | Open for a player path. | Open for a device path. |
 | Apple M5 Max headless Vulkan control | Cinema `c43d4bdc6`, libplacebo 7.387.0, MoltenVK 1.4.2, Vulkan 1.4.357. | Open for this recorded benchmark. | Twelve captured-source frames matched the CPU reference code for code. | Open. | Open for physical output. |
 | Radeon GFX1103_R1 headless Vulkan control | Cinema `c43d4bdc6`, libplacebo ABI 387, RADV. Exact Mesa version unrecorded in the benchmark report. | Open for this recorded benchmark. | Six captured-source frames matched the CPU reference code for code. | Open. | Open for physical output. |
 | ROG candidate mpv on virtual output | ROG draft 88 at `bc5addca`, software Wayland/Vulkan at a 616-nit virtual target. | Open for this path. | Two source-bound native RGBA16 captures passed the promotion-helper comparison (`EV-3767a1ea1b`). | Open for physical output. | Open for physical output. |
 | ROG candidate mpv with internal HDR panel | ROG draft 88 at `bc5addca`, physical Wayland at the 616-nit target. Installed delivery package, display firmware and exact driver version remain to be verified. | Open for this device. | The player logged 169 native CCM001 and Wayland presentation events. A composed-pixel capture on this physical path is open. | Owner visual check passed for that candidate on the internal panel (`E-9D8E2CE6D2` AC-6). | Physical signal measurement is open. |
-| ROG external display and AVR | Exact player, renderer, driver, display and receiver versions to capture during attended qualification. | Open. | Open for the external chain. | Open for FEL picture, receiver lock and audible continuity. | Open for actual HDR signal, HDMI carriers and driven speakers. |
+| ROG packaged player on a virtual output, 15 December | mpv 0.42.0 `5.10+apt1`, libplacebo ABI 387 `4+ccm001`, Mesa lavapipe, Weston 16 at a 616-nit virtual target. Run on a lab host, not the ROG. | Four pictures of each enhancement-only control matched the CPU reference code for code (`EV-46e65d1dd1`). | Two archived 4K frames matched code for code. Mapped output stayed within the accepted colour difference, at most 0.0315 ΔE ITP (`EV-46e65d1dd1`). | Does not apply to a virtual output. | Does not apply to a virtual output. |
+| ROG installed player to a Hisense U7 over HDMI 1, picture, 17 December | The same mpv and libplacebo packages, started directly, on an NVIDIA RTX 4080 Laptop GPU. 3840×2160 at 120 Hz. Driver and TV firmware unrecorded. | Four pictures of each enhancement-only control matched the CPU reference code for code on this GPU, using a capture build of the same renderer (`EV-bd91c83bf4`). | Open for a film on this path. | The owner picked the enhancement-only clip from the neutral one before the order was revealed (`EV-bd91c83bf4`). | The TV's input service reported HDR10, Rec.2020, RGB, 10-bit, 3840×2160p at 120 Hz while each control played (`EV-c3359e4e44`). It did not report mastering values, and the light from the panel was not measured. |
+| ROG installed Cinema launcher, 17 December | `plurx-player` 0.5.15-1 and its default wrapper, the same mpv and libplacebo packages and GPU. HDMI was connected but disabled. | The launcher loaded the packaged renderer and logged 32 enhancement-layer compositions of the control (`EV-ee6ca8894e`). | Open. | Open from the launcher. | Open from the launcher. |
+| ROG to the same Hisense, HDMI audio, 18 and 19 December | mpv 0.42.0 through PipeWire. On 19 December, the merged audio change (ROG #119) against stock mpv, one microphone trial for each build and format. | Steady tones in Dolby Digital Plus and TrueHD. | The sender ran without an underrun in all eight trials on 19 December. | On 18 December the owner heard Dolby Digital Plus cut out on the first seek, a slight TrueHD click, and clean DTS-HD MA. Stereo was heard. The 5.1 and 7.1 clips reached two channels. | On 19 December a microphone found no tone dropout after a resume or a seek on either build. It was saturated, so clicks are not excluded. |
+| ROG through an AVR | Exact player, renderer, driver, display and receiver versions to capture during attended qualification (`E-67ED07B333`, `E-AA7E9A5CE9`). | Open. | Open. | Open for receiver lock, channel order and audible continuity. | Open for the HDMI carriers and the driven speakers. |
 
 The GPU control rows come from `E-A231541839` and cover the headless
-composition stage. The ROG internal row comes from `E-9D8E2CE6D2` AC-6.
+composition stage. The ROG internal row comes from `E-9D8E2CE6D2` AC-6. The
+December picture rows come from `E-6741B569E7` and the audio row from
+`E-9249DEAB50`. The controls carry no per-picture brightness metadata, so they
+show that the enhancement layer was composed, not that the picture was mapped
+correctly for the TV.
+
+Still open are a film on the HDMI picture path, the picture from the Cinema
+launcher over HDMI, discrete surround channels, and everything through an AVR.
 For a new attended run, use a known enhancement-only pattern and bind its
 visible result, same-frame comparison, applied metadata and independently
 observed signal to the same build and display chain.
