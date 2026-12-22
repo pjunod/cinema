@@ -921,9 +921,8 @@ The page runs top to bottom: header, **status strip**, an **alert slot** (empty
 when nothing needs action), **Nodes**, **Cluster settings**, **Replicated
 database**, **Cluster features**, **Maintenance**, **Backup** and the **Cluster
 log**, each the full width of the page. Nothing on it is tabbed or remembered in
-the browser. Press a row's name to open it; one with something to report (a
-restart blocker or warning, a storage fault) opens by itself, and closing it
-holds until that changes. Its one-line state still says so.
+the browser. Press a row's name to open it; one with a restart blocker, warning
+or storage fault opens by itself, and closing it holds until that changes.
 
 The header reads `<n> nodes · sampled <age>`; the age is the oldest direct
 sample and moves in place without a fetch. **Refresh** re-reads the roster and
@@ -1046,10 +1045,9 @@ never refused for runtime state. Unsaved changes survive repaints and **Refresh*
 The store, apart from the machines carrying it: its health, then leader and
 term, behind-by, last converged, database size, voters and reading age (updated
 in place). **Raft and storage details** holds backend, quorum commit, this node's
-applied index, WAL, snapshots, read capacity and protocol range. Its one-line
-reading covers the WAL and snapshots, and the row opens by itself on a WAL or
-snapshot fault, though not for log entries still being flushed. Snapshot errors counted since
-the process started are named on the line without opening it.
+applied index, WAL, snapshots, read capacity and protocol range. It opens by
+itself on a WAL or snapshot fault, not for log entries still being flushed.
+Snapshot errors since the process started are named on its line.
 
 #### Maintenance, Backup and the log
 
@@ -1062,9 +1060,9 @@ force-election dialog: a bounded campaign request, never a quorum override. **Di
 **Backup** holds the destination, daily time (UTC) and retention, with its own
 **Save**, a one-line state and its checks. With no destination it is one line,
 `Not scheduled`, with **Set up**. The **Cluster log** has a text filter over the
-lines on screen, a severity choice, auto-refresh, Refresh, three heights and a
-drag handle, and **Full window** (Escape closes it). A roster snapshot still
-exports the lines the filter hides.
+lines on screen, a severity choice, auto-refresh, Refresh, three heights, a
+drag handle and **Full window** (Escape closes it). A roster snapshot keeps
+filtered lines.
 
 #### Not clustered and disabled
 
