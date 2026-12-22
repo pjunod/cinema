@@ -92,17 +92,21 @@ function toggleClusterLogFull(){
   const full=!card.classList.contains("full"), box=document.getElementById("cllogbox");
   const change=()=>card.classList.toggle("full",full);
   if(box) clusterLogResize(box,change); else change();
-  if(full) document.addEventListener("keydown",clusterLogKey,true);
-  else document.removeEventListener("keydown",clusterLogKey,true);
+  clusterLogKeys(full);
   button.textContent=full?"Close":"Full window";
   button.setAttribute("aria-pressed",String(full));
   button.focus();
 }
+// cluster-log-key-adapter:begin
 // While the log covers the page, the page behind it takes no keys: Escape
 // closes wherever focus is, and Tab stays inside the card.
+function clusterLogKeys(on){
+  if(on) document.addEventListener("keydown",clusterLogKey,true);
+  else document.removeEventListener("keydown",clusterLogKey,true);
+}
 function clusterLogKey(event){
   const card=document.getElementById("cluster-log");
-  if(!card||!card.classList.contains("full")){ document.removeEventListener("keydown",clusterLogKey,true); return; }
+  if(!card||!card.classList.contains("full")){ clusterLogKeys(false); return; }
   if(event.key==="Escape"){
     event.preventDefault(); event.stopImmediatePropagation();
     toggleClusterLogFull();
@@ -112,6 +116,7 @@ function clusterLogKey(event){
     if(stops.length&&(at===-1||at===edge)){ event.preventDefault(); stops[event.shiftKey?stops.length-1:0].focus(); }
   }
 }
+// cluster-log-key-adapter:end
 function clusterPanel(d){
   // Belt and braces: viewSettings already turns a non-admin away at the door,
   // and the endpoints behind this are admin-only on their own account.

@@ -5047,7 +5047,7 @@ test("the full-window log closes on Escape from anywhere and keeps following the
   const nodes = { "cluster-log": card, cllogbox: box, cllogfull: button };
   const document = { activeElement: null, getElementById: (id) => nodes[id] || null,
     addEventListener: (type, listener) => listeners.add(listener), removeEventListener: (type, listener) => listeners.delete(listener) };
-  const page = new Function("document", `${["clusterLogResize", "toggleClusterLogFull", "clusterLogKey"].map(shippedSource).join("\n")}
+  const page = new Function("document", `${["clusterLogResize", "toggleClusterLogFull", "clusterLogKeys", "clusterLogKey"].map(shippedSource).join("\n")}
     return {toggleClusterLogFull};`)(document);
   page.toggleClusterLogFull();
   assert.ok(classes.has("full"));
