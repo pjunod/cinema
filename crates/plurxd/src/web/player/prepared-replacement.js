@@ -353,8 +353,18 @@ function handlePreparedReplacementAction(p,action,exchange){
     fallBackDirectedChange(p,p.directedChange,"failed");
     return null;
   }
+  // A refusal can start a reopen, which owns a new intent and its own chip.
+  const offerIntent=p.controlIntentGeneration||0;
   const shared=preparedSharedSuccessor(p,action);
-  if(shared===false) return null;
+  if(shared===false){
+    // Refused before a preparation state exists, so no later failure path can
+    // settle the enhancement stage this offer was meant to finish.
+    const enhancement=typeof playbackEnhancementFromWire==="function"?playbackEnhancementFromWire(action.enhancement):null;
+    if(enhancement&&preparedEnhancementPending(enhancement))
+      declinePreparedEnhancement(p,{enhancementStatus:{stage:"preparing"},
+        enhancementIntent:offerIntent},"offer_unbound");
+    return null;
+  }
   const state=beginPreparedReplacement(p,action,shared);
   if(state&&exchange) notePreparedDeadline(p,state,action,exchange);
   return state;
