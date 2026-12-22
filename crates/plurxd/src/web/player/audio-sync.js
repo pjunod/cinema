@@ -191,9 +191,16 @@ async function attachPlaybackSubtitle(v,me,index,loadedVtt=null,parsed=null){
     }
     return;
   }
+  // These cues are ours, though the stream may carry the same track. Tell
+  // hls.js to show none of its renditions.
+  if(me.hls) me.hls.subtitleTrack=-1;
   if(!off&&!delayMs&&rate===1&&loadedVtt==null){
     const tr=document.createElement("track");
-    tr.kind="subtitles"; tr.dataset.idx=index; tr.label=subLabelFor(s,index); tr.srclang=(s&&s.language)||"und";
+    tr.kind="subtitles"; tr.dataset.idx=index; tr.srclang=(s&&s.language)||"und";
+    // hls.js adopts a labelled track whose name and language match one of its
+    // renditions: it empties ours, or adds each line to it a second time. It
+    // passes over a track without a label.
+    if(!me.hls) tr.label=subLabelFor(s,index);
     tr.src=subUrl(index);
     v.appendChild(tr);
     // Setting mode triggers the fetch; do it after the element registers.

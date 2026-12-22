@@ -615,7 +615,7 @@ for (const playlist of ["index", "master"]) test(`prepared ${playlist} uses stab
   h.expose();
   await flush();
   assert.equal(h.successor.appended.src, `/api/v1/files/${p.fileId}/subs/stored.vtt?track_id=${saved.downloaded_subtitle_id}`);
-  assert.equal(p.hls.subtitleTrack, undefined);
+  assert.equal(p.hls.subtitleTrack, -1, "the successor shows none of its own renditions");
   h.rollback();
   assert.equal(p.mediaAttachment.nativeSubtitles, catalog);
   assert.equal(p.hls.subtitleTrack, 0);
