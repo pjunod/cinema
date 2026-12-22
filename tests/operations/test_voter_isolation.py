@@ -230,7 +230,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # stays on the two-carrier compile pool.
     HEAVY_CLASS_ROUTE = "[ci-fleet-plurx-heavy-v1]"
     HEAVY_CLASS_JOBS = frozenset({"check", "rust_compile", "cluster_daemon", "probe", "rust_units_baseline",
-                                  "web_layout", "worker_control_proof"})
+                                  "worker_control_proof"})
     COMPILE_ROUTE = "[ci-nonvoter-compile-amd64]"
     COMPILE_JOBS = frozenset({"rust_units_archive"})
     # Jobs that size Cargo from their verified container instead of pinning

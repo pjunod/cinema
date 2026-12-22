@@ -553,9 +553,9 @@ COVERAGE_WORKFLOW_BASES = {
     ),
     # Only scheduling changes: container jobs move to the CI Fleet label classes
     # (ci-fleet-plurx-light-v1, ci-fleet-plurx-heavy-v1). The check job's
-    # partitions all select the heavy class; vod_web stays. Preflight and every compile and
+    # partitions all select the heavy class; web_layout and vod_web stay. Preflight and every compile and
     # test step, image and bound are the previous workflow's.
-    'ef676eb361521031c7dca11921b3530d9330b247bab450586eb7b4187cc31ec5': (
+    'e1158001d3591ef9c31a7a35e75d60de223facd60bd57a14b9bd74b6472b1195': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }

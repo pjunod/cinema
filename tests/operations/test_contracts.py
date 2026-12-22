@@ -5482,15 +5482,18 @@ assert.equal(context.ACT_TIMER, null);
                 ):
                     expected = apple
                 elif path == ".forgejo/workflows/ci.yml" and name in {
-                    "check", "cluster_daemon", "web_layout"
+                    "check", "cluster_daemon"
                 }:
                     # Container-bounded heavy jobs run in a one-job CI Fleet VM
                     # of the heavy label class. The daemon suite's pinned image
                     # retains shipped FFmpeg 8.
                     expected = heavy
-                elif path == ".forgejo/workflows/ci.yml" and name == "vod_web":
-                    # Its Cargo cache demands 45 GB free, more than the heavy
-                    # class's 40 GiB guest disk, so it stays on the heavy pool.
+                elif path == ".forgejo/workflows/ci.yml" and name in {
+                    "web_layout", "vod_web"
+                }:
+                    # web_layout installs xvfb at run time from a mirror a class
+                    # guest cannot reach; vod_web's Cargo cache demands 45 GB
+                    # free, more than the class's 40 GiB guest disk.
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif path == ".forgejo/workflows/ci.yml" and name == "rust_coverage":
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
