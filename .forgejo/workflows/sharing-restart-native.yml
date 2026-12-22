@@ -12,8 +12,11 @@ jobs:
     runs-on: [ci-fleet-plurx-sharing-restart-v1]
     # A cold debug build of the daemon dominates; its time here is unmeasured.
     timeout-minutes: 90
+    # CI Fleet pins every repository file this job runs. It avoids the shared
+    # Cargo cache action and Makefile, whose frequent edits would void that pin.
     env:
-      CARGO_BUILD_JOBS: "1"
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh
@@ -45,18 +48,16 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-      - name: Put the host-mode Cargo cache on scratch
+      - name: Prove the guest can run and build the test
         shell: bash
         run: |
           set -euo pipefail
-          test "$(stat -c %d "$HOME")" = "$(stat -c %d /var/lib/ci-scratch)"
-          mkdir -p "$HOME/ci-tool-cache"
-          printf 'RUNNER_TOOL_CACHE=%s\nRUNNER_NAME=ci-fleet-sharing-restart-host\n' "$HOME/ci-tool-cache" >> "$GITHUB_ENV"
-      - id: cargo-cache
-        uses: ./.github/actions/cargo-cache
-        with:
-          lane: sharing-restart
+          command -v cc ip unshare
+          printf 'int main(void) { return 0; }\n' | cc -x c -o "$HOME/cc-probe" -
+          # The launcher makes the same private network the test will use.
+          scripts/sharing-restart-native "$HOME/cc-probe"
+          rm -- "$HOME/cc-probe"
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - name: Unpack the pinned FFmpeg the daemon needs to start
         shell: bash
         env:
@@ -69,7 +70,7 @@ jobs:
             https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-1/jellyfin-ffmpeg_8.1.3-1_portable_linux64-gpl.tar.xz
           printf '%s  %s\n' "$FFMPEG_SHA256" "$tools/ffmpeg.tar.xz" | sha256sum -c -
           tar -xJf "$tools/ffmpeg.tar.xz" -C "$tools" ffmpeg ffprobe
-          "$tools/ffmpeg" -version | head -n 1
+          "$tools/ffmpeg" -hide_banner -version > /dev/null
           printf 'PLURX_FFMPEG=%s\nPLURX_FFPROBE=%s\n' "$tools/ffmpeg" "$tools/ffprobe" >> "$GITHUB_ENV"
       - name: Prove pairing and rotation survive separate daemon restarts
         shell: bash
@@ -86,10 +87,3 @@ jobs:
             --test sharing_daemon_restart \
             sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart \
             -- --exact --ignored --test-threads=1
-      - name: Enforce persistent Cargo bounds
-        if: always() && steps.cargo-cache.outputs.local == 'true'
-        uses: ./.github/actions/cargo-cache-finalize
-        with:
-          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
-          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
-          last-used: ${{ steps.cargo-cache.outputs.last-used }}

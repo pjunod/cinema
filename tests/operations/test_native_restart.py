@@ -81,6 +81,11 @@ class NativeRestartCase(unittest.TestCase):
         self.assertNotIn("continue-on-error", workflow)
         self.assertIn("scripts/require-test-count cargo test", workflow)
         self.assertIn("PLURX_EXPECT_TEST_COUNT=1", workflow)
+        # The fleet policy pins exactly these files, so the job may use no others.
+        self.assertNotRegex(workflow, r"uses: \./|\bmake\b")
+        self.assertEqual(set(re.findall(r"scripts/[\w-]+", workflow)),
+                         {"scripts/require-test-count", "scripts/sharing-restart-native"})
+        self.assertLess(workflow.index("Prove the guest can run"), workflow.index("cargo test"))
         self.assertIn('_RUNNER="$PWD/scripts/sharing-restart-native"', workflow)
         self.assertTrue(os.access(ROOT / "scripts/sharing-restart-native", os.X_OK))
         name = re.search(r"sharing_separate_daemons\w+", workflow)[0]
