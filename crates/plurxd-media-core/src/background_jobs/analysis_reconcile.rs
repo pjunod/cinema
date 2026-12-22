@@ -74,106 +74,14 @@ pub fn live_engines_snapshot() -> Option<std::sync::Arc<LiveAnalysisEngines>> {
     (at.elapsed() <= LIVE_ENGINES_TTL && !live.engines.is_empty()).then(|| live.clone())
 }
 
-/// The engines some worker reported lately, as one process observed them.
-/// One missed report is not evidence that an engine is gone.
-#[derive(Debug, Default)]
-struct RecentEngines {
-    observing_since_ms: Option<i64>,
-    seen_at_ms: BTreeMap<String, i64>,
-}
-
-impl RecentEngines {
-    /// Add an inventory. A gap longer than `window_ms` starts the watch over.
-    fn observe(&mut self, reported: Vec<String>, now_ms: i64, window_ms: i64) {
-        let last = self.seen_at_ms.values().copied().max();
-        if last.is_none_or(|last| now_ms.saturating_sub(last) > window_ms) {
-            self.observing_since_ms = Some(now_ms);
-        }
-        for engine in reported {
-            self.seen_at_ms.insert(engine, now_ms);
-        }
-        self.seen_at_ms
-            .retain(|_, seen| now_ms.saturating_sub(*seen) <= window_ms);
-    }
-
-    /// Every engine seen within `window_ms`, or `None` until this process has
-    /// watched for that long without a gap.
-    fn current(&self, now_ms: i64, window_ms: i64) -> Option<Vec<String>> {
-        let seen: Vec<_> = self
-            .seen_at_ms
-            .iter()
-            .filter(|(_, seen)| now_ms.saturating_sub(**seen) <= window_ms)
-            .map(|(engine, _)| engine.clone())
-            .collect();
-        let watched = self
-            .observing_since_ms
-            .is_some_and(|since| now_ms.saturating_sub(since) >= window_ms);
-        (watched && !seen.is_empty()).then_some(seen)
-    }
-}
-
-#[cfg(test)]
-mod recent_engine_tests {
-    use super::RecentEngines;
-
-    #[test]
-    fn an_engine_is_gone_only_after_the_whole_window_without_a_report() {
-        let mut recent = RecentEngines::default();
-        let mut report = |engines: &[&str], now| {
-            let engines = engines.iter().map(|engine| (*engine).to_owned());
-            recent.observe(engines.collect(), now, 100);
-            recent.current(now, 100).map(|seen| seen.join(" "))
-        };
-        assert_eq!(report(&["old", "new"], 0), None, "just started");
-        assert_eq!(report(&["new"], 60), None);
-        assert_eq!(
-            report(&["new"], 100).as_deref(),
-            Some("new old"),
-            "a restart"
-        );
-        assert_eq!(report(&["new"], 101).as_deref(), Some("new"), "gone");
-        assert_eq!(
-            report(&["new"], 500),
-            None,
-            "nothing was watched in between"
-        );
-    }
-}
-
 fn publish_live_engines(engines: &BTreeMap<String, String>) {
     let live = std::sync::Arc::new(LiveAnalysisEngines {
         engines: engines.clone(),
         members: None,
     });
-    let digests = live.digests();
     if let Ok(mut guard) = LIVE_ENGINES.write() {
         *guard = Some((std::time::Instant::now(), live));
     }
-    if !digests.is_empty() {
-        recent_engines().observe(digests, crate::clock::clock_ms(), ENGINE_GONE_MS);
-    }
-}
-
-/// Fed by every inventory read, the periodic store-metrics refresh included,
-/// so a worker busy with long jobs still sees which engines come and go.
-static RECENT_ENGINES: std::sync::Mutex<RecentEngines> = std::sync::Mutex::new(RecentEngines {
-    observing_since_ms: None,
-    seen_at_ms: BTreeMap::new(),
-});
-const ENGINE_GONE_MS: i64 = plurx_core::store::background_jobs_subtitle::SUPERSEDED_ENGINE_GRACE_MS;
-
-fn recent_engines() -> std::sync::MutexGuard<'static, RecentEngines> {
-    RECENT_ENGINES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Every engine reported within the grace period, or empty while this process
-/// has not watched for that long.
-pub fn recent_engine_digests() -> Vec<String> {
-    recent_engines()
-        .current(crate::clock::clock_ms(), ENGINE_GONE_MS)
-        .unwrap_or_default()
 }
 
 /// Every live worker's fragment-index engine digest by node: this node's,
