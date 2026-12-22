@@ -92,6 +92,52 @@ impl crate::fragment_admission::ReadCapacity for TranscodeManager {
     }
 }
 
+#[async_trait::async_trait]
+impl crate::dv_disk::DvDiskCapacity for TranscodeManager {
+    async fn try_admit_probe(&self) -> Option<plurxd_cluster::serving_fence::RestartAdmission> {
+        if self.admissions.background_paused() {
+            return None;
+        }
+        self.serving_authority.try_restart_admission().await
+    }
+
+    async fn try_admit_threads(&self, threads: usize) -> Option<crate::admission::TranscodePermit> {
+        let hardware_max = self.max_hw_sessions().await;
+        let software_budget = self.software_budget().await;
+        if self.background_yield_reason().is_some() {
+            return None;
+        }
+        self.admissions.try_admit_bundle(
+            hardware_max,
+            software_budget,
+            &TranscodeResourceEstimate {
+                hardware_slot: false,
+                cpu_threads: threads.min(software_budget).max(1),
+                decoder_threads: None,
+            },
+            Priority::Background,
+        )
+    }
+
+    async fn demand(&self) -> crate::dv_disk::ToolDemand {
+        use crate::dv_disk::ToolDemand;
+        // Both wait for every restart admission, so parking would hold them up.
+        if self.admissions.background_paused() {
+            return ToolDemand::End("upgrade_preparing");
+        }
+        if self
+            .serving_authority
+            .current_planned_outage()
+            .await
+            .is_some()
+        {
+            return ToolDemand::End("planned_outage");
+        }
+        self.background_yield_reason()
+            .map_or(ToolDemand::None, ToolDemand::Park)
+    }
+}
+
 impl crate::background_jobs::BackgroundAdmission for TranscodeManager {
     type Permit = PretranscodeAdmission;
     type Fence = PretranscodeFence;
@@ -257,6 +303,8 @@ impl TranscodeManager {
             hooks: crate::seam_hooks::HookSlot::new(&NoopTranscodeManagerHooks),
             decode_facts: Arc::new(crate::decode_facts::DecodeFactCache::new()),
             decode_probe_identity: None,
+            #[cfg(unix)]
+            proven_packets: Default::default(),
             candidate_production_proofs: Arc::new(
                 crate::vodencode::CandidateProductionProofs::default(),
             ),
