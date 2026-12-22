@@ -12,7 +12,7 @@ use crate::store::fragment_index_cluster::{
     ANALYSIS_CANONICAL_CTE, ANALYSIS_HISTORY_COLS, ANALYSIS_HISTORY_PAGE_COLS,
 };
 use crate::store::fragment_index_cluster::{
-    SUBTITLE_BACKFILL_CANDIDATES, SUBTITLE_BACKFILL_DIAGNOSTICS, SUBTITLE_BACKFILL_QUEUED,
+    SUBTITLE_BACKFILL_CANDIDATES, SUBTITLE_BACKFILL_DIAGNOSTICS,
     SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS, SUBTITLE_SOURCE_READY_UNCOVERED,
 };
 use crate::store::{
@@ -341,10 +341,18 @@ impl ClusterFragmentIndexStore for SqliteStore {
         .await
     }
 
-    async fn subtitle_backfill_queued(&self) -> Result<i64, StoreError> {
+    async fn subtitle_backfill_queued(
+        &self,
+        live_engines: Option<&super::super::LiveAnalysisEngines>,
+    ) -> Result<i64, StoreError> {
+        let live = super::super::live_engines_param(live_engines);
         self.with_read(move |conn| {
-            conn.query_row(SUBTITLE_BACKFILL_QUEUED, [], |row| row.get(0))
-                .map_err(Into::into)
+            conn.query_row(
+                &super::super::fragment_index_cluster::subtitle_backfill_queued_sql(),
+                params![live],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
         })
         .await
     }
@@ -1477,6 +1485,29 @@ impl ClusterFragmentIndexStore for SqliteStore {
             }
             transaction.commit()?;
             Ok(changed == 1)
+        })
+        .await
+    }
+
+    async fn retire_stranded_subtitle_requests(
+        &self,
+        request_ids: &[String],
+        live: &super::super::LiveAnalysisEngines,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let Some((ids, live)) =
+            super::super::fragment_index_cluster::stranded_subtitle_parameters(request_ids, live)?
+        else {
+            return Ok(0);
+        };
+        self.with_conn(move |conn| {
+            let transaction = conn.unchecked_transaction()?;
+            let mut retired = 0;
+            for sql in super::super::fragment_index_cluster::retire_stranded_subtitle_sql() {
+                retired = transaction.execute(&sql, params![now_ms, ids, live])?;
+            }
+            transaction.commit()?;
+            Ok(retired as u64)
         })
         .await
     }

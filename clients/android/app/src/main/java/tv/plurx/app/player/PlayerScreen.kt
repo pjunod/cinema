@@ -2967,7 +2967,8 @@ private fun playerPlaybackInfo(
             controller.deliveredRange,
         ),
         hdr10plusRow = tv.plurx.app.ui.components.hdr10plusInfoRow(controller.hdr10plus),
-        decoder = videoFormat?.codecs ?: videoFormat?.sampleMimeType,
+        decoder = listOfNotNull(controller.selectedVideoDecoderName, videoFormat?.codecs ?: videoFormat?.sampleMimeType)
+            .joinToString(" · ").ifEmpty { null },
         stalls = controller.playbackStallCount,
         observedRate = controller.observedBitsPerSecond?.let(::formatBitrate),
         streamRate = videoFormat?.bitrate?.takeIf { it != Format.NO_VALUE && it > 0 }?.toLong()?.let(::formatBitrate),
