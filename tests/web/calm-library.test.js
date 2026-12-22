@@ -36,7 +36,7 @@ test("episode item labels include their number across all layouts", () => {
     pageHead: () => "", artHtml: () => "", bookByline: () => "", bookEditionSection: () => "",
   });
   const renderers = ["classicItemBody", "catalogItemBody", "theaterItemBody"];
-  for (const name of ["itemKindLabel", "ratingsSlot", ...renderers]) vm.runInContext(declaration(name), context);
+  for (const name of ["itemKindLabel", "itemSpanText", "ratingsSlot", ...renderers]) vm.runInContext(declaration(name), context);
   for (const renderer of renderers) {
     for (const [kind, number, expected] of [
       ["episode", 10, "episode 10"], ["episode", 0, "episode 0"],
@@ -51,6 +51,27 @@ test("episode item labels include their number across all layouts", () => {
         : markup.match(/class="(?:px|th)-kick">([^<]*)<\/div>/);
       assert.equal(label?.[1], expected, `${renderer}: ${kind} ${number}`);
     }
+  }
+});
+
+test("a season page shows its air dates in every layout", () => {
+  const vm = require("node:vm");
+  const context = vm.createContext({
+    ME: null, NAV_ORIGIN: null, esc: value => String(value ?? ""),
+    pageHead: () => "", artHtml: () => "", bookByline: () => "", bookEditionSection: () => "",
+  });
+  const renderers = ["classicItemBody", "catalogItemBody", "theaterItemBody"];
+  for (const name of ["fmtDate", "itemKindLabel", "itemSpanText", "ratingsSlot", ...renderers]) {
+    vm.runInContext(declaration(name), context);
+  }
+  const season = {
+    item: {id: 1, kind: "season", year: 2021, title: "Season 1"},
+    files: [], children: [], ancestors: [], shape: "empty", years: {from: 2021, to: 2021},
+  };
+  for (const renderer of renderers) {
+    assert.match(context[renderer]({...season, aired: {from: "2021-11-14", to: "2022-01-16"}}),
+      /Nov 14, 2021 – Jan 16, 2022/, renderer);
+    assert.match(context[renderer]({...season, aired: null}), /\b2021\b/, `${renderer}: year fallback`);
   }
 });
 
