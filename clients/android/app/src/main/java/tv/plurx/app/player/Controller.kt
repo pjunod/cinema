@@ -216,6 +216,30 @@ class Controller internal constructor(
             System.identityHashCode(pipeline), force)
     }
 
+    /**
+     * Reads the decoder's own dropped-frame count. Media3 reports drops in
+     * batches of 50, which a steady loss of a few frames fills too slowly.
+     */
+    private fun sampleFrameDropFinding(positionMs: Long, nowMs: Long) {
+        val counters = runCatching { player.videoDecoderCounters }.getOrNull()
+        counters?.ensureUpdated()
+        val size = player.videoSize
+        val playing = establishedPlayback && presentationForeground && player.isPlaying
+        framesKeepDropping = frameDropFinding.observe(
+            // A new session, decoder or raster is a new stream to the viewer.
+            stream = listOf(player, sessionId, progressiveStreamId, counters?.let(System::identityHashCode), size.width, size.height),
+            nowMs = nowMs,
+            positionMs = positionMs,
+            rate = player.playbackParameters.speed,
+            dropped = counters?.droppedBufferCount?.toLong(),
+            playing = playing,
+            // A prepared successor decodes beside this stream, so drops then
+            // say nothing about the stream alone.
+            eligible = playing && playbackIntent.pendingSeek == null && !directedChangeOutstanding(directedChange) &&
+                preparedPlayer == null && player.bufferedPosition - player.currentPosition >= 10_000L,
+        )
+    }
+
     /** One `prepared_seam` beacon. Observation only; nothing reads it back. */
     private fun reportPreparedSeam(
         outcome: String,
@@ -296,7 +320,11 @@ class Controller internal constructor(
                             player.bufferedPosition - player.currentPosition >= 10_000L)) {
                     val evidence = autoDecodePressure.evidence
                     scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-                        if (noteAutoDecodeFailure(pressure = evidence)) restartAt(realPosition(), "decode-quality")
+                        if (noteAutoDecodeFailure(pressure = evidence)) {
+                            frameDropFinding.autoReopens()
+                            framesKeepDropping = false
+                            restartAt(realPosition(), "decode-quality")
+                        }
                     }
                 }
             }
@@ -1130,6 +1158,10 @@ class Controller internal constructor(
     /** Screen visibility for passive status readers. Recovery must supply true if it starts reading status. */
     var statusPollingVisible: () -> Boolean = { false }
     var playbackStallCount by mutableIntStateOf(0)
+        private set
+    private val frameDropFinding = FrameDropFinding()
+    /** Whether Playback info says that frames keep dropping. */
+    var framesKeepDropping by mutableStateOf(false)
         private set
     /** Whether a frame has been presented, and the opening's time to first frame. */
     private val firstFrame = FirstFrameRecord()
@@ -1999,6 +2031,7 @@ class Controller internal constructor(
                 // sample (contract §3.4): no second detector and no second
                 // timer, just the reading the stall tracker already took.
                 sampleSurface(mediaPositionMs, observedAtMs)
+                sampleFrameDropFinding(mediaPositionMs, observedAtMs)
                 if (openStall != null) {
                     autoUpgradeEvidence.bind(autoTransfersByPlayer[player], mediaMutationEpoch, observedAtMs)
                     autoUpgradeEvidence.stalled(observedAtMs)

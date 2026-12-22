@@ -84,8 +84,8 @@ a device result.
 
 | Asked for | On `main` | Still missing |
 | --- | --- | --- |
-| One status sentence, and a correction | The Linux setup guide gives a correction for each failed check. Web gives a verdict and a next step when playback fails to start. | Web now says “Frames keep dropping during playback.” in Playback Info ([amendment](PLAYBACK-INFO-FINDING-AMENDMENT.md)), not yet checked on a real device. Android and Apple do not. |
-| Sustained drops | Dropped and total frames on web and Android. Separate decoder and output drops on Linux. The web recorder keeps a window around each increase. | Apple shows no count in Playback Info, although its diagnostic report already records the one in AVPlayer's access log. Apple and Android already detect sustained drops to steer automatic quality, but never tell the viewer. |
+| One status sentence, and a correction | The Linux setup guide gives a correction for each failed check. Web gives a verdict and a next step when playback fails to start. | Web and Android now say “Frames keep dropping during playback.” in Playback Info ([amendment](PLAYBACK-INFO-FINDING-AMENDMENT.md)), not yet checked on a real device. Apple does not. |
+| Sustained drops | Dropped and total frames on web and Android. Separate decoder and output drops on Linux. The web recorder keeps a window around each increase. | Apple shows no count in Playback Info, although its diagnostic report already records the one in AVPlayer's access log. Apple already detects sustained drops to steer automatic quality, but never tells the viewer. |
 | Queues | Device buffer, server-ready media and transfer rate are separate readings. | — |
 | Renderer and signal | Linux reports the renderer, decoder and output target. | The other clients do not report a renderer. No client measures the transmitted signal. |
 | Metadata actually used | Dolby Vision metadata lists what is in the file, what Cinema applied and what is left for the display. | What the display does with the remainder is not observable from a client. |

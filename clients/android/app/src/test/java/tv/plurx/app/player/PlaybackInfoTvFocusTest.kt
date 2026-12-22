@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.isFocused
@@ -236,6 +237,44 @@ class PlaybackInfoTvFocusTest {
         val navigator = PlaybackInfoNavigator()
         host(navigator, buildPlaybackInfo(PlaybackInfoDetails(kind = SessionKind.LiveTv, title = "Fixture", phase = InfoPhase.Starting)))
         compose.onNode(hasContentDescription("Player picture", substring = true)).assertIsFocused()
+    }
+
+    @Test
+    fun aFindingThatComesOrGoesMovesNoRowPageOrFocus() {
+        val finding = FrameDropReading(lowerQualityOffered = true)
+        val navigator = PlaybackInfoNavigator()
+        fun rows() = listOf("Player picture", "Audio,", "Subtitles", "Playback health", "Diagnostics", "Stats strip").mapNotNull { name ->
+            compose.onAllNodes(hasContentDescription(name, substring = true)).fetchSemanticsNodes().firstOrNull()?.let { name to it.boundsInRoot }
+        }
+        host(navigator, buildPlaybackInfo(tall))
+        // At each text size: the page Playback health is on, and what is on it.
+        for (scale in listOf(1f, 1.3f, 1.6f)) {
+            compose.runOnIdle { textScale = scale; shown = buildPlaybackInfo(tall) }
+            settle()
+            repeat(8) { if (focusedName()?.startsWith("Playback health") != true) move(androidx.compose.ui.focus.FocusDirection.Down) }
+            assertTrue("$scale", focusedName()!!.startsWith("Playback health"))
+            val before = rows()
+            for (now in listOf(finding, null)) {
+                compose.runOnIdle { shown = buildPlaybackInfo(tall.copy(finding = now)) }
+                settle()
+                assertEquals("$scale $now", before, rows())
+                assertEquals("$scale $now", now != null, focusedName()!!.endsWith("warning, frames keep dropping during playback"))
+                assertTrue("$scale $now", focusedName()!!.startsWith("Playback health"))
+            }
+            repeat(8) { move(androidx.compose.ui.focus.FocusDirection.Up) }
+        }
+        // The Health page gains the sentence, not a stop: focus stays on its first group.
+        compose.runOnIdle { textScale = 1f; navigator.open(InfoPage.Health) }
+        settle()
+        assertEquals("Player", focusedName())
+        compose.runOnIdle { shown = buildPlaybackInfo(tall.copy(finding = finding)) }
+        settle()
+        assertEquals("Player", focusedName())
+        // One placed copy each; the page's measuring copies are never placed.
+        for (text in listOf("Frames keep dropping during playback.", "Try a lower quality.")) {
+            val nodes = compose.onAllNodes(androidx.compose.ui.test.hasText(text), useUnmergedTree = true)
+            assertEquals(text, 1, nodes.fetchSemanticsNodes().indices.count { nodes[it].isDisplayed() })
+        }
     }
 
     @Test
