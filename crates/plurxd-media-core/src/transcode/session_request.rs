@@ -960,6 +960,13 @@ impl SessionKind {
     }
 }
 
+/// Whether an ordinary split copy can carry this title's video. The split
+/// master describes an AVC copy; HEVC and Dolby Vision copies keep the muxed
+/// presentation they already qualify.
+pub fn split_copy_carries_video(file: &plurx_core::domain::MediaFile) -> bool {
+    matches!(file.video_codec.as_deref(), Some("h264" | "avc" | "avc1"))
+}
+
 /// The one rule for whether a request is served as a split copy (P62 S2,
 /// `docs/streaming/SPLIT-HLS-RENDITION-CONTRACT.md` §3).
 ///
@@ -976,9 +983,8 @@ pub fn split_copy_eligible(req: &SessionRequest, file: &plurx_core::domain::Medi
         }
         Some(_) => false,
     };
-    eligible_count && req.split_audio
-        // The split master describes an AVC copy; HEVC and Dolby Vision
-        // copies keep the muxed presentation they already qualify.
+    eligible_count
+        && req.split_audio
         && matches!(
             req.kind,
             SessionKind::Copy {
@@ -987,7 +993,7 @@ pub fn split_copy_eligible(req: &SessionRequest, file: &plurx_core::domain::Medi
                 ..
             }
         )
-        && matches!(file.video_codec.as_deref(), Some("h264" | "avc" | "avc1"))
+        && split_copy_carries_video(file)
         && req.continuous_media.is_none()
         && req.subtitle_burn.is_none()
         && req.presentation == Presentation::Vod

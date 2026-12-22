@@ -7302,6 +7302,7 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
         (3, false, false, Some("truehd")),
         (5, false, false, Some("dts")),
         (7, false, true, None),
+        // A Dolby Vision source keeps its split for the picture upgrade.
         (3, true, true, None),
         // Decoder-only DTS retains the legacy copy contract without a muxed claim.
         (5, true, false, None),
@@ -7510,6 +7511,117 @@ fn preserved_dolby_vision_keeps_qualified_audio_when_split_is_preferred() {
         if copies {
             assert_eq!(catalog.copy_contract, Some((false, true, false)));
             assert_eq!(request.kind.copy_contract(), catalog.copy_contract);
+        }
+    }
+}
+
+/// AC-4: preferring split audio must not cost a title the source audio its
+/// muxed presentation carries. A title the split cannot carry keeps exactly
+/// the claim and delivery of the same client without split, so its prepared,
+/// split-refused and rolling deliveries all copy the source.
+#[test]
+fn split_preference_keeps_muxed_source_audio_a_split_cannot_carry() {
+    use plurx_core::domain::AudioStream;
+    use plurx_core::playback::audio::AudioDelivery;
+
+    let caps = |split: bool| {
+        let caps = caps_v2(&format!(
+            r#"{{"v":2,"audio":["aac","truehd","dts","eac3"],
+            "audio_sinks":[{{"codec":"truehd","max_channels":8,"passthrough":true,
+                "sample_rates_hz":[48000]}}],
+            "transports":["hls"{}],"hls_hevc_sample_entries":["hvc1","hev1"],
+            "hls_audio_sample_entries":["mlpa","mp4a.A9"],
+            "hls_truehd_sample_entry":"mlpa"}}"#,
+            if split { r#","hls-split-av-v1""# } else { "" }
+        ));
+        assert_eq!(caps.plays_split_av(), split);
+        caps
+    };
+    for (video, codec, dolby_vision, stays_split) in [
+        // Ordinary split serves only AVC video.
+        ("hevc", "truehd", false, false),
+        ("hevc", "dts", false, false),
+        // No split rendition carries DTS.
+        ("h264", "dts", false, false),
+        // The prepared TrueHD rendition carries the same source bytes.
+        ("h264", "truehd", false, true),
+        // The split copy of a Dolby Vision base layer can have its picture
+        // upgraded in place; audio never changes that decision.
+        ("hevc", "truehd", true, true),
+        ("hevc", "dts", true, true),
+    ] {
+        let case = format!("{video}/{codec}, dolby_vision={dolby_vision}");
+        let mut source = dolby_vision_p7_file();
+        if !dolby_vision {
+            source.dolby_vision = Default::default();
+            source.hdr_format = None;
+        }
+        source.video_codec = Some(video.into());
+        source.audio_streams = vec![AudioStream {
+            index: 1,
+            codec: codec.into(),
+            channels: Some(8),
+            sample_rate: Some(48_000),
+            ..Default::default()
+        }];
+        let build = |split: bool| {
+            let caps = caps(split);
+            let body = CreateSession {
+                copy: Some(true),
+                caps: Some(caps.clone()),
+                audio: Some(1),
+                transport: Some("mpv".into()),
+                split_audio: None,
+                ..bare_create()
+            };
+            let scope = body.reviewed_copy_scope(None);
+            let catalog = body.selection_catalog_request(&source, &caps, scope);
+            // `/decision` previews with the same resolver and must agree.
+            let preview = muxed_catalog_audio_claim(
+                &source,
+                &caps,
+                Some(1),
+                0,
+                split,
+                Some((false, false)),
+                false,
+            )
+            .expect("valid caps");
+            assert_eq!(preview, catalog.audio_claim, "{case}");
+            let mut request = body.into_request(source.id, 2160);
+            request.audio_claim = catalog.audio_claim.clone();
+            reconcile_request_audio(Some(&source), &mut request);
+            assert_eq!(
+                request.kind.copy_contract(),
+                catalog.copy_contract,
+                "{case}: the catalog and the built request agree"
+            );
+            request.prepare_vod_copy_layout();
+            request
+        };
+        let (muxed, split) = (build(false), build(true));
+        assert!(!muxed.split_audio, "{case}");
+        assert_eq!(
+            muxed
+                .audio_delivery
+                .as_ref()
+                .and_then(AudioDelivery::muxed_fmp4_copy_codec),
+            Some(codec),
+            "{case}"
+        );
+        assert_eq!(split.split_audio, stays_split, "{case}");
+        if stays_split {
+            assert!(split
+                .audio_claim
+                .as_ref()
+                .is_none_or(|claim| claim.muxed_copy.is_none()));
+        } else {
+            assert_eq!(split.audio_claim, muxed.audio_claim, "{case}");
+            assert_eq!(
+                split.audio_delivery, muxed.audio_delivery,
+                "{case}: split preference changed the delivered audio"
+            );
+            assert_eq!(split.vod_copy_layout, None, "{case}");
         }
     }
 }

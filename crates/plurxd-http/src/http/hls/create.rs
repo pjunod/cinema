@@ -2615,9 +2615,13 @@ pub(crate) fn muxed_catalog_audio_claim(
     // admission (`crate::transcode::native_fel_eligible`) the worker applies.
     let muxed = match copy_scope {
         Some((_, true)) => !native_fel,
-        // Ordinary split VOD is AVC-only. Preserving Dolby Vision already
-        // requires a muxed copy, including on multi-soundtrack titles.
-        Some((preserve, false)) => preserve || !split_requested,
+        // Preserving Dolby Vision already requires a muxed copy, including
+        // on multi-soundtrack titles.
+        Some((preserve, false)) => {
+            preserve
+                || !split_requested
+                || !split_preference_holds(file, caps, audio_index, offset_ms)?
+        }
         None => false,
     };
     if muxed {
@@ -2625,6 +2629,37 @@ pub(crate) fn muxed_catalog_audio_claim(
     } else {
         AudioClaim::from_caps(caps)
     }
+}
+
+/// Whether a split preference outranks the muxed copy of a soundtrack that
+/// needs its own sample entry (TrueHD, DTS). The preference is about how the
+/// title is packaged; it must not cost a client the source audio its muxed
+/// presentation carries (AUDIO-TRANSPORT-PARITY-PLAN 3.6). It holds where:
+///
+/// - the source is Dolby Vision. A copy of its HDR10 base layer can have its
+///   picture upgraded in place, and only while its soundtrack is split off.
+///   Audio never changes a picture decision.
+/// - the split itself carries the soundtrack: AVC video and an admitted
+///   prepared TrueHD rendition. No split rendition carries DTS.
+fn split_preference_holds(
+    file: &MediaFile,
+    caps: &plurx_core::playback::DeviceCaps,
+    audio_index: Option<i64>,
+    offset_ms: i64,
+) -> Result<bool, &'static str> {
+    use plurx_core::playback::audio::AudioClaim;
+
+    if file.dolby_vision.profile.is_some() {
+        return Ok(true);
+    }
+    if !crate::transcode::split_copy_carries_video(file) {
+        return Ok(false);
+    }
+    let Some(stream) = selected_copy_audio(file, audio_index) else {
+        return Ok(true);
+    };
+    Ok(AudioClaim::from_caps(caps)?
+        .is_some_and(|claim| claim.admits_split_truehd(stream, offset_ms)))
 }
 
 /// One selected-track/offset resolver for catalog Copy identity and execution.
@@ -2655,18 +2690,14 @@ pub(crate) fn reconcile_request_audio(
     use crate::transcode::SessionKind;
     use plurx_core::playback::audio::AudioClaim;
 
-    // Preserved Dolby Vision is muxed. Conversion has already ruled out native FEL.
-    // Retire the generic split preference before resolving the actual recipe.
-    if matches!(
-        request.kind,
-        SessionKind::Copy {
-            preserve_dolby_vision: true,
-            ..
-        }
-    ) && request
-        .audio_claim
-        .as_ref()
-        .is_some_and(|claim| claim.muxed_copy.is_some())
+    // The claim carries muxed authority only where the split preference does
+    // not hold (`muxed_catalog_audio_claim`), and conversion has already ruled
+    // out native FEL. Retire the preference before resolving the actual recipe.
+    if matches!(request.kind, SessionKind::Copy { .. })
+        && request
+            .audio_claim
+            .as_ref()
+            .is_some_and(|claim| claim.muxed_copy.is_some())
     {
         request.split_audio = false;
     }

@@ -626,6 +626,15 @@ claim. The catalogue and session creation use the same selected track and
 carrier checks. A positive claim retires the split preference before recipe
 selection. Unqualified audio keeps its normal fallback.
 
+The same holds for any title the split cannot carry. Ordinary split serves
+only AVC video and has no DTS rendition, so a split-capable client keeps its
+qualified muxed TrueHD or DTS copy on HEVC titles, and its DTS copy on AVC
+ones, on both the prepared and the rolling muxed copy. An AVC title with
+TrueHD stays split when the client admits the prepared split rendition.
+Until that rendition is ready, such a title still encodes its audio. A
+Dolby Vision source delivered as its HDR10 base layer also keeps its split,
+because the in-place picture upgrade needs the soundtrack split off (3.1).
+
 The native copy writer has a separate hard limit on one published segment.
 Before adding a GOP, account for the merged sample table, track boxes and
 payload. Cut before a GOP that would exceed the slot even below the preferred

@@ -6045,3 +6045,201 @@ async fn a_prepared_encoded_successor_under_background_falls_back_to_a_live_crea
     assert_eq!(prepared_incarnation, None, "an ordinary foreground session");
     assert_eq!(priority, Priority::Live);
 }
+
+/// AC-4: one source and one client claim deliver the same audio whether the
+/// title is served from its prepared copy or, before its index exists, from
+/// the rolling copy. Both must carry the lossless source packets unchanged.
+#[tokio::test]
+async fn prepared_and_rolling_copies_deliver_the_same_lossless_source_audio() {
+    use plurx_core::playback::audio::{resolve_audio, AudioClaim};
+    use plurx_core::store::{keys, SqliteStore};
+    use plurx_core::testfixtures::{ffmpeg, run};
+
+    let caps: plurx_core::playback::DeviceCaps = serde_json::from_value(serde_json::json!({
+        "v": 2, "audio": ["aac", "truehd", "dts"],
+        "hls_audio_sample_entries": ["mlpa", "mp4a.A9"],
+    }))
+    .expect("caps");
+    for (codec, encoder) in [("truehd", "truehd"), ("dts", "dca")] {
+        let base = crate::test_tempdir().expect("parity fixture");
+        let tool = |args: &[&str]| run(std::process::Command::new(ffmpeg()).args(args));
+        let source = base.path().join("source.mkv");
+        let source_text = source.to_str().expect("path");
+        tool(&[
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=6",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "48",
+            "-pix_fmt",
+            "yuv420p",
+            "-strict",
+            "-2",
+            "-c:a",
+            encoder,
+            "-ac",
+            "6",
+            source_text,
+        ]);
+        let packets = |path: &str| {
+            tool(&[
+                "-v", "error", "-nostdin", "-i", path, "-map", "0:a:0", "-c", "copy", "-f", "data",
+                "pipe:1",
+            ])
+        };
+        let expected = packets(source_text);
+        assert!(!expected.is_empty());
+
+        for indexed in [true, false] {
+            let case = format!("{codec}, indexed={indexed}");
+            let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+            let probe = plurx_core::scan::probe::probe(&source)
+                .await
+                .expect("probe");
+            let file_id = seed_file_with_probe_at(&store, source_text, probe).await;
+            for (key, value) in [(keys::VOD_LIVE_RECOVERY, "true"), (keys::HLS_READRATE, "0")] {
+                store.put_setting(key, value).await.expect("setting");
+            }
+            let file = store
+                .get_file(file_id)
+                .await
+                .expect("file")
+                .expect("seeded");
+            if indexed {
+                let crate::fragindex::IndexOutcome::Built(index) = crate::fragindex::build(
+                    &file,
+                    plurx_core::transcode::CopyVideoOptions::new(
+                        crate::ffmpeg::has_dovi_rpu().await,
+                        false,
+                    ),
+                    base.path(),
+                    Duration::from_secs(20),
+                )
+                .await
+                else {
+                    panic!("{case}: the fixture must have an AVC index");
+                };
+                store
+                    .put_fragment_index(file_id, &index)
+                    .await
+                    .expect("index");
+            }
+            let manager = Arc::new(TranscodeManager::new(
+                Arc::clone(&store),
+                base.path().join(format!("manager-{indexed}")),
+                EncoderCaps::default(),
+                Pipeline::Cpu,
+            ));
+            let track = file.audio_streams.first();
+            let claim = AudioClaim::for_muxed_copy(&caps, track, 0)
+                .expect("valid caps")
+                .expect("muxed authority");
+            let delivery = resolve_audio(track, &claim.profile(), claim.muxed_copy_route(), 0);
+            assert_eq!(delivery.muxed_fmp4_copy_codec(), Some(codec), "{case}");
+            let request = SessionRequest {
+                kind: SessionKind::Copy {
+                    aac: false,
+                    preserve_dolby_vision: false,
+                    convert_dolby_vision: false,
+                    dual_layer_as_copied: false,
+                },
+                split_audio: false,
+                audio_index: track.map(|track| track.index),
+                audio_claim: Some(claim),
+                audio_delivery: Some(delivery.clone()),
+                presentation: Presentation::Vod,
+                vod_only: false,
+                request_id: Some("lossless-parity".into()),
+                previous_session_id: None,
+                reopen_reason: None,
+                automatic: false,
+                start_seconds: 0.0,
+                ..reopen_request(file_id, "lossless-parity", "unused", "unused")
+            };
+            let started = create_local_vod(&manager, &request, "test")
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+            let session = &started.session_id;
+            assert_eq!(
+                manager.vod.session_ids().await.contains(session),
+                indexed,
+                "{case}: only an indexed title is served from its prepared copy"
+            );
+            assert_eq!(started.audio_delivery, Some(delivery), "{case}");
+
+            let mut output = Vec::new();
+            if indexed {
+                let playlist = manager
+                    .vod_playlist(session)
+                    .await
+                    .expect("route")
+                    .result
+                    .expect("playlist");
+                output.extend(muxed_object(&manager, session, "init.mp4").await);
+                for line in String::from_utf8(playlist.to_vec()).expect("text").lines() {
+                    if !line.is_empty() && !line.starts_with('#') {
+                        let name = line.rsplit('/').next().expect("segment name");
+                        output.extend(muxed_object(&manager, session, name).await);
+                    }
+                }
+            } else {
+                let playlist = tokio::time::timeout(Duration::from_secs(60), async {
+                    loop {
+                        if let Ok(bytes) = manager.playlist(session).await {
+                            let text = String::from_utf8(bytes).expect("text");
+                            if text.contains("#EXT-X-ENDLIST") {
+                                break text;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the rolling copy must finish"));
+                let segments = playlist
+                    .lines()
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'));
+                for name in std::iter::once("init.mp4").chain(segments) {
+                    let mut object = manager
+                        .segment(session, name)
+                        .await
+                        .expect("segment open")
+                        .unwrap_or_else(|| panic!("{case}: {name} is served"));
+                    output.extend_from_slice(
+                        &object
+                            .file
+                            .read_all_bounded(object.len, Instant::now() + Duration::from_secs(30))
+                            .await
+                            .expect("segment body"),
+                    );
+                }
+            }
+            manager.stop_session(session, "test").await;
+            let served = base.path().join(format!("served-{indexed}.mp4"));
+            std::fs::write(&served, output).expect("save delivered media");
+            let actual = packets(served.to_str().expect("path"));
+            assert!(
+                actual == expected,
+                "{case}: delivered {} audio bytes, source has {}",
+                actual.len(),
+                expected.len()
+            );
+        }
+    }
+}
