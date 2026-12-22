@@ -375,9 +375,30 @@ struct NativeOverageObservation {
     observed_extra: ResourceVector,
 }
 
+/// The time an observation's age is measured against. Production always reads
+/// the real clock. A test can hold it, so that how long the test takes to run
+/// never decides whether its evidence is fresh. The Linux `fixtures` build has
+/// the hold too, for `attempt_root::bookkeeping_fixture`.
+#[derive(Default)]
+struct LedgerClock {
+    #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+    held: Option<std::time::Instant>,
+}
+
+impl LedgerClock {
+    fn now(&self) -> std::time::Instant {
+        #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+        if let Some(held) = self.held {
+            return held;
+        }
+        std::time::Instant::now()
+    }
+}
+
 struct State {
     epoch: u64,
     cap: ResourceCapacity,
+    clock: LedgerClock,
     capacity_observed_at: Option<std::time::Instant>,
     used: ResourceVector,
     next_reservation: u64,
@@ -777,6 +798,10 @@ impl State {
             || (pair == serialized && entry.contained.is_none())
     }
 
+    /// Zero for an observation dated after now, as `Instant::elapsed` is.
+    fn observation_age(&self, observed_at: std::time::Instant) -> std::time::Duration {
+        self.clock.now().saturating_duration_since(observed_at)
+    }
     fn assess(&self, demand: WorkloadDemand) -> Result<ResourceVector, AdmissionRefusal> {
         let tasks = match demand.resources {
             Metric::Known(resources) => TaskClaim::from_processes(resources.processes),
@@ -802,7 +827,7 @@ impl State {
         }
         if self
             .capacity_observed_at
-            .is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(1))
+            .is_some_and(|at| self.observation_age(at) > finalization_support::FRESH_FOR)
         {
             return Err(AdmissionRefusal::InsufficientEvidence);
         }
@@ -879,6 +904,7 @@ impl ResourceLedger {
             inner: Arc::new(Mutex::new(State {
                 epoch: limit_epoch,
                 cap: hard_cap,
+                clock: LedgerClock::default(),
                 capacity_observed_at: None,
                 used: ResourceVector::default(),
                 next_reservation: 1,
@@ -1330,6 +1356,29 @@ impl ResourceLedger {
         Ok(state.epoch)
     }
 
+    /// Observe `cap` now and hold the ledger's clock at that instant. The
+    /// observation then ages only through `advance_held_clock`.
+    #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+    pub(in crate::adaptive_resources) fn observe_capacity_holding_clock(
+        &self,
+        cap: ResourceCapacity,
+    ) -> Result<u64, AdmissionRefusal> {
+        let now = std::time::Instant::now();
+        self.inner
+            .lock()
+            .map_err(|_| AdmissionRefusal::Unavailable)?
+            .clock
+            .held = Some(now);
+        self.observe_capacity(cap, now)
+    }
+
+    #[cfg(test)]
+    pub(in crate::adaptive_resources) fn advance_held_clock(&self, by: std::time::Duration) {
+        let mut state = self.inner.lock().expect("fixture ledger");
+        let held = state.clock.held.expect("the fixture holds the clock");
+        state.clock.held = Some(held + by);
+    }
+
     /// Ledger-only demotion of a joined rolling copy to its extinct-copy
     /// charge; see `State::demote_extinct_copy`. The caller must hold the
     /// role's matched original `CopyProcessClosure` and have established
@@ -1483,7 +1532,9 @@ impl ResourceLedger {
             capacity_observation_age_ms: state
                 .capacity_observed_at
                 .map(|at| {
-                    Metric::Known(u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))
+                    Metric::Known(
+                        u64::try_from(state.observation_age(at).as_millis()).unwrap_or(u64::MAX),
+                    )
                 })
                 .unwrap_or(Metric::Unknown(UnknownReason::InsufficientEvidence)),
             managed_memory_peak_bytes: if state.any_support()

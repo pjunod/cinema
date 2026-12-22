@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
+use std::time::Instant;
 
 fn cap() -> ResourceCapacity {
     Metric::Known(ResourceVector {
@@ -18,7 +19,7 @@ fn ledger() -> ResourceLedger {
 }
 fn fresh(ledger: &ResourceLedger) {
     ledger
-        .observe_capacity(cap(), Instant::now())
+        .observe_capacity_holding_clock(cap())
         .expect("actual fixture observation");
 }
 fn install(ledger: &ResourceLedger) -> Result<SupportIdentity, AdmissionRefusal> {
@@ -97,10 +98,13 @@ fn demand(trial: bool) -> WorkloadDemand {
 fn support_requires_actual_fresh_nonfuture_known_ram_at_unchanged_epoch() {
     let ledger = ledger();
     let calls = AtomicUsize::new(0);
+    // Hold the clock, so a slow run cannot let the future observation arrive.
+    fresh(&ledger);
+    let now = ledger.inner.lock().expect("state").clock.now();
     for observation in [
         None,
-        Some(Instant::now() - Duration::from_secs(2)),
-        Some(Instant::now() + Duration::from_secs(2)),
+        Some(now - Duration::from_secs(2)),
+        Some(now + Duration::from_secs(2)),
     ] {
         ledger.inner.lock().expect("state").capacity_observed_at = observation;
         assert_eq!(
@@ -130,7 +134,7 @@ fn support_requires_actual_fresh_nonfuture_known_ram_at_unchanged_epoch() {
     let mut unknown_ram = cap();
     unknown_ram.memory_bytes = Metric::Unknown(UnknownReason::InsufficientEvidence);
     ledger
-        .observe_capacity(unknown_ram, Instant::now())
+        .observe_capacity_holding_clock(unknown_ram)
         .expect("same epoch observation");
     assert_eq!(
         install(&ledger),
@@ -140,6 +144,51 @@ fn support_requires_actual_fresh_nonfuture_known_ram_at_unchanged_epoch() {
     fresh(&ledger);
     assert_eq!(ledger.snapshot().expect("snapshot").limit_epoch, 1);
     install(&ledger).expect("fresh known RAM now permits support");
+}
+
+/// Every admission check ages the observation by the ledger's one clock, and
+/// each still refuses it just past the window.
+#[test]
+fn an_observation_admits_until_the_window_ends_and_not_after() {
+    let ledger = ledger();
+    fresh(&ledger);
+    ledger.advance_held_clock(FRESH_FOR);
+    assert_eq!(
+        ledger.assess(demand(false)).expect("assessment").refusal,
+        None
+    );
+    let (held, _) = ledger.reserve(demand(false)).expect("still fresh");
+    ledger.advance_held_clock(Duration::from_nanos(1));
+    assert_eq!(
+        ledger.reserve(demand(false)).err(),
+        Some(AdmissionRefusal::InsufficientEvidence)
+    );
+    assert_eq!(
+        install(&ledger),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    );
+    fresh(&ledger);
+    ledger.advance_held_clock(FRESH_FOR);
+    install(&ledger).expect("support while the new observation is fresh");
+    drop(held);
+}
+
+/// Without a held clock the ledger reads the real one, as production does.
+#[test]
+fn an_unheld_ledger_ages_its_observation_in_real_time() {
+    let ledger = ledger();
+    let old = Instant::now() - FRESH_FOR - Duration::from_millis(1);
+    ledger
+        .observe_capacity(cap(), old)
+        .expect("stale observation");
+    assert_eq!(
+        ledger.reserve(demand(false)).err(),
+        Some(AdmissionRefusal::InsufficientEvidence)
+    );
+    assert_eq!(
+        install(&ledger),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    );
 }
 
 #[test]

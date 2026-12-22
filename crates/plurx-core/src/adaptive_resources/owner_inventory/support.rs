@@ -192,13 +192,12 @@ mod tests {
         )
         .expect("ledger");
         ledger
-            .observe_capacity(
+            .observe_capacity_holding_clock(
                 Metric::Known(ResourceVector {
                     peak_memory_bytes: 1_000_000,
                     ..ResourceVector::default()
                 })
                 .into(),
-                std::time::Instant::now(),
             )
             .expect("fresh RAM");
         let owner = inventory

@@ -708,13 +708,12 @@ pub async fn bookkeeping_fixture() -> (
     );
     runtime
         .ledger
-        .observe_capacity(
+        .observe_capacity_holding_clock(
             Metric::Known(ResourceVector {
                 peak_memory_bytes: 1024 * 1024 * 1024,
                 ..ResourceVector::default()
             })
             .into(),
-            Instant::now(),
         )
         .expect("explicit fixture requested storage capacity");
     let mut lifecycle = AttemptRootLifecycle {

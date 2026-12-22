@@ -490,12 +490,12 @@ fn stale_observed_headroom_refuses_without_erasing_existing_hold() {
 #[test]
 fn older_concurrent_sample_cannot_replace_newer_lower_headroom() {
     let ledger = ledger(Metric::Known(100), Metric::Known(100));
-    let now = std::time::Instant::now();
+    ledger
+        .observe_capacity_holding_clock(capacity(Metric::Known(1), Metric::Known(100)))
+        .unwrap();
+    let now = ledger.inner.lock().unwrap().clock.now();
     let old = now
         .checked_sub(std::time::Duration::from_millis(10))
-        .unwrap();
-    ledger
-        .observe_capacity(capacity(Metric::Known(1), Metric::Known(100)), now)
         .unwrap();
     ledger
         .observe_capacity(capacity(Metric::Known(100), Metric::Known(100)), old)
