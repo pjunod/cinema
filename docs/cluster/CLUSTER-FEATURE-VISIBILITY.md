@@ -95,22 +95,28 @@ Where the rest are recorded:
   `replica_reads` is `not_applicable` without a replicated reader (SQLite).
 - `livetv_workers`: Live TV has no single owner node. Each start picks a
   channel worker (`select_start_worker`), so every node is a possible worker
-  and the row applies on every node. The row counts starts only, once each,
-  on the worker that took it (`LiveTvManager::start_local`): `started`;
-  `refused` for a full tuner or encoder (`tuner_capacity`, `encoder_capacity`,
-  `tuner_unavailable`); `failed` for a device, stream or startup failure, or
-  for a start the shared ledger could not mark active. Device reads made for
+  and the row applies on every node. The row counts starts only, on the
+  worker that took them, and each once: a session counts its own start when
+  it publishes or ends (`record_session_start`), so waiters that left and
+  replays do not change the count, and `LiveTvManager::start_local` counts an
+  attempt that got no session. `started`; `refused` for a full tuner or
+  encoder (`tuner_capacity`, `encoder_capacity`, `tuner_unavailable`);
+  `failed` for a device, stream, startup or codec failure (the node's FFmpeg
+  or FFprobe is missing or cannot decode the channel), and for a start
+  abandoned unpublished after its startup budget. Device reads made for
   anything else (lineup, peer probes, recordings, readiness checks) are not
   counted: a read has no success outcome here, and the device's reachability
   is `plurx_live_tv_device_ready`. Not counted either
   (`LiveTvError::worker_outcome`): the caller's mistakes and settings races
   (malformed request, unknown or DRM channel, Live TV off, stale capability,
-  settings conflict) and a start that was not this worker's to take
+  settings conflict), a start whose settings could not be read, a viewer who
+  left early, and a start that was not this worker's to take
   (`owner_unavailable`: another worker's, the serving fence, the Live TV
-  authority unavailable, the node yielding to protected playback). A replayed
-  start that recovers its session is the start already counted. The tuners are shared by every worker, so a
-  `refused` start can mean another node holds them all. The cell carries `active`,
-  the tuner connections the node holds now (`plurx_live_tv_transports`): held
+  authority unavailable, the node yielding to protected playback). The tuners
+  are shared by every worker, so a `refused` start can mean other nodes hold
+  them all; with no success in the window it still reads `cannot_admit` and
+  raises the page banner, as for any feature. The cell carries `active`, the
+  tuner connections the node holds now (`plurx_live_tv_transports`): held
   streams lift `idle` to `working` and `cannot_admit` to `refusing_some`,
   never lower a state. Until 2026-12-05 this row was `livetv_ownership`, a
   gauge of the single-owner model removed on 2026-09-25: it read every node as

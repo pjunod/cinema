@@ -492,6 +492,7 @@ fn test_session(directory: PathBuf, generation: i64) -> Arc<LiveTvSession> {
         signal_cache: tokio::sync::Mutex::new(None),
         transport: StdMutex::new(None),
         seat_reserved: AtomicBool::new(false),
+        start_counted: AtomicBool::new(false),
         consumer: StdMutex::new(None),
     })
 }
@@ -574,6 +575,7 @@ async fn register_test_session_at(
         signal_cache: tokio::sync::Mutex::new(None),
         transport: StdMutex::new(None),
         seat_reserved: AtomicBool::new(false),
+        start_counted: AtomicBool::new(false),
         consumer: StdMutex::new(None),
     });
     {
@@ -2433,7 +2435,6 @@ fn live_tv_start_errors_count_only_the_workers_own_failures() {
     for error in [
         E::ChannelNotFound(m()),
         E::DrmUnsupported(m()),
-        E::CodecUnsupported(m()),
         E::Disabled(m()),
         E::Conflict(m()),
         E::CapabilityExpired(m()),
@@ -2450,6 +2451,7 @@ fn live_tv_start_errors_count_only_the_workers_own_failures() {
         assert_eq!(error.worker_outcome(), Some(Reason::Refused), "{error:?}");
     }
     for error in [
+        E::CodecUnsupported(m()),
         E::DeviceUnavailable(m()),
         E::InvalidResponse(m()),
         E::StartupTimeout(m()),
@@ -2470,6 +2472,7 @@ async fn a_start_is_counted_once_on_its_worker() {
     let root = crate::test_tempdir().expect("root");
     let (manager, mut tuner) =
         start_path_fixture(root.path(), &publishing_ffmpeg(root.path(), false), 1).await;
+    std::fs::write(root.path().join("probe.json"), PROBED_480).expect("probe answer");
     let recorder: &'static Recorder = Box::leak(Box::default());
     assert!(manager.feature_recorder.set(recorder).is_ok());
     let counted = || {
@@ -2490,22 +2493,20 @@ async fn a_start_is_counted_once_on_its_worker() {
     assert!(manager.start_local(malformed).await.is_err());
     assert_eq!(counted(), (0, 0, 0), "neither start was this worker's");
 
-    let start = |user| {
+    let start = |request: LiveTvStartRequest| {
         let manager = Arc::clone(&manager);
         async move {
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                manager.start_local(fixture_request(user)),
-            )
-            .await
-            .expect("start deadline")
+            tokio::time::timeout(Duration::from_secs(10), manager.start_local(request))
+                .await
+                .expect("start deadline")
         }
     };
-    let created = start(1).await.expect("cold start");
+    let request = fixture_request(1);
+    let created = start(request.clone()).await.expect("cold start");
     assert_eq!(created.outcome, LiveTvStartOutcome::Created);
     assert_eq!(counted(), (1, 0, 0), "one start, counted once");
     assert_eq!(manager.held_tuner_streams(), 1, "the start holds a tuner");
-    let replayed = start(1).await.expect("replayed start");
+    let replayed = start(request).await.expect("replayed start");
     assert_eq!(replayed.outcome, LiveTvStartOutcome::Recovered);
     assert_eq!(counted(), (1, 0, 0), "a replay is the same start");
     manager
@@ -2516,8 +2517,38 @@ async fn a_start_is_counted_once_on_its_worker() {
     // The device goes away: the failed start reads it, and counts once.
     tuner.server.abort();
     let _ = (&mut tuner.server).await;
-    assert!(start(2).await.is_err(), "no device answers");
+    assert!(
+        start(fixture_request(2)).await.is_err(),
+        "no device answers"
+    );
     assert_eq!(counted(), (1, 0, 1), "one failed start, counted once");
+}
+
+/// A session's failure counts once however many requests wait on it or
+/// replay it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_session_is_counted_once_across_replays() {
+    use crate::cluster_features::{Feature, Recorder};
+    let root = crate::test_tempdir().expect("root");
+    // No probe.json: the source probe fails after the session exists.
+    let (manager, _tuner) =
+        start_path_fixture(root.path(), &publishing_ffmpeg(root.path(), false), 1).await;
+    let recorder: &'static Recorder = Box::leak(Box::default());
+    assert!(manager.feature_recorder.set(recorder).is_ok());
+    let request = fixture_request(1);
+    for attempt in ["the start", "its replay"] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            manager.start_local(request.clone()),
+        )
+        .await
+        .expect("start deadline");
+        assert!(result.is_err(), "{attempt} fails");
+    }
+    let now = i64::try_from(unix_nanos() / 1_000_000_000).expect("unix seconds");
+    let cell = recorder.cell(now, Feature::LivetvWorkers);
+    assert_eq!((cell.outcomes["started"], cell.outcomes["failed"]), (0, 1));
 }
 
 /// The one session registered, once its inventory is publishable.

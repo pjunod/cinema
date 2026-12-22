@@ -1127,13 +1127,12 @@ impl LiveTvError {
     /// The caller's mistakes, settings races and starts that were not this
     /// worker's to take say nothing about the worker and are not counted; a
     /// full tuner or encoder is a refusal; anything else is the worker failing
-    /// to reach or hold the device.
+    /// to reach the device or produce the stream.
     pub(crate) fn worker_outcome(&self) -> Option<crate::cluster_features::Reason> {
         use crate::cluster_features::Reason;
         match self {
             Self::ChannelNotFound(_)
             | Self::DrmUnsupported(_)
-            | Self::CodecUnsupported(_)
             | Self::Disabled(_)
             | Self::Conflict(_)
             | Self::CapabilityExpired(_)
@@ -1144,7 +1143,10 @@ impl LiveTvError {
             Self::Capacity(_) | Self::EncoderCapacity(_) | Self::TunerUnavailable(_) => {
                 Some(Reason::Refused)
             }
-            Self::DeviceUnavailable(_)
+            // Codec errors are this node's FFmpeg or FFprobe: missing, not
+            // starting, or unable to decode the channel.
+            Self::CodecUnsupported(_)
+            | Self::DeviceUnavailable(_)
             | Self::InvalidResponse(_)
             | Self::StartupTimeout(_)
             | Self::SourceFormatChanged(_)
@@ -1693,6 +1695,8 @@ struct LiveTvSession {
     /// True while this session holds the seat it reserved on `transport` at
     /// admission and has neither attached nor given it back.
     seat_reserved: AtomicBool,
+    /// This start is on the cluster Features row already.
+    start_counted: AtomicBool,
     consumer: StdMutex<Option<Arc<dvr::ViewerConsumer>>>,
 }
 
@@ -4560,21 +4564,20 @@ impl LiveTvManager {
         self: &Arc<Self>,
         request: LiveTvStartRequest,
     ) -> Result<LiveTvProvisional, LiveTvError> {
-        let result = self.start_local_inner(request.clone()).await;
+        let mut attempted = false;
+        let result = self
+            .start_local_inner(request.clone(), &mut attempted)
+            .await;
+        if let (true, Err(error)) = (attempted, &result) {
+            self.record_start(Err(error));
+        }
         if let Ok(response) = &result {
-            if let Err(error) = self
-                .resource_advance(
-                    &request,
-                    plurx_core::live_tv_resource::StartPhase::Active,
-                    serde_json::to_string(response).ok(),
-                )
-                .await
-            {
-                // The viewer gets this error, so the worker row counts it.
-                let result = Err(error);
-                self.record_start_outcome(&result);
-                return result;
-            }
+            self.resource_advance(
+                &request,
+                plurx_core::live_tv_resource::StartPhase::Active,
+                serde_json::to_string(response).ok(),
+            )
+            .await?;
         }
         // A refused replay is not authority to fail the original operation.
         // The original reservation keeps custody until a tuner worker takes
@@ -4582,37 +4585,57 @@ impl LiveTvManager {
         if result.is_err() {
             self.metrics.starts_failed.fetch_add(1, Ordering::Relaxed);
         }
-        self.record_start_outcome(&result);
         result
     }
 
-    /// The one place a start reaches this node's Live TV worker row: one
-    /// outcome per start, whatever device reads it made on the way. A replay
-    /// that recovered a session was counted when that session was created.
-    fn record_start_outcome(&self, result: &Result<LiveTvProvisional, LiveTvError>) {
+    /// Count one start on this node's Live TV worker row.
+    fn record_start(&self, result: Result<(), &LiveTvError>) {
         use crate::cluster_features::{Feature, Reason};
-        let recorder = self
-            .feature_recorder
+        let (reason, detail) = match result {
+            Ok(()) => (Reason::Started, ""),
+            Err(error) => match error.worker_outcome() {
+                Some(reason) => (reason, error.code()),
+                None => return,
+            },
+        };
+        self.feature_recorder
             .get()
             .copied()
-            .unwrap_or_else(crate::cluster_features::recorder);
-        match result {
-            Ok(start) => {
-                if start.outcome == LiveTvStartOutcome::Created {
-                    recorder.record(Feature::LivetvWorkers, Reason::Started, "");
-                }
-            }
-            Err(error) => {
-                if let Some(reason) = error.worker_outcome() {
-                    recorder.record(Feature::LivetvWorkers, reason, error.code());
-                }
-            }
-        }
+            .unwrap_or_else(crate::cluster_features::recorder)
+            .record(Feature::LivetvWorkers, reason, detail);
     }
 
+    /// Count a session's start once, by whichever settles it first: its
+    /// publication, a waiter's verdict or its end. Waiters may be gone (an
+    /// ingress gives up before a feeding start does) and replays may add more,
+    /// so no single request can own the count.
+    fn record_session_start(&self, session: &LiveTvSession, result: Result<(), &LiveTvError>) {
+        if result.is_err_and(|error| error.worker_outcome().is_none())
+            || session.start_counted.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        self.record_start(result);
+    }
+
+    async fn wait_for_session_start(
+        &self,
+        session: Arc<LiveTvSession>,
+        recovered: bool,
+    ) -> Result<LiveTvProvisional, LiveTvError> {
+        let result = wait_for_startup(Arc::clone(&session), recovered).await;
+        self.record_session_start(&session, result.as_ref().map(|_| ()));
+        result
+    }
+
+    /// `attempted` is true on return when this request itself tried to start a
+    /// session and got none: the caller counts that error. Errors before the
+    /// attempt (addressing, the fence, the settings) and replays are not it,
+    /// and a session counts its own start.
     async fn start_local_inner(
         self: &Arc<Self>,
         request: LiveTvStartRequest,
+        attempted: &mut bool,
     ) -> Result<LiveTvProvisional, LiveTvError> {
         let started = tokio::time::Instant::now();
         validate_start_request(&request)?;
@@ -4633,8 +4656,9 @@ impl LiveTvManager {
             self.metrics
                 .starts_recovered
                 .fetch_add(1, Ordering::Relaxed);
-            return wait_for_startup(session, true).await;
+            return self.wait_for_session_start(session, true).await;
         }
+        *attempted = true;
 
         // A start never rides the five-minute stale projection. The owner
         // refreshes this exact row immediately before admission so a removed
@@ -4763,6 +4787,7 @@ impl LiveTvManager {
             }),
             transport: StdMutex::new(None),
             seat_reserved: AtomicBool::new(false),
+            start_counted: AtomicBool::new(false),
             consumer: StdMutex::new(None),
         });
 
@@ -4822,7 +4847,10 @@ impl LiveTvManager {
                 }
                 // A concurrent identical request may have won while the lineup
                 // refresh was in flight. Recover it without consuming capacity.
-                if let Some(existing) = registry.request_session(&request)? {
+                let recovered = registry
+                    .request_session(&request)
+                    .inspect_err(|_| *attempted = false)?;
+                if let Some(existing) = recovered {
                     break (Some(existing), None);
                 }
                 if !registry.recovery_history_admits() {
@@ -4901,6 +4929,8 @@ impl LiveTvManager {
                     .min(started + STARTUP_TIMEOUT);
             let _ = tokio::time::timeout_at(budget, leaving.closed()).await;
         };
+        // From here the session counts its own start.
+        *attempted = false;
         if let Some(existing) = raced_session {
             drop((admission, viewer_reservation));
             if !same_start(&existing.request, &request) {
@@ -4911,7 +4941,7 @@ impl LiveTvManager {
             self.metrics
                 .starts_recovered
                 .fetch_add(1, Ordering::Relaxed);
-            return wait_for_startup(existing, true).await;
+            return self.wait_for_session_start(existing, true).await;
         }
         let kind = match (opened.as_ref(), warm_facts) {
             (Some(_), Some(facts)) => LiveStartKind::Warm(Box::new(facts)),
@@ -4949,7 +4979,7 @@ impl LiveTvManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker);
         self.metrics.starts_created.fetch_add(1, Ordering::Relaxed);
-        wait_for_startup(session, false).await
+        self.wait_for_session_start(session, false).await
     }
 
     fn session_for_request(
@@ -7498,6 +7528,15 @@ async fn run_live_session(
         let error = result.as_ref().err().cloned().unwrap_or_else(|| {
             LiveTvError::CapabilityExpired("the live-TV session stopped".into())
         });
+        // A start abandoned after its budget failed; one abandoned sooner is
+        // only a viewer who left.
+        let abandoned_late = result.is_ok() && session.started.elapsed() >= STARTUP_TIMEOUT;
+        let timeout = LiveTvError::StartupTimeout("the start was abandoned unpublished".into());
+        if let Some(owner) = manager.upgrade() {
+            let cause = if abandoned_late { &timeout } else { &error };
+            // A published start is already counted.
+            owner.record_session_start(&session, Err(cause));
+        }
         let mut state = session
             .state
             .lock()
@@ -8169,6 +8208,7 @@ async fn run_live_session_inner(
                                 tokio::time::Instant::now(),
                             );
                             drop(state);
+                            owner.record_session_start(session, Ok(()));
                             session.record_codec_qualification_publication(
                                 owner.encoding.as_ref(),
                                 admission.as_ref(),
