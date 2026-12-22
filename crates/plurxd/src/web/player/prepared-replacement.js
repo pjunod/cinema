@@ -318,7 +318,15 @@ function handlePreparedReplacementAction(p,action){
   if(existing&&existing.actionId===action.action_id) return existing;
   if(existing) abandonPreparedReplacement(p,"aborted","superseded by a newer preparation");
   const shared=preparedSharedSuccessor(p,action);
-  if(shared===false) return null;
+  if(shared===false){
+    // Refused before a preparation state exists, so no later failure path can
+    // settle the enhancement stage this offer was meant to finish.
+    const enhancement=typeof playbackEnhancementFromWire==="function"?playbackEnhancementFromWire(action.enhancement):null;
+    if(enhancement&&preparedEnhancementPending(enhancement))
+      declinePreparedEnhancement(p,{enhancementStatus:{stage:"preparing"},
+        enhancementIntent:p.controlIntentGeneration||0},"offer_unbound");
+    return null;
+  }
   return beginPreparedReplacement(p,action,shared);
 }
 // A Shared session's successor is B's own second B session. Its offer binds

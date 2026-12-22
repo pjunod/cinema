@@ -88,3 +88,28 @@ test("clearing a predecessor's report keeps the chip during an owned enhancement
   c.clearEffectiveProcessing(p);
   assert.equal(c.playerEnhancementChip(p),"");
 });
+
+test("a shared enhancement offer that does not bind ends the chip as a decline",()=>{
+  const offer=enhancement=>{
+    const c=ctx();
+    c.window=c;
+    c.document={getElementById:()=>null};
+    c.PlurxPlaybackControl={validPreparation:()=>true};
+    c.SHARED_DECISION={successor(){throw new Error("the offer names another source");}};
+    for(const name of ["clientLog","playbackContext","raisePlaybackSurface","playbackSurfaceGeneration",
+      "fallBackDirectedChange","notifyPlaybackControl","renderPlayerInfo"]) c[name]=()=>{};
+    vm.runInContext(fs.readFileSync("crates/plurxd/src/web/player/prepared-replacement.js","utf8"),c);
+    const p={fileContext:{source_ref:{kind:"remote"}},controlIntentGeneration:4,
+      enhancementStatus:{stage:"preparing",reason:null},enhancementStatusIntent:4};
+    c.PLAYER=p;
+    assert.equal(c.handlePreparedReplacementAction(p,{action_id:"offer",session_id:"successor",enhancement}),null);
+    // The settled server omits the stage from here on.
+    p.enhancementStatus=c.nextEnhancementStatus(p.enhancementStatus,null,null,true,true);
+    return c.playerEnhancementChip(p);
+  };
+  const declined=offer({active:["FEL"],details:[],requires_effective_processing:true});
+  assert.match(declined,/Enhancement · declined/);
+  assert.match(declined,/did not match this playback/);
+  assert.doesNotMatch(declined,/enh-ring/);
+  assert.match(offer(undefined),/Enhancement · preparing/,"an ordinary offer does not settle the enhancement");
+});
