@@ -1153,6 +1153,7 @@ where
     .await
     .ok()
     .flatten();
+    #[cfg(target_os = "linux")]
     let android_vod = platform == Some(crate::playback_control::ClientPlatform::Android)
         && intent.request.presentation == crate::transcode::Presentation::Vod
         && state.hls_route_hooks.get().primes_prepared_successor();
