@@ -180,9 +180,9 @@ class GateRepairCase(unittest.TestCase):
             for change in ({'tree': 'e' * 40},
                            {'dirty_paths': [repair.FAST_LANE_PYTHON_RECEIPT, 'crates/x.rs']},
                            {'untracked_paths': []},
-                           {'dirty_paths': ['verification/durable-jobs/mapping.json'],
-                            'untracked_paths': ['verification/durable-jobs/mapping.json']},
-                           {'governed_dirty_paths': ['verification/durable-jobs/model.tla']},
+                           {'dirty_paths': ['formal/durable-jobs/mapping.json'],
+                            'untracked_paths': ['formal/durable-jobs/mapping.json']},
+                           {'governed_dirty_paths': ['formal/durable-jobs/model.tla']},
                            {'governed_dirty_sha256': {'x': '0' * 64}}):
                 with self.subTest(change=change):
                     self.assertFalse(repair.formal_source_clean({**dirty, **change}, SOURCE))

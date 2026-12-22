@@ -368,7 +368,7 @@ test deliberately_skipped ... ignored
         import hashlib
         path = '.forgejo/workflows/ci.yml'
         current = mirror_guard.read_file(path, binary=True)
-        reviewed = proof.retention.git_bytes('1ad9d408016d5dd85b4093c234919cf80811538d', path)
+        reviewed = proof.retention.git_bytes('adf7d07ff2fdb6234c850dddb2d3c2181887a3ba', path)
         step = (b'      - name: Test binge screens keep work on screen and focus in place in a real browser\n'
                 b'        run: make web-binge-browser-check\n')
         self.assertEqual(current.count(step), 1)
@@ -385,6 +385,22 @@ test deliberately_skipped ... ignored
 
         self.assertEqual(proof.COVERAGE_WORKFLOW_BASES[implicit_digest(current)],
                          proof.COVERAGE_WORKFLOW_BASES[implicit_digest(reviewed)])
+
+    def test_root_layout_projection_is_one_way_and_matches_main_lane_workflows(self):
+        import glob
+        # The projection maps moved paths onto the reviewed spelling. No live
+        # workflow may use a reviewed (pre-move) spelling itself, or a revert
+        # to the old path would hash as reviewed.
+        for path in sorted(glob.glob('.forgejo/workflows/*.yml')):
+            raw = mirror_guard.read_file(path, binary=True)
+            for moved, reviewed in mirror_guard._ROOT_LAYOUT_PATHS:
+                with self.subTest(path=path, reviewed=reviewed):
+                    self.assertNotIn(reviewed, raw.replace(moved, b''))
+        # Each pair names a path that a live workflow uses.
+        workflows = b''.join(mirror_guard.read_file(path, binary=True)
+                             for path in glob.glob('.forgejo/workflows/*.yml'))
+        for moved, _ in mirror_guard._ROOT_LAYOUT_PATHS:
+            self.assertIn(moved, workflows)
 
     def test_playback_info_browser_step_preserves_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
