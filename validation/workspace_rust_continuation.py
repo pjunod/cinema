@@ -596,7 +596,7 @@ def without_full_rust_fixture_storage(raw):
 
 def pinned_workflow(raw):
     try:
-        recipe_pins.require_reviewed_workflow('ci.yml', raw)
+        recipe_pins.require_reviewed_workflow('ci.yml', raw, baseline=DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE)
     except receipts.ReceiptError:
         return False
     return True
@@ -605,8 +605,8 @@ def pinned_workflow(raw):
 def continuation_preflight_recipe(raw):
     raw = mirror_guard.historical_recipe(raw)
     if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' in raw and pinned_workflow(raw):
-        # Every job a receipt relies on is reviewed, so this workflow stands for
-        # the same uninstrumented baseline the reviewed whole files stood for.
+        # Each pin says its recipe still does what this baseline does. A recipe
+        # reviewed without that statement is refused here and cuts old passes.
         raw = retention.git_bytes(DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, '.github/workflows/ci.yml')
         receipts.require(raw is not None and hashlib.sha256(raw).hexdigest() == DAEMON_RECOVERY_WORKFLOW_SHA256,
                          'Reviewed uninstrumented coverage baseline is missing')

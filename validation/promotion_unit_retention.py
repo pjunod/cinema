@@ -93,7 +93,7 @@ PROTOCOL_PATHS = {
     # Receipt adoption machinery decides what runs, not what a unit proves.
     'validation/main_preflight_adoption.py', 'validation/main_unit_receipts.py',
 }
-RECIPE_PIN_PATH = re.compile(r'validation/recipe-pins/[A-Za-z0-9_.-]+/[a-z0-9_-]+\.sha256')
+RECIPE_PIN_PATH = re.compile(r'validation/recipe-pins/[A-Za-z0-9_.-]+/[a-z0-9_-]+\.(?:sha256|independent)')
 
 
 def is_protocol_path(path):

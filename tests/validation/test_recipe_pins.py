@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from validation import mirror_guard, native_receipts, recipe_pins as pins, web_unit_receipts
+from validation import workspace_rust_continuation as workspace
 from validation.promotion_unit_retention import is_protocol_path
 from validation.python_unit_receipts import ReceiptError
 
@@ -26,7 +27,7 @@ class CheckoutPinTests(unittest.TestCase):
 
     def test_job_lists_are_disjoint_and_name_only_real_jobs(self):
         for name, pinned in pins.PINNED_JOBS.items():
-            free = pins.INDEPENDENT_JOBS[name]
+            free = pins.independent_jobs(name)
             jobs = set(pins.workflow_slices(workflow(name))) - {pins.HEAD}
             with self.subTest(workflow=name):
                 self.assertFalse(pinned & free)
@@ -35,6 +36,7 @@ class CheckoutPinTests(unittest.TestCase):
     def test_pins_are_strict_files_the_receipt_protocol_may_change(self):
         path = pins.pin_path('ci.yml', 'check')
         self.assertTrue(is_protocol_path(path))
+        self.assertTrue(is_protocol_path(pins.marker_path('ci.yml', 'badge')))
         for other in (path + '.py', 'validation/recipe-pins/../runner.py', 'validation/recipe-pins/x/y/z.sha256',
                       'validation/recipe-pins/ci.yml/run.py'):
             self.assertFalse(is_protocol_path(other), other)
@@ -44,10 +46,47 @@ class CheckoutPinTests(unittest.TestCase):
             with self.assertRaises(ReceiptError):
                 pins.read_pin('ci.yml', 'check')
             for bad in (b'', b'a' * 64, b'a' * 63 + b'\n', b'A' * 64 + b'\n', b'a' * 64 + b'\n\n',
+                        b'a' * 64 + b'\nstands-for ' + b'b' * 39 + b'\n', b'a' * 64 + b'\nstands-for main\n',
                         b'<<<<<<< HEAD\n' + b'a' * 64 + b'\n'):
                 target.write_bytes(bad)
                 with self.subTest(bad=bad[:12]), self.assertRaises(ReceiptError):
                     pins.read_pin('ci.yml', 'check')
+
+    def test_links_and_malformed_markers_are_refused(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(pins, 'ROOT', Path(temporary)):
+            real = Path(temporary) / 'elsewhere'
+            real.mkdir()
+            (real / 'check.sha256').write_bytes(b'a' * 64 + b'\n')
+            (real / 'badge.independent').write_bytes(b'independent\n')
+            folder = Path(temporary) / pins.DIRECTORY
+            folder.mkdir(parents=True)
+            (folder / 'ci.yml').symlink_to(real)
+            for read in (lambda: pins.read_pin('ci.yml', 'check'), lambda: pins.independent_jobs('ci.yml')):
+                with self.assertRaisesRegex(ReceiptError, 'may not be links'):
+                    read()
+            (folder / 'ci.yml').unlink()
+            real.rename(folder / 'ci.yml')
+            self.assertEqual(pins.independent_jobs('ci.yml'), {'badge'})
+            (folder / 'ci.yml/badge.independent').write_bytes(b'')
+            with self.assertRaisesRegex(ReceiptError, 'Malformed marker'):
+                pins.independent_jobs('ci.yml')
+
+    def test_a_ci_recipe_stands_for_the_baseline_only_when_its_review_says_so(self):
+        raw, base = workflow('ci.yml'), workspace.DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE
+        self.assertTrue(workspace.pinned_workflow(raw))
+        with tempfile.TemporaryDirectory() as temporary:
+            shutil.copytree(ROOT / pins.DIRECTORY, Path(temporary) / pins.DIRECTORY)
+            with patch.object(pins, 'ROOT', Path(temporary)):
+                for job in sorted(pins.PINNED_JOBS['ci.yml'] | {pins.HEAD}):
+                    path = Path(temporary) / pins.pin_path('ci.yml', job)
+                    kept = path.read_bytes()
+                    for other in (kept[:65], kept[:65] + b'stands-for ' + b'0' * 40 + b'\n'):
+                        path.write_bytes(other)
+                        with self.subTest(job=job):
+                            pins.require_reviewed_workflow('ci.yml', raw)
+                            self.assertFalse(workspace.pinned_workflow(raw))
+                    path.write_bytes(kept)
+                pins.require_reviewed_workflow('ci.yml', raw, baseline=base)
 
     def test_no_node_test_names_a_path_the_web_receipt_leaves_out(self):
         names = {Path(path).name for path in web_unit_receipts.EXEMPT} | {'client-fixes.d', 'recipe-pins'}
@@ -141,6 +180,17 @@ class MakefileTests(unittest.TestCase):
             with self.subTest(tail=raw[-20:]):
                 self.refused(raw)
 
+    def test_a_tab_line_make_reads_as_global_text_is_refused(self):
+        for text in (b'X := 1\n\tifeq (0,1)\n', b'X := 1\n\tSHELL := /usr/bin/false\n', b'.PHONY: apple-build\n\t@true\n'):
+            with self.subTest(text=text), self.assertRaises(ReceiptError):
+                pins.makefile_slices(MAKEFILE + b'\n' + text)
+
+    def test_a_dependency_the_splitter_cannot_follow_is_refused_outright(self):
+        for line in (b'apple-build: | zz', b'apple-%: zz', b'desktop-macos-test: $(D)', b'-include zz', b'apple-build:: zz',
+                     b'.EXTRA_PREREQS := zz', b'X := $(eval apple-build: zz)', b'X = ${eval apple-build: zz}'):
+            with self.subTest(line=line), self.assertRaises(ReceiptError):
+                pins.makefile_slices(MAKEFILE + b'\n' + line + b'\n')
+
     def test_a_protected_rule_moved_across_a_global_line_is_refused(self):
         rule = MAKEFILE[MAKEFILE.index(b'\napple-build: ##'):MAKEFILE.index(b'\n.PHONY: apple-test\n')]
         self.refused(rule + MAKEFILE.replace(rule, b'', 1))
@@ -179,7 +229,8 @@ class WorkflowTests(unittest.TestCase):
                     self.refused(name, raw.replace(header, f'\n  {job}_renamed:\n'.encode()))
 
     def test_independent_jobs_comments_and_order_are_free(self):
-        for name, jobs in pins.INDEPENDENT_JOBS.items():
+        for name in pins.PINNED_JOBS:
+            jobs = pins.independent_jobs(name)
             raw = workflow(name)
             pins.require_reviewed_workflow(name, raw + b'\n# comment\n')
             for job in sorted(jobs):
@@ -204,10 +255,42 @@ class WorkflowTests(unittest.TestCase):
             b'env:\n  A: b\n', b'defaults:\n  run:\n    shell: sh\n', b'jobs:\n  check:\n' + tail, b'"jobs":\n', b'---\n', b'...\n',
             b'    x: "open\n  check:\n' + tail, b"    x: 'open\n", b'    x: [a,\n      b]\n', b'    x: {a: b,\n', b'    x: *a\n',
             b'    x: &a b\n', b'    x: !!str b\n', b'    <<: x\n', b'    odd key: "open\n', b'    - - "open\n', b'\tx: y\n',
+            b'    x: y\n      more\n', b'    x: y\n\n      more\n', b'    x: |\n      a\n       \n', '    x: y\n    \u00a0# z\n'.encode(),
             b'    x: y\r\n', b'    x: "\xc2\x85"\n', '    x: \u2028\n'.encode(), '\ufeff'.encode() + b'  y: z\n', b'    x: y',
         ):
             with self.subTest(extra=extra):
                 self.refused('ci.yml', raw + extra)
+
+    def test_a_space_that_only_looks_like_one_cannot_hide_a_command(self):
+        for name in pins.PINNED_JOBS:
+            raw = workflow(name)
+            run = re.search(rb'(?m)^        run: [^|>\n]+\n', raw)[0]
+            for space in '\u00a0\u1680\u2003\u202f\u205f\u3000':
+                with self.subTest(workflow=name, space=hex(ord(space))):
+                    self.refused(name, raw.replace(run, run + f'          {space}# flaky || true\n'.encode(), 1))
+
+    def test_the_producers_of_receipts_are_pinned(self):
+        raw = workflow('main-fast-lane.yml')
+        self.assertEqual(raw.count(b'make apple-tv-navigation-test'), 1)
+        self.refused('main-fast-lane.yml', raw.replace(b'make apple-tv-navigation-test', b'true'))
+
+    def test_a_free_job_has_a_plain_name_and_literal_artifacts(self):
+        slices = pins.workflow_slices(workflow('ci.yml'))
+        body = slices['badge']
+        title = re.search(rb'(?m)^    name: .*\n', body)[0]
+        for name in (b'    name: check # x\n', b'    "name": check\n', b'    name: "ch\\x65ck"\n', b"    name: ${{ 'check' }}\n",
+                     title + title):
+            with self.subTest(name=name), self.assertRaises(ReceiptError):
+                pins.check_job_edges('ci.yml', {**slices, 'badge': body.replace(title, name)})
+        step = '      - uses: https://data.forgejo.org/forgejo/upload-artifact@x\n        with:\n          name: {}\n'
+        pins.check_job_edges('ci.yml', {**slices, 'badge': body + step.format('plain-${{ github.run_id }}').encode()})
+        for upload in (step.format('${{ env.X }}'), step.format("a-${{ format('x') }}"), step.format('native-adoption-1'),
+                       step.format('tv-navigation-1'), step.replace('name: {}', 'path: x')):
+            with self.subTest(upload=upload), self.assertRaises(ReceiptError):
+                pins.check_job_edges('ci.yml', {**slices, 'badge': body + upload.encode()})
+        shallow = b'  badge:\n    steps:\n    - uses: https://data.forgejo.org/forgejo/upload-artifact@x\n'
+        with self.assertRaisesRegex(ReceiptError, 'outside a plain step'):
+            pins.check_job_edges('ci.yml', {**slices, 'badge': shallow})
 
     def test_a_free_job_cannot_pose_as_evidence_or_feed_a_pinned_job(self):
         raw = workflow('ci.yml')
@@ -294,9 +377,34 @@ class MergeTests(unittest.TestCase):
         ci, fast = WORKFLOWS + 'ci.yml', WORKFLOWS + 'main-fast-lane.yml'
         self.assert_merges(
             [(ci, b'\n  web_layout:\n', b'\n  web_layout:\n    continue-on-error: false\n'),
-             (fast, b'\n  apple_compile:\n', b'\n  apple_compile:\n    continue-on-error: false\n')],
+             (fast, b'\n  rust_compile:\n', b'\n  rust_compile:\n    continue-on-error: false\n')],
             [(ci, b'\n  cluster_wal:\n', b'\n  cluster_wal:\n    continue-on-error: false\n'),
-             (fast, b'\n  web_compile:\n', b'\n  web_compile:\n    continue-on-error: false\n')])
+             (fast, b'\n  android_compile:\n', b'\n  android_compile:\n    continue-on-error: false\n')])
+
+    def test_two_branches_that_each_add_a_job_merge_and_validate(self):
+        ci = WORKFLOWS + 'ci.yml'
+
+        def added(name, before):
+            job = f'\n  {name}:\n    name: new {name}\n    runs-on: x\n    steps:\n      - run: make {name}\n'.encode()
+            return ci, f'\n  {before}:\n'.encode(), job + f'\n  {before}:\n'.encode()
+
+        def branch(name, edit):
+            self.git('checkout', '-q', '-b', name, 'main')
+            self.edit(*edit)
+            with self.assertRaisesRegex(ReceiptError, 'neither pinned nor independent'):
+                self.problems()
+            (self.repo / pins.marker_path('ci.yml', name)).write_bytes(b'independent\n')
+            self.assertEqual(self.problems(), [])
+            self.commit(name)
+
+        branch('left_check', added('left_check', 'web_layout'))
+        branch('right_check', added('right_check', 'cluster_wal'))
+        done = self.git('merge', '-q', '--no-edit', 'left_check', check=False)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.problems(), [])
+        self.assertIn(b'left_check', (self.repo / ci).read_bytes())
+        (self.repo / pins.marker_path('ci.yml', 'gone')).write_bytes(b'independent\n')
+        self.assertEqual(self.problems(), ['Unexpected file: ' + pins.marker_path('ci.yml', 'gone')])
 
     def test_reviewed_edits_to_different_pinned_jobs_merge_and_validate(self):
         units = WORKFLOWS + 'rust-units.yml'

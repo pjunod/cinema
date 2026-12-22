@@ -7,8 +7,8 @@ Here a file is split into slices and each protected slice has its own pin in
 `validation/recipe-pins/<file>/<slice>.sha256`, so unrelated edits touch no
 common line and their merge validates with the pins it already has.
 
-The split is subtractive. A slice may go unpinned only when it is on a named
-list of independent jobs, or is a Makefile rule of the plainest form that no
+The split is subtractive. A slice may go unpinned only when it is a job
+marked independent, or is a Makefile rule of the plainest form that no
 protected rule depends on. Everything else is hashed, and a construct the
 splitter cannot place is refused. docs/ci/RECIPE-PINS.md has the rules.
 
@@ -37,34 +37,23 @@ NATIVE_RULES = ('apple-build', 'apple-tv-navigation-test', 'desktop-macos-build'
 WEB_RULES = ('web-unit-check',)
 MAKE_RULES = frozenset(NATIVE_RULES + WEB_RULES)
 
-# Jobs whose bytes no receipt relies on. A job in neither this list nor the
-# pin directory is refused, so a new job needs a decision before it is free.
-INDEPENDENT_JOBS = {
-    'ci.yml': frozenset({
-        'mobile_version', 'structure', 'rust_compile', 'cluster_store_legacy',
-        'cluster_store_shards', 'cluster_store_shadow', 'cluster_store', 'cluster_topology',
-        'cluster_transport_recovery_contracts', 'cluster_transport_recovery_voter',
-        'cluster_transport_recovery_learner', 'cluster_transport_recovery', 'cluster_wal',
-        'cluster_daemon', 'web_layout', 'vod_web', 'android_jvm', 'android_apks',
-        'android_device', 'package_smoke', 'publish_main', 'rust_coverage',
-        'rust_coverage_report', 'badge',
-    }),
-    'main-fast-lane.yml': frozenset({
-        'worker_control_proof', 'rust_compile', 'web_compile', 'apple_compile', 'android_compile',
-    }),
-    'rust-units.yml': frozenset(),
-}
+# A job outside this table needs its own marker file, <job>.independent, so two
+# branches that each add a job touch no common line. A job with neither is refused.
 PINNED_JOBS = {
     'ci.yml': frozenset({'scope', 'preflight', 'check', 'apple', 'pr_gate'}),
     'main-fast-lane.yml': frozenset({
         'paperwork', 'scope', 'structure', 'preflight', 'rust_units', 'promotion_gate',
+        'web_compile', 'apple_compile',  # these two produce the web and native receipts
     }),
     'rust-units.yml': frozenset({
         'select', 'rust_units_archive', 'shard', 'verdict', 'rust_units_baseline', 'gate',
     }),
 }
 # Artifacts a pinned job reads as evidence. An independent job may not upload one.
-EVIDENCE_ARTIFACTS = re.compile(r'official-rust|source-gate|effort-qualification|rust-units-')
+EVIDENCE_ARTIFACTS = re.compile(r'official-rust|source-gate|effort-qualification|rust-units-'
+                                r'|native-adoption|web-unit-adoption|tv-navigation|formal-model')
+_JOB_TITLE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_ ,/().-]*(?:\$\{\{ matrix\.[a-z_]+ \}\}\)?)?')
+_ARTIFACT = re.compile(r'[a-z][a-z0-9-]*(?:\$\{\{ (?:matrix|github)\.[a-z_]+ \}\}-?)*')
 WHOLE_FILES = ('.config/nextest.toml', 'rust-toolchain.toml', 'validation/evidence.py',
                'validation/rust-unit-inputs.toml', 'validation/rust_units.py')
 
@@ -80,6 +69,13 @@ _PHONY = re.compile(rf'\.PHONY: ({_NAMES})')
 # receipt still need identical Makefiles and identical test sources.
 _NODE_TEST = r'tests/(?:web|playback)/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.test\.js'
 _NODE_LINE = re.compile(rf'\t@node (?:--test )?{_NODE_TEST}(?: {_NODE_TEST})*')
+_NAMED = r'[A-Za-z_][A-Za-z0-9_]*'
+_ASSIGN = rf'(?:(?:override|export) )*{_NAMED} *(?:\?=|\+=|:=|::=|=)'
+# What the frame may hold. Any of these is hashed; a line that could give a
+# protected rule a prerequisite this splitter does not follow is refused.
+_FRAME_LINE = re.compile(
+    rf'(?s)(?:{_ASSIGN}.*|\.DEFAULT_GOAL :?= .*|{_NAMES}: {_ASSIGN}.*|\.(?!PHONY|EXTRA_PREREQS)[A-Z_]+:(?: {_NAMES})?'
+    rf'|(?:un)?export(?: {_NAMED})+|(?:ifdef|ifndef) {_NAMED}|(?:else )?(?:ifeq|ifneq) .*|else|endif)')
 _SHELL_COMMENT = re.compile(r'\t# [^$\\]*')
 
 
@@ -107,6 +103,8 @@ def _text(raw, what):
         text = raw.decode('utf-8')
     except UnicodeDecodeError:
         raise ReceiptError(what + ' is not UTF-8') from None
+    require(not any(mark.isspace() and mark not in ' \t\n' for mark in text),
+            what + ' has a space that only looks like one')
     require(text.endswith('\n') and not re.search('[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ufeff]', text),
             what + ' has characters that hide line structure')
     return text
@@ -182,17 +180,17 @@ def makefile_slices(raw):
             kept = sorted(protected.intersection(phony[1].split()))
             if kept:
                 frame.append('.PHONY: ' + ' '.join(kept))
-                current = frame
-            else:
-                current = []
+            current = None
             continue
         if word in ('ifdef', 'ifndef', 'ifeq', 'ifneq') or re.match(r'(ifeq|ifneq)\(', word):
             depth += 1
         elif word == 'endif':
             depth -= 1
             require(depth >= 0, 'Makefile conditional is unbalanced')
+        require(_FRAME_LINE.fullmatch(line) is not None and not re.search(r'\$[({]eval\b', line),
+                'Makefile has a global line of an unsupported form')
         frame.append(line)
-        current = frame
+        current = None  # make reads a tab line here as more global text, not a recipe
     require(depth == 0, 'Makefile conditional is unbalanced')
     require(MAKE_RULES <= set(slices), 'A protected Makefile rule is conditional')
     for name, kept in slices.items():
@@ -224,7 +222,8 @@ def workflow_slices(raw):
     for number, line in enumerate(lines, 1):
         where = f'workflow line {number}'
         indent = len(line) - len(line.lstrip(' '))
-        if not line.strip():
+        if not line.strip(' '):
+            require(not line, where + ' holds only spaces')
             if block is not None:
                 blank.append(line)
             continue
@@ -236,7 +235,7 @@ def workflow_slices(raw):
                 continue
             block = None
         blank = []
-        if line.lstrip().startswith('#'):
+        if line[indent:].startswith('#'):
             continue
         content = line[indent:]
         key = _KEY.fullmatch(line)
@@ -265,6 +264,7 @@ def workflow_slices(raw):
         closed = _CLOSED.fullmatch(value) is not None
         require(value[:1] not in ('"', "'", '[', '{') or closed, where + ' opens a value it does not close')
         require(key is not None or closed or not re.search(r':(?: |$)', value), where + ' has a key of another form')
+        require(key is not None or content.startswith('- '), where + ' continues a value from the line above')
         if _BLOCK.fullmatch(value):
             require('+' not in value.split()[0], where + ' keeps trailing blank lines')
             block = len(key[1]) if key else indent
@@ -275,23 +275,68 @@ def workflow_slices(raw):
 
 
 def check_job_edges(workflow, slices):
-    """A pinned job may take only a result, never a value, from a free job."""
-    pinned, free = PINNED_JOBS[workflow], INDEPENDENT_JOBS[workflow]
+    """A pinned job may take only a result, never a value, from a free job.
+
+    The title and artifact rules stop accidents. A consumer still authenticates
+    the run, the job and the artifact it reads.
+    """
+    pinned, free = PINNED_JOBS[workflow], independent_jobs(workflow)
     jobs = set(slices) - {HEAD}
+    require(not pinned & free, 'job is both pinned and independent: ' + ', '.join(sorted(pinned & free)))
     require(jobs >= pinned, 'workflow lost a pinned job: ' + ', '.join(sorted(pinned - jobs)))
     require(jobs <= pinned | free,
             'workflow has a job that is neither pinned nor independent: ' + ', '.join(sorted(jobs - pinned - free)))
-    titles = [(re.findall(rb'(?m)^    name: *(.*)$', slices[name]) or [name.encode()])[0].strip(b' "\'')
-              for name in jobs]
+    titles = [job_title(name, slices[name].decode(), name in pinned) for name in sorted(jobs)]
     require(len(titles) == len(set(titles)), 'workflow has two jobs with one name')
     for name in pinned:
         read = {item.decode() for item in re.findall(rb"needs\s*(?:\.\s*|\[\s*['\"])([A-Za-z0-9_-]+)(?:['\"]\s*\])?\s*"
                                                     rb"(?:\.\s*|\[\s*['\"])outputs", slices[name])}
         require(read <= pinned, f'pinned job {name} reads outputs of an independent job')
     for name in jobs & free:
-        for step in re.split(r'(?m)^      - ', slices[name].decode())[1:]:
-            require('upload-artifact' not in step or not EVIDENCE_ARTIFACTS.search(step),
-                    f'independent job {name} uploads a reviewed evidence artifact')
+        check_uploads(name, slices[name].decode())
+
+
+def job_title(name, text, pinned):
+    require(not re.search(r'(?m)^    ["\']', text), f'job {name} has a quoted key')
+    titles = re.findall(r'(?m)^    name:(.*)$', text)
+    require(len(titles) <= 1, f'job {name} has two names')
+    if not titles:
+        return name
+    require(pinned or _JOB_TITLE.fullmatch(titles[0].strip(' ')) is not None, f'job {name} has a name that is not plain text')
+    return titles[0].strip(' "\'')
+
+
+def check_uploads(name, text):
+    steps = [step for step in re.split(r'(?m)^      - ', text)[1:] if 'upload-artifact' in step]
+    require(text.count('upload-artifact') == sum(step.count('upload-artifact') for step in steps),
+            f'independent job {name} uploads outside a plain step')
+    for step in steps:
+        names = re.findall(r'(?m)^          name:(.*)$', step)
+        require(len(names) == 1 and _ARTIFACT.fullmatch(names[0].strip(' ')) is not None,
+                f'independent job {name} uploads an artifact without a literal name')
+        require(not EVIDENCE_ARTIFACTS.search(step), f'independent job {name} uploads a reviewed evidence artifact')
+
+
+def marker_path(workflow, job):
+    return f'{DIRECTORY}/{workflow}/{job}.independent'
+
+
+def independent_jobs(workflow):
+    folder = ROOT / DIRECTORY / workflow
+    require_real(folder)
+    found = set()
+    for path in folder.glob('*.independent'):
+        require_real(path)
+        require(path.read_bytes() == b'independent\n', 'Malformed marker: ' + marker_path(workflow, path.stem))
+        found.add(path.stem)
+    return frozenset(found)
+
+
+def require_real(path):
+    """No part of a pin's path below the checkout may be a link."""
+    while path != ROOT:
+        require(not path.is_symlink(), 'Recipe pins may not be links: ' + str(path.relative_to(ROOT)))
+        path = path.parent
 
 
 def pin_path(owner, name):
@@ -302,17 +347,21 @@ def owner_of(path):
     return path.rsplit('/', 1)[-1]
 
 
-def read_pin(owner, name):
+def read_pin(owner, name, baseline=None):
+    """The reviewed hash. With `baseline`, the pin must also say it stands for it."""
     path = ROOT / pin_path(owner, name)
-    require(path.is_file() and not path.is_symlink(), 'No reviewed pin: ' + pin_path(owner, name))
-    raw = path.read_bytes()
-    require(re.fullmatch(rb'[0-9a-f]{64}\n', raw) is not None, 'Malformed pin: ' + pin_path(owner, name))
-    return raw[:-1].decode()
+    require_real(path)
+    require(path.is_file(), 'No reviewed pin: ' + pin_path(owner, name))
+    found = re.fullmatch(rb'([0-9a-f]{64})\n(?:stands-for ([0-9a-f]{40})\n)?', path.read_bytes())
+    require(found is not None, 'Malformed pin: ' + pin_path(owner, name))
+    require(baseline is None or (found[2] or b'').decode() == baseline,
+            f'Pin does not stand for the reviewed baseline: {owner}/{name}')
+    return found[1].decode()
 
 
-def require_pinned(owner, slices, names, message):
+def require_pinned(owner, slices, names, message, baseline=None):
     for name in sorted(names):
-        require(digest(slices[name]) == read_pin(owner, name), f'{message}: {owner}/{name}')
+        require(digest(slices[name]) == read_pin(owner, name, baseline), f'{message}: {owner}/{name}')
 
 
 def require_reviewed_makefile(raw, rules, message='Unreviewed Makefile recipe'):
@@ -322,10 +371,10 @@ def require_reviewed_makefile(raw, rules, message='Unreviewed Makefile recipe'):
     require_pinned('Makefile', slices, set(slices) - others, message)
 
 
-def require_reviewed_workflow(workflow, raw, message='Unreviewed workflow recipe'):
+def require_reviewed_workflow(workflow, raw, message='Unreviewed workflow recipe', baseline=None):
     slices = workflow_slices(raw)
     check_job_edges(workflow, slices)
-    require_pinned(workflow, slices, PINNED_JOBS[workflow] | {HEAD}, message)
+    require_pinned(workflow, slices, PINNED_JOBS[workflow] | {HEAD}, message, baseline)
 
 
 def require_reviewed_file(path, raw, message='Unreviewed recipe file'):
@@ -358,6 +407,11 @@ def problems():
     """Stale, missing and orphan pins; empty when the directory is exact."""
     found = checkout_slices()
     result = []
+    expected = {pin_path(owner, name) for owner, name in found}
+    for workflow in PINNED_JOBS:
+        raw = mirror_guard.read_file(ROOT / '.forgejo/workflows' / workflow, binary=True)
+        jobs = set(workflow_slices(project_workflow(workflow, raw)))
+        expected |= {marker_path(workflow, job) for job in independent_jobs(workflow) & jobs}
     for (owner, name), raw in sorted(found.items()):
         try:
             current = read_pin(owner, name)
@@ -366,7 +420,6 @@ def problems():
             continue
         if current != digest(raw):
             result.append(f'Pin does not match the checkout: {owner}/{name}')
-    expected = {pin_path(owner, name) for owner, name in found}
     present = {path.relative_to(ROOT).as_posix() for path in (ROOT / DIRECTORY).rglob('*') if not path.is_dir()}
     result.extend('Unexpected file: ' + path for path in sorted(present - expected))
     return result
@@ -376,7 +429,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--write', nargs='+', metavar='FILE/SLICE', default=[],
                         help='record these slices as reviewed; name each one')
-    selected = parser.parse_args(argv).write
+    parser.add_argument('--stands-for', metavar='COMMIT',
+                        help='also record that the written ci.yml slices do what this baseline commit does')
+    options = parser.parse_args(argv)
+    selected, baseline = options.write, options.stands_for
+    require(baseline is None or (re.fullmatch('[0-9a-f]{40}', baseline)
+                                 and all(key.startswith('ci.yml/') for key in selected)),
+            '--stands-for takes a full commit and only ci.yml slices')
     found = {owner + '/' + name: (owner, name, raw) for (owner, name), raw in checkout_slices().items()}
     for key in selected:
         require(key in found, 'No such recipe slice: ' + key)
@@ -384,7 +443,7 @@ def main(argv=None):
         owner, name, raw = found[key]
         path = ROOT / pin_path(owner, name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(digest(raw) + '\n', encoding='ascii')
+        path.write_text(digest(raw) + '\n' + (f'stands-for {baseline}\n' if baseline else ''), encoding='ascii')
     remaining = problems()
     for problem in remaining:
         print(problem)
