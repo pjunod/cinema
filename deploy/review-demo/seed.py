@@ -23,28 +23,28 @@ WAIT_SECONDS = int(os.environ.get("CINEMA_DEMO_WAIT", "900"))
 LIBRARY = "Open Films"
 ARCHIVE = "https://archive.org/download/"
 
-# title, year, source, SHA-256, plot. All are Blender Foundation films under CC BY.
+# title, year, source, SHA-256, plot, seconds in to take the poster from. All are Blender Foundation films under CC BY.
 # Blender's own download site refuses AWS addresses, so these are the copies
 # published on the Internet Archive.
 FILMS = [
     ("Big Buck Bunny", "2008", "BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4",
      "46f62396c755e1ed0ab856a1521378d54196e125ef1a1643a199af087a15046b",
-     "A gentle giant rabbit takes his revenge on three woodland bullies."),
+     "A gentle giant rabbit takes his revenge on three woodland bullies.", 130),
     ("Elephants Dream", "2006", "ElephantsDream/ed_hd.mp4",
      "9766c83b135ef10df2d7f5b232058e93cef9199556b2cc44ca234b75e39b1e30",
-     "Two characters explore a strange and seemingly infinite machine."),
+     "Two characters explore a strange and seemingly infinite machine.", 60),
     ("Sintel", "2010", "Sintel/sintel-2048-stereo.mp4",
      "24820089e5882c604eec07d6a2382ab28d28a951909aea29b0ab63fb63d80299",
-     "A lonely young woman searches the world for the dragon she befriended."),
+     "A lonely young woman searches the world for the dragon she befriended.", 130),
     ("Tears of Steel", "2012", "Tears-of-Steel/tears_of_steel_720p.mov",
      "efa9062d9cdb7a338e40ad530dfdf234806743f29ae6a1a136b97ece4e588e8f",
-     "Warriors and scientists gather in Amsterdam to save the world from robots."),
+     "Warriors and scientists gather in Amsterdam to save the world from robots.", 280),
 ]
 LICENCE = "(c) Blender Foundation. Licensed under Creative Commons Attribution."
 
 
 def fetch_film(film):
-    title, year, source, sha256, plot = film
+    title, year, source, sha256, plot, poster_at = film
     target = MEDIA / f"{title}{Path(source).suffix}"
     if not target.exists():
         part = MEDIA.parent / f"{title}.download"
@@ -62,6 +62,15 @@ def fetch_film(film):
     nfo.write_text(f"<movie><title>{escape(title)}</title><premiered>{year}-01-01</premiered>"
                    f"<plot>{escape(plot)} {LICENCE}</plot></movie>\n")
     nfo.chmod(0o644)
+    # Without a poster of its own a film gets a wide frame, which looks wrong in
+    # Cinema's tall cards and in 0.12.0 takes taps meant for the films beside it.
+    poster = target.with_name(f"{title}-poster.jpg")
+    if not poster.exists():
+        part = MEDIA.parent / f"{title}.poster.jpg"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(poster_at), "-i", str(target),
+                        "-frames:v", "1", "-vf", "crop=ih*2/3:ih,scale=600:900", str(part)], check=True)
+        part.chmod(0o644)
+        part.rename(poster)
 
 
 def call(method, path, body=None, token=None):

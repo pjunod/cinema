@@ -106,18 +106,21 @@ class ReviewDemoSeed(unittest.TestCase):
         media = self.seed.MEDIA
         media.mkdir(parents=True)
 
-        def curl(command, check):
+        def run(command, check):
+            if command[0] == "ffmpeg":
+                return Path(command[-1]).write_bytes(b"poster")
             Path(command[command.index("-o") + 1]).write_bytes(b"film")
 
         namespace = fetch_film.__globals__
         good = hashlib.sha256(b"film").hexdigest()
         with mock.patch.dict(namespace, {"MEDIA": media}), \
-                mock.patch.object(namespace["subprocess"], "run", curl):
+                mock.patch.object(namespace["subprocess"], "run", run):
             with self.assertRaises(SystemExit):
-                fetch_film(("Wrong", "2000", "x/wrong.mp4", "0" * 64, "Plot"))
+                fetch_film(("Wrong", "2000", "x/wrong.mp4", "0" * 64, "Plot", 1))
             self.assertEqual(list(media.parent.glob("**/*.*")), [])
-            fetch_film(("Right", "2000", "x/right.mp4", good, "A & B"))
+            fetch_film(("Right", "2000", "x/right.mp4", good, "A & B", 1))
         self.assertEqual((media / "Right.mp4").read_bytes(), b"film")
+        self.assertEqual((media / "Right-poster.jpg").read_bytes(), b"poster")
         self.assertIn("A &amp; B", (media / "Right.nfo").read_text())
 
     def test_admin_is_claimed_before_the_downloads(self):
