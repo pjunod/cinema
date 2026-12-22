@@ -1508,6 +1508,8 @@ class VerdictTests(unittest.TestCase):
             (root / "bin").mkdir()
             tool = root / "bin" / "cargo-nextest"
             tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGUMENTS"\nprintf "%s" "$TMPDIR" > "$ARGUMENTS.tmp"\n'
+                            # nextest extracts only into a directory that exists.
+                            'while [ "$1" != --extract-to ]; do shift; done\n[ -d "$2" ] || exit 96\n'
                             + script)
             tool.chmod(0o755)
             archive = root / "archive.tar.zst"

@@ -1703,6 +1703,7 @@ def command_head_rerun(args):
                               ["--run-ignored", "all", "--test-threads", str(args.threads)])
     scratch = use_checkout_test_tmp()
     try:
+        EXTRACT.mkdir(parents=True, exist_ok=True)
         status = run_logged(command, args.log, HEAD_RERUN_SECONDS)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
