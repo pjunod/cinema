@@ -671,7 +671,14 @@ pub fn run(candidate_path: &Path) -> Result<ControlResultV1> {
             }
         }
         if !active.terminal() {
-            return Err(fail("unfinished source/native transaction retains original intent; explicit recovery required before retry"));
+            return Err(fail(&transaction::recovery_message(
+                &i,
+                &active,
+                format!(
+                    "unfinished source/native transaction {} retains original intent; explicit recovery required before retry",
+                    active.transaction_id
+                ),
+            )));
         }
     }
     launch_lock::initialize(&i)?;

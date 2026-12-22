@@ -211,21 +211,22 @@ pub fn lifecycle(i: &InstallationV1, operation: Operation) -> Result<ControlResu
     if operation == Operation::Start {
         // A journal that wants the server running stays until it is.
         store.settle_unchanged(i, false)?;
-        if let Some(j) = store
-            .active()?
-            .filter(|j| !j.terminal() && !transaction::starts_unchanged(i, j))
-        {
-            return Err(Error::new(
-                ErrorCode::RecoveryRequired,
-                transaction::recovery_message(
-                    i,
-                    &j,
-                    "unresolved transaction holds startup; run explicit recovery".into(),
-                ),
-            ));
+        if let Some(j) = store.active()?.filter(|j| !j.terminal()) {
+            if !transaction::starts_unchanged(i, &j) {
+                return Err(Error::new(
+                    ErrorCode::RecoveryRequired,
+                    transaction::recovery_message(
+                        i,
+                        &j,
+                        "unresolved transaction holds startup; run explicit recovery".into(),
+                    ),
+                ));
+            }
+            // Never start files that are not the ones the journal stopped.
+            transaction::verify_unchanged(i, &store, &j)?;
         }
         let after = supervisor::start(i)?;
-        store.settle_unchanged(i, true)?;
+        store.settle_unchanged(i, after.process.is_some())?;
         return Ok(ControlResultV1::Operation {
             operation,
             service_state: after.state,
@@ -380,12 +381,18 @@ pub fn update_status(i: &InstallationV1, id: Option<&str>) -> Result<ControlResu
     }
     Ok(match j {
         None => update_result(UpdateState::Idle, None, None, None),
-        Some(j) => update_result(
-            j.state(),
-            j.target_version,
-            Some(j.transaction_id),
-            (j.failed && j.phase != Phase::Committed).then(|| "Operation requires inspection; authorized recovery CLI provides private diagnostics".into()),
-        ),
+        Some(j) => {
+            // A server restart that ended only outlasted its wait; an upgrade
+            // that failed and still committed keeps its caveat.
+            let needs_inspection =
+                j.failed && (j.phase != Phase::Committed || j.target_version.is_some());
+            let detail = needs_inspection.then(|| {
+                "Operation requires inspection; \
+                 authorized recovery CLI provides private diagnostics"
+                    .into()
+            });
+            update_result(j.state(), j.target_version, Some(j.transaction_id), detail)
+        }
     })
 }
 fn update_result(
