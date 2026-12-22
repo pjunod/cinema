@@ -18,8 +18,10 @@
 //!
 //! The release follows the leader's reap alone, unlike [`bounded`]'s owned
 //! child, which may own a process group and reports `CollectorDropped`. A
-//! child spawned here is one process (FFmpeg, FFprobe or a probe tool) with no
-//! group of its own, so the leader's reap is the whole of its work. A child
+//! child spawned here is one process (FFmpeg, FFprobe, a probe or a Dolby
+//! Vision conversion tool) that starts no others, so the leader's reap is the
+//! whole of its work. A conversion tool does lead a group, so that it can be
+//! paused; dropping it still signals the leader alone. A child
 //! that never dies keeps its keeper for as long as it exists, which is the
 //! fail-closed answer. A keeper whose `requires_group_quiescence` is true is
 //! still released at the leader's reap: owners that need group quiescence use
