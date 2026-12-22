@@ -75,10 +75,10 @@ POLL_SECONDS = 0.2
 # CLI package selection is deliberately closed over reviewed source paths.
 PACKAGES: dict[str, dict[str, Any]] = {
     "durable-jobs": {
-        "mapping": "verification/durable-jobs/mapping.json",
-        "model_dir": "verification/durable-jobs",
-        "model_file": "verification/durable-jobs/DurableJobs.tla",
-        "toolchain_manifest": "verification/durable-jobs/toolchain.json",
+        "mapping": "formal/durable-jobs/mapping.json",
+        "model_dir": "formal/durable-jobs",
+        "model_file": "formal/durable-jobs/DurableJobs.tla",
+        "toolchain_manifest": "formal/durable-jobs/toolchain.json",
         "output_dir": "target/verification/durable-jobs",
         "config_order": CONFIG_ORDER,
         "smoke_configs": SMOKE_CONFIGS,
@@ -87,10 +87,10 @@ PACKAGES: dict[str, dict[str, Any]] = {
         "disable_deadlock_check": True,
     },
     "operation-progress": {
-        "mapping": "verification/operation-progress/mapping.json",
-        "model_dir": "verification/operation-progress",
-        "model_file": "verification/operation-progress/OperationProgress.tla",
-        "toolchain_manifest": "verification/durable-jobs/toolchain.json",
+        "mapping": "formal/operation-progress/mapping.json",
+        "model_dir": "formal/operation-progress",
+        "model_file": "formal/operation-progress/OperationProgress.tla",
+        "toolchain_manifest": "formal/durable-jobs/toolchain.json",
         "output_dir": "target/verification/operation-progress",
         "config_order": (
             "progress.cfg", "contention.cfg", "control-lock-cycle.cfg",
@@ -105,10 +105,10 @@ PACKAGES: dict[str, dict[str, Any]] = {
         "disable_deadlock_check": False,
     },
     "worker-refinement": {
-        "mapping": "verification/worker-refinement/mapping.json",
-        "model_dir": "verification/worker-refinement",
-        "model_file": "verification/worker-refinement/WorkerRefinement.tla",
-        "toolchain_manifest": "verification/durable-jobs/toolchain.json",
+        "mapping": "formal/worker-refinement/mapping.json",
+        "model_dir": "formal/worker-refinement",
+        "model_file": "formal/worker-refinement/WorkerRefinement.tla",
+        "toolchain_manifest": "formal/durable-jobs/toolchain.json",
         "output_dir": "target/verification/worker-refinement",
         "config_order": (
             "progress.cfg", "contention.cfg", "control-lock-cycle.cfg",
@@ -973,7 +973,7 @@ def worker_correspondence_inputs(
         return ["worker-refinement mapping needs a path and SHA for correspondence.json"]
     relative = reference.get("path")
     expected_file_hash = reference.get("sha256")
-    required_path = "verification/worker-refinement/correspondence.json"
+    required_path = "formal/worker-refinement/correspondence.json"
     if relative != required_path:
         drift.append(f"correspondence path must be the reviewed package file: {required_path}")
         relative = required_path
@@ -1455,7 +1455,7 @@ def source_git_identity(mapping: dict[str, Any], package: str = "durable-jobs") 
     dirty_paths = sorted(tracked_changes | untracked)
     mapping_path = spec["mapping"]
     model_dir = spec["model_dir"]
-    governed = {mapping_path, "verification/durable-jobs/toolchain.json", "scripts/bootstrap-formal-toolchain", "scripts/check-formal"}
+    governed = {mapping_path, "formal/durable-jobs/toolchain.json", "scripts/bootstrap-formal-toolchain", "scripts/check-formal"}
     if package == "durable-jobs":
         governed.update({
             "tests/operations/test_formal_runner.py",

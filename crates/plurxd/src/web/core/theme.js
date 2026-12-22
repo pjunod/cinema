@@ -22,7 +22,7 @@ const THEMES={
   terminal:{name:"Terminal",
     dark:{"--bg":"#050705","--panel":"#0b100b","--panel2":"#111a12","--line":"#1e3020","--text":"#c9e8c0","--muted":"#7a9670","--accent":"#3fe170","--accent2":"#2aa858","--good":"#3fe170","--bad":"#ff7066","--warn":"#d9c25a","--radius":"0px","--btn-ink":"#041508","--prose":"#a9cba2","--font":FONT_MONO,"--font-mono":FONT_MONO},
     light:{"--bg":"#eee8d5","--panel":"#fdf6e3","--panel2":"#e6dfc8","--line":"#d5cdb4","--text":"#073642","--muted":"#657b83","--accent":"#6e7f00","--accent2":"#268bd2","--good":"#5c6900","--bad":"#ba2a27","--warn":"#7d5e00","--radius":"0px","--btn-ink":"#fdf6e3","--prose":"#586e75","--font":FONT_MONO,"--font-mono":FONT_MONO}},
-  // noirr — the brand theme, exact kit tokens (brand/tokens.css): midnight +
+  // noirr — the brand theme, exact kit tokens (docs/brand/tokens.css): midnight +
   // matinee. Crimson cursor accent; warm paper by day; glow only at midnight.
   noirr:{name:"noirr",
     dark:{"--bg":"#0a0a0c","--panel":"#101014","--panel2":"#16161b","--line":"rgba(255,255,255,.08)","--text":"#ededef","--muted":"#9a9aa3","--accent":"#e5484d","--accent2":"#8e1c22","--good":"#5fb582","--bad":"#ff7a66","--warn":"#d9a05b","--radius":"10px","--btn-ink":"#ffffff","--prose":"#cdced2","--font":FONT_INTER,"--font-mono":FONT_MONO,

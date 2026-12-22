@@ -5,7 +5,7 @@ approved (third review, 2026-10-04). Part A passed the §4.4 gate · **Executes:
 2026-10-04 request · **Written:** 2026-10-04 against main `16f002b70`
 (#805); main has since moved to `70b72f3be` (#811, #806) — see §8.3 ·
 **Fleet:** all four nodes ran `v0.3.0-6559-g16f002b70` when measured ·
-**Build progress:** [STATUS.md](../../STATUS.md)
+**Build progress:** [STATUS.md](../status/STATUS.md)
 
 ## Who does what with this document
 

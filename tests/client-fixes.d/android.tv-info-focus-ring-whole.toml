@@ -1,0 +1,8 @@
+# The next row's hairline was drawn across the bottom of the focused Google TV playback-info row's ring.
+[[fixes]]
+id = "android.tv-info-focus-ring-whole"
+commits = ["a20337cb42c5c52a6bf78506006ac1f05a30bcdd"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
+source_anchor = "Column(Modifier.fillMaxWidth().zIndex(if (tv && focused) 1f else 0f))"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoTvFocusTest.kt"
+test_anchor = "fun theNextRowsHairlineDoesNotCrossTheFocusRing()"
