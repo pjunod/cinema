@@ -34,26 +34,32 @@ Two causes, each reproduced with Cargo 1.97.1:
   tracked file whose blob matches the manifest gets its recorded time back. Any
   other file gets one new time, later than anything the target holds.
 - `seal` runs in the cache finalizer, which runs after failed builds too. It
-  drops every entry whose file no longer has the recorded blob and time, then
-  marks the manifest sealed.
+  drops every entry whose file is no longer exactly as `restore` left it,
+  records what the target's Cargo fingerprints look like, and marks the
+  manifest sealed.
 
 A fixed old time for every file would be unsafe: a changed file would look
 untouched and Cargo would keep the stale crate. That is why the time follows
-the content, and why these cases all fall back to a full rebuild:
+the content, and why the manifest is trusted only while it provably describes
+the target. Each of these falls back to a full rebuild:
 
 | Case | What happens |
 |---|---|
 | The last job never reached its finalizer | The manifest is not sealed and is discarded |
-| A step rewrote sources mid-job (the unit lane's merge-base check) | `seal` drops those files; the next job treats them as new |
-| A file differs from the git index | It keeps its own time and is never recorded |
-| Another checkout path, a damaged manifest, any error | The manifest is discarded; the script exits 0 |
-| The cache disk moves to a machine whose clock is behind | New times start one second past the manifest's clock floor |
+| A job built on the target without this script (a branch or `compile` snapshot that predates it) | The fingerprints differ from the sealed ones; discarded |
+| The compiler, C toolchain or installed system packages changed (a new CI image) | Discarded: Cargo would not relink for a changed linker or library |
+| A `clippy.toml` was added or removed, or a tracked symbolic link moved | Discarded: neither changes a file time Cargo reads |
+| A step rewrote a source mid-job, even by a copy that keeps its time | `seal` compares blob, time and change time and drops the file |
+| A file differs from the git index, or git does not vouch for it (assume-unchanged, skip-worktree) | It keeps its own time and is never recorded |
+| Another checkout path, a damaged manifest, any error | Discarded; the script exits 0 |
+| The cache disk moves to a machine whose clock is behind | New times start one second past the newest fingerprint and the manifest's clock floor |
 
 The script never fails a job.
 
 **`PLURX_BUILD_UNSTAMPED=1`** makes `plurxd-version` build with the stamp a
-build without a checkout already gets (`unknown`), a fixed date, and no watch
-on `.git`. The Cargo cache action sets it for the lanes that only lint or run
+build without a checkout already gets (`unknown`), a fixed date
+(2026-12-01, because the daemon treats its source date as a clock floor), and
+no watch on `.git`. The Cargo cache action sets it for the lanes that only lint or run
 unit tests: `main-fast-rust`, `rust-gate`, `rust-compile`, `rust-units` and
 `effort-rust`; `compile.yml` sets it for a `--units` check. The build script
 refuses it for a release profile and when a commit is also named, so it cannot

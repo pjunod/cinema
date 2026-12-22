@@ -365,13 +365,13 @@ runs:
         TARGET_DIR: ${{ steps.configure.outputs.target_dir }}
       run: |
         "$GITHUB_WORKSPACE/scripts/ci-source-times" restore \
-          --root "$GITHUB_WORKSPACE" --target "$TARGET_DIR"
+          --root "$GITHUB_WORKSPACE" --target "$TARGET_DIR" || true
 
     # plurxd-version stamps the commit into the daemon and watches `.git` to
     # stay current, so its build script re-ran in every job, and Cargo then
     # rebuilt plurxd-app, plurxd-http and plurxd whatever the commit changed.
     # The lanes below only lint or run unit tests: they ship nothing, and no
-    # test reads a real commit from the stamp. They build unstamped (see
+    # test needs the commit it was built from. They build unstamped (see
     # `unstamped` in crates/plurxd-version/build.rs). A lane named here must
     # not set PLURX_BUILD_REF, PLURX_BUILD_SHA or SOURCE_DATE_EPOCH: the build
     # script refuses the combination. Lanes that package, publish or run the

@@ -23,7 +23,9 @@ class SourceTimes(unittest.TestCase):
         self.repo = base / "repo"
         self.target = base / "target"
         (self.repo / "src").mkdir(parents=True)
-        self.target.mkdir()
+        self.unit = self.target / "debug/.fingerprint/a-0123"
+        self.unit.mkdir(parents=True)
+        (self.unit / "lib-a").write_text("built once\n")
         (self.repo / "src/a.rs").write_text("a1\n")
         (self.repo / "src/b.rs").write_text("b1\n")
         self.git("init", "-q", ".")
@@ -60,7 +62,7 @@ class SourceTimes(unittest.TestCase):
     def checkout(self) -> None:
         """A fresh checkout: the same content with times nothing has seen."""
         for path in (self.repo / "src").iterdir():
-            os.utime(path, ns=(OLD, OLD))
+            os.utime(path, ns=(OLD, OLD), follow_symlinks=False)
 
     def start_job(self, seal: bool = True) -> dict[str, int]:
         self.job += 1
@@ -72,7 +74,11 @@ class SourceTimes(unittest.TestCase):
         return times
 
     def times(self) -> dict[str, int]:
-        return {path.name: path.stat().st_mtime_ns for path in (self.repo / "src").iterdir()}
+        return {
+            path.name: path.stat().st_mtime_ns
+            for path in (self.repo / "src").iterdir()
+            if path.suffix == ".rs" and not path.is_symlink()
+        }
 
     def manifest(self) -> dict:
         return json.loads((self.target / ".plurx-source-times.json").read_text())
@@ -132,17 +138,62 @@ class SourceTimes(unittest.TestCase):
         self.commit("two")
         self.assertGreater(self.start_job()["a.rs"], ahead)
 
-    def test_another_checkout_path_or_a_damaged_manifest_starts_over(self) -> None:
-        first = self.start_job()
+    def edit_manifest(self, **changes) -> None:
         data = self.manifest()
-        data["root"] = "/elsewhere"
+        data.update(changes)
         (self.target / ".plurx-source-times.json").write_text(json.dumps(data))
-        second = self.start_job()
-        self.assertTrue(all(second[name] > first[name] for name in first))
-        (self.target / ".plurx-source-times.json").write_text("{not json")
+
+    def assert_starts_over(self, reason: str) -> None:
+        self.job += 1
         self.checkout()
-        self.assertIn("no usable manifest", self.run_script("restore", 99))
-        self.assertTrue(all(time > OLD for time in self.times().values()))
+        self.assertIn(reason, self.run_script("restore", self.job))
+        self.assertTrue(all(when > OLD for when in self.times().values()))
+        self.run_script("seal", self.job)
+
+    def test_a_manifest_that_may_not_describe_the_target_starts_over(self) -> None:
+        self.start_job()
+        self.edit_manifest(root="/elsewhere")
+        self.assert_starts_over("another checkout path")
+        self.edit_manifest(environment="another image")
+        self.assert_starts_over("compiler, linker or system packages")
+        (self.target / ".plurx-source-times.json").write_text("{not json")
+        self.assert_starts_over("no usable manifest")
+
+    def test_a_build_without_this_script_voids_the_manifest(self) -> None:
+        first = self.start_job()
+        # A branch that predates the script: content B is built on the target.
+        (self.unit / "lib-a").write_text("built from other content\n")
+        self.assert_starts_over("built on since")
+        self.assertTrue(all(self.times()[name] > first[name] for name in first))
+
+    def test_a_revert_that_keeps_the_modification_time_is_dropped(self) -> None:
+        self.start_job()
+        self.job += 1
+        self.checkout()
+        self.run_script("restore", self.job)
+        source = self.repo / "src/a.rs"
+        subprocess.run(["cp", "-p", str(source), str(source) + ".bak"], check=True)
+        source.write_text("mutated\n")
+        os.replace(str(source) + ".bak", source)
+        self.assertEqual(source.read_text(), "a1\n")
+        self.assertIn("1 dropped", self.run_script("seal", self.job))
+
+    def test_a_second_restore_in_one_job_trusts_nothing(self) -> None:
+        self.start_job()
+        self.job += 1
+        self.checkout()
+        self.run_script("restore", self.job)
+        self.checkout()
+        self.assertIn("did not seal", self.run_script("restore", self.job))
+
+    def test_a_new_clippy_config_or_a_moved_link_starts_over(self) -> None:
+        self.start_job()
+        (self.repo / "src/clippy.toml").write_text("msrv = \"1.97\"\n")
+        self.commit("config")
+        self.assert_starts_over("clippy.toml was added or removed")
+        os.symlink("a.rs", self.repo / "src/link.rs")
+        self.commit("link")
+        self.assert_starts_over("symbolic link changed")
 
     def test_it_never_fails_the_job(self) -> None:
         missing = Path(self._dir.name) / "absent"
@@ -174,6 +225,9 @@ class SourceTimes(unittest.TestCase):
         build_rs = (ROOT / "crates/plurxd-version/build.rs").read_text(encoding="utf-8")
         self.assertIn("cargo:rerun-if-env-changed=PLURX_BUILD_UNSTAMPED", build_rs)
         self.assertLess(build_rs.index("if unstamped()"), build_rs.index("    watch_git_head();"))
+        # The daemon's clock floor is the source date, and its tests hold the
+        # floor to a date after the Plex census existed (2026-10-01).
+        self.assertIn("const UNSTAMPED_SOURCE_DATE: i64 = 1_796_083_200;", build_rs)
         self.assertIn('!= Ok("release")', build_rs)
         # No workflow that stamps a commit may also ask for an unstamped build.
         for workflow in sorted((ROOT / ".forgejo/workflows").glob("*.yml")):
