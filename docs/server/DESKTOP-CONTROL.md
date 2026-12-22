@@ -212,8 +212,10 @@ explicit recovery with the transaction ID from the error:
 ```
 
 A restart that outlasts its readiness wait stays at `restoring` with its files
-untouched. The server may start again, at boot included, and recovery finishes
-the transaction on macOS and Linux. A server disabled since then stays stopped.
+untouched. It holds nothing: the server may start again, at boot included, and
+the next start, stop, restart, update or package operation checks that the files
+are the same and closes it. Running recovery also closes it, and leaves a server
+disabled since then stopped.
 
 A macOS upgrade interrupted at `restoring` can finish after its exact promoted
 runtime, app and controllers, installed commit, original node, readiness and

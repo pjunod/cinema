@@ -1729,12 +1729,30 @@ fn a_slow_linux_restart_neither_holds_the_next_boot_nor_needs_package_repair() {
     };
     write(&j, &i);
     transaction::guard(&i).expect("the unchanged server may start at boot");
+    let settle = |i: &InstallationV1| {
+        let store = TransactionStore::locked(i).expect("store");
+        let settled = store.settle_unchanged(i);
+        (settled, store.load(&id).expect("journal"))
+    };
+    let (settled, after) = settle(&i);
+    settled.expect("the next operation takes over the unfinished start");
+    assert_eq!(after.phase, Phase::Committed);
+    ensure_resolved(&i, Some(&after)).expect("the next operation may begin");
+    write(&j, &i);
+    let mut elsewhere = i.clone();
+    elsewhere.current_commit = "b".repeat(40);
+    let (settled, after) = settle(&elsewhere);
+    settled.expect_err("files replaced outside the transaction need a person");
+    assert_eq!(after.phase, Phase::Restoring);
 
     let mut replaced = i.clone();
     replaced.last_transaction_id = Some(id.clone());
     j.operation = Operation::Upgrade;
     write(&j, &i);
     transaction::guard(&replaced).expect_err("replaced packages still wait for inspection");
+    let (settled, after) = settle(&replaced);
+    settled.expect("another kind of journal is not this step's business");
+    assert_eq!(after.phase, Phase::Restoring);
     j.operation = Operation::Restart;
     j.initial_running = false;
     write(&j, &i);

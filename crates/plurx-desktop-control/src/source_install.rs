@@ -631,6 +631,7 @@ pub fn run(candidate_path: &Path) -> Result<ControlResultV1> {
         ));
     }
     let store = TransactionStore::locked(&i)?;
+    store.settle_unchanged(&i)?;
     if let Some(active) = store.active()? {
         if active.transaction_id == candidate.transaction_id {
             let saved: CandidateV1 = store.dir(&active.transaction_id)?.json(INTENT)?;

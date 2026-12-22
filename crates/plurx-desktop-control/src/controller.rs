@@ -209,6 +209,7 @@ pub fn lifecycle(i: &InstallationV1, operation: Operation) -> Result<ControlResu
     require_owner(i)?;
     let store = TransactionStore::locked(i)?;
     if operation == Operation::Start {
+        store.settle_unchanged(i)?;
         if let Some(j) = store.active()?.filter(|j| !j.terminal()) {
             return Err(Error::new(
                 ErrorCode::RecoveryRequired,

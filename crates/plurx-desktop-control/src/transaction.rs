@@ -306,12 +306,34 @@ impl TransactionStore {
             .write_json("journal.json", journal)?;
         crate::progress::publish(&self.root, journal)
     }
+    /// Close an active journal that changed no files and only waits for the
+    /// daemon it started again. This store's lock proves the operation that
+    /// wrote it has ended, so its start is the supervisor's business and must
+    /// not hold the next operation. Every other journal is left as it is.
+    pub fn settle_unchanged(&self, i: &InstallationV1) -> Result<()> {
+        let Some(mut j) = self
+            .active()?
+            .filter(|j| j.installation_id == i.installation_id && restores_unchanged(i, j))
+        else {
+            return Ok(());
+        };
+        verify_unchanged(i, self, &j)?;
+        j.transition(unchanged_outcome(&j))?;
+        j.start_permit_expires = None;
+        let handover = "installed files verified; a later operation took over its daemon start";
+        j.detail = Some(match j.detail.take() {
+            Some(failure) => format!("{failure}; {handover}"),
+            None => handover.into(),
+        });
+        self.save(&j)
+    }
     pub fn create(
         &self,
         i: &InstallationV1,
         operation: Operation,
         candidate: Option<&VerifiedManifest>,
     ) -> Result<JournalV1> {
+        self.settle_unchanged(i)?;
         ensure_resolved(i, self.active()?.as_ref())?;
         let observed = supervisor::observe(i)?;
         if !observed.stopped() && observed.process.is_none() {
