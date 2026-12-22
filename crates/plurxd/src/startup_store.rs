@@ -53,8 +53,7 @@ impl StartupStore {
         let lock = NativeDirectoryLock::acquire(&config.storage.data_dir).await?;
         // Before the first connection of either backend: a migration can need
         // a temporary file, and the service sandbox leaves nowhere else for it.
-        use_data_dir_for_sqlite_temp(lock.data_dir())
-            .context("placing SQLite temporary files in the data directory")?;
+        use_data_dir_for_sqlite_temp(lock.data_dir());
         let transition = lock.data_dir().join(TRANSITION_FILENAME);
         match std::fs::symlink_metadata(&transition) {
             Ok(_) => anyhow::bail!("storage transition is incomplete"),
@@ -190,29 +189,44 @@ mod tests {
     use super::*;
 
     /// The packaged unit makes `/tmp`, `/var/tmp` and the working directory
-    /// read-only, so a store opened without this fails its first migrations.
+    /// read-only, so a store opened before this fails its first migrations. An
+    /// unfinished transition stops startup just short of opening a store, which
+    /// proves the order. The setting is process-wide, hence the child process.
     #[tokio::test]
     async fn startup_places_sqlite_temporary_files_in_the_data_directory() {
-        std::env::remove_var("SQLITE_TMPDIR");
-        let root = crate::test_tempdir().expect("native test root");
+        const CHILD_ROOT: &str = "PLURX_SQLITE_TEMP_CHILD_ROOT";
+        let Some(root) = std::env::var_os(CHILD_ROOT).map(std::path::PathBuf::from) else {
+            let root = crate::test_tempdir().expect("native test root");
+            let thread = std::thread::current();
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", thread.name().expect("named test"), "--nocapture"])
+                .env(CHILD_ROOT, root.path())
+                .env_remove("SQLITE_TMPDIR")
+                .status()
+                .expect("test child");
+            assert!(status.success());
+            assert!(root.path().join("checked").is_file(), "the child ran");
+            return;
+        };
+        std::fs::write(root.join(TRANSITION_FILENAME), "{}").expect("unfinished transition");
         let mut config = Config::default();
-        config.storage.data_dir = root.path().to_owned();
-        config.cluster.credential_key_file = root.path().join("native-credentials.key");
+        config.storage.data_dir = root.clone();
         let observation = StartupObservationHttp::new(config.server.bind);
-        let selected = StartupStore::open(&config, &observation)
+        let error = StartupStore::open(&config, &observation)
             .await
-            .expect("native open");
+            .err()
+            .expect("startup stops before opening a store");
+        assert!(error.to_string().contains("transition is incomplete"));
+        assert!(!root.join("plurx.db").exists());
         let directory: String = rusqlite::Connection::open_in_memory()
             .expect("probe connection")
             .query_row("PRAGMA temp_store_directory", [], |row| row.get(0))
             .expect("startup names a temporary directory");
         assert_eq!(
             std::path::PathBuf::from(directory),
-            root.path()
-                .canonicalize()
-                .expect("canonical data directory")
+            root.canonicalize().expect("canonical data directory")
         );
-        selected.shutdown().await.expect("close native store");
+        std::fs::write(root.join("checked"), "").expect("completion receipt");
     }
 
     #[tokio::test]

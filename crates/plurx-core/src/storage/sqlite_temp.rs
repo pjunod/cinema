@@ -9,36 +9,39 @@
 //! directory is the one place the daemon always owns, on the database's disk.
 
 use std::ffi::OsString;
-use std::path::Path;
-
-use crate::error::StoreError;
+use std::path::{Path, PathBuf};
 
 /// Direct this process's SQLite temporary files to `data_dir`, for every
 /// connection of both storage backends. Call it before opening a store.
 ///
-/// An operator's `SQLITE_TMPDIR` still wins.
-pub fn use_data_dir_for_sqlite_temp(data_dir: &Path) -> Result<(), StoreError> {
-    configure(data_dir, std::env::var_os("SQLITE_TMPDIR"))
+/// A usable `SQLITE_TMPDIR` still wins. A directory SQLite refuses is logged
+/// and passed over, never fatal: the store may not need a temporary file.
+pub fn use_data_dir_for_sqlite_temp(data_dir: &Path) {
+    configure(data_dir, std::env::var_os("SQLITE_TMPDIR"));
 }
 
-fn configure(data_dir: &Path, operator: Option<OsString>) -> Result<(), StoreError> {
-    if operator.is_some_and(|directory| !directory.is_empty()) {
-        return Ok(());
+fn configure(data_dir: &Path, operator: Option<OsString>) {
+    let operator = operator
+        .filter(|directory| !directory.is_empty())
+        .map(PathBuf::from);
+    for directory in operator.as_deref().into_iter().chain([data_dir]) {
+        match name_directory(directory) {
+            Ok(()) => return,
+            Err(error) => tracing::warn!(
+                directory = %directory.display(),
+                %error,
+                "SQLite cannot keep temporary files in this directory"
+            ),
+        }
     }
-    let Some(directory) = data_dir.to_str() else {
-        tracing::warn!(
-            data_dir = %data_dir.display(),
-            "data directory is not UTF-8; SQLite temporary files use the system directory"
-        );
-        return Ok(());
-    };
+}
+
+fn name_directory(directory: &Path) -> rusqlite::Result<()> {
+    let path = directory
+        .to_str()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(directory.to_owned()))?;
     // The setting is process-wide in SQLite; the connection only carries it.
-    rusqlite::Connection::open_in_memory()?.pragma_update(
-        None,
-        "temp_store_directory",
-        directory,
-    )?;
-    Ok(())
+    rusqlite::Connection::open_in_memory()?.pragma_update(None, "temp_store_directory", path)
 }
 
 #[cfg(test)]
@@ -58,11 +61,16 @@ mod tests {
         let root = tempfile::tempdir().expect("data directory");
         let data_dir = root.path().join("operator's data");
         std::fs::create_dir(&data_dir).expect("quoted data directory");
-        let before = configured();
-        configure(&data_dir, Some("/operator/scratch".into())).expect("operator choice");
-        assert_eq!(configured(), before);
+        let chosen = root.path().join("chosen");
+        std::fs::create_dir(&chosen).expect("operator directory");
+        configure(&data_dir, Some(chosen.clone().into()));
+        assert_eq!(configured().as_deref(), chosen.to_str());
 
-        configure(&data_dir, Some(OsString::new())).expect("empty means unset");
+        configure(&data_dir, Some(root.path().join("missing").into()));
+        assert_eq!(configured().as_deref(), data_dir.to_str());
+
+        configure(&chosen, None);
+        configure(&data_dir, Some(OsString::new()));
         assert_eq!(configured().as_deref(), data_dir.to_str());
 
         // SQLite unlinks the file as it opens it, so look for the descriptor.
@@ -85,6 +93,7 @@ mod tests {
                 .any(|target| target.starts_with(&canonical)));
         }
 
-        assert!(configure(&data_dir.join("missing"), None).is_err());
+        configure(&data_dir.join("missing"), None);
+        assert_eq!(configured().as_deref(), data_dir.to_str());
     }
 }
