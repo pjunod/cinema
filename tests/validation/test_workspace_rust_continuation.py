@@ -108,7 +108,7 @@ test deliberately_skipped ... ignored
                         current.replace('RUST_TEST_THREADS: "2"','RUST_TEST_THREADS: "4"'),
                         current.replace('      RUST_MIN_STACK: "8388608"\n', ''),
                         current.replace('RUST_MIN_STACK: "8388608"', 'RUST_MIN_STACK: "16777216"'),
-                        current.replace('--memory 20g', '--memory 21g'),
+                        current.replace('--memory 16g', '--memory 17g'),
                         current.replace('--cpus 4', '--cpus 5')):
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(changed,proof.CURRENT_JOB)

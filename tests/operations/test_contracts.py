@@ -3706,7 +3706,7 @@ assert.equal(context.ACT_TIMER, null);
             "--mount type=bind,src=/proc/sys/kernel/random/boot_id,dst=/run/plurx-host-boot-id,readonly",
             options,
         )
-        self.assertIn("--memory 20g --memory-swap 20g --cpus 4", options)
+        self.assertIn("--memory 16g --memory-swap 16g --cpus 4", options)
         self.assertIn("--cpuset-cpus 0-3 --pids-limit 4096", options)
         self.assertIn("      PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe", job)
         steps = workflow_step_blocks(job)
@@ -3755,7 +3755,7 @@ assert.equal(context.ACT_TIMER, null);
         # Every partition runs in a one-job VM of the heavy label class.
         self.assertEqual(runner_fleet_module.workflow_label_sets(header), [("ci-fleet-plurx-heavy-v1",)])
         self.assertIn(
-            "      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096\n",
+            "      options: --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096\n",
             header,
         )
         self.assertIn('    env:\n      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "2"\n', header)
@@ -5470,8 +5470,10 @@ assert.equal(context.ACT_TIMER, null);
                     and name == "apple_compile"
                 ):
                     expected = apple
-                elif path == ".forgejo/workflows/effort-ci.yml" and name == "preflight":
-                    # It can stage NumPy from PyPI, so it stays off the class too.
+                elif path in (
+                    ".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml"
+                ) and name == "preflight":
+                    # They can stage NumPy from PyPI, so they stay off the class too.
                     expected = release_high_cpu
                 elif path == ".forgejo/workflows/ci.yml" and name in {
                     "check", "cluster_daemon"
