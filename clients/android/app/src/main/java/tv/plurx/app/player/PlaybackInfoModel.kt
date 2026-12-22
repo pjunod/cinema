@@ -873,6 +873,8 @@ internal fun dataAvailability(details: PlaybackInfoDetails): List<kotlin.Pair<St
     }.toSet()
     PlaybackInfoFields.filter { !it.onAndroid && kind in it.appliesTo && it.home != InfoPage.Diagnostics }
         .filter { it.label !in drawnOnPicture }
+        // The finding is a sentence: without one, nothing is missing.
+        .filter { it.id != "finding" }
         .filter { it.id != "dv_refit" || details.source?.range?.startsWith("dolby") == true }
         .forEach { add(it.label to "Not exposed by this player") }
 }

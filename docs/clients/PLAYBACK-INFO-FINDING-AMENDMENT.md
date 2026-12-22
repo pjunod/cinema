@@ -1,6 +1,6 @@
 # Playback info — one sentence when frames keep dropping
 
-**Status:** accepted by the owner 2026-12-21, not built · **Written:** 2026-12-21 ·
+**Status:** accepted by the owner 2026-12-21; built on web, Android and Apple open · **Written:** 2026-12-21 ·
 **Owner:** Claude, effort `E-7E65CF2210` · **Amends:**
 [PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md) §2.1, §2.4, §4 and §5
 
@@ -9,7 +9,8 @@ playback, or what the viewer could do about it. This amendment adds one
 sentence, and a second one with a suggestion when there is something useful to
 try. It starts with a single case: frames that keep dropping.
 
-Nothing is built yet.
+The contract field and the web part are built (§6, step 1). No real device has
+been checked yet.
 
 ## 1. What the viewer sees
 

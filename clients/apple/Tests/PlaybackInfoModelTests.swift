@@ -141,9 +141,11 @@ final class PlaybackInfoModelTests: XCTestCase {
 
         // Fields this client cannot measure, whose home is a reading page.
         let unsupported = applePlaybackInfoFields.filter { !$0.measuredHere && $0.home.isTopic && $0.appliesTo.contains(.transcode) }
-        for field in unsupported {
+        for field in unsupported where field.id != "finding" {
             XCTAssertTrue(transcode.availability.contains { $0.id == field.id }, field.id)
         }
+        // The finding is a sentence: without one, nothing is missing.
+        XCTAssertFalse(transcode.availability.contains { $0.id == "finding" })
 
         // A pending reading is not listed.
         let pending = PlaybackInfoModel.build(snapshot(.transcode, readings: [], absences: ["stalls": .pending]))

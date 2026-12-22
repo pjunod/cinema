@@ -74,6 +74,7 @@ pub const WEB_ASSETS: &[(&str, WebAsset, &str)] = &[
     ("core/shared-decision.js",                WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/core/shared-decision.js")),
     ("player/measurements.js",                 WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/player/measurements.js")),
     ("player/frame-drop-recorder.js",           WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/player/frame-drop-recorder.js")),
+    ("player/frame-drop-finding.js",            WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/player/frame-drop-finding.js")),
     ("core/auth.js",                           WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/core/auth.js")),
     ("core/keyboard-reach.js",                 WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/core/keyboard-reach.js")),
     ("core/chrome.js",                         WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/core/chrome.js")),

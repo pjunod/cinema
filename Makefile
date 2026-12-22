@@ -1749,6 +1749,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/hdr10plus-delivered.test.js
 	# Playback info's page model: applies_to, no placeholder rows, folds, Data availability, sent_stream binding.
 	@node --test tests/web/playback-info-panel.test.js
+	# When Playback info says that frames keep dropping: the rule, the sampler and the drawing.
+	@node --test tests/web/frame-drop-finding.test.js
 	@node --test tests/web/hdr-display-peak.test.js
 	# The HDR display claim follows (dynamic-range: high) after boot (Linux Chrome, monitor moves).
 	@node --test tests/web/hdr-display-change.test.js

@@ -3532,6 +3532,11 @@
 .pi-tt>.pi-line.pi-warn{color:var(--warn)}
 .pi-tt>.pi-was{color:var(--pi-info)}
 .pi-trow.pi-plain .pi-tt b{font-weight:400}
+.pi-finding{display:flex;align-items:flex-start;gap:8px}
+.pi-finding .pi-glyph{flex:none;margin-top:.15em}
+.pi-finding p{margin:0;min-width:0}
+.pi-finding strong{font-weight:600}
+.pi-finding p>span{display:block;margin-top:4px;color:var(--muted)}
 .pi-trow .pi-chev{width:16px;height:16px;color:var(--muted)}
 .pi-grp{display:flex;flex-direction:column;min-width:0}
 .pi-grp>.pi-eyebrow{padding-bottom:8px}

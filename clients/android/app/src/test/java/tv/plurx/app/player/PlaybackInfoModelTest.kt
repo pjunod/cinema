@@ -170,12 +170,13 @@ class PlaybackInfoModelTest {
         assertTrue(failed.dataAvailability.any { it.first == "Server status" })
         // Readings this client never exposes are named, not drawn as rows;
         // never one a page draws under the same name, and F+ curves only for
-        // a Dolby Vision source.
+        // a Dolby Vision source. The finding is a sentence: without one,
+        // nothing is missing.
         val drawn = checkNotNull(transcode.page(InfoPage.Picture)).groups.flatMap { it.lines }
             .mapNotNull { (it as? InfoLine.Compare)?.label ?: (it as? InfoLine.Pair)?.label }.toSet()
         PlaybackInfoFields.filter { !it.onAndroid && SessionKind.Transcode in it.appliesTo && it.home != InfoPage.Diagnostics }
             .forEach { field ->
-                val expected = field.label !in drawn && (field.id != "dv_refit" || rich.source?.range?.startsWith("dolby") == true)
+                val expected = field.label !in drawn && field.id != "finding" && (field.id != "dv_refit" || rich.source?.range?.startsWith("dolby") == true)
                 assertEquals(field.id, expected, transcode.dataAvailability.any { it.first == field.label })
             }
         val dolby = buildPlaybackInfo(rich.copy(source = rich.source?.copy(range = "dolby_vision", dolbyVisionProfile = 8)))
