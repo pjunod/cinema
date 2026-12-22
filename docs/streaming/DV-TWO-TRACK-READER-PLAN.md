@@ -7,7 +7,7 @@ enhancement track needs stream association before route selection and a
 two-track reader before composition. This plan covers backlog P57 and
 E-F50C4EBE88 AC-3.
 
-**Status:** built for playback (2026-12-21), not yet seen in a player. A film
+**Status:** open (2026-12-21). Built for playback, not yet seen in a player. A film
 whose layers are in two tracks scans as Dolby Vision and plays through the
 same converting copy and FEL renderer as a single-track Profile 7 film. The
 [offline reader](../../tools/dv_processing/diagnostics/two_track_reader/README.md)
