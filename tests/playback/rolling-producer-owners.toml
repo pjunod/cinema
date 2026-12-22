@@ -5557,7 +5557,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Two waits use the same deadline for the owned phase and clock reads. A test bounds slot reuse.
 "crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 7
 "crates/plurxd-media-core/src/subtitles.rs" = 9
-"crates/plurxd-media-core/src/subtitles/tests.rs" = 10
+# The shared-flight test waits, bounded, for the detached flight to publish its sidecar.
+"crates/plurxd-media-core/src/subtitles/tests.rs" = 12
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 28
 # This is the same bounded return-segment poll counted under all-async-sleeps.
 # The owned Profile 8.1 candidate has one fixed producer budget.
