@@ -1,9 +1,8 @@
 # Playback info — one sentence when frames keep dropping
 
-**Status:** proposed, waiting for the owner · **Written:** 2026-12-21 ·
+**Status:** accepted by the owner 2026-12-21, not built · **Written:** 2026-12-21 ·
 **Owner:** Claude, effort `E-7E65CF2210` · **Amends:**
-[PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md) §2.1, §2.4, §4 and §5, once
-accepted
+[PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md) §2.1, §2.4, §4 and §5
 
 Playback info shows readings. It never says that something is wrong during
 playback, or what the viewer could do about it. This amendment adds one
