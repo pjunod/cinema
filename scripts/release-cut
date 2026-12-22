@@ -45,7 +45,7 @@ sys.path.insert(0, str(ROOT))
 from validation import changelog_field  # noqa: E402
 ANDROID = "clients/android/app/build.gradle.kts"
 APPLE = "clients/apple/project.yml"
-SPIKE_MANIFEST = "spikes/hiqlite-m0/Cargo.toml"
+SPIKE_MANIFEST = "tests/workspaces/hiqlite-m0/Cargo.toml"
 SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
 UNRELEASED = "## [Unreleased]"
 APPLE_README = "clients/apple/README.md"
@@ -601,7 +601,7 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
-        changed += ["Cargo.lock", "spikes/hiqlite-m0/Cargo.lock"]
+        changed += ["Cargo.lock", "tests/workspaces/hiqlite-m0/Cargo.lock"]
 
     print(f"release-cut: v{current} -> v{version}, dated {date}")
     for path in changed:
