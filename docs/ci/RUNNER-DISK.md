@@ -217,8 +217,8 @@ The watchdog leaves alone any VM with a marker in
 `/var/lib/plurx-runner-watchdog/paused/` (it reports who paused it), and
 `plurx-runner-watchdog --vm <name>` runs one VM's pass on demand.
 [ci-fleet](http://forge.lan:3000/noirr/ci-fleet)'s Drain, Resume and Start VM use exactly these two;
-a drained runner is stopped at once when its unit and config let it finish its job,
-and otherwise once it is idle ([why](#a-stop-waits-for-the-job)).
+a drained runner is stopped at once when its unit and config let it finish its
+job, and otherwise once it is idle ([why](#a-stop-waits-for-the-job)).
 
 The reconciliation command keeps each existing registration and config credentials,
 backs up config with mode 0600, activates persistent guest swap, applies
@@ -228,10 +228,13 @@ configuration changes. It restarts only with no `ACTIONS-TASK-` containers and
 no direct runner children; a pending marker survives until an idle pass.
 Stopping a runner can cancel its job even with a long systemd stop timeout, because
 the process keeps the `shutdown_timeout` it started with. A busy retired runner is
-therefore only disabled and reported under `retire_pending`; run the command again
-once it is idle to stop it. The JSON carries
+therefore only disabled and reported under `retire_pending`. It keeps taking jobs
+until a later run of the command finds it idle, and any job container on the guest
+counts as busy. A job accepted between that check and the stop still gets only the
+old grace. The JSON carries
 explicit labels and retired duplicate units. A coverage guest retires all GitHub
-runner services as well; reconciliation refuses to retire one while a GitHub worker is active.
+runner services as well; reconciliation refuses to run while one is
+to be retired and a GitHub worker is active.
 Ansible skips GitHub registration for this guest so a later registration run
 cannot restore an old general runner.
 

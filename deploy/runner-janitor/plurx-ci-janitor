@@ -460,7 +460,7 @@ while IFS= read -r unit; do
     # an immediate child of that runner root.
     exhausted+=("$(dirname -- "$dir")|$floor_kb|$unit")
   fi
-done < <(systemctl list-units --type=service --no-legend --all 'forgejo-runner*' |
+done < <(systemctl list-units --type=service --no-legend --plain --all 'forgejo-runner*' |
   awk '{ print $1 }')
 
 # Orphaned job volumes, every pass, busy or not. A container job's workspace

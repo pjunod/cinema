@@ -14,9 +14,10 @@ import subprocess
 # (`runner.timeout`, 3h unless set) and a systemd that waits a minute longer.
 JOB_LIMIT = 3 * 3600
 SYSTEMD = Path("/etc/systemd/system")
-# Only an idle runner is stopped here, but it can accept a job just before the
-# signal. The stop then blocks for that job, inside the guest and in the host's
-# `incus exec` around it, which also needs time for everything else.
+# Only an idle runner is stopped here, but it can accept a job between the check
+# and the signal. The stop then blocks until that job ends or the grace the
+# process started with runs out, which can still cut the job if that was short.
+# The host's `incus exec` around it also needs time for everything else.
 STOP_WAIT = JOB_LIMIT + 300
 GUEST_WAIT = STOP_WAIT + 2100
 
@@ -47,6 +48,8 @@ def section_update(source, name, update):
 
 def duration(section, key):
     """Seconds of a Go duration in the runner block, or 0 when it is unset."""
+    if re.search(rf"^  [\"']{key}", section, re.M):
+        raise ValueError(f"unreadable runner.{key}; refusing to guess its drain")
     match = re.search(rf"^  {key}:[ \t]*([^#\n]*)", section, re.M)
     text = match[1].strip().strip("\"'") if match else ""
     if text in {"", "0", "null", "~"}:
@@ -193,6 +196,10 @@ def guest(spec):
     retired = list(spec.get("retire_units", []))
     if coverage:
         retired += [line.split()[0] for line in run("systemctl", "list-unit-files", "actions.runner.*.service", "--no-legend").splitlines() if line.startswith("actions.runner.")]
+    for other in retired:
+        if other == unit or not re.fullmatch(r"(?:forgejo-runner-gha-|actions\.runner\.)[A-Za-z0-9_.-]+\.service", other):
+            raise ValueError("invalid retired runner unit")
+    retired = [other for other in retired if run("systemctl", "show", other, "-p", "LoadState", "--value").strip() != "not-found"]
     if any(other.startswith("actions.runner.") for other in retired) or coverage:
         # GitHub service termination does not provide Forgejo's drain contract.
         workers = subprocess.run(["pgrep", "-f", "[R]unner.Worker"], capture_output=True)
@@ -200,10 +207,6 @@ def guest(spec):
             raise RuntimeError("GitHub job active; retry reconciliation after it finishes")
         if workers.returncode != 1:
             raise RuntimeError("could not verify GitHub job inactivity")
-    for other in retired:
-        if other == unit or not re.fullmatch(r"(?:forgejo-runner-gha-|actions\.runner\.)[A-Za-z0-9_.-]+\.service", other):
-            raise ValueError("invalid retired runner unit")
-    retired = [other for other in retired if run("systemctl", "show", other, "-p", "LoadState", "--value").strip() != "not-found"]
     command = run("systemctl", "show", unit, "-p", "ExecStart", "--value")
     match = re.search(r"(?:^|\s)(?:-c|--config)\s+([^\s;]+)", command)
     if not match:
@@ -229,20 +232,25 @@ def guest(spec):
     directory.mkdir(exist_ok=True)
     budget, pending = directory / "20-resource-budget.conf", directory / "restart-pending"
     wanted = budget_dropin(cpus, memory_gib, total_gib, drain_seconds(updated))
-    changed = updated != source or not budget.exists() or budget.read_text() != wanted
+    # Left from when this unit was retired; the 90- one would override the budget.
+    stale = [path for path in (directory / "20-drain.conf", directory / "90-drain.conf") if path.exists()]
+    changed = updated != source or bool(stale) or not budget.exists() or budget.read_text() != wanted
     if changed:
         # Recorded first: a pass cut short below leaves nothing changed for the
         # next one to notice, and the old process would keep its old config.
         write_owned(pending, "configuration changed\n")
     write_owned(path, updated)
     write_owned(budget, wanted)
+    for old in stale:
+        old.unlink()
     retired = sorted(set(retired))
     for other in retired:
         if other.startswith("forgejo-runner"):
             directory = SYSTEMD / (other + ".d")
             directory.mkdir(exist_ok=True)
             # Sorts after the 20-resource-budget.conf of a once managed runner.
-            write_owned(directory / "90-drain.conf", "[Service]\n" + graceful_stop(JOB_LIMIT))
+            # The runner bounds its own drain, whatever its job limit is.
+            write_owned(directory / "90-drain.conf", "[Service]\nKillMode=mixed\nTimeoutStopSec=infinity\n")
             (directory / "20-drain.conf").unlink(missing_ok=True)
     run("systemctl", "daemon-reload")
     run("systemctl", "enable", unit)
