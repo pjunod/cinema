@@ -95,10 +95,10 @@ jobs:
   scope:
     if: github.server_url != 'https://github.com'
     name: validation scope
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -301,10 +301,10 @@ jobs:
     name: mobile release version
     needs: scope
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.mobile_version == 'true')
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -337,10 +337,10 @@ jobs:
     if: github.server_url != 'https://github.com'
     name: structural gate
     needs: scope
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -364,11 +364,11 @@ jobs:
     if: github.server_url != 'https://github.com'
     name: fast policy and contract preflight
     needs: scope
-    # History and bounded TLC share this job; use high-cpu general workers.
-    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
+    # History and bounded TLC share the light class's largest container tier.
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 7g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -957,10 +957,10 @@ jobs:
       - cluster_store_legacy
       - cluster_store_shards
     if: github.server_url != 'https://github.com' && (always() && needs.scope.outputs.cluster_auth == 'true' && needs.preflight.outputs.store_retained != 'true')
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -2946,10 +2946,10 @@ jobs:
       - apple
       - android_device
       - package_smoke
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -3176,10 +3176,10 @@ jobs:
     name: Rust coverage report
     needs: [scope, rust_coverage, cluster_store, cluster_daemon]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.measure_coverage == 'true')
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -3249,10 +3249,10 @@ jobs:
       - package_smoke
       - publish_main
       - pr_gate
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}

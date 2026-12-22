@@ -544,14 +544,24 @@ COVERAGE_WORKFLOW_BASES = {
     '0ad8ff4a7fb0ff6e6afad5d7d57c33351ce6bf5bc7d7641eda3eb8dd00c7be6b': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # The binge step on the coverage diagnostics workflow (aec888f2 below).
+    'fdc7a0da0421340f2612bfe7e8df2a02f1083aaf7b13c48e73b310eb627ef5b6': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The binge step on the light-class workflow (fa940081 below).
+    '1c84bb738a072456178f0dd772aa4bb8a0d3034e69c14c9105ca8649662b2454': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     # Workspace coverage uploads the failed campaign log and host receipt from
     # its separate qualification job. The continued preflight and Rust check
     # jobs have the same recipe as 234a9097 above.
     'aec888f25e9066fcebd982512aa6d21bbb9bdf5ceb73696bb32946a5a3a10e6e': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
-    # The same preflight and Rust check recipe with both changes above.
-    'fdc7a0da0421340f2612bfe7e8df2a02f1083aaf7b13c48e73b310eb627ef5b6': (
+    # The light class changes runner placement and container limits for
+    # existing small jobs. Main's coverage diagnostics and all job steps
+    # are retained.
+    'fa94008112857a9b7269658d449cfbb8eb075b916d6f185bfcd6e55af32f0f63': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }
