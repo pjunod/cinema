@@ -4344,6 +4344,105 @@ async fn a_node_without_a_vote_dispatches_no_scheduler_tick() {
     );
 }
 
+/// A node with free pools for a direct pass of the disk-conversion worker.
+fn dv_disk_capacity(jobs: &JobManager) -> Arc<TranscodeManager> {
+    Arc::new(TranscodeManager::new(
+        Arc::clone(&jobs.store),
+        std::env::temp_dir().join("plurx-dv-disk-queue-unused"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    ))
+}
+
+/// The slots are cluster-wide: a node whose conversion would only wait for a
+/// viewer must leave them, and the row, to a node that is free.
+#[tokio::test]
+async fn a_busy_node_leaves_queued_dv_conversions_to_other_nodes() {
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let media = crate::test_tempdir().expect("media");
+    let artwork = crate::test_tempdir().expect("artwork");
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Movies".into(),
+            kind: LibraryKind::Movies,
+            paths: vec![media.path().to_path_buf()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Queued movie".into(),
+            year: Some(2026),
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let source = media.path().join("movie.mkv");
+    tokio::fs::write(&source, b"profile seven")
+        .await
+        .expect("source");
+    let file_id = store
+        .upsert_file(
+            item,
+            source.to_str().expect("utf8 source"),
+            13,
+            7,
+            &ProbeResult {
+                container: Some("mkv".to_owned()),
+                dolby_vision: DolbyVisionFacts {
+                    profile: Some(7),
+                    bl_compat_id: Some(6),
+                    el_present: Some(true),
+                    rpu_present: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("P7 file");
+    assert!(store
+        .set_library_dv_conversion_mode(library.id, DvConversionMode::Manual)
+        .await
+        .expect("enable manual conversion"));
+    assert!(matches!(
+        store.queue_dv_conversion(file_id, 1).await.expect("queue"),
+        QueueDvConversionOutcome::Queued(_)
+    ));
+    let jobs = Arc::new(
+        JobManager::new(Arc::clone(&store), artwork.path().to_path_buf())
+            .with_dv_disk_capabilities(crate::dv_disk::DvDiskCapabilities {
+                available: true,
+                ..Default::default()
+            }),
+    );
+    let cursor = jobs.local_job_key(keys::JOB_DV_DISK_CONVERT_CURSOR);
+    let capacity = dv_disk_capacity(&jobs);
+
+    let viewer = capacity.test_mark_live_waiting();
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(Arc::clone(&capacity) as _)
+        .await;
+    assert_eq!(
+        store.get_setting(&cursor).await.expect("cursor"),
+        None,
+        "no candidate was taken under a viewer"
+    );
+
+    drop(viewer);
+    Arc::clone(&jobs).work_dv_disk_queue(capacity).await;
+    assert_eq!(
+        store.get_setting(&cursor).await.expect("cursor"),
+        Some(file_id.to_string()),
+        "the free node examines it"
+    );
+}
+
 #[tokio::test]
 async fn scheduler_converges_guardless_committed_scratch_after_commit_crash() {
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
@@ -4473,7 +4572,9 @@ async fn scheduler_converges_guardless_committed_scratch_after_commit_crash() {
         .await
         .expect("slot claim")
         .expect("hold cleanup slot");
-    Arc::clone(&jobs).work_dv_disk_queue().await;
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(dv_disk_capacity(&jobs))
+        .await;
     assert!(scratch.exists(), "cleanup must respect the shared I/O slot");
     slot.release().await.expect("release cleanup slot");
 
@@ -4482,11 +4583,15 @@ async fn scheduler_converges_guardless_committed_scratch_after_commit_crash() {
         .await
         .expect("file claim")
         .expect("hold cleanup file lease");
-    Arc::clone(&jobs).work_dv_disk_queue().await;
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(dv_disk_capacity(&jobs))
+        .await;
     assert!(scratch.exists(), "cleanup must respect the per-file lease");
     file_lease.release().await.expect("release file lease");
 
-    Arc::clone(&jobs).work_dv_disk_queue().await;
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(dv_disk_capacity(&jobs))
+        .await;
     assert!(
         !scratch.exists(),
         "the next tool-independent bounded pass converges post-commit scratch"
@@ -4631,7 +4736,9 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
     tokio::fs::create_dir(&media_root)
         .await
         .expect("empty underlying mount point");
-    Arc::clone(&jobs).work_dv_disk_queue().await;
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(dv_disk_capacity(&jobs))
+        .await;
     let stranded = store
         .dv_recovery_guard_by_id(&intent.guard_id)
         .await
@@ -4686,7 +4793,9 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
     tokio::fs::create_dir(&media_root)
         .await
         .expect("second empty underlying mount point");
-    Arc::clone(&jobs).work_dv_disk_queue().await;
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(dv_disk_capacity(&jobs))
+        .await;
     assert_eq!(
         store
             .dv_recovery_guard_by_id(&intent.guard_id)
@@ -4728,7 +4837,9 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
     tokio::fs::create_dir(&media_root)
         .await
         .expect("third empty underlying mount point");
-    Arc::clone(&jobs).work_dv_disk_queue().await;
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(dv_disk_capacity(&jobs))
+        .await;
     assert_eq!(
         store
             .dv_recovery_guard_by_id(&intent.guard_id)

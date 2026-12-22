@@ -278,7 +278,7 @@ network, writer settlement, admission or a complete pipeline adapter.
 | DVR transport and each recording sink | `live_tv/dvr.rs:DvrTransport` and recording writer/fanout | count shared transport once and each sink write/queue/disk separately | `adaptive_resources/tests.rs::shared_capture_counts_transport_once_and_each_sink` |
 | Fragment/index/source probes | `transcode/manager/construct.rs:admit_fragment`, `source_probe.rs`, `fragindex.rs` | currently whole-budget background; needs bounded demand and owned yield/reap | `adaptive_resources/tests.rs::foreground_yield_retains_capacity_until_reap` |
 | Subtitle extraction/transcription/translation | `subtitle_work.rs:work_subtitle_queue`, `subtitle_models`, `subtitle_translation`, `subtitle_transcription.rs` | currently shares fragment permit; CPU/read/memory/helper graph, preparation deadline, owned cancellation | `adaptive_resources/tests.rs::background_yield_budget_is_not_restarted` |
-| Preview/pretranscode/census/conversion | `transcode/manager/produce.rs`, `transcoder_optimization/comparison.rs`, `dv_disk.rs`, core scanner helpers | preemptible optional work; retain physical residency through yield | `adaptive_resources/tests.rs::background_registration_without_reap_cannot_release` |
+| Preview/pretranscode/census/conversion | `transcode/manager/produce.rs`, `transcoder_optimization/comparison.rs`, `dv_disk.rs`, core scanner helpers | preemptible optional work; retain physical residency through yield; `dv_disk.rs` is an incomplete adapter ([below](#dolby-vision-disk-conversion-adapter)) | `adaptive_resources/tests.rs::background_registration_without_reap_cannot_release` |
 | Remote source / shared NAS | `media_pool.rs:observe_media_io`, source/sharing source owner lifetimes | shared storage read and inter-node path independent of worker CPU | `adaptive_resources/tests.rs::shared_domain_unknown_claim_refuses_competing_trial` |
 | Ingress HLS relay | `media_sessions.rs:relay_response_with_limits_observed`, `http/hls/relay.rs` | ingress CPU/memory/egress and inter-node bytes; processing relocation retains ingress owner | `adaptive_resources/tests.rs::remote_processing_never_erases_relay_commitment` |
 
@@ -378,9 +378,30 @@ the inherited tests were executed. Do not repeat this inventory as acceptance.
 | Core backend probes | transcode/avc_qualification.rs probe_output255; decoder_inventory.rs advertised_backends447/probe_clip520/probe_decode570/measure_request_decode642; encoder.rs detection/benchmark/yielding1532/1611/1710/1774/2030 |
 | FFmpeg wrappers | ffmpeg.rs spawn236/spawn_piped_output259 (return owned child/job), stamped_with_this_reporter723, bounded_command_output_with_limits3265; Dovi/HDR/burst3815/3909/3990/4084/4121/4179/4215/4480 |
 | Bound probes / source | transcode/source_preparation.rs run_child_with631; decode_facts.rs spawn_configured_probe2645/probe_version3737/collect5213; transcoder_optimization/comparison.rs run666; media_pool.rs spawn_library_root_probe1723 |
-| HDR / disk / census | dv_disk.rs215/1542/1647/5883; hevc_census.rs sample220; pipeprobe.rs ffmpeg387/ffprobe407; producer_spawn.rs verify145 returns child/job |
+| HDR / disk / census | dv_disk.rs `bounded_tool_probe`/`probe_bound_with`/`probe_bound`/`run_tool_command`; hevc_census.rs sample220; pipeprobe.rs ffmpeg387/ffprobe407; producer_spawn.rs verify145 returns child/job |
 | Live / subtitles / indexing | live_tv/caption_probe.rs media_command265/run_live_graph702; live_tv.rs probe_live_source7983/spawn_live_ffmpeg8238/run_graph_probe10092; fragindex.rs build_with_args_owned2419; state.rs run_subtitle_source_pass3180; subtitle_ride_along.rs judge_text_mks1653/run_ffmpeg2854; subtitles.rs extract_vtt3022 |
 | Remaining source paths | http/stream.rs run_chapter_probe2084; transcode/content_encoding.rs measure_content485/sample_probe_document785; transcode/media_origin.rs probe56 (enclosing symbol unresolved) |
+
+### Dolby Vision disk conversion adapter
+
+Each conversion tool runs under its own background permit and restart
+admission (`dv_disk/capacity.rs`), both kept until the tool is reaped. For
+foreground demand, Linux stops the tool's process group, verifies the stop and
+returns the permit; the group continues only after the permit is held again.
+Elsewhere, and when a stop is not verified within 5 s, the tool is ended,
+reaped and started over. An upgrade or planned outage always ends it, because
+the drain waits for every restart admission. A conversion that cannot get
+capacity is deferred: its row stays selectable.
+
+The adapter is incomplete:
+
+| Open row | Current state |
+|---|---|
+| Coexistence with idle-node maintenance | Conservatively serialized: a running tool makes the node non-idle, so maintenance waits for a gap between tools or for the batch to end. The plan's replacement of whole-budget reservations covers it. |
+| Source hashing, fitted-RPU authoring, RPU readback | Uncharged. They run in blocking workers with no way to yield. |
+| `ffprobe` and tool version probes | No CPU charge. `ffprobe` holds a restart admission; both are reaped. |
+| `dovi_tool` and `mkvmerge` threads | Charged one thread each, an estimate from sampling whole runs; no option bounds them. |
+| Cluster conversion slot | A parked or waiting conversion keeps its slot and file leases, so with one slot a viewer on that node holds back conversions on every node. |
 
 No production matches found in PGS/compat-Plex within that bounded scan, not an
 absolute absence proof. Outstanding caller tracing: actual admission/work-class

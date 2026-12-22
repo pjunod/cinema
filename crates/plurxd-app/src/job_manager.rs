@@ -2834,7 +2834,10 @@ impl JobManager {
         result
     }
 
-    async fn work_dv_disk_queue(self: Arc<Self>) {
+    async fn work_dv_disk_queue(
+        self: Arc<Self>,
+        capacity: Arc<dyn crate::dv_disk::DvDiskCapacity>,
+    ) {
         const CANDIDATES_PER_TICK: i64 = 32;
 
         if self.dv_disk_working.swap(true, Ordering::Relaxed) {
@@ -2894,6 +2897,12 @@ impl JobManager {
             return;
         }
 
+        // A conversion that would only wait here must not hold a cluster-wide
+        // slot that another node could use.
+        if capacity.demand().await != crate::dv_disk::ToolDemand::None {
+            return;
+        }
+
         let parallel = self.dv_disk_parallel().await;
         let keep_original = self.dv_disk_keep_original().await;
         let mut candidates = candidates.into_iter();
@@ -2935,6 +2944,7 @@ impl JobManager {
                 break;
             };
             let manager = Arc::clone(&self);
+            let capacity = Arc::clone(&capacity);
             workers.spawn(async move {
                 // The file lease protects this identity; the slot lease
                 // protects the cluster-wide I/O budget. Losing either proof
@@ -2953,6 +2963,7 @@ impl JobManager {
                 });
                 manager
                     .process_dv_candidate(
+                        capacity.as_ref(),
                         candidate.file_id,
                         keep_original,
                         &file_lease,
@@ -3439,6 +3450,7 @@ impl JobManager {
 
     async fn process_dv_candidate(
         &self,
+        capacity: &dyn crate::dv_disk::DvDiskCapacity,
         file_id: i64,
         keep_original: bool,
         lease: &ActiveJobLease,
@@ -3477,6 +3489,7 @@ impl JobManager {
                 return;
             }
             let published_recovery_error = match crate::dv_disk::recover_published(
+                capacity,
                 &file,
                 self.coordinator.node_id(),
                 bytes_after,
@@ -3505,6 +3518,7 @@ impl JobManager {
                 Err(error) => Some(error),
             };
             match crate::dv_disk::verify_existing(
+                capacity,
                 &file,
                 self.coordinator.node_id(),
                 loss,
@@ -3605,6 +3619,7 @@ impl JobManager {
             }
             let tools = crate::dv_disk::DvDiskTools::from_environment();
             let verified = match crate::dv_disk::build_and_verify(
+                capacity,
                 &tools,
                 &file,
                 self.coordinator.node_id(),
@@ -3615,7 +3630,16 @@ impl JobManager {
             .await
             {
                 Ok(verified) => verified,
-                Err(error) => {
+                Err(crate::dv_disk::ConversionError::Deferred(reason)) => {
+                    // The file is not at fault: its row stays `running`, which
+                    // a later pass selects again. Only the scratch is dropped.
+                    if !loss.is_cancelled() {
+                        crate::dv_disk::cleanup_after_failure(&file, loss).await;
+                    }
+                    tracing::info!(file_id, %reason, "Dolby Vision conversion deferred");
+                    return;
+                }
+                Err(crate::dv_disk::ConversionError::Failed(error)) => {
                     self.fail_dv_conversion(&publisher, &file, loss, &error)
                         .await;
                     return;
@@ -3676,6 +3700,7 @@ impl JobManager {
             // The object version captured before the long pipeline is checked
             // again immediately before the first source rename below.
             let published = match crate::dv_disk::publish_verified(
+                capacity,
                 &file,
                 self.coordinator.node_id(),
                 loss,
@@ -3712,6 +3737,7 @@ impl JobManager {
             return;
         }
         let published = match crate::dv_disk::publish_verified(
+            capacity,
             &file,
             self.coordinator.node_id(),
             loss,
@@ -5884,10 +5910,11 @@ impl JobManager {
         // orphan even when this node has no usable dovi_tool/mkvmerge; the
         // worker returns before discovery/conversion when tools are absent.
         let state = Arc::clone(self);
+        let capacity: Arc<dyn crate::dv_disk::DvDiskCapacity> = Arc::clone(transcode) as _;
         tokio::spawn(async move {
             #[cfg(test)]
             let observer = Arc::clone(&state);
-            state.work_dv_disk_queue().await;
+            state.work_dv_disk_queue(capacity).await;
             #[cfg(test)]
             observer.dv_disk_tick_finished.notify_one();
         });
