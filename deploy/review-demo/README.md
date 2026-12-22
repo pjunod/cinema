@@ -11,7 +11,8 @@ listed at $24 a month in December 2026; destroy it when the review is over.
 
 ## Stand it up
 
-You need Terraform and AWS credentials that may manage Lightsail.
+You need Terraform and AWS credentials that may manage Lightsail;
+[iam-policy.json](iam-policy.json) lists the permissions this stack uses.
 Keep the state file outside the checkout: `destroy` needs it.
 
 ```sh
@@ -40,6 +41,9 @@ Sign in from a phone and an Apple TV that are off your network, and play a
 film, before submitting. Then put the server address (including `https://`),
 the username and the password in App Store Connect → TestFlight → Test
 Information. Leave the server up until the review ends.
+
+Apple publishes no address list for its reviewers, so ports 80 and 443 stay
+open to everyone. `sudo journalctl -u caddy` shows who connected.
 
 ## Tear it down
 

@@ -35,6 +35,7 @@ python3 /root/cinema-demo/seed.py
 
 cat > /etc/caddy/Caddyfile <<'CADDY'
 ${hostname} {
+	log
 	reverse_proxy 127.0.0.1:32400
 }
 CADDY
