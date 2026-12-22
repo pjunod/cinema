@@ -338,8 +338,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                      self.job(self.WORKFLOWS[2], "worker_control_proof")))
         jobs.append((".forgejo/workflows/rust-gate-image.yml", "probe",
                      self.job(".forgejo/workflows/rust-gate-image.yml", "probe")))
-        # The PR-time Rust unit stage compiles its archive and its merge-base
-        # check on the same bounded compile pool.
+        # The PR-time Rust unit stage compiles its archive on the bounded
+        # compile pool and its merge-base check on the heavy class.
         jobs.extend((".forgejo/workflows/rust-units.yml", name,
                      self.job(".forgejo/workflows/rust-units.yml", name))
                     for name in ("rust_units_archive", "rust_units_baseline"))
