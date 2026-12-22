@@ -6046,11 +6046,17 @@ async fn run_tool_with_timeout(
     loop {
         let admission = admit_tool(capacity, program, run.threads, loss).await?;
         if let Some((directory, path)) = run.output {
-            let name = path_child_name(path, "conversion tool output")?;
-            if child_exists(directory, &name).await? {
-                let partial = child_identity(directory, &name).await?;
-                unlink_expected_child(directory, &name, &partial).await?;
-            }
+            remove_partial_output(directory, path)
+                .await
+                .map_err(|error| {
+                    if restarts == 0 {
+                        ConversionError::Failed(error)
+                    } else {
+                        // This node ended the run that left it; the file is
+                        // not at fault.
+                        ConversionError::Deferred(error)
+                    }
+                })?;
         }
         match run_tool_once(capacity, run, admission, loss, timeout).await? {
             ToolExit::Finished(output) => return Ok(output),
@@ -6076,6 +6082,15 @@ async fn run_tool_with_timeout(
             }
         }
     }
+}
+
+async fn remove_partial_output(directory: &SecureDirectory, path: &Path) -> Result<(), String> {
+    let name = path_child_name(path, "conversion tool output")?;
+    if child_exists(directory, &name).await? {
+        let partial = child_identity(directory, &name).await?;
+        unlink_expected_child(directory, &name, &partial).await?;
+    }
+    Ok(())
 }
 
 async fn run_tool_once(

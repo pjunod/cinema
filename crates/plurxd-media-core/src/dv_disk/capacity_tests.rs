@@ -27,8 +27,8 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
 }
 
-/// A tool that, like FFmpeg, refuses an existing output and takes a while to
-/// write its own. It runs children of its own and records each start.
+/// A tool that, like FFmpeg, refuses an existing output. It records each start
+/// and writes until it is released, so no test races its natural end.
 struct SlowTool {
     root: tempfile::TempDir,
     directory: SecureDirectory,
@@ -37,19 +37,14 @@ struct SlowTool {
 }
 
 impl SlowTool {
-    const LINES: usize = 40;
-
     async fn new() -> Self {
         let root = crate::test_tempdir().expect("tool root");
         let program = root.path().join("slow-tool");
         crate::write_test_executable(
             &program,
-            format!(
-                "#!/bin/sh\necho $$ >> \"$2\"\n[ ! -e \"$1\" ] || {{ echo exists >&2; exit 9; }}\n\
-                 i=0\nwhile [ $i -lt {} ]; do echo $i >> \"$1\"; i=$((i+1)); sleep 0.05; done\n\
-                 echo finished\n",
-                Self::LINES
-            ),
+            "#!/bin/sh\necho $$ >> \"$2\"\n[ ! -e \"$1\" ] || { echo exists >&2; exit 9; }\n\
+             i=0\nuntil [ -e \"$3\" ]; do echo $i >> \"$1\"; i=$((i+1)); sleep 0.05; done\n\
+             echo finished\n",
             0o700,
         );
         Self {
@@ -58,6 +53,20 @@ impl SlowTool {
             output: root.path().join("output"),
             root,
         }
+    }
+
+    /// Let the tool finish.
+    fn release(&self) {
+        std::fs::write(self.root.path().join("release"), b"").expect("release the tool");
+    }
+
+    /// Release it once it has started `count` times and writes.
+    async fn release_after_start(&self, count: usize) {
+        until("the tool runs again", || {
+            self.starts().len() == count && self.lines() > 0
+        })
+        .await;
+        self.release();
     }
 
     fn starts(&self) -> Vec<i32> {
@@ -83,6 +92,7 @@ impl SlowTool {
         let args = [
             self.output.clone().into_os_string(),
             self.root.path().join("starts").into_os_string(),
+            self.root.path().join("release").into_os_string(),
         ];
         let run = ToolRun {
             threads: 3,
@@ -93,7 +103,8 @@ impl SlowTool {
     }
 
     fn assert_complete(&self) {
-        let expected: String = (0..Self::LINES).map(|line| format!("{line}\n")).collect();
+        assert!(self.lines() > 0);
+        let expected: String = (0..self.lines()).map(|line| format!("{line}\n")).collect();
         assert_eq!(
             std::fs::read_to_string(&self.output).expect("tool output"),
             expected,
@@ -121,7 +132,9 @@ async fn a_tool_is_charged_while_it_runs_and_only_then() {
     let loss = CancellationToken::new();
     let observe = async {
         until("the tool writes", || tool.lines() > 0).await;
-        capacity.test_software_threads_in_use()
+        let charged = capacity.test_software_threads_in_use();
+        tool.release();
+        charged
     };
     let (result, charged) = tokio::join!(tool.run(&capacity, &loss), observe);
     assert_eq!(result.expect("tool finishes").trim(), "finished");
@@ -168,8 +181,9 @@ async fn a_viewer_gets_a_stopped_tools_cpu_and_the_tool_then_continues() {
         let written = tool.lines();
         tokio::time::sleep(PRODUCER_POLL * 3).await;
         assert_eq!(tool.lines(), written, "stopped for as long as they play");
-        assert!(written < SlowTool::LINES, "it was stopped part way");
         drop(live);
+        until("the tool writes on", || tool.lines() > written).await;
+        tool.release();
     };
     let (result, ()) = tokio::join!(tool.run(&capacity, &loss), viewer);
     result.expect("the resumed tool finishes");
@@ -195,6 +209,7 @@ async fn a_viewer_ends_a_tool_that_cannot_be_parked() {
         tokio::time::sleep(PRODUCER_POLL * 3).await;
         assert_eq!(tool.starts().len(), 1, "not restarted under a viewer");
         drop(waiting);
+        tool.release_after_start(2).await;
     };
     let (result, ()) = tokio::join!(tool.run(&capacity, &loss), viewer);
     result.expect("the second run finishes");
@@ -226,6 +241,7 @@ async fn a_planned_outage_ends_the_tool_and_drains() {
         );
         assert!(!alive(tool.starts()[0]), "drained only once reaped");
         fence.cancel_planned_outage_preparation(token, 0).await;
+        tool.release_after_start(2).await;
     };
     let (result, ()) = tokio::join!(tool.run(&capacity, &loss), outage);
     result.expect("the tool runs again after the outage is cancelled");

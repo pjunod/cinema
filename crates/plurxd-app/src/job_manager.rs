@@ -2898,15 +2898,35 @@ impl JobManager {
         }
 
         // A conversion that would only wait here must not hold a cluster-wide
-        // slot that another node could use.
-        if capacity.demand().await != crate::dv_disk::ToolDemand::None {
-            return;
+        // slot that another node could use. A verified row is different: its
+        // source may be staged and its public path absent, and finishing or
+        // rolling that back starts no conversion tool.
+        let mut last_examined = cursor;
+        let mut candidates = candidates;
+        match capacity.demand().await {
+            crate::dv_disk::ToolDemand::None => {}
+            crate::dv_disk::ToolDemand::End(_) => return,
+            crate::dv_disk::ToolDemand::Park(_) => {
+                // Pass a page without one, or it would hide those behind it.
+                let more = cursor != 0 || candidates.len() as i64 == CANDIDATES_PER_TICK;
+                let page_end = candidates.last().map_or(cursor, |last| last.file_id);
+                candidates.retain(|candidate| candidate.state == DvConversionState::Verified);
+                if candidates.is_empty() {
+                    if !more {
+                        return;
+                    }
+                    last_examined = page_end;
+                }
+            }
         }
 
-        let parallel = self.dv_disk_parallel().await;
+        let parallel = if candidates.is_empty() {
+            0
+        } else {
+            self.dv_disk_parallel().await
+        };
         let keep_original = self.dv_disk_keep_original().await;
         let mut candidates = candidates.into_iter();
-        let mut last_examined = cursor;
         let mut workers = tokio::task::JoinSet::new();
         for slot in 0..parallel {
             let slot_lease = match self
@@ -3631,8 +3651,10 @@ impl JobManager {
             {
                 Ok(verified) => verified,
                 Err(crate::dv_disk::ConversionError::Deferred(reason)) => {
-                    // The file is not at fault: its row stays `running`, which
-                    // a later pass selects again. Only the scratch is dropped.
+                    // The file is not at fault: its row stays `running`, as
+                    // after a crash, and a later pass selects it again. Until
+                    // then progress counts it as running. Only the scratch is
+                    // dropped.
                     if !loss.is_cancelled() {
                         crate::dv_disk::cleanup_after_failure(&file, loss).await;
                     }

@@ -15,9 +15,11 @@
 //!   with it, and the tool starts over once the node is free.
 //! * An upgrade or planned outage waits for every restart admission, which a
 //!   parked tool still holds. It therefore ends the tool rather than park it.
+//!   A running `ffprobe` is not ended: the drain waits out its own deadline.
 //!
 //! A conversion that cannot finish under these rules is *deferred*: its ledger
-//! row stays selectable. That is not a failure of the file.
+//! row stays selectable. That is not a failure of the file. Its scratch goes,
+//! so the next attempt starts from the source again.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -120,7 +122,7 @@ impl ToolAdmission {
     }
 
     /// Give the CPU back. The caller has verified that the process stopped.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     fn park(&self) -> bool {
         let mut permit = self.permit();
         if !matches!(*permit, Permit::Held(_)) {

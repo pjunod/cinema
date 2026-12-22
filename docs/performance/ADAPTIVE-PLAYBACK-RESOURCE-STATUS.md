@@ -399,7 +399,9 @@ The adapter is incomplete:
 |---|---|
 | Coexistence with idle-node maintenance | Conservatively serialized: a running tool makes the node non-idle, so maintenance waits for a gap between tools or for the batch to end. The plan's replacement of whole-budget reservations covers it. |
 | Source hashing, fitted-RPU authoring, RPU readback | Uncharged. They run in blocking workers with no way to yield. |
-| `ffprobe` and tool version probes | No CPU charge. `ffprobe` holds a restart admission; both are reaped. |
+| `ffprobe` and tool version probes | No CPU charge. `ffprobe` holds a restart admission and is not ended for an outage, so a drain can wait up to its 10 minute deadline. Both are reaped. |
+| Progress across a deferral | None is kept: the scratch is removed and the next attempt starts from the source. Where a stop cannot be verified (macOS, Windows), a node with regular viewers may repeat a long tool many times. |
+| Deferred rows in progress counts | Counted as running until a later pass takes them. |
 | `dovi_tool` and `mkvmerge` threads | Charged one thread each, an estimate from sampling whole runs; no option bounds them. |
 | Cluster conversion slot | A parked or waiting conversion keeps its slot and file leases, so with one slot a viewer on that node holds back conversions on every node. |
 

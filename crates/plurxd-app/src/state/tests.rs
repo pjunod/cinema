@@ -4354,6 +4354,127 @@ fn dv_disk_capacity(jobs: &JobManager) -> Arc<TranscodeManager> {
     ))
 }
 
+/// Finishing a publication starts no tool, and until it is done the file may be
+/// missing from the library. A viewer on the node must not hold it back.
+#[tokio::test]
+async fn a_viewer_does_not_hold_back_an_unfinished_dv_publication() {
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let media = crate::test_tempdir().expect("media");
+    let artwork = crate::test_tempdir().expect("artwork");
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Movies".into(),
+            kind: LibraryKind::Movies,
+            paths: vec![media.path().to_path_buf()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    assert!(store
+        .set_library_dv_conversion_mode(library.id, DvConversionMode::Manual)
+        .await
+        .expect("enable manual conversion"));
+    let mut files = Vec::new();
+    for title in ["queued", "verified"] {
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: title.into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let source = media.path().join(format!("{title}.mkv"));
+        tokio::fs::write(&source, vec![b'7'; 80_000])
+            .await
+            .expect("source");
+        let modified = std::fs::metadata(&source)
+            .and_then(|metadata| metadata.modified())
+            .expect("source modified time")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_secs() as i64;
+        let file_id = store
+            .upsert_file(
+                item,
+                source.to_str().expect("utf8 source"),
+                80_000,
+                modified,
+                &ProbeResult {
+                    container: Some("mkv".to_owned()),
+                    dolby_vision: DolbyVisionFacts {
+                        profile: Some(7),
+                        bl_compat_id: Some(6),
+                        el_present: Some(true),
+                        rpu_present: Some(true),
+                        ..Default::default()
+                    },
+                    raw_json: Some("{}".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("P7 file");
+        assert!(matches!(
+            store.queue_dv_conversion(file_id, 1).await.expect("queue"),
+            QueueDvConversionOutcome::Queued(_)
+        ));
+        files.push(file_id);
+    }
+    let [queued, verified] = files[..] else {
+        unreachable!("two files")
+    };
+    assert!(store
+        .mark_dv_conversion_running(verified, 80_000)
+        .await
+        .expect("running"));
+    assert!(store
+        .mark_dv_conversion_verified(verified, Some("fel"), 60_000)
+        .await
+        .expect("verified"));
+    let file = store
+        .get_file(verified)
+        .await
+        .expect("read file")
+        .expect("stored file");
+    crate::dv_disk::prepare_test_published_recovery_guard(&file)
+        .await
+        .expect("owned guarded scratch");
+    let jobs = Arc::new(
+        JobManager::new(Arc::clone(&store), artwork.path().to_path_buf())
+            .with_dv_disk_capabilities(crate::dv_disk::DvDiskCapabilities {
+                available: true,
+                ..Default::default()
+            }),
+    );
+    let capacity = dv_disk_capacity(&jobs);
+    let _viewer = capacity.test_mark_live_waiting();
+
+    Arc::clone(&jobs).work_dv_disk_queue(capacity).await;
+
+    assert!(
+        store
+            .dv_recovery_guard(verified)
+            .await
+            .expect("read guard")
+            .is_some(),
+        "recovery of the publication began"
+    );
+    assert_eq!(
+        store
+            .dv_conversion(queued)
+            .await
+            .expect("read queued row")
+            .expect("queued row")
+            .state,
+        DvConversionState::Queued,
+    );
+}
+
 /// The slots are cluster-wide: a node whose conversion would only wait for a
 /// viewer must leave them, and the row, to a node that is free.
 #[tokio::test]
