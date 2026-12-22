@@ -4949,3 +4949,66 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 [data-layout=marquee] .lth-card small{font-size:14px;opacity:1;margin:0;color:var(--muted)}
 [data-layout=marquee] .lth-card .lth-bar{margin:0!important}
 [data-layout=marquee] .lth-hints{opacity:1;color:var(--muted);font-size:12px}
+[data-layout=marquee] .lth-card b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* The On now sheet covers the rows, so it is solid in both appearances. Its
+   heading and rules are inline white for the other layouts' dark sheet. */
+[data-layout=marquee] .lth-sheet{background:var(--panel);color:var(--text);border-top:1px solid var(--line)}
+[data-layout=marquee] .lth-sheet .section{color:var(--text)!important}
+[data-layout=marquee] .lth-sheet>div{border-color:var(--line)!important}
+/* One line each, so the banner's height is known and the caption selector,
+   which sits outside the overlay, can be placed clear of it. The LIVE badge
+   stays beside a title that truncates. */
+[data-layout=marquee] .lth-now>span:last-child{min-width:0}
+[data-layout=marquee] :is(.lth-title,.lth-sub,.lth-tech){display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+[data-layout=marquee] .lth-title{position:relative;width:fit-content;max-width:100%;box-sizing:border-box;padding-right:72px}
+[data-layout=marquee] .lth-live{position:absolute;right:0;top:3px}
+[data-layout=marquee] .lth[data-mode="full"] .lth-captions{top:120px}
+[data-layout=marquee] .lth:has(.lth-sheet:not([hidden])) .lth-captions{display:none}
+/* Ten-foot type (contract §3): 28 px body, nothing under 24 px. */
+[data-layout=marquee][data-marquee-surface=tv] .lth-top{padding:32px 64px 24px;gap:32px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-chip{width:auto;min-width:88px;height:56px;padding:0 12px;font-size:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-now{gap:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-title{padding-right:132px;font-size:32px;line-height:40px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-live{top:0;line-height:36px}
+[data-layout=marquee][data-marquee-surface=tv] :is(.lth-sub,.lth-tech,.lth-live,.lth-left,.lth-hints,.lth-card small){font-size:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-acts button{min-height:56px;padding:0 20px;font-size:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-bottom{padding:24px 64px 32px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-card{min-height:72px;padding:8px 24px}
+[data-layout=marquee][data-marquee-surface=tv] :is(.lth-card.on,.lth-card.prev,.lth-card:has(+ .lth-card.on),.lth-card.on + .lth-card){grid-template-columns:minmax(0,480px) minmax(0,1fr) minmax(0,200px);gap:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-card b{font-size:28px}
+[data-layout=marquee][data-marquee-surface=tv] .lth[data-mode="full"] .lth-captions{top:192px;right:64px;font-size:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth[data-mode="full"].pi-docked .lth-captions{right:520px}
+[data-layout=marquee][data-marquee-surface=tv] .lth[data-mode="full"] .lth-captions select{max-width:320px;font-size:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-sheet{padding:32px 64px;font-size:28px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-sheet .section{font-size:32px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-sheet>div>b{width:480px!important}
+[data-layout=marquee][data-marquee-surface=tv] .lth-sheet :is(button,p){font-size:24px}
+@media (max-height:800px){
+ [data-layout=marquee][data-marquee-surface=tv] .lth-hints{display:none}
+ [data-layout=marquee][data-marquee-surface=tv] .lth-top{padding-top:24px}
+ [data-layout=marquee][data-marquee-surface=tv] .lth-bottom{padding:16px 64px 24px}
+ [data-layout=marquee][data-marquee-surface=tv] .lth-card{min-height:64px}
+}
+/* Narrow or upright: the actions stack under the title, and a row puts its
+   programme under the channel instead of losing it. */
+@media (max-width:559px),(max-width:839px) and (orientation:portrait){
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-top{flex-direction:column;align-items:stretch;gap:12px;padding:12px 16px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-acts button{min-height:44px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-bottom{padding:12px 16px 16px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) :is(.lth-card.on,.lth-card.prev,.lth-card:has(+ .lth-card.on),.lth-card.on + .lth-card){grid-template-columns:minmax(0,1fr) 72px;gap:2px 12px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-card small{grid-row:2;grid-column:1 / -1}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-hints{display:none}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth[data-mode="full"] .lth-captions{top:160px;right:16px}
+}
+@media (max-width:480px){
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-acts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth[data-mode="full"] .lth-captions{top:216px}
+}
+/* A phone on its side: one short banner line and single-line rows. */
+@media (max-height:500px) and (min-width:560px) and (orientation:landscape){
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-top{padding:8px 16px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) :is(.lth-chip,.lth-tech,.lth-left,.lth-hints){display:none}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-bottom{padding:8px 16px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-card{min-height:36px;padding:4px 12px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth[data-mode="full"] .lth-captions{top:68px;right:16px}
+}
