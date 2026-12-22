@@ -192,6 +192,15 @@ fn promoted_by(i: &InstallationV1, j: &JournalV1) -> bool {
 pub(crate) fn restores_unchanged(i: &InstallationV1, j: &JournalV1) -> bool {
     j.phase == Phase::Restoring && !promoted_by(i, j) && i.current_version == j.old_version
 }
+/// Whether the daemon is meant to run once `j` is over. A restart always ends
+/// with one, even if it found the daemon down between two crashes.
+pub(crate) fn wants_running(j: &JournalV1) -> bool {
+    match j.operation {
+        Operation::Restart => true,
+        Operation::Stop => false,
+        _ => j.initial_running,
+    }
+}
 /// How a journal that changed no files ends: an upgrade that never installed
 /// anything did not complete.
 pub(crate) fn unchanged_outcome(j: &JournalV1) -> Phase {
@@ -261,6 +270,16 @@ impl TransactionStore {
             _lock: lock,
         })
     }
+    #[cfg(test)]
+    pub(crate) fn for_test(root: SecureDir) -> Result<Self> {
+        let lock = root.lock()?;
+        let transactions = root.child("transactions", true)?;
+        Ok(Self {
+            root,
+            transactions,
+            _lock: lock,
+        })
+    }
     pub fn active(&self) -> Result<Option<JournalV1>> {
         read_active(&self.root, &self.transactions)
     }
@@ -307,17 +326,25 @@ impl TransactionStore {
         crate::progress::publish(&self.root, journal)
     }
     /// Close an active journal that changed no files and only waits for the
-    /// daemon it started again. This store's lock proves the operation that
-    /// wrote it has ended, so its start is the supervisor's business and must
-    /// not hold the next operation. Every other journal is left as it is.
-    pub fn settle_unchanged(&self, i: &InstallationV1) -> Result<()> {
-        let Some(mut j) = self
-            .active()?
-            .filter(|j| j.installation_id == i.installation_id && restores_unchanged(i, j))
-        else {
+    /// daemon it started again: its controller ended before it could. This
+    /// store's lock proves that, so the start is the supervisor's business and
+    /// must not hold the next operation. Every other journal is left as it is,
+    /// and so is one whose daemon should run when the caller would leave it
+    /// down (`keeps_running` is false).
+    pub fn settle_unchanged(&self, i: &InstallationV1, keeps_running: bool) -> Result<()> {
+        let Some(mut j) = self.active()?.filter(|j| {
+            j.installation_id == i.installation_id
+                && restores_unchanged(i, j)
+                && (keeps_running || !wants_running(j))
+        }) else {
             return Ok(());
         };
-        verify_unchanged(i, self, &j)?;
+        verify_unchanged(i, self, &j).map_err(|e| {
+            Error::new(
+                e.code,
+                format!("transaction {}: {}", j.transaction_id, e.message),
+            )
+        })?;
         j.transition(unchanged_outcome(&j))?;
         j.start_permit_expires = None;
         let handover = "installed files verified; a later operation took over its daemon start";
@@ -333,8 +360,13 @@ impl TransactionStore {
         operation: Operation,
         candidate: Option<&VerifiedManifest>,
     ) -> Result<JournalV1> {
-        self.settle_unchanged(i)?;
-        ensure_resolved(i, self.active()?.as_ref())?;
+        let active = self.active()?;
+        if !active
+            .as_ref()
+            .is_some_and(|j| j.installation_id == i.installation_id && restores_unchanged(i, j))
+        {
+            ensure_resolved(i, active.as_ref())?;
+        }
         let observed = supervisor::observe(i)?;
         if !observed.stopped() && observed.process.is_none() {
             return Err(Error::new(
@@ -342,6 +374,13 @@ impl TransactionStore {
                 "unknown process state cannot start a transaction",
             ));
         }
+        // An upgrade restores the running state it finds; stop and restart
+        // say themselves whether the daemon runs afterwards.
+        self.settle_unchanged(
+            i,
+            operation != Operation::Upgrade || observed.process.is_some(),
+        )?;
+        ensure_resolved(i, self.active()?.as_ref())?;
         let id = uuid::Uuid::new_v4().to_string();
         let dir = self.transactions.child(&id, true)?;
         let j = JournalV1 {
@@ -657,9 +696,7 @@ pub fn guard(i: &InstallationV1) -> Result<()> {
         }
         // The start this journal waits for is the one being guarded. Refusing
         // it after the permit lapsed would keep the server down across a boot.
-        RecoveryAction::HoldCandidateHealth
-            if restores_unchanged(i, &j) && j.initial_running && j.operation != Operation::Stop =>
-        {
+        RecoveryAction::HoldCandidateHealth if restores_unchanged(i, &j) && wants_running(&j) => {
             Ok(())
         }
         RecoveryAction::AllowUnchanged | RecoveryAction::AllowCommitted => Ok(()),
@@ -672,7 +709,7 @@ pub fn guard(i: &InstallationV1) -> Result<()> {
                 ));
             }
             revalidate_policy(i, &j)?;
-            if j.initial_running && j.operation != Operation::Stop {
+            if wants_running(&j) {
                 Ok(())
             } else {
                 Err(Error::new(

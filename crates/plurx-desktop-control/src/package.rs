@@ -412,7 +412,7 @@ pub fn hook_check(i: &InstallationV1, package: &str, version: &str, phase: &str)
     // the lock for it; a restart still in progress makes this Busy.
     if crate::transaction::restores_unchanged(i, &j) {
         let store = crate::transaction::TransactionStore::locked(i)?;
-        store.settle_unchanged(i)?;
+        store.settle_unchanged(i, crate::supervisor::observe(i)?.process.is_some())?;
         let Some(settled) = store.active()? else {
             return Ok(false);
         };

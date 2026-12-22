@@ -1729,19 +1729,22 @@ fn a_slow_linux_restart_neither_holds_the_next_boot_nor_needs_package_repair() {
     };
     write(&j, &i);
     transaction::guard(&i).expect("the unchanged server may start at boot");
-    let settle = |i: &InstallationV1| {
+    let settle = |i: &InstallationV1, keeps_running: bool| {
         let store = TransactionStore::locked(i).expect("store");
-        let settled = store.settle_unchanged(i);
+        let settled = store.settle_unchanged(i, keeps_running);
         (settled, store.load(&id).expect("journal"))
     };
-    let (settled, after) = settle(&i);
+    let (settled, after) = settle(&i, false);
+    settled.expect("an upgrade must not leave the server down");
+    assert_eq!(after.phase, Phase::Restoring);
+    let (settled, after) = settle(&i, true);
     settled.expect("the next operation takes over the unfinished start");
     assert_eq!(after.phase, Phase::Committed);
     ensure_resolved(&i, Some(&after)).expect("the next operation may begin");
     write(&j, &i);
     let mut elsewhere = i.clone();
     elsewhere.current_commit = "b".repeat(40);
-    let (settled, after) = settle(&elsewhere);
+    let (settled, after) = settle(&elsewhere, true);
     settled.expect_err("files replaced outside the transaction need a person");
     assert_eq!(after.phase, Phase::Restoring);
 
@@ -1750,11 +1753,14 @@ fn a_slow_linux_restart_neither_holds_the_next_boot_nor_needs_package_repair() {
     j.operation = Operation::Upgrade;
     write(&j, &i);
     transaction::guard(&replaced).expect_err("replaced packages still wait for inspection");
-    let (settled, after) = settle(&replaced);
+    let (settled, after) = settle(&replaced, true);
     settled.expect("another kind of journal is not this step's business");
     assert_eq!(after.phase, Phase::Restoring);
     j.operation = Operation::Restart;
     j.initial_running = false;
+    write(&j, &i);
+    transaction::guard(&i).expect("a restart runs the server even if it found it down");
+    j.operation = Operation::Upgrade;
     write(&j, &i);
     transaction::guard(&i).expect_err("a deliberately stopped server stays stopped");
 
@@ -1766,13 +1772,7 @@ fn a_slow_linux_restart_neither_holds_the_next_boot_nor_needs_package_repair() {
     let mut other = i.clone();
     other.current_commit = "b".repeat(40);
     write(&j, &other);
-    controller::recover(&i, &id).expect_err("changed files are not a plain restart");
-    write(&j, &i);
-    controller::recover(&i, &id).expect("only the start was unfinished");
-    let store = TransactionStore::locked(&i).expect("store");
-    assert_eq!(store.load(&id).expect("journal").phase, Phase::Committed);
-    drop(store);
-    j.operation = Operation::Upgrade;
+    controller::recover(&i, &id).expect_err("changed files need their own inspection");
     write(&j, &i);
     controller::recover(&i, &id).expect("an upgrade that installed nothing");
     let store = TransactionStore::locked(&i).expect("store");

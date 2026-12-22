@@ -270,8 +270,9 @@ fn settle_unfinished_in(
             ));
         }
         if unchanged {
-            store.settle_unchanged(old)?;
-            return Ok(j.initial_running && j.operation != crate::protocol::Operation::Stop);
+            // The bootstrap carries the start intent itself.
+            store.settle_unchanged(old, true)?;
+            return Ok(crate::transaction::wants_running(&j));
         }
         // An older journal with no recorded start request carries no intent.
         let wanted_running = restore_running(&store, &j)?.unwrap_or(false);

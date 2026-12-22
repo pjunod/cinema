@@ -209,7 +209,7 @@ pub fn lifecycle(i: &InstallationV1, operation: Operation) -> Result<ControlResu
     require_owner(i)?;
     let store = TransactionStore::locked(i)?;
     if operation == Operation::Start {
-        store.settle_unchanged(i)?;
+        store.settle_unchanged(i, true)?;
         if let Some(j) = store.active()?.filter(|j| !j.terminal()) {
             return Err(Error::new(
                 ErrorCode::RecoveryRequired,
@@ -339,6 +339,11 @@ pub(crate) fn record_failure(store: &TransactionStore, j: &mut JournalV1, e: &Er
     // installation from a partial package or native promotion.
     if j.phase == Phase::Prepared {
         j.transition(Phase::Cancelled)?;
+    } else if j.phase == Phase::Restoring && j.operation == Operation::Restart {
+        // A restart replaces nothing, so once its start was attempted there is
+        // nothing to recover. The daemon may still be starting; an open journal
+        // would hold it at the next boot and hold every later operation.
+        j.transition(Phase::Committed)?;
     }
     j.start_permit_expires = None;
     store.save(j)
@@ -854,10 +859,7 @@ fn restart_unchanged(
     j: &mut JournalV1,
 ) -> Result<()> {
     let result = (|| {
-        if j.initial_running
-            && j.operation != Operation::Stop
-            && !disabled_since(j, &supervisor::observe(i)?)
-        {
+        if transaction::wants_running(j) && !disabled_since(j, &supervisor::observe(i)?) {
             authorize_start(store, j)?;
             supervisor::request_start(i)?;
             wait_ready(i, j, None)?;
@@ -957,6 +959,43 @@ mod readiness_tests {
             !disabled_since(&j, &now(StartupState::Disabled)),
             "a server started by hand was already disabled"
         );
+    }
+
+    #[test]
+    fn a_restart_that_outlasts_its_wait_is_over_but_an_upgrade_is_not() {
+        let state = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/desktop-control-tests")
+            .join(uuid::Uuid::new_v4().to_string());
+        let installation_id = uuid::Uuid::new_v4().to_string();
+        std::fs::create_dir_all(&state).expect("scratch");
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("private");
+        let root = secure_fs::open_dir(&state.canonicalize().expect("absolute"), native_uid())
+            .expect("state");
+        let store = TransactionStore::for_test(root).expect("store");
+        for (operation, after) in [("restart", Phase::Committed), ("upgrade", Phase::Restoring)] {
+            let mut j: JournalV1 = serde_json::from_value(serde_json::json!({
+                "schema_version": 1, "transaction_id": uuid::Uuid::new_v4().to_string(),
+                "installation_id": installation_id,
+                "operation": operation, "old_version": "0.7.0", "target_version": null,
+                "phase": "restoring", "initial_running": true,
+                "initial_startup": {"state": "enabled", "detail": null},
+                "policy_revision": "fixture", "config_digest": "fixture",
+                "rollback": "binary_compatible", "start_permit_expires": 1
+            }))
+            .expect("journal fixture");
+            store
+                .transactions
+                .child(&j.transaction_id, true)
+                .expect("transaction");
+            let failure = Error::new(ErrorCode::RecoveryRequired, "readiness wait expired");
+            record_failure(&store, &mut j, &failure).expect("recorded");
+            let saved = store.load(&j.transaction_id).expect("journal");
+            assert_eq!(saved.phase, after, "{operation}");
+            assert_eq!(saved.start_permit_expires, None);
+            assert_eq!(saved.detail.as_deref(), Some("readiness wait expired"));
+        }
+        std::fs::remove_dir_all(state).expect("cleanup");
     }
 
     #[test]
