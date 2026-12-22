@@ -749,7 +749,8 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         )
         preparation.applyDisplay = { item in
             asked.append(item)
-            return item.status == .readyToPlay
+            // `true` would log the asset's criteria, which blocks on the silent origin.
+            return false
         }
         var selection = PlayerController.MediaSelectionPreparation()
         selection.audio = { _, _ in nil }
@@ -784,7 +785,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         // A late event for an item the viewer has left changes nothing.
         let left = ReadyDisplayItem(asset: opened.asset)
         controller.installItemObserver(for: left)
-        for _ in 0..<20 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(100))
         XCTAssertFalse(asked.contains { $0 === left })
     }
     #endif
