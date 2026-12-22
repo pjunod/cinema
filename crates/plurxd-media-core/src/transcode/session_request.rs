@@ -960,9 +960,9 @@ impl SessionKind {
     }
 }
 
-/// Whether an ordinary split copy can carry this title's video. The split
-/// master describes an AVC copy; HEVC and Dolby Vision copies keep the muxed
-/// presentation they already qualify.
+/// Whether an indexed split copy can carry this title's video. Its master
+/// describes an AVC copy; HEVC and Dolby Vision copies keep the muxed
+/// presentation they already qualify. The rolling split has its own rule.
 pub fn split_copy_carries_video(file: &plurx_core::domain::MediaFile) -> bool {
     matches!(file.video_codec.as_deref(), Some("h264" | "avc" | "avc1"))
 }

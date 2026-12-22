@@ -7524,33 +7524,37 @@ fn split_preference_keeps_muxed_source_audio_a_split_cannot_carry() {
     use plurx_core::domain::AudioStream;
     use plurx_core::playback::audio::AudioDelivery;
 
-    let caps = |split: bool| {
+    let caps = |split: bool, split_truehd: bool| {
         let caps = caps_v2(&format!(
             r#"{{"v":2,"audio":["aac","truehd","dts","eac3"],
             "audio_sinks":[{{"codec":"truehd","max_channels":8,"passthrough":true,
                 "sample_rates_hz":[48000]}}],
             "transports":["hls"{}],"hls_hevc_sample_entries":["hvc1","hev1"],
-            "hls_audio_sample_entries":["mlpa","mp4a.A9"],
-            "hls_truehd_sample_entry":"mlpa"}}"#,
-            if split { r#","hls-split-av-v1""# } else { "" }
+            "hls_audio_sample_entries":["mlpa","mp4a.A9"]{}}}"#,
+            if split { r#","hls-split-av-v1""# } else { "" },
+            if split_truehd { r#","hls_truehd_sample_entry":"mlpa""# } else { "" },
         ));
         assert_eq!(caps.plays_split_av(), split);
         caps
     };
-    for (video, codec, dolby_vision, stays_split) in [
-        // Ordinary split serves only AVC video.
-        ("hevc", "truehd", false, false),
-        ("hevc", "dts", false, false),
+    for (video, codec, dolby_vision, split_truehd, stays_split) in [
+        // Indexed split serves only AVC video.
+        ("hevc", "truehd", false, true, false),
+        ("hevc", "dts", false, true, false),
         // No split rendition carries DTS.
-        ("h264", "dts", false, false),
-        // The prepared TrueHD rendition carries the same source bytes.
-        ("h264", "truehd", false, true),
+        ("h264", "dts", false, true, false),
+        // The prepared TrueHD rendition carries the same source bytes, for a
+        // client that admits it.
+        ("h264", "truehd", false, true, true),
+        ("h264", "truehd", false, false, false),
         // The split copy of a Dolby Vision base layer can have its picture
         // upgraded in place; audio never changes that decision.
-        ("hevc", "truehd", true, true),
-        ("hevc", "dts", true, true),
+        ("hevc", "truehd", true, true, true),
+        ("hevc", "dts", true, true, true),
     ] {
-        let case = format!("{video}/{codec}, dolby_vision={dolby_vision}");
+        let case = format!(
+            "{video}/{codec}, dolby_vision={dolby_vision}, split_truehd={split_truehd}"
+        );
         let mut source = dolby_vision_p7_file();
         if !dolby_vision {
             source.dolby_vision = Default::default();
@@ -7564,8 +7568,16 @@ fn split_preference_keeps_muxed_source_audio_a_split_cannot_carry() {
             sample_rate: Some(48_000),
             ..Default::default()
         }];
+        // Several soundtracks: with one, the Linux player opts out itself.
+        source.audio_streams.push(AudioStream {
+            index: 2,
+            codec: "aac".into(),
+            channels: Some(2),
+            sample_rate: Some(48_000),
+            ..Default::default()
+        });
         let build = |split: bool| {
-            let caps = caps(split);
+            let caps = caps(split, split_truehd);
             let body = CreateSession {
                 copy: Some(true),
                 caps: Some(caps.clone()),
