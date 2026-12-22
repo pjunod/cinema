@@ -190,8 +190,13 @@ nonisolated static func activeDisplayManager() -> AVDisplayManager? {
   cadence the current mode cannot present fails with -11868 before it is
   ready, so it never reached this assignment. `open()` therefore loads the
   asset's own criteria, applies them and waits (three seconds at most) before
-  it attaches an item under a viewer pause. A playing open keeps the order
-  above: AVPlayer waits for the display itself.
+  it attaches an item under a viewer pause. A playing open is not held:
+  AVPlayer waits for the display itself.
+- **Film readiness (2026-12-21).** A growing session that starts at zero
+  attaches and plays without awaiting readiness, so the call in `open()` found
+  an unready item and nothing asked again. The item observer now applies the
+  criteria when its item becomes ready, as Live TV does, for the item on
+  screen only.
 - **Stale-attachment guard:** the `generation` is `openGeneration` captured
   when the attach began; `isSuperseded(_:)` (`:4736`) is the existing check. A late
   `open()` continuation cannot re-apply criteria over a newer title.

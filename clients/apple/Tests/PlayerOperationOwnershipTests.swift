@@ -730,6 +730,63 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         await Task.yield()
         XCTAssertNil(controller.player.currentItem, "A stopped open may not attach its item")
     }
+
+    /// A growing session that starts at zero never waits for readiness, so its
+    /// open asks for the display mode while the item is still unknown.
+    func testGrowingStartMatchesTheDisplayOnceItsItemIsReady() async throws {
+        let origin = try SilentLoopbackOrigin()
+        let port = try await origin.start()
+        defer { origin.stop() }
+        let prior = Session.shared.credentials
+        Session.shared.setCredentials(origin: "http://127.0.0.1:\(port)", token: nil)
+        defer { Session.shared.setCredentials(origin: prior.origin, token: prior.token) }
+
+        let decision = try coldDecision(hasVideo: true)
+        var asked: [AVPlayerItem] = []
+        var waits = 0
+        var preparation = PlayerController.ItemPreparation(
+            ready: { _, _ in waits += 1 }, seek: { _, _ in true }
+        )
+        preparation.applyDisplay = { item in
+            asked.append(item)
+            return item.status == .readyToPlay
+        }
+        var selection = PlayerController.MediaSelectionPreparation()
+        selection.audio = { _, _ in nil }
+        selection.native = { _, _, _ in .init(hasSubtitleOptions: false, apply: { true }) }
+        let controller = PlayerController(
+            requestPlaybackDecision: { _, _, _, _ in (decision, self.caps) },
+            mediaSelectionPreparation: selection,
+            itemPreparation: preparation,
+            releaseHlsSession: { _, _ in }, prepareGrowingPlaylist: { _ in },
+            requestHlsSession: { _, _, _ in
+                try JSONDecoder().decode(HlsStart.self, from: Data("""
+                {"sessionId":"growing-1","playlistUrl":"/hls/growing-1/index.m3u8",
+                 "mediaOriginMs":0,"vod":false,"deliveredDynamicRange":"hdr10"}
+                """.utf8))
+            }, requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) }
+        )
+        let model = AppModel(startServices: false)
+        defer { withExtendedLifetime(model) { controller.stop() } }
+        controller.start(model: model, itemId: 1, fileId: 1, startMs: 0,
+                         durationMs: 600_000, title: "Growing display match")
+        await controller.loadingTask?.value
+        let opened = try XCTUnwrap(controller.player.currentItem)
+        XCTAssertEqual(waits, 0, "A growing start is not held behind readiness")
+        XCTAssertTrue(asked.allSatisfy { $0 === opened && $0.status == .unknown })
+
+        // The loopback item can never become ready; this one already is.
+        let ready = ReadyDisplayItem(asset: opened.asset)
+        controller.player.replaceCurrentItem(with: ready)
+        controller.installItemObserver(for: ready)
+        try await waitUntil("display matched at readiness") { asked.last === ready }
+
+        // A late event for an item the viewer has left changes nothing.
+        let left = ReadyDisplayItem(asset: opened.asset)
+        controller.installItemObserver(for: left)
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertFalse(asked.contains { $0 === left })
+    }
     #endif
 
     func testPreparedSeekDeadlineFailsWithoutWaitingForAVPlayer() async throws {
@@ -2170,6 +2227,10 @@ private final class AccessLogTestClock: @unchecked Sendable {
 
 /// Loopback HTTP origin that accepts every connection and never answers, so an
 /// AVPlayerItem pointed at it neither readies nor fails while a test runs.
+private final class ReadyDisplayItem: AVPlayerItem, @unchecked Sendable {
+    override var status: AVPlayerItem.Status { .readyToPlay }
+}
+
 private final class SilentLoopbackOrigin: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "cinema.player.silent-origin.fixture")

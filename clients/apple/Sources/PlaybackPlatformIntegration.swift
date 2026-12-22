@@ -59,13 +59,20 @@ enum PlaybackDisplayCriteria {
     ) async {
         guard let manager = activeManager(), manager.isDisplayCriteriaMatchingEnabled else { return }
         let deadline = ContinuousClock.now + timeout
-        let criteria = await withTaskGroup(of: AVDisplayCriteria?.self) { group in
-            group.addTask { try? await asset.load(.preferredDisplayCriteria) }
-            group.addTask { try? await Task.sleep(until: deadline, clock: .continuous); return nil }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+        // Not a task group: that waits for every child, so a load that ignored
+        // cancellation would hold the open past its deadline.
+        let (answers, answer) = AsyncStream.makeStream(of: AVDisplayCriteria?.self)
+        let load = Task {
+            answer.yield(try? await asset.load(.preferredDisplayCriteria))
+            answer.finish()
         }
+        let expiry = Task {
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            answer.finish()
+        }
+        defer { load.cancel(); expiry.cancel() }
+        var iterator = answers.makeAsyncIterator()
+        let criteria = await iterator.next() ?? nil
         guard let criteria, !Task.isCancelled, isCurrent() else { return }
         manager.preferredDisplayCriteria = criteria
         repeat {
