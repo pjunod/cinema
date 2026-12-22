@@ -2581,15 +2581,22 @@ impl JobManager {
                 Default::default()
             }
         };
-        self.last_analysis_reconcile_ms
-            .store(if report.replaced > 0 { 0 } else { now }, Ordering::Relaxed);
-        if report.retired > 0 || report.skipped_unfresh > 0 {
+        self.last_analysis_reconcile_ms.store(
+            if report.replaced > 0 || report.retired_subtitles > 0 {
+                0
+            } else {
+                now
+            },
+            Ordering::Relaxed,
+        );
+        if report.retired > 0 || report.skipped_unfresh > 0 || report.retired_subtitles > 0 {
             tracing::info!(
                 scanned = report.scanned,
                 retired = report.retired,
                 absent_target = report.absent_target,
                 replaced = report.replaced,
                 skipped_unfresh = report.skipped_unfresh,
+                retired_subtitles = report.retired_subtitles,
                 wrapped = report.wrapped,
                 "analysis reconciliation pass"
             );
@@ -8396,7 +8403,15 @@ impl JobManager {
         };
         let lost = lease.loss_token();
         let now = clock_ms();
-        let room = match self.store.subtitle_backfill_queued().await {
+        // This pass stamps its rows with this node's engine. Once that engine
+        // is no longer current the live inventory leaves it out, so its own
+        // rows would look stranded and escape the cap: count every row then.
+        let live = if crate::ffmpeg::fragment_index_engine_is_current().await {
+            crate::background_jobs::analysis_reconcile::live_engines_snapshot()
+        } else {
+            None
+        };
+        let room = match self.store.subtitle_backfill_queued(live.as_deref()).await {
             Ok(queued) => BACKFILL_QUEUE_DEPTH.saturating_sub(queued),
             Err(error) => {
                 tracing::warn!(%error, "counting queued subtitle-source backfill");
