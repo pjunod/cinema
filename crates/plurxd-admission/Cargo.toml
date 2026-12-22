@@ -11,13 +11,16 @@ repository.workspace = true
 doctest = false
 
 [features]
+# Cluster member builds: replicated Store and Raft. Standalone builds use
+# native SQLite and leave this off; plurxd's `cluster` feature enables it.
+cluster = ["plurx-core/hiqlite-store", "plurxd-base/cluster", "plurxd-cluster/cluster", "plurxd-telemetry/cluster"]
 test-support = []
 
 [dependencies]
 plurxd-base = { path = "../plurxd-base" }
 sha2.workspace = true
 uuid.workspace = true
-plurx-core = { path = "../plurx-core", features = ["hiqlite-store"] }
+plurx-core = { path = "../plurx-core" }
 plurxd-cluster = { path = "../plurxd-cluster" }
 plurxd-telemetry = { path = "../plurxd-telemetry" }
 async-trait.workspace = true

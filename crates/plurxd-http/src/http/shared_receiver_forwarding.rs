@@ -450,7 +450,8 @@ async fn authenticate(
     path: &'static str,
     body: &[u8],
     deadline: Instant,
-) -> Result<plurx_core::cluster::membership::InternalPeerAuth, super::super::error::ApiError> {
+) -> Result<plurx_core::cluster::membership_types::InternalPeerAuth, super::super::error::ApiError>
+{
     if body.is_empty() || body.len() > MAX_REQUEST {
         return Err(unavailable());
     }
@@ -473,7 +474,7 @@ async fn authenticate(
 }
 async fn signed(
     state: &AppState,
-    auth: &plurx_core::cluster::membership::InternalPeerAuth,
+    auth: &plurx_core::cluster::membership_types::InternalPeerAuth,
     path: &'static str,
     body: Vec<u8>,
     deadline: Instant,

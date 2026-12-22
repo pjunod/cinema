@@ -1,7 +1,28 @@
 //! Startup custody composition precedes generic cleanup and ordinary serving.
+use std::sync::Arc;
+
+use plurx_core::adaptive_resources::runtime::NodeResourceRuntime;
+use plurx_core::config::Config;
+
+use crate::startup_store::StartupStore;
+
 #[path = "resource_runtime_startup.rs"]
 mod startup;
-pub(crate) use startup::open_before_cleanup;
+
+/// Open resource custody over whichever store startup selected.
+pub(crate) async fn open_before_cleanup(
+    selected: &mut StartupStore,
+    config: &Config,
+) -> anyhow::Result<Option<Arc<NodeResourceRuntime>>> {
+    crate::vodserve::resource_startup::open_before_cleanup(
+        config,
+        || startup::shared_roots(config),
+        |data_dir, excluded_roots, installation| {
+            selected.resource_custody_options(data_dir, excluded_roots, installation)
+        },
+    )
+    .await
+}
 
 #[cfg(test)]
 use crate::vodserve::resource_startup::installation_context;

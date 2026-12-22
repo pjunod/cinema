@@ -41,7 +41,7 @@ fn a_title_scan_pairs_every_frame_with_its_picture_and_writes_each_shot() {
         .collect();
     let size = proxy_size(640, 360).expect("size");
     let mut scan = GenerationScan::new(pictures.clone(), &forced, size);
-    let frames = run(&proxy_decode_args(&input, 0, size));
+    let frames = run(&proxy_decode_args(&input, 0, size, None));
     assert_eq!(frames.len() % scan.frame_bytes(), 0);
     for frame in frames.chunks_exact(scan.frame_bytes()) {
         scan.push_frame(frame).expect("a frame per picture");
@@ -57,6 +57,49 @@ fn a_title_scan_pairs_every_frame_with_its_picture_and_writes_each_shot() {
     for pair in shots.windows(2) {
         assert_eq!(pair[0].end_pts, pair[1].first_pts, "shots tile the title");
     }
+
+    // A read stopped at a shot boundary and resumed from there, across the
+    // open GOPs (keyframes every 42 pictures, cuts every 100), folds exactly
+    // the frames of the straight read.
+    let probed: serde_json::Value = serde_json::from_slice(&testfixtures::run(
+        std::process::Command::new(testfixtures::ffprobe())
+            .args(["-v", "error", "-show_streams", "-of", "json"])
+            .arg(&source),
+    ))
+    .expect("probe");
+    let stream_start = probed["streams"][0]["start_time"]
+        .as_str()
+        .and_then(|start| start.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let mut resumed = GenerationScan::new(pictures.clone(), &forced, size);
+    let mut stops = 0;
+    loop {
+        let start = resumed.resume_start(listing.time_base, stream_start);
+        assert_eq!(start.is_some(), stops > 0);
+        let frames = run(&proxy_decode_args(&input, 0, size, start));
+        let mut stopped = None;
+        for frame in frames.chunks_exact(resumed.frame_bytes()) {
+            resumed.push_frame(frame).expect("a frame per picture");
+            if resumed.close_finished_shot().expect("a shot closes") {
+                stopped = Some((resumed.frame(), resumed.shots().to_vec()));
+                break;
+            }
+        }
+        let Some((frame, kept)) = stopped else {
+            break;
+        };
+        stops += 1;
+        resumed = GenerationScan::new(pictures.clone(), &forced, size);
+        resumed.resume_at(frame, kept).expect("a shot boundary");
+    }
+    assert_eq!(stops, starts.len() - 1);
+    assert_eq!(
+        resumed.finish().expect("every picture has its frame"),
+        shots
+    );
+    // A resume that is not a shot boundary is refused.
+    let mut misplaced = GenerationScan::new(pictures.clone(), &forced, size);
+    assert!(misplaced.resume_at(50, shots[..1].to_vec()).is_err());
 
     // One frame short is refused.
     let mut short = GenerationScan::new(pictures, &forced, size);

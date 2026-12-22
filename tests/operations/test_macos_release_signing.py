@@ -427,6 +427,9 @@ class MacosReleaseSigningCase(unittest.TestCase):
 
         git("init", "-q")
         (repo / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n')
+        daemon_manifest = repo / "crates/plurxd/Cargo.toml"
+        daemon_manifest.parent.mkdir(parents=True)
+        daemon_manifest.write_text('[package]\nname = "plurxd"\n')
         (repo / "CHANGELOG.md").write_text("## [1.2.3]\n")
         git("add", ".")
         git("commit", "-qm", "Release")
@@ -452,7 +455,9 @@ class MacosReleaseSigningCase(unittest.TestCase):
                          "EVENT_NAME": event, "INPUT_TAG": "v1.2.3", "INPUT_QUALIFICATION_RUN_ID": ""})
                 self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
                 if allowed:
-                    self.assertIn(f"commit={source}\n", output.read_text())
+                    resolution = output.read_text()
+                    self.assertIn(f"commit={source}\n", resolution)
+                    self.assertIn("plurxd_features=\n", resolution)
                 else:
                     self.assertFalse(output.exists())
 

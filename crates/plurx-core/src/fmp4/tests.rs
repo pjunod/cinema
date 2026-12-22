@@ -125,6 +125,64 @@ fn shared_audio_fragment(start_sample: u32, count: u32, final_duration: Option<u
 }
 
 #[test]
+fn copied_aac_native_clock_keeps_packet_hashes_and_restart_boundaries() {
+    use sha2::{Digest, Sha256};
+    let mut init = shared_audio_init();
+    init.tracks[0].timescale = 44100;
+    let mut plan = crate::transcode::vod_shared_audio_plan(4100, 160);
+    plan.timescale = 44100;
+    let last = plan.entries.last_mut().expect("last interval");
+    last.duration_ticks = last.duration_ticks.div_ceil(1024) * 1024;
+    let count = (last.end_ticks() / 1024) as u32;
+    let packets = (0..count)
+        .map(|i| (Sha256::digest(i.to_be_bytes()).into(), 4))
+        .collect();
+    let source = crate::transcode::VodSourceAudio::at_rate("aac", 2, 44100, 0, packets)
+        .expect("native AAC proof");
+    let start = plan.entries[1].start_ticks / 1024;
+    let mut full = PlannedAudioSegmenter::with_source_copy(
+        init.clone(),
+        plan.clone(),
+        0,
+        Some(source.clone()),
+    )
+    .expect("initial segmenter");
+    let segments = full
+        .push(shared_audio_fragment(0, count, None))
+        .expect("segment all packets");
+    assert!(full.complete());
+    let mut restart = PlannedAudioSegmenter::with_source_copy(
+        init.clone(),
+        plan.clone(),
+        1,
+        Some(source.clone()),
+    )
+    .expect("restart segmenter");
+    let resumed = restart
+        .push(shared_audio_fragment(
+            start as u32,
+            count - start as u32,
+            None,
+        ))
+        .expect("segment suffix");
+    for (a, b) in segments[1..].iter().zip(&resumed) {
+        assert_eq!(a.segment.bytes, b.segment.bytes);
+        assert_eq!(
+            b.seconds,
+            plan.entries[b.index as usize].duration_ticks as f64 / 44100.
+        );
+    }
+    assert!(restart.complete());
+    let mut bad =
+        PlannedAudioSegmenter::with_source_copy(init.clone(), plan.clone(), 0, Some(source))
+            .expect("tamper control");
+    let mut edited = shared_audio_fragment(0, count, None);
+    edited.bytes[1] ^= 1;
+    assert!(bad.push(edited).is_err());
+    assert!(PlannedAudioSegmenter::new(init, plan, 0).is_err());
+}
+
+#[test]
 fn shared_audio_publication_preserves_every_sample_across_fragment_and_restart_boundaries() {
     let init = shared_audio_init();
     let plan = crate::transcode::vod_shared_audio_plan(4_100, 160);
@@ -336,7 +394,7 @@ fn dolby_soundtrack_facts_verify_actual_ac3_and_ec3_configuration() {
             DolbyAudioSampleEntryFacts {
                 codec,
                 channels,
-                joc: false,
+                joc_complexity: None,
             }
         );
         init.tracks.push(init.tracks[0].clone());
@@ -350,9 +408,22 @@ fn ec3_soundtrack_facts_include_dependent_channels_and_joc() {
     let mut config = vec![0, 0, 0x20, 0x0f, 0x02, 0x02];
     let facts = ec3_config_facts(&config).expect("dependent-channel configuration");
     assert_eq!(facts.channels, 8);
-    assert!(!facts.joc);
+    assert_eq!(facts.joc_complexity, None);
     config.extend([1, 16]);
-    assert!(ec3_config_facts(&config).expect("JOC configuration").joc);
+    assert_eq!(
+        ec3_config_facts(&config)
+            .expect("JOC configuration")
+            .joc_complexity,
+        Some(16)
+    );
+    for outside in [0, 17, 255] {
+        config[7] = outside;
+        assert!(
+            ec3_config_facts(&config).is_err(),
+            "complexity index {outside} is outside 1 to 16"
+        );
+    }
+    config[7] = 16;
     assert!(ec3_config_facts(&config[..5]).is_err());
     assert!(ec3_config_facts(&config[..7]).is_err());
     config[1] = 1;
@@ -4736,6 +4807,7 @@ fn the_pipe_declares_the_same_tracks_as_the_hls_muxer() {
     );
 
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -4757,6 +4829,7 @@ fn the_pipe_declares_the_same_tracks_as_the_hls_muxer() {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000_000),
         audio_streams: vec![],
         subtitle_streams: vec![],
@@ -4844,6 +4917,7 @@ fn encoded_vod_restarts_keep_init_identity_across_chapters() {
     );
 
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -4865,6 +4939,7 @@ fn encoded_vod_restarts_keep_init_identity_across_chapters() {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000_000),
         audio_streams: vec![AudioStream {
             index: 0,

@@ -80,7 +80,7 @@ async fn prepared(
             capability,
             expires,
             token,
-            lease: None,
+            owner: None,
             committed: false,
             _background_pause_expiry: None,
             peer: peer(),
@@ -340,8 +340,29 @@ async fn final_preparation_response_cannot_authorize_after_expiry_or_owner_chang
 
 #[tokio::test]
 async fn unknown_or_sqlite_recovery_never_enters_native_downtime() {
-    let state = crate::http::source_actor_test_state();
+    let mut state = crate::http::source_actor_test_state();
     assert!(current_topology(&state).await.is_err());
+    assert!(state.cluster.operations().native_desktop_outage().is_none());
+    // Startup composes this Local facade without a native storage proof
+    // when a configured clustered store selects SQLite recovery.
+    state.cluster = crate::cluster::Cluster::local();
+    let control = control(PathBuf::new());
+    let result = prepare_owned(
+        state.clone(),
+        context(Arc::clone(&control)),
+        peer(),
+        ShutdownPrepareRequestV1 {
+            schema_version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            operation: Operation::Upgrade,
+            process_nonce: control.native.process.nonce.clone(),
+            confirm_interruption: true,
+            target_version: Some("0.11.0".into()),
+        },
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(state.cluster.try_restart_admission().await.is_some());
     assert!(!state.shutdown.is_cancelled());
 }
 
@@ -523,6 +544,133 @@ async fn native_upgrade_pauses_background_and_waits_for_an_existing_admission() 
     drop(state);
     let _root = Box::pin(voter.close()).await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_sqlite_upgrade_drains_and_writes_a_clean_receipt() {
+    let root = tempfile::tempdir_in(std::env::current_dir().expect("fixture working directory"))
+        .expect("fixture root");
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("protect fixture");
+    let mut config = plurx_core::config::Config::default();
+    config.storage.data_dir = root.path().join("data");
+    config.cluster.credential_key_file = root.path().join("credentials.key");
+    // The daemon's native startup path, without its storage-mode selection.
+    let handle = plurx_core::storage::open_native_store(&config)
+        .await
+        .expect("native SQLite startup");
+    handle
+        .store
+        .create_user("native-admin", "synthetic test hash", true)
+        .await
+        .expect("configured installation");
+    let state = crate::build_state(
+        &config,
+        handle.identity.node_id.clone(),
+        handle.identity.instance_id.clone(),
+        Arc::clone(&handle.credential_key),
+        Some(crate::backup::BackupSource::Native {
+            sqlite: Arc::clone(&handle.sqlite),
+            identity: handle.identity.clone(),
+        }),
+        crate::cluster::ClusterParts::native(&handle),
+        plurx_core::store::CatalogueReader::authority(Arc::clone(&handle.store)),
+        plurx_core::store::AppliedView::authority(Arc::clone(&handle.store)),
+        Arc::clone(&handle.store),
+        crate::create_dirs_for_config(&config).expect("native directories"),
+        Default::default(),
+        Default::default(),
+        crate::logbuf::LogBuffers {
+            general: Arc::new(crate::logbuf::LogBuffer::new(32)),
+            cluster: Arc::new(crate::logbuf::LogBuffer::new(32)),
+            sharing: Arc::new(crate::logbuf::LogBuffer::new(32)),
+        },
+        None,
+    );
+    assert!(current_topology(&state).await.is_err());
+    let admission = state
+        .cluster
+        .try_restart_admission()
+        .await
+        .expect("existing work");
+    let control = control(root.path().to_owned());
+    let context = context(Arc::clone(&control));
+    let peer = peer();
+    let request = ShutdownPrepareRequestV1 {
+        schema_version: 1,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        operation: Operation::Upgrade,
+        process_nonce: control.native.process.nonce.clone(),
+        confirm_interruption: true,
+        target_version: Some("0.11.0".into()),
+    };
+    let mut preparation = Box::pin(prepare_owned(
+        state.clone(),
+        Arc::clone(&context),
+        peer.clone(),
+        request,
+    ));
+    let admissions = state.transcode.admissions();
+    tokio::select! {
+        result = &mut preparation => panic!(
+            "SQLite upgrade preparation returned before draining: {:?}",
+            result.err().map(|error| error.2)
+        ),
+        () = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !admissions.background_paused() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("native upgrade paused background work");
+        } => {}
+    }
+    assert!(state.cluster.try_restart_admission().await.is_none());
+    drop(admission);
+    let Json(prepared) = tokio::time::timeout(Duration::from_secs(5), preparation)
+        .await
+        .expect("native upgrade drain")
+        .unwrap_or_else(|error| panic!("native shutdown preparation: {}", error.2));
+    let expected_generation = format!(
+        "native:{}",
+        state.cluster.native_source_boot().expect("native boot")
+    );
+    assert_eq!(prepared.generation, expected_generation);
+    let commit = || ShutdownCommitRequestV1 {
+        schema_version: 1,
+        operation_id: prepared.operation_id.clone(),
+        process_nonce: prepared.process_nonce.clone(),
+        generation: prepared.generation.clone(),
+        owner_capability: prepared.owner_capability.clone(),
+    };
+    let receipt_path = root.path().join(format!("{}.json", prepared.operation_id));
+    let foreign = Peer {
+        connection_id: "different connection".into(),
+        ..peer.clone()
+    };
+    assert!(
+        commit_owned(state.clone(), Arc::clone(&context), foreign, commit())
+            .await
+            .is_err()
+    );
+    assert!(!state.shutdown.is_cancelled());
+    let Json(committed) = commit_owned(state.clone(), context, peer, commit())
+        .await
+        .unwrap_or_else(|error| panic!("native shutdown commitment: {}", error.2));
+    assert!(committed.committed);
+    assert!(state.shutdown.is_cancelled());
+    assert!(!receipt_path.exists());
+    control.record_http_drain(true);
+    handle.sqlite.close().await.expect("actual SQLite close");
+    assert!(state.store.count_users().await.is_err());
+    control
+        .finish(true, ChildrenReapedV1::default())
+        .await
+        .expect("durable clean receipt");
+    let receipt: ShutdownReceiptV1 =
+        serde_json::from_slice(&std::fs::read(receipt_path).expect("read receipt"))
+            .expect("valid shutdown receipt");
+    assert_eq!(receipt.exit_class, ExitClass::Clean);
+    assert_eq!(receipt.process, control.native.process);
+    assert_eq!(receipt.generation, expected_generation);
+}
 
 #[test]
 fn upgrade_drain_reports_admission_and_native_cleanup_blockers() {
@@ -612,7 +760,9 @@ async fn native_uninitialized_and_configured_sole_voter_commit_real_replicated_s
             {
                 let operation = context.control.operation.lock().await;
                 let original = operation.as_ref().expect("real retained preparation");
-                let lease = original.lease.as_ref().expect("real retained lease");
+                let Some(ShutdownOwner::Replicated(lease)) = &original.owner else {
+                    panic!("real retained lease");
+                };
                 // The token is still current, so this refusal comes from
                 // reasserting the exactly released durable claim.
                 let error = cluster_operations::require_adaptive_outage_zero(
@@ -685,7 +835,9 @@ async fn native_uninitialized_and_configured_sole_voter_commit_real_replicated_s
             };
             let operation = context.control.operation.lock().await;
             let replacement = operation.as_ref().expect("real replacement preparation");
-            let lease = replacement.lease.as_ref().expect("real replacement lease");
+            let Some(ShutdownOwner::Replicated(lease)) = &replacement.owner else {
+                panic!("real replacement lease");
+            };
             // This token came from the actual earlier owner, not a
             // fabricated generation. The replacement must reject it.
             let error = cluster_operations::require_adaptive_outage_zero(

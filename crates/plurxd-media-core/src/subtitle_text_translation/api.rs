@@ -57,6 +57,26 @@ fn conflict(code: &'static str, message: &str) -> ApiError {
 fn invalid(code: &'static str, message: &str) -> ApiError {
     ApiError::typed(axum::http::StatusCode::BAD_REQUEST, code, message)
 }
+/// How long a client waits before asking again for an input track whose
+/// extraction is waiting for a CPU thread.
+const INPUT_PENDING_RETRY_AFTER_SECS: u64 = 5;
+
+/// An input track that could not be read: retryable while its extraction
+/// waits for a CPU thread, otherwise the input is missing.
+fn unavailable_input(why: String) -> ApiError {
+    if crate::subtitles::is_sidecar_pending_error(&why) {
+        return ApiError::TypedRetry {
+            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            code: "subtitle_pending",
+            message: why,
+            retry_after_seconds: INPUT_PENDING_RETRY_AFTER_SECS,
+        };
+    }
+    invalid(
+        "subtitle_unavailable",
+        "A complete text subtitle is required",
+    )
+}
 fn request(version: u8, id: &str) -> Result<(), ApiError> {
     if version != 1 || uuid::Uuid::parse_str(id).is_err() {
         return Err(ApiError::BadRequest(
@@ -192,12 +212,9 @@ async fn submit(
             "Install and test the text translation model in Settings",
         ));
     }
-    let bytes = super::input_bytes(state, file, index).await.map_err(|_| {
-        invalid(
-            "subtitle_unavailable",
-            "A complete text subtitle is required",
-        )
-    })?;
+    let bytes = super::input_bytes(state, file, index)
+        .await
+        .map_err(unavailable_input)?;
 
     let input_sha256 = hex::encode(Sha256::digest(bytes));
     if request
@@ -328,12 +345,7 @@ pub async fn retry(
             // never regenerates missing/evicted input from the media source.
             let bytes = super::input_bytes(state, &file, *subtitle_index)
                 .await
-                .map_err(|_| {
-                    invalid(
-                        "subtitle_unavailable",
-                        "A complete text subtitle is required",
-                    )
-                })?;
+                .map_err(unavailable_input)?;
             if hex::encode(Sha256::digest(bytes)) != *input_sha256 {
                 return Err(conflict(
                     "subtitle_changed",
@@ -475,12 +487,21 @@ async fn enqueue(
     Ok(json!({"version":1,"job_id":id,"state":job.state}))
 }
 pub async fn job(state: &TextWorker<'_>, id: &str) -> Result<Value, ApiError> {
-    let job = state
-        .local
-        .store
-        .background_job(id)
+    job_with_payload(state, id)
         .await?
-        .ok_or(ApiError::NotFound("text translation job"))?;
+        .map(|(row, _)| row)
+        .ok_or(ApiError::NotFound("text translation job"))
+}
+
+/// Distinguish a retired queue row from an invalid producer. Keep the payload
+/// with its projection so a cue read never needs a second queue lookup.
+pub async fn job_with_payload(
+    state: &TextWorker<'_>,
+    id: &str,
+) -> Result<Option<(Value, JobPayload)>, ApiError> {
+    let Some(job) = state.local.store.background_job(id).await? else {
+        return Ok(None);
+    };
     // Same local authenticated catalogue scope as ordinary /files/{id}/subs reads.
     // No remote source references or library credentials enter this route.
     let payload = job.supported_payload()?;
@@ -492,7 +513,8 @@ pub async fn job(state: &TextWorker<'_>, id: &str) -> Result<Value, ApiError> {
     ) {
         return Err(ApiError::NotFound("text translation job"));
     }
-    projection(state, &job, &payload).await
+    let row = projection(state, &job, &payload).await?;
+    Ok(Some((row, payload)))
 }
 async fn projection(
     state: &TextWorker<'_>,

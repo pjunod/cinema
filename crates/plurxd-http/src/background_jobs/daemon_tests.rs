@@ -67,6 +67,7 @@ async fn sibling_builds_of_the_same_source_are_found_and_claimed_by_their_own_fe
                         bl_compat_id: Some(6),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     ..Default::default()
                 },

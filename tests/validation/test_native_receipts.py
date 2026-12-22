@@ -109,10 +109,29 @@ class NativeReceiptTests(unittest.TestCase):
             with self.subTest(log=log), self.assertRaises(ReceiptError):
                 native.verify_desktop(log)
 
+    def test_origin_rejects_non_pr_runs_and_invalid_pr_numbers(self):
+        artifact = {'id': 3, 'name': 'tv-navigation-10-1', 'run_id': 10, 'expired': False}
+        for event, payload, reason in [
+            ('workflow_dispatch', {'inputs': {}, 'ref': 'effort/example'}, 'Origin run is not a pull request'),
+            ('pull_request_target', {'number': 12}, 'Origin run is not a pull request'),
+            ('pull_request', {}, 'Origin PR event lacks an integer pull request number'),
+            ('pull_request', {'number': '12'}, 'Origin PR event lacks an integer pull request number'),
+            ('pull_request', {'number': True}, 'Origin PR event lacks an integer pull request number'),
+            ('pull_request', [], 'Origin PR event lacks an integer pull request number'),
+        ]:
+            class API:
+                def get(self, path):
+                    return {'id': 10, 'repository': {'id': 1}, 'event': event,
+                            'event_payload': json.dumps(payload)}
+
+            with self.subTest(event=event, payload=payload), self.assertRaisesRegex(ReceiptError, reason):
+                native.origin(API(), artifact, {'repository': 1, 'pr': 13}, 'current', 20)
+
     def test_origin_api_binds_ready_event_job_publication_and_merge_ancestry(self):
         commit = 'a' * 40
         event = {'number': 12}
-        run = {'id': 10, 'repository': {'id': 1}, 'event_payload': json.dumps(event), 'commit_sha': commit}
+        run = {'id': 10, 'repository': {'id': 1}, 'event': 'pull_request',
+               'event_payload': json.dumps(event), 'commit_sha': commit}
         pull = {'merged': True, 'state': 'closed', 'head': {'sha': commit, 'repo': {'id': 1}},
                 'base': {'repo': {'id': 1}, 'ref': 'main'}, 'merge_commit_sha': 'b' * 40}
         job = {'id': 8, 'run_id': 10, 'repo_id': 1, 'attempt': 1, 'status': 'success',
@@ -330,7 +349,8 @@ class NativeCaseReceiptTests(unittest.TestCase):
                     ('clients/apple/project.yml', b'\n  - path: "../../extra/F.swift"\n'),
                     ('clients/apple/project.yml', b'\npackages: {Extra: ../Extra}\n'),
                     ('clients/apple/project.yml', b'\npreBuildScripts: [{script: cat ../../extra/file}]\n'),
-                    ('Makefile', b'\napple-tv-navigation-test:\n\t@echo unreviewed\n')]:
+                    ('Makefile', b'\napple-tv-navigation-test:\n\t@echo unreviewed\n'),
+                    ('scripts/apple-tv-navigation-test', b'\nREQUIRED.append("Unreviewed/testJourney")\n')]:
                 with self.subTest(path=extended_path, extension=extension), self.assertRaisesRegex(
                         ReceiptError, '^Unreviewed native build specification: ' + extended_path.replace('.', '[.]') + '$'):
                     native.case_input_compatibility('original', 'current')
@@ -474,6 +494,33 @@ class NativeCaseReceiptTests(unittest.TestCase):
                 native.case_input_compatibility('old', 'new')
             with patch.object(native, 'git', side_effect=[trees[0], trees[1].replace('100644', '100755')]), \
                     self.assertRaises(ReceiptError):
+                native.case_input_compatibility('old', 'new')
+
+    def test_navigation_cases_accept_only_the_reviewed_make_help_transition(self):
+        before = b'reviewed previous Makefile'
+        after = b'reviewed current Makefile'
+        pair = tuple(hashlib.sha256(data).hexdigest() for data in (before, after))
+        trees = [f'100644 blob {oid}\tMakefile\0' for oid in ('a' * 40, 'b' * 40)]
+
+        def show(command, timeout):
+            revision, path = command[-1].split(':', 1)
+            self.assertEqual(path, 'Makefile')
+            return versions[revision]
+
+        with patch.object(native, 'regular_inputs'), \
+                patch.object(native, 'FAMILY_SPECS', {'tv_navigation': ['Makefile']}), \
+                patch.object(native, 'CASE_MAKEFILE_TRANSITION', pair), \
+                patch.dict(native.BUILD_SPECS, {'Makefile': pair[1]}), \
+                patch.object(native.subprocess, 'check_output', side_effect=show):
+            versions = {'old': before, 'new': after}
+            with patch.object(native, 'git', side_effect=trees):
+                self.assertEqual(native.case_input_compatibility('old', 'new'), set())
+            with patch.object(native, 'git', side_effect=list(reversed(trees))), self.assertRaises(ReceiptError):
+                native.case_input_compatibility('new', 'old')
+            with patch.object(native, 'git', return_value=trees[0]), self.assertRaises(ReceiptError):
+                native.case_input_compatibility('old', 'old')
+            versions['new'] += b'\nunreviewed recipe'
+            with patch.object(native, 'git', side_effect=trees), self.assertRaises(ReceiptError):
                 native.case_input_compatibility('old', 'new')
 
     def test_fixture_transitions_invalidate_only_their_affected_journeys(self):

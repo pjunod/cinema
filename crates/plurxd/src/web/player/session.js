@@ -43,6 +43,9 @@ function newStreamId(){ return PLAYBACK_ID+"-s"+(++STREAM_SEQ); }
 // would have the overlay reporting a dead stream's numbers as live.
 function remuxUrl(context, audioIndex, startSec){
   PLAYER.streamId=newStreamId(); PLAYER.sessionId=null;
+  // A new remux is a new producer: the previous stream's sample does not
+  // describe it, so Playback info waits for this one's first answer.
+  PLAYER.health=null; PLAYER.healthObservedAt=null; delete PLAYER.healthPollFailed;
   const query=playbackFileQueryFromLegacy(CAPS_Q);
   if(audioIndex!=null) query.audio=audioIndex;
   if(PLAYER.aoffset) query.audio_offset_ms=PLAYER.aoffset;

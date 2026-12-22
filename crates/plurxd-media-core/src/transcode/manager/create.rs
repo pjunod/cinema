@@ -344,8 +344,10 @@ fn prepared_cached_recovery_recipe_matches(
         && predecessor.request.presentation == Presentation::Vod
         && successor.request.presentation == Presentation::Vod
         && successor.request.automatic
-        && predecessor.decoder_caps.is_some()
-        && predecessor.decoder_caps == successor.decoder_caps
+        && crate::playback_control::same_decoder_constraints(
+            predecessor.decoder_caps.as_ref(),
+            successor.decoder_caps.as_ref(),
+        )
         && crate::transcode::grade_intent_from_request(&predecessor.request)
             == crate::transcode::grade_intent_from_request(&successor.request)
         && catalog.candidate.identity_matches()
@@ -558,6 +560,7 @@ impl TranscodeManager {
             );
             options.set_audio_delivery(plurx_core::playback::audio::resolve_program_audio(
                 &file.audio_streams,
+                &file.audio_equivalence,
                 selected,
                 &claim.profile(),
                 plurx_core::playback::audio::AudioRoute::EncodedVod,
@@ -3161,7 +3164,7 @@ impl TranscodeManager {
                 return Err("the continuous adaptive route has no processed rendition yet".into());
             }
             if request.subtitle_burn.is_some() {
-                return Err("burned-in subtitles are not drawn into processed HDR10 yet".into());
+                return Err("burned-in subtitles are not drawn into processed output yet".into());
             }
             let Some(caps) = original.canonical_caps.as_ref() else {
                 return Err("the client did not report its playback capabilities".into());
@@ -5198,7 +5201,7 @@ impl TranscodeManager {
             hooks: Box::new(crate::vodencode::NoopEncodingHooks),
         };
         if let Some((handle, stream)) = split_copy_audio {
-            if !encoding.prefer_split_source_audio(&handle, &held_probe, stream).await
+            if !encoding.prefer_split_source_audio(&handle, &held_probe, stream, self, file, &clock_reporter.digest).await
                 && matches!(req.vod_copy_layout, Some(VodCopyLayout::SplitV1 { .. }))
             {
                 return Err(vod_refusal_error(
@@ -5310,14 +5313,31 @@ impl TranscodeManager {
         file: &plurx_core::domain::MediaFile,
         encoding: Option<&Arc<crate::vodencode::Encoding>>,
     ) -> Result<Vec<(SessionRequest, Arc<crate::vodencode::Encoding>)>, String> {
-        if encoding.is_some() || !split_copy_eligible(req, file) {
+        // A paired encode keeps its canonical AAC. Only a verified same-program
+        // copy can replace that audio in the projected split presentation.
+        let encoded = encoding.is_some() && req.can_project_encoded_copy();
+        // No amount of waiting can admit the independent copy worker
+        // below its fixed floor. Avoid the packet census and init wait.
+        // Recovery requires one child and will refuse this empty set.
+        if encoded
+            && crate::vodencode::source_copy_policy(self.store.as_ref())
+                .await
+                .is_none_or(|(_, budget)| budget < crate::vodencode::SOURCE_COPY_CPU_THREADS)
+        {
+            return Ok(Vec::new());
+        }
+        if !encoded && (encoding.is_some() || !split_copy_eligible(req, file)) {
             return Ok(Vec::new());
         }
         let height = file.height.unwrap_or(0).max(2);
         let generation = uuid::Uuid::new_v4().to_string();
         let _held_probe = hold_split_held_probe(file.id);
         let mut requests = Vec::with_capacity(file.audio_streams.len());
+        let copy_index = encoded.then(|| req.encoded_copy_index(file)).flatten();
         for stream in &file.audio_streams {
+            if encoded && copy_index != Some(stream.index) {
+                continue;
+            }
             let mut audio = req.clone();
             audio.split_audio = false;
             audio.kind = SessionKind::Transcode { height };
@@ -5335,6 +5355,12 @@ impl TranscodeManager {
                 family_descriptor: None,
                 companion_context: None,
             }));
+            if encoded {
+                audio.subtitle_burn = None;
+                if !split_soundtrack_should_copy(&audio, stream) {
+                    continue;
+                }
+            }
             requests.push(audio);
         }
         // Bound both simultaneous packet probes and the evidence retained
@@ -5342,10 +5368,11 @@ impl TranscodeManager {
         // its source proof would exceed the memory allowance.
         let mut remaining_proof_bytes = 64_usize * 1024 * 1024;
         let mut soundtracks = Vec::with_capacity(requests.len());
-        let defer_capacity_check = matches!(
-            req.vod_copy_layout,
-            Some(VodCopyLayout::PendingV1 | VodCopyLayout::SplitV1 { .. })
-        );
+        let defer_capacity_check = encoded
+            || matches!(
+                req.vod_copy_layout,
+                Some(VodCopyLayout::PendingV1 | VodCopyLayout::SplitV1 { .. })
+            );
         for batch in requests.chunks(4) {
             let mut preparations = Vec::with_capacity(batch.len());
             for audio in batch {
@@ -5383,6 +5410,9 @@ impl TranscodeManager {
                 let audio = Arc::get_mut(&mut soundtrack)
                     .and_then(|encoding| encoding.shared_audio.as_mut())
                     .ok_or("unattached soundtrack recipe is already shared")?;
+                if encoded && !audio.is_source_copy() {
+                    continue;
+                }
                 if let Some(proof) = audio.source_copy() {
                     if let Some(remaining) =
                         remaining_proof_bytes.checked_sub(proof.packet_evidence_bytes())
@@ -6008,7 +6038,10 @@ impl TranscodeManager {
             .prepare_vod_soundtrack(req, &file, encoding.as_ref())
             .await?;
         let prepare_split = self.prepare_vod_split_soundtracks(req, &file, encoding.as_ref());
-        let split_soundtracks = if matches!(req.vod_copy_layout, Some(VodCopyLayout::PendingV1)) {
+        let split_soundtracks = if matches!(
+            req.vod_copy_layout,
+            Some(VodCopyLayout::PendingV1 | VodCopyLayout::PendingEncodedV1)
+        ) {
             let budget = crate::media_pool::create_stage_deadline(crate::admission::QUEUE_WAIT);
             // Keep a portion of the startup allowance for the muxed attempt if
             // this source's optional packet census or child planning is slow.
@@ -6686,23 +6719,18 @@ impl TranscodeManager {
         ready
     }
 
-    /// Probe local VOD bytes after prime and before publishing the reservation.
-    pub async fn prepared_vod_interval_is_ready(
-        &self,
-        preparation: &plurx_core::domain::MediaSessionPreparation,
-        interval_ms: std::ops::Range<i64>,
-    ) -> bool {
-        let Some(facts) = self.vod.hls_facts(&preparation.session_id).await else {
-            return false;
-        };
-        self.vod
-            .prepared_interval_is_ready(
-                &preparation.session_id,
-                &facts.response_owner,
-                &preparation.incarnation_id,
-                interval_ms,
-            )
-            .await
+    /// Bind private runway demand to the attachment captured after prime.
+    pub async fn prepared_vod_runway<'a>(
+        &'a self,
+        preparation: &'a plurx_core::domain::MediaSessionPreparation,
+    ) -> Option<crate::vodserve::PreparedVodRunway<'a>> {
+        let facts = self.vod.hls_facts(&preparation.session_id).await?;
+        Some(crate::vodserve::PreparedVodRunway {
+            serve: &self.vod,
+            session_id: &preparation.session_id,
+            incarnation: &preparation.incarnation_id,
+            owner: facts.response_owner,
+        })
     }
 
     /// No public metadata can mint this proof: the exact private output must
@@ -7055,6 +7083,9 @@ impl TranscodeManager {
                     )
                     .await
                 {
+                    return false;
+                }
+                if !facts.matches_prepared_audio(&route.response_json) {
                     return false;
                 }
                 let output = preparation_owner.retained_output_facts();
@@ -8198,12 +8229,17 @@ fn split_soundtrack_should_copy(
         Some(VodCopyLayout::SplitV1 { soundtracks, .. }) => soundtracks
             .iter()
             .any(|track| track.source_index == stream.index && track.source_copy),
-        Some(VodCopyLayout::PendingV1) => req.audio_claim.as_ref().is_some_and(|claim| {
-            matches!(
-                resolve_audio(Some(stream), &claim.profile(), AudioRoute::SplitAudio, 0).action,
-                AudioAction::Copy { .. }
-            )
-        }),
+        Some(VodCopyLayout::EncodedCompanionV1 { soundtrack, .. }) => {
+            soundtrack.source_index == stream.index && soundtrack.source_copy
+        }
+        Some(VodCopyLayout::PendingV1 | VodCopyLayout::PendingEncodedV1) => {
+            req.audio_claim.as_ref().is_some_and(|claim| {
+                matches!(
+                    resolve_audio(Some(stream), &claim.profile(), AudioRoute::SplitAudio, 0).action,
+                    AudioAction::Copy { .. }
+                )
+            })
+        }
         _ => false,
     }
 }

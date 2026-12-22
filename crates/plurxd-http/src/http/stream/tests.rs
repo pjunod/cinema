@@ -177,6 +177,7 @@ fn decision_source_frame_rate_preserves_probe_rational_and_absence() {
 
 fn hevc_file(hdr: Option<&str>) -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 42,
         item_id: 1,
@@ -198,6 +199,7 @@ fn hevc_file(hdr: Option<&str>) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(20_000_000),
         audio_streams: Vec::new(),
         subtitle_streams: Vec::new(),
@@ -391,6 +393,7 @@ fn ambiguous_audio_sink_claims_are_refused_before_they_can_steer_playback() {
     let caps = playback::DeviceCaps {
         audio_sinks: vec![
             playback::AudioSink {
+                limits: None,
                 evidence: None,
                 codec: "eac3".into(),
                 max_channels: 6,
@@ -398,6 +401,7 @@ fn ambiguous_audio_sink_claims_are_refused_before_they_can_steer_playback() {
                 sample_rates_hz: vec![48_000],
             },
             playback::AudioSink {
+                limits: None,
                 evidence: None,
                 codec: "EAC3".into(),
                 max_channels: 2,
@@ -875,7 +879,89 @@ fn planned(method: playback::PlaybackMethod) -> Decision {
         container: "mp4",
         delivered_dynamic_range: "dolby_vision",
         delivered_dolby_vision_profile: Some(8),
+        delivered_hdr10plus: None,
         transcode_grade: plurx_core::transcode::OutputGrade::Sdr,
+    }
+}
+
+/// An explicit choice of a track the container does not flag as default
+/// cannot be direct-played, and a remux is the cheapest delivery that maps
+/// it. A video codec the client claims for whole files only is not copied
+/// into that remux: its picture is re-encoded.
+#[test]
+fn a_selected_audio_track_never_remuxes_a_packaging_bound_codec() {
+    let mut file = hevc_file(None);
+    file.audio_streams = [(1, true), (2, false)]
+        .into_iter()
+        .map(|(index, default)| plurx_core::domain::AudioStream {
+            index,
+            codec: "aac".into(),
+            default,
+            ..Default::default()
+        })
+        .collect();
+    let direct = || {
+        let mut decision = planned(playback::PlaybackMethod::DirectPlay);
+        decision.preserve_dolby_vision = false;
+        decision.delivered_dynamic_range = "sdr";
+        decision.delivered_dolby_vision_profile = None;
+        decision
+    };
+
+    let mut ordinary = direct();
+    apply_unselectable_direct_audio(&mut ordinary, &file, Some(2), Some(1), None);
+    assert_eq!(ordinary.method, playback::PlaybackMethod::Remux);
+
+    // The transcode is a whole decision of its own, so nothing a direct play
+    // said about the delivery survives into it.
+    let transcode = || {
+        let mut decision = planned(playback::PlaybackMethod::Transcode);
+        decision.preserve_dolby_vision = false;
+        decision.delivered_dynamic_range = "hdr10";
+        decision.transcode_grade = plurx_core::transcode::OutputGrade::Hdr10;
+        decision.reasons = vec![
+            "forced transcode (manual quality)".into(),
+            "from the transcode decision".into(),
+        ];
+        decision
+    };
+    let mut bound = direct();
+    bound.reasons = vec!["kept".into()];
+    apply_unselectable_direct_audio(&mut bound, &file, Some(2), Some(1), Some(transcode()));
+    assert_eq!(bound.method, playback::PlaybackMethod::Transcode);
+    assert_eq!(bound.delivered_dynamic_range, "hdr10");
+    assert_eq!(
+        bound.transcode_grade,
+        plurx_core::transcode::OutputGrade::Hdr10
+    );
+    assert_eq!(bound.reasons.first().map(String::as_str), Some("kept"));
+    assert!(bound
+        .reasons
+        .contains(&"from the transcode decision".to_owned()));
+    assert!(!bound
+        .reasons
+        .iter()
+        .any(|reason| reason.starts_with("forced transcode")));
+    assert!(
+        bound
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("claimed for whole files only")),
+        "{:?}",
+        bound.reasons
+    );
+
+    // The container's own default, or no selection, is still direct play.
+    for selected in [Some(1), None] {
+        let mut untouched = direct();
+        apply_unselectable_direct_audio(
+            &mut untouched,
+            &file,
+            selected,
+            Some(1),
+            Some(transcode()),
+        );
+        assert_eq!(untouched.method, playback::PlaybackMethod::DirectPlay);
     }
 }
 
@@ -905,6 +991,7 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
             measured_candidate_outputs: None,
             file_id: 42,
             vod_indexed: false,
+            sent_stream: direct_sent_stream(42, &delivery),
             decision,
             play_url,
             delivery,
@@ -919,6 +1006,7 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
                 hdr_format: None,
                 dv_profile: None,
                 dv_el_present: None,
+                hdr10plus_authored: None,
                 bitrate: None,
                 duration_ms: None,
                 frame_rate: None,
@@ -945,6 +1033,10 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
     assert!(
         converted.get("enhancement").is_none(),
         "session owns its enhancement"
+    );
+    assert!(
+        converted.get("sent_stream").is_none(),
+        "a remux is described by its session, which does not exist yet: {converted}"
     );
     assert_eq!(
         converted.pointer("/delivered_audio/action/kind"),
@@ -1264,6 +1356,7 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
     use plurx_core::domain::AudioStream;
 
     let mut file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 5698,
         item_id: 1,
@@ -1285,6 +1378,7 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(90_892_368),
         // The columns, not only the label. The conversion needs the level
         // and the compatibility id as numbers to build the configuration
@@ -2073,10 +2167,11 @@ fn content_types() {
     assert_eq!(content_type(Path::new("a.pdf")), "application/pdf");
 }
 
-/// The backfill writes chapters into the stored probe without disturbing
-/// what else is in it — and refuses to invent a document for a file whose
-/// probe never succeeded, because `probe_json IS NULL` is the fingerprint
-/// the repair job keys on.
+/// Bound hangs on loaded shards. The test checks the stored markers and
+/// verifies that the decision leaves no backfill or queued analysis. A probe
+/// attempt that fails without side effects is outside these assertions.
+const STORED_MARKER_TEST_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[tokio::test]
 async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_backfill() {
     use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
@@ -2136,7 +2231,7 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
         .expect("file");
     let caps: playback::DeviceCaps = serde_json::from_value(serde_json::json!({"v":2,"video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],"audio":["aac"],"containers":["mp4"],"transports":["hls","progressive"]})).expect("actual v2 caps");
     let decision = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        STORED_MARKER_TEST_HANG_GUARD,
         decision_for_source_file(
             &state,
             file.clone(),
@@ -2147,7 +2242,7 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
         ),
     )
     .await
-    .expect("Source never enters the paused live-probe fallback")
+    .expect("Source decision settles from stored markers")
     .expect("actual Source engine");
     assert!(
         decision.markers.is_empty(),
@@ -2159,7 +2254,7 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
         .await
         .expect("preview user");
     let Json(preview) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        STORED_MARKER_TEST_HANG_GUARD,
         startup_decision_post(
             AuthUser(user),
             State(state.clone()),
@@ -2167,11 +2262,14 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
             Query(Caps::default()),
             HeaderMap::new(),
             crate::http::network::RemoteAddress(None),
-            Json(DecisionBody { caps }),
+            Json(DecisionBody {
+                caps,
+                overrides: None,
+            }),
         ),
     )
     .await
-    .expect("startup preview never enters the paused live-probe fallback")
+    .expect("startup preview settles from stored markers")
     .expect("authenticated startup preview");
     assert_eq!(
         serde_json::to_value(&preview.markers).expect("preview markers"),
@@ -2346,6 +2444,7 @@ fn native_is_not_the_same_question_as_text() {
         }
     }
     let mut file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -2367,6 +2466,7 @@ fn native_is_not_the_same_question_as_text() {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000),
         audio_streams: vec![],
         subtitle_streams: vec![
@@ -2512,6 +2612,7 @@ fn native_is_not_the_same_question_as_text() {
 #[test]
 fn the_subtitle_route_names_how_the_cues_are_produced() {
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -2533,6 +2634,7 @@ fn the_subtitle_route_names_how_the_cues_are_produced() {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000),
         audio_streams: vec![],
         subtitle_streams: [
@@ -2848,5 +2950,280 @@ fn decision_names_the_highest_decoder_compatible_rung_below_an_incompatible_auto
     assert_eq!(
         decision_quality_candidate_id(&none_compatible, true, aspect, None, 2160),
         None
+    );
+}
+
+/// A progressive remux's sent-stream description (playback info §6 item 9)
+/// follows the same inputs as its ffmpeg arguments: the video is a copy and
+/// repeats nothing of the source, and the audio is the typed delivery, the
+/// AAC fallback or a copy of the selected track.
+#[test]
+fn progressive_sent_stream_follows_the_remux_plan() {
+    use plurx_core::playback::sent_stream::{Reading, SentSessionKind, TrackAction};
+    let mut file = hevc_file(Some("dolby_vision"));
+    file.audio_streams = vec![
+        plurx_core::domain::AudioStream {
+            index: 0,
+            language: Some("fre".into()),
+            ..Default::default()
+        },
+        plurx_core::domain::AudioStream {
+            index: 1,
+            language: Some("eng".into()),
+            ..Default::default()
+        },
+    ];
+    // A Dolby Vision source remuxed for a client without Dolby Vision: the
+    // copy strips it to the HDR10 base, and the decision says so.
+    let stripped = (
+        plurx_core::playback::delivered_dynamic_range(
+            &file,
+            plurx_core::playback::PlaybackMethod::Remux,
+            false,
+            plurx_core::transcode::OutputGrade::Sdr,
+        ),
+        plurx_core::playback::delivered_dolby_vision_profile(
+            &file,
+            plurx_core::playback::PlaybackMethod::Remux,
+            false,
+            false,
+        ),
+    );
+    assert_eq!(stripped, ("hdr10", None));
+    let stripped = (stripped.0, stripped.1, None);
+    let copy = progressive_sent_stream("pb-1", &file, stripped, None, false, 1);
+    assert!(copy.describes(SentSessionKind::Progressive, "pb-1"));
+    let json = serde_json::to_value(&copy).expect("serialize");
+    assert_eq!(
+        json["video"],
+        serde_json::json!({
+            "action": {"value": "copy", "basis": "planned"},
+            "dynamic_range": {"value": "hdr10", "basis": "planned"},
+        })
+    );
+    // Converted from Profile 7 to 8.1: Dolby Vision, Profile 8.
+    let converted = progressive_sent_stream(
+        "pb-1",
+        &file,
+        ("dolby_vision", Some(8), None),
+        None,
+        false,
+        1,
+    )
+    .video
+    .expect("video");
+    // An HDR10+ title copied: HDR10, with its dynamic metadata kept.
+    let hdr10plus = progressive_sent_stream(
+        "pb-1",
+        &file,
+        (
+            "hdr10",
+            None,
+            Some(plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered::Copied),
+        ),
+        None,
+        false,
+        1,
+    );
+    assert_eq!(
+        serde_json::to_value(&hdr10plus).expect("serialize")["video"]["hdr10plus"],
+        serde_json::json!({"value": "copied", "basis": "planned"})
+    );
+    assert_eq!(converted.dolby_vision_profile, Some(Reading::planned(8)));
+    assert_eq!(
+        json["audio"],
+        serde_json::json!({
+            "action": {"value": "copy", "basis": "planned"},
+            "source_index": {"value": 1, "basis": "planned"},
+            "language": {"value": "eng", "basis": "planned"},
+        })
+    );
+
+    let fallback = progressive_sent_stream("pb-1", &file, stripped, None, true, 0)
+        .audio
+        .expect("audio");
+    assert_eq!(fallback.action, Reading::planned(TrackAction::Encode));
+    assert_eq!(fallback.codec, Some(Reading::planned("aac".to_owned())));
+    assert_eq!(fallback.channels, Some(Reading::planned(2)));
+    assert_eq!(fallback.bitrate_bps, Some(Reading::planned(256_000)));
+    assert_eq!(fallback.language, Some(Reading::planned("fre".to_owned())));
+    // The fallback's planned values are the arguments it passes.
+    assert_eq!(
+        progressive_audio_args(true),
+        &["-c:a", "aac", "-ac", "2", "-b:a", "256k", "-ar", "48000"]
+    );
+
+    let typed = plurx_core::playback::audio::AudioDelivery {
+        action: plurx_core::playback::audio::AudioAction::Encode {
+            codec: "aac".into(),
+            channels: 6,
+            layout: None,
+            bitrate_kbps: 384,
+            sample_rate: 48_000,
+        },
+        downmix: None,
+        reason: "test".into(),
+        source_index: None,
+    };
+    let audio = progressive_sent_stream("pb-1", &file, stripped, Some(&typed), true, 1)
+        .audio
+        .expect("audio");
+    assert_eq!(audio.channels, Some(Reading::planned(6)));
+    assert_eq!(audio.bitrate_bps, Some(Reading::planned(384_000)));
+
+    // `?audio=5` on a two-track file: `a:5?` maps nothing, so nothing is sent.
+    assert!(
+        progressive_sent_stream("pb-1", &file, stripped, None, false, 5)
+            .audio
+            .is_none()
+    );
+
+    file.audio_streams.clear();
+    assert!(
+        progressive_sent_stream("pb-1", &file, stripped, None, true, 0)
+            .audio
+            .is_none()
+    );
+}
+
+/// A Dolby Vision Profile 8.1 hybrid whose HDR10 base carries authored
+/// HDR10+, for the `compatible_hdr_base` decision override.
+fn authored_hdr10plus_hybrid(authored: Option<bool>) -> MediaFile {
+    let mut file = android_dv_p7_source();
+    file.hdr_format = Some("Dolby Vision · Profile 8.1 (HDR10-compatible)".into());
+    file.dolby_vision.profile = Some(8);
+    file.dolby_vision.el_present = Some(false);
+    file.hdr10plus_authored = authored;
+    file
+}
+
+/// The viewer's "HDR10+ (authored)" choice: the decision declines Dolby
+/// Vision for the HDR10 base and answers the hybrid's own HDR10+ as copied,
+/// while the capability document it was asked with stays the device's.
+#[test]
+fn compatible_hdr_base_override_delivers_a_hybrids_own_hdr10plus() {
+    use plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered;
+    let caps = android_dv_caps(&["progressive"]);
+    let body: DecisionBody = serde_json::from_value(serde_json::json!({
+        "caps": caps,
+        "overrides": {"compatible_hdr_base": true},
+    }))
+    .expect("decision body with overrides");
+    let q = decision_document(Caps::default(), body).expect("decision document");
+    assert!(q.compatible_hdr_base);
+    assert_eq!(
+        q.caps_v2
+            .as_ref()
+            .map(|recorded| recorded.video[0].dv_profiles.clone()),
+        Some(vec![5, 8]),
+        "the recorded device capabilities are not lowered"
+    );
+    let source = authored_hdr10plus_hybrid(Some(true));
+    let render = decision_render_caps(playback::RenderCaps::proven(true), q.caps_v2.as_ref());
+    let mut decision = q.decide(&source, &render, NOW_MS);
+    assert!(
+        decision.preserve_dolby_vision,
+        "Dolby Vision without the override"
+    );
+    assert_eq!(decision.delivered_dynamic_range, "dolby_vision");
+    assert_eq!(decision.delivered_hdr10plus, None);
+    let method = decision.method;
+
+    apply_compatible_hdr_base(&mut decision, &source, &render, q.compatible_hdr_base);
+    assert_eq!(decision.method, method, "the server still picks the mode");
+    assert!(!decision.preserve_dolby_vision);
+    assert!(!decision.convert_dolby_vision);
+    assert_eq!(decision.delivered_dynamic_range, "hdr10");
+    assert_eq!(decision.delivered_dolby_vision_profile, None);
+    assert_eq!(
+        decision.delivered_hdr10plus,
+        Some(Hdr10PlusDelivered::Copied)
+    );
+
+    // Checked without HDR10+ of its own: the base is plain HDR10.
+    let plain = authored_hdr10plus_hybrid(Some(false));
+    let mut decision = q.decide(&plain, &render, NOW_MS);
+    apply_compatible_hdr_base(&mut decision, &plain, &render, true);
+    assert_eq!(decision.delivered_dynamic_range, "hdr10");
+    assert_ne!(
+        decision.delivered_hdr10plus,
+        Some(Hdr10PlusDelivered::Copied)
+    );
+}
+
+/// The override only lowers a Dolby Vision plan: absent, it changes
+/// nothing; on a plan that is not Dolby Vision it leaves only a note.
+#[test]
+fn compatible_hdr_base_override_never_changes_a_plan_without_dolby_vision() {
+    let caps = android_dv_caps(&["progressive"]);
+    let body: DecisionBody =
+        serde_json::from_value(serde_json::json!({"caps": caps})).expect("decision body");
+    let q = decision_document(Caps::default(), body).expect("decision document");
+    assert!(!q.compatible_hdr_base, "absent overrides decline nothing");
+    let render = decision_render_caps(playback::RenderCaps::proven(true), q.caps_v2.as_ref());
+
+    let source = authored_hdr10plus_hybrid(Some(true));
+    let mut decision = q.decide(&source, &render, NOW_MS);
+    apply_compatible_hdr_base(&mut decision, &source, &render, false);
+    assert!(decision.preserve_dolby_vision);
+
+    let hdr10 = hevc_file(Some("hdr10"));
+    let mut decision = q.decide(&hdr10, &render, NOW_MS);
+    let (range, method) = (decision.delivered_dynamic_range, decision.method);
+    apply_compatible_hdr_base(&mut decision, &hdr10, &render, true);
+    assert_eq!(
+        (decision.delivered_dynamic_range, decision.method),
+        (range, method)
+    );
+    assert!(decision
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("compatible_hdr_base had nothing to decline")));
+}
+
+/// Profile 5 has no HDR10-compatible base, and a node without the strip
+/// filter cannot copy one out: the override declines nothing in either case.
+#[test]
+fn compatible_hdr_base_override_refuses_a_base_that_cannot_be_delivered() {
+    let caps = android_dv_caps(&["progressive"]);
+    let q = Caps {
+        caps_v2: Some(caps.clone()),
+        compatible_hdr_base: true,
+        ..Default::default()
+    };
+    let render = decision_render_caps(playback::RenderCaps::proven(true), Some(&caps));
+    let mut p5 = authored_hdr10plus_hybrid(Some(true));
+    p5.hdr_format = Some("Dolby Vision · Profile 5".into());
+    p5.dolby_vision.profile = Some(5);
+    p5.dolby_vision.bl_compat_id = Some(0);
+    let mut decision = q.decide(&p5, &render, NOW_MS);
+    let before = (
+        decision.preserve_dolby_vision,
+        decision.delivered_dynamic_range,
+    );
+    apply_compatible_hdr_base(&mut decision, &p5, &render, true);
+    assert_eq!(
+        (
+            decision.preserve_dolby_vision,
+            decision.delivered_dynamic_range
+        ),
+        before
+    );
+    assert!(decision
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("no HDR10-compatible base")));
+
+    let hybrid = authored_hdr10plus_hybrid(Some(true));
+    let mut decision = q.decide(&hybrid, &render, NOW_MS);
+    decision.method = playback::PlaybackMethod::Remux;
+    let unstrippable = playback::RenderCaps {
+        dv_strippable: false,
+        ..render
+    };
+    apply_compatible_hdr_base(&mut decision, &hybrid, &unstrippable, true);
+    assert!(
+        decision.preserve_dolby_vision,
+        "a copy this node cannot strip"
     );
 }

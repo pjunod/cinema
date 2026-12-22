@@ -81,6 +81,30 @@ pass "desktop-file-validate"
 ! grep -s -l xdg-mime /var/lib/dpkg/info/plurx-player.* || fail "a maintainer script calls xdg-mime"
 pass "no maintainer script calls xdg-mime ($(cd /var/lib/dpkg/info && echo plurx-player.*inst plurx-player.*rm))"
 
+step "installed Cinema Setup entry and clips"
+setup_entry=/usr/share/applications/plurx-setup.desktop
+desktop-file-validate "$setup_entry" || fail "invalid Cinema Setup desktop entry"
+grep -Fxq 'Exec=/usr/bin/plurx-player --check-setup' "$setup_entry" || fail "Cinema Setup launcher"
+python3 -I - "$private" "$packaging" <<'PYTHON' || fail "installed Cinema Setup modules or clips"
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from plurx_player import launcher, setup_check, setup_guide
+
+if not launcher.parse_args(["--check-setup"]).check_setup:
+    raise SystemExit("missing setup option")
+source = Path(sys.argv[2]).parent / "plurx_player" / "checks"
+installed = Path(sys.argv[1]) / "plurx_player" / "checks"
+if setup_check.MEDIA != installed or {p.name for p in installed.iterdir()} != {c.file for c in setup_guide.CHECKS}:
+    raise SystemExit("installed clip inventory differs from the guide")
+for clip in setup_guide.CHECKS:
+    data = (installed / clip.file).read_bytes()
+    if not data or data != (source / clip.file).read_bytes():
+        raise SystemExit(f"invalid installed clip {clip.file}")
+PYTHON
+pass "installed Cinema Setup desktop entry and all bundled clips"
+
 step "launcher"
 # As root, deliberately: a root run may write .pyc files, and dpkg -r below
 # must still remove the directory.
@@ -181,6 +205,7 @@ step "dpkg -r"
 dpkg -r plurx-player || fail "dpkg -r"
 [ ! -e "$private" ] || { find "$private"; fail "$private left behind"; }
 [ ! -e /usr/bin/plurx-player ] || fail "/usr/bin/plurx-player left behind"
+[ ! -e "$setup_entry" ] || fail "Cinema Setup desktop entry left behind"
 ! grep plurx-player "$cache" || fail "the scheme is still in $cache"
 dpkg -P plurx-player || fail "dpkg -P"
 if status=$(dpkg-query -W -f='${Status}' plurx-player 2>/dev/null); then

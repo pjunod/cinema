@@ -732,7 +732,7 @@ def install(args, previous):
         elif server:
             binary = args.binary or (Path(runtime['server_binary']) if runtime.get('server_binary') else None)
             if binary is None:
-                run(['cargo', 'build', '--locked', '--release', '-j', '4', '-p', 'plurxd'])
+                run(['cargo', 'build', '--locked', '--release', '-j', '4', '-p', 'plurxd', '--features', 'cluster'])
                 binary = ROOT / 'target/release/plurxd'
             run([binary, '--version'], capture=True)
             if not args.data_dir.exists():

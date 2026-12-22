@@ -879,6 +879,7 @@ mod tests {
 
     fn context_free_file() -> plurx_core::domain::MediaFile {
         plurx_core::domain::MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,
@@ -900,6 +901,7 @@ mod tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: Some(1_000_000),
             audio_streams: vec![],
             subtitle_streams: vec![],

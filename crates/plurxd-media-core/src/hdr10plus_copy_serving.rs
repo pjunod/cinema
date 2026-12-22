@@ -16,11 +16,12 @@ use plurx_core::transcode::CopyVideoOptions;
 use crate::dv_refit_serving::digest_bytes;
 
 /// Whether a file's stripped copy is HDR10 that generated HDR10+ can join:
-/// Dolby Vision with an HDR10 base, HEVC, and no HDR10+ of its own.
+/// Dolby Vision with an HDR10 base, HEVC, and checked to carry no HDR10+ of
+/// its own (a title not yet checked waits).
 pub fn eligible(file: &MediaFile) -> bool {
     matches!(file.dolby_vision.profile, Some(7 | 8))
         && matches!(file.dolby_vision.bl_compat_id, Some(1 | 6))
-        && file.hdr_format.as_deref() != Some("HDR10+")
+        && plurx_core::playback::checked_without_own_hdr10plus(file)
         && matches!(file.video_codec.as_deref(), Some("hevc" | "h265"))
 }
 
@@ -108,6 +109,45 @@ pub(crate) async fn rendition_generated(
     Ok((video, Some(generation)))
 }
 
+/// Select the scan and recipe for a shared Source copy. The live owner and
+/// the rehearsal both keep the plain copy if the scan cannot time its pairs.
+#[cfg(unix)]
+pub(crate) async fn source_generated(
+    store: &dyn Store,
+    file: &MediaFile,
+    video: CopyVideoOptions,
+    probe: Option<&str>,
+    wanted: bool,
+) -> (CopyVideoOptions, Option<Arc<Hdr10PlusGeneration>>) {
+    match rendition_generated(store, file, video, wanted).await {
+        Ok((carrying, Some(generation)))
+            if source_video_time_base(probe) == Some(generation.time_base) =>
+        {
+            (carrying, Some(generation))
+        }
+        Ok(_) => (video.with_hdr10plus_generated(None), None),
+        Err(error) => {
+            tracing::warn!(target: "plurxd::hdr10plus", %error,
+                "reading the generated HDR10+ scan for a Source copy");
+            (video.with_hdr10plus_generated(None), None)
+        }
+    }
+}
+
+/// The first video stream's time base in a probe, as `(num, den)`.
+#[cfg(unix)]
+fn source_video_time_base(probe: Option<&str>) -> Option<(u32, u32)> {
+    let document: serde_json::Value = serde_json::from_str(probe?).ok()?;
+    let stream = crate::hdr10plus_generation::video_stream_index(probe?)?;
+    let (num, den) = document["streams"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["index"].as_u64() == Some(stream as u64))?["time_base"]
+        .as_str()?
+        .split_once('/')?;
+    Some((num.parse().ok()?, den.parse().ok()?))
+}
+
 /// The digest the indexer builds a carrying identity for: the current
 /// scan's, for an eligible file.
 pub async fn index_digest(store: &dyn Store, file: &MediaFile) -> Result<Option<[u8; 32]>, String> {
@@ -164,6 +204,22 @@ mod tests {
         assert!(!strips(&copy(true, false)));
         assert!(!strips(&copy(false, true)));
         assert!(!strips(&SessionKind::Transcode { height: 1080 }));
+    }
+
+    /// A Dolby Vision hybrid whose HDR10 base carries HDR10+ of its own is
+    /// never generated for: its own messages ride on its copies instead.
+    #[test]
+    fn a_hybrid_with_authored_hdr10plus_is_not_eligible_for_generation() {
+        let mut file = plurx_core::testfixtures::hevc_media_file("/fixture/hybrid.mkv".into());
+        file.hdr = Some("dolby_vision".to_owned());
+        file.hdr_format = Some("Dolby Vision · Profile 8.1 (HDR10-compatible)".to_owned());
+        file.dolby_vision.profile = Some(8);
+        file.dolby_vision.bl_compat_id = Some(1);
+        assert!(!eligible(&file), "not yet checked: it waits");
+        file.hdr10plus_authored = Some(false);
+        assert!(eligible(&file));
+        file.hdr10plus_authored = Some(true);
+        assert!(!eligible(&file));
     }
 
     /// Each picture carries its own shot's message, and none past the shots.

@@ -18,7 +18,8 @@ pub mod source_budget;
 pub mod wal_cli;
 
 // wal_cli builds the daemon's CLI exit error at `crate::cli_exit`, as it did
-// inside plurxd.
+// inside plurxd. Only the clustered WAL tool reports one.
+#[cfg(feature = "cluster")]
 use plurxd_base::cli_exit::cli_exit;
 
 /// A temporary directory under the canonical temporary root, as plurxd's

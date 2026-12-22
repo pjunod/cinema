@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader("subtitle_engine_recipe", str(ROOT / "scripts/build-subtitle-engine"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 recipe = importlib.util.module_from_spec(spec)
+sys.modules[recipe.__name__] = recipe
 loader.exec_module(recipe)
 
 

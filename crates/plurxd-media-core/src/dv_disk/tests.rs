@@ -78,6 +78,7 @@ async fn remove_flat_tree_expected(
 fn media_file(path: PathBuf) -> MediaFile {
     let metadata = std::fs::metadata(&path).expect("source metadata");
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 17,
         item_id: 3,
@@ -99,6 +100,7 @@ fn media_file(path: PathBuf) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         dolby_vision: DolbyVisionFacts::default(),
         bitrate: None,
         audio_streams: vec![],

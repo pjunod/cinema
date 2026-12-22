@@ -34,6 +34,8 @@ pub mod hdr10plus_copy_serving;
 pub mod hdr10plus_generation;
 pub mod hdr10plus_rolling;
 pub mod hevc_census;
+#[cfg(unix)]
+pub mod hevc_parameter_set_survey;
 pub mod live_tv;
 pub mod logbuf;
 pub mod m7_copy;
@@ -131,9 +133,10 @@ pub(crate) use s4_test_tempdir::test_tempdir;
 #[cfg(test)]
 pub(crate) use s4_test_tempdir::test_tracing_default;
 
-#[cfg(any(test, feature = "test-support"))]
+// The replicated startup fixtures exist only in cluster builds.
+#[cfg(all(any(test, feature = "test-support"), feature = "cluster"))]
 use plurx_core as observer_core;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "cluster"))]
 #[allow(dead_code)]
 #[path = "../../plurx-core/tests/fixtures/startup_observer.rs"]
 mod sharing_fixture_clock;

@@ -2,6 +2,1015 @@ version = 1
 enforce_after = "e8a910f"
 
 [[fixes]]
+id = "android.cover-transport-narrow"
+commits = ["cca1b04f1b5233ec4cb5cf1b0b812b0038d8cb74"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerStage.kt"
+source_anchor = "internal fun transportCompact("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/NightViewsLayoutTest.kt"
+test_anchor = "fun coverTransportOnAnUprightCover()"
+
+[[fixes]]
+id = "android.cover-transport-remote-order"
+commits = ["f38be1311f6be766c81dcfd08688d0706f96fd18"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "var transportCompact by remember"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/NightViewsLayoutTest.kt"
+test_anchor = "fun focusForALeftOutSkipLandsBesideIt()"
+
+[[fixes]]
+id = "apple.debug-player-chrome-stack"
+commits = ["ec1dd729c9dfa8e2217cb8c5b5e894399bf94b49"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = "private struct PlayerChrome: View {"
+test = "clients/apple/Tests/PlayerChromeStackTests.swift"
+test_anchor = "func testThePlayersFirstFrameFitsHalfAnIPhoneMainThreadStack() throws {"
+
+# A subtitle picked mid-playback reported its intent mode from the applied
+# presentation, which still described the previous choice: a PGS overlay was
+# reported as native and the server refused it as needing burn-in
+# (E-D6606E52C1, found by E-9DF17D04C0).
+[[fixes]]
+id = "apple.pending-subtitle-intent-mode"
+commits = ["22538f5ff7067cedb6445600b76c7595dfae6d36"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "static func subtitleIntentMode(selected: Int?, tracks: [SubtitleTrack]) -> SubtitleMode {"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testPendingSubtitleSelectionReportsTheSelectedTracksRouteNotTheAppliedOne()"
+
+# A committed prepared successor left the incumbent's activeBurnedSubtitle
+# behind, so leaving its burn did not reopen (E-D6606E52C1 review).
+[[fixes]]
+id = "apple.prepared-commit-adopts-burn"
+commits = ["16b46d71adee8bd643518cf9373512d7aca10904"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "activeBurnedSubtitle = action.effectiveSelection.subtitleBurn"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testPreparedCommitAdoptsTheSuccessorsBurn()"
+
+[[fixes]]
+id = "apple.stale-auto-candidate-reopen-retry"
+commits = ["e47ea36aeae1193c3732c7da19bf82aa5d6c46f6"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "nonisolated static func staleCandidateRetry("
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testAStaleNamedAutoCandidateIsRetriedOnceAsUnnamedAuto()"
+
+# A source shorter than the native startup window is produced whole at once;
+# the 2 s encoder margin made mpv's end-of-file seek re-create the session
+# (E-1632026A9A, Linux start probe finding F3).
+[[fixes]]
+id = "linux-player.complete-session-seek-keeps-session"
+commits = ["eacc13401c220c47a8b1104a53e2a4841bfcce42"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "margin = 0 if complete else SEEK_MARGIN_MS"
+test = "clients/linux-player/tests/test_launcher.py"
+test_anchor = "def test_a_complete_short_session_keeps_a_seek_to_its_last_frame(self):"
+
+# Review of the Linux create ladder: one deadline per start, the viewer's
+# remaining start sent so the server's startup_timeout arrives before the
+# socket gives up, and the ladder confined to the opening create
+# (E-1632026A9A, finding F4).
+[[fixes]]
+id = "linux-player.create-ladder-one-start"
+commits = ["5fc2d7d78b1a7a6b2f7c0579014784165ed19ed1"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "class CreateLadder:"
+test = "clients/linux-player/tests/test_launcher.py"
+test_anchor = "def test_one_start_shares_one_deadline(self):"
+
+# A 503 "not yet" create (e.g. transcode_capacity_pending while the previous
+# rolling copy retires) failed the Linux start instead of taking the shared
+# ladder (E-1632026A9A, Linux start probe finding F4).
+[[fixes]]
+id = "linux-player.create-not-yet-ladder"
+commits = ["a9ee4d4ca95cc9c28514373c239e7123ac6549e3"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def _create(self, url, body, ladder=None):"
+test = "clients/linux-player/tests/test_launcher.py"
+test_anchor = "def test_a_busy_node_is_retried_with_the_same_request_until_it_admits(self):"
+
+# A checkout run or explicit renderer below mpv 0.36 lacks user-data/ and
+# failed every play with "property not found" (E-1632026A9A, Linux start
+# probe finding F1).
+[[fixes]]
+id = "linux-player.mpv-older-than-036-refused-by-name"
+commits = ["6964f76fc68493d9037e55cb44aaa23effcac9ba"]
+source = "clients/linux-player/plurx_player/mpv.py"
+source_anchor = "if release is not None and release < MINIMUM_MPV:"
+test = "clients/linux-player/tests/test_launcher.py"
+test_anchor = "def test_an_mpv_older_than_036_is_refused_by_name_before_playback(self):"
+
+# The setup check swallowed the mpv 0.36 refusal into a generic failure; it
+# now names the refused release, never the binary's private path
+# (E-1632026A9A, review of finding F1).
+[[fixes]]
+id = "linux-player.mpv-too-old-setup-names-release"
+commits = ["fb32b7079f3b61aa9dbbb1c830c4a3da29caf816"]
+source = "clients/linux-player/plurx_player/setup_check.py"
+source_anchor = "except MpvTooOld as error:"
+test = "clients/linux-player/tests/test_setup.py"
+test_anchor = "def test_an_mpv_too_old_says_its_release_but_not_its_path(self):"
+
+# A native-split session can report its producer complete while its produced
+# tail is still being published; dropping the seek margin there would leave
+# mpv waiting at the live edge (E-1632026A9A, review of finding F3).
+[[fixes]]
+id = "linux-player.unpublished-tail-keeps-seek-margin"
+commits = ["a02e317ceeea425e978406747edf3ab25e997bf1"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "and published is not None and produced is not None and published >= produced)"
+test = "clients/linux-player/tests/test_launcher.py"
+test_anchor = "def test_a_finished_producer_still_publishing_its_tail_keeps_the_margin(self):"
+
+# The quality control's tooltip said HDR10 for a copied HDR10+ stream: its
+# label now composes HDR10+ from the grade and the attribute bound to the
+# same evidence (E-F8ACC718B9).
+[[fixes]]
+id = "web.hdr10plus-quality-label"
+commits = ["d837f17ab49d5f15b9b2a113e3060e6ddfdc82d9"]
+source = "crates/plurxd/src/web/player/projection-chrome.js"
+source_anchor = "function playbackQualitySentHdr10Plus(p){"
+test = "tests/web/player-dom.test.js"
+test_anchor = 'test("the quality control names HDR10+ from the grade and the attribute bound to its own evidence"'
+
+[[fixes]]
+id = "android.closing-and-opening-from-the-hinge"
+commits = ["90c412a66f850a999607fc6c2b5094570eae6245"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ListeningMode.kt"
+source_anchor = "internal fun seenOpen("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackNightLifecycleTest.kt"
+test_anchor = "fun reopeningAfterAClosePutsThePictureBackThoughTheFoldNeverMoved()"
+
+[[fixes]]
+id = "android.cover-bedside-in-transport"
+commits = ["a13274bc902ea8dcd76aa89f8a67908b5edc1e66"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerNight.kt"
+source_anchor = "internal fun nightPlayerOptions("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/ListeningModeTest.kt"
+test_anchor = "fun bedsideFromTheTransportIsRememberedOnlyWhenPropped()"
+
+[[fixes]]
+id = "android.folded-dock-text-whole"
+commits = ["72747063fb662043071e8c8c663167311dde7088"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/DockDimming.kt"
+source_anchor = "private fun FittingColumn("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlayerDockLayoutTest.kt"
+test_anchor = "fun smallClamshellUpright()"
+
+[[fixes]]
+id = "android.half-folded-synopsis-once"
+commits = ["966a567c0fb56308b5aac09876ff3e46e5f85506"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/DetailScreen.kt"
+source_anchor = "if (tabletop != null && synopsisClipped)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/DetailTabletopLayoutTest.kt"
+test_anchor = "fun clamshellPropped()"
+
+[[fixes]]
+id = "android.listening-does-not-float"
+commits = ["9e685ee9305658fd4643862fd4b8f7cb85f68ce1"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ListeningMode.kt"
+source_anchor = "internal fun pictureCanFloat("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackNightLifecycleTest.kt"
+test_anchor = "fun listeningLeavesNoPictureToFloat()"
+
+[[fixes]]
+id = "android.local-subtitle-menu"
+commits = ["211986f590c3504fd9835c5cbff3911600ef3cd6"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "tracks(TrackMenuOrigin.Local)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlayerInputPolicyTest.kt"
+test_anchor = "fun physicalTvSubtitlesOpenTheLocalPanelWhileCompanionKeepsRestrictedChoices()"
+
+[[fixes]]
+id = "android.lock-then-shut-stays-silent"
+commits = ["9b766c68a01495a97ed532c324b0628cce78177c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ListeningMode.kt"
+source_anchor = "closingAtStop = watch.angle.let { it != null && it < ClosingMaxAngle }"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackNightLifecycleTest.kt"
+test_anchor = "fun lockingAnOpenPhoneThenShuttingItStartsNothing()"
+
+[[fixes]]
+id = "android.media-chips-light-ground"
+commits = ["ea1ca610619a614bfc1f02b75b7a1977ac889b17"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/MediaFacts.kt"
+source_anchor = "private fun MediaFact.brandColor("
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TrackListContrastTest.kt"
+test_anchor = "fun theDetailPagesMediaChipsReadInEveryTheme()"
+
+[[fixes]]
+id = "android.sleep-timer-outlives-a-replan"
+commits = ["a3e249f85f13351243d96b05df70310d73a7acab"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackCarry.kt"
+source_anchor = "internal fun HoldPlaybackCarry()"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackNightLifecycleTest.kt"
+test_anchor = "fun aReplanKeepsTheTimerListeningAndBedside()"
+
+[[fixes]]
+id = "android.track-lists-light-mode"
+commits = ["f803b8b45255db3a0491e91de4be5ee4feb181a9"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/DetailScreen.kt"
+source_anchor = "private fun TrackChoiceRow("
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TrackListContrastTest.kt"
+test_anchor = "fun theDetailPagesTrackListsReadInEveryTheme()"
+
+[[fixes]]
+id = "apple.caption-placement"
+commits = ["e6931b1f09180b26504ed2e510e8102a37f3a052"]
+source = "clients/apple/Sources/PlayerSurface.swift"
+source_anchor = "layoutCaptions(videoRect: region)"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testTwoLinesMoveTogetherAndReturnOnExpansionWithoutRescheduling() throws {"
+
+[[fixes]]
+id = "apple.encoded-caption-bars"
+commits = ["603dcd3417016143814f879d79740a015b70b82a"]
+source = "clients/apple/Sources/CaptionBars.swift"
+source_anchor = "bars.observe(fraction, at: time)"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testEncodedBarsRequireStableFramesAndWithdrawOnFirstExpansion() throws {"
+
+[[fixes]]
+id = "apple.accessibility-caption-fit"
+commits = ["816875415107bbc320b6a2fa2e231ab49f294219"]
+source = "clients/apple/Sources/CaptionPlacement.swift"
+source_anchor = "if fit.height > safeArea.height {"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testAccessibilityCaptionFitsWholeLabelOnShortScreenAndNeverShrinksForBar() throws {"
+
+[[fixes]]
+id = "apple.pgs-reused-image-position"
+commits = ["ff524a374b2fccbfc3fc0d7d9dbf4a59ade7c163"]
+source = "clients/apple/Sources/PGSAppearance.swift"
+source_anchor = "images[key, default: []].insert(cue.objects[0].image)"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testReusedImagesAtTwoBaselinesKeepBothPositionsInEitherOrder() throws {"
+
+[[fixes]]
+id = "apple.packed-caption-bars"
+commits = ["fd6bdf5e45e172ec2bd31569523088c5d719cbee"]
+source = "clients/apple/Sources/CaptionBars.swift"
+source_anchor = "guard row[offset + 3] == 255 else { return nil }"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testPackedPQBarsRequireOpaqueNeutralEdgesAndWithdrawOnExpansion() throws {"
+
+# Opening Playback info on an iPhone in portrait froze the player: the
+# chrome overflowed the picture strip above the sheet, the measured player
+# frame grew with it, and the sheet grew with the frame, pass after pass.
+# The frame is now measured from the space offered, and the chrome takes a
+# compact form when the full one does not fit the strip.
+[[fixes]]
+id = "apple.phone-playback-info-sheet-chrome"
+commits = ["adc61f0b21bfca68364e9a5d06f62b36e31bcabb", "e71af8a349f1afe1e03a72af0fd48c9e669ed7a5"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = "func reportsPlayerFrame(_ action: @escaping (PlayerFrame) -> Void) -> some View {"
+test = "clients/apple/UITests/PhonePlayerTapTests.swift"
+test_anchor = "func testOpeningPlaybackInfoKeepsThePlayerResponsive() throws {"
+
+# One anchor per corrective commit. The landing also records the Linux
+# muxed-reselection and reset regressions in test_cinema_controls.py.
+[[fixes]]
+id = "apple.caption-panel"
+commits = ["73ee0aeb6c57f8b940b1ceae333ab2f159124056"]
+source = "clients/apple/Sources/PlayerSurface.swift"
+source_anchor = 'return CaptionClearance.region(videoRect: display.inset(by: safeAreaInsets),'
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testOversizedCaptionRespectsPlaybackInfoUntilClosed() throws {"
+
+# A copied HDR10+ title read "HDR10+ -> HDR10" in Playback info: the delivered
+# grade had no HDR10+, so HDR10+ is now the `delivered_hdr10plus` attribute of
+# an HDR10 delivery, and every client composes its label from the two
+# (E-F8ACC718B9).
+[[fixes]]
+id = "server.hdr10plus-delivered-attribute"
+commits = ["784262132a8b688313bcea199d601d205b66a472"]
+source = "crates/plurx-core/src/playback/hdr10plus_rows.rs"
+source_anchor = "pub fn delivered_hdr10plus("
+test = "crates/plurx-core/src/playback/hdr10plus_rows.rs"
+test_anchor = "fn the_delivered_attribute_follows_the_row()"
+
+[[fixes]]
+id = "web.hdr10plus-delivered-attribute"
+commits = ["ecbfea0e8fb325a69b10a0068c637aa9e19bf34a"]
+source = "crates/plurxd/src/web/detail/dynamic-range.js"
+source_anchor = "function hdr10PlusLabelRange(range,attribute){"
+test = "tests/web/hdr10plus-delivered.test.js"
+test_anchor = "test('the Picture page draws no change for a copied HDR10+ title'"
+
+[[fixes]]
+id = "android.hdr10plus-delivered-attribute"
+commits = ["cfc26836c1fa9af6657e4149ad1cccb23b5242f9"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Hdr10PlusDelivery.kt"
+source_anchor = "fun grade(range: String?, value: String?): String? ="
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/MediaFactsHdr10PlusTest.kt"
+test_anchor = "fun copiedHdr10PlusIsAnUnchangedHdr10PlusBadge()"
+
+[[fixes]]
+id = "apple.hdr10plus-delivered-attribute"
+commits = ["b6aeebf12473a7dd785cd1f9a45d28a5e6cdb6cd"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = "static func deliveredShortLabel(_ grade: String, hdr10Plus: String?) -> String {"
+test = "clients/apple/Tests/HDR10PlusDeliveryTests.swift"
+test_anchor = "func testCopiedKeepsHDR10PlusWithNoChange() {"
+
+# Review follow-up: without an attribute the Picture panel's source column
+# must stay HDR10, or an older server's description reads HDR10+ -> HDR10.
+[[fixes]]
+id = "apple.hdr10plus-source-needs-an-answer"
+commits = ["801e7b2f569c87c552a1df7c70974d16aa0afe9f"]
+source = "clients/apple/Sources/PlaybackInfoModel.swift"
+source_anchor = "let sentPlus = DynamicRange.hdr10PlusDelivery(sent?.video?.hdr10plus?.value)"
+test = "clients/apple/Tests/HDR10PlusDeliveryTests.swift"
+test_anchor = "func testSentColumnComposesTheMark() throws {"
+
+[[fixes]]
+id = "linux-player.rolling-continuity"
+commits = ["cda58d8ea774a6b2fc965e8e850904d09388f61c"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = 'status.get("producer_state") == "complete"'
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_failed_producer_near_end_does_not_advance(self):"
+
+[[fixes]]
+id = "linux-player.confirmed-rolling-progress"
+commits = ["f0df1d90b0c5907c654f10fe95bb230fa4f6838d"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = 'self.opening_target_ms = target_ms'
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_eof_before_reopen_plays_never_reports_the_requested_position(self):"
+
+[[fixes]]
+id = "linux-player.guided-setup"
+commits = ["c94822457e873774a5030a9914cf21d6f3404a8e"]
+source = "clients/linux-player/plurx_player/setup_check.py"
+source_anchor = 'mpv.command("loadfile", str(MEDIA / check.file), "replace")'
+test = "clients/linux-player/tests/test_setup.py"
+test_anchor = "def test_setup_plays_known_clip_without_handoff_or_implicit_confirmation(self):"
+
+[[fixes]]
+id = "linux-player.setup-missing-output"
+commits = ["aa9bd577a3e2ad353360aebac5b446da1ec2b8d8"]
+source = "clients/linux-player/plurx_player/setup_check.py"
+source_anchor = "if ao == fmt == channels == rate == UNKNOWN:"
+test = "clients/linux-player/tests/test_setup.py"
+test_anchor = "def test_audio_eof_without_output_is_inconclusive(self):"
+
+# An unversioned mpv dependency let an mpv older than 0.36 (no user-data/) install, then fail every play.
+[[fixes]]
+id = "linux-player.mpv-user-data-floor"
+commits = ["69ab1ff01fe1833f2e48c3e53e8ff035f2fe094b"]
+source = "clients/linux-player/debian/control"
+source_anchor = "mpv (>= 0.36)"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_package_ships_only_the_frontend_and_depends_on_system_mpv(self):"
+
+[[fixes]]
+id = "linux-player.pipewire-route-driver"
+commits = ["2601e7305e351266aeb61401b4d5e07749f7ec88", "0bed33266d7ac5a3f485c19a39d9a5fa64a91fb5"]
+source = "clients/linux-player/plurx_player/mpv.py"
+source_anchor = 'return "pipewire" if pipewire and route.sink is not None else ""'
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_a_route_that_appears_moves_mpv_onto_pipewire_before_its_codecs(self):"
+
+[[fixes]]
+id = "linux-player.title-choices"
+commits = ["85a4de44880a2f1f558b39d9873d41203c740ec5", "868be4ec5f19244cd800f88180217b9892a8eec9"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = 'self.title.save(**pending["updates"])'
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_title_off_reselect_sidecar_then_quality_and_reset(self):"
+
+[[fixes]]
+id = "linux-player.transient-edition-list"
+commits = ["6040d6286ac9c1732d37bffc0f59cfe6dddf197c"]
+source = "clients/linux-player/plurx_player/title_controls.py"
+source_anchor = 'elif p.mode == "direct" and self.editions:'
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_title_missing_edition_list_cannot_alias_cut_zero_during_refresh(self):"
+
+[[fixes]]
+id = "linux-player.active-edition"
+commits = ["bf4a086d311ec8be19a5a6da9e66887add997d9f"]
+source = "clients/linux-player/plurx_player/title_controls.py"
+source_anchor = 'edition = self.player.mpv.get("current-edition")'
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_title_auto_edition_uses_active_cut_and_resets_before_next(self):"
+
+[[fixes]]
+id = "linux-player.pending-edition-retry"
+commits = ["79b4a1def3331a09deecfd344de85cf01f56a990"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = 'if self.mode == "direct" and self.title.edition_change:'
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_title_edition_error_retry_and_pinned_fallback_reopen_at_zero(self):"
+
+[[fixes]]
+id = "linux.wayland-presentation-feedback"
+commits = ["94c7eb407ac2f69a3d00a7c37b49fea337deacc3"]
+source = "clients/linux-player/plurx_player/wayland_presentation.py"
+source_anchor = "outputs.add((output, output_generation[output]))"
+test = "clients/linux-player/tests/test_wayland_presentation.py"
+test_anchor = "def test_output_release_during_feedback_does_not_join_reused_id(self):"
+
+[[fixes]]
+id = "server.configured-audio-default"
+commits = ["9fed16607d17a9775fb24c384a9fb66c4d897af7", "37996635a88adeaa49460fc04b2f4be8b9c3e888"]
+source = "crates/plurx-core/src/tracks.rs"
+source_anchor = "pub fn select_tracks_with("
+test = "crates/plurx-core/src/tracks.rs"
+test_anchor = "fn a_japanese_dub_never_overrides_the_audio_preference("
+
+[[fixes]]
+id = "android.active-audio-output"
+commits = ["90d57699185cf771f54d33c5e468f1655365f62f", "202d5cc4d84bb255220ce37ab170fdb7f9913468", "d5467221fd3d264b441ff7ad096af87cffbbdcda"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "activeRouteSummary = tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context))"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DeliveredAudioTest.kt"
+test_anchor = "fun deviceAudioNamesOnlyAnUnambiguousActiveRouteAndLabelsCapacity()"
+
+[[fixes]]
+id = "android.audio-decoder-evidence"
+commits = ["a0aa00312cf952adc3e4ff706d5a6aab41fbebda"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
+source_anchor = "audio = audioCodecClaims(claim)"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun legacyAudioTracksDecodersAcrossReceiverLoss()"
+
+[[fixes]]
+id = "android.audio-profile-route"
+commits = ["08a5de8ee62f00b81889cab928422b8c67e4a3d2"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
+source_anchor = "limits = AudioLimits(1, dtsPaths)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioRouteReopenTest.kt"
+test_anchor = "fun profileLossReopensEvenAtTheSameRateAndChannelCount()"
+
+[[fixes]]
+id = "android.audio-track-output"
+commits = ["d7d093fa30f0ec7336aff5c7a498ebebe152a216"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/AudioTrackOutput.kt"
+source_anchor = "if (current[player] == output) current.remove(player)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DeliveredAudioTest.kt"
+test_anchor = "fun reverseReleaseOrderCannotRestoreAnOlderOutput()"
+
+# The docked player's heading and transport were two layers in one box; with
+# quality chips the heading reached past the space reserved for it and was
+# drawn over the release date. A dock is one column now.
+[[fixes]]
+id = "android.docked-player-text-overlap"
+commits = ["126befdf00fed368fb0696585b39ffb0385ffb00"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerDock.kt"
+source_anchor = "else heading(Modifier.fillMaxWidth().weight(1f), width >= WideDock)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlayerDockLayoutTest.kt"
+test_anchor = "fun bookFoldableOnATable()"
+
+# 8058cff9: density was missing from MainActivity's configChanges, so folding
+# or unfolding a foldable (screens of different density) relaunched the
+# activity, disposed the player screen and released the player: playback
+# restarted on every fold. The test reads the activity's declared changes.
+[[fixes]]
+id = "android.folding-keeps-the-activity-and-playback"
+commits = ["8058cff9"]
+source = "clients/android/app/src/main/AndroidManifest.xml"
+source_anchor = "screenLayout|density|colorMode|keyboardHidden|uiMode"
+test = "clients/android/app/src/test/java/tv/plurx/app/FoldKeepsActivityTest.kt"
+test_anchor = "fun foldingDoesNotRelaunchTheActivity()"
+
+[[fixes]]
+id = "android.local-audio-route"
+commits = ["443f4b3947de61eed09072f07120a583e9d97fb6"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "private fun decideLocalAudioRoute("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioRouteReopenTest.kt"
+test_anchor = "fun aLocalRevisionCannotBecomeAServerPredecessor()"
+
+[[fixes]]
+id = "android.local-route-catalogue"
+commits = ["8e8712c5249782aa0e8045667265fe1e89482c76"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "freshRoute = requestPlan !== plan"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackIntentTest.kt"
+test_anchor = "fun routeReevaluationDoesNotLeakTheIncumbentCandidateOrHeight()"
+
+[[fixes]]
+id = "android.local-route-stage"
+commits = ["e4a6bce7718db58072c567c8c1f6df5354208e9b"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "private suspend fun stageLocalRoute("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioRouteReopenTest.kt"
+test_anchor = "fun aLocalHandoffWaitsForTheAlignedFrameAndHonoursSeekability()"
+
+# 6c07e3f8: moving to the next video composes the next player before the
+# last one is disposed, and two media sessions with Media3's default empty id
+# cannot coexist: autoplay of the next episode crashed with "Session ID must
+# be unique". The test holds two player sessions at once.
+[[fixes]]
+id = "android.player-media-session-id-unique"
+commits = ["6c07e3f8"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "mediaSessionTransport(player, null)).setId(playerMediaSessionId()).build()"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlayerMediaSessionIdTest.kt"
+test_anchor = "fun twoPlayersCanHoldSessionsAtOnce()"
+
+[[fixes]]
+id = "android.transcode-delivery-badge"
+commits = ["f76efe935b0cf4778c81dc356ac4ca8a9c1f4802"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/MarqueeComponents.kt"
+source_anchor = "PlaybackMethod.Transcode -> Icons.Filled.Info to colors.info"
+test = "clients/android/app/src/androidTest/java/tv/plurx/app/ui/PlaybackMethodBadgeTest.kt"
+test_anchor = "fun transcodeReasonWrapsOnNarrowPlayer()"
+
+[[fixes]]
+id = "apple.active-audio-output"
+commits = ["8c88d6ecc482f291d88f0e14f1c224164a0b3ce6"]
+source = "clients/apple/Sources/Caps.swift"
+source_anchor = "return current().outputText(channels: session.outputNumberOfChannels, sampleRate: session.sampleRate)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testDeviceAudioOutputNamesThePortChannelsAndSpatialOnlyWhenReported()"
+
+[[fixes]]
+id = "apple.codec-input-ceiling"
+commits = ["48acb522e29b97d763e9675f46539570dc700c72"]
+source = "clients/apple/Sources/Caps.swift"
+source_anchor = "decodeMaxChannels: decodeLimit"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testAudioSinkClaimIsSpelledAsTheVersionedEvidenceClaim() throws"
+
+[[fixes]]
+id = "apple.direct-audio-route"
+commits = ["a6a4014d3178bf6c16b3adc95e4a4c69e6635325"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "private func refreshDirectAudio("
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testQueuedSeekUsesTheRestoredDirectDecisionAfterAStaleCreate()"
+
+[[fixes]]
+id = "apple.saved-subtitle-title"
+commits = ["c0a16979e6180162dd7b3ed48d6883a2a731ea1a"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "options[$0].renditionName == name && languageCode(options[$0].languageTag) == tag"
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testStoredHandoffRefusesDifferentEnglishRendition()"
+
+[[fixes]]
+id = "apple.synchronized-caption-visibility"
+commits = ["44e027cde39fa30eadbd5486dc5749299ca9d12a"]
+source = "clients/apple/Sources/PlayerSurface.swift"
+source_anchor = "visibility.isRemovedOnCompletion = false"
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testSynchronizedTextRebindsToSuccessorOriginAndTeardownRemovesIt()"
+
+# The macOS tray never added its own login item, so its icon was gone after
+# the first restart; the installed app's first launch now registers it once.
+[[fixes]]
+id = "desktop.macos-tray-login-default"
+commits = ["20c24a4936c8c6a71c448563a758016d002d22e9"]
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "public func applyDefaultTrayLogin() {"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "testFirstLaunchRegistersOnceAndNeverAgain"
+
+[[fixes]]
+id = "desktop.macos-tray-login-default-installed-copy"
+commits = ["9ee03d8a825be0a886af4c89971f1ca152f24a7b"]
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "guard let environment, environment.isInstalledTrayApp,"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "testOnlyTheInstalledCopyTakesTheDefault"
+
+# apply-series.sh used bash 4 `mapfile` and GNU `find -printf`, so the patch
+# series tests failed under macOS's bash 3.2 and BSD find.
+[[fixes]]
+id = "linux-player.apply-series-bash-3-2"
+commits = ["795cb7a6158ade190afb1292389690849c63f129", "eb707a3bb55010a716c2cad7418cdc604ceda5e9"]
+source = "clients/linux-player/packaging/apply-series.sh"
+source_anchor = 'while IFS= read -r name || [ -n "$name" ]; do'
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_the_script_runs_on_bash_3_2_and_bsd_find(self):"
+
+[[fixes]]
+id = "linux-player.codec-input-ceiling"
+commits = ["317f4f70c6690e9dbccc5a24693c45cab77e13a7"]
+source = "clients/linux-player/plurx_player/caps.py"
+source_anchor = "CODEC_CHANNEL_LIMITS.get(codec, 16)"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_codec_ceiling_bounds_receiver_and_pcm_claims(self):"
+
+[[fixes]]
+id = "linux-player.route-ownership"
+commits = ["fd08851d91a6f630c8289e2030ed738899c23d63"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def route_superseded(self, route_key):"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_reversed_route_at_restart_restores_incumbent_without_refusal(self):"
+
+[[fixes]]
+id = "linux-player.stock-mpv-route"
+commits = ["2d00df94d07e8f82ba7aea1dc7e2e8c99ace6f8d"]
+source = "clients/linux-player/plurx_player/launcher.py"
+source_anchor = "routes=routes, caps_for=caps_for)"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_unscoped_mpv_refreshes_the_route_without_claiming_scoped_carriers(self):"
+
+[[fixes]]
+id = "web.output-capacity"
+commits = ["a6453c560aa8c24943b355da3990a6b843f897d7"]
+source = "crates/plurxd/src/web/player/decode-tiers.js"
+source_anchor = "if(BROWSER_OUTPUT_CHANNELS===undefined) BROWSER_OUTPUT_CHANNELS=browserOutputChannels();"
+test = "tests/playback/web-policy.test.js"
+test_anchor = "an unavailable output stays unknown in diagnostics while negotiation uses stereo"
+
+[[fixes]]
+id = "android.compact-poster-badge-visibility"
+commits = ["baa2bcb09e676f75513a0fa461009087aba46e4a"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "Row(Modifier.fillMaxWidth().padding(badges.inset)) {"
+test = "clients/android/app/src/androidTest/java/tv/plurx/app/ui/PosterCardResolutionTest.kt"
+test_anchor = "fun aSmallTelevisionPosterFitsTheResolutionAndWatchedBadgesSideBySide()"
+
+[[fixes]]
+id = "android.constrained-avc-cadence"
+commits = ["1bde4f2769d5188cfe033d49d8189c5adc518374", "d1bca6a2fffee41d717c741be433794e330ea4f9"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Caps.kt"
+source_anchor = 'fun fasterConstrainedAvcSizes('
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun constrainedAvcKeepsTheSmallerVerifiedFastRaster()"
+
+[[fixes]]
+id = "android.constrained-h264-profile-claims"
+commits = ["f845aad95e4a2eef15fe63fd437920ccfb4badb0", "6e7dab4d5fda7ba94b1c0197a9ab78180ddd3aa1"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Caps.kt"
+source_anchor = 'AVCProfileConstrainedHigh -> "constrainedhigh"'
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun constrainedH264ProfilesKeepTheirOwnNamesAndMeasuredWidths()"
+
+# A TCL tablet's H.264 Constrained Baseline/High levels travelled without a
+# width, so the server admitted a 2592x1080 scope rung the decoder could not
+# open; Media3 then dropped the reserved track and checkNotNull failed the
+# start. Every caps entry now carries its measured width, and a reserved
+# rendition Media3 refused is a typed compatibility failure.
+[[fixes]]
+id = "android.decoder-caps-measured-width"
+commits = ["c6324d790dd67b7cd28e8759f7037bfd568d8de2", "92d48f892e4b4c47f2d01d042712f01903634a38"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
+source_anchor = "if (clamped) minOf(width, SOFTWARE_VIDEO_MAX_WIDTH) else width"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun profileLessDecoderEntriesKeepTheirMeasuredWidth()"
+
+[[fixes]]
+id = "android.continuous-rendition-unsupported"
+supplements = "android.decoder-caps-measured-width"
+commits = []
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ContinuousVideoSelection.kt"
+source_anchor = "throw ContinuousRenditionUnsupported(wanted.renditionId, candidate, mapping.values.toSet())"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/ContinuousVideoSelectionTest.kt"
+test_anchor = "fun aReservedRenditionTheDecoderCannotOpenIsARecoverableCompatibilityFailure()"
+
+[[fixes]]
+id = "android.failed-status-poll-drawn-at-once"
+commits = ["8b3ecfff675753bf486f32ef2dd3387963b7c9d0"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "serverStatus.failedRequest(polledSessionId)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/ServerStatusSampleTest.kt"
+test_anchor = "fun aFailedPollDrawsTheLastSampleWithItsAgeAtOnce()"
+
+[[fixes]]
+id = "android.playback-info-cached-kind-20261213"
+commits = ["b9e4cd6459a408d4ed24b779edc85fbb273ec677"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "else -> if (sessionIsVod && status.finishedAtFirstAnswer(sessionId)) SessionKind.CachedTranscode else SessionKind.Transcode"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/ServerStatusSampleTest.kt"
+test_anchor = "fun aTranscodeThatFinishesWhileItPlaysIsNotReLabelledAsACachedOne()"
+
+[[fixes]]
+id = "android.playback-info-live-server-state-20261213"
+commits = ["47b75cc91a7d427a6daf90bccce08714b512c00e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = "\"provisional\" -> InfoStatus(\"Running\", InfoGlyph.Play, InfoTone.Ok, note = \"Plan not yet confirmed\")"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun liveTvServerStateReadsTheServersFourPhasesAndNothingElse()"
+
+[[fixes]]
+id = "android.playback-info-review-20261213"
+commits = ["3406d74875b01e5e1ca7790ab435c2b7b4185dc2"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "firstFrame.rendered(playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/FirstFrameRecordTest.kt"
+test_anchor = "fun aSeekAfterTheFirstFrameStaysPlayingAndKeepsStartedIn()"
+
+# Android playback info drew constants and one decoded size where it should
+# have drawn measurements; the player display size was never reported.
+[[fixes]]
+id = "android.playback-info-truthful-rows"
+commits = ["928e91bb724e9109ddb94b6aeaa07d85f6a0ffa0"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "internal fun pictureReadings(size: VideoSize): PictureReadings {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoContractTest.kt"
+test_anchor = "fun theStreamFrameAndThePlayerSizeAreSeparateReadings()"
+
+[[fixes]]
+id = "android.playback-info-tv-focus-review-20261213"
+commits = ["05df0c6188dceeeaf14e73b3802ff8469f22f845"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
+source_anchor = "fun resolve(shown: List<String>, keyPages: Map<String, Int>): String? = if (landed) null else"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoTvFocusTest.kt"
+test_anchor = "fun aGroupAppearingAboveTheFocusedOneDoesNotMoveFocus()"
+
+[[fixes]]
+id = "android.playback-info-tv-overview-return-20261213"
+commits = ["6919c0d0aa7f65a0f2902b4dcff384f1851757f6"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
+source_anchor = "val wanted = tvWantedSubPage(entry, entryLanded, keyPages)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoTvFocusTest.kt"
+test_anchor = "fun aReturnToAPagedOverviewOpensOnTheRowsPage()"
+
+[[fixes]]
+id = "android.playback-info-tv-paging-20261213"
+commits = ["f0b9a00b76476f4c61ca47ef29600881ece09478"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
+source_anchor = "TvTurn(turns.left, armed) { if (!navigator.step(-1, info.topics)) request(back()) }"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoTvFocusTest.kt"
+test_anchor = "fun pagingUpLandsOnTheLastGroupOfThePageBefore()"
+
+# VA-API, QSV, libplacebo and tonemapx sessions map HDR to SDR with no peak,
+# and the tone-mapping pill was gated on the peak. It now follows the
+# session's tone_mapped flag.
+[[fixes]]
+id = "android.tone-mapped-pill"
+commits = ["067c01729f933b1cded53b4fcf5bca9e425e0eff"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/MediaFacts.kt"
+source_anchor = "val serverMapping = toneMapped ?:"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/MediaFactsTest.kt"
+test_anchor = "fun toneMappingPillFollowsTheSessionFlagWithoutAPeak()"
+
+# Apple called every whole-file (VOD) HLS transcode a cached transcode, even
+# while it was still encoding; only a session whose first status answer is a
+# finished, admitted encode is one.
+[[fixes]]
+id = "apple.playback-info-cached-transcode-kind"
+commits = ["089a95a953b211022da71cb7206dae16b2aab857"]
+source = "clients/apple/Sources/PlayerPlaybackInfo.swift"
+source_anchor = "mutating func answered(session: String, status: PlaybackSessionStatus)"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testATranscodeThatFinishesWhileItPlaysIsNotRelabelledAsACachedOne()"
+
+# Closing Playback info set the player item's text style rules to nil,
+# which MediaToolbox dereferenced as an array and crashed the app. The
+# native journey that found it is a Regression-Test line in the PR.
+[[fixes]]
+id = "apple.playback-info-caption-rules-not-nil"
+commits = ["6fcb2a7d389ca6b9d35dc60048618b5c7e2090ad"]
+source = "clients/apple/Sources/PlayerSurface.swift"
+source_anchor = "static func textStyleRules(visibleFraction: CGFloat) -> [AVTextStyleRule] {"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testClosingThePanelClearsCaptionRulesWithAnEmptyList()"
+
+# Playback info drew the decision's playback URL under the label File. No
+# playback response carries a file name, so the row is Android's alone and
+# Apple no longer offers it.
+[[fixes]]
+id = "apple.playback-info-file-row"
+commits = ["18fa7f18b23a158239557bb108a37d173a9c0b7a"]
+source = "clients/apple/Sources/PlaybackInfoFields.swift"
+source_anchor = ".init(\"source_file\", \"File\", .diagnostics, .session, kinds: \"DRTC\", measuredHere: false),"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testFileRowIsNotOfferedOnApple()"
+
+# Left from the first Apple TV topic page returned focus to the Overview row
+# first opened rather than the row of the page being left.
+[[fixes]]
+id = "apple.playback-info-left-return-row"
+commits = ["f9b890014132ae1c6a0d52c7ca34d74d870d7d25"]
+source = "clients/apple/Sources/PlaybackInfoTelevisionPanel.swift"
+source_anchor = "static func returnRow(leaving page: PlaybackInfoPage, opened: String?, topics: [PlaybackInfoTopic]) -> String?"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testLeftFromTheFirstTopicReturnsToTheRowOfThePageItLeaves()"
+
+[[fixes]]
+id = "apple.playback-info-live-phase"
+commits = ["e2c000e96ef2d0d3a69d69b1327cb51c248b9137"]
+source = "clients/apple/Sources/LiveTvPlaybackInfo.swift"
+source_anchor = 'case "active", "provisional": job = "running"'
+test = "clients/apple/Tests/LiveTvTests.swift"
+test_anchor = 'func testLiveTvServerStateUsesTheJobWords()'
+
+# A focused Overview row that disappeared on Apple TV sent focus to the first
+# row instead of the nearest remaining one, the rule topic groups follow.
+[[fixes]]
+id = "apple.playback-info-overview-row-focus"
+commits = ["67f41608f80ec417c65f537bf45ddcf10189a233"]
+source = "clients/apple/Sources/PlaybackInfoTelevisionPanel.swift"
+source_anchor = "static func rowFocus(_ focused: String?, previous: [String], current: [String]) -> String?"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testALostOverviewRowHandsFocusToTheNearestRow()"
+
+# A comparison with no Sent value drew an empty "Planned" column, an empty
+# cell on every row and a provenance line that claimed a plan. The same
+# commit carries the rest of the 2026-12-13 Apple review fixes; their tests
+# are listed as Regression-Test lines in the pull request.
+[[fixes]]
+id = "apple.playback-info-source-only-comparison"
+commits = ["0a1b05586ef2be464b9de5fdb286ebbbe455d8f6"]
+source = "clients/apple/Sources/PlaybackInfoModel.swift"
+source_anchor = "fileprivate static func single(_ provenance: Provenance, _ sourceRows: [(String, String?)]) -> PlaybackComparison?"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testWithoutASentDescriptionTheComparisonIsTheSourceAlone() throws"
+
+# Playback info never learned that a status poll failed (no age, no reason).
+# The same commit relabels the Live TV live edge row; its test is
+# testTheLiveEdgeRowSaysWhatItMeasures (one anchor row per commit).
+[[fixes]]
+id = "apple.playback-info-stale-status"
+commits = ["5217868f54905321f1cabdba71446795c324a7ee"]
+source = "clients/apple/Sources/PlayerPlaybackInfo.swift"
+source_anchor = "static func next(_ current: PanelStatusPoll?, session: String, status: PlaybackSessionStatus?,"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testAFailedStatusPollShowsTheLastSampleStaleWithOneReason()"
+
+# Playback info read "Starting" for the rest of a session once the TTFF
+# metric was reset or never recorded, and the Overview audio line read the
+# source track as what was sent. The audio fallback's test is listed as a
+# Regression-Test line in the pull request (one anchor row per commit).
+[[fixes]]
+id = "apple.playback-info-starting-first-output"
+commits = ["cfc00da10ad8a24694399deadd1632e97c47ffde"]
+source = "clients/apple/Sources/PlayerControllerSupport.swift"
+source_anchor = "struct PlaybackFirstOutputFact: Equatable {"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testStartingEndsAtTheFirstOutputAndNeverReturns()"
+
+# Playback info drew constants for the sent frame and format, an invented
+# "0 decode" clause, Live TV aspect placeholders, no encode speed for finite
+# transcodes, and hid the Dolby Vision and HDR10+ rows from Details.
+[[fixes]]
+id = "apple.playback-info-truthful-rows"
+commits = ["e942cc9ad9b5986bf1bee353fd7c1fa7bca18242"]
+source = "clients/apple/Sources/PlayerPlaybackInfo.swift"
+source_anchor = "static func interruptionsText(accessLog: Int?, player: Int?)"
+test = "clients/apple/Tests/PlaybackInfoRepairTests.swift"
+test_anchor = "func testInterruptionsReportTheTotalOnly()"
+
+# Paging with Up or Down on an Apple TV topic page could lose the group the
+# move chose to the id-list refocus, and the strip pin survived a file change
+# in place. The pin's check is a Regression-Test line in the pull request.
+[[fixes]]
+id = "apple.playback-info-tv-paging-focus"
+commits = ["8212459abcfdb5a9c9feaaee1c4a39d2ac65e0f4"]
+source = "clients/apple/Sources/PlaybackInfoTelevisionPanel.swift"
+source_anchor = "static func retarget(_ target: String?, previous: [String], current: [String]) -> String?"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testTelevisionPagingKeepsTheGroupItChose()"
+
+[[fixes]]
+id = "apple.player-chrome-rows-wrap"
+commits = ["87a5ef769f921569a4ab546746c9f4a6c29b7bdf"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = "PlayerMetadataBadgeRow(badges: badges) {"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testPortraitPhonePlaybackPillRowStaysInsideTheViewport() {"
+
+[[fixes]]
+id = "apple.session-tone-mapping-pill"
+commits = ["a25e07f1554d31951f2778cf727cd224c2481eae"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = "toneMapped: status?.toneMapped"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testToneMappingPillRequiresActiveProcessingEvidence()"
+
+[[fixes]]
+id = "linux.session-tone-mapping-pill"
+supplements = "apple.session-tone-mapping-pill"
+commits = []
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = 'mapped = body.get("tone_mapped")'
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_tone_mapping_requires_current_server_processing_evidence(self):"
+
+# Stereo speakers capped every Dolby Vision title's soundtrack at stereo AAC.
+[[fixes]]
+id = "linux-player.decode-ceiling-apart-from-output-route"
+commits = ["0f5f5ba80a4770e7bd775f3433dad35f05e15214"]
+source = "clients/linux-player/plurx_player/caps.py"
+source_anchor = '"decode_max_channels": CODEC_CHANNEL_LIMITS.get(codec, 8)'
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_decode_ceiling_does_not_follow_the_output_route(self):"
+
+[[fixes]]
+id = "linux-player.eac3-carrier"
+commits = ["855e75830d7001c55622f4412a5bc81bbd335810"]
+source = "clients/linux-player/plurx_player/caps.py"
+source_anchor = '"eac3": 192000'
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_eac3_requires_its_own_192khz_carrier_for_48khz_source(self):"
+
+[[fixes]]
+id = "linux-player.pipewire-default"
+commits = ["27ebd7afe5e2be1cba038f93c817c4a4e6ef3553"]
+source = "clients/linux-player/plurx_player/audio_route.py"
+source_anchor = "def _sink_key(entry):"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_stream_metadata_does_not_clear_the_default_sink(self):"
+
+[[fixes]]
+id = "linux-player.pipewire-stop"
+commits = ["1a12b023b510aa0094c4f576691623dda430f056"]
+source = "clients/linux-player/plurx_player/audio_route.py"
+source_anchor = "self._stopping.set()"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_monitor_stop_discards_inflight_snapshot_and_queued_updates(self):"
+
+[[fixes]]
+id = "android.playback-info-producer-state"
+commits = ["7f0ad2dd4189b9d2a85033e2cf4c48a814ce2924"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = "private fun serverProducerCompleted(details: PlaybackInfoDetails): Boolean"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun producerStateIsIndependentOfPlaybackAndCacheKind()"
+
+[[fixes]]
+id = "apple.playback-info-producer-state"
+commits = ["703088866c4a547daa34ef2d205127de859dd961"]
+source = "clients/apple/Sources/PlayerPlaybackInfo.swift"
+source_anchor = 'if raw == "complete" || raw == "vod"'
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testServerJobReadsTheWireStateWhileTheMoviePlays()"
+
+[[fixes]]
+id = "android.playback-info-missing-producer"
+commits = ["b56701cfd4670ae58d7c3c3e64b2a58ca00bf5ef"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = 'state == "running" || state == "producing"'
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun missingProducerStateDoesNotImplyCompletionOrRunning()"
+
+[[fixes]]
+id = "apple.playback-info-missing-producer"
+commits = ["ffa7efb6b62e7db41487e3f358c069e5608ac3c8"]
+source = "clients/apple/Sources/PlayerPlaybackInfo.swift"
+source_anchor = 'case "running", "producing":'
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testMissingProducerStateDoesNotImplyRunning()"
+
+# Live TV Playback info drew the status encoder for a copied channel and
+# while the encoder was still pending. It is now drawn only when the sent
+# description, or else the plan, says the video is encoded.
+[[fixes]]
+id = "web.live-tv-playback-info-encoder"
+commits = ["38ec0b7ab9216c7c89e48c4e2621500ec39aec7f"]
+source = "crates/plurxd/src/web/pages/live-tv.js"
+source_anchor = "if(action===\"encode\"&&typeof status?.encoder===\"string\"&&status.encoder&&status.encoder!==\"pending\") values.encoder=status.encoder;"
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "Live TV draws the Encoder only while the stream is encoded and the encoder is known"
+
+# Playback info read a stale or wrong state: Starting after a seek before the
+# first frame, the previous producer's sample after a reopen, a finished
+# transcode re-labelled as cached, and one sampled leaf labelling a column
+# Sent. The same commit binds the HLS description to its rendition and lists
+# unmeasured readings; their tests are named in its Regression-Test lines
+# (one anchor row per commit).
+[[fixes]]
+id = "web.playback-info-current-readings"
+commits = ["046030bacb15130d2019d0b8d54d4e2784175eea"]
+source = "crates/plurxd/src/web/player/stats.js"
+source_anchor = "function playbackInfoPlayerStarted(p,v){"
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "a seek before the first frame does not leave the header at Starting"
+
+# The Live TV panel stayed outside the fullscreen picture, the side sheet
+# covered the fault notice, and the arrows went to the panel whenever it was
+# open. The same commit fixes the strip, stored mode, Copy report, scroll and
+# Marquee badge; their tests are named in its Regression-Test lines (one
+# anchor row per commit).
+[[fixes]]
+id = "web.playback-info-follows-picture"
+commits = ["2fc4e5e2a6522da2f25bdc3fa64f3d24725e535c"]
+source = "crates/plurxd/src/web/pages/live-tv.js"
+source_anchor = "function liveTvStatsMount(){"
+test = "tests/web/playback-info-panel.browser.cjs"
+test_anchor = "Live TV: the open panel follows the picture into fullscreen and back to the page"
+
+# A picture decoded and paused at zero with no first-frame time (an autoplay
+# refusal) stayed at Starting. A decoded frame now means playback started;
+# Started in stays pending while its time is still owed.
+[[fixes]]
+id = "web.playback-info-paused-first-frame"
+commits = ["32fd81e66a98e8dd38b595d5f6c5a810e9ccd5d3"]
+source = "crates/plurxd/src/web/player/stats.js"
+source_anchor = "return p.ttffMs!=null||p.presentationAdvancedAt!=null||v.readyState>=2;"
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "a decoded first frame ends Starting even when the picture is paused at zero"
+
+# A sent description that copied a companion stream drew the source track
+# as the sent audio. Without sent audio the panel now falls back to the
+# start response's delivery for the playing track, then the loaded
+# rendition, and never to the source.
+[[fixes]]
+id = "web.playback-info-sent-audio"
+commits = ["d9e5fd08d635d8630d74227fa3c47457be72947a"]
+source = "crates/plurxd/src/web/player/stats.js"
+source_anchor = "function playbackInfoDeliveredAudio(p,sentAudio){"
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "the Overview audio line and the strip never present the source track as what is sent"
+
+[[fixes]]
 id = "android.finite-hls-clock"
 commits = ["62801cf8224ee6876aa9832629c51289d113e46d", "bf55d726086f3d51d1e1c99a9f5ea7b05d88ac16"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/MediaOrigin.kt"
@@ -21,7 +1030,7 @@ test_anchor = "test_features_google_tvs_lack_are_declared_not_required"
 id = "android.live-tv-hidden-controls-return"
 commits = ["82fe27c52a775733b2b22566247f4341dd398052", "6cb5788bc3ec5d4bf1c5d0b31a49a5f2ca2646c4"]
 source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
-source_anchor = "val pictureHoldsFocus = liveTvPictureHoldsFocus(television, fullscreen, overlayVisible, isInPip)"
+source_anchor = "val pictureHoldsFocus = liveTvPictureHoldsFocus(television, wholeScreen, overlayVisible, isInPip)"
 test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvInputPolicyTest.kt"
 test_anchor = "fun aRemotePressBringsHiddenControlsBack()"
 
@@ -741,8 +1750,8 @@ test_anchor = "func testAHeldChannelKeyIsOneTunerStart()"
 [[fixes]]
 id = "dv-refit.apple-error-metric-explanation"
 commits = ["6360b17c6eadee4ad3a8b8118804fec073762436"]
-source = "clients/apple/Sources/PlaybackInfoPanel.swift"
-source_anchor = 'case "dv_refit": return "Held-out squared code error removed'
+source = "clients/apple/Sources/PlayerPlaybackInfo.swift"
+source_anchor = 'static let refitNote = "Held-out squared code error removed'
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "func testRefitPlaybackReportKeepsFittedGainAndIdentityReasonDistinct()"
 
@@ -1754,8 +2763,8 @@ test_anchor = "picture facts keep broadcast, planned frame and browser display d
 [[fixes]]
 id = "apple.playback-info-compact-field-parity"
 commits = ["8252fe99d"]
-source = "clients/apple/Sources/PlaybackInfoPanel.swift"
-source_anchor = "static let compactFields:"
+source = "clients/apple/Sources/PlaybackInfoFields.swift"
+source_anchor = "let applePlaybackInfoFields: [ApplePlaybackInfoField] = ["
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "testPlaybackInfoRowsMatchTheSharedFieldList"
 
@@ -2183,10 +3192,12 @@ test_anchor = "capabilityDiagnosticsExplainWhyDolbyVisionWasNotClaimed"
 [[fixes]]
 id = "android.playback-ledger-note-placement"
 commits = ["9cc4d912"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
-source_anchor = "private fun splitLedgerValue(value: String, facts: Int = 3)"
-test = "clients/android/app/src/androidTest/java/tv/plurx/app/player/PlaybackInfoOverlayTest.kt"
-test_anchor = "fun lightThemeStillShowsStructuredPlaybackDetails()"
+# The playback-info redesign replaced the ledger: a row's note is now its own
+# line under the value, whatever the value's length, and the model carries it.
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
+source_anchor = "private fun PairRow(line: InfoLine.Pair, tv: Boolean, colors: ViewerColors) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DeliveredAudioTest.kt"
+test_anchor = "fun theRowsCarryTheReasonAsItsNote()"
 
 [[fixes]]
 id = "apple.stall-clock-regime-flap"
@@ -2429,10 +3440,10 @@ test_anchor = "savedSessionPaintsHomeBeforeAnUnreachableServerFinishesValidation
 [[fixes]]
 id = "apple.tv-playback-info-presentation"
 commits = ["05d276f5"]
-source = "clients/apple/Sources/PlayerView.swift"
-source_anchor = "enum TVPlaybackInfoPresentation"
+source = "clients/apple/Sources/PlaybackInfoHost.swift"
+source_anchor = "static let televisionShare: CGFloat = 0.4"
 test = "clients/apple/Tests/AppleClientTests.swift"
-test_anchor = "testTVPlaybackInfoFitsTheSafeCanvasAtCompactTenFootScale"
+test_anchor = "testTVPlaybackInfoFitsTheSafeCanvasAtTenFootScale"
 
 [[fixes]]
 id = "clients.native-reader-lossless-route-ids"
@@ -3794,15 +4805,17 @@ test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvInputPolicyT
 test_anchor = "tuning and layout changes do not force television fullscreen"
 
 [[fixes]]
-# This regression proves the reviewed presentation keeps unknown picture size
-# distinct from original metadata and retains every diagnostic field. Native
-# layout/focus evidence is compilation plus the fixture captures, not unit coverage.
+# This regression proves the page model keeps unknown picture size distinct
+# from original metadata: without the server's description the Sent column is
+# absent and no player value stands in for it, and every diagnostic field a
+# session offers stays reachable exactly once. Native layout/focus evidence is
+# compilation plus the fixture captures, not unit coverage.
 id = "clients.playback-info-picture-provenance"
 commits = ["104c8d0c", "daf9e789"]
 source = "crates/plurxd/src/web/player/stats.js"
-source_anchor = "function playbackInfoOverview("
-test = "tests/web/player-dom.test.js"
-test_anchor = "const missingPicture = info.playbackInfoOverview({"
+source_anchor = "function playbackInfoComparison("
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "without a description the Sent column is absent: a player value never stands in for it"
 
 [[fixes]]
 # Documentation-only correction: native README claims must agree with release
@@ -4270,14 +5283,15 @@ test_anchor = "testLiveEnvelopeClaimsTheRouteChannelsForAac"
 # block, but the panel's height reserve was keyed on `controlsVisible`, which
 # stays true — so on Android TV it kept subtracting the transport's last
 # measured height from a panel that had the whole frame, leaving a sliver of
-# body under the header. The source anchor is the shared predicate the reserve
-# now reads; the test pins that every non-Mini info mode reports no transport.
+# body under the header. The playback-info redesign removed the reserve: an
+# open panel replaces the transport outright. The source anchor is that shared
+# predicate's call; the test pins that any open panel reports no transport.
 id = "android.playback-info-reserves-only-a-composed-transport"
 commits = ["f68095d9"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
-source_anchor = "playbackTransportOnScreen(isInPip, controlsVisible, panel, statsMode, blockingFault != null),"
-test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackTransportReserveTest.kt"
-test_anchor = "infoPanelInAnyModeButMiniHidesTheTransport"
+source_anchor = "if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackTransportOnScreenTest.kt"
+test_anchor = "fun anOpenPanelReplacesTheTransport()"
 
 [[fixes]]
 # A remux can render its first video frame 282 ms before the requested seek
@@ -7613,10 +8627,13 @@ test_anchor = "testPreparedFailureDiagnosticExcludesResourceCredentials"
 [[fixes]]
 id = "android.measured-quality-after-switch"
 commits = ["20649359a0eafaca7e9116a0434d2f2d99db23b1"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
-source_anchor = "val method = playbackDeliverySummary("
-test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoTest.kt"
-test_anchor = "switchedFrameOverridesTheInitialSessionTarget"
+# The redesign draws the player's measured frame (decode_resolution, read from
+# the player's video size) as the Player picture reading; the session's initial
+# target stays in the comparison under a "Planned" heading until sampled.
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = 'val reading = listOfNotNull(v("decode_resolution"), v("dynamic_range")).joinToString(" · ").ifEmpty { null }'
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun aSwitchedFrameOverridesTheInitialSessionTarget()"
 
 [[fixes]]
 id = "android.relogin-negotiated-capabilities"
@@ -8460,7 +9477,7 @@ commits = ["be22abfc847809fb017b1ce3744c3cee474f6d6a"]
 source = "crates/plurxd/src/web/player/stats.js"
 source_anchor = "const stream=statsStreamFormat(p);"
 test = "tests/playback/web-policy.test.js"
-test_anchor = "attached cached output reports its frozen frame and Metal renderer"
+test_anchor = "attached cached output reports its Metal renderer; the Sent column is the server's description only"
 
 [[fixes]]
 # Both mobile counters must exceed current main; the collision fixture also
@@ -9326,7 +10343,7 @@ id = "linux-player.system-mpv-frontend-package"
 commits = []
 supplements = "linux-player.system-mpv-default"
 source = "clients/linux-player/debian/control"
-source_anchor = "Depends: ${misc:Depends}, ${python3:Depends}, mpv, python3 (>= 3.10), zenity"
+source_anchor = "Depends: ${misc:Depends}, ${python3:Depends}, mpv (>= 0.36), python3 (>= 3.10), zenity"
 test = "clients/linux-player/tests/test_packaging.py"
 test_anchor = "def test_package_ships_only_the_frontend_and_depends_on_system_mpv(self):"
 

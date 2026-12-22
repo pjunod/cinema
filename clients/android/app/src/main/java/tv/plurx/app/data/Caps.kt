@@ -5,6 +5,7 @@ package tv.plurx.app.data
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.media.AudioDeviceInfo
+import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -24,13 +25,15 @@ import tv.plurx.app.BuildConfig
 
 internal data class CapabilitySnapshot(
     val legacyQuery: Map<String, String>,
+    /** Probe evidence the server only logs; it rides every decision's query. */
+    val diagnostics: Map<String, String>,
     val document: DeviceCaps,
     val audioOutputRoute: AudioOutputRoute?,
 )
 
 /** [channels] is the largest channel count the platform reports for the device, 0 when it reports none. */
 data class AudioOutputDevice(val id: Int, val type: Int, val channels: Int = 0)
-data class AudioOutputRoute(val devices: Set<AudioOutputDevice>) {
+data class AudioOutputRoute(val devices: Set<AudioOutputDevice>, val activeMediaRoute: Boolean = true) {
     val present: Boolean get() = devices.isNotEmpty()
 }
 
@@ -61,6 +64,9 @@ object Caps {
         // Claiming it lets Live TV copy the broadcast instead of encoding it;
         // [videoCodecCaps] keeps the claim to hardware components.
         "video/mpeg2" to "mpeg2video",
+        // MPEG-4 Part 2. Claimed from a hardware component only, and only for
+        // the packagings Media3 reads it from ([PACKAGED_VIDEO]).
+        "video/mp4v-es" to "mpeg4",
     )
     private val VIDEO_PROBE_SIZES = listOf(
         3840 to 2160,
@@ -97,12 +103,12 @@ object Caps {
         if (videoLimits.none { it.codec == "h264" }) {
             videoLimits += VideoDecoderLimit("h264", 1080)
         }
-        val video = videoCodecCaps(videoLimits)
+        val video = videoCodecCaps(claimableDecoderLimits(videoLimits, Session.capabilityFeatures))
 
         val encodings = sinkEncodings(context)
-        val audio = audioCodecClaims(decoderMimes, encodings)
         val sinkFacts = liveSinkFacts(context)
-        val audioSinks = audioSinkClaims(decoderMimes, encodings, sinkFacts.aacChannels)
+        val audioSinks = audioSinkClaims(decoderMimes, encodings, sinkFacts.aacChannels, dtsPaths(context))
+        val audio = audioCodecClaims(audioSinks)
 
         val hdrTypes = displayHdrTypes(context)
         // Ask the same Media3 decoder selector that ExoPlayer uses. The raw
@@ -110,7 +116,7 @@ object Caps {
         // Media3 applies at playback time, which made capable Google TV boxes
         // under-report Dolby Vision and receive an SDR transcode instead.
         val dolbyVisionDecoderProbe = decoderDolbyVisionProbe()
-        val rawDolbyVisionProfiles = dolbyVisionDecoderProbe.profiles
+        val rawDolbyVisionProfiles = dolbyVisionDecoderProbe.flatMap { it.levels.keys }.distinct()
         val dolbyVisionProfiles = dolbyVisionProfiles(rawDolbyVisionProfiles)
         val dolbyVision = dolbyVisionCaps(
             profiles = dolbyVisionProfiles,
@@ -119,11 +125,15 @@ object Caps {
         val diagnostics = capabilityDiagnostics(
             version = "${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})",
             hdrTypes = hdrTypes,
-            decoderNames = dolbyVisionDecoderProbe.names,
-            rawProfiles = rawDolbyVisionProfiles,
+            decoders = dolbyVisionDecoderProbe,
             claimedProfiles = dolbyVisionProfiles,
         )
 
+        val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            socName(Build.SOC_MANUFACTURER, Build.SOC_MODEL)
+        } else {
+            ""
+        }
         val result = video.queryParams() + mapOf(
             "client" to "android",
             "device" to Build.MODEL,
@@ -135,14 +145,16 @@ object Caps {
         ) + legacyPresentationClaims(video, hdrTypes) + dolbyVision + diagnostics
         Log.i(
             LOG_TAG,
-            "model=${Build.MODEL} hdrTypes=${hdrTypes.sorted()} " +
+            "model=${Build.MODEL} soc=$soc hdrTypes=${hdrTypes.sorted()} " +
                 "audioSinks=${audioSinks.joinToString { "${it.codec}:${it.max_channels}${if (it.passthrough) "p" else ""}" }} " +
-                "dvDecoders=${dolbyVisionDecoderProbe.names} " +
+                "dvDecoders=${dolbyVisionDecoderProbe.map { it.name }} " +
+                "dvLevels=${diagnostics["dvlevels"]} " +
                 "rawDvProfiles=${rawDolbyVisionProfiles.sorted()} " +
                 "claimedDvProfiles=$dolbyVisionProfiles caps=$result",
         )
         return CapabilitySnapshot(
             legacyQuery = result,
+            diagnostics = diagnostics,
             audioOutputRoute = audioOutputRoute(context),
             document = capsDocument(
                 video = video,
@@ -155,6 +167,7 @@ object Caps {
                     kind = "android",
                     build = BuildConfig.VERSION_CODE.toString().take(48),
                     ua = Build.MODEL.take(160),
+                    soc = soc,
                 ),
                 audioSinks = audioSinks,
                 hlsHevcSampleEntries = hlsHevcSampleEntries(context, video),
@@ -181,8 +194,46 @@ object Caps {
             } catch (_: Exception) {
                 emptyArray()
             }
-            audioSinkClaims(decoderMimes(codecs), sinkEncodings(context), liveSinkFacts(context).aacChannels)
+            audioSinkClaims(decoderMimes(codecs), sinkEncodings(context), liveSinkFacts(context).aacChannels, dtsPaths(context))
         }
+
+    // Require the active HDMI device and the actual player to agree on this
+    // input. A Media3 fallback from DTS-HD to the core is not an MA path.
+    private fun dtsPaths(context: Context): List<AudioPath> {
+        if (Build.VERSION.SDK_INT < 33) return emptyList()
+        return try {
+            val device = activeOutputDevices(context).singleOrNull() ?: return emptyList()
+            if (device.type !in HDMI_OUTPUT_TYPES) return emptyList()
+            val attributes = AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build()
+            val player = AudioCapabilities.getCapabilities(context, attributes, device, emptyList())
+            buildList {
+                for (profile in device.audioProfiles) {
+                    val ma = Build.VERSION.SDK_INT >= 34 && profile.format == AudioFormat.ENCODING_DTS_HD_MA
+                    if (!ma && profile.format != AudioFormat.ENCODING_DTS) continue
+                    val encoding = if (ma) AudioSinkEncoding.DTS_HD else AudioSinkEncoding.DTS
+                    for (mask in profile.channelMasks) {
+                        val layout = when (mask) {
+                            AudioFormat.CHANNEL_OUT_5POINT1 -> "5.1"
+                            AudioFormat.CHANNEL_OUT_7POINT1_SURROUND -> if (ma) "7.1" else continue
+                            else -> continue
+                        }
+                        for (rate in profile.sampleRates) {
+                            if (rate !in listOf(32000, 44100, 48000, 88200, 96000, 176400, 192000)) continue
+                            val format = Format.Builder()
+                                .setSampleMimeType(if (ma) MimeTypes.AUDIO_DTS_HD else MimeTypes.AUDIO_DTS)
+                                .setChannelCount(Integer.bitCount(mask)).setSampleRate(rate).build()
+                            val selected = player.getEncodingAndChannelConfigForPassthrough(format, attributes)
+                            if (selected?.first != encoding || selected.second != mask) continue
+                            add(AudioPath("passthrough", if (ma) "dts_hd_ma" else "dts_core", layout, rate, false))
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
 
     private fun decoderMimes(codecs: Array<MediaCodecInfo>): Set<String> = buildSet {
         codecs.forEach { info ->
@@ -203,7 +254,10 @@ object Caps {
         } else {
             manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
         }
-        AudioOutputRoute(devices.mapTo(mutableSetOf()) { AudioOutputDevice(it.id, it.type, it.channelCounts.maxOrNull() ?: 0) })
+        AudioOutputRoute(
+            devices.mapTo(mutableSetOf()) { AudioOutputDevice(it.id, it.type, it.channelCounts.maxOrNull() ?: 0) },
+            activeMediaRoute = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+        )
     } catch (_: Exception) {
         // A failed route query is unknown, not proof that the output vanished.
         null
@@ -536,12 +590,6 @@ object Caps {
         )
     }
 
-    private data class DolbyVisionDecoderProbe(
-        val names: List<String>,
-        val profiles: List<Int>,
-    )
-
-    /** Non-secure, non-tunneled Dolby Vision decoders Media3 can actually select. */
     // The app uses Media3 HlsMediaSource with its fragmented-MP4 extractor.
     // Ask that same decoder selector about every advertised HEVC rectangle and
     // profile; a platform registry entry alone cannot admit this transport.
@@ -575,20 +623,32 @@ object Caps {
         emptyList()
     }
 
-    private fun decoderDolbyVisionProbe(): DolbyVisionDecoderProbe = try {
-        val decoders = MediaCodecUtil.getDecoderInfos(
-            DOLBY_VISION_MIME,
-            /* secure = */ false,
-            /* tunneling = */ false,
-        )
-        DolbyVisionDecoderProbe(
-            names = decoders.map { it.name }.distinct(),
-            profiles = decoders.flatMap { decoder ->
-                decoder.profileLevels.map { it.profile }
-            }.distinct(),
+    /**
+     * Non-secure Dolby Vision decoders Media3 can select without tunnelling,
+     * each with its own profiles, levels and tunnelling support.
+     *
+     * The untunnelled list is the one a claim may rest on. Media3 tunnels a
+     * format only when a tunnelling decoder also admits it, and otherwise
+     * plays it on one of these, so a profile listed here plays either way.
+     * `tunneling` on a row is that decoder's own feature flag, reported so a
+     * device whose Dolby Vision decoder cannot tunnel is visible as such.
+     */
+    private fun decoderDolbyVisionProbe(): List<DolbyVisionDecoderFacts> = try {
+        dolbyVisionDecoderFacts(
+            MediaCodecUtil.getDecoderInfos(
+                DOLBY_VISION_MIME,
+                /* secure = */ false,
+                /* tunneling = */ false,
+            ).map { decoder ->
+                DolbyVisionDecoderRow(
+                    name = decoder.name,
+                    profileLevels = decoder.profileLevels.map { it.profile to it.level },
+                    tunneling = decoder.tunneling,
+                )
+            },
         )
     } catch (_: Exception) {
-        DolbyVisionDecoderProbe(emptyList(), emptyList())
+        emptyList()
     }
 
     /**

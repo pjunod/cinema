@@ -14,6 +14,11 @@ pub(super) struct Session {
     /// Cached sessions carry no producer entitlement here.
     #[cfg(target_os = "linux")]
     pub(super) playback_lane: std::sync::Mutex<Option<crate::admission::ProtectedPlaybackLane>>,
+    /// The last HDR10+ outcome this session's writer reported,
+    /// `(carrying, generated)`: kept so the sent-stream description does not
+    /// lose its answer when the writer finishes or restarts on a seek
+    /// ([`crate::hdr10plus_rolling::outcome`] says nothing then).
+    pub(super) hdr10plus_outcome: std::sync::Mutex<Option<(bool, bool)>>,
     pub(super) fallback_analysis_interest: std::sync::Mutex<
         Option<plurx_core::store::background_jobs_resources::PlaybackAnalysisSuspension>,
     >,
@@ -3376,6 +3381,207 @@ pub(super) async fn session_info(
     owned.status
 }
 
+/// What this rolling session sends ([`plurx_core::playback::sent_stream`]),
+/// read off the plan the session recorded when it was built, never off the
+/// request or the library row. Every value is the plan.
+///
+/// The recorded plan is the delivery `kind` (copy flags already the served
+/// ones), the frozen master inputs (`frozen_presentation`: the output
+/// geometry a transcode's master advertises and its CODECS), the delivered
+/// `grade` the start response reports, and the audio decision
+/// (`audio_delivery`, `source_audio_index`). `None` before that plan exists.
+///
+/// Left out: a transcode's video bitrate and profile (the session does not
+/// record them), its frame rate (the frozen rate is the source's, and a
+/// normalizing contract may change the output's), and its container (a
+/// retry may change the muxer).
+///
+/// Audio follows the same rules for every way a session is built. A cached
+/// or retained transcode freezes `FrozenHlsCodecFacts::encoded(plan)`, so it
+/// reports `encode` `aac` when that plan runs the legacy AAC arguments; a
+/// retained copy reports from its `aac` flag. Either carries no
+/// `source_index` when it resolved no soundtrack of its own.
+pub(super) fn rolling_sent_stream(
+    id: &str,
+    s: &Session,
+) -> Option<plurx_core::playback::sent_stream::SentStream> {
+    use plurx_core::playback::sent_stream::{
+        Packaging, Reading, SentContainer, SentSessionKind, SentStream, SentVideo, TrackAction,
+    };
+    let frozen = s.frozen_presentation.as_ref()?;
+    let file = &frozen.file;
+    let mut sent = SentStream::new(SentSessionKind::Hls, id, Packaging::Hls);
+    match s.kind {
+        SessionKind::Copy {
+            preserve_dolby_vision,
+            convert_dolby_vision,
+            ..
+        } => {
+            // Both copy writers (the GOP-aware segmenter and FFmpeg's HLS
+            // muxer) write an fMP4 init plus fragments.
+            sent.container = Some(Reading::planned(SentContainer::Fmp4));
+            // The copy's bitstream filter decides its signalling, by the
+            // rule the start response's badge uses
+            // (`session_delivered_dynamic_range`).
+            sent.video = file
+                .video_codec
+                .as_deref()
+                .filter(|codec| !codec.is_empty())
+                .map(|_| {
+                    SentVideo::planned_copy(
+                        plurx_core::playback::delivered_dynamic_range(
+                            file,
+                            plurx_core::playback::PlaybackMethod::Remux,
+                            preserve_dolby_vision,
+                            OutputGrade::Sdr,
+                        ),
+                        plurx_core::playback::delivered_dolby_vision_profile(
+                            file,
+                            plurx_core::playback::PlaybackMethod::Remux,
+                            preserve_dolby_vision,
+                            convert_dolby_vision,
+                        ),
+                        rolling_sent_hdr10plus(
+                            id,
+                            s,
+                            file,
+                            None,
+                            plurx_core::playback::delivered_dynamic_range(
+                                file,
+                                plurx_core::playback::PlaybackMethod::Remux,
+                                preserve_dolby_vision,
+                                OutputGrade::Sdr,
+                            ) == "dolby_vision",
+                        ),
+                    )
+                });
+        }
+        SessionKind::Transcode { .. } => {
+            // The master's CODECS name the planned sample-entry family; the
+            // grade fixes it for the session (`transcoded_hls_codecs_for_plan`).
+            let codec = frozen
+                .context
+                .codecs
+                .split(',')
+                .next()
+                .map(str::trim)
+                .and_then(|entry| match entry.get(..4) {
+                    Some("avc1" | "avc3") => Some("h264"),
+                    Some("hvc1" | "hev1" | "dvh1" | "dvhe") => Some("hevc"),
+                    // `transcode::VideoCodec` encodes only H.264 and HEVC.
+                    _ => None,
+                });
+            let size = |value: Option<i64>| {
+                value
+                    .and_then(|value| u32::try_from(value).ok())
+                    .filter(|value| *value > 0)
+                    .map(Reading::planned)
+            };
+            sent.video = Some(SentVideo {
+                codec: codec.map(|codec| Reading::planned(codec.to_owned())),
+                // `frozen.file` carries the planned output geometry for a
+                // transcode (`FrozenHlsPresentation::from_contract_and_rolling`).
+                width: size(file.width),
+                height: size(file.height),
+                // No rolling encode rung authors Dolby Vision.
+                dynamic_range: Some(Reading::planned(
+                    s.grade.delivered_dynamic_range().to_owned(),
+                )),
+                hdr10plus: rolling_sent_hdr10plus(id, s, file, Some(s.grade), false)
+                    .map(Reading::planned),
+                ..SentVideo::action(Reading::planned(TrackAction::Encode))
+            });
+        }
+    }
+    sent.audio = rolling_sent_audio(s, frozen);
+    Some(sent)
+}
+
+/// What a rolling session's sent picture does with HDR10+: `grade` is the
+/// re-encode's, `None` for a copy. A copy keeps the title's own metadata; a
+/// generating copy or a re-encode answers once its writer reports the first
+/// fragment ([`crate::hdr10plus_rolling::outcome`]), and nothing before.
+/// The last report is latched on the session, so the answer holds once the
+/// writer has finished or while a restarted one is pending. A copy that keeps
+/// Dolby Vision answers nothing (`delivers_dolby_vision`).
+fn rolling_sent_hdr10plus(
+    id: &str,
+    s: &Session,
+    file: &plurx_core::domain::MediaFile,
+    grade: Option<OutputGrade>,
+    delivers_dolby_vision: bool,
+) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered> {
+    use plurx_core::playback::hdr10plus_rows::{delivered_hdr10plus, Hdr10PlusDelivery as D};
+    let outcome = {
+        let mut latched = s
+            .hdr10plus_outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(now) = crate::hdr10plus_rolling::outcome(id) {
+            *latched = Some(now);
+        }
+        *latched
+    };
+    let delivery = match (grade, outcome) {
+        (None, Some((true, true))) => D::CopiedGenerated,
+        (None, _) => D::Copied,
+        (Some(OutputGrade::Sdr), _) => D::ToneMappedSdr,
+        (Some(_), Some((true, true))) => D::ReEncodedGenerated,
+        (Some(_), Some((true, false))) => D::ReEncodedCarried,
+        (Some(_), Some((false, _))) => D::ReEncodedNotCarried,
+        (Some(_), None) => return None,
+    };
+    delivered_hdr10plus(
+        plurx_core::playback::delivery_counts_hdr10plus(file, delivers_dolby_vision),
+        delivery,
+    )
+}
+
+fn rolling_sent_audio(
+    s: &Session,
+    frozen: &FrozenHlsPresentation,
+) -> Option<plurx_core::playback::sent_stream::SentAudio> {
+    use plurx_core::playback::sent_stream::{Reading, SentAudio, TrackAction};
+    let file = &frozen.file;
+    if file.audio_streams.is_empty() {
+        return None;
+    }
+    let language_of = |index: i64| {
+        file.audio_streams
+            .iter()
+            .find(|stream| stream.index == index)
+            .and_then(|stream| stream.language.clone())
+    };
+    if let Some(delivery) = s.audio_delivery.as_ref() {
+        return SentAudio::planned_from_delivery(delivery, s.source_audio_index, language_of);
+    }
+    let encode_aac = || SentAudio {
+        codec: Some(Reading::planned("aac".to_owned())),
+        ..SentAudio::action(Reading::planned(TrackAction::Encode))
+    };
+    let mut audio = match s.kind {
+        // `aac` re-encodes the audio the client cannot take.
+        SessionKind::Copy { aac: true, .. } => encode_aac(),
+        SessionKind::Copy { aac: false, .. } => {
+            SentAudio::action(Reading::planned(TrackAction::Copy))
+        }
+        // Without a typed delivery a transcode's audio is recorded only when
+        // its frozen codec facts name the legacy AAC encode.
+        SessionKind::Transcode { .. }
+            if frozen
+                .context
+                .codec_facts
+                .as_ref()
+                .is_some_and(FrozenHlsCodecFacts::legacy_aac_encode) =>
+        {
+            encode_aac()
+        }
+        SessionKind::Transcode { .. } => return None,
+    };
+    audio.set_track(s.source_audio_index, language_of);
+    Some(audio)
+}
+
 /// The status and its original role reservation move together. The slot is
 /// last so all owned strings are destroyed before its quota is returned.
 pub(super) struct OwnedSessionInfo {
@@ -3762,6 +3968,7 @@ pub(super) async fn session_info_owned(
         suspended,
         suspend_count: s.suspend_count.load(Relaxed),
         placement: s.placement(placed_by),
+        sent_stream: None,
     };
     #[cfg(target_os = "linux")]
     if let Some(allocation) = allocation.as_ref() {
@@ -3881,6 +4088,7 @@ pub(super) fn vod_delivery_session_info(info: crate::vodserve::VodDeliveryInfo) 
             placed_by_node_id: info.placed_by_node_id,
             taken_over_from: None,
         },
+        sent_stream: None,
     }
 }
 

@@ -2385,7 +2385,9 @@ def authenticated_history_baseline(environment: dict[str, str], root: Path) -> s
                 raise QualificationError("ambiguous history context")
             binding = resolve_effort_history_binding(environment, root)
         else:
-            binding = resolve_manual_binding(environment, root)
+            # Preflight may start after main moved past the dispatched base; an
+            # effort promotion keeps that base while main contains it.
+            binding = resolve_manual_binding(environment, root, main_may_move=True)
     except QualificationError as exc:
         raise HistoryError("authenticated promotion history binding refused") from exc
     return str(binding["base_sha"])

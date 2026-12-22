@@ -584,6 +584,7 @@ fn layout(
             language: None,
             default: true,
             channels: Some(audio_facts.channels),
+            joc_complexity: None,
             codec: audio_facts.codec.to_owned(),
             budget: None,
         }],

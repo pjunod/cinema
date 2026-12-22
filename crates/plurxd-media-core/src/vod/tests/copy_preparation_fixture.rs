@@ -29,6 +29,7 @@ pub fn media_file_at(path: PathBuf, duration_ms: i64) -> MediaFile {
         .map(|t| t.as_secs() as i64)
         .unwrap_or(1);
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -50,6 +51,7 @@ pub fn media_file_at(path: PathBuf, duration_ms: i64) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000_000),
         audio_streams: vec![],
         subtitle_streams: vec![],

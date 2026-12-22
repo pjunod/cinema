@@ -1,11 +1,14 @@
 //! Progressive foreign-speech translation over durable source and core fences.
 pub mod config;
+pub mod cue_lease;
 pub mod manager;
 pub mod profile;
+mod promotion;
 mod read_attestation;
 pub(crate) use read_attestation::ReadPreparationSlot;
 pub mod runtime;
 pub mod sweep;
+pub mod ttfc;
 
 use crate::{api_error::ApiError, subtitle_models::artifacts};
 use plurx_core::{
@@ -13,7 +16,7 @@ use plurx_core::{
     error::StoreError,
     store::{
         background_jobs::JobKind,
-        subtitle_translation::TranslationProfile,
+        subtitle_translation::{SourceProofKind, TranslationProfile},
         subtitle_translation_read::{TranslationQuery, TranslationRead},
     },
 };
@@ -23,11 +26,27 @@ use serde_json::{json, Value};
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::{Notify, RwLock};
 
+struct Adopted {
+    revision: plurx_core::store::subtitle_translation::SourceRevision,
+    identity: plurx_core::fs_secure::FileIdentity,
+    key: String,
+}
+
 pub struct Runtime {
     sources: RwLock<VecDeque<Arc<runtime::VerifiedSource>>>,
     paused: std::sync::Mutex<VecDeque<runtime::PausedVerification>>,
+    promotions: std::sync::Mutex<promotion::Promotions>,
+    /// Promoted provisional assets an earlier boot attested that this boot
+    /// joined with its own complete digest: the held revision and identity,
+    /// and the asset's revision key. Kept per file, so a re-held source of
+    /// the same object still vouches for them.
+    adopted: std::sync::Mutex<VecDeque<Adopted>>,
     reads: Arc<read_attestation::ReadAttestations>,
     pub wake: Notify,
+    /// Time to first cue of this boot's viewer work, audio and text.
+    pub ttfc: ttfc::Ttfc,
+    /// Cue read leases this node holds, reused across a viewer's polls.
+    pub cue_leases: cue_lease::CueLeases,
     operation_cursor: RwLock<Option<String>>,
     candidate_cursor: RwLock<Option<plurx_core::store::background_jobs::CandidateCursor>>,
     turn: std::sync::atomic::AtomicUsize,
@@ -42,12 +61,16 @@ impl Runtime {
         Self {
             sources: RwLock::new(VecDeque::new()),
             paused: std::sync::Mutex::new(VecDeque::new()),
+            promotions: std::sync::Mutex::new(promotion::Promotions::default()),
+            adopted: std::sync::Mutex::new(VecDeque::new()),
             reads: read_attestation::ReadAttestations::new(),
             operation_cursor: RwLock::new(None),
             candidate_cursor: RwLock::new(None),
             turn: std::sync::atomic::AtomicUsize::new(0),
             maintenance_at: std::sync::atomic::AtomicI64::new(0),
             wake: Notify::new(),
+            ttfc: ttfc::Ttfc::default(),
+            cue_leases: cue_lease::CueLeases::default(),
         }
     }
     fn paused(&self) -> std::sync::MutexGuard<'_, VecDeque<runtime::PausedVerification>> {
@@ -90,6 +113,53 @@ impl Runtime {
         let entry = entries.remove(index)?;
         (entry.revision() == revision).then_some(entry)
     }
+    fn adopted(&self) -> std::sync::MutexGuard<'_, VecDeque<Adopted>> {
+        self.adopted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// Record that `source` joined the promoted provisional asset keyed by
+    /// `key`: the store accepted its complete digest as that asset's
+    /// promoted digest.
+    pub(crate) fn adopt(&self, source: &runtime::VerifiedSource, key: &str) {
+        let mut adopted = self.adopted();
+        adopted.retain(|known| known.key != key);
+        adopted.push_back(Adopted {
+            revision: source.revision().clone(),
+            identity: source.identity(),
+            key: key.to_owned(),
+        });
+        while adopted.len() > 64 {
+            adopted.pop_front();
+        }
+    }
+    /// Whether the held `source` proves an asset keyed by `key` under
+    /// `proof`: on its own, or as the same held object that joined that
+    /// promoted provisional asset.
+    pub(crate) fn vouches(
+        &self,
+        source: &runtime::VerifiedSource,
+        proof: SourceProofKind,
+        key: &str,
+    ) -> bool {
+        source.vouches(proof, key)
+            || (proof == SourceProofKind::Local
+                && self.adopted().iter().any(|known| {
+                    known.key == key
+                        && known.revision == *source.revision()
+                        && known.identity == source.identity()
+                }))
+    }
+    /// How many read attestations this process has started or cached.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn read_attestation_count(&self) -> usize {
+        self.reads.entry_count()
+    }
+    #[cfg(test)]
+    pub(crate) async fn forget_sources(&self) {
+        self.sources.write().await.clear();
+    }
     pub(crate) async fn remember(&self, source: Arc<runtime::VerifiedSource>) {
         let mut entries = self.sources.write().await;
         entries.retain(|v| v.revision().file_id != source.revision().file_id);
@@ -127,7 +197,9 @@ impl Runtime {
             .then_some(candidate)
     }
 }
-struct WorkerBoot<'a> {
+/// The node and boot that attest a held source and own its bindings.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerBoot<'a> {
     node_id: &'a str,
     boot_id: &'a str,
 }
@@ -185,8 +257,11 @@ pub struct LocalWorker<'a> {
     pub store: &'a Arc<dyn plurx_core::store::Store>,
     pub node_id: &'a str,
     pub server_name: &'a str,
-    pub models: &'a crate::subtitle_models::Runtime,
+    pub models: &'a Arc<crate::subtitle_models::Runtime>,
     pub transcode: &'a dyn crate::fragment_admission::SubtitleCapacity,
+    /// Read-attestation admission, which background source promotion hashes
+    /// under alongside foreground read attestations.
+    pub reads: Arc<dyn crate::fragment_admission::ReadCapacity>,
     pub shutdown: &'a tokio_util::sync::CancellationToken,
     pub authority: Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
     pub cache_root: &'a std::path::Path,
@@ -212,6 +287,10 @@ impl<'a> LocalWorker<'a> {
         runtime::Execution {
             store: self.store.as_ref(),
             translation: &self.models.translation,
+            boot: WorkerBoot {
+                node_id: self.node_id,
+                boot_id: &self.models.boot_id,
+            },
             worker: self.transcode,
             #[cfg(unix)]
             model_root: &self.models.root,
@@ -327,6 +406,7 @@ fn probe_duration_ms(stream: &Value) -> Option<i64> {
 pub struct SourceClock {
     pub(crate) origin_samples: i64,
     pub(crate) audio_start_samples: i64,
+    pub(crate) input_tolerance_samples: i64,
     pub duration_ms: i64,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) source_index: Option<i64>,
@@ -414,6 +494,27 @@ fn stream_start_samples(stream: &Value) -> Result<i64, &'static str> {
     }
     probe_samples(&stream["start_time"])
 }
+// A timestamp may differ from the underlying sample clock by one container
+// tick. Comparing it to the first timestamp spends that uncertainty at both
+// ends, plus one sample for FFmpeg's conversion to the 16 kHz timebase.
+fn input_clock_tolerance(stream: &Value) -> i64 {
+    let Some((Ok(numerator), Ok(denominator))) = stream["time_base"]
+        .as_str()
+        .and_then(|base| base.split_once('/'))
+        .map(|(n, d)| (n.parse::<u32>(), d.parse::<u32>()))
+    else {
+        return 1;
+    };
+    let numerator = u64::from(numerator);
+    let denominator = u64::from(denominator);
+    // Use the strict sample-clock check for missing, finer, or unqualified
+    // coarse timebases. Only measured granularities up to 1 ms are supported.
+    if numerator * 16_000 <= denominator || numerator * 1_000 > denominator {
+        return 1;
+    }
+    (numerator * 32_000).div_ceil(denominator) as i64 + 1
+}
+
 pub(crate) fn source_clock(
     value: &Value,
     ordinal: i64,
@@ -445,6 +546,7 @@ pub(crate) fn source_clock(
     Ok(SourceClock {
         origin_samples,
         audio_start_samples,
+        input_tolerance_samples: input_clock_tolerance(audio),
         duration_ms,
         #[cfg(any(test, feature = "test-support"))]
         source_index: audio["index"].as_i64().filter(|n| *n >= 0),
@@ -547,9 +649,26 @@ pub struct ReadServices<'a> {
     pub runtime: &'a Runtime,
     pub transcode: Arc<dyn crate::fragment_admission::ReadCapacity>,
     pub node_id: &'a str,
+    /// This process's boot: only the attesting node and boot vouch for an
+    /// unpromoted provisional asset.
+    pub boot_id: &'a str,
     pub shutdown: &'a tokio_util::sync::CancellationToken,
 }
 
+impl ReadServices<'_> {
+    fn boot(&self) -> WorkerBoot<'_> {
+        WorkerBoot {
+            node_id: self.node_id,
+            boot_id: self.boot_id,
+        }
+    }
+}
+
+fn hex_digest(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
 pub async fn authorize_asset_source(
     services: &ReadServices<'_>,
     asset_id: &str,
@@ -592,20 +711,105 @@ pub async fn authorize_asset_source(
     }
     // Same authenticated local-catalog scope as /files/{id}/direct. Source
     // references and remote-library credentials never enter this local route.
-    if let Some(source) = services.runtime.cached(&file).await {
-        if asset["content_revision"].as_str() == Some(source.sha256()) {
+    let key =
+        hex_digest(&asset["content_revision"]).ok_or(ApiError::NotFound("translation asset"))?;
+    let proof = serde_json::from_value::<SourceProofKind>(asset["source_proof_kind"].clone())
+        .map_err(|_| ApiError::NotFound("translation asset"))?;
+    // The complete digest: the key of a full-digest asset, or the promoted
+    // digest of a provisional one (absent until promotion).
+    let content = match proof {
+        SourceProofKind::Sha256 => Some(key),
+        SourceProofKind::Local => hex_digest(&asset["content_sha256"]),
+    };
+    let translation = services.runtime;
+    if let Some(source) = translation.cached(&file).await {
+        if translation.vouches(&source, proof, key)
+            || content.is_some_and(|content| source.content_sha256() == Some(content))
+        {
             return Ok(());
         }
     }
-    let content = asset["content_revision"]
-        .as_str()
-        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .ok_or(ApiError::NotFound("translation asset"))?;
+    // An unpromoted provisional asset holds only for the node and boot that
+    // attested it. Nothing else can vouch for it, and a read attestation has
+    // no digest to compare, so it never starts one.
+    let Some(content) = content else {
+        if attested_here(services, asset_id, &file, key).await? {
+            return Ok(());
+        }
+        return Err(ApiError::typed(
+            axum::http::StatusCode::CONFLICT,
+            "source_unverified",
+            "The source is not verified on this server",
+        ));
+    };
     services
         .runtime
         .reads
         .authorize(services, &file, content)
         .await
+}
+
+/// Whether this node and boot bound the unpromoted provisional asset keyed
+/// by `key` and still hold that object: the held source fell out of the
+/// cache, so hold the catalogued source again and compare its local key. It
+/// reads no content. Another object at the path retires the asset.
+async fn attested_here(
+    services: &ReadServices<'_>,
+    asset_id: &str,
+    file: &MediaFile,
+    key: &str,
+) -> Result<bool, ApiError> {
+    let boot = services.boot_id;
+    let bound_here = services
+        .store
+        .read_subtitle_translation(TranslationRead {
+            user_id: 0,
+            now_ms: crate::clock::clock_ms(),
+            query: TranslationQuery::SourceBinding {
+                asset_id: asset_id.into(),
+                node_id: services.node_id.to_owned(),
+            },
+        })
+        .await?
+        .iter()
+        .any(|binding| {
+            binding["boot_id"] == boot
+                && binding["source_sha256"] == key
+                && binding["source_proof_kind"] == "local"
+        });
+    if !bound_here {
+        return Ok(false);
+    }
+    let revision = plurx_core::store::subtitle_translation::SourceRevision {
+        file_id: file.id,
+        source_size: file.size,
+        source_mtime: file.mtime,
+    };
+    let held = match runtime::hold_local_source(
+        services.store.as_ref(),
+        services.boot(),
+        file,
+        &revision,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    {
+        Ok(held) => held,
+        Err(_) => return Ok(false),
+    };
+    if held.local_key() != key {
+        // The path now names another object than the one this boot attested:
+        // retire the asset the way a retried preparation does, so later
+        // reads find it gone instead of re-holding the source each time.
+        manager::discard_provisional(services.store.as_ref(), services.boot(), asset_id).await?;
+        return Err(ApiError::typed(
+            axum::http::StatusCode::GONE,
+            "source_changed",
+            "The source changed",
+        ));
+    }
+    services.runtime.remember(Arc::new(held)).await;
+    Ok(true)
 }
 
 #[cfg(feature = "test-support")]

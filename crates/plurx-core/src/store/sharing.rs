@@ -139,7 +139,22 @@ pub(crate) fn ordered(sql: &str, values: Vec<Value>) -> Result<Statement, StoreE
 pub(crate) trait Backend: Send + Sync {
     /// Actual selected backend, independent of compiled optional features.
     fn sharing_is_replicated(&self) -> bool;
+    fn local_source_authority(
+        &self,
+    ) -> Option<&crate::sharing_source_sessions::LocalSourceAuthority> {
+        None
+    }
     async fn sharing_read(&self, sql: &str, values: Vec<Value>) -> Result<Vec<String>, StoreError>;
+    /// A read of this node's applied replica, never a leader round trip: for
+    /// an advisory fact a caller may answer without (a capability hint).
+    /// A single-node backend has no replica to lag, so it reads as usual.
+    async fn sharing_read_local(
+        &self,
+        sql: &str,
+        values: Vec<Value>,
+    ) -> Result<Vec<String>, StoreError> {
+        self.sharing_read(sql, values).await
+    }
     async fn sharing_txn(&self, statements: Vec<Statement>) -> Result<Vec<usize>, StoreError>;
     /// Optional candidate table. SQLite reads its shape and rows in one
     /// snapshot; Hiqlite currently requires coordinated schema/rewrap quiescence.
@@ -1270,9 +1285,18 @@ fn export_summary(row: &str) -> Result<ExportSummary, StoreError> {
 
 /// A restored image can contain an older revocation state. Retain ciphertext
 /// and private history, but fence all traffic and require explicit re-pairing.
-#[cfg(feature = "hiqlite-store")]
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn fence_restored_sharing(connection: &rusqlite::Connection) -> Result<(), StoreError> {
-    let exists: i64 = connection.query_row(
+    let tx = connection.unchecked_transaction()?;
+    fence_restored_sharing_within(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The same fence inside a caller's open transaction, so a restore can commit
+/// it atomically with the image's new storage generation.
+pub(crate) fn fence_restored_sharing_within(tx: &rusqlite::Connection) -> Result<(), StoreError> {
+    let exists: i64 = tx.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sharing_identity'",
         [],
         |r| r.get(0),
@@ -1280,8 +1304,7 @@ pub(crate) fn fence_restored_sharing(connection: &rusqlite::Connection) -> Resul
     if exists == 0 {
         return Ok(());
     }
-    let tx = connection.unchecked_transaction()?;
-    super::sharing_purpose_keys::archive_for_restore(&tx)?;
+    super::sharing_purpose_keys::archive_for_restore(tx)?;
     tx.execute("INSERT INTO settings(key,value,updated_at) VALUES('sharing_enabled','false',unixepoch()) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[])?;
     tx.execute("UPDATE sharing_exports SET state='revoked',scope_generation=scope_generation+1,mutation_generation=mutation_generation+1 WHERE state!='revoked'",[])?;
     tx.execute(
@@ -1294,7 +1317,6 @@ pub(crate) fn fence_restored_sharing(connection: &rusqlite::Connection) -> Resul
     // cannot mint actual closure or adopt an old accepted driver. Its full
     // owner identity remains fenced, while disable/re-pair prevents new use.
     tx.execute("DELETE FROM sharing_identity", [])?;
-    tx.commit()?;
     Ok(())
 }
 

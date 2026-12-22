@@ -10,6 +10,11 @@
 //! The key is an application graft (`plurx_` root key), so an ordinary probe
 //! republish replaces the document without it, and the size/mtime fence on
 //! the graft refuses a write for a source that changed under the pass.
+//!
+//! The same pass also builds the title's Level 5 active-area outcome
+//! (`super::dv_active_area`). That is stored in its own replicated table,
+//! written in the same fenced publication as this graft, and never in the
+//! probe document.
 
 use std::collections::BTreeSet;
 
@@ -21,9 +26,12 @@ pub const SCHEMA: u32 = 1;
 /// no `parser` field) refused any RPU carrying an extension level it had no
 /// type for — a CM4+ level such as L15 or L18, or an extended L11 — so such
 /// RPUs counted as `unparsed` and added no level. Revision 2 keeps them
-/// (`vendor/dolby_vision/PLURX-PATCH.md`, patch 6). A revision-1 record that
-/// a refusal could have changed is read again: see [`needs_read_sql`].
-pub const PARSER: u32 = 2;
+/// (`vendor/dolby_vision/PLURX-PATCH.md`, patch 6). Revision 3 reads the same
+/// levels and also records the title's Level 5 active-area outcome
+/// (`super::dv_active_area`, the `dv_active_area` table) in the same
+/// publication, so every record from an earlier revision is read again: see
+/// [`needs_read_sql`].
+pub const PARSER: u32 = 3;
 
 fn legacy_parser() -> u32 {
     1
@@ -159,19 +167,6 @@ impl DvLevelsRecord {
     }
 }
 
-/// An SQLite predicate over the probe-document expression `$probe` (a string
-/// literal): the levels pass should read this source. True when there is no
-/// record, and when a record from an earlier [`PARSER`] could change on a
-/// re-read — one whose parser refused at least one RPU (`unparsed > 0`) or
-/// that found nothing it could parse (`unreadable`). A record whose every RPU
-/// parsed is unchanged by a newer parser, which only stops refusing RPUs, and
-/// is not read again.
-///
-/// The candidate page, the enqueue demand check and both stores' graft fence
-/// use this one predicate, so a stale record is replaced under the same
-/// fence that keeps a fresh one from being overwritten. A macro so the
-/// background-job SQL, a `concat!` constant, can use it; the `2` is pinned
-/// to [`PARSER`] by a test.
 /// The levels job's dedupe key for one source revision, naming the
 /// [`PARSER`] revision it reads with. Dedupe covers active jobs only: demand
 /// comes from [`needs_read_sql`], so a source whose record is still from an
@@ -182,25 +177,42 @@ pub fn job_key(file_id: i64, size: i64, mtime: i64) -> String {
     format!("dv-levels-v1:{file_id}:{size}:{mtime}:parser{PARSER}")
 }
 
+/// An SQLite predicate over the probe-document expression `$probe` (a string
+/// literal): the levels pass should read this source. True when there is no
+/// record, and when the record is from an earlier [`PARSER`]: revision 3
+/// adds the active-area outcome, which no earlier read recorded, so every
+/// older record is read again whatever it found.
+///
+/// The candidate page, the enqueue demand check and both stores' graft fence
+/// use this one predicate, so a stale record is replaced under the same
+/// fence that keeps a fresh one from being overwritten. A macro so the
+/// background-job SQL, a `concat!` constant, can use it; the `3` is pinned
+/// to [`PARSER`] by a test.
 macro_rules! needs_read_sql {
     ($probe:literal) => {
         concat!(
             "(json_type(",
             $probe,
-            ",'$.plurx_dv_levels_v1') IS NULL OR (",
+            ",'$.plurx_dv_levels_v1') IS NULL OR ",
             "COALESCE(json_extract(",
             $probe,
-            ",'$.plurx_dv_levels_v1.parser'),1) < 2 AND (",
-            "json_extract(",
-            $probe,
-            ",'$.plurx_dv_levels_v1.outcome')='unreadable' OR ",
-            "COALESCE(json_extract(",
-            $probe,
-            ",'$.plurx_dv_levels_v1.unparsed'),0) > 0)))"
+            ",'$.plurx_dv_levels_v1.parser'),1) < 3)"
         )
     };
 }
 pub(crate) use needs_read_sql;
+
+/// Whether the levels pass reads `file` at all: a probed HEVC Dolby Vision
+/// source of profile 5, 7 or 8 with an RPU. The same facts as the candidate
+/// page, the enqueue demand check and the publication fence, which test the
+/// columns these are loaded from. Anything else never gets a levels record
+/// or an active-area outcome.
+pub fn reads(file: &crate::domain::MediaFile) -> bool {
+    file.probed
+        && file.video_codec.as_deref() == Some("hevc")
+        && matches!(file.dolby_vision.profile, Some(5 | 7 | 8))
+        && file.dolby_vision.rpu_present == Some(true)
+}
 
 /// The recorded levels in a probe document, for a reporter; `None` when the
 /// pass has not read the title, could not, or the record is malformed.
@@ -292,6 +304,10 @@ pub struct AnnexBSplitter {
     pending: Vec<u8>,
     /// The pending buffer holds a NAL whose start code has been seen.
     started: bool,
+    /// Stream offset of `pending[0]`.
+    consumed: u64,
+    /// Stream offset of the pending NAL's first byte, after its start code.
+    nal_start: u64,
 }
 
 impl AnnexBSplitter {
@@ -299,6 +315,12 @@ impl AnnexBSplitter {
     /// longer than `max_held` is dropped as it streams (an RPU never is one),
     /// so a huge slice cannot grow the buffer without bound.
     pub fn push(&mut self, bytes: &[u8], max_held: usize, nal: &mut impl FnMut(&[u8])) {
+        self.push_at(bytes, max_held, &mut |unit, _| nal(unit));
+    }
+
+    /// [`Self::push`], also giving each NAL's stream offset (its first byte
+    /// after the start code), so a caller can tell which packet it was in.
+    pub fn push_at(&mut self, bytes: &[u8], max_held: usize, nal: &mut impl FnMut(&[u8], u64)) {
         if bytes.is_empty() {
             return;
         }
@@ -308,9 +330,10 @@ impl AnnexBSplitter {
         while let Some(offset) = find_start_code(&self.pending[search..]) {
             let code_at = search + offset;
             if self.started {
-                emit(&self.pending[..code_at], nal);
+                emit(&self.pending[..code_at], self.nal_start, nal);
             }
-            self.pending.drain(..code_at + 3);
+            self.drop_front(code_at + 3);
+            self.nal_start = self.consumed;
             self.started = true;
             search = 0;
         }
@@ -318,20 +341,29 @@ impl AnnexBSplitter {
             // Garbage before the first start code: keep only a possible
             // partial start code.
             let keep = self.pending.len().min(2);
-            self.pending.drain(..self.pending.len() - keep);
+            self.drop_front(self.pending.len() - keep);
         } else if self.pending.len() > max_held {
             // Not an RPU; keep the tail that may begin the next start code.
-            let keep = 2;
-            self.pending.drain(..self.pending.len() - keep);
+            self.drop_front(self.pending.len() - 2);
             self.started = false;
         }
     }
 
     /// The final NAL at end of stream.
     pub fn finish(self, nal: &mut impl FnMut(&[u8])) {
+        self.finish_at(&mut |unit, _| nal(unit));
+    }
+
+    /// [`Self::finish`] with the NAL's stream offset.
+    pub fn finish_at(self, nal: &mut impl FnMut(&[u8], u64)) {
         if self.started {
-            emit(&self.pending, nal);
+            emit(&self.pending, self.nal_start, nal);
         }
+    }
+
+    fn drop_front(&mut self, count: usize) {
+        self.pending.drain(..count);
+        self.consumed += count as u64;
     }
 }
 
@@ -341,13 +373,13 @@ fn find_start_code(bytes: &[u8]) -> Option<usize> {
 
 /// A four-byte start code leaves a trailing zero on the previous NAL, and
 /// trailing zero bytes are never part of a NAL's payload.
-fn emit(bytes: &[u8], nal: &mut impl FnMut(&[u8])) {
+fn emit(bytes: &[u8], start: u64, nal: &mut impl FnMut(&[u8], u64)) {
     let end = bytes
         .iter()
         .rposition(|byte| *byte != 0)
         .map_or(0, |i| i + 1);
     if end > 0 {
-        nal(&bytes[..end]);
+        nal(&bytes[..end], start);
     }
 }
 
@@ -391,6 +423,27 @@ mod tests {
             out.extend_from_slice(nal);
         }
         out
+    }
+
+    #[test]
+    fn nal_offsets_survive_any_read_split() {
+        let first = rpu(false, vec![]);
+        let second = rpu(true, vec![]);
+        let stream = annexb(&[&first, &second]);
+        // VPS-shaped NAL at 4, then each RPU after its four-byte start code.
+        let expected = vec![4u64, 11, 11 + first.len() as u64 + 4];
+        for chunk in [1usize, 2, 3, 7, stream.len()] {
+            let mut splitter = AnnexBSplitter::default();
+            let mut seen = Vec::new();
+            for piece in stream.chunks(chunk) {
+                splitter.push_at(piece, 1 << 20, &mut |nal, at| seen.push((at, nal.len())));
+            }
+            splitter.finish_at(&mut |nal, at| seen.push((at, nal.len())));
+            let offsets: Vec<u64> = seen.iter().map(|(at, _)| *at).collect();
+            assert_eq!(offsets, expected, "chunk {chunk}");
+            assert_eq!(seen[1].1, first.len());
+            assert_eq!(seen[2].1, second.len());
+        }
     }
 
     #[test]
@@ -599,15 +652,12 @@ mod tests {
         }
     }
 
-    /// The SQL predicate's revision is [`PARSER`], and it selects exactly the
-    /// records a newer parser could change.
+    /// The SQL predicate's revision is [`PARSER`], and it selects every
+    /// record from an earlier revision and none from the current one.
     #[test]
-    fn the_reread_predicate_selects_only_records_a_newer_parser_could_change() {
+    fn the_reread_predicate_selects_every_record_from_an_earlier_parser() {
         let predicate = needs_read_sql!("doc");
-        assert!(
-            predicate.contains(&format!("< {PARSER} AND")),
-            "{predicate}"
-        );
+        assert!(predicate.contains(&format!("< {PARSER})")), "{predicate}");
         assert!(predicate.contains(PROBE_FIELD));
         let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
         let selects = |doc: serde_json::Value| -> bool {
@@ -621,16 +671,20 @@ mod tests {
         let v1_clean = serde_json::json!({"outcome":"recorded","schema":1,"levels":[1],"cm_v40":false,"rpus":4,"unparsed":0});
         let v1_refused = serde_json::json!({"outcome":"recorded","schema":1,"levels":[1],"cm_v40":false,"rpus":4,"unparsed":2});
         let v1_unreadable = serde_json::json!({"outcome":"unreadable","schema":1,"reason":"no parsable Dolby Vision display metadata in any RPU"});
-        let mut v2_refused = v1_refused.clone();
-        v2_refused["parser"] = PARSER.into();
-        let mut v2_unreadable = v1_unreadable.clone();
-        v2_unreadable["parser"] = PARSER.into();
+        let revision = |record: &serde_json::Value, parser: u32| {
+            let mut record = record.clone();
+            record["parser"] = parser.into();
+            serde_json::json!({ PROBE_FIELD: record })
+        };
         assert!(selects(serde_json::json!({})));
-        assert!(!selects(serde_json::json!({ PROBE_FIELD: v1_clean })));
-        assert!(selects(serde_json::json!({ PROBE_FIELD: v1_refused })));
-        assert!(selects(serde_json::json!({ PROBE_FIELD: v1_unreadable })));
-        assert!(!selects(serde_json::json!({ PROBE_FIELD: v2_refused })));
-        assert!(!selects(serde_json::json!({ PROBE_FIELD: v2_unreadable })));
+        for record in [&v1_clean, &v1_refused, &v1_unreadable] {
+            assert!(
+                selects(serde_json::json!({ PROBE_FIELD: record })),
+                "{record}"
+            );
+            assert!(selects(revision(record, 2)), "{record}");
+            assert!(!selects(revision(record, PARSER)), "{record}");
+        }
     }
 
     /// A record from before the `parser` and `untyped` fields still reads,

@@ -345,6 +345,10 @@ impl PrepublicationTranscodeRetry {
         file: &plurx_core::domain::MediaFile,
         prepared: PreparedTranscodeRetry,
         plan: &ResolvedTranscode,
+        // The output codec of the plan this retry replaces. The session's
+        // frozen master (CODECS) and its `sent_stream` name that codec family;
+        // a retry that would encode another one is a different presentation.
+        incumbent_output_codec: &str,
         pacing: Pacing,
         // The upload base this recipe's muxer writes through: a lane of the
         // session's `scratch_put` endpoint, never a bare directory.
@@ -381,6 +385,12 @@ impl PrepublicationTranscodeRetry {
             || plan.cache_identity() != &DecodeCacheIdentity::from_media_file(file)
         {
             return Err("one-step retry plan disagrees with its prepared encode route".to_owned());
+        }
+        if plan.output_contract().output_codec() != incumbent_output_codec {
+            return Err(format!(
+                "one-step retry would change the output codec from {incumbent_output_codec} to {}",
+                plan.output_contract().output_codec()
+            ));
         }
         let observation =
             DiagnosticObservation::for_plan(plan, measured_decoders, automatic_recovery_enabled);

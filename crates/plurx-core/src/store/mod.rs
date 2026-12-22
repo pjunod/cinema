@@ -19,6 +19,7 @@ pub mod adaptive_resource_attempts;
 pub mod analysis_coordination;
 mod analysis_source_scope;
 mod copy_index_v3;
+pub mod hdr10plus_authored;
 pub mod hdr10plus_generated;
 pub mod playback_device_caps;
 pub use playback_device_caps::PlaybackDeviceCaps;
@@ -57,7 +58,6 @@ pub mod sharing_receiver_retirement;
 pub use sharing_receiver_retirement::SharingReceiverRetirementStore;
 pub mod sharing_receiver_sessions;
 pub use sharing_receiver_progress::SharingReceiverProgressStore;
-#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) mod sharing_source_layout;
 #[cfg(feature = "hiqlite-store")]
 pub(crate) mod sharing_source_schema;
@@ -109,6 +109,7 @@ pub use access_tokens::AccessTokenStore;
 pub(crate) mod analysis_history_sweep;
 pub(crate) mod apply_indexes;
 mod background_job_dispatch;
+mod background_job_waiter_indexes;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
@@ -279,6 +280,7 @@ mod consistent_read_census;
 pub mod background_jobs;
 pub(crate) mod encoded_output_publications;
 pub use background_jobs::{AnalysisViewerInterest, ArtifactViewerInterest, BackgroundJobStore};
+mod audio_equivalence_jobs;
 mod background_job_turns;
 #[cfg(test)]
 mod background_jobs_activity_tests;
@@ -312,6 +314,7 @@ pub mod classification_schedule;
 mod copy_index_v3_tests;
 pub(crate) mod curation_sql;
 mod custody_retention;
+pub mod dv_active_area;
 mod dv_levels_jobs;
 pub mod dv_m7_attempts;
 pub mod dv_m7_outcomes;
@@ -320,6 +323,7 @@ pub mod dv_refit_jobs;
 pub mod dv_title_jobs;
 mod dv_title_jobs_schema;
 mod fragment_publication;
+mod hdr10plus_generation_jobs;
 mod library_annotations_schema;
 mod library_curation_schema;
 pub mod offline_claim;
@@ -337,6 +341,7 @@ pub(crate) mod storage_domain_pending_api;
 mod subtitle_managed_schema;
 pub mod subtitle_text_translation;
 mod subtitle_text_translation_schema;
+mod subtitle_translation_indexes;
 mod subtitle_translation_schema;
 mod subtitle_translation_tracks;
 pub mod watched_drain;
@@ -672,7 +677,6 @@ pub enum DeleteTokenByPrefixOutcome {
 }
 
 impl CacheAdminMutationClaim {
-    #[cfg(feature = "hiqlite-store")]
     pub(crate) fn new(claim_id: String) -> Self {
         Self(claim_id)
     }
@@ -694,6 +698,7 @@ impl CacheAdminMutationClaim {
 /// Nullable with no default on purpose: a row that predates the backfill and a
 /// record that genuinely reported zero have to stay distinguishable, or the
 /// fallback to parsing the display label can never know when to stop.
+#[cfg(any(test, feature = "hiqlite-store"))]
 const FILES_DOLBY_VISION_COLUMNS: &[&str] = &[
     "ALTER TABLE files ADD COLUMN dv_profile INTEGER",
     "ALTER TABLE files ADD COLUMN dv_level INTEGER",
@@ -730,6 +735,7 @@ const FILES_FIELD_ORDER_COLUMN: &str = "ALTER TABLE files ADD COLUMN field_order
 /// Source luminance facts used by the CPU tone-map recipe. Nullable values
 /// distinguish unknown rows from a completed probe whose `luminance_source`
 /// is `none`.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const FILES_LUMINANCE_COLUMNS: &[&str] = &[
     "ALTER TABLE files ADD COLUMN max_cll INTEGER",
     "ALTER TABLE files ADD COLUMN max_fall INTEGER",
@@ -777,7 +783,6 @@ fn session_dependency_triggers() -> impl Iterator<Item = (&'static str, &'static
         )))
 }
 
-#[cfg(feature = "hiqlite-store")]
 fn session_dependency_guard() -> String {
     session_dependency_triggers().map(|(name, table, sql)| {
         let declaration = sql.trim_end_matches(';').replacen("CREATE TRIGGER IF NOT EXISTS", "CREATE TRIGGER", 1).replace('\'', "''");
@@ -853,6 +858,10 @@ pub(crate) const MEDIA_SESSION_MAX_MEDIA_MILLIS: i64 = 366 * 24 * 60 * 60 * 1_00
 pub(crate) const MEDIA_SESSION_RECOVERY_EPOCH_SCHEMA: &str = "ALTER TABLE media_sessions
         ADD COLUMN recovery_epoch TEXT NOT NULL DEFAULT '';";
 
+/// Byte identity of the saved subtitle selected for an offline package.
+pub(crate) const OFFLINE_STORED_SUBTITLE_COLUMN: &str =
+    "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity TEXT;";
+
 /// Claim fencing and crash-durable one-shot recovery for offline packages.
 ///
 /// `claim_generation` is incremented by the queue claim itself. Recovery is a
@@ -860,21 +869,23 @@ pub(crate) const MEDIA_SESSION_RECOVERY_EPOCH_SCHEMA: &str = "ALTER TABLE media_
 /// `recovery_pending`, then the current owner freezes its alternate. Re-homing
 /// either consumed state moves to `rehome_pending` and clears both node-local
 /// recipe references, but can never return the budget to `primary`.
-pub(crate) const OFFLINE_STORED_SUBTITLE_COLUMN: &str =
-    "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity TEXT;";
-
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_CLAIM_GENERATION_SCHEMA: &str = "ALTER TABLE offline_packages
         ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0
         CHECK (claim_generation >= 0)";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_RECOVERY_STATE_SCHEMA: &str = "ALTER TABLE offline_packages
         ADD COLUMN decoder_recovery_state TEXT NOT NULL DEFAULT 'primary'
         CHECK (decoder_recovery_state IN
             ('primary', 'recovery_pending', 'rehome_pending', 'alternate'))";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_ALTERNATE_RECIPE_SCHEMA: &str = "ALTER TABLE offline_packages
         ADD COLUMN alternate_recipe_hash TEXT";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const CACHE_PUBLICATION_GENERATION_SCHEMA: &str = "ALTER TABLE transcode_cache_locations
         ADD COLUMN publication_generation INTEGER NOT NULL DEFAULT 0
         CHECK (publication_generation >= 0)";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const CACHE_PUBLICATION_GENERATION_GUARD_SCHEMA: &str =
     "CREATE TRIGGER cache_publication_generation_guard
     BEFORE UPDATE OF complete, bytes, manifest_digest, relative_dir, storage_id,
@@ -890,6 +901,7 @@ pub(crate) const CACHE_PUBLICATION_GENERATION_GUARD_SCHEMA: &str =
     BEGIN
         SELECT RAISE(ABORT, 'cache publication requires a current-generation writer');
     END";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_CLAIM_LIFECYCLE_GUARD_SCHEMA: &str =
     "CREATE TRIGGER offline_claim_lifecycle_guard
     BEFORE UPDATE OF state, claim_generation ON offline_packages
@@ -906,6 +918,7 @@ pub(crate) const OFFLINE_CLAIM_LIFECYCLE_GUARD_SCHEMA: &str =
     BEGIN
         SELECT RAISE(ABORT, 'invalid offline claim lifecycle transition');
     END";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_RECOVERY_GUARD_SCHEMA: &str = "CREATE TRIGGER offline_recovery_guard
     BEFORE UPDATE OF recipe_hash, decoder_recovery_state, alternate_recipe_hash
     ON offline_packages
@@ -1274,14 +1287,17 @@ pub(crate) const MEDIA_PLAYBACK_POINTER_DESIRED_FENCE_SCHEMA: &str = concat!(
 );
 
 /// The column on its own, for the replicated migration's first statement.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_PLAYBACK_POINTER_DESIRED_REVISION_COLUMN: &str =
     pointer_desired_revision_column!();
 
 /// The insert-path trigger on its own.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_PLAYBACK_POINTER_DESIRED_FENCE_INSERT_TRIGGER: &str =
     pointer_desired_fence_insert_trigger!();
 
 /// The update-path trigger on its own.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_PLAYBACK_POINTER_DESIRED_FENCE_UPDATE_TRIGGER: &str =
     pointer_desired_fence_update_trigger!();
 
@@ -1361,9 +1377,11 @@ macro_rules! media_session_drain_ownership_fence_trigger {
 }
 
 /// The drain deadline column, for the replicated migration's first statement.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_SESSION_DRAIN_DEADLINE_COLUMN: &str = media_session_drain_deadline_column!();
 
 /// The ownership fence on its own, for the replicated migration and install.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_SESSION_DRAIN_OWNERSHIP_FENCE_TRIGGER: &str =
     media_session_drain_ownership_fence_trigger!();
 
@@ -1413,12 +1431,46 @@ const MEDIA_SESSION_PUBLICATION_CLAIM_TRIGGER_SCHEMA: &str =
 mod counted_client;
 #[cfg(feature = "hiqlite-store")]
 pub use self::counted_client::{CountedClient, DbRaftMetrics};
+// Session routing and shared-cache identity are additive durable state and use
+// the existing Hiqlite transport contract. Protocol 4 stays supported so a
+// healthy v9/v10 cluster can authorize the daemon that advances its schema.
+//
+// P6 turns the single protocol number into a supported *range*. This binary
+// implements every protocol in `AUTH_PROTOCOL_MIN..=AUTH_PROTOCOL_MAX`, while
+// the cluster records the range its features actually depend on in
+// `cluster_meta.protocol_min..=protocol_max`. Installing this binary therefore
+// changes nothing by itself: the range widens on the binary side only, and
+// only an explicit activation narrows a cluster onto protocol 5.
+/// Oldest replicated protocol this binary can still participate in.
+pub const AUTH_PROTOCOL_MIN: i64 = 4;
+/// Newest replicated protocol this binary implements. Protocol 5 is the
+/// non-voting learner admission protocol; it stays inert until activated.
+pub const AUTH_PROTOCOL_MAX: i64 = 5;
+/// The single protocol scalar this binary still puts on the v1 join wire.
+///
+/// A peer that predates the range compares this field for exact equality, so
+/// it must keep naming the oldest protocol we support; otherwise every
+/// mixed-version join breaks before either side reads a range field.
+pub const AUTH_PROTOCOL_VERSION: i64 = AUTH_PROTOCOL_MIN;
+
+/// Oldest deployed replicated schema with a complete forward migration chain.
+pub const AUTH_SCHEMA_MIGRATION_SOURCE: i64 = 5;
+/// Latest schema supported by the replicated store and its activation record.
+pub const AUTH_SCHEMA_VERSION: i64 = 82;
+
+/// Ordered evidence that one durable SQLite table exactly matches Hiqlite.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SqliteImportTableDigest {
+    pub table: String,
+    pub row_count: u64,
+    pub sha256: String,
+}
+
 #[cfg(feature = "hiqlite-store")]
 pub use self::hiqlite::{
     background_store_operations_by_method, cluster_membership_operations_by_method,
     prometheus_store_operations, ClusterCompatibility, HiqliteAuthStore, AUTH_LEARNER_PROTOCOL,
-    AUTH_PROTOCOL_MAX, AUTH_PROTOCOL_MIN, AUTH_PROTOCOL_VERSION, AUTH_SCHEMA_BASELINE_VERSION,
-    AUTH_SCHEMA_MIGRATION_SOURCE, AUTH_SCHEMA_VERSION,
+    AUTH_SCHEMA_BASELINE_VERSION,
 };
 #[cfg(feature = "cluster-read-cost-validation")]
 pub use self::hiqlite::{
@@ -1427,7 +1479,7 @@ pub use self::hiqlite::{
     HiqliteOperationCounts,
 };
 #[cfg(feature = "hiqlite-store")]
-pub use self::hiqlite_import::{SqliteImportReport, SqliteImportTableDigest};
+pub use self::hiqlite_import::SqliteImportReport;
 pub use fragment_index_cluster::{
     analysis_backoff_ms, bounded_analysis_backoff_base_secs, bounded_analysis_backoff_max_secs,
     bounded_analysis_lease_secs, bounded_analysis_max_attempts, bounded_subtitle_window_seconds,
@@ -1458,6 +1510,13 @@ pub use fragment_index_cluster::{
 };
 pub use publication::{PublicationFence, PublicationStore};
 pub use sqlite::{prometheus_sqlite_health, SqliteStore, SQLITE_SCHEMA_VERSION};
+pub(crate) use sqlite::{
+    NATIVE_AUTHORITY_VERSION, PRE_PROMOTION_NATIVE_AUTHORITY_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION, PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION, PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION, PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
+};
 
 use async_trait::async_trait;
 
@@ -1501,6 +1560,18 @@ pub struct MissingVideoCodecTag {
     pub path: String,
     pub size: i64,
     pub mtime: i64,
+    pub probe_json: String,
+}
+
+/// One row the Dolby Vision packet-sample walk may read, with the probe
+/// publication (`scanned_at`) its promotion is fenced to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DvPacketSampleCandidate {
+    pub id: i64,
+    pub path: String,
+    pub size: i64,
+    pub mtime: i64,
+    pub scanned_at: i64,
     pub probe_json: String,
 }
 
@@ -1569,9 +1640,10 @@ pub(crate) fn normalized_directory(directory: &str) -> Result<&str, StoreError> 
 }
 
 /// Curator keeps additional physical copies in generated sibling folders.
-/// Their exact reserved suffix identifies one logical series directory; it
-/// does not change file paths or make arbitrary editions equivalent.
-pub(crate) fn show_directory_identity(directory: &str) -> String {
+/// Their exact reserved suffix identifies one logical show or movie
+/// directory; it does not change file paths or make arbitrary editions
+/// equivalent.
+pub(crate) fn directory_family_identity(directory: &str) -> String {
     static COPY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^(.+) \(Manual copy [0-9a-f]{10}\)(?: \(([2-9]|[1-9][0-9]+)\))?$")
             .expect("valid manual copy suffix")
@@ -1594,8 +1666,10 @@ pub(crate) fn show_directory_identity(directory: &str) -> String {
 /// generated siblings. Callers must validate exact family membership in Rust.
 /// Repair also snapshots every owner in this range for its atomic SQL guard:
 /// a new neighboring owner can refuse a repair, never silently join it.
-pub(crate) fn show_directory_path_bounds(directory: &str) -> Result<(String, String), StoreError> {
-    let directory = show_directory_identity(normalized_directory(directory)?);
+pub(crate) fn directory_family_path_bounds(
+    directory: &str,
+) -> Result<(String, String), StoreError> {
+    let directory = directory_family_identity(normalized_directory(directory)?);
     let (_, upper) = directory_path_bounds(&directory)?;
     Ok((format!("{directory} "), upper))
 }
@@ -1607,15 +1681,18 @@ pub(crate) fn directory_matches_show_path(path: &str, directory: &str) -> bool {
         .ok()
         .and_then(|parsed| parsed.source_directory)
         .is_some_and(|candidate| {
-            show_directory_identity(&candidate.to_string_lossy())
-                == show_directory_identity(directory)
+            directory_family_identity(&candidate.to_string_lossy())
+                == directory_family_identity(directory)
         })
 }
 
 pub(crate) fn directory_matches_movie_path(path: &str, directory: &str) -> bool {
     crate::scan::parse::parse_movie(std::path::Path::new(path))
         .source_directory
-        .is_some_and(|candidate| candidate.to_string_lossy() == directory)
+        .is_some_and(|candidate| {
+            directory_family_identity(&candidate.to_string_lossy())
+                == directory_family_identity(directory)
+        })
 }
 
 #[cfg(test)]
@@ -1688,7 +1765,7 @@ pub const ANALYSIS_LIFECYCLE_METRICS: [(&str, &str); 27] = [
 /// the failure codes Activity → Analysis explains
 /// (`crates/plurxd/src/web/pages/analysis.js`, `analysisErrorInfo`), with
 /// every other code — including none — counted as the final `other`.
-pub const ANALYSIS_FAILURE_CODES: [&str; 33] = [
+pub const ANALYSIS_FAILURE_CODES: [&str; 42] = [
     "foreground_preempted",
     "request_reconciled",
     "source_unavailable",
@@ -1721,6 +1798,15 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 33] = [
     "encode_failed",
     "pipeline_version_unavailable",
     "local_publish_failed",
+    "hevc_census_pending",
+    "hevc_census_source_unreadable",
+    "hevc_census_interrupted",
+    "hevc_census_inconclusive",
+    "copy_index_busy",
+    "copy_quarantine_retry",
+    "copy_gap_fill_retry",
+    "copy_publication_retry",
+    "copy_observation_refused",
     "other",
 ];
 pub const ANALYSIS_FAILURE_CODE_SLOTS: usize = ANALYSIS_FAILURE_CODES.len();
@@ -2762,6 +2848,11 @@ pub mod keys {
     pub const JOB_HDR10PLUS_FRAME_BACKFILL_DONE: &str = "jobs.hdr10plus_frame_backfilled";
     /// Node-local `<digest>:<id>` strictly-after cursor for that walk.
     pub const JOB_HDR10PLUS_FRAME_BACKFILL_CURSOR: &str = "jobs.hdr10plus_frame_backfill_cursor";
+    /// The leaf probe pipeline digest the Dolby Vision packet-sample walk
+    /// last completed for; the same rerun rule as the unsignalled-transfer walk.
+    pub const JOB_DV_PACKET_SAMPLE_BACKFILL_DONE: &str = "jobs.dv_packet_sample_backfilled";
+    /// Node-local `<digest>:<id>` strictly-after cursor for that walk.
+    pub const JOB_DV_PACKET_SAMPLE_BACKFILL_CURSOR: &str = "jobs.dv_packet_sample_backfill_cursor";
     /// Per-library permanent Profile 7 conversion policy, encoded as a JSON
     /// object from decimal library id to `off`, `manual`, or `auto`. Missing
     /// libraries are always off: an upgrade must never rewrite media by
@@ -4086,6 +4177,54 @@ pub trait MediaStore: Send + Sync + 'static {
         &self,
         candidate: &MissingVideoCodecTag,
     ) -> Result<bool, StoreError>;
+    /// Dolby Vision titles with an HDR10 base (Profile 7, or 8 with
+    /// compatibility 1 or 6), HEVC, with no authored-HDR10+
+    /// observation for their current identity, strictly after `after_id` in
+    /// ascending id order. The identity projection fences the write below.
+    async fn hdr10plus_authored_candidates(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError>;
+    /// Record whether the title's first frame carried authored HDR10+, only
+    /// while the row is still the exact source and probe snapshot
+    /// `hdr10plus_authored_candidates` returned. Answers whether it was
+    /// written. File reads carry it as [`MediaFile::hdr10plus_authored`].
+    async fn put_hdr10plus_authored(
+        &self,
+        candidate: &MissingVideoCodecTag,
+        authored: bool,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// Rows that may be record-less in-band Dolby Vision: HEVC, 10-bit or
+    /// deeper (or of unknown depth), no Dolby Vision columns or label, a
+    /// stored probe that holds no `plurx_dv_packet_sample_v1` graft, strictly
+    /// after `after_id` in ascending id order. A coarse superset: the caller
+    /// applies `scan::probe::stored_document_may_carry_in_band_dolby_vision`.
+    async fn files_awaiting_dv_packet_sample(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<DvPacketSampleCandidate>, StoreError>;
+    /// Store a verified packet sample's promotion: graft it beside the
+    /// document's other grafts and write the Dolby Vision and frame columns.
+    /// Fenced to the candidate's source identity and probe publication
+    /// (`scanned_at`), to the document still holding no graft, and to the row
+    /// still carrying no Dolby Vision. Grafts written since the page was read
+    /// (levels, audio equivalence, encoding) do not fence it: they never
+    /// change the stream facts the promotion was derived from, and fencing on
+    /// them would let the walk's cursor pass the row for a whole digest.
+    ///
+    /// Writes `scanned_at` as an ordinary probe publication does: this is the
+    /// one backfill that re-classifies a row, so the promoted row gets the
+    /// title demand (`dv_title_jobs_probe_published`) a v3 rescan of the
+    /// same bytes would create.
+    async fn set_file_packet_sample_dolby_vision(
+        &self,
+        candidate: &DvPacketSampleCandidate,
+        promotion: &crate::scan::probe::PacketSamplePromotion,
+        scanned_at: i64,
+    ) -> Result<bool, StoreError>;
     /// Dolby Vision titles with an HDR10 base, not already HDR10+, that have
     /// no generated-HDR10+ row for their current identity and `version`,
     /// strictly after `after_id` in ascending id order. The identity
@@ -4201,6 +4340,14 @@ pub trait MediaStore: Send + Sync + 'static {
         mtime: i64,
         record: &crate::scan::dv_levels::DvLevelsRecord,
     ) -> Result<bool, StoreError>;
+    /// One page, by id, of sources with two or more soundtracks, one of them
+    /// object audio, whose probe document carries no equivalence record from
+    /// the current measurement (`scan::audio_equivalence::needs_measure_sql`).
+    async fn files_missing_audio_equivalence(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError>;
     /// One page, by id, of Dolby Vision HEVC sources (the title-scan
     /// eligibility predicate) whose probe document carries no levels record.
     async fn files_missing_dv_levels(
@@ -7181,6 +7328,7 @@ struct MethodOperationCounts {
     by_method: std::collections::BTreeMap<&'static str, [u64; 3]>,
 }
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 impl MethodOperationCounts {
     fn record(&mut self, method: &'static str, class_index: usize) {
         // A request keeps its first MAX_METHODS_PER_REQUEST methods and the
@@ -7311,6 +7459,7 @@ impl HttpStoreOperationCounts {
         std::time::Duration::from_nanos(self.store_nanos.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    #[cfg(any(test, feature = "hiqlite-store"))]
     fn record(&self, class_index: usize, method: &'static str, elapsed: std::time::Duration) {
         use std::sync::atomic::Ordering;
 
@@ -7382,6 +7531,7 @@ where
 /// Count one replicated operation into the current request. Returns whether
 /// a request scope took it: an operation outside any scope is the caller's to
 /// attribute as background work.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(super) fn record_http_store_operation(
     class_index: usize,
     method: &'static str,

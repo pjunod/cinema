@@ -1039,6 +1039,20 @@ and the [preparation recipe](crates/plurxd-http/src/transcoder_optimization/fixt
 
 ---
 
+## 10. Tailscale — Cinema's own sharing node
+
+Linux Docker images carry the `tailscale` and `tailscaled` 1.104.7 binaries,
+copied unmodified from Tailscale's multi-arch image pinned by digest in the
+`Dockerfile`. They run as a separate program only while sharing is on
+([design](docs/features/SHARING-OWN-NODE.md)). Their
+[BSD 3-Clause license](licenses/tailscale-BSD-3-Clause.txt), Copyright (c)
+2020 Tailscale Inc & AUTHORS, travels with the image. The Go modules those
+binaries are built from are listed with their licenses in Tailscale's own
+`licenses/tailscale.md` for that release. Native macOS installs use the
+host's Tailscale and ship no Tailscale binary.
+
+---
+
 ## Keeping this file honest
 
 This document is a claim about what is in the dependency graph, so it goes

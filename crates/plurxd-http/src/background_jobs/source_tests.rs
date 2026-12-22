@@ -39,7 +39,7 @@ mod tests {
         );
         let admission = Arc::new(
             manager
-                .admit_fragment()
+                .admit_fragment(1)
                 .await
                 .expect("admit quota-pacing probe"),
         );

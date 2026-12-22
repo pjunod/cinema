@@ -162,6 +162,7 @@ async fn catalogued_text_source(store: &SqliteStore, source: &Path) -> MediaFile
         .await
         .expect("catalogue source");
     MediaFile {
+        audio_equivalence: Vec::new(),
         id,
         item_id: item,
         path: source.to_owned(),
@@ -182,6 +183,7 @@ async fn catalogued_text_source(store: &SqliteStore, source: &Path) -> MediaFile
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         dolby_vision: Default::default(),
         bitrate: None,
         audio_streams: Vec::new(),

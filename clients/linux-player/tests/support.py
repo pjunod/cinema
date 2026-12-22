@@ -96,6 +96,9 @@ class FakePlurx:
         self.origins = [60_000]
         self.vod = False
         self.published_end_ms = 30_000
+        # None: everything produced is published, as for most sessions.
+        self.produced_end_ms = None
+        self.producer_state = "running"
         self.control_status = 200
         self.control_error = None
         self.create_status = []
@@ -160,7 +163,9 @@ class FakePlurx:
             if known is None:
                 return 404, {"code": "session_gone", "message": "no such session"}
             if leaf == "status" and method == "GET":
-                return 200, {"producer_state": "running", "published_end_ms": self.published_end_ms}
+                produced = self.published_end_ms if self.produced_end_ms is None else self.produced_end_ms
+                return 200, {"producer_state": self.producer_state, "published_end_ms": self.published_end_ms,
+                             "produced_end_ms": produced}
             if leaf == "control" and method == "POST":
                 return self.control(known, body)
             return 405, {"error": "method"}
@@ -190,9 +195,11 @@ class FakePlurx:
             return 200, json.loads(payload)
         if path == f"/api/v1/files/{self.current_file_id}/hls/sessions" and method == "POST":
             if self.create_status:
+                # An entry is a status, or (status, code) for a typed refusal.
                 status = self.create_status.pop(0)
+                status, code = status if isinstance(status, tuple) else (status, "hdr_subtitle_burn_refused")
                 if status != 200:
-                    return status, {"code": "hdr_subtitle_burn_refused", "message": "refused"}
+                    return status, {"code": code, "message": "refused"}
             n = len(self.sessions) + 1
             sid = f"00000000-0000-4000-8000-{n:012d}"
             created = {"session_id": sid, "playlist_url": f"/api/v1/hls/{sid}/index.m3u8",
@@ -388,12 +395,13 @@ class LauncherCase(unittest.TestCase):
 
     def run_launcher(self, url=None, confirm=None, extra=(), timing=None, error=None,
                      session_environment="", routes=None):
+        self.chain = getattr(self, "chain", "tv")
         self.routes = routes or getattr(self, "routes", None) or FakeRoutes()
         deps = Deps(confirm=confirm or self.refuse, error=error or self.errors.append, clock=self.clock,
                     sleep=self.clock.sleep, timing=timing or Timing(), config_dir=self.config,
                     runtime_dir=self.runtime, install_signals=False,
                     session_environment=lambda: session_environment,
-                    audio_routes=lambda: self.routes)
+                    audio_routes=lambda: self.routes, output_chain=lambda displays: self.chain if displays else None)
         return main([url or self.server.url(), "--mpv", self.wrapper, *extra], deps)
 
     def close_at(self, when):

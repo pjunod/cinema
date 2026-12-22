@@ -7,7 +7,7 @@ use crate::{
 };
 use plurx_core::{
     fmp4::{self, Fragment, FragmentReader, Init, TrimmedFragment, Unit},
-    hevc_configuration::{PacketInspection, RangeInspection, Trace},
+    hevc_configuration::{PacketInspection, RangeInspection, RangeTap, SourceFaults},
     segplan::{
         observed_range::{ObservedRangeAssembler, ObservedUnit},
         packet_clock::SourceFragmentClock,
@@ -88,6 +88,8 @@ struct HeldParts {
     kernel_pending: usize,
     /// Packet inspections held for rows not yet cut.
     inspections: usize,
+    /// The source tap's unframed bytes: at most one packet of it.
+    tap: usize,
     /// Row inspections attached to rows awaiting their segment.
     rows: usize,
 }
@@ -96,6 +98,7 @@ impl HeldParts {
         self.queued
             .saturating_add(self.av_reader)
             .saturating_add(self.assembler)
+            .saturating_add(self.tap)
             .saturating_add(self.kernel_pending.saturating_mul(2))
             .saturating_add(self.inspections.saturating_mul(INSPECTION_BYTES))
             .saturating_add(self.rows.saturating_mul(ROW_INSPECTION_BYTES)) as u64
@@ -124,6 +127,9 @@ pub(crate) enum CopyMuxEvent {
         canonical_dts: u64,
         av_dts: u64,
         timescale: u32,
+        /// The first AV fragment's earliest decode time over its tracks, as
+        /// (ticks, that track's timescale).
+        av_start: (u64, u32),
     },
     Segment(ObservedCopySegment),
 }
@@ -144,7 +150,11 @@ pub(crate) struct ObservedCopyMux {
     pending_clock: VecDeque<(Vec<u8>, usize)>,
     queued_bytes: usize,
     queued_fragments: usize,
-    trace: Option<Trace>,
+    /// The HEVC source tap's reader, until its end of stream.
+    tap: Option<RangeTap>,
+    /// FFmpeg's warnings of a damaged or dropped video packet, from the
+    /// child's stderr ([`SourceFaults::for_live_copy`]).
+    faults: SourceFaults,
     inspected: VecDeque<PacketInspection>,
     inspection: Option<RangeInspection>,
     row_inspections: BTreeMap<u64, CopyRowInspection>,
@@ -156,6 +166,7 @@ pub(crate) struct ObservedCopyMux {
     clock_eof: bool,
     av_eof: bool,
     diagnostic_eof: bool,
+    tap_eof: bool,
     media_marked: bool,
     clock_marked: bool,
     failed: bool,
@@ -210,7 +221,8 @@ impl ObservedCopyMux {
             pending_clock: VecDeque::new(),
             queued_bytes: 0,
             queued_fragments: 0,
-            trace: inspect_hevc.then(|| Trace::for_copy(video.promotes_parameter_sets())),
+            tap: inspect_hevc.then(|| RangeTap::for_copy(video.promotes_parameter_sets())),
+            faults: SourceFaults::for_live_copy(),
             inspected: VecDeque::new(),
             inspection: None,
             row_inspections: BTreeMap::new(),
@@ -222,6 +234,8 @@ impl ObservedCopyMux {
             clock_eof: false,
             av_eof: false,
             diagnostic_eof: false,
+            // A copy with nothing to inspect spawns no tap.
+            tap_eof: !inspect_hevc,
             media_marked: false,
             clock_marked: false,
             failed: false,
@@ -267,6 +281,7 @@ impl ObservedCopyMux {
                 .as_ref()
                 .map_or(0, |kernel| kernel.pending_bytes()),
             inspections: self.inspected.len(),
+            tap: self.tap.as_ref().map_or(0, RangeTap::buffered),
             rows: self.row_inspections.len(),
         }
         .figure()
@@ -297,6 +312,12 @@ impl ObservedCopyMux {
                 } else {
                     0
                 }),
+            // The tap's packet, copied out of its reader once framed.
+            Some(CopyPipeKind::Tap) => self
+                .tap
+                .as_ref()
+                .map_or(0, RangeTap::buffered)
+                .saturating_add(bytes),
             _ => 0,
         };
         let largest = self.largest_fragment.max(framing) as u64;
@@ -480,37 +501,64 @@ impl ObservedCopyMux {
                     if self.diagnostic_eof {
                         return Err("copy_observation_closed".into());
                     }
-                    if let Some(trace) = self.trace.as_mut() {
-                        let inspected = &mut self.inspected;
-                        trace.feed_with_packets(&bytes, |packet| {
-                            if inspected.len() <= MAX_PACKETS {
-                                inspected.push_back(packet);
-                            }
-                        });
-                        if inspected.len() > MAX_PACKETS {
-                            return Err("copy_inspection_limit".into());
-                        }
-                        // A refused trace emits no more packets, so pairing
-                        // would wait on them until the hold overflowed and
-                        // name the hold. End here instead. A refusal of the
-                        // source's own configuration (the copy contract is
-                        // one complete source-extradata VPS/SPS/PPS) is VOD's
-                        // typed code; a damaged read or a parser limit is
-                        // this attempt's inspection failure.
-                        if let Some(reason) = trace.refusal() {
+                    if self.inspect_hevc {
+                        self.faults.feed(&bytes);
+                        // A damaged read can drop a packet from one output
+                        // and not another, so no later pairing is evidence.
+                        if let Some(fault) = self.faults.fault() {
                             tracing::warn!(
                                 target: "plurxd::transcode",
-                                reason,
-                                fault = trace.source_fault().unwrap_or("none"),
-                                "Source copy HEVC trace refused"
+                                fault,
+                                "Source copy read a damaged HEVC source"
                             );
-                            return Err(if trace.refused_configuration() {
-                                "hevc_configuration_unsupported"
-                            } else {
-                                "copy_hevc_inspection_failed"
-                            }
-                            .into());
+                            return Err("copy_hevc_inspection_failed".into());
                         }
+                    }
+                }
+                CopyPipeKind::Tap => {
+                    if self.tap_eof {
+                        return Err("copy_observation_closed".into());
+                    }
+                    let tap = self.tap.as_mut().ok_or("copy_observation_closed")?;
+                    // One packet larger than this node can hold, as for the
+                    // AV reader's fragment.
+                    if tap.buffered().saturating_add(bytes.len()) > self.ceiling {
+                        return Err("copy_range_input_limit".into());
+                    }
+                    let inspected = &mut self.inspected;
+                    tap.feed(&bytes, self.ceiling, |packet| {
+                        if inspected.len() <= MAX_PACKETS {
+                            inspected.push_back(packet);
+                        }
+                    })
+                    .map_err(|error| {
+                        tracing::warn!(
+                            target: "plurxd::transcode",
+                            error,
+                            "Source copy HEVC tap unreadable"
+                        );
+                        "copy_hevc_inspection_failed".to_owned()
+                    })?;
+                    if inspected.len() > MAX_PACKETS {
+                        return Err("copy_inspection_limit".into());
+                    }
+                    let refused = tap
+                        .refusal()
+                        .map(|reason| (reason.to_owned(), tap.refused_configuration()));
+                    self.note_held();
+                    // A refused scan emits no more packets, so pairing would
+                    // wait on them until the hold overflowed and name the
+                    // hold. End here instead. A refusal of the source's own
+                    // configuration (the copy contract is one complete
+                    // VPS/SPS/PPS) is VOD's typed code; anything else is this
+                    // attempt's inspection failure.
+                    if let Some((reason, configuration)) = refused {
+                        tracing::warn!(
+                            target: "plurxd::transcode",
+                            reason,
+                            "Source copy HEVC scan refused"
+                        );
+                        return Err(refusal_code(configuration && self.faults.fault().is_none()));
                     }
                 }
             },
@@ -523,23 +571,20 @@ impl ObservedCopyMux {
                 }
                 CopyPipeKind::Canonical => self.media_eof = true,
                 CopyPipeKind::Clock => self.clock_eof = true,
-                CopyPipeKind::Diagnostic => {
-                    self.diagnostic_eof = true;
-                    if let Some(trace) = self.trace.take() {
-                        let inspected = &mut self.inspected;
-                        self.inspection = Some(
-                            trace
-                                .finish_range(|packet| {
-                                    if inspected.len() <= MAX_PACKETS {
-                                        inspected.push_back(packet);
-                                    }
-                                })
-                                .map_err(|_| "copy_hevc_inspection_failed".to_owned())?,
+                CopyPipeKind::Diagnostic => self.diagnostic_eof = true,
+                CopyPipeKind::Tap => {
+                    self.tap_eof = true;
+                    let tap = self.tap.take().ok_or("copy_observation_closed")?;
+                    let configuration =
+                        tap.refused_configuration() && self.faults.fault().is_none();
+                    self.inspection = Some(tap.finish_range().map_err(|reason| {
+                        tracing::warn!(
+                            target: "plurxd::transcode",
+                            reason,
+                            "Source copy HEVC tap closed without a range inspection"
                         );
-                        if inspected.len() > MAX_PACKETS {
-                            return Err("copy_inspection_limit".into());
-                        }
-                    }
+                        refusal_code(configuration)
+                    })?);
                 }
             },
         }
@@ -815,6 +860,21 @@ impl ObservedCopyMux {
                 .ok_or("copy_video_missing")?
                 .base_decode_time;
             let timescale = av_video.timescale;
+            // Where a player puts its time zero: the earliest decode time
+            // over the fragment's tracks (an audio track may begin first).
+            let av_start = av
+                .tracks
+                .iter()
+                .filter(|track| track.sample_count() != 0)
+                .filter_map(|track| {
+                    let timescale = normalizers.av_init().track(track.track_id)?.timescale;
+                    (timescale != 0).then_some((track.base_decode_time, timescale))
+                })
+                .min_by(|(a, a_scale), (b, b_scale)| {
+                    (u128::from(*a) * u128::from(*b_scale))
+                        .cmp(&(u128::from(*b) * u128::from(*a_scale)))
+                })
+                .ok_or("copy_video_missing")?;
             let segments = self
                 .kernel
                 .as_mut()
@@ -842,6 +902,7 @@ impl ObservedCopyMux {
                     canonical_dts: clock.canonical_dts,
                     av_dts,
                     timescale,
+                    av_start,
                 });
             }
             self.outputs(segments, events)?;
@@ -871,10 +932,15 @@ impl ObservedCopyMux {
         }
         Ok(())
     }
-    /// Caller must first establish successful actual child exit and all four
-    /// joined pipes. This validates observations only, never whole-source proof.
+    /// Caller must first establish successful actual child exit and every
+    /// joined pipe. This validates observations only, never whole-source proof.
     pub(crate) fn finish(mut self) -> Result<(Vec<CopyMuxEvent>, Option<RangeInspection>), String> {
-        if self.failed || !self.av_eof || !self.media_eof || !self.clock_eof || !self.diagnostic_eof
+        if self.failed
+            || !self.av_eof
+            || !self.media_eof
+            || !self.clock_eof
+            || !self.diagnostic_eof
+            || !self.tap_eof
         {
             return Err("copy_output_incomplete".into());
         }
@@ -924,6 +990,21 @@ impl ObservedCopyMux {
         }
         Ok((events, self.inspection))
     }
+}
+
+/// What a scan that ended a range means: a fact about the source's HEVC
+/// configuration (VOD's typed code), or this attempt's failed inspection.
+/// stderr and the tap are separate pipes, so a damaged read's warning can
+/// reach the mux after the tap's refusal; the code is never stored, though:
+/// playback falls back to the rolling engine and an Analysis fill discards
+/// only its attempt.
+fn refusal_code(configuration: bool) -> String {
+    if configuration {
+        "hevc_configuration_unsupported"
+    } else {
+        "copy_hevc_inspection_failed"
+    }
+    .to_owned()
 }
 
 fn normalization_error(error: CopyNormalizationError) -> String {
@@ -1590,42 +1671,116 @@ mod hold_tests {
         assert_eq!(refused.as_deref(), Some("copy_observation_skew"));
     }
 
-    /// 3 Body Problem S01E01 (file 1421, 2026-11-23): its `hvcC` carries no
-    /// parameter sets (FFmpeg: "No parameter sets in the extradata"), so the
-    /// trace refuses at the first packet and emits none after. The mux waited
-    /// for them, queued nine unpaired fragments in 0.12 s of a real capture
-    /// and named its hold, `copy_range_input_limit`. The refusal is the
-    /// source's own and must end the copy as itself, at once.
-    #[tokio::test]
-    async fn a_refused_hevc_trace_ends_the_copy_as_unsupported_configuration() {
-        let mut mux = mux().await;
+    /// A real x265 stream whose SPS changes mid-stream, as the range child's
+    /// source tap writes it.
+    const SPS_CHANGE_TAP: &[u8] = include_bytes!(
+        "../../../plurx-core/tests/fixtures/hevc-configuration/x265-sps-change.tap.mp4"
+    );
+
+    fn tapped(mux: &mut ObservedCopyMux) {
         mux.inspect_hevc = true;
-        mux.trace = Some(plurx_core::hevc_configuration::Trace::default());
-        let trace = b"[trace_headers @ 0x1] Extradata\n\
-[hevc_mp4toannexb @ 0x2] No parameter sets in the extradata\n\
-[trace_headers @ 0x1] Packet: 2143 bytes, key frame, pts 0, dts 0, duration 41.\n"
-            .to_vec();
-        assert_eq!(
-            mux.feed(CopyPipeEvent::Data(CopyPipeKind::Diagnostic, trace))
-                .err()
-                .as_deref(),
-            Some("hevc_configuration_unsupported")
+        mux.tap = Some(plurx_core::hevc_configuration::RangeTap::for_copy(false));
+        mux.tap_eof = false;
+    }
+
+    /// 3 Body Problem S01E01 (file 1421, 2026-11-23) refused at its first
+    /// packet, emitted no inspection after, and the mux waited for them:
+    /// nine unpaired fragments in 0.12 s, named as its hold,
+    /// `copy_range_input_limit`. A refusal is the source's own and must end
+    /// the copy as itself, at once, now from the source tap.
+    #[tokio::test]
+    async fn a_refused_hevc_tap_ends_the_copy_as_unsupported_configuration() {
+        let mut mux = mux().await;
+        tapped(&mut mux);
+        let mut ended = None;
+        for chunk in SPS_CHANGE_TAP.chunks(4096) {
+            if let Err(error) = mux.feed(CopyPipeEvent::Data(CopyPipeKind::Tap, chunk.to_vec())) {
+                ended = Some(error);
+                break;
+            }
+        }
+        assert_eq!(ended.as_deref(), Some("hevc_configuration_unsupported"));
+        assert!(
+            !mux.inspected.is_empty(),
+            "packets before the change were inspected"
         );
     }
 
-    /// A trace that refused for a damaged read is this attempt's inspection
-    /// failure, never a verdict on the source's configuration.
+    /// The same refusal after FFmpeg warned of a damaged read is this
+    /// attempt's inspection failure, never a verdict on the source; so is the
+    /// warning alone, and a tap that is not a tap.
     #[tokio::test]
-    async fn a_damaged_hevc_trace_is_an_inspection_failure_not_a_configuration() {
-        let mut mux = mux().await;
-        mux.inspect_hevc = true;
-        mux.trace = Some(plurx_core::hevc_configuration::Trace::default());
-        let trace = b"[trace_headers @ 0x1] Failed to read unit 0 (type 33).\n".to_vec();
+    async fn a_damaged_read_or_tap_is_an_inspection_failure_not_a_configuration() {
+        let mut damaged = mux().await;
+        tapped(&mut damaged);
+        damaged
+            .faults
+            .feed(b"[mov @ 0x1] Packet corrupt (stream = 0, dts = 9)\n");
+        let mut ended = None;
+        for chunk in SPS_CHANGE_TAP.chunks(4096) {
+            if let Err(error) = damaged.feed(CopyPipeEvent::Data(CopyPipeKind::Tap, chunk.to_vec()))
+            {
+                ended = Some(error);
+                break;
+            }
+        }
+        assert_eq!(ended.as_deref(), Some("copy_hevc_inspection_failed"));
+
+        let mut warned = mux().await;
+        tapped(&mut warned);
+        let warning = b"[matroska @ 0x1] corrupt input packet in stream 0\n".to_vec();
         assert_eq!(
-            mux.feed(CopyPipeEvent::Data(CopyPipeKind::Diagnostic, trace))
+            warned
+                .feed(CopyPipeEvent::Data(CopyPipeKind::Diagnostic, warning))
                 .err()
                 .as_deref(),
             Some("copy_hevc_inspection_failed")
+        );
+
+        // A decoder's complaint about one audio frame is not a damaged
+        // video read: the transcoded audio of a good source prints it.
+        let mut audio = mux().await;
+        tapped(&mut audio);
+        let decoder = b"[aist#0:1/truehd @ 0x1] Error submitting packet to decoder: \
+Invalid data found when processing input\n"
+            .to_vec();
+        assert!(audio
+            .feed(CopyPipeEvent::Data(CopyPipeKind::Diagnostic, decoder))
+            .is_ok());
+
+        let mut garbage = mux().await;
+        tapped(&mut garbage);
+        let junk = [0, 0, 0, 12, b'm', b'o', b'o', b'f', 0, 0, 0, 0].to_vec();
+        let fed = garbage.feed(CopyPipeEvent::Data(CopyPipeKind::Tap, junk));
+        let ended = match fed {
+            Err(error) => error,
+            Ok(_) => garbage
+                .feed(CopyPipeEvent::Eof(CopyPipeKind::Tap))
+                .err()
+                .expect("a tap with no init is no evidence"),
+        };
+        assert_eq!(ended, "copy_hevc_inspection_failed");
+    }
+
+    /// The tap's unframed packet is part of the copy's hold, and a packet
+    /// larger than the node can hold ends the copy as too large.
+    #[tokio::test]
+    async fn the_tap_is_held_and_bounded_like_the_other_pipes() {
+        let mut mux = mux().await;
+        tapped(&mut mux);
+        let before = mux.held();
+        let partial = SPS_CHANGE_TAP[..100].to_vec();
+        mux.feed(CopyPipeEvent::Data(CopyPipeKind::Tap, partial))
+            .expect("a partial init");
+        let unframed = mux.tap.as_ref().map_or(0, |tap| tap.buffered());
+        assert!(unframed > 0, "the init is not whole yet");
+        assert_eq!(mux.held(), before + unframed as u64);
+        mux.ceiling = unframed + 32;
+        assert_eq!(
+            mux.feed(CopyPipeEvent::Data(CopyPipeKind::Tap, vec![0; 64]))
+                .err()
+                .as_deref(),
+            Some("copy_range_input_limit")
         );
     }
 }

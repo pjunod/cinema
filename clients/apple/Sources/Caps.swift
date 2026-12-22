@@ -53,6 +53,9 @@ struct AudioSinkEvidence: Codable, Equatable {
     let offload: Bool
     let passthrough: Bool
     let objects: Bool
+    /// A codec input ceiling stays constant when the same decoder mixes down
+    /// for a smaller route. Leave unmeasured ceilings absent.
+    var decodeMaxChannels: Int? = nil
 }
 
 /// What the active audio route can reproduce, read once per capability
@@ -83,12 +86,21 @@ struct AudioRouteFacts: Equatable {
         )
     }
 
-    /// The panel's "Device audio output" value: port, channels, and Spatial
-    /// only when the route reports it (`"HDMI · 8 ch · Spatial"`).
-    var displayText: String {
-        let name = port.map(Self.portName) ?? "No output"
-        var parts = [name, "\(max(0, outputChannels)) ch"]
-        if spatial { parts.append("Spatial") }
+    /// Only the panel reads the active format. It can change with the
+    /// soundtrack and must never renegotiate the route that produced it.
+    static func currentOutputText() -> String {
+        let session = AVAudioSession.sharedInstance()
+        return current().outputText(channels: session.outputNumberOfChannels, sampleRate: session.sampleRate)
+    }
+
+    func outputText(channels: Int, sampleRate: Double) -> String {
+        guard let port else { return "No output" }
+        var parts = [Self.portName(port)]
+        if channels > 0 { parts.append("\(channels) ch") }
+        if sampleRate.isFinite && (1...999_999).contains(sampleRate) {
+            parts.append("\(Int(sampleRate.rounded())) Hz")
+        }
+        if spatial { parts.append("Spatial enabled") }
         return parts.joined(separator: " · ")
     }
 
@@ -355,18 +367,22 @@ enum Caps {
         let channels = min(8, max(2, route.outputChannels))
         let decoded = [44_100, 48_000, 88_200, 96_000]
         let dolby = [32_000, 44_100, 48_000]
-        func sink(_ codec: String, _ maxChannels: Int, _ rates: [Int], objects: Bool = false) -> AudioSinkClaim {
+        func sink(_ codec: String, _ rates: [Int], decodeLimit: Int? = nil, objects: Bool = false) -> AudioSinkClaim {
             AudioSinkClaim(
-                codec: codec, maxChannels: maxChannels, passthrough: false, sampleRatesHz: rates,
-                evidence: AudioSinkEvidence(decode: true, offload: false, passthrough: false, objects: objects)
+                codec: codec, maxChannels: min(channels, decodeLimit ?? channels),
+                passthrough: false, sampleRatesHz: rates,
+                evidence: AudioSinkEvidence(
+                    decode: true, offload: false, passthrough: false, objects: objects,
+                    decodeMaxChannels: decodeLimit
+                )
             )
         }
         return [
-            sink("aac", channels, decoded),
-            sink("ac3", min(6, channels), dolby),
-            sink("eac3", channels, dolby, objects: route.spatial),
-            sink("alac", channels, decoded),
-            sink("mp3", min(2, channels), [32_000, 44_100, 48_000]),
+            sink("aac", decoded),
+            sink("ac3", dolby, decodeLimit: 6),
+            sink("eac3", dolby, objects: route.spatial),
+            sink("alac", decoded),
+            sink("mp3", [32_000, 44_100, 48_000], decodeLimit: 2),
         ]
     }
 
@@ -431,8 +447,29 @@ enum Caps {
     /// polling is a stated non-goal. Read live rather than cached — an Apple TV
     /// whose output format changes in Settings changes this answer without the
     /// app relaunching.
+    ///
+    /// On iOS a captured screen (screen recording, mirroring, AirPlay screen
+    /// sharing, Xcode's UI-test video) counts as SDR. While captured, AVPlayer
+    /// refuses every `VIDEO-RANGE=PQ` variant with -11868
+    /// (`noCompatibleAlternatesForExternalDisplay`), yet
+    /// `eligibleForHDRPlayback` stays true. Claiming HDR then gets an HDR10 or
+    /// Dolby Vision copy that cannot start. Measured on an iPhone Air on
+    /// 2026-12-20: one build and the same masters played standalone and failed
+    /// under UI-test recording. Mirroring to an HDR TV also reads as captured;
+    /// SDR there is conservative but plays. tvOS is not gated: an Apple TV
+    /// under the same recording played HDR10, and tvOS answers -11868 with its
+    /// Match Content wait instead.
     static var displayIsHDR: Bool {
-        AVPlayer.eligibleForHDRPlayback
+        presentsHDR(eligible: AVPlayer.eligibleForHDRPlayback, captured: ScreenCapture.shared.isCaptured)
+    }
+
+    /// Pure half of `displayIsHDR`, so the platform split is testable.
+    nonisolated static func presentsHDR(eligible: Bool, captured: Bool) -> Bool {
+        #if os(iOS)
+        eligible && !captured
+        #else
+        eligible
+        #endif
     }
 
     /// The format-specific signal is the only public API that can distinguish
@@ -556,5 +593,57 @@ enum Caps {
 
     private static var dolbyVisionIsAvailable: Bool {
         return AVPlayer.availableHDRModes.contains(.dolbyVision)
+    }
+}
+
+/// Whether the foreground window scene's screen is being captured. The flag is
+/// kept by the main actor (UIKit state) and read under a lock, because
+/// `Caps.snapshot` also runs off the main actor. With no active scene it reads
+/// false, so the HDR claim falls back to plain eligibility.
+final class ScreenCapture: @unchecked Sendable {
+    static let shared = ScreenCapture()
+    private let lock = NSLock()
+    private var captured = false
+    private var observers: [NSObjectProtocol] = []
+
+    var isCaptured: Bool {
+        if Thread.isMainThread { MainActor.assumeIsolated { refresh() } }
+        lock.lock(); defer { lock.unlock() }
+        return captured
+    }
+
+    /// Starts following capture changes. Called once when the app's scene appears.
+    @MainActor func start() {
+        guard observers.isEmpty else { return }
+        refresh()
+        let center = NotificationCenter.default
+        let update: @Sendable (Notification) -> Void = { _ in
+            MainActor.assumeIsolated { ScreenCapture.shared.refresh() }
+        }
+        #if os(iOS)
+        observers.append(center.addObserver(forName: UIScreen.capturedDidChangeNotification, object: nil,
+                                            queue: .main, using: update))
+        #endif
+        observers.append(center.addObserver(forName: UIScene.didActivateNotification, object: nil,
+                                            queue: .main, using: update))
+    }
+
+    /// Reads the capture state on the main actor. Tests replace it to prove
+    /// that `Caps.displayIsHDR` follows this cache.
+    @MainActor var reader: () -> Bool = ScreenCapture.foregroundSceneIsCaptured {
+        didSet { refresh() }
+    }
+
+    @MainActor private func refresh() {
+        let value = reader()
+        lock.lock(); captured = value; lock.unlock()
+    }
+
+    @MainActor static func foregroundSceneIsCaptured() -> Bool {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.session.role == .windowApplication }
+        let active = scenes.first { $0.activationState == .foregroundActive }
+            ?? scenes.first { $0.activationState == .foregroundInactive }
+        return active?.screen.isCaptured ?? false
     }
 }

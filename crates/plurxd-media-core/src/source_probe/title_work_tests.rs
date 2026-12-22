@@ -518,7 +518,7 @@ async fn title_admission_accounts_one_thread_and_reaps_before_ordinary_admission
     .await
     .expect("child started");
     assert!(
-        manager.admit_fragment().await.is_none(),
+        manager.admit_fragment(1).await.is_none(),
         "title still owns physical lane"
     );
     cancel.cancel();
@@ -538,7 +538,7 @@ async fn title_admission_accounts_one_thread_and_reaps_before_ordinary_admission
         .expect("check reaped child");
     assert!(!status.success());
     assert!(
-        manager.admit_fragment().await.is_some(),
+        manager.admit_fragment(1).await.is_some(),
         "ordinary admission after reap and release"
     );
 }
@@ -910,7 +910,9 @@ fn prepared_dispatch_uses_ordinary_admission_and_skips_viewer_demand() {
 
 /// A stale-FEL title is requested and claimed in the same turn: the arm asks
 /// for the measurement (never the prewarm's rendered head) and takes only the
-/// demand reopened for this node. A title reopened only for other work
+/// demand reopened for this node. A reopen already queued here is claimed
+/// without requesting again (a refused claim retries every backoff and the
+/// request is a replicated write). A title reopened only for other work
 /// (another node's reopen, an ordinary title scan) or not at all waits the
 /// long retry instead of re-running the turn every backoff.
 #[cfg(target_os = "linux")]
@@ -922,13 +924,19 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
         .nth(1)
         .and_then(|rest| rest.split("TitleDispatch::Prepared(file_id) => {").next())
         .expect("requalify dispatch arm");
+    let first = arm
+        .find("dv_title_demand_for_file")
+        .expect("the turn reads its title first");
+    let guard = arm
+        .find("if !ours_now(&open) {")
+        .expect("requests only when nothing is reopened here");
     let request = arm
         .find("request_native_fel_measurement")
         .expect("the turn requests the measurement");
     let lookup = arm
-        .find("dv_title_demand_for_file")
+        .rfind("dv_title_demand_for_file")
         .expect("the turn looks up its own demand");
-    assert!(request < lookup, "request first, then claim");
+    assert!(first < guard && guard < request && request < lookup);
     // The last argument is render_admitted: measurement only, no rendered head.
     let call: String = arm[request..lookup]
         .split(".await")
@@ -1649,7 +1657,9 @@ async fn playback_qualification_reclaims_a_disposable_heavy_turn_without_encoder
     ));
     let admission = Arc::new(
         manager
-            .admit_fragment()
+            // An ordinary index pass declares no bound, so it holds the
+            // whole software budget while it runs.
+            .admit_fragment(crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS)
             .await
             .expect("ordinary local-index admission"),
     );
@@ -1820,7 +1830,7 @@ async fn qualification_pressure_does_not_preempt_speech_and_cleans_up_on_cancel(
     drop(held_qualification);
 
     let maintenance = manager
-        .admit_fragment()
+        .admit_fragment(1)
         .await
         .expect("maintenance can resume after pressure and holder clear");
     drop(maintenance);
@@ -1850,7 +1860,7 @@ pub async fn admitted_title_phase_keeps_its_stage_while_the_probe_loop_refreshes
         EncoderCaps::default(),
         Pipeline::Cpu,
     );
-    let admission = Arc::new(manager.admit_fragment().await.expect("admission"));
+    let admission = Arc::new(manager.admit_fragment(1).await.expect("admission"));
     let (probe_jobs, snapshot) = fixture(store, dir.path());
     let token = plurx_core::store::background_jobs::JobToken {
         job_id,

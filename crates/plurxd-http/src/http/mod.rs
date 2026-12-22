@@ -63,6 +63,7 @@ pub(crate) use jellyfin::{
     StandardPortStatus as JellyfinStandardPortStatus,
 };
 mod access_tokens;
+mod dv_active_area;
 mod keys;
 mod libraries;
 pub(crate) mod library_channels;
@@ -107,6 +108,7 @@ pub(crate) mod shared_receiver_ingress;
 pub(crate) mod shared_receiver_playback;
 pub(crate) mod shared_source_assets;
 pub(crate) mod shared_source_playback;
+pub(crate) mod shared_start_qualifier;
 pub(crate) mod transcode_deps;
 // Candidate projection helpers remain unregistered until Source/B lifecycle
 // authority and actual delivery binding are qualified.
@@ -151,7 +153,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use crate::state::AppState;
-use plurx_core::cluster::membership::LocalServingRole;
+use plurx_core::cluster::membership_types::LocalServingRole;
 use serde::{Deserialize, Serialize};
 
 const JSON_SHORT_DEADLINE: Duration = Duration::from_secs(30);
@@ -513,6 +515,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/dv-conversions"
         | "/api/v1/analysis/summary"
         | "/api/v1/analysis/coverage"
+        | "/api/v1/analysis/shared-start"
+        | "/api/v1/analysis/shared-start/stop"
         | "/api/v1/analysis/jobs"
         | "/api/v1/analysis/jobs/{id}"
         | "/api/v1/analysis/jobs/{id}/retry"
@@ -628,8 +632,10 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/files/{id}/subs/{subtitle}"
         | "/api/v1/files/{id}/subs/{index}/overlay.json"
         | "/api/v1/files/{id}/subs/{index}/overlay/{generation}/objects/{object}"
+        | "/api/v1/files/{id}/dv/active-area.json"
         | "/api/v1/shared/imports/{import}/files/{locator}/subs/{subtitle}"
         | "/api/v1/shared/imports/{import}/files/{locator}/subs/{index}/overlay.json"
+        | "/api/v1/shared/imports/{import}/files/{locator}/dv/active-area.json"
         | "/api/v1/shared/imports/{import}/files/{locator}/subs/{index}/overlay/{generation}/objects/{object}"
         | "/api/v1/shared/imports/{import}/files/{locator}/stream.mp4"
         | "/api/v1/shared/imports/{import}/files/{locator}/direct"
@@ -729,6 +735,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/activity/offline/stop"
         | "/api/v1/activity/producer/skip"
         | "/api/v1/activity/producer/stop"
+        | "/api/v1/activity/disks/retry"
         | "/api/v1/cluster/nodes/{node_id}/intake"
         | "/api/v1/trakt/status"
         | "/api/v1/trakt/link"
@@ -740,6 +747,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/system/playback-events"
         | "/api/v1/system/library-shape"
         | "/api/v1/system/storage"
+        | "/api/v1/system/io"
         | "/api/v1/system/transcoder"
         | "/api/v1/system/tone-map/census"
         | "/api/v1/system/tone-map/census/stop"
@@ -820,6 +828,7 @@ fn http_route_group(path: &str) -> usize {
         | internal_clock::PATH
         | cluster_operations::INTERNAL_PATH
         | cluster_features::INTERNAL_PATH
+        | crate::sharing_handoff::PATH
         | internal_auth_revocation::PATH
         | crate::subtitle_ranges::PATH
         | crate::media_pool::SNAPSHOT_PATH
@@ -1723,6 +1732,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/trakt/status", get(trakt::status))
         .route("/system", get(system::system_info))
+        .route("/system/io", get(system::system_io))
         .route("/system/logs", get(system::logs))
         .route("/system/playback-events", get(system::playback_events))
         .route("/cluster/nodes", get(cluster::nodes))
@@ -1803,6 +1813,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/analysis/coverage",
             get(index_coverage::status).post(index_coverage::start),
+        )
+        .route(
+            "/analysis/shared-start",
+            get(shared_start_qualifier::status).post(shared_start_qualifier::start),
+        )
+        .route(
+            "/analysis/shared-start/stop",
+            post(shared_start_qualifier::stop),
         )
         .route("/analysis/jobs", get(analysis::jobs))
         .route("/analysis/jobs/{id}", get(analysis::job))
@@ -2127,6 +2145,7 @@ pub fn router(state: AppState) -> Router {
             "/activity/producer/stop",
             post(activity_controls::stop_producer),
         )
+        .route("/activity/disks/retry", post(activity_controls::retry_disk))
         .route(
             "/cluster/nodes/{node_id}/intake",
             post(activity_controls::set_intake),
@@ -2341,6 +2360,12 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/files/{id}/subs/{index}/overlay/{generation}/objects/{object}",
             get(pgs_overlay::object),
+        )
+        // The Dolby Vision Level 5 caption placement hint, from the durable
+        // outcome the levels job writes (docs/clients/DV-LEVEL5-CAPTION-HINT.md).
+        .route(
+            "/files/{id}/dv/active-area.json",
+            get(dv_active_area::timeline),
         )
         // How a progressive remux is doing. Session auth, not capability: the
         // id is the client's own playback id, so the check is that the asker
@@ -2592,6 +2617,12 @@ pub fn router(state: AppState) -> Router {
         .route(
             cluster_features::INTERNAL_PATH,
             get(cluster_features::local),
+        )
+        .route(
+            crate::sharing_handoff::PATH,
+            post(crate::sharing_handoff::receive).layer(DefaultBodyLimit::max(
+                crate::sharing_handoff::MAX_REQUEST_BYTES,
+            )),
         )
         .route(
             internal_auth_revocation::PATH,
@@ -2875,6 +2906,11 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
     if method == Method::POST && path == internal_auth_revocation::PATH {
         return true;
     }
+    // The sharing key holder answers members whatever its own role, so a
+    // member never falls back to a sign-in link while a holder is reachable.
+    if method == Method::POST && path == crate::sharing_handoff::PATH {
+        return true;
+    }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
         return true;
     }
@@ -3038,6 +3074,11 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
     if method == Method::POST && path == internal_auth_revocation::PATH {
         return true;
     }
+    // The sharing key holder answers members whatever its own role, so a
+    // member never falls back to a sign-in link while a holder is reachable.
+    if method == Method::POST && path == crate::sharing_handoff::PATH {
+        return true;
+    }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
         return true;
     }
@@ -3149,6 +3190,11 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
             segments.as_slice(),
             ["api", "v1", "files", _, "subs", _]
                 | ["api", "v1", "files", _, "subs", _, "overlay.json"]
+                // A replica read of the durable outcome. A miss enqueues the
+                // levels job with a store write, which a learner's hiqlite
+                // client sends to the leader over its client stream
+                // (vendor/hiqlite/src/client/execute.rs, non-leader branch).
+                | ["api", "v1", "files", _, "dv", "active-area.json"]
                 | [
                     "api",
                     "v1",

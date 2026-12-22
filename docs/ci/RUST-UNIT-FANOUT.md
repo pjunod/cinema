@@ -155,7 +155,7 @@ unchanged; no projected key is published as a standard crate receipt.
 
 | Trigger | What happens |
 |---|---|
-| Every ready main-bound PR | `main-fast-lane.yml` calls `rust-units.yml` after preflight; `Main promotion gate` requires its result. Drafts run none of it. |
+| Every ready main-bound PR | `main-fast-lane.yml` calls `rust-units.yml` once the structural gate passes; `Main promotion gate` requires its result. Drafts run none of it. |
 | `workflow_dispatch` of `rust-units.yml` on any branch | The same stage against `base` (default `origin/main`). Its receipts count for later PR runs. |
 | Docs-only or client-only PR | The content selector still runs: Rust tests may read those files. It builds nothing when every content key is unchanged. |
 
@@ -179,10 +179,12 @@ The stage is six jobs (names are part of receipt authentication):
    tests per crate and the shard count, `ceil(tests / 700)` capped at 20 (one
    shard for a small change, about 15 for the whole suite; §8 says why shards are
    this small).
-3. **`Rust units shard i`** (matrix from the plan, any idle x64 `general`
-   runner, the same `plurx-ci` image with the general-job cap of 7 GiB +
-   7 GiB swap and 3 CPUs, so a shard on a production voter host is bounded
-   like every general job). Runs `cargo-nextest nextest run --archive-file …
+3. **`Rust units shard i`** (matrix from the plan, each in a fresh one-job
+   CI Fleet Firecracker VM of 2 vCPU and 6 GiB on the non-voter slots the
+   `ci-fleet-plurx-shards-v1` policy lists, the same `plurx-ci` image in a
+   container of 2 CPUs and 4 GiB without swap, which a first step checks;
+   sized from measured shard VMs, see the workflow).
+   Runs `cargo-nextest nextest run --archive-file …
    --partition slice:i/N --profile ci --test-threads 2` with the plan's
    filtersets. Shard 1 also runs `make vodencode-restart-check`'s two ignored
    real-FFmpeg restart tests serially. The shard reads a fresh nextest JUnit
@@ -414,13 +416,14 @@ The job:
 1. puts the archive (by digest), the listing and `git archive HEAD` in the
    `plurx-fanout` bucket, and the plan's tests in the DynamoDB queue as batches
    of about 100;
-2. launches spot executor VMs (`validation/fanout/executor.py` in the baked
-   image named by the committed `validation/fanout/executor-image.json`) as one
-   EC2 Fleet across five zones and about 25 instance types, price-capacity
-   optimized, one 4-vCPU slot per 700 tests up to `RUST_UNITS_FANOUT_SLOTS`
-   (default 8). It waits for room under the account's spot vCPU quota
-   (`RUST_UNITS_FANOUT_VCPU`, default 32) rather than failing, and replaces
-   reclaimed VMs while batches wait;
+2. runs `validation/fanout/executor.py` from the image in
+   `validation/fanout/executor-image.json`. EC2 Fleet uses five zones and
+   one VM size per request to avoid rounding up. Allow one 4-vCPU slot per
+   700 tests up to `RUST_UNITS_FANOUT_SLOTS` (default 8), at most twice
+   that target including replacements. Try Spot first. Only quota
+   (`RUST_UNITS_FANOUT_VCPU`, default 32) or capacity shortfalls trigger
+   immediate On-Demand fallback at roughly twice the price. Other Spot
+   errors block fallback for that attempt;
 3. prints one report frame per finished batch in the format of §5a, built
    from the executors' results after checking each against the evidence
    digest its executor computed from nextest's JUnit report. No checkpoint
@@ -457,7 +460,7 @@ reclaimed VMs replaced without a lost batch.
 - `hiqlite-store`: kept by building the whole unit workspace (§1).
   `plurx-cluster-check`, `cluster-integration-tests` and `hiqlite-contract-tests`
   stay in their ci.yml lanes.
-- Memory: two test threads per shard inside the 7 GiB general cap; the
+- Memory: two test threads per shard inside the shard VM's 4 GiB container; the
   `unit-memory-*` labels remain reserved for coverage.
 - Pre-existing failures: the merge-base check diagnoses their origin; it never
   authorizes promotion. Every failing case remains due until a valid positive
@@ -558,7 +561,7 @@ a session asks for it with the `lane` label
 
 ## 10. Proposed: a faster archive and a wider fan-out
 
-[RUST-UNIT-BURST.md](RUST-UNIT-BURST.md); the VM build is §5c.
+[RUST-UNIT-BURST.md](RUST-UNIT-BURST.md); the VM build is §5c. After a loss: its §7.
 
 ## Execution log
 

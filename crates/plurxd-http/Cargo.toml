@@ -11,6 +11,9 @@ repository.workspace = true
 doctest = false
 
 [features]
+# Cluster member builds: replicated Store and Raft. Standalone builds use
+# native SQLite and leave this off; plurxd's `cluster` feature enables it.
+cluster = ["plurx-core/hiqlite-store", "plurxd-admission/cluster", "plurxd-app/cluster", "plurxd-base/cluster", "plurxd-cluster/cluster", "plurxd-media-core/cluster", "plurxd-playback/cluster", "plurxd-telemetry/cluster"]
 # `live-hls-recovery` was a default feature gating the retained growing-HLS
 # engine. It is gone, not because the engine is: nothing in the Makefile,
 # Dockerfile, deploy or scripts ever passed `--no-default-features`, so the
@@ -22,7 +25,9 @@ doctest = false
 # Separate-process daemon tests bind several loopback listeners, launch real
 # voters, and create media with ffmpeg. Keep them out of the ordinary unit lane;
 # validation targets enable them explicitly where those contracts belong.
-cluster-integration-tests = ["plurxd-app/cluster-integration-tests", "plurxd-playback/cluster-integration-tests", "plurxd-media-core/cluster-integration-tests"]
+# Lets the daemon's startup tests own a prebound observation socket.
+test-support = []
+cluster-integration-tests = ["cluster", "plurxd-app/cluster-integration-tests", "plurxd-playback/cluster-integration-tests", "plurxd-media-core/cluster-integration-tests"]
 
 [dependencies]
 plurxd-catalog-http = { path = "../plurxd-catalog-http" }
@@ -55,7 +60,7 @@ hyper-util = { version = "0.1", features = [
     "http2",
     "service",
 ] }
-plurx-core = { path = "../plurx-core", features = ["hiqlite-store"] }
+plurx-core = { path = "../plurx-core" }
 plurx-compat-plex = { path = "../plurx-compat-plex" }
 plurx-compat-jellyfin = { path = "../plurx-compat-jellyfin" }
 serde_urlencoded = { workspace = true }
@@ -79,6 +84,8 @@ sha2 = { workspace = true, features = ["compress"] }
 hmac = { workspace = true }
 base64 = "0.22"
 hex = { workspace = true }
+# X25519 + HKDF + ChaCha20-Poly1305 seal a cluster member's Tailscale join key.
+ring = { workspace = true }
 flate2 = { workspace = true }
 quick-xml = { workspace = true }
 zip = { workspace = true }
@@ -87,6 +94,8 @@ tempfile = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rcgen = { version = "0.14.8", default-features = false, features = ["ring", "pem"] }
+# RFC 3339 times on the shared /system/io shape.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 time = "0.3"
 x509-parser = { version = "0.18", default-features = false, features = ["verify"] }
 zeroize = { workspace = true }

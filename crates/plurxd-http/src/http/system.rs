@@ -10,8 +10,8 @@ use axum::response::IntoResponse;
 use axum::Json;
 use plurx_core::auth;
 #[cfg(test)]
-use plurx_core::cluster::migration::status::DbSnapshotHistogram;
-use plurx_core::cluster::migration::status::{
+use plurx_core::cluster::replication_status::DbSnapshotHistogram;
+use plurx_core::cluster::replication_status::{
     DbSnapshotMetricsSnapshot, DB_SNAPSHOT_HISTOGRAM_BOUNDS_NANOS,
 };
 use plurx_core::domain::{PlaybackEvent, PlaybackEventQuery};
@@ -30,6 +30,9 @@ use crate::state::{AppState, IntegrationMetrics, ScanStatus, StoreMetricsCache, 
 
 #[derive(Serialize)]
 pub struct ServerInfo {
+    /// Additive capability-document features this server reads
+    /// ([`plurx_core::playback::CAPABILITY_FEATURES`]).
+    pub capability_features: &'static [&'static str],
     pub decoder_compaction_contract: &'static str,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_aware_auto_protocol: Option<String>,
@@ -93,6 +96,7 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
         .await?
         .is_some_and(|value| value.trim() == "1");
     Ok(Json(ServerInfo {
+        capability_features: plurx_core::playback::CAPABILITY_FEATURES,
         decoder_compaction_contract: plurx_core::playback::DECODER_COMPACTION_CONTRACT,
         display_aware_auto_protocol: Some("route-v1".to_owned()),
         name,
@@ -435,7 +439,7 @@ pub struct SystemDto {
     /// proxy collapsed distinct clients onto one throttle address.
     pub login_proxy_advisory: bool,
     /// Backend and watch-state convergence, projected without membership data.
-    pub replication: plurx_core::cluster::migration::status::ReplicationStatus,
+    pub replication: plurx_core::cluster::replication_status::ReplicationStatus,
     /// Hardware encoder slots in use, and the cap
     /// (`transcode.max_hw_sessions`). Reported as a pair because either number
     /// alone is unreadable: a start refused while this says 0 of 2 is a very
@@ -2657,8 +2661,6 @@ pub struct SettingsDto {
     pub decoder_health_qualified_artifacts: bool,
     /// Explicit operator override, applied to new copy starts.
     pub hevc_unverified_copy: bool,
-    /// Advisory engine observation, never used to authorize a settings save.
-    pub hevc_header_trace_available: Option<bool>,
     /// What this node measured about itself, and the identity it therefore
     /// plans into. Read-only.
     pub decoder_health_qualification: DecoderHealthQualification,
@@ -3173,7 +3175,6 @@ async fn settings_dto(
             setting(keys::HEVC_UNVERIFIED_COPY).as_deref(),
             false,
         ),
-        hevc_header_trace_available: crate::ffmpeg::hevc_header_trace_available().await,
         decoder_health_qualification: DecoderHealthQualification::of(
             &state.transcode.published_artifact_qualification(),
             decoder_health_requested,
@@ -4776,7 +4777,7 @@ pub async fn update_settings(
     }
     if let Some(on) = req.hevc_unverified_copy {
         // The saved preference is authoritative. No readiness condition is
-        // consulted here, including on a node without trace_headers.
+        // consulted here.
         state
             .store
             .put_setting(keys::HEVC_UNVERIFIED_COPY, if on { "1" } else { "0" })
@@ -5717,7 +5718,189 @@ pub(super) async fn local_node_work(state: &AppState) -> super::internal_activit
         producing: producing_row(state).await,
         offline: json_rows(&offline).unwrap_or_default(),
         scans: scan_rows(state).await.unwrap_or_default(),
+        disk_work: Some(disk_work()),
     }
+}
+
+/// GET /api/v1/system/io — how Cinema is using the library disks, in the
+/// shape Curator and Runner publish too: `devices` (each NFS export a node
+/// reads, its mount paths and how it is answering) and `claims` (the
+/// background reads holding one).
+///
+/// An admin may read it, and so may Curator with the key Cinema already
+/// shares with it (`monarr_api_key`, sent as `Authorization: Bearer`).
+///
+/// Advisory and short-lived: a reader treats it as unknown after `ttl_s`, and
+/// nothing in Cinema waits on a peer's answer. Playback is not a claim here;
+/// it is never admitted against this view.
+pub async fn system_io(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    admin: Result<AdminUser, ApiError>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !curator_key_presented(&state, &headers).await? {
+        admin?;
+    }
+    let mut nodes = vec![(state.node_id.clone(), disk_work())];
+    if let PeerActivityRead::Peers(outcomes) = &peer_activity(&state).await {
+        for (node_id, outcome) in outcomes.iter() {
+            if let PeerActivityOutcome::Answered(snapshot) = outcome {
+                if let Some(work) = snapshot
+                    .node_work
+                    .as_ref()
+                    .and_then(|work| work.disk_work.clone())
+                {
+                    nodes.push((node_id.clone(), work));
+                }
+            }
+        }
+    }
+    Ok(Json(system_io_document(&nodes, crate::state::clock_ms())))
+}
+
+/// Whether the request carries Curator's key as a bearer token. An empty
+/// key matches nothing.
+///
+/// It reads the key from the store, not the node's applied settings view: a
+/// read that decides authentication stays a quorum read, so a node that has
+/// not yet applied a rotated key never admits the old one
+/// (`applied_settings_inventory`).
+async fn curator_key_presented(state: &AppState, headers: &HeaderMap) -> Result<bool, ApiError> {
+    let Some(presented) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(false);
+    };
+    let key = state
+        .store
+        .get_setting(keys::MONARR_API_KEY)
+        .await?
+        .unwrap_or_default();
+    let key = key.trim();
+    Ok(!key.is_empty() && constant_time_eq(presented.as_bytes(), key.as_bytes()))
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
+            == 0
+}
+
+/// Unix milliseconds as an RFC 3339 UTC time, as the shared `/system/io`
+/// shape carries every time.
+fn rfc3339(ms: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+/// Claims and readings stay fresh this long; a reader treats them as unknown after.
+const SYSTEM_IO_TTL_S: u64 = 60;
+
+/// The `/system/io` document from each node's [`disk_work`]. One device per
+/// NFS export, merged across the nodes that mount it: every mount path is a
+/// store, and the device answers with its worst state.
+pub(crate) fn system_io_document(
+    nodes: &[(String, serde_json::Value)],
+    now_ms: i64,
+) -> serde_json::Value {
+    fn rank(state: &str) -> u8 {
+        match state {
+            "saturated" => 2,
+            "strained" => 1,
+            _ => 0,
+        }
+    }
+    let mut claims = Vec::new();
+    let mut devices: Vec<serde_json::Value> = Vec::new();
+    for (node, work) in nodes {
+        if let Some(scan) = work.get("scan").filter(|scan| scan.is_object()) {
+            claims.push(serde_json::json!({
+                "app": "cinema",
+                "device_id": scan.get("disk"),
+                "class": "scan",
+                "kind": "hdr10plus_generation",
+                "bytes_est": serde_json::Value::Null,
+                "started": scan
+                    .get("started_ms")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(rfc3339),
+                "ttl": SYSTEM_IO_TTL_S,
+                "node": node,
+                "title": scan.get("title"),
+            }));
+        }
+        for reading in work
+            .get("disks")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(source) = reading.get("source").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let state = reading
+                .get("pressure")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("ok");
+            let store = serde_json::json!({
+                "path": reading.get("mount_point"),
+                "state": state,
+                "latency_ms": reading.get("read_ms"),
+                "read_bps": reading.get("read_bytes_per_s"),
+                "write_bps": reading.get("write_bytes_per_s"),
+                "node": node,
+                "read_bytes_per_s": reading.get("read_bytes_per_s"),
+                "write_bytes_per_s": reading.get("write_bytes_per_s"),
+                "read_ms": reading.get("read_ms"),
+                "write_ms": reading.get("write_ms"),
+            });
+            match devices
+                .iter_mut()
+                .find(|device| device["device_id"].as_str() == Some(source))
+            {
+                Some(device) => {
+                    if rank(state) > rank(device["state"].as_str().unwrap_or("ok")) {
+                        device["state"] = serde_json::Value::from(state);
+                    }
+                    if let Some(stores) = device["stores"].as_array_mut() {
+                        stores.push(store);
+                    }
+                }
+                None => devices.push(serde_json::json!({
+                    "device_id": source,
+                    "label": source.rsplit(['/', ':']).find(|part| !part.is_empty()).unwrap_or(source),
+                    "kind": "nfs",
+                    "state": state,
+                    "stores": [store],
+                })),
+            }
+        }
+    }
+    serde_json::json!({
+        "app": "cinema",
+        "generated_at": rfc3339(now_ms),
+        "ttl_s": SYSTEM_IO_TTL_S,
+        "devices": devices,
+        "claims": claims,
+    })
+}
+
+/// This node's background disk reads, for the Activity page's Work and
+/// Disks views: the HDR10+ generation scan it runs, the disks it is leaving
+/// alone after a starved read, and how each NFS export is answering.
+pub(crate) fn disk_work() -> serde_json::Value {
+    serde_json::json!({
+        "scan": crate::hdr10plus_generation::scan_status(),
+        "waits": crate::hdr10plus_generation::disk_waits(),
+        "disks": crate::disk_io::readings(),
+    })
 }
 
 async fn offline_work(state: &AppState) -> Result<Vec<OfflineWork>, ApiError> {
@@ -5922,34 +6105,30 @@ fn running_jobs_activity(
     })
 }
 
-/// One capture, in the words an operator needs: which channel, why it is
-/// running, how much longer, how big it has got, and where it is going.
+/// One capture, as the header pill says it to anyone signed in: the channel
+/// and how much longer. The label already carries the title.
+///
+/// Nothing here names the machine or the file. `GET /activity` answers every
+/// household member, and the recording routes already keep a capture's path
+/// and its tuner's node out of what they publish (`PublicDvrRecording`); the
+/// owner is in the recording's diagnostics for those allowed to read them.
+/// The web client builds the same sentence from a recording row
+/// (`dvrRecordingDetail` in `live-tv.js`) while Activity is open, so the two
+/// must stay word for word alike.
 fn dvr_activity_detail(recording: &crate::live_tv::dvr::DvrActivity) -> String {
-    let mut parts = vec![format!(
-        "{} {}",
-        recording.channel_number, recording.channel_name
-    )];
-    if let Some(rule) = &recording.rule_name {
-        parts.push(format!("rule \"{rule}\""));
-    }
-    parts.push(format!("tuner held on {}", recording.owner_node_id));
-    parts.push(format!("{} min left", recording.seconds_left / 60));
-    parts.push(format!(
-        "{:.1} GB",
-        recording.bytes as f64 / 1_000_000_000.0
-    ));
-    if let Some(path) = &recording.path {
-        parts.push(format!("→ {path}"));
-    }
-    parts.join(" · ")
+    let channel = format!("{} {}", recording.channel_number, recording.channel_name);
+    // Rounded like the client's sentence, so the pill does not change its
+    // number when the reader opens Activity.
+    let minutes = (recording.seconds_left.max(0) + 30) / 60;
+    format!("{} · {minutes} min left", channel.trim())
 }
 
 async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
     let mut activities = Vec::new();
 
     // Anything holding a tuner and writing to a disk has to be attributable
-    // from inside the product: what it is, why it chose that work, and a way
-    // to stop it.
+    // from inside the product. The pill says what it is; Activity and
+    // Recordings say why, where and how to stop it, to those allowed to know.
     for recording in state.live_tv.recording_activities() {
         activities.push(Activity {
             kind: "record",
@@ -6418,6 +6597,7 @@ pub async fn activity_detail(
         producing: producing.clone(),
         offline: json_rows(&offline)?,
         scans: scans.clone(),
+        disk_work: user.0.is_admin.then(disk_work),
     };
     nodes.insert(
         state.node_id.clone(),
@@ -6488,6 +6668,20 @@ pub async fn activity_detail(
     if clustered && user.0.is_admin {
         response["node_hostnames"] = serde_json::to_value(&hostnames)
             .map_err(|error| ApiError::Internal(error.to_string()))?;
+    }
+    // The HDR10+ generation tally for the Work tab's background-read card.
+    // An unavailable read leaves the card without its tally, never the page.
+    if user.0.is_admin {
+        if let Ok(counts) = state
+            .store
+            .hdr10plus_generation_counts(
+                plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION,
+            )
+            .await
+        {
+            response["hdr10plus_generation"] = serde_json::to_value(counts)
+                .map_err(|error| ApiError::Internal(error.to_string()))?;
+        }
     }
     // Analysis is an operator concern: keep it out of ordinary household
     // responses, but make it a first-class part of the admin Activity page.
@@ -6847,39 +7041,8 @@ impl FromRef<AppState> for MetricsState {
     }
 }
 
-/// Correlatable timing signals, not Raft authority or physical delivery evidence.
-fn render_cluster_timing_metrics(
-    observations: &crate::cluster::Observations,
-    uptime: std::time::Duration,
-) -> String {
-    let append = observations.append_timing();
-    let wake = observations.monitor_wake();
-    let mut out = format!("# HELP plurx_cluster_timing_epoch_info Process-local timing observation epoch.\n# TYPE plurx_cluster_timing_epoch_info gauge\nplurx_cluster_timing_epoch_info{{epoch=\"{:016x}\"}} 1\nplurx_cluster_timing_uptime_seconds {}\nplurx_cluster_append_observation_evictions_total {}\n", append.process_epoch, uptime.as_secs_f64(), append.evictions);
-    for row in append.rows {
-        let labels = format!("group=\"db\",stage=\"{}\",local=\"{}\",remote=\"{}\",source=\"{}\",term=\"{}\",endpoint=\"{:016x}\"", row.stage.label(), row.local_node, row.remote_node, row.source_epoch, row.term, row.endpoint_fingerprint);
-        for (name, value) in [
-            ("samples_total", row.samples as f64),
-            ("heartbeats_total", row.heartbeats as f64),
-            ("errors_total", row.errors as f64),
-            ("gap_samples_total", row.gap_samples as f64),
-            ("gap_seconds_sum", row.gap_sum_seconds),
-            ("gap_seconds_max", row.gap_max_seconds),
-            ("elapsed_seconds_sum", row.elapsed_sum_seconds),
-            ("elapsed_seconds_max", row.elapsed_max_seconds),
-            ("last_sample_age_seconds", row.since_last_seconds),
-        ] {
-            out.push_str(&format!(
-                "plurx_cluster_append_observation_{name}{{{labels}}} {value}\n"
-            ));
-        }
-    }
-    let labels = format!("source=\"{}\"", wake.instance);
-    out.push_str(&format!("plurx_cluster_serving_monitor_wake_samples_total{{{labels}}} {}\nplurx_cluster_serving_monitor_wake_lateness_seconds_sum{{{labels}}} {}\nplurx_cluster_serving_monitor_wake_lateness_seconds_max{{{labels}}} {}\nplurx_cluster_serving_monitor_wake_lateness_seconds_last{{{labels}}} {}\n",wake.samples,wake.total.as_secs_f64(),wake.maximum.as_secs_f64(),wake.last.as_secs_f64()));
-    out
-}
-
 fn render_passive_membership_metrics(
-    view: plurx_core::cluster::membership::PassiveMembershipMetricsView,
+    view: plurx_core::cluster::membership_types::PassiveMembershipMetricsView,
 ) -> String {
     let mut out = format!(
         "# HELP plurx_cluster_replicated Whether this process is configured as a replicated cluster node.\n\
@@ -6936,7 +7099,7 @@ fn render_passive_membership_metrics(
 }
 
 fn render_passive_raft_metrics(
-    view: plurx_core::cluster::migration::status::PassiveRaftMetricsView,
+    view: plurx_core::cluster::replication_status::PassiveRaftMetricsView,
 ) -> String {
     let mut out = format!(
         "# HELP plurx_raft_metric_sample_valid Whether the named Raft sample is present and fresh.\n\
@@ -7081,7 +7244,7 @@ fn render_snapshot_metrics(out: &mut String, snapshot: DbSnapshotMetricsSnapshot
 /// Cluster facade B2: peer-directory reads by outcome. Loaded at scrape time
 /// from atomics; no Store read, no timer.
 fn render_cluster_directory_metrics(
-    reads: plurx_core::cluster::membership::directory::DirectoryReadCounts,
+    reads: plurx_core::cluster::membership_types::PeerDirectoryReadCounts,
 ) -> String {
     format!(
         "# HELP plurx_cluster_directory_reads_total Peer-directory reads by outcome: hit answered from the cached roster snapshot, reload a local read that replaced it, uncached a local read that could not be cached (no applied-mark stamp, or the roster moved during the read).\n\
@@ -7097,7 +7260,7 @@ fn render_cluster_directory_metrics(
 /// against. Loaded at scrape time from atomics; no Store read, no timer.
 fn render_applied_view_metrics(
     observation: &plurx_core::store::AppliedViewObservation,
-    wait: &crate::cluster::ReadPoolWait,
+    wait: Option<&crate::cluster::ReadPoolWait>,
 ) -> String {
     let mut out = String::from(
         "# HELP plurx_applied_view_reads_total Applied-view reads by view and by what answered: view is this node's own replica (on SQLite, the only copy), authority a quorum read, with the reason the view could not answer.\n\
@@ -7152,11 +7315,14 @@ fn render_applied_view_metrics(
             observation.failed_replacements,
         ));
     }
+    let Some(wait) = wait else {
+        return out;
+    };
     out.push_str(
         "# HELP plurx_hiqlite_read_pool_wait_seconds Time a local replicated-store query waited for a read-pool connection before it ran.\n\
          # TYPE plurx_hiqlite_read_pool_wait_seconds histogram\n",
     );
-    for (bound, count) in wait.buckets {
+    for &(bound, count) in &wait.buckets {
         out.push_str(&format!(
             "plurx_hiqlite_read_pool_wait_seconds_bucket{{le=\"{}\"}} {count}\n",
             prometheus_seconds_label(bound)
@@ -7179,6 +7345,10 @@ fn render_applied_view_metrics(
 fn render_writer_abandoned_replies(
     rows: impl IntoIterator<Item = crate::cluster::WriterReplyObservation>,
 ) -> String {
+    let mut rows = rows.into_iter().peekable();
+    if rows.peek().is_none() {
+        return String::new();
+    }
     let mut out = String::from(
         "# HELP plurx_hiqlite_writer_abandoned_replies_total Replicated-store writer replies whose requester (a cancelled Raft apply, or a teardown) had stopped waiting, by request and by whether the abandoned result was an error. The write itself committed or rolled back as usual; an error's text is in the node log.\n\
          # TYPE plurx_hiqlite_writer_abandoned_replies_total counter\n",
@@ -7480,34 +7650,30 @@ pub(crate) async fn metrics(
     let raft_metrics = render_passive_raft_metrics(state.cluster_observations.raft())
         + &render_applied_view_metrics(
             &state.applied.observation(),
-            &state.cluster_observations.read_pool_wait(),
+            state.cluster_observations.read_pool_wait().as_ref(),
         )
         + &render_writer_abandoned_replies(state.cluster_observations.writer_replies())
         + &render_cluster_directory_metrics(state.cluster_directory.reads())
-        + &render_cluster_timing_metrics(&state.cluster_observations, state.started_at.elapsed());
+        + &state
+            .cluster_observations
+            .timing_prometheus(state.started_at.elapsed());
     let membership_metrics =
         render_passive_membership_metrics(state.cluster_observations.members());
     let process_metrics = format!(
         "# HELP plurx_cache_protected_entries Cache entries protected from housekeeping by active playback.\n\
          # TYPE plurx_cache_protected_entries gauge\n\
-         plurx_cache_protected_entries{{reason=\"active_playback\"}} {active_cache_entries}\n{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
+         plurx_cache_protected_entries{{reason=\"active_playback\"}} {active_cache_entries}\n{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
         state.offline.prometheus(),
         crate::watched::prometheus(),
         crate::library_search::prometheus(),
         // Every child by priority class (plan P-02 §3.2): what this node's
         // hardware is being spent on, and whether the kernel honoured it.
         plurx_core::process::priority::prometheus(),
-        plurx_core::store::prometheus_store_operations(),
+        state.cluster_observations.replicated_store_prometheus(),
         plurx_core::store::prometheus_sqlite_health(),
         crate::store_result::prometheus(),
         plurx_core::scan::prometheus_scan_walk(),
         plurx_core::metadata::prometheus_provider_requests(),
-        // Stays at zero on a healthy node and on an unclustered one. It moves
-        // only when this process declined the cluster's singleton work because
-        // it could not read committed membership — a state nothing else in
-        // this exposition would show.
-        plurx_core::cluster::membership::prometheus_cluster_job_authority(),
-        plurx_core::cluster::membership::prometheus_cluster_activity_authority(),
         super::internal_activity::prometheus_cluster_activity(),
         super::prometheus_handler_deadlines(),
         crate::ffmpeg::engine_attestation_prometheus(),
@@ -7516,7 +7682,7 @@ pub(crate) async fn metrics(
         super::prometheus_http_request_metrics(),
         crate::panics::prometheus_panics(),
         crate::state::fragment_index_validation_prometheus() + &super::browse::detail_projection_prometheus(),
-        crate::subtitle_source::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
+        crate::subtitle_source::prometheus() + &crate::subtitle_translation::ttfc::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
     );
     let process_metrics =
         process_metrics + &super::shared_source_playback::source_start_refusals_prometheus();

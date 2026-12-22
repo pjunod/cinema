@@ -77,6 +77,26 @@ pub(crate) fn current(session_id: &str) -> (bool, bool) {
     }
 }
 
+/// What a live rolling session's writer reports about HDR10+, for its
+/// sent-stream description: `Some((carrying, generated))` once the writer has
+/// an outcome. `None` while the first fragment is pending, and once no writer
+/// is registered — one that never carried it and one that has finished look
+/// the same here, so the description says nothing and the start response's
+/// answer stands.
+pub(crate) fn outcome(session_id: &str) -> Option<(bool, bool)> {
+    let sessions = registry().lock().expect("rolling HDR10+ registry");
+    let (report, generated) = sessions.get(session_id)?;
+    if report.has_changed().is_err() {
+        return None;
+    }
+    let carrying = match *report.borrow() {
+        RollingHdr10PlusState::Pending => return None,
+        RollingHdr10PlusState::Carrying => true,
+        RollingHdr10PlusState::NotCarried(_) => false,
+    };
+    Some((carrying, *generated))
+}
+
 /// Wait at most until `deadline` for the first fragment's outcome. Anything
 /// but a bound clock reads as not carried, so the start never claims it.
 pub(crate) async fn carried_by(
@@ -282,7 +302,7 @@ pub(crate) fn rolling_carriage(
     use plurx_core::transcode::{Pipeline, VideoCodec};
     if plan.options().pipeline != Pipeline::Hdr10Passthrough
         || plan.codec_contract().codec != VideoCodec::Hevc
-        || file.hdr_format.as_deref() != Some("HDR10+")
+        || !plurx_core::playback::is_hdr10plus(file)
     {
         return None;
     }

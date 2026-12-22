@@ -103,6 +103,7 @@ struct Fixture {
 fn media_file(path: PathBuf) -> MediaFile {
     let metadata = std::fs::metadata(&path).expect("source metadata");
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 100,
         item_id: 10,
@@ -129,6 +130,7 @@ fn media_file(path: PathBuf) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000_000),
         audio_streams: Vec::new(),
         subtitle_streams: Vec::new(),

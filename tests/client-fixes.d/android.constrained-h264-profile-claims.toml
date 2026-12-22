@@ -1,7 +1,0 @@
-[[fixes]]
-id = "android.constrained-h264-profile-claims"
-commits = ["f845aad95e4a2eef15fe63fd437920ccfb4badb0", "6e7dab4d5fda7ba94b1c0197a9ab78180ddd3aa1"]
-source = "clients/android/app/src/main/java/tv/plurx/app/data/Caps.kt"
-source_anchor = 'AVCProfileConstrainedHigh -> "constrainedhigh"'
-test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
-test_anchor = "fun constrainedH264ProfilesKeepTheirOwnNamesAndMeasuredWidths()"

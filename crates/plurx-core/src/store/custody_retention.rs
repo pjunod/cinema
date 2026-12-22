@@ -7,19 +7,25 @@
 //! replaced under their own names with one added clause. SQLite installs them
 //! as one migration step; hiqlite installs them as an idempotent,
 //! shape-verified extension whose marker an older binary never reads.
+#[cfg(any(test, feature = "hiqlite-store"))]
 use std::sync::LazyLock;
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 use crate::error::StoreError;
 
 pub(crate) const SCHEMA: &str = include_str!("background_jobs_custody_retention.sql");
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN \
     ('background_custody_retention_schema','background_job_enqueue_command',\
     'background_job_maintenance_command','background_source_custody_owner_work') \
     AND sql IS NOT NULL ORDER BY name";
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const MARKER_SQL: &str =
     "SELECT count(*) AS count FROM background_custody_retention_schema WHERE singleton=1 AND version=1";
+#[cfg(any(test, feature = "hiqlite-store"))]
 const MARKER_TABLE: &str = "background_custody_retention_schema";
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn statements() -> Vec<String> {
     SCHEMA
         .split("-- next statement")
@@ -29,6 +35,7 @@ pub(crate) fn statements() -> Vec<String> {
         .collect()
 }
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 fn rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreError> {
     let mut query = conn.prepare(SHAPE_SQL)?;
     let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -39,6 +46,7 @@ fn rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreError
 /// The installed shape, from a fresh SQLite catalogue migrated to the current
 /// schema: the triggers reference most of the queue, so the whole catalogue is
 /// their dependency.
+#[cfg(any(test, feature = "hiqlite-store"))]
 static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
     // The shape this extension installs: the catalogue before the
     // source-lease expand rewrote it (`source_leases::accepts_extension_shape`
@@ -51,6 +59,7 @@ static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
 
 /// `None` before the extension (no marker table: the older triggers are in
 /// place), `Some(1)` for its exact shape; anything in between is refused.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreError> {
     if !shape.iter().any(|(name, _)| name == MARKER_TABLE) {
         Ok(None)

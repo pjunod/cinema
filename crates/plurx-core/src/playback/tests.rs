@@ -3,6 +3,7 @@ use crate::domain::{AudioStream, DolbyVisionFacts, MediaFile};
 
 fn file(container: &str, vcodec: &str, acodec: &str) -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -24,6 +25,7 @@ fn file(container: &str, vcodec: &str, acodec: &str) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(8_000_000),
         audio_streams: vec![AudioStream {
             index: 0,
@@ -251,6 +253,92 @@ fn hdr_forces_transcode_on_sdr_profile() {
     let d = decide(&f, default_profile(), &RenderCaps::proven(true));
     assert_eq!(d.method, PlaybackMethod::Transcode);
     assert!(d.reasons.iter().any(|r| r.contains("HDR")));
+}
+
+// HDR10+ is an attribute of an "hdr10" delivery: a copy keeps the title's
+// metadata and says so beside the unchanged grade; a transcode answers only
+// once its session knows; a plain HDR10 title answers nothing.
+#[test]
+fn an_hdr10plus_title_copied_reports_hdr10plus_beside_the_hdr10_grade() {
+    use super::hdr10plus_rows::Hdr10PlusDelivered;
+    let mut plus = file("mkv", "hevc", "aac");
+    plus.bit_depth = Some(10);
+    plus.hdr = Some("hdr10".to_owned());
+    plus.hdr_format = Some("HDR10+".to_owned());
+    let native = profile("directplay-any").expect("profile");
+    let copied = decide(&plus, native, &RenderCaps::proven(true));
+    assert_ne!(copied.method, PlaybackMethod::Transcode);
+    assert_eq!(
+        copied.delivered_dynamic_range, "hdr10",
+        "the control token is unchanged"
+    );
+    assert_eq!(copied.delivered_hdr10plus, Some(Hdr10PlusDelivered::Copied));
+    let wire = serde_json::to_value(&copied).expect("decision");
+    assert_eq!(wire["delivered_dynamic_range"], "hdr10");
+    assert_eq!(wire["delivered_hdr10plus"], "copied");
+
+    let transcoded = decide(&plus, default_profile(), &RenderCaps::proven(true));
+    assert_eq!(transcoded.method, PlaybackMethod::Transcode);
+    assert_eq!(transcoded.delivered_hdr10plus, None);
+    assert!(serde_json::to_value(&transcoded)
+        .expect("decision")
+        .get("delivered_hdr10plus")
+        .is_none());
+
+    let mut plain = plus.clone();
+    plain.hdr_format = Some("HDR10".to_owned());
+    assert_eq!(
+        decide(&plain, native, &RenderCaps::proven(true)).delivered_hdr10plus,
+        None
+    );
+}
+
+// A Dolby Vision hybrid keeps its Dolby Vision label; its HDR10 base's own
+// HDR10+ is the separate authored fact. It counts as HDR10+ only for an
+// HDR10 delivery: a delivery that keeps Dolby Vision is answered by its
+// profile, so it reports none.
+#[test]
+fn a_dolby_vision_hybrid_reports_its_own_hdr10plus_only_when_delivered_as_hdr10() {
+    use super::hdr10plus_rows::Hdr10PlusDelivered;
+    let mut hybrid = file("mkv", "hevc", "aac");
+    hybrid.bit_depth = Some(10);
+    hybrid.hdr = Some("dolby_vision".to_owned());
+    hybrid.hdr_format = Some("Dolby Vision · Profile 8.1 (HDR10-compatible)".to_owned());
+    hybrid.dolby_vision.profile = Some(8);
+    hybrid.dolby_vision.bl_compat_id = Some(1);
+    assert!(!is_hdr10plus(&hybrid), "unobserved");
+    hybrid.hdr10plus_authored = Some(false);
+    assert!(!is_hdr10plus(&hybrid), "observed without HDR10+");
+    hybrid.hdr10plus_authored = Some(true);
+    assert!(is_hdr10plus(&hybrid));
+    for method in [PlaybackMethod::DirectPlay, PlaybackMethod::Remux] {
+        assert_eq!(
+            delivered_hdr10plus(&hybrid, method, "hdr10"),
+            Some(Hdr10PlusDelivered::Copied),
+            "{method:?}: the HDR10 base keeps the title's own messages"
+        );
+        assert_eq!(
+            delivered_hdr10plus(&hybrid, method, "dolby_vision"),
+            None,
+            "{method:?}: a Dolby Vision delivery is answered by its profile"
+        );
+    }
+    assert_eq!(
+        delivered_hdr10plus(&hybrid, PlaybackMethod::Transcode, "hdr10"),
+        None
+    );
+    assert!(delivery_counts_hdr10plus(&hybrid, false));
+    assert!(!delivery_counts_hdr10plus(&hybrid, true));
+    // A plain HDR10+ title is never a Dolby Vision delivery; the label alone
+    // still decides it.
+    let mut plus = file("mkv", "hevc", "aac");
+    plus.hdr = Some("hdr10".to_owned());
+    plus.hdr_format = Some("HDR10+".to_owned());
+    assert!(is_hdr10plus(&plus));
+    assert_eq!(
+        delivered_hdr10plus(&plus, PlaybackMethod::Remux, "hdr10"),
+        Some(Hdr10PlusDelivered::Copied)
+    );
 }
 
 // A browser that reports HEVC (e.g. Safari) turns a would-be transcode into
@@ -679,6 +767,97 @@ fn dolby_vision_is_not_handed_to_a_browser_that_cannot_decode_it() {
     );
 }
 
+/// Dolby Vision found only in the pictures (a verified packet sample, no
+/// configuration record) reaches every client as its base layer: a copy
+/// carries no signalling, so there is nothing to strip and nothing a DV
+/// decoder would act on.
+#[test]
+fn in_band_only_dolby_vision_is_routed_by_its_base_layer() {
+    let mut sampled = file("mkv", "hevc", "aac");
+    sampled.hdr = Some("dolby_vision".to_owned());
+    sampled.hdr_format = Some("Dolby Vision · Profile 8 (HDR10-compatible)".to_owned());
+    sampled.dolby_vision = DolbyVisionFacts {
+        profile: Some(8),
+        rpu_present: Some(true),
+        in_band_only: true,
+        ..DolbyVisionFacts::default()
+    };
+    let client = |dolby: bool| {
+        let mut profile = caps_profile(
+            vec!["mkv".into(), "mp4".into()],
+            vec!["hevc".into(), "h264".into()],
+            vec!["aac".into()],
+            None,
+            true,
+            dolby,
+        );
+        if dolby {
+            profile.dolby_vision_profiles = vec![8];
+        }
+        profile
+    };
+    assert!(dolby_vision_in_band_only(&sampled));
+
+    // Without Dolby Vision: the HDR10 base direct-plays, as it did before the
+    // scanner could see the RPUs. No strip remux for a record that is absent.
+    let chrome = decide(&sampled, &client(false), &RenderCaps::proven(true));
+    assert_eq!(chrome.method, PlaybackMethod::DirectPlay);
+    assert!(!chrome.preserve_dolby_vision);
+
+    // With Dolby Vision: the copy is not claimed as Dolby Vision, because it
+    // hands the decoder no configuration to act on.
+    let safari = client(true);
+    assert!(!safari.decodes_dolby_vision_as_copied(&sampled));
+    let safari = decide(&sampled, &safari, &RenderCaps::proven(true));
+    assert_eq!(safari.method, PlaybackMethod::DirectPlay);
+    assert!(!safari.preserve_dolby_vision);
+
+    // A client that normalizes Dolby Vision through a copy remux (Apple)
+    // has nothing to normalize: the HDR10 base direct-plays.
+    let mut apple = client(true);
+    apple.remux_dolby_vision = true;
+    let apple = decide(&sampled, &apple, &RenderCaps::proven(true));
+    assert_eq!(
+        apple.method,
+        PlaybackMethod::DirectPlay,
+        "{:?}",
+        apple.reasons
+    );
+    // And the base layer's own HDR still has to be presentable: a DV client
+    // whose display never proved HDR is not excused by a claim it cannot use.
+    let mut unproven = client(true);
+    unproven.supports_hdr = false;
+    assert!(
+        !evaluate(&sampled, &unproven, &RenderCaps::default())
+            .0
+            .hdr_ok
+    );
+
+    // The same row from a declared record keeps its earlier routing.
+    let mut declared = sampled.clone();
+    declared.dolby_vision.in_band_only = false;
+    declared.dolby_vision.bl_compat_id = Some(1);
+    assert!(!dolby_vision_in_band_only(&declared));
+    assert!(decide(&declared, &client(true), &RenderCaps::proven(true)).preserve_dolby_vision);
+    assert_eq!(
+        decide(&declared, &client(false), &RenderCaps::proven(true)).method,
+        PlaybackMethod::Remux
+    );
+
+    // A sampled Profile 5 has no base any client can watch without its RPUs:
+    // it is never handed over as a copy, and it needs the RPU renderer.
+    let mut p5 = sampled.clone();
+    p5.hdr_format = Some("Dolby Vision · Profile 5".to_owned());
+    p5.dolby_vision.profile = Some(5);
+    let mut p5_client = client(true);
+    p5_client.dolby_vision_profiles = vec![5];
+    assert!(!p5_client.decodes_dolby_vision_as_copied(&p5));
+    assert!(dolby_vision_needs_rpu_render(&p5));
+    let p5_decision = decide(&p5, &p5_client, &RenderCaps::proven(true));
+    assert_eq!(p5_decision.method, PlaybackMethod::Transcode);
+    assert!(!p5_decision.preserve_dolby_vision);
+}
+
 /// "I do Dolby Vision" is a claim about the format. Dual-layer needs a
 /// claim about the *profile*.
 ///
@@ -703,6 +882,7 @@ fn a_blanket_dolby_vision_claim_is_not_a_claim_about_dual_layer() {
         bl_compat_id: Some(1),
         el_present: Some(true),
         rpu_present: Some(true),
+        in_band_only: false,
     };
     let client = |dolby: bool| {
         caps_profile(
@@ -803,6 +983,7 @@ fn a_blanket_dolby_vision_claim_is_not_a_claim_about_dual_layer() {
             // enhancement layer. The profile is the answer, not this.
             el_present: Some(true),
             rpu_present: Some(true),
+            in_band_only: false,
         };
         let decided = decide(&single, &client(true), &RenderCaps::proven(true));
         assert_eq!(decided.method, PlaybackMethod::DirectPlay, "{label}");
@@ -974,6 +1155,7 @@ fn dolby_vision_facts_come_from_the_columns_before_the_label() {
         bl_compat_id: Some(6),
         el_present: Some(true),
         rpu_present: Some(true),
+        in_band_only: false,
     };
     assert_eq!(dolby_vision_profile(&file), Some(7));
     assert!(has_compatible_dv_base(&file));
@@ -1068,6 +1250,7 @@ fn the_grade_is_the_highest_all_three_parties_admit() {
         hdr10_passthrough: false,
         hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
         dolby_vision_convert: false,
+        video_codec_tags_recorded: false,
     };
     let no_rpu = RenderCaps {
         dv_strippable: true,
@@ -1075,6 +1258,7 @@ fn the_grade_is_the_highest_all_three_parties_admit() {
         hdr10_passthrough: true,
         hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
         dolby_vision_convert: false,
+        video_codec_tags_recorded: false,
     };
     let nothing = RenderCaps::strip_only(true);
 
@@ -2355,6 +2539,7 @@ fn the_hdr10_rung_is_refused_for_every_source_it_was_not_measured_on() {
         hdr10_passthrough: false,
         hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
         dolby_vision_convert: false,
+        video_codec_tags_recorded: false,
     };
     let d = decide(&uhd, &capped, &unproved);
     assert_eq!(d.transcode_grade, OutputGrade::Sdr);
@@ -2492,6 +2677,7 @@ fn a_delivery_that_encodes_nothing_reports_no_grade() {
         hdr10_passthrough: true,
         hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
         dolby_vision_convert: false,
+        video_codec_tags_recorded: false,
     };
     let manual = decide_forced(&p5, &client, Force::Transcode, &unproved);
     assert_eq!(manual.transcode_grade, OutputGrade::Sdr);
@@ -3103,4 +3289,224 @@ fn nothing_is_claimed_about_a_file_that_was_never_probed() {
     assert_eq!(prefer_segmented(Some(0)), None);
     assert!(prefer_segmented(Some(20_000_000)).is_some());
     assert!(prefer_segmented(Some(69_000_000)).is_some());
+}
+
+fn packaged(container: &str, codec: &str, tag: Option<&str>) -> MediaFile {
+    let mut packaged = file(container, codec, "aac");
+    packaged.video_codec_tag = tag.map(str::to_owned);
+    packaged
+}
+
+/// A server whose catalogue has every video codec tag recorded.
+fn tags_recorded() -> RenderCaps {
+    RenderCaps {
+        video_codec_tags_recorded: true,
+        ..RenderCaps::proven(true)
+    }
+}
+
+/// A decoder is not a player: a client that reads a codec from some
+/// packagings and not others says so, and only those direct-play. Everything
+/// else it claims is untouched.
+#[test]
+fn a_packaging_claim_direct_plays_only_what_the_client_reads() {
+    let rendered = tags_recorded();
+    let client = claimed_profile(
+        r#"{"v":2,"video":[{"codec":"h264"},
+            {"codec":"mpeg4","packaging":[{"container":"mp4"},{"container":"MKV","track":"native"}]},
+            {"codec":"vc1","packaging":[{"container":"mkv","track":"vfw"}]},
+            {"codec":"vvc","packaging":[{"container":"mp4"}]}],
+            "audio":["aac"],"containers":["mkv","mp4"]}"#,
+    );
+    let method = |file: &MediaFile| decide(file, &client, &rendered).method;
+
+    for readable in [
+        packaged("mp4", "mpeg4", Some("mp4v")),
+        packaged("mkv", "mpeg4", None),
+        packaged("mkv", "vc1", Some("wvc1")),
+        packaged("mp4", "vvc", Some("vvc1")),
+        // No packaging on the entry: the containers list alone decides.
+        packaged("mkv", "h264", Some("h264")),
+    ] {
+        assert_eq!(
+            method(&readable),
+            PlaybackMethod::DirectPlay,
+            "{:?} in {:?} tagged {:?}",
+            readable.video_codec,
+            readable.container,
+            readable.video_codec_tag
+        );
+    }
+
+    for unreadable in [
+        // A remux from AVI: the Matroska track names its codec by FourCC.
+        packaged("mkv", "mpeg4", Some("xvid")),
+        // The native VC-1 mapping, where only the FourCC one is read.
+        packaged("mkv", "vc1", None),
+        packaged("mkv", "vvc", None),
+    ] {
+        let decision = decide(&unreadable, &client, &rendered);
+        assert_eq!(
+            decision.method,
+            PlaybackMethod::Transcode,
+            "{:?} in {:?} tagged {:?}",
+            unreadable.video_codec,
+            unreadable.container,
+            unreadable.video_codec_tag
+        );
+        assert!(
+            decision
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("is not readable from this mkv packaging")),
+            "{:?}",
+            decision.reasons
+        );
+    }
+}
+
+/// The codec tag column was added to catalogues that already held files.
+/// Until its backfill is stamped complete, a Matroska row without a tag may
+/// be a `V_MS/VFW/FOURCC` track nobody has looked at, so it is not read as
+/// the native mapping. Containers with one mapping are unaffected.
+#[test]
+fn a_matroska_row_without_a_tag_is_native_only_once_every_tag_is_recorded() {
+    let client = claimed_profile(
+        r#"{"v":2,"video":[{"codec":"mpeg4","packaging":[{"container":"mp4"},{"container":"mkv"}]}],
+            "audio":["aac"],"containers":["mkv","mp4"]}"#,
+    );
+    let untagged = packaged("mkv", "mpeg4", None);
+    let backfilling = RenderCaps::proven(true);
+    assert!(!backfilling.video_codec_tags_recorded);
+    assert_eq!(
+        decide(&untagged, &client, &backfilling).method,
+        PlaybackMethod::Transcode
+    );
+    assert_eq!(
+        decide(&untagged, &client, &tags_recorded()).method,
+        PlaybackMethod::DirectPlay
+    );
+    // The backfill reads a row's stored probe. A row without one was never
+    // looked at, so the stamp says nothing about its tag.
+    let mut never_probed = untagged.clone();
+    never_probed.probed = false;
+    assert_eq!(
+        decide(&never_probed, &client, &tags_recorded()).method,
+        PlaybackMethod::Transcode
+    );
+    for (container, tag, expected) in [
+        ("mp4", None, PlaybackMethod::DirectPlay),
+        ("mp4", Some("mp4v"), PlaybackMethod::DirectPlay),
+        ("mkv", Some("xvid"), PlaybackMethod::Transcode),
+    ] {
+        assert_eq!(
+            decide(&packaged(container, "mpeg4", tag), &client, &backfilling).method,
+            expected,
+            "{container} tagged {tag:?}"
+        );
+    }
+}
+
+/// A packaging claim names files. A remux hands the client the same stream
+/// in fragmented MP4, which no claim covers, so a packaging-bound codec is
+/// delivered as the file itself or re-encoded, never copied.
+#[test]
+fn a_packaging_bound_codec_is_never_copied_into_a_remux() {
+    let client = claimed_profile(
+        r#"{"v":2,"video":[{"codec":"h264"},
+            {"codec":"mpeg4","packaging":[{"container":"mp4"},{"container":"mkv"}]}],
+            "audio":["aac"],"containers":["mkv","mp4"]}"#,
+    );
+    let rendered = tags_recorded();
+    // Readable where it sits, but the sound needs converting.
+    let mut foreign_audio = packaged("mkv", "mpeg4", None);
+    foreign_audio.audio_streams[0].codec = "dts".to_owned();
+    let decision = decide(&foreign_audio, &client, &rendered);
+    assert_eq!(decision.method, PlaybackMethod::Transcode);
+    assert!(
+        decision
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("claimed for whole files only")),
+        "{:?}",
+        decision.reasons
+    );
+    // A manual sync correction also needs ffmpeg.
+    let mut offset = packaged("mp4", "mpeg4", Some("mp4v"));
+    offset.audio_offset_ms = 120;
+    assert_eq!(
+        decide(&offset, &client, &rendered).method,
+        PlaybackMethod::Transcode
+    );
+    // A codec with no packaging claim is copied as before.
+    let mut ordinary = packaged("mkv", "h264", None);
+    ordinary.audio_streams[0].codec = "dts".to_owned();
+    assert_eq!(
+        decide(&ordinary, &client, &rendered).method,
+        PlaybackMethod::Remux
+    );
+    assert!(client.video_copy_needs_source_packaging(&foreign_audio));
+    assert!(!client.video_copy_needs_source_packaging(&ordinary));
+
+    // A direct play is "not a transcode", which the HLS preparation and the
+    // candidate catalogue used to read as "the video may be copied". For a
+    // packaging-bound codec it may not, whatever the method.
+    let direct = packaged("mkv", "mpeg4", None);
+    let direct_decision = decide(&direct, &client, &rendered);
+    assert_eq!(direct_decision.method, PlaybackMethod::DirectPlay);
+    assert!(!client.admits_video_copy(&direct, &direct_decision));
+    let ordinary_decision = decide(&ordinary, &client, &rendered);
+    assert!(client.admits_video_copy(&ordinary, &ordinary_decision));
+    let direct_h264 = packaged("mkv", "h264", None);
+    assert!(client.admits_video_copy(&direct_h264, &decide(&direct_h264, &client, &rendered)));
+    let refused = packaged("mkv", "mpeg4", Some("xvid"));
+    assert!(!client.admits_video_copy(&refused, &decide(&refused, &client, &rendered)));
+}
+
+/// One entry that makes no statement leaves its codec to the containers
+/// list, a track kind this server does not know matches no file, and a
+/// document without the field serializes as it always did.
+#[test]
+fn a_packaging_claim_is_exhaustive_only_when_every_entry_makes_one() {
+    let mixed = claimed_profile(
+        r#"{"v":2,"video":[{"codec":"mpeg4","max_height":1080,"packaging":[{"container":"mp4"}]},
+            {"codec":"mpeg4","max_height":480}],
+            "audio":["aac"],"containers":["mkv","mp4"]}"#,
+    );
+    assert!(mixed.video_packaging.is_empty());
+    // So the codec is claimed as any unpackaged one is: by container alone.
+    assert_eq!(
+        decide(
+            &packaged("mkv", "mpeg4", Some("xvid")),
+            &mixed,
+            &tags_recorded()
+        )
+        .method,
+        PlaybackMethod::DirectPlay
+    );
+
+    let newer = claimed_profile(
+        r#"{"v":2,"video":[{"codec":"mpeg4","packaging":[{"container":"mkv","track":"segmented"}]}],
+            "audio":["aac"],"containers":["mkv"]}"#,
+    );
+    let rendered = tags_recorded();
+    assert_eq!(
+        decide(&packaged("mkv", "mpeg4", None), &newer, &rendered).method,
+        PlaybackMethod::Transcode
+    );
+    // Nor does it match a row whose own kind is unknown.
+    assert_eq!(
+        decide(
+            &packaged("mkv", "mpeg4", None),
+            &newer,
+            &RenderCaps::proven(true)
+        )
+        .method,
+        PlaybackMethod::Transcode
+    );
+
+    let plain: DeviceCaps =
+        serde_json::from_str(r#"{"v":2,"video":[{"codec":"hevc"}]}"#).expect("caps parse");
+    let stored = serde_json::to_string(&plain.video).expect("caps serialize");
+    assert!(!stored.contains("packaging"), "{stored}");
 }

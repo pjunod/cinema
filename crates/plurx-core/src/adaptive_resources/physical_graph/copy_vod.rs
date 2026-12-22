@@ -75,6 +75,10 @@ pub(in crate::adaptive_resources) struct CopyProcessClosure {
     executable_sha256: [u8; 32],
     terminal: CopyTaskTerminal,
     start_disposition: CopyStartDisposition,
+    /// The root's own process group when it was launched with kernel-denied
+    /// process creation; `None` for any other launch. Closure semantics do not
+    /// depend on it; only the live extinct-copy demotion requires it.
+    no_fork_group: Option<u32>,
 }
 impl CopyProcessClosure {
     pub(in crate::adaptive_resources) fn matches(&self, graph: &SealedPhysicalGraph) -> bool {
@@ -111,6 +115,9 @@ impl CopyProcessClosure {
     }
     pub(in crate::adaptive_resources) fn start_disposition(&self) -> CopyStartDisposition {
         self.start_disposition
+    }
+    pub(in crate::adaptive_resources) fn no_fork_group(&self) -> Option<u32> {
+        self.no_fork_group
     }
 }
 
@@ -787,30 +794,35 @@ impl SealedPhysicalGraph {
             || owned.job.is_none()
             || owned.pipes_claimed
             || owned.child.stdin.is_some()
-            || owned.child.stdout.is_none()
-            || owned.child.stderr.is_none()
+            || (!owned.unclaimed_pipes_closed
+                && (owned.child.stdout.is_none() || owned.child.stderr.is_none()))
         {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "original copy root or unclaimed pipes remain unresolved",
             ));
         }
-        let stdout = owned
-            .child
-            .stdout
-            .take()
-            .expect("validated original stdout");
-        let stderr = owned
-            .child
-            .stderr
-            .take()
-            .expect("validated original stderr");
-        let stdout_close = super::finite_pipes::close_unclaimed_stdout(stdout);
-        let stderr_close = super::finite_pipes::close_unclaimed_stderr(stderr);
-        if let Err(error) = stdout_close.and(stderr_close) {
-            members.copy_hold = Some(CopyTaskHoldReason::PipeCloseFailed);
-            return Err(error);
+        if !owned.unclaimed_pipes_closed {
+            let stdout = owned
+                .child
+                .stdout
+                .take()
+                .expect("validated original stdout");
+            let stderr = owned
+                .child
+                .stderr
+                .take()
+                .expect("validated original stderr");
+            let stdout_close = super::finite_pipes::close_unclaimed_stdout(stdout);
+            let stderr_close = super::finite_pipes::close_unclaimed_stderr(stderr);
+            if let Err(error) = stdout_close.and(stderr_close) {
+                members.copy_hold = Some(CopyTaskHoldReason::PipeCloseFailed);
+                return Err(error);
+            }
+            owned.unclaimed_pipes_closed = true;
         }
+        #[cfg(target_os = "linux")]
+        super::finite_native::close_original_root(&mut members, root.index)?;
         let image = image.take().expect("validated original fixed copy image");
         let closure = CopyRootOnlyClosure {
             binding: self.custody.binding,
@@ -867,6 +879,7 @@ impl SealedPhysicalGraph {
             process: root.process,
             control: root.job.as_ref().and_then(ChildJob::registered_control),
         };
+        let no_fork_group = root.no_fork_group;
         let writer = &members.writers[0];
         let record = writer
             .copy
@@ -912,6 +925,8 @@ impl SealedPhysicalGraph {
                 return Err(io::Error::other("copy process closure uncertainty held"));
             }
         };
+        #[cfg(target_os = "linux")]
+        super::finite_native::close_original_root(&mut members, selected_root.index)?;
         let record = members.writers[0]
             .copy
             .as_ref()
@@ -929,6 +944,7 @@ impl SealedPhysicalGraph {
             executable_sha256: image.sha256,
             terminal,
             start_disposition,
+            no_fork_group,
         };
         members.roots.clear();
         members.copy_process_closed = true;

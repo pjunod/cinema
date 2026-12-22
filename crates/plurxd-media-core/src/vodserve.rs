@@ -435,6 +435,42 @@ pub struct VodHlsFacts {
     pub(crate) response_owner: ResponseOwner,
 }
 
+impl VodHlsFacts {
+    /// A pending encoded reservation may have predicted an independent
+    /// child. Never publish that response over the paired output, or vice
+    /// versa. Replays pass through the same comparison before reactivation.
+    pub(crate) fn matches_prepared_audio(&self, response: &str) -> bool {
+        use crate::transcode::VodCopyLayout;
+        use plurx_core::playback::audio::AudioDelivery;
+        if !matches!(
+            self.vod_copy_layout,
+            Some(
+                VodCopyLayout::EncodedCompanionV1 { .. }
+                    | VodCopyLayout::EncodedSplitV1 { .. }
+                    | VodCopyLayout::EncodedMuxed
+            )
+        ) {
+            return true;
+        }
+        #[derive(serde::Deserialize)]
+        struct Reservation {
+            delivered_audio: Option<AudioDelivery>,
+            prepared_paired_audio: Option<AudioDelivery>,
+        }
+        serde_json::from_str::<Reservation>(response).is_ok_and(|expected| {
+            let reserved = if matches!(
+                self.vod_copy_layout,
+                Some(VodCopyLayout::EncodedCompanionV1 { .. })
+            ) {
+                expected.delivered_audio
+            } else {
+                expected.prepared_paired_audio.or(expected.delivered_audio)
+            };
+            AudioDelivery::same_bytes_opt(reserved.as_ref(), self.audio_delivery.as_ref())
+        })
+    }
+}
+
 /// Opaque identity of one VOD session incarnation. A response resolved from
 /// an old rendition cannot commit liveness or frontier state to a resurrected
 /// session that reused the durable session id.
@@ -1305,6 +1341,10 @@ struct Shared {
     /// registry. A same-key build must observe this under its build gate.
     #[cfg(target_os = "linux")]
     finite_closing: Mutex<std::collections::BTreeMap<String, shared::FiniteClosingRef>>,
+    /// Sources the indexed AVC producer failed on this boot; routing sends
+    /// them to the legacy copy (see `finite_indexed::IndexedFailures`).
+    #[cfg(target_os = "linux")]
+    indexed_failures: finite_indexed::IndexedFailures,
     /// A collected finite close signals this when it starts waiting for its
     /// application owners and again once it has retired. The transcode
     /// manager then reconciles adaptive attempts at once, so an attempt's
@@ -1615,6 +1655,14 @@ pub struct VodServe {
     ordinary_finalizer: Option<Arc<Mutex<plurx_core::adaptive_resources::runtime::ordinary_finite_collector::OrdinaryFinalizerLifecycle>>>,
 }
 
+/// Private demand for the exact scalar attachment of a reserved successor.
+pub struct PreparedVodRunway<'a> {
+    pub(crate) serve: &'a VodServe,
+    pub(crate) session_id: &'a str,
+    pub(crate) incarnation: &'a str,
+    pub(crate) owner: ResponseOwner,
+}
+
 impl VodServe {
     fn callback_handle(shared: Arc<Shared>) -> Self {
         Self {
@@ -1673,6 +1721,9 @@ mod vod_serve_split;
 #[cfg(target_os = "linux")]
 #[path = "vod/finite_finalizer.rs"]
 mod finite_finalizer;
+#[cfg(target_os = "linux")]
+#[path = "vod/finite_indexed.rs"]
+mod finite_indexed;
 #[cfg(target_os = "linux")]
 #[path = "vod/finite_profile.rs"]
 mod finite_profile;
@@ -1753,7 +1804,7 @@ pub(crate) use background_artifact::{
 // split: begin vod-plan
 #[path = "vod/index_refusal.rs"]
 pub mod index_refusal;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "cluster"))]
 #[path = "vod/tests/source_store.rs"]
 pub mod source_store;
 

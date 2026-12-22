@@ -91,11 +91,12 @@ cases:
   CI change that has landed there. The lane runs the workflow and
   `validation/` from the PR's own tree, so a CI change reaches a PR only
   through a merge.
-- You are using an exact-tree proof. Three paths bind the `main` they ran
-  against and require it in the head: `scripts/land --source-gate-run`, an
-  effort's `ci.yml` qualification (`scripts/land --qualification-run`) and
-  `publish-qualified-main`. A moved `main`
-  voids those, and only those
+- You are using `scripts/land --source-gate-run`. That exact-tree proof binds
+  the `main` it ran against and requires it in the head, so a moved `main`
+  voids it. An effort's `ci.yml` qualification (`scripts/land
+  --qualification-run`, and `publish-qualified-main` after it) does not: it
+  binds the head and the base it was dispatched with, and lands on any later
+  `main` that contains that base through a conflict-free merge
   ([DEVELOPMENT_PIPELINE.md §5](docs/DEVELOPMENT_PIPELINE.md#5-qualify-once--freeze-sync-fan-out-record)).
 
 Integrate when you land, not while the PR waits on something else (a
@@ -123,7 +124,7 @@ draft, a moved head, a head with no green `Main promotion gate`
 the reason is recorded in the landing commit), an `effort/` or
 `integration/*-into-main` head that does not name, with
 `--qualification-run <run>`, the `ci.yml` run whose
-`effort-qualification-<pr>` receipt binds that head and the current `main`
+`effort-qualification-<pr>` receipt binds that head and a base the current `main` contains
 (`--accept-untested` is again the owner's only override, recorded the same
 way), a `Regression-Test:` line
 that does not resolve in the merge's tree, and a landing commit whose
@@ -176,6 +177,11 @@ reading by path is `scripts/start-matrix` (`--save` before, `--compare` after):
 it shows every engine, media kind and client at once, so a change that speeds
 one path up cannot slow another unseen
 ([path map](docs/streaming/STREAMING-PATH-MAP.md)).
+
+For a shared-start path change, include the base and candidate real-title
+qualifier receipts in the pull request, including every affected playback
+position. The [qualifier guide](docs/playback-control/SHARED-START-QUALIFICATION.md)
+names the paths, coverage and outcomes that block a landing.
 
 ## Where the documents are
 
@@ -268,6 +274,12 @@ Apply the test-reuse rule above when following either guide.
   focused tests the change needs before pushing.
 - If porting the patch changes code or inputs covered by a check, archive the
   updated branch and run the affected checks. Reuse applicable passing results.
+- On a leased VM (`ci-fleet compile submit`), run unit tests with
+  `--units 'CRATE ...'`, never `--command`. Only a `--units` check has
+  cargo-nextest and the lane's harness; a `--command` job has neither. Both
+  scopes build the lane's `plurxd/cluster` features; use `--units-scope
+  workspace` when the lane should adopt the passes. Use `--command` for builds and clippy
+  ([docs/ci/RUST-UNIT-DEV-CHECKS.md](docs/ci/RUST-UNIT-DEV-CHECKS.md)).
 - Verify `rustc --version` (pinned 1.97.1) rather than trusting the default
   `cargo`. Remove stale source extractions when disk gets tight.
 - **Never build uncapped on a Raft voter.** Use a learner or lab host; on a
@@ -339,17 +351,21 @@ the merge base's. The plan and the slice order are in
 - When the effort is complete, freeze task merges, merge current `main` into
   the effort, and open `effort/<project>` into `main`.
 - Merge only after `Main promotion gate` passes on the reviewed PR head and
-  the qualification receipt exists. The receipt is an exact-tree proof: it
-  binds the `main` it ran against, so a moved `main` voids it
-  (DEVELOPMENT_PIPELINE.md §5). `scripts/land <pr> --head <sha>
+  the qualification receipt exists. The receipt binds the head and the
+  `main` it was dispatched against. A `main` that moved past that base during
+  or after the run does not void it: the head lands on the later `main`
+  through a conflict-free merge, under the test-once rule every pull request
+  lands under (DEVELOPMENT_PIPELINE.md §5). Until 2026-12-20 a moved `main`
+  voided it, and every landing during the 2.5-hour run started it over.
+  `scripts/land <pr> --head <sha>
   --qualification-run <ci.yml run>` enforces both and refuses an effort head
   without the receipt; a green requested lane alone is not "ready to land".
 - Clear every non-CI blocker (reviews, owner sign-off, device QA) before the
   promotion takes the requested lane. The lane and the qualification belong
   together at the end: request the lane and dispatch the qualification on the
   same frozen head, then land at once. A lane spent while the PR still waits
-  on people is spent again when `main` moves and the effort has to merge it
-  for its receipt. The test-once rule in "Landing on main"
+  on people goes stale with the head it tested. The test-once rule in
+  "Landing on main"
   governs everything else. A moved effort head is a new head and needs its own
   gate.
 

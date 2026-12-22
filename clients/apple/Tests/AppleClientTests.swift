@@ -230,11 +230,24 @@ private struct PlaybackInfoFieldsFixture: Decodable {
     struct Field: Decodable {
         let id: String
         let label: String
-        let modes: [String]
+        let home: String
+        let group: String?
+        let appliesTo: [String]
+        let summary: [String]?
+        let foldsInto: String?
+        let subRows: [String]?
         let availableOn: [String]?
     }
 
+    struct Page: Decodable {
+        let id: String
+        let label: String
+        let groups: [String]?
+    }
+
+    let pages: [Page]
     let fields: [Field]
+    let plannedFields: [Field]
 }
 
 /// `tests/playback/playback-surface-contract.json`, decoded literally.
@@ -2871,6 +2884,45 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    /// A recovery reopen after the server's build changed names an Auto
+    /// candidate the new catalog no longer has, and the server refuses it as
+    /// stale (iPhone, 2026-12-18: 410, then 409 identity_absent). That one
+    /// answer is retried once as unnamed Auto instead of failing playback.
+    func testAStaleNamedAutoCandidateIsRetriedOnceAsUnnamedAuto() throws {
+        func body(_ quality: QualitySelection) -> CreateSessionRequest {
+            var body = createBody(height: 2_160)
+            body.intent = MediaIntentEnvelope(lifetimeId: "player", recipeRevision: 2,
+                destinationRevision: 1, transportRevision: 1,
+                selection: MediaIntentSelection(quality: quality, codec: .auto, dynamicRange: .auto,
+                    audioTrack: 1, audioOffsetMs: 0, subtitles: SubtitleSelection(mode: .off, track: nil)))
+            body.qualityAuto = true
+            return body
+        }
+        let named = body(.autoCandidate(height: 2_160, candidateId: "0a7ba9bab6fbdd31bab5e5e362a3fac7"))
+        for code in PlayerController.staleCandidateCodes {
+            let refusal = APIError.conflict(code: code, message: "not available here")
+            let retry = try XCTUnwrap(PlayerController.staleCandidateRetry(for: named, after: refusal, routeReopen: false))
+            XCTAssertEqual(retry.intent?.selection.quality, .auto)
+            XCTAssertNil(retry.height, "the named candidate's height is not the server's to keep")
+            XCTAssertEqual(retry.qualityAuto, true)
+            XCTAssertNotEqual(retry.requestId, named.requestId)
+            XCTAssertEqual(retry.playbackId, named.playbackId)
+            XCTAssertEqual(retry.intent?.selection.audioTrack, 1)
+        }
+        let stale = APIError.conflict(code: "candidate_identity_absent", message: "not available here")
+        // The viewer's own qualities are not replanned.
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.auto), after: stale, routeReopen: false))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.original), after: stale, routeReopen: false))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.manual(height: 1_080)), after: stale, routeReopen: false))
+        // Other conflicts and statuses keep the existing path.
+        XCTAssertNil(PlayerController.staleCandidateRetry(
+            for: named, after: APIError.conflict(code: "owner_changed", message: "moved"), routeReopen: false))
+        // An Auto route switch keeps its still-playing incumbent instead.
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: named, after: stale, routeReopen: true))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: named, after: APIError.http(409), routeReopen: false))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: named, after: APIError.http(400), routeReopen: false))
+    }
+
     func testRelativeSeeksAccumulateFromTheLatestTargetAndClampToTheFilm() {
         var state = PlayerSeekState()
 
@@ -2973,7 +3025,8 @@ final class AppleClientTests: XCTestCase {
         // The call site, not just the table: the iOS ✕ and the failure
         // view's Close both go through `closePlayer()`, which walks
         // `closeSteps`; neither routes `PlayerContractInput.back`, which the
-        // touch table answers with `hide` while chrome is visible.
+        // touch table answers with `hide` while chrome is visible. The ✕
+        // lives in `PlayerChrome`, whose `closePlayer` is the player's own.
         let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let playerSource = try String(
             contentsOf: testsDirectory
@@ -2981,8 +3034,7 @@ final class AppleClientTests: XCTestCase {
                 .standardizedFileURL,
             encoding: .utf8
         )
-        // PlaybackStatsView has a `closeButton` of its own further down the
-        // file; anchor on the player's, which is the iOS-only one.
+        // Anchor on the player's own close button, the iOS-only one.
         let closeButton = try XCTUnwrap(
             playerSource.range(of: "#if os(iOS)\n    private var closeButton: some View {")
         )
@@ -2990,6 +3042,11 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(closeButtonBody.contains("closePlayer()"), "the ✕ must run the close control")
         XCTAssertFalse(closeButtonBody.contains("PlayerInputRouting.route("), "the ✕ must not be routed as a key")
         XCTAssertFalse(closeButtonBody.contains("ContractInput.back"), "the ✕ must not be the back key")
+        XCTAssertTrue(playerSource.contains("    let closePlayer: () -> Void\n"), "the chrome is handed the close control")
+        XCTAssertTrue(
+            try makePlayerChromeBody(playerSource).contains("            closePlayer: closePlayer\n"),
+            "…and it is PlayerView's closePlayer()"
+        )
         XCTAssertTrue(playerSource.contains("Button(\"Close\") { closePlayer() }"))
         let closePlayer = try XCTUnwrap(
             playerSource.range(of: "private func closePlayer() {")
@@ -4941,22 +4998,25 @@ final class AppleClientTests: XCTestCase {
             PlaybackInfoFieldsFixture.self,
             from: Data(contentsOf: fixtureURL)
         )
-        for mode in PlaybackStatsMode.allCases {
-            let expected = fixture.fields.filter { field in
-                field.modes.contains(mode.rawValue)
-                    && (field.availableOn == nil || field.availableOn?.contains("apple") == true)
-            }.map(\.label)
-            XCTAssertEqual(
-                PlaybackStatsView.contractFieldLabels(for: mode),
-                expected,
-                mode.rawValue
-            )
+        XCTAssertEqual(PlaybackInfoPage.allCases.map(\.rawValue), fixture.pages.map(\.id))
+        XCTAssertEqual(PlaybackInfoPage.allCases.map(\.label), fixture.pages.map(\.label))
+        let diagnostics = try XCTUnwrap(fixture.pages.first { $0.id == "diagnostics" })
+        XCTAssertEqual(PlaybackDiagnosticsGroup.allCases.map(\.rawValue), diagnostics.groups)
+
+        let ours = applePlaybackInfoFields.filter { !$0.planned }
+        let planned = applePlaybackInfoFields.filter(\.planned)
+        XCTAssertEqual(ours.map(\.id), fixture.fields.map(\.id), "same rows, same order")
+        XCTAssertEqual(planned.map(\.id), fixture.plannedFields.map(\.id))
+        for (field, contract) in zip(ours + planned, fixture.fields + fixture.plannedFields) {
+            XCTAssertEqual(field.label, contract.label, field.id)
+            XCTAssertEqual(field.home.rawValue, contract.home, field.id)
+            XCTAssertEqual(field.group?.rawValue, contract.group, field.id)
+            XCTAssertEqual(Set(field.appliesTo.map(\.rawValue)), Set(contract.appliesTo), field.id)
+            XCTAssertEqual(Set(field.summary.map(\.rawValue)), Set(contract.summary ?? []), field.id)
+            XCTAssertEqual(field.foldsInto, contract.foldsInto, field.id)
+            XCTAssertEqual(field.subRows, contract.subRows ?? [], field.id)
+            XCTAssertEqual(field.measuredHere, contract.availableOn?.contains("apple") ?? true, field.id)
         }
-        let compact = fixture.fields.filter { $0.modes.contains("mini")
-            && ($0.availableOn == nil || $0.availableOn?.contains("apple") == true) }
-        XCTAssertEqual(PlaybackInfoPanel.compactFields.map(\.id),
-                       ["decode_resolution", "stream_frame", "player_state", "client_loaded"])
-        XCTAssertEqual(PlaybackInfoPanel.compactFields.map(\.label), compact.map(\.label))
     }
 
     func testPlayerRootCarriesTheRemoteAdapter() throws {
@@ -4977,6 +5037,11 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(playerSource.contains("PlayerRevealSurface(state: inputState, apply: applyPlayerInputOutcome)"))
         XCTAssertTrue(adapterSource.contains("NativePlaybackRevealTarget"))
         XCTAssertTrue(playerSource.contains(".playerRemoteAdapter(\n            .timeline"))
+        // The timeline is drawn by `PlayerChrome`; the state and the outcome
+        // it routes through are the player's own operations.
+        let chromeInputs = try makePlayerChromeBody(playerSource)
+        XCTAssertTrue(chromeInputs.contains("            inputState: inputState,\n"))
+        XCTAssertTrue(chromeInputs.contains("applyPlayerInputOutcome: { applyPlayerInputOutcome($0, input: $1) },"))
         let handlerSuffixes = ["MoveCommand", "ExitCommand", "PlayPauseCommand"]
         for token in handlerSuffixes.map({ ".on" + $0 }) {
             XCTAssertFalse(playerSource.contains(token), "PlayerView must not own \(token)")
@@ -4985,23 +5050,48 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(adapterSource.contains("PlayerInputRouting.route("))
     }
 
-    func testMiniInfoIsAStripAndDoesNotSuppressTheIdleHide() {
-        // Mini keeps the transport live and is not the `info` state, so
-        // `transport × idle → hide` still applies. Treating it as a modal
-        // meant the chrome never hid while the strip was up, and `back` then
-        // hid the chrome and stranded the strip with no producer to close it.
-        XCTAssertFalse(
-            PlayerView.infoSuppressesAutoHide(showStats: true, statsMode: .mini)
+    func testThePlayerChromeIsItsOwnViewWithExplicitInputs() throws {
+        // `PlayerView.body` copies its whole view value at each of its
+        // modifiers in an unoptimised build, so the chrome is a separate
+        // `View` (PlayerChromeStackTests measures the frame). Its inputs are
+        // explicit: a struct holding a copy of `PlayerView` would carry
+        // `@State` and `@FocusState` that SwiftUI never installs there.
+        let source = try playerViewSource()
+        let viewStart = try XCTUnwrap(source.range(of: "\nstruct PlayerView: View {\n"))
+        let viewEnd = try XCTUnwrap(source.range(of: "\n}\n", range: viewStart.upperBound..<source.endIndex))
+        let playerView = String(source[viewStart.upperBound..<viewEnd.lowerBound])
+        let chromeStart = try XCTUnwrap(source.range(of: "\nprivate struct PlayerChrome: View {\n"))
+        let chromeEnd = try XCTUnwrap(source.range(of: "\n}\n", range: chromeStart.upperBound..<source.endIndex))
+        let chrome = String(source[chromeStart.upperBound..<chromeEnd.lowerBound])
+
+        XCTAssertTrue(playerView.contains("makePlayerChrome()"))
+        XCTAssertFalse(source.contains("PlayerChromeLayer"))
+        for property in [
+            "private var playerChrome", "private var fullPlayerChrome", "private var compactPlayerChrome",
+            "private var playbackControls", "private var touchPlaybackRows", "private var tvTimeline",
+            "private var playbackOptionItems", "private var settingsMenu", "private func markerButton",
+        ] {
+            XCTAssertFalse(playerView.contains(property), "\(property) belongs to PlayerChrome")
+            XCTAssertTrue(chrome.contains(property), "\(property) belongs to PlayerChrome")
+        }
+        XCTAssertTrue(chrome.contains("@ObservedObject var controller: PlayerController"))
+        XCTAssertTrue(chrome.contains("@ObservedObject var model: AppModel"))
+        XCTAssertTrue(chrome.contains("@FocusState.Binding var focusedControl: PlayerControl?"))
+        XCTAssertFalse(chrome.contains("@State "), "the chrome owns no state of its own")
+        XCTAssertNil(
+            chrome.range(of: #"(let|var) \w+: PlayerView[\s?!]"#, options: .regularExpression),
+            "the chrome holds no copy of the player"
         )
-        XCTAssertTrue(
-            PlayerView.infoSuppressesAutoHide(showStats: true, statsMode: .standard)
-        )
-        XCTAssertTrue(
-            PlayerView.infoSuppressesAutoHide(showStats: true, statsMode: .debug)
-        )
-        XCTAssertFalse(
-            PlayerView.infoSuppressesAutoHide(showStats: false, statsMode: .standard)
-        )
+    }
+
+    func testTheStripIsNotThePanelAndTheInfoStateIsThePanelOnly() throws {
+        // The pinned strip keeps the transport live and is not the `info`
+        // state, so `transport × idle → hide` still applies under it. The
+        // panel is the `info` state and holds the chrome.
+        let source = try playerViewSource()
+        XCTAssertTrue(source.contains("if showStats { return .info }"))
+        XCTAssertTrue(source.contains("infoOpen: showStats,"))
+        XCTAssertFalse(source.contains("statsMode != .mini"))
     }
 
     func testRevealDoesNotRestoreFocusToAMarkerThatIsNoLongerOffered() {
@@ -5027,16 +5117,15 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(source.contains("if !controlsVisible && !controller.isPlaybackBlocked {"))
     }
 
-    func testThePhonePanelSwallowsTheTapsThatMissIt() throws {
+    func testATapThatMissesThePanelClosesIt() throws {
+        // `info × tap_surface` is `close_info` on the touch table: the
+        // picture's tap surface routes through the table, and while the panel
+        // is open the state is `info`, so a tap beside the panel closes it
+        // instead of pressing whatever is behind it.
         let source = try playerViewSource()
-        let backdropStart = try XCTUnwrap(source.range(of: "struct PlaybackStatsView: View {"))
-        let backdrop = String(source[backdropStart.lowerBound...].prefix(1600))
-        // Hit-testable, and it acts: `info × tap_surface` is `close_info` on
-        // the touch table, so a tap that misses the panel closes it instead of
-        // pressing whatever is behind it.
-        XCTAssertTrue(backdrop.contains("Color.clear"))
-        XCTAssertTrue(backdrop.contains(".contentShape(Rectangle())"))
-        XCTAssertTrue(backdrop.contains(".onTapGesture { onDismiss() }"))
+        XCTAssertTrue(source.contains("let input = PlayerContractInput.tapSurface"))
+        XCTAssertTrue(source.contains("if showStats { return .info }"))
+        XCTAssertTrue(source.contains("case .closeInfo:\n            dismissPlaybackInfo()"))
     }
 
     func testTheLockScreenRoutesThroughTheContract() throws {
@@ -5047,13 +5136,21 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(try playerViewSource().contains("controller.remoteInput = { input in"))
     }
 
-    func testTheLedgerHeaderPillReadsServerStateRatherThanStalls() throws {
-        let source = try playerViewSource()
-        XCTAssertTrue(source.contains("private var playbackServerStatus: ContractFieldValue"))
+    func testTheServerStatusRowReadsServerStateRatherThanStalls() throws {
+        let source = try sharedClientSource("PlayerPlaybackInfo.swift")
+        XCTAssertTrue(source.contains("var reading = PlaybackServerJobState.reading(producerState: status.producerState,"))
         XCTAssertFalse(
             source.contains("healthLabel"),
-            "the stall count is the Stalls row; the pill is server state"
+            "the stall count is the Stalls row; the server status is server state"
         )
+        XCTAssertEqual(PlaybackServerJobState.reading(producerState: "failed", suspended: nil, holdReason: nil)?.value, "Failed")
+    }
+
+    /// The body of `PlayerView.makePlayerChrome()`: where the chrome's inputs are wired.
+    private func makePlayerChromeBody(_ source: String) throws -> String {
+        let start = try XCTUnwrap(source.range(of: "private func makePlayerChrome() -> PlayerChrome {"))
+        let end = try XCTUnwrap(source.range(of: "\n    }\n", range: start.upperBound..<source.endIndex))
+        return String(source[start.upperBound..<end.lowerBound])
     }
 
     private func playerViewSource() throws -> String {
@@ -5104,8 +5201,15 @@ final class AppleClientTests: XCTestCase {
             playerSource.range(of: "private var autoplaySettingsButton", range: settingsStart.upperBound..<playerSource.endIndex)
         )
         let settings = String(playerSource[settingsStart.lowerBound..<settingsEnd.upperBound])
-        XCTAssertTrue(settings.contains("gearshape.fill"))
+        // The touch settings button is the gear menu; its panel folds autoplay
+        // and the reusable copy (PlayerOptionMenuControl, `.settings`).
+        XCTAssertTrue(settings.contains("optionMenu(.settings)"))
         XCTAssertTrue(settings.contains("autoplaySettingsButton"))
+        let menuStart = try XCTUnwrap(playerSource.range(of: "private struct PlayerOptionMenuControl"))
+        let menuEnd = try XCTUnwrap(playerSource.range(of: "\n}\n#endif", range: menuStart.upperBound..<playerSource.endIndex))
+        let menu = String(playerSource[menuStart.lowerBound..<menuEnd.lowerBound])
+        XCTAssertTrue(menu.contains("case .settings:\n            Image(systemName: \"gearshape.fill\")"))
+        XCTAssertTrue(menu.contains("optionMenuPanel(\"Playback settings\") {\n                PlayerAutoplaySettingButton"))
     }
 
     private func playerInputContractFixture() throws -> PlayerInputContractFixture {
@@ -8727,9 +8831,11 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(byCodec["eac3"]?.sampleRatesHz.contains(48_000) == true)
         // AVPlayer decodes AC-3/E-AC-3 itself and sends LPCM or Dolby MAT, so
         // even a multichannel HDMI receiver is never a passthrough claim.
+        let ceilings = ["ac3": 6, "mp3": 2]
         for sink in receiver {
             XCTAssertEqual(sink.evidence,
-                           AudioSinkEvidence(decode: true, offload: false, passthrough: false, objects: false),
+                           AudioSinkEvidence(decode: true, offload: false, passthrough: false,
+                                             objects: false, decodeMaxChannels: ceilings[sink.codec]),
                            sink.codec)
             XCTAssertFalse(sink.passthrough, sink.codec)
             XCTAssertEqual(sink.passthrough, sink.evidence?.passthrough, sink.codec)
@@ -8744,6 +8850,9 @@ final class AppleClientTests: XCTestCase {
         // at stereo, never a guessed surround claim.
         for channels in [2, 1, 0] {
             let route = Caps.audioSinks(route: AudioRouteFacts(outputChannels: channels))
+            for sink in route {
+                XCTAssertEqual(sink.evidence?.decodeMaxChannels, ceilings[sink.codec], sink.codec)
+            }
             XCTAssertTrue(route.allSatisfy { $0.maxChannels == 2 && !$0.passthrough }, "\(channels)")
         }
         XCTAssertEqual(
@@ -8774,7 +8883,10 @@ final class AppleClientTests: XCTestCase {
         XCTAssertNotNil(sinks.first?["sample_rates_hz"] as? [Int])
         for sink in sinks {
             let codec = try XCTUnwrap(sink["codec"] as? String)
-            let evidence = try XCTUnwrap(sink["evidence"] as? [String: Bool], codec)
+            var fields = try XCTUnwrap(sink["evidence"] as? [String: Any], codec)
+            let ceiling = ["ac3": 6, "mp3": 2][codec]
+            XCTAssertEqual(fields.removeValue(forKey: "decode_max_channels") as? Int, ceiling, codec)
+            let evidence = try XCTUnwrap(fields as? [String: Bool], codec)
             XCTAssertEqual(Set(evidence.keys), ["decode", "offload", "passthrough", "objects"], codec)
             XCTAssertTrue(evidence["decode"] == true || evidence["offload"] == true
                           || evidence["passthrough"] == true, codec)
@@ -8797,11 +8909,15 @@ final class AppleClientTests: XCTestCase {
     }
 
     func testDeviceAudioOutputNamesThePortChannelsAndSpatialOnlyWhenReported() {
-        XCTAssertEqual(AudioRouteFacts(outputChannels: 8, port: AVAudioSession.Port.HDMI.rawValue, spatial: true)
-            .displayText, "HDMI · 8 ch · Spatial")
-        XCTAssertEqual(AudioRouteFacts(outputChannels: 2, port: AVAudioSession.Port.builtInSpeaker.rawValue)
-            .displayText, "Built-in speaker · 2 ch")
-        XCTAssertEqual(AudioRouteFacts(outputChannels: 0).displayText, "No output · 0 ch")
+        let route = AudioRouteFacts(outputChannels: 8, port: AVAudioSession.Port.HDMI.rawValue, spatial: true)
+        let claim = Caps.audioSinks(route: route)
+        XCTAssertEqual(route.outputText(channels: 2, sampleRate: 48_000), "HDMI · 2 ch · 48000 Hz · Spatial enabled")
+        XCTAssertEqual(route.outputText(channels: 6, sampleRate: 44_100), "HDMI · 6 ch · 44100 Hz · Spatial enabled")
+        XCTAssertEqual(claim, Caps.audioSinks(route: route))
+        XCTAssertEqual(claim.first { $0.codec == "eac3" }?.maxChannels, 8)
+        let speaker = AudioRouteFacts(outputChannels: 2, port: AVAudioSession.Port.builtInSpeaker.rawValue)
+        XCTAssertEqual(speaker.outputText(channels: 0, sampleRate: .nan), "Built-in speaker")
+        XCTAssertEqual(AudioRouteFacts(outputChannels: 0).outputText(channels: 2, sampleRate: 48_000), "No output")
     }
 
     func testDeliveryRequiresHLSDecodesAndDefaultsForOldResponses() throws {
@@ -9038,6 +9154,81 @@ final class AppleClientTests: XCTestCase {
             isTearingDown: true,
             pgsOverlayIsActive: false
         ))
+    }
+
+    /// `selectSubtitle` publishes the selection and awaits the control
+    /// intent before `applySubtitleSelection` installs the overlay or the
+    /// reopen sets `activeBurnedSubtitle`. The intent's mode therefore has to
+    /// come from the selected track's route, with the applied presentation
+    /// still describing the previous choice. A PGS overlay reported as
+    /// `native` there is refused by the server ("the selected subtitle
+    /// requires burn-in") and the viewer is told it could not be prepared.
+    @MainActor
+    func testPendingSubtitleSelectionReportsTheSelectedTracksRouteNotTheAppliedOne() {
+        let tracks = [
+            SubtitleTrack(
+                index: 0, codec: "subrip", language: "eng", title: "Text",
+                default: false, forced: false, text: true
+            ),
+            SubtitleTrack(
+                index: 1, codec: "hdmv_pgs_subtitle", language: "eng", title: "PGS",
+                default: false, forced: false, text: false, native: false, overlay: "pgs-v1"
+            ),
+            SubtitleTrack(
+                index: 2, codec: "ass", language: "eng", title: "Styled",
+                default: false, forced: false, text: true, native: false
+            ),
+            SubtitleTrack(
+                index: 3, codec: "hdmv_pgs_subtitle", language: "eng", title: "PGS",
+                default: false, forced: false, text: false, native: false, overlay: "pgs-v2"
+            ),
+        ]
+        func mode(_ selected: Int?) -> SubtitleMode {
+            PlayerController.subtitleIntentMode(selected: selected, tracks: tracks)
+        }
+
+        // The state the intent is reported in: the selection is published,
+        // nothing about it is applied yet (no overlay track, no burn).
+        XCTAssertFalse(PlayerController.isPGSOverlayActive(overlayTrackIndex: nil, selectedSubtitle: 1))
+        XCTAssertEqual(
+            PlayerController.subtitleSelectionRoute(
+                for: 1, tracks: tracks, activeBurn: nil, isDirectPlayback: false, activeOverlay: nil
+            ),
+            .bitmapOverlay
+        )
+        XCTAssertEqual(mode(1), .overlay, "a recognised PGS overlay stays on the current item")
+
+        XCTAssertEqual(
+            PlayerController.subtitleSelectionRoute(
+                for: 2, tracks: tracks, activeBurn: nil, isDirectPlayback: false, activeOverlay: nil
+            ),
+            .reopen
+        )
+        XCTAssertEqual(PlayerController.sessionSubtitleFields(selected: 2, tracks: tracks).burn, 2)
+        XCTAssertEqual(mode(2), .burn, "the reopen it leads to burns, so its intent must say so")
+
+        // Leaving a burn: `activeBurnedSubtitle` still names the old track
+        // until the reopen attaches, but the intent is the new choice.
+        XCTAssertEqual(mode(0), .native)
+        XCTAssertEqual(mode(nil), .off)
+
+        // An overlay protocol this client does not speak keeps the burn route.
+        XCTAssertEqual(mode(3), .burn)
+    }
+
+    /// A prepared successor is the session that plays after its commit, so
+    /// its burn replaces the incumbent's, as `open()` does for its own create.
+    func testPreparedCommitAdoptsTheSuccessorsBurn() throws {
+        let source = try String(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().appendingPathComponent("../Sources/PlayerController.swift")
+            .standardizedFileURL, encoding: .utf8)
+        let commit = try XCTUnwrap(source.range(of: "func commitPreparedSuccessor("))
+        let body = source[commit.upperBound...]
+        let session = try XCTUnwrap(body.range(of: "sessionId = action.sessionId"))
+        let burn = try XCTUnwrap(body.range(of: "activeBurnedSubtitle = action.effectiveSelection.subtitleBurn"))
+        XCTAssertLessThan(session.lowerBound, burn.lowerBound)
+        let end = try XCTUnwrap(body.range(of: "\n    func "))
+        XCTAssertLessThan(burn.lowerBound, end.lowerBound, "adopted inside the commit itself")
     }
 
     func testPGSOverlayMenuDistinguishesOverlayFromBurnIn() {
@@ -9396,7 +9587,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     func testRefitPlaybackReportKeepsFittedGainAndIdentityReasonDistinct() throws {
-        XCTAssertEqual(playbackInfoExplanation("dv_refit"),
+        XCTAssertEqual(PlayerPlaybackInfoSource.refitNote,
             "Held-out squared code error removed by the served mapping, relative to identity curves. A display may ignore this mapping.")
         let decoder = JSONDecoder()
         let fitted = try decoder.decode(DolbyVisionRefitPlaybackReport.self,
@@ -9614,6 +9805,11 @@ final class AppleClientTests: XCTestCase {
          "start_seconds":10.5,"media_origin_ms":10000,"vod":false}
         """#.utf8))
         XCTAssertEqual(copied.mediaOriginMs, 10_000)
+        XCTAssertFalse(PlayerController.sessionMediaOriginIsExact(copied))
+
+        var rollingZero = copied
+        rollingZero.mediaOriginMs = 0
+        XCTAssertFalse(PlayerController.sessionMediaOriginIsExact(rollingZero))
         XCTAssertEqual(
             PlayerController.sessionMediaOriginMs(copied, requestedStartMs: 10_500),
             10_000
@@ -9624,6 +9820,7 @@ final class AppleClientTests: XCTestCase {
          "start_seconds":10.5,"vod":false}
         """#.utf8))
         XCTAssertNil(legacy.mediaOriginMs)
+        XCTAssertFalse(PlayerController.sessionMediaOriginIsExact(legacy))
         XCTAssertEqual(
             PlayerController.sessionMediaOriginMs(legacy, requestedStartMs: 10_500),
             10_500
@@ -9633,6 +9830,7 @@ final class AppleClientTests: XCTestCase {
         {"session_id":"cached","playlist_url":"/hls/cached/index.m3u8",
          "start_seconds":0,"media_origin_ms":123000,"vod":true}
         """#.utf8))
+        XCTAssertTrue(PlayerController.sessionMediaOriginIsExact(cached))
         XCTAssertEqual(
             PlayerController.sessionMediaOriginMs(cached, requestedStartMs: 123_000),
             0
@@ -11399,42 +11597,28 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(PlayerView.tvShortValue("A very long commentary track title").count, 12)
     }
 
-    func testTVPlaybackInfoFitsTheSafeCanvasAtCompactTenFootScale() {
-        XCTAssertLessThanOrEqual(
-            TVPlaybackInfoPresentation.panelMaxWidth,
-            1_480,
-            "the standard panel must not reserve unused television width"
-        )
-        XCTAssertGreaterThanOrEqual(TVPlaybackInfoPresentation.titleFontSize, 28)
-        XCTAssertLessThanOrEqual(TVPlaybackInfoPresentation.titleFontSize, 34)
-        XCTAssertGreaterThanOrEqual(TVPlaybackInfoPresentation.valueFontSize, 18)
-        XCTAssertLessThanOrEqual(TVPlaybackInfoPresentation.valueFontSize, 20)
-        XCTAssertLessThanOrEqual(TVPlaybackInfoPresentation.cardMinimumHeight, 250)
-        XCTAssertLessThanOrEqual(
-            TVPlaybackInfoPresentation.debugPanelMaxWidth
-                + (TVPlaybackInfoPresentation.debugEdgeInset * 2),
-            1_920
-        )
-        XCTAssertLessThanOrEqual(
-            TVPlaybackInfoPresentation.debugPanelMaxHeight
-                + (TVPlaybackInfoPresentation.debugEdgeInset * 2),
-            1_080,
-            "debug diagnostics must remain inside the tvOS canvas"
-        )
+    func testTVPlaybackInfoFitsTheSafeCanvasAtTenFootScale() {
+        let layout = PlaybackInfoLayout.resolve(size: CGSize(width: 1920, height: 1080), safeTop: 0,
+                                                regularWidth: true, compactHeight: false,
+                                                television: true, videoAspect: nil)
+        XCTAssertEqual(layout.panel.width, 1920 * PlaybackInfoLayout.televisionShare)
+        XCTAssertLessThanOrEqual(layout.panel.maxX, 1920)
+        XCTAssertLessThanOrEqual(layout.panel.maxY, 1080)
+        #if os(tvOS)
+        XCTAssertEqual(PlaybackInfoStyle.target, 66)
+        #endif
     }
 
     func testPlaybackInfoResolutionKeepsUnknownDistinctFromAValidPicture() {
-        XCTAssertEqual(playbackInfoResolution(nil), "Not reported")
-        XCTAssertEqual(playbackInfoResolution(.zero), "Not reported")
-        XCTAssertEqual(playbackInfoResolution(CGSize(width: 1920, height: 0)), "Not reported")
-        XCTAssertEqual(playbackInfoResolution(CGSize(width: 1920, height: 1080)), "1920×1080")
+        XCTAssertNil(PlaybackInfoFormat.resolution(nil, nil))
+        XCTAssertNil(PlaybackInfoFormat.resolution(0, 0))
+        XCTAssertNil(PlaybackInfoFormat.resolution(1920, 0))
+        XCTAssertEqual(PlaybackInfoFormat.resolution(1920, 1080), "1920×1080")
     }
 
     func testPlaybackInfoPreservesStoredModesAndAddsDetails() {
-        XCTAssertEqual(
-            PlaybackStatsMode.allCases.map(\.label),
-            ["Compact", "Overview", "Details", "Diagnostics"]
-        )
+        XCTAssertEqual(PlaybackStatsMode.allCases.map(\.rawValue), ["mini", "standard", "details", "debug"])
+        XCTAssertEqual(PlaybackStatsMode.defaultsKey, "plurx.playbackInfoMode")
     }
 
     func testShelfMetadataUsesMediaFactsInsteadOfLibraryCategory() throws {

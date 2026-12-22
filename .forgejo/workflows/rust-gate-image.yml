@@ -126,7 +126,7 @@ jobs:
           cargo clippy --version
           node --version | grep -Fx 'v22.23.4'
       - name: Size Cargo parallelism from the container's limits
-        run: python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"
+        run: python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV"
       - name: Install the pinned FFmpeg
         uses: ./.github/actions/ffmpeg
         with:

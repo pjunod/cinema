@@ -144,7 +144,7 @@ pub use planning::unverified_hevc_copy_enabled;
 use planning::*;
 // split: end planning
 
-pub const ADMISSION_POLL: Duration = Duration::from_millis(250);
+pub use plurxd_admission::request_helpers::ADMISSION_POLL;
 const SCRATCH_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 const SCRATCH_SAMPLE_MAX_AGE: Duration = Duration::from_secs(45);
 const CACHE_OFFER_VERDICT_TTL: Duration = Duration::from_secs(30);
@@ -609,6 +609,10 @@ pub(crate) const FEL_STALE_PASS_INTERVAL: std::time::Duration =
 /// How long a live reconstructed 8.1 waits for a FEL qualification it has
 /// asked to yield the worker's reconstruction slot. The qualification kills
 /// and reaps its window children on the signal; that is well under a second.
+/// The slot comes back only once those children are reaped, also when the
+/// measurement was abandoned (its reaper releases it), so a child that will
+/// not die costs the play its reconstructed start rather than running a
+/// second graph beside it.
 #[cfg(target_os = "linux")]
 pub(crate) const QUALIFICATION_SLOT_YIELD: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -617,6 +621,11 @@ pub(crate) const QUALIFICATION_SLOT_YIELD: std::time::Duration = std::time::Dura
 /// own cancellation) and waits for the permit. The permit is released before
 /// the registration is cleared, so a racing play never sees a taken slot
 /// with no one to ask.
+///
+/// A FEL qualification holds it until every child of the measurement is
+/// reaped: the stage groups carry it, and an abandoned measurement's detached
+/// reaper releases it only after the reap. The native FEL head render
+/// (`native_fel.rs`) still releases it when its future is dropped.
 #[cfg(target_os = "linux")]
 pub(crate) struct QualificationSlot {
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -1037,7 +1046,7 @@ pub struct TranscodeManager {
     /// Scheduled and user-requested cache producers share one writer. A queued
     /// offline request asks speculative work to stop at its next published
     /// segment boundary, then takes this gate before resuming its own claim.
-    background_producer: Mutex<()>,
+    background_producer: Arc<Mutex<()>>,
     /// Shared by every heavy durable worker, independently of CPU/GPU cost.
     /// The owned guard follows the physical child through cancellation/join.
     background_heavy: Arc<tokio::sync::Semaphore>,

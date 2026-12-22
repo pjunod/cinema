@@ -27,6 +27,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -132,8 +133,10 @@ class Host:
         )
         # The source-parser builder (`python3 BUILDER --output DIR ...`) writes a
         # module that starts with the WebAssembly magic, as the real one does.
+        # The build-variant decision is real: it is the installer's own logic.
         self.stub(
             "python3",
+            f'case "$1" in */scripts/plurxd-variant) exec "{sys.executable}" "$@" ;; esac\n'
             'out=; prev=; for a in "$@"; do [ "$prev" = --output ] && out=$a; prev=$a; done\n'
             '[ -n "$out" ] || exit 2\n'
             'mkdir -p "$out/bin"; printf \'\\000asm\\001\\000\\000\\000built\' > "$out/bin/plurx-source-parser.wasm"\n',
@@ -831,6 +834,7 @@ class InstallerCase(unittest.TestCase):
         shutil.copytree(ROOT / "deploy", checkout / "deploy")
         (checkout / "scripts").mkdir()
         shutil.copy2(ROOT / "scripts/build-macos-source-parser", checkout / "scripts")
+        shutil.copy2(ROOT / "scripts/plurxd-variant", checkout / "scripts")
         target = checkout / "target"
         (target / "release").mkdir(parents=True)
         self.host.stub("cargo", f'cp "{self.host.fake_binary}" "{target}/release/plurxd"\n')
@@ -1051,6 +1055,28 @@ class InstallerCase(unittest.TestCase):
         self.assertIn("cargo build --locked --release -p plurxd", calls)
         self.assertTrue(installed.exists())
 
+    def test_a_cluster_build_is_chosen_only_when_asked_or_configured(self):
+        self.host.stub(
+            "cargo",
+            'mkdir -p "$CARGO_TARGET_DIR/release"\n'
+            "printf '#!/bin/sh\\necho plurxd 0.0.0-test\\n' > \"$CARGO_TARGET_DIR/release/plurxd\"\n"
+            'chmod 755 "$CARGO_TARGET_DIR/release/plurxd"\n',
+        )
+        prefix = self.tmp / "local"
+        env = {"CARGO_TARGET_DIR": str(self.tmp / "target")}
+        result = self.host.run("binary", "--variant", "cluster", "--prefix", str(prefix), env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("cargo build --locked --release -p plurxd --features cluster", self.host.calls())
+        self.assertIn("plurxd-variant: cluster: PLURXD_VARIANT=cluster", result.stderr)
+        self.host.log.write_text("")
+        result = self.host.run("binary", "--prefix", str(prefix), env={**env, "PLURX_CLUSTER_READ_POOL_SIZE": "4"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("cargo build --locked --release -p plurxd --features cluster", self.host.calls())
+        self.host.log.write_text("")
+        result = self.host.run("binary", "--variant", "raft", "--prefix", str(prefix), env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse([c for c in self.host.calls() if c.startswith("cargo build")])
+
     def test_windows_mode_hands_every_flag_to_the_powershell_installer(self):
         self.host.stub("pwsh", "")
         result = self.host.run("windows", "--uninstall", "--dry-run", "--binary", str(self.host.fake_binary), "--prefix", "C:/plurx")
@@ -1063,7 +1089,9 @@ class InstallerCase(unittest.TestCase):
     def test_windows_installer_carries_the_runbook_recipe(self):
         script = INSTALL_PS1.read_text(encoding="utf-8")
         for needle in (
-            "cargo' @('build', '--locked', '--release', '-p', 'plurxd')",
+            "Invoke-Step 'cargo' (@('build', '--locked', '--release', '-p', 'plurxd') + $features)",
+            "$features = @('--features', 'cluster')",
+            "scripts\\plurxd-variant",
             "'service', 'install', '--config', $config",
             "'service', 'uninstall'",
             "protocol=$($rule[1])",

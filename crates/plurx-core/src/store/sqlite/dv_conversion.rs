@@ -1003,6 +1003,7 @@ mod tests {
                         bl_compat_id: Some(compat_id),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -1816,8 +1817,7 @@ mod tests {
             // v151 adds the Prepare column and its index to the title demand
             // table. The guarded title rewind removes the entire v4 extension.
             "ADD COLUMN prepare_until_ms",
-            // v152 adds the access token extension; the source-tail rewind
-            // removes it while it is empty.
+            // The source-tail rewind removes empty access-token tables.
             "CREATE TABLE IF NOT EXISTS access_tokens_schema",
             // v153 replaces background_job_required_resources with the per-job
             // view. The source-tail rewind steps its ordinal back and the lease
@@ -1844,6 +1844,20 @@ mod tests {
             // v160 installs command dispatch. Both historical fixtures use
             // the shared rewind to remove its exact empty catalogue first.
             "CREATE TABLE job_dispatch_schema",
+            // v161 adds only the DVR paging index; the fixture drops it before v160.
+            "CREATE INDEX dvr_recordings_airing_page",
+            // v162 adds the empty native identity table.
+            "CREATE TABLE storage_identity",
+            // v163 and v164 add only subtitle scheduling indexes; the
+            // fixture rewind drops both before the native identity table.
+            "CREATE INDEX live_subtitle_translation_operations",
+            "CREATE INDEX background_jobs_subtitle_operation",
+            // v165 adds only the waiter consumer index; the fixture rewind
+            // drops it with the subtitle scheduling indexes.
+            "CREATE INDEX background_job_waiters_consumer",
+            // v166 adds the empty DV active-area table; the shared rewind
+            // drops it before v165.
+            "CREATE TABLE dv_active_area",
         ];
 
         assert!(

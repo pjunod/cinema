@@ -92,10 +92,29 @@ def ensure_rust_toolchain():
     return rustc
 
 
+def plurxd_features(home=None):
+    """SQLite-only unless this installation is configured for a cluster (scripts/plurxd-variant)."""
+    home = home or Path.home()
+    support = home / "Library/Application Support/plurx"
+    command = [sys.executable, str(ROOT / "scripts/plurxd-variant"), "--default-data-dir", str(support)]
+    # The installed (or legacy) agent's environment is what the daemon sees and
+    # what the native controller carries into the plist it installs.
+    agent = home / "Library/LaunchAgents/com.plurx.plurxd.plist"
+    if agent.is_file():
+        command += ["--launchd-plist", str(agent)]
+    elif (support / "plurx.toml").is_file():
+        command += ["--config", str(support / "plurx.toml")]
+    variant = subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
+    if variant not in ("standalone", "cluster"):
+        raise ValueError(f"scripts/plurxd-variant answered {variant!r}")
+    return ["--features", "cluster"] if variant == "cluster" else []
+
+
 def load_recipe(name):
     loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(ROOT / "scripts" / name))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module
 
@@ -250,7 +269,7 @@ def build(args):
         build_target = ROOT / build_target
     binary = args.binary.absolute() if args.binary else build_target / "release/plurxd"
     if not args.binary:
-        run([cargo, "build", "--locked", "--release", "-p", "plurxd"], cwd=ROOT, env=env)
+        run([cargo, "build", "--locked", "--release", "-p", "plurxd", *plurxd_features()], cwd=ROOT, env=env)
     verify_identity(binary, source_commit)
     version = re.search(r'^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', (ROOT / "Cargo.toml").read_text(), re.M).group(1)
     destination.parent.mkdir(parents=True, exist_ok=True)

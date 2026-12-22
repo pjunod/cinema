@@ -463,9 +463,15 @@ impl NodeResourceRuntime {
             if copy.permanent_hold.is_some() {
                 return Err(OperationError::State);
             }
-            if copy.entered && role.roots.is_empty() {
-                // The launcher may have forked before losing its handle. No
-                // absence witness, kill receipt or restart authority exists.
+            if copy.entered
+                && role.roots.is_empty()
+                && (copy.native_plan.is_none()
+                    || !role.armed.contains(&copy.root_member)
+                    || role.sealed.is_none())
+            {
+                // The legacy launcher may have forked before losing its
+                // handle. A native attempt with the original Arm and sealed
+                // graph can continue only through a checked preclone proof.
                 copy.permanent_hold = Some(CopyCleanupHoldReason::UncertainLaunch);
                 return Err(OperationError::State);
             }
@@ -487,6 +493,21 @@ impl NodeResourceRuntime {
                 role.sealed = Some(graph.seal());
             }
         }
+        let refused_native_graph = {
+            let bundle = owner.state.lock().await;
+            let role = bundle.roles.get(index).ok_or(OperationError::State)?;
+            let copy = role.copy_vod.as_ref().ok_or(OperationError::State)?;
+            if copy.native_plan.is_some() && copy.entered && role.roots.is_empty() {
+                role.sealed.as_ref().map(SealedPhysicalGraph::select_same)
+            } else {
+                None
+            }
+        };
+        if let Some(graph) = refused_native_graph {
+            tokio::time::timeout_at(deadline.into(), graph.reap_refused_finite_native_root())
+                .await
+                .map_err(|_| OperationError::Deadline)??;
+        }
         self.reconcile_copy_acquisition_for_cleanup(owner, index, output_member, deadline)
             .await?;
         #[cfg(all(test, feature = "fixtures"))]
@@ -499,7 +520,9 @@ impl NodeResourceRuntime {
             let role = bundle.roles.get(index).ok_or(OperationError::State)?;
             let copy = role.copy_vod.as_ref().ok_or(OperationError::State)?;
             (
-                !copy.entered && role.roots.is_empty() && copy.task.is_none(),
+                (!copy.entered || copy.native_plan.is_some())
+                    && role.roots.is_empty()
+                    && copy.task.is_none(),
                 copy.entered && role.roots.len() == 1 && copy.task.is_none(),
                 role.bootstrap
                     .get(&output_member)
@@ -666,7 +689,7 @@ impl NodeResourceRuntime {
             // pre-entry refusal. Allow only this original root here; the SAME
             // graph's positive no-acquisition constructor below remains owed.
             if role.refunded
-                || copy.entered
+                || (copy.entered && copy.native_plan.is_none())
                 || copy.task.is_some()
                 || !role.roots.is_empty()
                 || role.retirement.is_some()
@@ -714,13 +737,36 @@ impl NodeResourceRuntime {
                 super::copy_vod::CopyStartFixtureStage::NeverRootProofReadyToMint,
             )
             .await;
-            let proof = graph
+            let proof = match graph
                 .try_finite_vod_never_root_closure(
                     copy.root_member,
                     copy.task_member,
                     copy.acquisition_id,
                 )
-                .await?;
+                .await
+            {
+                Ok(proof) => proof,
+                Err(error) => {
+                    // A root cloned and retained before its role entry failed
+                    // stays in the graph: no absence proof can ever succeed.
+                    // Once cleanup has fully reaped it, record the hold
+                    // instead of retrying forever; until then keep retrying
+                    // so the kill, wait and native close can finish.
+                    if graph.retains_reaped_process_root().await {
+                        super::copy_vod::set_copy_hold(
+                            copy,
+                            CopyCleanupHoldReason::UncertainLaunch,
+                        );
+                    }
+                    return Err(error.into());
+                }
+            };
+            if !copy.accepts_never_root_proof(&proof, role.armed.contains(&copy.root_member)) {
+                // The mint already closed the graph's process inventory, so
+                // no retry can mint another proof: hold the reservation.
+                super::copy_vod::set_copy_hold(copy, CopyCleanupHoldReason::UncertainLaunch);
+                return Err(OperationError::State);
+            }
             copy.never_root_closure = Some(proof);
             #[cfg(all(test, feature = "fixtures"))]
             self.fixture_copy_stage(super::copy_vod::CopyStartFixtureStage::NeverRootProofStored)
@@ -942,7 +988,9 @@ impl NodeResourceRuntime {
             &copy.process_closure,
         ) {
             (Some(proof), None, None)
-                if !copy.entered && copy.task.is_none() && copy.terminal.is_none() =>
+                if copy.accepts_never_root_proof(proof, role.armed.contains(&copy.root_member))
+                    && copy.task.is_none()
+                    && copy.terminal.is_none() =>
             {
                 CopyCloseEvidence::NeverRoot(proof)
             }
@@ -1036,6 +1084,16 @@ impl NodeResourceRuntime {
                         && planned.adapter == Adapter::ProcessRoot =>
                 {
                     match evidence.root() {
+                        None if matches!(evidence, CopyCloseEvidence::NeverRoot(proof) if proof.native_setup_closed()) => {
+                            v2::ClosedFact::FiniteNativeSetupClosedV1 {
+                                planned: planned.clone(),
+                                arm_operation_id: v2::Id::new(copy.acquisition_id)?,
+                                arm_prior_sequence: copy
+                                    .native_arm_prior_sequence
+                                    .ok_or(OperationError::State)?,
+                                operation_id: close_id,
+                            }
+                        }
                         None => v2::ClosedFact::LegacyNeverAcquiredV1 {
                             planned: planned.clone(),
                             operation_id: close_id,

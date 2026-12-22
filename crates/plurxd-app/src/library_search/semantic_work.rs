@@ -104,7 +104,12 @@ pub(super) async fn run(
         *cursor = page.next;
         return Ok(false);
     }
-    let Some(admission) = state.transcode.admit_fragment().await else {
+    // The embedding runs on its own pool of `EMBED_THREADS` workers.
+    let Some(admission) = state
+        .transcode
+        .admit_fragment(crate::library_search::semantic::EMBED_THREADS)
+        .await
+    else {
         return Ok(false);
     };
     // One Arc allocation shares this same moved original admission. Its value

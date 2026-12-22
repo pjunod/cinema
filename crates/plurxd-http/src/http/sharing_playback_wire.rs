@@ -167,6 +167,11 @@ pub(crate) fn project_shared_decision(
             *sessions_url = file_url(sessions_url, file, &base, SharingFileResourceKind::Start)?;
         }
     }
+    // The shared decision keeps its closed engine shape (an older receiver
+    // decodes it with `deny_unknown_fields`). HDR10+ still travels in the
+    // samples, as on Shared Start.
+    decision.decision.delivered_hdr10plus = None;
+    decision.source.hdr10plus_authored = None;
     let mut payload = serde_json::to_value(decision).map_err(|_| SharingResourceUnsupported)?;
     payload["file_id"] = json!(reference.file_id);
     payload["reference"] = json!({"item":reference.item,"file_id":reference.file_id,"revision":reference.revision,"lifecycle_generation":reference.lifecycle_generation});
@@ -220,6 +225,13 @@ pub(super) fn project_decoded_decision(
                 .ok_or(SharingResourceUnsupported)?;
             payload["delivery"]["url"] =
                 json!(file_url(url, file, &base, SharingFileResourceKind::Direct)?);
+            // The original file, sent unchanged, keyed to the identity this
+            // receiver publishes as `file_id` below.
+            payload["sent_stream"] = json!(plurx_core::playback::sent_stream::SentStream::new(
+                plurx_core::playback::sent_stream::SentSessionKind::DirectFile,
+                reference.file_id.as_str(),
+                plurx_core::playback::sent_stream::Packaging::File,
+            ));
         }
         "remux" => {
             let url = payload["delivery"]["url"]
@@ -442,6 +454,7 @@ mod tests {
             quality_candidates: Some(vec![]),
             file_id,
             vod_indexed: true,
+            sent_stream: super::super::stream::direct_sent_stream(file_id, &delivery),
             decision: Decision {
                 method,
                 reasons: vec!["fixture reason".into()],
@@ -460,6 +473,7 @@ mod tests {
                 container: "mp4",
                 delivered_dynamic_range: "dolby_vision",
                 delivered_dolby_vision_profile: Some(8),
+                delivered_hdr10plus: None,
                 transcode_grade: OutputGrade::Sdr,
             },
             play_url: if method == PlaybackMethod::DirectPlay {
@@ -479,6 +493,7 @@ mod tests {
                 hdr_format: Some("Dolby Vision P7".into()),
                 dv_profile: Some(7),
                 dv_el_present: Some(true),
+                hdr10plus_authored: None,
                 bitrate: Some(30_000_000),
                 duration_ms: Some(100_000),
                 frame_rate: Some("24000/1001".into()),
@@ -532,8 +547,11 @@ mod tests {
         ] {
             let mut expected =
                 serde_json::to_value(decision(method)).expect("actual typed engine serializer");
+            // The authored-HDR10+ source fact never reaches the closed wire.
+            let mut authored = decision(method);
+            authored.source.hdr10plus_authored = Some(true);
             let projected =
-                project_shared_decision(decision(method), &reference, &key).expect("projection");
+                project_shared_decision(authored, &reference, &key).expect("projection");
             let actual = serde_json::to_value(projected).expect("wire");
             expected["file_id"] = json!(reference.file_id);
             expected["reference"] = json!({"item":reference.item,"file_id":reference.file_id,"revision":reference.revision,"lifecycle_generation":reference.lifecycle_generation});
@@ -611,6 +629,36 @@ mod tests {
     }
 
     #[test]
+    fn receiver_writes_the_direct_play_sent_stream_under_its_own_file_identity() {
+        use super::super::sharing_decision_decode::DecodedDecision;
+        let mut engine = decision(PlaybackMethod::DirectPlay);
+        engine.prior_kbps = None;
+        assert!(
+            engine.sent_stream.is_some(),
+            "Source's public decision says it"
+        );
+        let payload = super::super::shared_playback::source_decision_payload(engine);
+        assert!(
+            payload.get("sent_stream").is_none(),
+            "the closed peer wire does not carry it"
+        );
+        let decoded = DecodedDecision::parse(payload, i64::MAX).expect("closed peer decision");
+        let reference = reference();
+        let projected = serde_json::to_value(
+            project_decoded_decision(decoded, &reference, &key()).expect("receiver projection"),
+        )
+        .expect("wire");
+        assert_eq!(
+            projected["sent_stream"],
+            json!({
+                "session": {"kind": "direct_file", "id": reference.file_id.as_str()},
+                "packaging": {"value": "file", "basis": "planned"},
+            })
+        );
+        assert_eq!(projected["file_id"], json!(reference.file_id));
+    }
+
+    #[test]
     fn sharing_source_decision_omits_public_output_advisories_before_peer_decode() {
         use super::super::sharing_decision_decode::DecodedDecision;
         use plurx_core::playback::candidate::{CandidateId, CandidateRoute};
@@ -641,6 +689,31 @@ mod tests {
     }
 
     #[test]
+    fn sharing_source_decision_omits_the_hdr10plus_attribute_before_peer_decode() {
+        use super::super::sharing_decision_decode::DecodedDecision;
+        use plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered;
+        for method in [PlaybackMethod::DirectPlay, PlaybackMethod::Remux] {
+            let mut engine = decision(method);
+            engine.prior_kbps = None;
+            engine.decision.delivered_hdr10plus = Some(Hdr10PlusDelivered::Copied);
+            engine.source.hdr10plus_authored = Some(true);
+            let public = serde_json::to_value(&engine).expect("public decision");
+            assert_eq!(public["delivered_hdr10plus"], json!("copied"));
+            assert_eq!(public["source"]["hdr10plus_authored"], json!(true));
+            assert!(DecodedDecision::parse(public, i64::MAX).is_err());
+            let peer = super::super::shared_playback::source_decision_payload(engine);
+            assert!(peer.get("delivered_hdr10plus").is_none());
+            assert!(peer["source"].get("hdr10plus_authored").is_none());
+            // The source fact alone, on a payload that otherwise decodes, is
+            // refused: clearing it is what keeps older receivers decoding.
+            let mut source_only = peer.clone();
+            source_only["source"]["hdr10plus_authored"] = json!(true);
+            assert!(DecodedDecision::parse(source_only, i64::MAX).is_err());
+            DecodedDecision::parse(peer, i64::MAX).expect("closed peer decision");
+        }
+    }
+
+    #[test]
     fn sharing_peer_decision_decoder_retains_complete_engine_and_refuses_shape_drift() {
         use super::super::sharing_decision_decode::DecodedDecision;
         for method in [
@@ -650,7 +723,8 @@ mod tests {
         ] {
             let mut engine = decision(method);
             engine.prior_kbps = None;
-            let payload = serde_json::to_value(engine).expect("actual full engine payload");
+            // The Source sends what `source_decision_payload` writes.
+            let payload = super::super::shared_playback::source_decision_payload(engine);
             assert_eq!(
                 DecodedDecision::parse(payload.clone(), i64::MAX)
                     .expect("complete Source decision")
@@ -744,7 +818,7 @@ mod tests {
             let mut engine = decision_for_file(method, 0);
             engine.prior_kbps = None;
             let decoded = super::super::sharing_decision_decode::DecodedDecision::parse(
-                serde_json::to_value(engine).expect("whole engine"),
+                super::super::shared_playback::source_decision_payload(engine),
                 0,
             )
             .expect("decoded");
@@ -754,6 +828,11 @@ mod tests {
             .expect("payload");
             assert_eq!(actual["file_id"], json!("0"));
             assert_eq!(actual["reference"]["item"]["library_id"], json!("0"));
+            if method == PlaybackMethod::DirectPlay {
+                assert_eq!(actual["sent_stream"]["session"]["id"], json!("0"));
+            } else {
+                assert!(actual.get("sent_stream").is_none());
+            }
             assert!(actual["play_url"].as_str().expect("URL").starts_with(&base));
             assert!(!serde_json::to_string(&actual)
                 .expect("wire")

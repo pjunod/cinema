@@ -2742,7 +2742,7 @@ fn fmp4_media_segments_use_the_iso_segment_mime_type() {
 }
 
 fn hls_file(subtitle_streams: Vec<SubtitleStream>) -> MediaFile {
-    MediaFile {
+    MediaFile { audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 5615,
         item_id: 1,
@@ -2764,6 +2764,7 @@ fn hls_file(subtitle_streams: Vec<SubtitleStream>) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(40_000_000),
         audio_streams: vec![],
         subtitle_streams,
@@ -2945,6 +2946,12 @@ fn a_build_with_no_caps_document_is_never_handed_unconverted_dual_layer() {
         "the rule is about dual-layer, not about Dolby Vision"
     );
     assert!(single_layer.notes.is_empty(), "{:?}", single_layer.notes);
+
+    // A single-layer source whose RPUs were found only in its pictures has
+    // no record for the copy to hand over, so the echo cannot be honoured.
+    let mut in_band = p8.clone();
+    in_band.dolby_vision.in_band_only = true;
+    assert!(!legacy_trusted_review(&in_band, &off, true, false).preserve_dolby_vision);
 }
 
 /// A build that sends no caps document still gets the conversion.
@@ -4449,6 +4456,18 @@ fn source_telemetry_is_explicit_retained_and_independent_of_transport() {
         None,
         "an unknown optional service declaration retains legacy playback"
     );
+}
+
+/// Just the `HDR10+ metadata` row of [`session_hdr10plus`].
+fn session_hdr10plus_rows(
+    source: Option<&MediaFile>,
+    kind: &crate::transcode::SessionKind,
+    grade: plurx_core::transcode::OutputGrade,
+    carried: Option<bool>,
+    generated: Option<bool>,
+    display: Option<bool>,
+) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows> {
+    session_hdr10plus(source, kind, grade, carried, generated, false, display).0
 }
 
 /// The Playback info `HDR10+ metadata` row follows what the session itself

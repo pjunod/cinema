@@ -11,9 +11,11 @@ use plurx_core::{
             SettleJob,
         },
         subtitle_translation::{
-            cue_id, ExecutionProvenance, RangeRecipe, SegmentDraft, TranslationCue,
+            cue_id, ExecutionProvenance, RangeRecipe, SegmentDraft, SourceProofKind, TranslationCue,
         },
-        subtitle_translation_publication::{BindTranslationSource, PublishTranslationSegment},
+        subtitle_translation_publication::{
+            BindTranslationSource, PromoteTranslationSource, PublishTranslationSegment,
+        },
         subtitle_translation_settings::{TranslationSettings, SETTINGS_KEY},
     },
 };
@@ -263,6 +265,11 @@ async fn claim(f: &Fixture, id: &str, kind: JobKind) -> BackgroundJob {
     }
 }
 async fn bound(f: &Fixture, language: &str) -> RangeRecipe {
+    bound_with(f, language, SourceProofKind::Sha256, &f.sha256).await
+}
+/// Bind a fresh operation under `proof`: the complete digest, or a
+/// provisional revision key `key` attested by this node and boot.
+async fn bound_with(f: &Fixture, language: &str, proof: SourceProofKind, key: &str) -> RangeRecipe {
     let (_, receipt) = seed_operation(f, language).await;
     let job = claim(
         f,
@@ -295,8 +302,8 @@ async fn bound(f: &Fixture, language: &str) -> RangeRecipe {
             source_size,
             source_mtime,
         },
-        source_sha256: f.sha256.clone(),
-        source_proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+        source_sha256: key.into(),
+        source_proof: proof,
         profile,
         audio_index,
         spoken_language,
@@ -310,8 +317,8 @@ async fn bound(f: &Fixture, language: &str) -> RangeRecipe {
         .bind_translation_source(BindTranslationSource {
             token: job.token.expect("job token"),
             source,
-            source_sha256: f.sha256.clone(),
-            proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+            source_sha256: key.into(),
+            proof,
             content_sha256: None,
             resolved_language: None,
             local_identity: "synthetic-claimed-source-publication".into(),
@@ -991,6 +998,98 @@ async fn manifest_leases_reuse_etags_but_a_new_stop_view_cannot_be_hidden_by_not
                 .as_i64()
                 .expect("initial remaining lease")
     );
+}
+
+/// A viewer polls cues every few seconds. Polls of an unchanged manifest
+/// reuse the lease this node holds instead of writing a new one through the
+/// store; a newly published core changes the manifest, so the next poll
+/// leases it and its cue is readable at once. Authorization still runs on
+/// every poll: replacing the source refuses the next one.
+#[tokio::test]
+async fn cue_polls_reuse_the_held_lease_until_a_new_core_is_published() {
+    let f = fixture().await;
+    let recipe = bound(&f, "de").await;
+    authorize(&f, &recipe.asset_id).await;
+    publish(&f, &recipe, "first core").await;
+    let poll = || ai_cue_window(&f.state, f.viewer.id, &recipe.asset_id, 30_000, 0, 60_000);
+    let connection = rusqlite::Connection::open(f._root.path().join("store.db"))
+        .expect("owned fixture connection");
+    let last_read = || {
+        connection
+            .query_row(
+                "SELECT last_read_at_ms FROM subtitle_translation_assets WHERE id=?1",
+                [&recipe.asset_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("asset read time")
+    };
+    let (cues, _) = poll().await.expect("first poll");
+    assert_eq!(cues.len(), 1);
+    let leased_at = last_read();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let (cues, _) = poll().await.expect("second poll");
+    assert_eq!(cues.len(), 1);
+    assert_eq!(
+        last_read(),
+        leased_at,
+        "an unchanged manifest reuses the held lease: no lease write"
+    );
+    let second = RangeRecipe {
+        core_index: 1,
+        ..recipe.clone()
+    };
+    publish(&f, &second, "second core").await;
+    let (cues, _) = poll().await.expect("poll after a new core");
+    assert_eq!(
+        cues.iter().map(|cue| cue.text.as_str()).collect::<Vec<_>>(),
+        ["first core", "second core"],
+        "the new core's cue is visible on the very next poll"
+    );
+    assert!(last_read() > leased_at, "the new manifest was leased");
+    // A held lease never stands in for the asset read: once the source is
+    // replaced, the very next poll of the same asset is refused.
+    poll().await.expect("a reused poll before the change");
+    f.state
+        .store
+        .upsert_file(
+            f.file.item_id,
+            &f.file.path.to_string_lossy(),
+            f.file.size + 1,
+            f.file.mtime + 1,
+            &ProbeResult {
+                video_codec: Some("h264".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("authoritative source replacement");
+    assert!(
+        poll().await.is_err(),
+        "the replaced source revokes the held lease's reads"
+    );
+}
+
+/// A held lease the store has since removed (cleanup, or a discarded
+/// asset) is acquired again, not served as an empty poll.
+#[tokio::test]
+async fn a_cue_poll_reacquires_a_held_lease_the_store_removed() {
+    let f = fixture().await;
+    let recipe = bound(&f, "de").await;
+    authorize(&f, &recipe.asset_id).await;
+    publish(&f, &recipe, "first core").await;
+    let poll = || ai_cue_window(&f.state, f.viewer.id, &recipe.asset_id, 30_000, 0, 60_000);
+    assert_eq!(poll().await.expect("first poll").0.len(), 1);
+    let connection = rusqlite::Connection::open(f._root.path().join("store.db"))
+        .expect("owned fixture connection");
+    let removed = connection
+        .execute(
+            "DELETE FROM subtitle_translation_read_leases WHERE asset_id=?1",
+            [&recipe.asset_id],
+        )
+        .expect("store-side lease removal");
+    assert_eq!(removed, 1);
+    let (cues, _) = poll().await.expect("poll after removal");
+    assert_eq!(cues.len(), 1, "a fresh lease serves the cue");
 }
 
 #[tokio::test]
@@ -1953,6 +2052,110 @@ async fn ai_download_match_replays_the_exact_receipt_and_stable_track() {
 }
 
 #[tokio::test]
+async fn audio_progress_has_the_duration_of_the_admitted_operation() {
+    let f = fixture().await;
+    let (_, receipt) = seed_operation(&f, "de").await;
+    let rows = read_rows(
+        &f.state,
+        f.admin.id,
+        TranslationQuery::Operation {
+            operation_id: receipt["operation_id"]
+                .as_str()
+                .expect("operation ID")
+                .to_owned(),
+        },
+    )
+    .await
+    .expect("operation details");
+    assert_eq!(rows[0]["duration_ms"], 61_000);
+    assert_eq!(rows[0]["accepted_duration_ms"], 0);
+}
+
+#[tokio::test]
+async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
+    use crate::http::ai_subtitles::routes;
+    use plurx_core::store::{
+        ai_subtitles::{Intent, IntentAccess, IntentRoute},
+        subtitle_translation::SourceRevision,
+    };
+    let f = fixture().await;
+    let uuid = || uuid::Uuid::new_v4().to_string();
+    let now = crate::clock::clock_ms();
+    let id = uuid();
+    let request_id = uuid();
+    let reserve = IntentAccess::Reserve {
+        request_id: request_id.clone(),
+        intent: Intent {
+            id: id.clone(),
+            digest: f.sha256.clone(),
+            source: SourceRevision {
+                file_id: f.file.id,
+                source_size: f.file.size,
+                source_mtime: f.file.mtime,
+            },
+            route: IntentRoute::Text,
+            track_index: 0,
+            language: Some("de".into()),
+            speech_profile_id: None,
+            playback_id: None,
+            position_ms: 0,
+            issued_at_ms: now,
+            producer_id: None,
+            stored_track_id: None,
+            text_input_sha256: Some(f.sha256.clone()),
+        },
+    };
+    // The receipt outlives the queue's terminal-job retention window.
+    let link = IntentAccess::Link {
+        request_id,
+        id: id.clone(),
+        producer_id: uuid(),
+    };
+    for access in [reserve, link] {
+        f.state
+            .store
+            .ai_subtitle_intent(f.admin.id, now, access)
+            .await
+            .expect("reserve or link intent")
+            .expect("retained intent");
+    }
+    let status = |user: &User| {
+        routes::status(
+            AuthUser(user.clone()),
+            State(f.state.clone()),
+            ApiPath(id.clone()),
+        )
+    };
+    assert!(matches!(status(&f.other).await, Err(ApiError::NotFound(_))));
+    let answer = status(&f.admin).await.expect("owner status").0;
+    assert_eq!(answer["state"], "failed");
+    assert_eq!(answer["reason"], "job_expired");
+    assert!(answer["track_id"].is_null());
+    let options = routes::describe(
+        AuthUser(f.admin.clone()),
+        State(f.state.clone()),
+        ApiPath(f.file.id),
+        Query(input(json!({}))),
+    )
+    .await
+    .expect("file description")
+    .0;
+    assert_eq!(options["operation"], answer);
+    let cues = routes::cues(
+        AuthUser(f.admin.clone()),
+        State(f.state.clone()),
+        ApiPath(id),
+        Query(input(json!({"from_ms":0,"to_ms":30_000}))),
+    )
+    .await
+    .expect("expired cue projection")
+    .0;
+    assert_eq!(cues["state"], "failed");
+    assert_eq!(cues["cues"], json!([]));
+    assert_eq!(cues["ready_to_ms"], 0);
+}
+
+#[tokio::test]
 async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quota_joins() {
     use crate::{http::ai_subtitles::routes, subtitle_text_translation::TEST_WORKER_OBSERVATIONS};
     use plurx_core::{domain::DownloadedSubtitle, store::ai_subtitles::IntentAccess};
@@ -2188,4 +2391,78 @@ async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quot
             .await;
         })
         .await;
+}
+
+#[tokio::test]
+async fn after_restart_local_asset_reads_return_source_unverified_without_starting_read_attestation(
+) {
+    let f = fixture().await;
+    // A provisional asset whose attestation this process does not hold, as
+    // after a restart: only the attesting node and boot could vouch for it.
+    let key = "c".repeat(64);
+    let recipe = bound_with(&f, "de", SourceProofKind::Local, &key).await;
+    // The same node after a restart: the same store, a new boot.
+    let directory = f
+        ._root
+        .path()
+        .canonicalize()
+        .expect("canonical fixture root");
+    let restarted = crate::test_state::new(
+        "test".into(),
+        Arc::clone(&f.state.store),
+        crate::dirs::Dirs {
+            artwork: directory.join("artwork"),
+            transcode: directory.join("transcode"),
+            cache: directory.join("cache"),
+            subs: directory.join("subs"),
+            runtime_cache: directory.join("runtime"),
+            renditions: directory.join("renditions"),
+        },
+        f.state.node_id.clone(),
+        Default::default(),
+        Default::default(),
+        Arc::new(crate::logbuf::LogBuffer::new(64)),
+    );
+    refused(
+        authorize_asset_source(&restarted, &recipe.asset_id).await,
+        StatusCode::CONFLICT,
+        "source_unverified",
+    )
+    .await;
+    refused(
+        asset_row(&restarted, f.viewer.id, &recipe.asset_id).await,
+        StatusCode::CONFLICT,
+        "source_unverified",
+    )
+    .await;
+    assert_eq!(
+        restarted
+            .subtitle_models
+            .translation
+            .read_attestation_count(),
+        0,
+        "an unpromoted key has no digest to attest"
+    );
+    restarted.shutdown.cancel();
+    // Once promoted, its complete digest is attested like any stored asset.
+    assert!(f
+        .state
+        .store
+        .promote_translation_source(PromoteTranslationSource {
+            asset_id: recipe.asset_id.clone(),
+            operation_id: recipe.operation_id.clone(),
+            node_id: f.state.node_id.clone(),
+            boot_id: f.state.subtitle_models.boot_id.clone(),
+            local_identity: "synthetic-claimed-source-publication".into(),
+            revision_key: key,
+            sha256: f.sha256.clone(),
+            now_ms: crate::clock::clock_ms(),
+        })
+        .await
+        .expect("promotion"));
+    authorize(&f, &recipe.asset_id).await;
+    assert_eq!(
+        f.state.subtitle_models.translation.read_attestation_count(),
+        1
+    );
 }

@@ -553,9 +553,12 @@ impl Drop for StagingDir {
     }
 }
 
-/// [`prepare_stage_with`] with the store ignored.
+/// [`prepare_stage_with`] with the store ignored: the production demux,
+/// normalizer and compile. Crate tests that need real `pgs-v1` cue times
+/// (the Dolby Vision active-area time base) call it rather than retyping
+/// the demux.
 #[cfg(test)]
-async fn prepare_stage(
+pub(crate) async fn prepare_stage(
     stage: &Path,
     file: &MediaFile,
     index: i64,
@@ -1421,6 +1424,7 @@ mod tests {
 
     fn file(path: PathBuf) -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 7,
             item_id: 1,
@@ -1442,6 +1446,7 @@ mod tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: None,
             audio_streams: vec![],
             subtitle_streams: vec![],
@@ -2332,6 +2337,7 @@ mod stored_source_tests {
     fn media(id: i64, path: PathBuf) -> MediaFile {
         let metadata = std::fs::metadata(&path).expect("source metadata");
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id,
             item_id: 1,
@@ -2353,6 +2359,7 @@ mod stored_source_tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: None,
             audio_streams: vec![],
             subtitle_streams: vec![],

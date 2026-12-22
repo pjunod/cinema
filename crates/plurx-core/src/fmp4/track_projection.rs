@@ -53,7 +53,10 @@ impl CopyTrackProjection {
         let projection = Self::project(multiplexed)?;
         let audio = projection.audio_init();
         let facts = eac3_48khz_sample_entry_facts(audio)?;
-        if facts.joc || facts.channels != channels || audio.tracks[0].timescale != 48_000 {
+        if facts.joc_complexity.is_some()
+            || facts.channels != channels
+            || audio.tracks[0].timescale != 48_000
+        {
             return Err(unsupported(
                 "split E-AC-3 init differs from the selected encode",
             ));
@@ -61,7 +64,7 @@ impl CopyTrackProjection {
         Ok((projection, facts))
     }
 
-    fn project(multiplexed: Init) -> Result<Self, Fmp4Error> {
+    pub(super) fn project(multiplexed: Init) -> Result<Self, Fmp4Error> {
         let [first, second] = multiplexed.tracks.as_slice() else {
             return Err(unsupported("split copy needs exactly two tracks"));
         };

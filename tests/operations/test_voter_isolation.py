@@ -221,8 +221,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     WORKFLOWS = (".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml",
                  ".forgejo/workflows/main-fast-lane.yml")
     ROUTE = "[ci-nonvoter-heavy-amd64]"
-    # Publishing jobs run on the one fixed release host; its label promises
-    # the same bounds as the heavy pool.
+    # Publishing jobs run on the release pool; its label promises the same
+    # bounds as the heavy pool.
     RELEASE_ROUTE = "[ci-nonvoter-release-amd64]"
     # Jobs whose container the workflow bounds run on the two-carrier
     # compile pool; host-mode jobs stay on the heavy test pool.
@@ -258,6 +258,40 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     ARCHIVE_EFFECTIVE = {"memory.max": "60129542144", "memory.swap.max": "0",
                          "cpu.max": "1600000 100000", "cpuset.cpus.effective": "0-15",
                          "pids.max": "8192"}
+
+    # The Store shards run in one-job CI Fleet Firecracker VMs. The guest gives the container
+    # the VM's vCPUs and its memory less 2 GiB; the job's options and its bounds check say the same.
+    STORE_JOB = (".forgejo/workflows/store-shards.yml", "shard")
+    STORE_VM_CAPS = {"--memory": "3072m", "--memory-swap": "3072m", "--cpus": "2",
+                     "--cpuset-cpus": "0-1", "--pids-limit": "4096"}
+    STORE_VM_EFFECTIVE = {"memory.max": "3221225472", "memory.swap.max": "0",
+                          "cpu.max": "200000 100000", "cpuset.cpus.effective": "0-1",
+                          "pids.max": "4096"}
+
+    def test_the_store_shard_vm_checks_the_container_its_guest_sizes(self):
+        block = self.job(*self.STORE_JOB)
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", block)
+        header = block.split("    steps:\n", 1)[0]
+        options = re.search(r"(?m)^      options: (.+)$", header)[1].split()
+        self.assertEqual(dict(zip(options[::2], options[1::2])), self.STORE_VM_CAPS)
+        for name, value in self.STORE_VM_EFFECTIVE.items():
+            self.assertIn(f"{name}={value}" if " " not in value else f"'{name}={value}'", block)
+
+    UNITS_JOB = (".forgejo/workflows/rust-units.yml", "shard")
+    UNITS_VM_CAPS = {"--memory": "4096m", "--memory-swap": "4096m", "--cpus": "2",
+                     "--cpuset-cpus": "0-1", "--pids-limit": "4096"}
+    UNITS_VM_EFFECTIVE = {"memory.max": "4294967296", "memory.swap.max": "0",
+                          "cpu.max": "200000 100000", "cpuset.cpus.effective": "0-1",
+                          "pids.max": "4096"}
+
+    def test_the_rust_unit_shard_vm_checks_the_container_its_guest_sizes(self):
+        block = self.job(*self.UNITS_JOB)
+        self.assertIn("    runs-on: [ci-fleet-plurx-shards-v1]\n", block)
+        header = block.split("    steps:\n", 1)[0]
+        options = re.search(r"(?m)^      options: (.+)$", header)[1].split()
+        self.assertEqual(dict(zip(options[::2], options[1::2])), self.UNITS_VM_CAPS)
+        for name, value in self.UNITS_VM_EFFECTIVE.items():
+            self.assertIn(f"{name}={value}" if " " not in value else f"'{name}={value}'", block)
 
     def job(self, path, name, *, archive_vm=False):
         workflow = (ROOT / path).read_text()
@@ -412,7 +446,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                                              "publish_main"})
                     if (path, name) in self.SIZED_JOBS:
                         self.assertNotIn("CARGO_BUILD_JOBS:", header)
-                        profile = " --profile archive" if (path, name) == self.ARCHIVE_JOB else ""
+                        profile = (" --profile archive" if (path, name) == self.ARCHIVE_JOB
+                                   else " --profile check" if name in {"rust_compile", "probe"} else "")
                         self.assertIn("      - name: Size Cargo parallelism from the container's limits\n"
                                       f"        run: python3 scripts/ci-cargo-jobs{profile} >> \"$GITHUB_ENV\"\n", job)
                     elif name not in {"publish_main", "worker_control_proof"}:
@@ -531,10 +566,10 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(started)
 
-    def test_store_routes_exclude_legacy_voter_labels_and_preserve_two_shards(self):
+    def test_store_routes_exclude_legacy_voter_labels_and_fan_shards_out_to_ci_fleet_vms(self):
         from validation.runner_fleet import eligible, self_hosted_label_sets
         jobs = ((".forgejo/workflows/ci.yml", "cluster_store_legacy"),
-                (".forgejo/workflows/store-shards.yml", "shard"),
+                (".forgejo/workflows/store-shards.yml", "build"),
                 (".forgejo/workflows/cluster-store-backstop.yml", "cluster-store-backstop"),
                 (".forgejo/workflows/ci.yml", "cluster_topology"),
                 (".forgejo/workflows/ci.yml", "cluster_transport_recovery_contracts"),
@@ -551,8 +586,12 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                 self.assertFalse(eligible(legacy, selectors[0]))
                 self.assertEqual(selectors[0], ("ci-nonvoter-store",))
         shards = self.job(".forgejo/workflows/store-shards.yml", "shard")
-        self.assertEqual(re.findall(r'(?m)^      SHARD_COUNT: "(\d+)"$', shards), ["2"])
-        self.assertEqual(re.findall(r"(?m)^        shard_index: \[(.+)\]$", shards), ["0, 1"])
+        # The shards run the shared binary in one-job CI Fleet VMs; no persistent runner carries the label.
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", shards)
+        count = int(re.findall(r'(?m)^      SHARD_COUNT: "(\d+)"$', shards)[0])
+        self.assertGreater(count, 2)
+        self.assertEqual(re.findall(r"(?m)^        shard_index: \[(.+)\]$", shards),
+                         [", ".join(map(str, range(count)))])
 
     def test_release_rust_invocations_keep_their_profile_and_leave_parallelism_to_the_builder(self):
         # The Dockerfile's build stage is what `make docker-up` compiles on a
@@ -564,7 +603,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         build_stage = dockerfile.split(" AS build\n", 1)[1].split("\nFROM ", 1)[0]
         builds = [line.strip() for line in build_stage.splitlines() if "cargo build " in line]
         self.assertEqual(len(builds), 2)
-        self.assertTrue(all(line.startswith("&& CARGO_TARGET_DIR=") for line in builds))
+        # The cluster-check build runs inside the cluster-variant `if`.
+        self.assertTrue(all(line.removeprefix("&& ").startswith("CARGO_TARGET_DIR=") for line in builds))
         self.assertTrue(all(" --locked --release " in line for line in builds))
         self.assertNotIn("CARGO_PROFILE_", dockerfile)
         code = [line for line in build_stage.splitlines() if not line.lstrip().startswith("#")]

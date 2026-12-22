@@ -60,11 +60,12 @@ pub(super) async fn actual_owner(
     OwnedPreparation,
     Instant,
 ) {
-    actual_owner_with_package(root, None).await
+    actual_owner_with_package(root, bound_ffprobe(), None).await
 }
 
 async fn actual_owner_with_package(
     root: &std::path::Path,
+    ffprobe: PathBuf,
     audited_package: Option<(&std::path::Path, PathBuf)>,
 ) -> (
     Arc<NodeResourceRuntime>,
@@ -73,7 +74,6 @@ async fn actual_owner_with_package(
     Instant,
 ) {
     let ffmpeg = native_tool("PLURX_TEST_FFMPEG", "/usr/bin/ffmpeg");
-    let ffprobe = bound_ffprobe();
     let source = root.join("never-opened.mp4");
     // Fixture creation precedes the admitted operation. Every planning source,
     // probe root and engine/dependency root below uses its real original owner.
@@ -143,12 +143,16 @@ async fn actual_owner_with_package(
 #[tokio::test]
 #[ignore = "requires the isolated native cgroup, audited FFmpeg package and ordinary toolchain"]
 async fn ordinary_planning_keeps_its_engine_when_a_sealed_package_is_installed() {
-    let root = tempfile::tempdir().expect("durable test scratch");
+    let root = crate::test_tempdir().expect("durable test scratch");
     let audited_ffmpeg = native_tool("PLURX_TEST_AUDITED_FFMPEG", "/opt/plurx/ffmpeg/ffmpeg");
     let cgroup =
         PathBuf::from(std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("private native cgroup"));
-    let (runtime, mut owner, selection, deadline) =
-        actual_owner_with_package(root.path(), Some((&audited_ffmpeg, cgroup))).await;
+    let (runtime, mut owner, selection, deadline) = actual_owner_with_package(
+        root.path(),
+        bound_ffprobe(),
+        Some((&audited_ffmpeg, cgroup)),
+    )
+    .await;
     owner
         .prepare_inputs(deadline)
         .await
@@ -181,7 +185,7 @@ async fn ordinary_planning_keeps_its_engine_when_a_sealed_package_is_installed()
 #[ignore = "requires the isolated native cgroup, audited package and authored HEVC control"]
 async fn sealed_engine_prelaunch_drift_settles_after_the_original_probe_joins() {
     use std::os::unix::fs::MetadataExt;
-    let root = tempfile::tempdir().expect("durable test scratch");
+    let root = crate::test_tempdir().expect("durable test scratch");
     let delegated =
         PathBuf::from(std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("private native cgroup"));
     let ffmpeg = native_tool(
@@ -304,9 +308,87 @@ async fn sealed_engine_prelaunch_drift_settles_after_the_original_probe_joins() 
     assert_eq!(runtime.accounting().unwrap().used, baseline);
 }
 
+/// A dynamically linked FFprobe (a distribution build on `PATH`) cannot be a
+/// facts collector. Planning says so as a typed engine refusal the daemon can
+/// answer as `unsupported_build`, not as the opaque runtime `State` it could
+/// only answer with a 500; the original owners stay charged for cleanup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dynamically_linked_ffprobe_is_a_typed_planning_refusal_not_state() {
+    let root = crate::test_tempdir().expect("durable test scratch");
+    // Any small dynamically linked ELF stands in for a distribution FFprobe.
+    let dynamic = ["/usr/bin/true", "/bin/true"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .expect("an installed dynamically linked `true`");
+    assert!(
+        crate::process::fixed_probe::require_self_contained_probe_image(&dynamic).is_err(),
+        "{} must be dynamically linked to stand in",
+        dynamic.display()
+    );
+    let (runtime, mut owner, selection, deadline) =
+        actual_owner_with_package(root.path(), dynamic, None).await;
+    owner
+        .prepare_inputs(deadline)
+        .await
+        .expect("original source");
+    let charge = runtime.accounting().expect("original P+M").used;
+    let error = owner
+        .collect_and_refine(deadline)
+        .await
+        .err()
+        .expect("a dynamic probe image is refused");
+    let reason = error
+        .probe_engine_refusal()
+        .unwrap_or_else(|| panic!("typed engine refusal, got {:?}", error.0));
+    assert!(reason.contains("statically linked"), "{reason}");
+    assert!(error.admission_refusal().is_none());
+    assert!(!error.definitely_before_reservation());
+    assert_eq!(
+        runtime.accounting().expect("retained original charge").used,
+        charge
+    );
+    drop(owner);
+    drop(selection);
+}
+
+/// Failing to identify the FFprobe at all (here it is missing; in production
+/// fd or memory pressure, or a package upgrade replacing it) may be transient,
+/// so planning keeps the opaque runtime `State` and never claims the node's
+/// media tools refuse the plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unidentifiable_ffprobe_is_not_a_typed_planning_refusal() {
+    let root = crate::test_tempdir().expect("durable test scratch");
+    let missing = root.path().join("no-such-ffprobe");
+    let (runtime, mut owner, selection, deadline) =
+        actual_owner_with_package(root.path(), missing, None).await;
+    owner
+        .prepare_inputs(deadline)
+        .await
+        .expect("original source");
+    let charge = runtime.accounting().expect("original P+M").used;
+    let error = owner
+        .collect_and_refine(deadline)
+        .await
+        .err()
+        .expect("a missing probe cannot collect facts");
+    assert!(
+        error.probe_engine_refusal().is_none(),
+        "an identity fault is not an image refusal: {:?}",
+        error.0
+    );
+    assert!(error.admission_refusal().is_none());
+    assert_eq!(
+        runtime.accounting().expect("retained original charge").used,
+        charge
+    );
+    drop(owner);
+    drop(selection);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn joined_planning_native_settles_seven_members_once_and_keeps_m_until_last_alias() {
-    let root = tempfile::tempdir().expect("durable test scratch");
+    let root = crate::test_tempdir().expect("durable test scratch");
     let (runtime, mut owner, selection, native_deadline) = actual_owner(root.path()).await;
     let application = owner
         .take_application_lease(4096)

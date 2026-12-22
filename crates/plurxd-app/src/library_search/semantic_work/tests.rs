@@ -34,7 +34,7 @@ async fn dropped_inference_waiter_retains_same_admission_until_original_task_exi
         Pipeline::Cpu,
     )
     .with_serving_authority(serving.authority());
-    let admission = Arc::new(manager.admit_fragment().await.expect("original admission"));
+    let admission = Arc::new(manager.admit_fragment(1).await.expect("original admission"));
     let original = Arc::downgrade(&admission);
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let release = ReleaseInference(Arc::clone(&gate));
@@ -82,7 +82,7 @@ async fn dropped_inference_waiter_retains_same_admission_until_original_task_exi
         "original physical permits stay held"
     );
     assert!(
-        manager.admit_fragment().await.is_none(),
+        manager.admit_fragment(1).await.is_none(),
         "no replacement work can enter"
     );
     let token = serving

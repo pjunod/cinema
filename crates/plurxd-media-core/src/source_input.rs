@@ -606,6 +606,9 @@ impl SourceInput {
         let (input, file, _) = tests::input(bytes, SOURCE_HTTP_CHUNK, None).await;
         (input, file)
     }
+    /// `budget` is the replicated background read budget for every durable
+    /// background owner. The shared-start qualifier alone passes an
+    /// in-memory budget bound to its node-local background turn.
     pub async fn open_background_held(
         source: SourceFence,
         mime: &'static str,

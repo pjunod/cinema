@@ -431,6 +431,7 @@ fn preparation_row(
         prior_kbps: None,
         delivered_dynamic_range: Some("sdr".to_owned()),
         delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
         control: crate::playback_control::ControlBootstrap::new(
             &staged_session_id,
             staged_incarnation_id,
@@ -591,6 +592,7 @@ async fn activate_superseding_route(
         prior_kbps: None,
         delivered_dynamic_range: Some("sdr".to_owned()),
         delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
         control: crate::playback_control::ControlBootstrap::new(
             &session_id,
             &incarnation_id,
@@ -1425,6 +1427,67 @@ async fn the_activating_successor_is_kept_by_the_supersession_cancel() {
     let _ = take_active_preparation(&successor.incarnation_id);
 }
 
+/// A verified FEL upgrade is offered only after its primed successor's
+/// output capture is sealed, and sealing rewrites the reserved recipe and
+/// response. The stage must still recognize that sealed row as its own, or
+/// the prepare action carries no processed transition and the Apple client
+/// declines the FEL successor by design (iPhone and iPad, 2026-12-18).
+#[tokio::test]
+async fn a_verified_fel_stage_recognizes_its_successor_after_the_capture_seal() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback_id = unique_playback_id("verified-fel-sealed");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback_id).await;
+    let executor = preparation_executor(&fixture, &session_id, &route).await;
+    let mut preparation = preparation_row(&fixture, &route, &uuid::Uuid::new_v4().to_string());
+    // Reserved with pending capture, as a primed local successor is.
+    let mut recipe: serde_json::Value =
+        serde_json::from_str(&preparation.recipe_json).expect("recipe");
+    recipe["retained_output_receiver"] = serde_json::json!(1);
+    let mut response: serde_json::Value =
+        serde_json::from_str(&preparation.response_json).expect("response");
+    response["prepared_output_capture_pending"] = serde_json::json!(true);
+    preparation.recipe_json = recipe.to_string();
+    preparation.response_json = response.to_string();
+    let _cancelled = register_test_preparation(
+        fixture.state.clone(),
+        executor,
+        preparation.clone(),
+        PreparationPurpose::SelectionChange,
+    );
+    mark_test_preparation_verified_fel(&preparation.incarnation_id);
+    let stage = active_preparation(&preparation.incarnation_id).expect("registered stage");
+
+    let mut successor = route.clone();
+    successor.incarnation_id = preparation.incarnation_id.clone();
+    successor.session_id = preparation.session_id.clone();
+    successor.owner_node_id = preparation.owner_node_id.clone();
+    successor.owner_epoch = 1;
+    successor.recipe_json = preparation.recipe_json.clone();
+    successor.response_json = preparation.response_json.clone();
+    assert!(stage.matches_verified_fel_upgrade(&successor), "the reserved row is the stage's own");
+
+    // The seal: the recipe gains its retained output and the response
+    // completes its capture. Nothing else changes.
+    let mut sealed_recipe = recipe.clone();
+    sealed_recipe["retained_output"] = serde_json::Value::Null;
+    let mut sealed_response = response.clone();
+    let fields = sealed_response.as_object_mut().expect("response object");
+    fields.remove("prepared_output_capture_pending");
+    fields.insert("prepared_output_capture_complete".into(), serde_json::json!(true));
+    successor.recipe_json = sealed_recipe.to_string();
+    successor.response_json = sealed_response.to_string();
+    assert!(
+        stage.matches_verified_fel_upgrade(&successor),
+        "the sealed row must still carry the verified FEL transition",
+    );
+
+    // Any other change to the sealed row is not this stage's successor.
+    sealed_response["height"] = serde_json::json!(720);
+    successor.response_json = sealed_response.to_string();
+    assert!(!stage.matches_verified_fel_upgrade(&successor));
+    let _ = take_active_preparation(&preparation.incarnation_id);
+}
+
 /// A lifecycle check, not a guard mutation: nothing here is deleted to make
 /// it fail. It pins that the ordinary commit-then-retire sequence leaves the
 /// successor current and usable, which is the outcome every cancellation
@@ -1539,6 +1602,7 @@ async fn a_committed_successor_survives_the_predecessors_retirement() {
 /// The descriptor is synthetic; this proves commit identity, not GPU output.
 #[tokio::test]
 async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance() {
+    use super::preparation::{PreparationStageOutcome, PreparationStageRefusal};
     use crate::transcode::{SessionKind, TranscodeManager};
     use plurx_core::playback::audio::{AudioClaim, AudioRoute};
     use plurx_core::playback::candidate::{CandidateId, CandidateRoute, QualityCandidate};
@@ -1680,34 +1744,99 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
             .any(|row| row.id == candidate.id),
         "the actual description cache holds the recipe"
     );
+    let target = plurx_core::playback::candidate::PresentationTarget {
+        width_px: 3840,
+        height_px: 2160,
+        revision: 5,
+    };
     let decoder = crate::playback_control::DecoderCapsSnapshot::from_device_caps(&caps, 1)
         .expect("decoder snapshot");
     let mut predecessor = staged_predecessor_recipe(&route);
-    predecessor.decoder_caps = Some(decoder.clone());
+    predecessor.presentation_target = Some(target);
+    predecessor.decoder_caps = Some(crate::playback_control::DecoderCapsSnapshot {
+        revision: target.revision,
+        ..decoder.clone()
+    });
     fixture
         .state
         .transcode
         .vod_for_test()
         .install_http_test_session(&session_id, source.clone(), dir.path())
         .await;
-    stage_prepared_successor(
-        &fixture.state,
-        &session_id,
-        &route,
-        &predecessor,
-        &processed,
-        Some(source),
-        AcceptedAsk {
-            platform: None,
-            prepared_proof: None,
-            planning_registration: None,
-            quality_intent: None,
-            planning_cancellation: None,
-            film_time_ms: STAGED_ACCEPTED_FILM_TIME_MS,
-            desired_digest: None,
-        },
-    )
-    .await;
+
+    let mut request = control_request(route.incarnation_id.clone());
+    request.supported_actions = Some(vec![
+        crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned()
+    ]);
+    let capabilities = request.capabilities.as_mut().expect("dynamic caps");
+    capabilities.presentation_target = Some(target);
+    capabilities.decoder_caps = Some(decoder);
+    capabilities.max_height = 2160;
+    capabilities.codecs = vec![crate::playback_control::CodecPolicy::Hevc];
+    capabilities.dynamic_ranges = vec![crate::playback_control::DynamicRangePolicy::Hdr10];
+    capabilities.dual_player_preparation = true;
+    let initial = accepted_exchange(&fixture, &route, &request).await;
+    assert_eq!(initial["action"]["type"], "none");
+
+    let stale_predecessor = RemoteStartRequest {
+        presentation_target: Some(plurx_core::playback::candidate::PresentationTarget {
+            width_px: 1920,
+            revision: 4,
+            ..target
+        }),
+        ..predecessor.clone()
+    };
+    let mut changed_decoder = predecessor.clone();
+    // Same target, but the decoder no longer offers Dolby Vision.
+    changed_decoder
+        .decoder_caps
+        .as_mut()
+        .expect("decoder")
+        .video
+        .iter_mut()
+        .for_each(|entry| entry.dv_profiles.clear());
+    for (predecessor, expected) in [
+        (
+            stale_predecessor,
+            PreparationStageOutcome::Refused(PreparationStageRefusal::ProcessedCapabilitiesChanged),
+        ),
+        (
+            changed_decoder,
+            PreparationStageOutcome::Refused(PreparationStageRefusal::ProcessedCapabilitiesChanged),
+        ),
+        // Same constraints and target; create revision 5, control revision 1.
+        (predecessor, PreparationStageOutcome::Staged),
+    ] {
+        let outcome = super::preparation::stage_prepared_successor_with_delivery_as(
+            &fixture.state,
+            &session_id,
+            &route,
+            &predecessor,
+            &processed,
+            Some(source),
+            &fixture.state.node_id,
+            super::preparation::PreparationPurpose::SelectionChange,
+            AcceptedAsk {
+                platform: None,
+                prepared_proof: None,
+                planning_registration: None,
+                quality_intent: None,
+                planning_cancellation: None,
+                film_time_ms: STAGED_ACCEPTED_FILM_TIME_MS,
+                desired_digest: None,
+            },
+            false,
+            super::preparation::StagedSuccessorIds::mint(),
+            Some(super::preparation::StagedProcessingDelivery {
+                dolby_vision_profile: None,
+                fel: None,
+                may_wait_for_private_runway: false,
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(outcome, expected);
+    }
     let staged = fixture
         .store
         .staged_media_session_for_playback(&route.principal, &playback)
@@ -1742,20 +1871,12 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
         caps.hls_hevc_sample_entries
     );
 
-    let mut request = control_request(route.incarnation_id.clone());
-    request.supported_actions = Some(vec![
-        crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned()
-    ]);
-    let capabilities = request.capabilities.as_mut().expect("dynamic caps");
-    capabilities.decoder_caps = Some(decoder);
-    capabilities.max_height = 2160;
-    capabilities.codecs = vec![crate::playback_control::CodecPolicy::Hevc];
-    capabilities.dynamic_ranges = vec![crate::playback_control::DynamicRangePolicy::Hdr10];
-    capabilities.dual_player_preparation = true;
+    pace_control_exchanges().await;
+    request.sequence = 2;
     let offered = accepted_exchange(&fixture, &route, &request).await;
     assert_eq!(offered["action"]["type"], "prepare");
     pace_control_exchanges().await;
-    request.sequence = 2;
+    request.sequence = 3;
     request.capabilities = None;
     request.acknowledgement = Some(crate::playback_control::ActionAcknowledgement {
         action_id: offered["action"]["action_id"]
@@ -2472,7 +2593,7 @@ fn staged_predecessor_recipe(route: &MediaSessionRoute) -> RemoteStartRequest {
 /// "this placement never saw the file" sentinel and would refuse the
 /// successor a takeover forever, so the fixture carries a readable one.
 fn staged_source_file() -> plurx_core::domain::MediaFile {
-    plurx_core::domain::MediaFile {
+    plurx_core::domain::MediaFile { audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 11,
         item_id: 1,
@@ -2494,6 +2615,7 @@ fn staged_source_file() -> plurx_core::domain::MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(18_183_000),
         audio_streams: vec![],
         subtitle_streams: vec![],
@@ -2774,6 +2896,7 @@ fn prepared_audio_inherits_the_snapshot_and_refuses_channel_changes() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            limits: None,
             evidence: None,
             codec: "aac".into(),
             max_channels: 6,
@@ -2834,6 +2957,7 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
     let mut source = staged_source_file();
     source.audio_streams = vec![plurx_core::domain::AudioStream {
         index: 0,
+        profile: Some("LC".into()),
         codec: "aac".into(),
         channels: Some(2),
         sample_rate: Some(48_000),
@@ -2852,6 +2976,7 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            limits: None,
             evidence: None,
             codec: "aac".into(),
             max_channels: 2,
@@ -2881,6 +3006,24 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
         "a full-encode VOD successor encodes its audio"
     );
     assert_eq!(audio.presentation_identity(), Some(("aac", 2)));
+
+    source.audio_streams[0].profile = None;
+    assert!(preserve_prepared_audio(&predecessor, &mut candidate, &source).is_err());
+    source.audio_streams[0].profile = Some("HE-AAC".into());
+    assert!(preserve_prepared_audio(&predecessor, &mut candidate, &source).is_err());
+    source.audio_streams[0].profile = Some("LC".into());
+    source.audio_streams[0].sample_rate = Some(44_100);
+    assert!(preserve_prepared_audio(&predecessor, &mut candidate, &source).is_err());
+    predecessor.split_audio = true;
+    preserve_prepared_audio(&predecessor, &mut candidate, &source)
+        .expect("the matching native companion preserves the decoder clock");
+    assert!(candidate.audio_delivery.as_ref().expect("paired fallback").transcodes());
+    assert_eq!(
+        candidate.prepared_audio_delivery(&source).expect("reserved copy").action,
+        predecessor.audio_delivery.as_ref().expect("incumbent").action
+    );
+    candidate.finite_bitrate_limit_bps = Some(3_000_000);
+    assert!(preserve_prepared_audio(&predecessor, &mut candidate, &source).is_err());
 }
 
 #[test]
@@ -2961,6 +3104,7 @@ async fn the_ingress_control_gate_answers_a_lost_owner_gone() {
                 prior_kbps: None,
                 delivered_dynamic_range: Some("sdr".to_owned()),
                 delivered_dolby_vision_profile: None,
+                delivered_hdr10plus: None,
                 control: crate::playback_control::ControlBootstrap::new(
                     &session_id,
                     &incarnation_id,

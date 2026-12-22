@@ -496,6 +496,9 @@ impl VodSessionInfo {
                 bytes = add(bytes, string(value))?;
             }
         }
+        if let Some(sent) = &self.sent_stream {
+            bytes = add(bytes, sent.requested_heap_bytes()?)?;
+        }
         Some(bytes)
     }
 }
@@ -823,6 +826,7 @@ impl SessionInfo {
             suspended: _,
             suspend_count: _,
             placement,
+            sent_stream,
         } = self;
         // Selected rolling status has no VOD observation sidecar. Any new
         // shape refuses until its complete owned field inventory is added.
@@ -845,6 +849,13 @@ impl SessionInfo {
             dv_refit_identity_reason
                 .as_ref()
                 .map_or(0, String::capacity),
+        )?;
+        bytes = add(
+            bytes,
+            sent_stream.as_ref().map_or(
+                Some(0),
+                plurx_core::playback::sent_stream::SentStream::requested_heap_bytes,
+            )?,
         )?;
         add(
             bytes,

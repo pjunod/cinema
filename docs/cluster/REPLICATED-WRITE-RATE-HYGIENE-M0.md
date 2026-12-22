@@ -73,7 +73,7 @@ the M0 window's proposals is exactly 3 voters × 86,400).
 | `metadata-classification` lease: renew/release | 4,518 | 17.9% | 162,000 |
 | **`UPDATE watched_outbox` claim (K-03 §2.1)** | **7,285** | **28.9%** | **261,000** |
 | `UPDATE offline_packages` idle claim | 3,531 | 14.0% | 127,000 |
-| node heartbeat transaction (23 statements) | 941 | 3.7% | 34,000 |
+| node heartbeat transaction (23 statements when measured; 24 since #2085 adds the `source_start_refusal_stage_v1` capability upsert, which rides the same transaction and adds no entry) | 941 | 3.7% | 34,000 |
 | `dvr_reminders` | 326 | 1.3% | 12,000 |
 | `media:fragment-index:N` leases | 486 | 1.9% | 17,000 |
 | `cluster_fragment_index_jobs` | 307 | 1.2% | 11,000 |

@@ -9,6 +9,7 @@ use sha2::Digest;
 fn file_at(id: i64, path: PathBuf) -> MediaFile {
     let metadata = std::fs::metadata(&path).expect("source metadata");
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id,
         item_id: 1,
@@ -30,6 +31,7 @@ fn file_at(id: i64, path: PathBuf) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: None,
         audio_streams: vec![],
         subtitle_streams: vec![plurx_core::domain::SubtitleStream {
@@ -230,7 +232,7 @@ async fn webvtt_store_lookup_never_targets_burn_or_window_key() {
         .await
         .expect("stored VTT");
     assert!(!vtt_window_path(&cache, &file, 0, 0, 200).exists());
-    assert!(!cache.join(format!("f{}-s0-burn-v2.mks", file.id)).exists());
+    assert!(!cache.join(format!("f{}-s0-burn-v3.mks", file.id)).exists());
     assert_eq!(std::fs::read_dir(cache).expect("cache").count(), 1);
 }
 
@@ -654,7 +656,7 @@ async fn a_failed_derivation_reads_the_source_in_the_same_flight_and_leaves_no_m
             .expect("fence");
         hex::encode(Sha256::digest(fence.object_version().as_bytes()))
     };
-    let cached = cache.join(format!("f{file_id}-s0-{version}-burn-v2.mks"));
+    let cached = cache.join(format!("f{file_id}-s0-{version}-burn-v3.mks"));
     // The route assertion above is what catches a failed derivation
     // being made terminal; a memo check here could not fail, because the
     // successful source extraction clears the memo before it returns.
@@ -679,7 +681,7 @@ async fn cached_burn(cache: &Path, file: &MediaFile) -> PathBuf {
         .await
         .expect("fence");
     cache.join(format!(
-        "f{}-s0-{}-burn-v2.mks",
+        "f{}-s0-{}-burn-v3.mks",
         file.id,
         hex::encode(Sha256::digest(fence.object_version().as_bytes()))
     ))

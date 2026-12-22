@@ -1321,7 +1321,7 @@ test("Developer holds three switches; everything else keeps its saves in its own
     "saveRollingRetention", "saveContentEncoding", "saveSdrMasterCodecs"])
     assert.equal(shippedDeclares(gone), false, `${gone} was removed: its feature is always on`);
   const unverified = panels.developerPanel({...settings, hevc_unverified_copy:true,
-    hevc_header_trace_available:false, vod_index_mins:15}, readiness);
+    vod_index_mins:15}, readiness);
   assert.match(unverified, /TOG:hevc-unverified\|[^|]*\|[^|]*\|checked=true\|/);
   assert.match(unverified, /FOOT:saveHevcCopy/);
   assert.doesNotMatch(unverified, /Leaves Developer when/);
@@ -2215,7 +2215,7 @@ test("HEVC override saves either choice without consulting advisory readiness", 
     const err={textContent:""}, card={outerHTML:""};
     const save = new Function("api","document","cacheSettings","hevcCopyCard","toast",
       `${shippedSource("saveHevcCopy")}\nreturn saveHevcCopy;`)(
-      async (path, opts) => {calls.push([path,opts.body]);return {hevc_unverified_copy:enabled,hevc_header_trace_available:false};},
+      async (path, opts) => {calls.push([path,opts.body]);return {hevc_unverified_copy:enabled};},
       {getElementById:(id)=>id==="hevc-copy-error"?err:id==="hevc-copy-card"?card:{checked:enabled}},
       ()=>{}, s=>`saved:${s.hevc_unverified_copy}`, ()=>{});
     await save({disabled:false});

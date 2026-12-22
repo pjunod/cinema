@@ -84,7 +84,7 @@ async fn manual_copy_queued_metadata_and_unsupported_versions_refuse_before_publ
         Arc::clone(&store), Arc::new(CopyPreparationAuthority), claimed.token.clone().expect("token"),
         tokio::time::Instant::now() + Duration::from_secs(30), JobKind::CopyOutputPrepare,
     ).await.expect("owner");
-    let admission = manager.admit_fragment().await.expect("background admission");
+    let admission = manager.admit_fragment(1).await.expect("background admission");
     let error = manager.produce_copy_output_job(&current, &claimed, active.fence(),
         &admission, Instant::now() + Duration::from_secs(20)).await.expect_err("metadata refusal");
     assert_eq!(
@@ -166,7 +166,7 @@ async fn manual_copy_manager_queue_worker_and_matching_new_attachment_use_only_l
         claimed.token.clone().expect("token"),
         tokio::time::Instant::now() + Duration::from_secs(30), JobKind::CopyOutputPrepare,
     ).await.expect("owner");
-    let admission = manager.admit_fragment().await.expect("existing background admission");
+    let admission = manager.admit_fragment(1).await.expect("existing background admission");
     assert!(manager.produce_copy_output_job(&file, &claimed, active.fence(),
         &admission, Instant::now() + Duration::from_secs(20)).await.expect("real copy worker"));
     drop(admission);

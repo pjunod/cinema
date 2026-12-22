@@ -1652,6 +1652,8 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         (Method::POST, crate::shared_cache::CANARY_PATH),
         (Method::POST, internal_auth_revocation::PATH),
         (Method::POST, internal_activity::SOURCE_STOP_PATH),
+        // A key holder answers its members whatever its own role.
+        (Method::POST, crate::sharing_handoff::PATH),
         // Peer hydration of a fragment index. `media_peers()` names
         // learners, so refusing this at the route matrix made the
         // directory point at a closed door.
@@ -1661,8 +1663,20 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         ),
         (Method::GET, "/internal/media/subtitle-source/7/2/webvtt"),
         (Method::POST, crate::subtitle_ranges::PATH),
+        // The DV active-area timeline: a replica read, and a miss's levels
+        // enqueue is a store write the learner's client sends to the leader.
+        (Method::GET, "/api/v1/files/8/dv/active-area.json"),
     ] {
         assert!(learner_route_eligible(&method, path), "{method} {path}");
+    }
+    for (method, path) in [
+        (Method::POST, "/api/v1/files/8/dv/active-area.json"),
+        (Method::GET, "/api/v1/files/8/dv"),
+        (Method::GET, "/api/v1/files/8/dv/active-area"),
+        (Method::GET, "/api/v1/files/8/dv/active-area.json/extra"),
+        (Method::GET, "/api/v1/files/8/dv/levels.json"),
+    ] {
+        assert!(!learner_route_eligible(&method, path), "{method} {path}");
     }
     // Peer hydration of a v3 copy index uses the same learner-inclusive
     // directory, and admits exactly one source key and one blob digest.
@@ -1735,6 +1749,8 @@ fn maintenance_route_matrix_keeps_admin_and_existing_sessions_but_blocks_new_wor
         (Method::GET, internal_activity::PATH),
         (Method::POST, internal_auth_revocation::PATH),
         (Method::POST, internal_activity::SOURCE_STOP_PATH),
+        // A key holder answers its members whatever its own role.
+        (Method::POST, crate::sharing_handoff::PATH),
         (Method::POST, "/api/v1/auth/login"),
         (Method::POST, "/api/v1/auth/logout"),
         // Read beside /me so a client signed in to a node under
@@ -8940,6 +8956,19 @@ async fn failed_fragment_build(
     file: &plurx_core::domain::MediaFile,
     pipeline_digest: String,
 ) -> String {
+    failed_fragment_build_admitted_by(state, file, pipeline_digest, "internal:activity-test", None)
+        .await
+}
+
+/// [`failed_fragment_build`], admitted as `scope` records it: `analysis` with
+/// the analysis request's id, or `fragment-automatic:<node>`.
+async fn failed_fragment_build_admitted_by(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    pipeline_digest: String,
+    scope: &str,
+    request_id: Option<&str>,
+) -> String {
     use plurx_core::store::background_jobs::{
         ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest, JobSettlement,
         SettleJob,
@@ -8964,8 +8993,8 @@ async fn failed_fragment_build(
             not_before_ms: now_ms,
             now_ms,
             request: JobRequest {
-                scope: "internal:activity-test".into(),
-                request_id: id.clone(),
+                scope: scope.into(),
+                request_id: request_id.map_or_else(|| id.clone(), str::to_owned),
                 request_digest: "b".repeat(64),
                 consumer_kind: "analysis".into(),
                 consumer_ref: "analysis:test".into(),
@@ -9012,6 +9041,239 @@ async fn failed_fragment_build(
         .await
         .expect("fail"));
     id
+}
+
+/// The copy-video identity this test node builds for `file`, with its
+/// options, and the failed build an analysis request on `engine` targeting
+/// `target` admitted. The request itself is cancelled, as a retried one is.
+async fn failed_request_build(
+    app: &Router,
+    admin: &str,
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    engine: &str,
+    target: &str,
+) -> (String, String) {
+    let identities = crate::state::fragment_index_video_identity_options(
+        state.store.as_ref(),
+        file,
+        state.transcode.dv_strippable(),
+        state.transcode.dv_convert_enabled().await,
+    )
+    .await
+    .expect("identities");
+    let (video, identity) = identities[0].clone();
+    let now_ms = crate::state::clock_ms();
+    let original = state
+        .store
+        .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "fragment_index".into(),
+            pipeline_version: engine.to_owned(),
+            video_identity: identity.clone(),
+            requested_generation: "generation-retry-test".into(),
+            priority: "normal".into(),
+            trigger: "admin".into(),
+            force_rebuild: false,
+            target_node_id: target.to_owned(),
+            not_before_ms: now_ms,
+            created_at_ms: now_ms,
+        })
+        .await
+        .expect("request");
+    let (status, body) = call(
+        app,
+        delete(
+            &format!("/api/v1/analysis/jobs/{}", original.request_id),
+            Some(admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let digest = crate::fragment_index_cluster::pipeline_digest(file, engine, video);
+    let failed = failed_fragment_build_admitted_by(
+        state,
+        file,
+        digest,
+        "analysis",
+        Some(&original.request_id),
+    )
+    .await;
+    (failed, identity)
+}
+
+/// The analysis request a fragment-build retry answered with.
+async fn retried_request(state: &AppState, body: &Value) -> plurx_core::store::AnalysisRequest {
+    state
+        .store
+        .analysis_request(body["analysis_request_id"].as_str().expect("successor id"))
+        .await
+        .expect("read successor")
+        .expect("successor")
+}
+
+/// AC-5: Retry of a failed analysis build reuses the request that admitted
+/// it (its engine, copy-video identity and live target) rather than
+/// re-deriving them on the serving node, and a repeat of the same click joins
+/// the first retry. When that request's target is no longer live, the retry
+/// goes to a live node running the engine that built the digest, never to a
+/// gone node where a forced row would sit unclaimed. Which node serves the
+/// page is covered with peers in `fragment_origin_tests`.
+#[tokio::test]
+async fn retry_of_an_analysis_build_reuses_its_request_on_a_live_target() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    assert!(
+        crate::ffmpeg::fragment_index_engine_is_current().await,
+        "this test needs the indexing engine (ffmpeg) to report this node's engine"
+    );
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let local = crate::ffmpeg::fragment_index_engine_digest().await;
+    let (failed, identity) =
+        failed_request_build(&app, &admin, &state, &file, &local, &state.node_id).await;
+    let click = uuid::Uuid::new_v4().to_string();
+    let retry = |job: &str, click: &str| {
+        post(
+            &format!("/api/v1/cluster/jobs/{job}/retry"),
+            Some(&admin),
+            json!({"request_id": click}),
+        )
+    };
+    let (status, body) = call(&app, retry(&failed, &click)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "accepted", "{body}");
+    let successor = retried_request(&state, &body).await;
+    assert_eq!(
+        (
+            successor.pipeline_version.as_str(),
+            successor.video_identity.as_str(),
+            successor.target_node_id.as_str(),
+            successor.force_rebuild,
+        ),
+        (
+            local.as_str(),
+            identity.as_str(),
+            state.node_id.as_str(),
+            true
+        ),
+        "the admitting request's pipeline and node: {successor:?}"
+    );
+    let (status, again) = call(&app, retry(&failed, &click)).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["outcome"], "existing", "{again}");
+    assert_eq!(again["analysis_request_id"], body["analysis_request_id"]);
+
+    // Cancel that retry so the forced slot is free, then retry a build whose
+    // request targeted a node that is gone.
+    let (status, cancelled) = call(
+        &app,
+        delete(
+            &format!(
+                "/api/v1/analysis/jobs/{}",
+                body["analysis_request_id"].as_str().expect("successor id")
+            ),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    let (orphaned, _) =
+        failed_request_build(&app, &admin, &state, &file, &local, "node-removed").await;
+    let (status, body) = call(&app, retry(&orphaned, &uuid::Uuid::new_v4().to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let successor = retried_request(&state, &body).await;
+    assert_eq!(
+        (
+            successor.pipeline_version.as_str(),
+            successor.target_node_id.as_str()
+        ),
+        (local.as_str(), state.node_id.as_str()),
+        "a live node, not the gone target: {successor:?}"
+    );
+}
+
+/// AC-5: an automatic build's retry keeps its recorded target and engine,
+/// and names the identity its digest was built for; a build whose pipeline no
+/// live engine produces is refused the same way on every node.
+#[tokio::test]
+async fn retry_of_an_automatic_build_keeps_its_target_and_refuses_a_retired_pipeline() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    assert!(
+        crate::ffmpeg::fragment_index_engine_is_current().await,
+        "this test needs the indexing engine (ffmpeg) to report this node's engine"
+    );
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let local = crate::ffmpeg::fragment_index_engine_digest().await;
+    let identities = crate::state::fragment_index_video_identity_options(
+        state.store.as_ref(),
+        &file,
+        state.transcode.dv_strippable(),
+        state.transcode.dv_convert_enabled().await,
+    )
+    .await
+    .expect("identities");
+    let (video, identity) = identities[0].clone();
+    let automatic = failed_fragment_build_admitted_by(
+        &state,
+        &file,
+        crate::fragment_index_cluster::pipeline_digest(&file, &local, video),
+        &format!("fragment-automatic:{}", state.node_id),
+        None,
+    )
+    .await;
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("/api/v1/cluster/jobs/{automatic}/retry"),
+            Some(&admin),
+            json!({"request_id": uuid::Uuid::new_v4().to_string()}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let successor = retried_request(&state, &body).await;
+    assert_eq!(
+        (
+            successor.pipeline_version.as_str(),
+            successor.video_identity.as_str(),
+            successor.target_node_id.as_str(),
+        ),
+        (local.as_str(), identity.as_str(), state.node_id.as_str()),
+        "{successor:?}"
+    );
+
+    let retired = failed_fragment_build(
+        &state,
+        &file,
+        crate::fragment_index_cluster::pipeline_digest(&file, &"f".repeat(64), video),
+    )
+    .await;
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("/api/v1/cluster/jobs/{retired}/retry"),
+            Some(&admin),
+            json!({"request_id": uuid::Uuid::new_v4().to_string()}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }
 
 fn overview_group<'a>(overview: &'a Value, id: &str) -> &'a Value {
@@ -11848,6 +12110,9 @@ async fn activity_requires_auth_and_reports_idle() {
             // their keys are in the base payload rather than behind the
             // clustered branch.
             "dvr",
+            // The Work tab's HDR10+ generation tally, for an admin only; read
+            // from the store, so SQLite has it too.
+            "hdr10plus_generation",
             // Topology for an admin only; a household reader gets none.
             "leader_node_id",
             "live_tv",
@@ -13484,13 +13749,13 @@ async fn sharing_connection_probe_reports_failure_preserves_consent_and_does_not
     state.sharing = Arc::new(crate::sharing::SharingManager::new(
         state.sharing.key.clone(),
         crate::test_temp_path(format!("sharing-probe-{}", uuid::Uuid::new_v4())),
-        SharingNetworkConfig {
-            // Missing host custody must fail closed rather than using an
-            // ordinary network route, on every test host.
-            require_host_egress_guard: true,
-            ..Default::default()
-        },
+        SharingNetworkConfig::default(),
     ));
+    // An own node that is not ready must fail closed rather than using an
+    // ordinary network route, on every test host.
+    state
+        .sharing
+        .observe_own_node(crate::test_temp_path("sharing-probe-node.sock"));
     let app = router(state.clone());
     let admin = setup_admin(&app).await;
     let invitation = Invitation {
@@ -17643,6 +17908,7 @@ async fn processed_hdr10_setting_routes_a_non_dv_client_over_hls() {
             bl_compat_id: Some(1),
             el_present: Some(profile == 7),
             rpu_present: Some(true),
+            in_band_only: false,
         },
         bitrate: Some(2_000_000),
         audio_streams: vec![AudioStream {
@@ -17795,6 +18061,7 @@ async fn android_dv_delivery_http_boundaries_bind_conversion_to_hls_and_narrow_p
                     bl_compat_id: Some(1),
                     el_present: Some(true),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 },
                 bitrate: Some(2_000_000),
                 audio_streams: vec![AudioStream {
@@ -19050,14 +19317,10 @@ async fn season_detail_children_include_batched_resolution_and_hdr_facts() {
     );
 }
 
-/// ffprobe reports a container's language tag verbatim, and muxers write
-/// `JPN` as readily as `jpn`. Every surface that answers "which audio
-/// track" must therefore fold case identically, or the server advertises a
-/// default on the detail screen that playback then declines to use. The
-/// shared predicate exists precisely so these cannot drift apart; this
-/// test is what fails when a caller reintroduces its own inline match.
+/// A Japanese dub must not override an explicit English preference on any
+/// surface. Use uppercase English tags to also exercise case-insensitive matching.
 #[tokio::test]
-async fn an_uppercase_language_tag_selects_the_same_audio_on_every_surface() {
+async fn a_japanese_dub_respects_the_preferred_audio_on_every_surface() {
     use plurx_core::domain::{AudioStream, ProbeResult, SubtitleStream};
 
     let (app, state) = test_state();
@@ -19085,16 +19348,15 @@ async fn an_uppercase_language_tag_selects_the_same_audio_on_every_surface() {
                         index: 0,
                         codec: "aac".into(),
                         channels: Some(2),
-                        language: Some("eng".into()),
-                        default: true,
+                        language: Some("ENG".into()),
                         ..Default::default()
                     },
                     AudioStream {
                         index: 1,
                         codec: "aac".into(),
                         channels: Some(2),
-                        // Upper case on purpose: this is the whole test.
-                        language: Some("JPN".into()),
+                        language: Some("jpn".into()),
+                        default: true,
                         ..Default::default()
                     },
                 ],
@@ -19113,9 +19375,7 @@ async fn an_uppercase_language_tag_selects_the_same_audio_on_every_surface() {
         .await
         .expect("uppercase-tag file");
 
-    // The shared original-audio rule fires on `JPN`, so every surface must
-    // land on the Japanese track paired with the English subtitle — never
-    // on the container-default English audio with subtitles off.
+    // English wins even when the container marks Japanese as its default.
     let (status, detail) = call(
         &app,
         get(&format!("/api/v1/items/{}", seeded.movie), Some(&admin)),
@@ -19129,11 +19389,12 @@ async fn an_uppercase_language_tag_selects_the_same_audio_on_every_surface() {
         .find(|f| f["filename"] == "Shouty Tags.mp4")
         .unwrap_or_else(|| panic!("missing uppercase-tag file: {detail}"));
     assert_eq!(
-        shouty["playback_defaults"]["audio"]["selected_index"], 1,
+        shouty["playback_defaults"]["audio"]["selected_index"], 0,
         "{shouty}"
     );
     assert_eq!(
-        shouty["playback_defaults"]["subtitle"]["selected_index"], 0,
+        shouty["playback_defaults"]["subtitle"]["selected_index"],
+        Value::Null,
         "{shouty}"
     );
 
@@ -19187,12 +19448,7 @@ async fn an_uppercase_language_tag_selects_the_same_audio_on_every_surface() {
         "{offline}"
     );
 
-    // The fourth surface, and the only one that actually plays the file.
-    // The other three merely describe it, so a session that disagreed with
-    // them would advertise Japanese and then deliver English — the failure
-    // this whole test exists to catch. Compared against the advertised
-    // default rather than a literal `1`, so a later change to the policy
-    // moves all four together or fails here.
+    // Verify the track chosen by session planning as well as the HTTP responses.
     let session_audio = state
         .transcode
         .session_audio_index(
@@ -19400,19 +19656,23 @@ async fn item_detail_reports_policy_defaults_and_language_match_states() {
         "{none}"
     );
 
-    let anime = named("Dual Audio.mp4");
-    assert_eq!(anime["playback_defaults"]["audio"]["selected_index"], 1);
+    let dual_audio = named("Dual Audio.mp4");
     assert_eq!(
-        anime["playback_defaults"]["audio"]["preferred_language_status"], "available",
-        "English is present, but the shared original-audio rule selects Japanese: {anime}"
+        dual_audio["playback_defaults"]["audio"]["selected_index"],
+        0
     );
     assert_eq!(
-        anime["playback_defaults"]["subtitle"]["selected_index"], 0,
-        "{anime}"
+        dual_audio["playback_defaults"]["audio"]["preferred_language_status"], "selected",
+        "{dual_audio}"
     );
     assert_eq!(
-        anime["playback_defaults"]["subtitle"]["preferred_language_status"], "selected",
-        "{anime}"
+        dual_audio["playback_defaults"]["subtitle"]["selected_index"],
+        Value::Null,
+        "{dual_audio}"
+    );
+    assert_eq!(
+        dual_audio["playback_defaults"]["subtitle"]["preferred_language_status"], "available",
+        "{dual_audio}"
     );
 
     let untagged = named("Untagged Tracks.mp4");

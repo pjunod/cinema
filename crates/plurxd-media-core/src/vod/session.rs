@@ -1405,7 +1405,12 @@ impl Session {
         ResponseOwner {
             original_subtitle_catalog: self.original_subtitle_catalog,
             preferred_start_ms: self.preferred_start_ms,
-            scalar_playlist: self.children.is_empty() && !self.encoded_split_only(),
+            scalar_playlist: (self.children.is_empty()
+                || matches!(
+                    self.vod_copy_layout,
+                    Some(crate::transcode::VodCopyLayout::EncodedMuxed)
+                ))
+                && !self.encoded_split_only(),
             encoded_split_only: self.encoded_split_only(),
             lifecycle: Arc::clone(&self.lifecycle),
             incarnation: Arc::clone(&self.incarnation),
@@ -1498,6 +1503,27 @@ impl crate::playback_control::PreparationGate for VodPreparationGate {
                 .ok()?
                 .client_platform_for_owner(&generation, owner_epoch);
             platform
+        })
+    }
+
+    fn accepted_capabilities<'a>(
+        &'a self,
+        generation: String,
+        owner_epoch: i64,
+    ) -> crate::playback_control::CapabilitiesAnswer<'a> {
+        Box::pin(async move {
+            let mut sessions = self.shared.sessions.lock().await;
+            let session = self.bound(&mut sessions)?;
+            if session.tombstone.is_some() {
+                return None;
+            }
+            let capabilities = session
+                .control
+                .lock()
+                .ok()?
+                .accepted_capabilities_for_owner(&generation, owner_epoch)
+                .cloned();
+            capabilities
         })
     }
 

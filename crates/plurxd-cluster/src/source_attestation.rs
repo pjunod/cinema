@@ -502,6 +502,7 @@ mod tests {
             .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
             .unwrap_or(0);
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 41,
             item_id: 7,
@@ -523,6 +524,7 @@ mod tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             dolby_vision: plurx_core::domain::DolbyVisionFacts::default(),
             bitrate: None,
             audio_streams: vec![],

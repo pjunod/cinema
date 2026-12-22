@@ -17,7 +17,10 @@ use crate::domain::{
 };
 use crate::error::ProbeError;
 
+mod dv_sample;
 mod input;
+pub(crate) use dv_sample::file_in_band_projection;
+pub use dv_sample::PACKET_SAMPLE_FIELD;
 pub use input::{probe_input_provider, with_probe_inputs, ProbeInput, ProbeInputProvider};
 
 fn ffprobe_bin() -> String {
@@ -53,13 +56,15 @@ pub async fn self_check() -> bool {
 /// The version names what a probe *concludes*, not only which FFprobe ran:
 /// v2 classifies a stream whose transfer the container left unsignalled from
 /// its first decoded frame, so a v1 worker would publish an SDR verdict a v2
-/// scanner no longer reaches for the same bytes. Complete-title acquisition
+/// scanner no longer reaches for the same bytes. v3 promotes a stream with no
+/// Dolby Vision record but a verified RPU packet sample (`dv_sample`), so a
+/// v2 worker would publish HDR10 where v3 concludes Dolby Vision. Complete-title acquisition
 /// versions its own job/scanner contract and does not change these conclusions.
 pub async fn pipeline_digest() -> Option<String> {
     use sha2::{Digest, Sha256};
     let reporter = reporter_identity_of(&ffprobe_bin()).await?;
     Some(hex::encode(Sha256::digest(format!(
-        "leaf-probe-v2:{reporter}"
+        "leaf-probe-v3:{reporter}"
     ))))
 }
 
@@ -262,12 +267,12 @@ async fn probe_reporter_identity(bin: &str) -> Option<String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let (mut child, _job) = crate::process::spawn_job_owned(
+    let mut child = crate::process::spawn_job_reaped(
         &mut command,
         crate::process::ChildWork::realtime("ffprobe version check"),
     )
     .ok()?;
-    let mut stdout = child.stdout.take()?;
+    let mut stdout = child.take_stdout()?;
     let mut text = String::new();
     let read = tokio::time::timeout(
         REPORTER_PROBE_TIMEOUT,
@@ -278,8 +283,7 @@ async fn probe_reporter_identity(bin: &str) -> Option<String> {
     .await;
     // Whatever it had to say has been said or has run out of time. Nothing
     // here waits on a pipe this function stopped reading.
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(REPORTER_PROBE_TIMEOUT, child.wait()).await;
+    let _ = tokio::time::timeout(REPORTER_PROBE_TIMEOUT, child.kill()).await;
     read.ok()?.ok()?;
     reporter_name(&text)
 }
@@ -433,10 +437,7 @@ async fn probe_with_input(
     // but that label must not suppress the bounded frame observation.
     // A plain-HDR10 HEVC or AV1 stream may be HDR10+, which only its frames
     // show (`hdr10plus_left_to_frames`).
-    if transfer_unsignalled
-        || result.luminance_source.as_deref() == Some("none")
-        || hdr10plus_left_to_frames(&result)
-    {
+    if first_frame_wanted(transfer_unsignalled, &result) {
         // A failed frame read leaves the stream observation in place (`none`,
         // or SDR for an unsignalled transfer, or HDR10): the scan's job is the
         // stream document, and a later probe document is what earns the file
@@ -451,6 +452,7 @@ async fn probe_with_input(
                 apply_frame_luminance(&mut result, &frame);
             }
             apply_frame_hdr10plus(&mut result, &frame);
+            sample_dolby_vision(&mut json, &mut result, input_path, threads, &frame).await;
         }
     }
     // Container comes from the extension — the decision engine keys on it
@@ -461,6 +463,208 @@ async fn probe_with_input(
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase());
     Ok(result)
+}
+
+/// A first frame that carried an RPU on a stream with no Dolby Vision record
+/// earns a bounded packet sample ([`dv_sample`]). A verified sample is
+/// grafted onto the document and classified through the same
+/// [`apply_sampled_dolby_vision`] a reparse of the stored document uses. A
+/// failed or unverified read leaves the stream's own verdict in place.
+async fn sample_dolby_vision(
+    json: &mut Value,
+    result: &mut ProbeResult,
+    input_path: &Path,
+    threads: Option<usize>,
+    frame: &Value,
+) {
+    let Some(stream) = first_playable_video(json) else {
+        return;
+    };
+    if !dv_sample::sample_wanted(stream, frame) {
+        return;
+    }
+    let Ok(sample) = dv_sample::read_sample(
+        ffprobe_bin(),
+        input_path,
+        threads,
+        "library scan Dolby Vision packet sample",
+    )
+    .await
+    else {
+        return;
+    };
+    let Some(graft) = dv_sample::verify(stream, &sample) else {
+        return;
+    };
+    let Some(fields) = json.as_object_mut() else {
+        return;
+    };
+    fields.insert(PACKET_SAMPLE_FIELD.to_owned(), graft);
+    result.raw_json = serde_json::to_string(json).ok();
+    apply_sampled_dolby_vision(result, json);
+}
+
+/// Whether the scanner reads a stream's first frame, given the stream read's
+/// classification: an unsignalled transfer, no stream luminance record, or a
+/// plain-HDR10 stream that may be HDR10+. One predicate, so the catalogue
+/// backfills that stand in for a rescan ask exactly the rows a scan would.
+fn first_frame_wanted(transfer_unsignalled: bool, result: &ProbeResult) -> bool {
+    transfer_unsignalled
+        || result.luminance_source.as_deref() == Some("none")
+        || hdr10plus_left_to_frames(result)
+}
+
+/// Whether a retained stream document is one a fresh scan would now give a
+/// Dolby Vision packet sample to, if its first frame carried an RPU: the
+/// selected video is HEVC with no Dolby Vision record, the document holds no
+/// packet-sample graft, nothing already classifies it Dolby Vision, and the
+/// scanner reads its first frame ([`first_frame_wanted`]). The eligibility of
+/// the catalogue packet-sample backfill (E-5738724726), so it samples exactly
+/// the rows a v3 scan of the same bytes would.
+pub fn stored_document_may_carry_in_band_dolby_vision(probe_json: &str) -> bool {
+    serde_json::from_str::<Value>(probe_json)
+        .is_ok_and(|document| document_may_carry_in_band_dolby_vision(&document))
+}
+
+fn document_may_carry_in_band_dolby_vision(document: &Value) -> bool {
+    let Some(stream) = first_playable_video(document) else {
+        return false;
+    };
+    if document.get(PACKET_SAMPLE_FIELD).is_some() || !dv_sample::may_sample(stream) {
+        return false;
+    }
+    let result = parse_probe_json(document);
+    result.dolby_vision.is_empty()
+        && result.hdr.as_deref() != Some("dolby_vision")
+        && first_frame_wanted(transfer_left_to_bitstream(document, &result), &result)
+}
+
+/// What the backfill's reads saw for one file: the scanner's first frame and,
+/// when that frame carried an RPU on a stream with no record, the verified
+/// packet-sample graft (`None` when the frame carried none or the sample
+/// proved nothing).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PacketSampleRead {
+    pub frame: Value,
+    pub graft: Option<Value>,
+}
+
+/// The scanner's first-frame read and, when that frame carries an RPU on a
+/// stream with no record, its bounded packet sample, for a file already in
+/// the catalogue. Both reads share one prepared input. `Ok(None)` means the
+/// document is not eligible and nothing was read. `Err` means a read did not
+/// happen or ffprobe refused the file ([`ProbeError::is_file_verdict`]).
+pub async fn read_packet_sample(
+    path: &Path,
+    probe_json: &str,
+    purpose: &'static str,
+) -> Result<Option<PacketSampleRead>, ProbeError> {
+    let Ok(document) = serde_json::from_str::<Value>(probe_json) else {
+        return Ok(None);
+    };
+    if !document_may_carry_in_band_dolby_vision(&document) {
+        return Ok(None);
+    }
+    let Some(stream) = first_playable_video(&document) else {
+        return Ok(None);
+    };
+    let input = input::prepare(path).await?;
+    let location = input.location().to_path_buf();
+    let result = async {
+        let frame = probe_first_frame(&location, Some(1), purpose).await?;
+        if !dv_sample::sample_wanted(stream, &frame) {
+            return Ok(Some(PacketSampleRead { frame, graft: None }));
+        }
+        let sample = dv_sample::read_sample(ffprobe_bin(), &location, Some(1), purpose).await?;
+        let graft = dv_sample::verify(stream, &sample);
+        Ok(Some(PacketSampleRead { frame, graft }))
+    }
+    .await;
+    input.finish(result).await
+}
+
+/// What a verified packet sample makes of a retained stream document: the
+/// graft to store beside the document's other grafts, and the columns a v3
+/// scan of the same bytes writes. The scan applies its first frame (an
+/// unsignalled transfer, missing stream luminance, HDR10+) before the
+/// sample, so the promotion carries the frame's luminance too: a row the
+/// frame walks have not reached yet leaves their candidate sets once it is
+/// Dolby Vision, and must not lose what they would have written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PacketSamplePromotion {
+    /// The graft's JSON text, stored under `plurx_dv_packet_sample_v1`.
+    pub graft: String,
+    pub hdr_format: String,
+    pub dolby_vision: crate::domain::DolbyVisionFacts,
+    pub max_cll: Option<i64>,
+    pub max_fall: Option<i64>,
+    pub mastering_max_luminance: Option<i64>,
+    pub luminance_source: Option<String>,
+}
+
+/// Classify a retained document with its first frame and a verified sample,
+/// in the scanner's order. `None` when the document is no longer eligible,
+/// there is no graft, or the sample earns no promotion (a Profile 8 SDR
+/// base, a graft for another stream). Then the row keeps the stream's own
+/// verdict and nothing is stored, so `dv_in_band_only` is never set on a row
+/// that is not Dolby Vision. This departs from a scan, which stores such a
+/// graft without promoting; the walk re-reads those rows only on a new
+/// pipeline digest.
+pub fn promote_from_packet_sample(
+    probe_json: &str,
+    read: &PacketSampleRead,
+) -> Option<PacketSamplePromotion> {
+    let graft = read.graft.clone()?;
+    let mut document = serde_json::from_str::<Value>(probe_json).ok()?;
+    if !document_may_carry_in_band_dolby_vision(&document) {
+        return None;
+    }
+    let mut result = parse_probe_json(&document);
+    if transfer_left_to_bitstream(&document, &result) {
+        apply_frame_dynamic_range(&mut result, &document, &read.frame);
+    }
+    if result.luminance_source.as_deref() == Some("none") {
+        apply_frame_luminance(&mut result, &read.frame);
+    }
+    apply_frame_hdr10plus(&mut result, &read.frame);
+    let text = serde_json::to_string(&graft).ok()?;
+    document
+        .as_object_mut()?
+        .insert(PACKET_SAMPLE_FIELD.to_owned(), graft);
+    apply_sampled_dolby_vision(&mut result, &document);
+    if result.dolby_vision.is_empty() {
+        return None;
+    }
+    Some(PacketSamplePromotion {
+        graft: text,
+        hdr_format: result.hdr_format?,
+        dolby_vision: result.dolby_vision,
+        max_cll: result.max_cll,
+        max_fall: result.max_fall,
+        mastering_max_luminance: result.mastering_max_luminance,
+        luminance_source: result.luminance_source,
+    })
+}
+
+/// Classify the selected video Dolby Vision from its verified packet sample,
+/// when the stream itself declared none. The label carries the profile and,
+/// from the measured base-layer transfer, what a client without Dolby Vision
+/// sees; the facts carry only what the sample proved.
+fn apply_sampled_dolby_vision(result: &mut ProbeResult, document: &Value) {
+    if !result.dolby_vision.is_empty() {
+        return;
+    }
+    let Some(stream) = first_playable_video(document) else {
+        return;
+    };
+    let Some((facts, compatibility)) = dv_sample::sampled_facts(document, stream) else {
+        return;
+    };
+    let mut label = dolby_vision_label(&facts);
+    label.push_str(compatibility.unwrap_or(""));
+    result.dolby_vision = facts;
+    result.hdr = Some("dolby_vision".to_owned());
+    result.hdr_format = Some(label);
 }
 
 /// Peak luminance read from the first decoded frame's side data — the only
@@ -553,6 +757,26 @@ pub fn frame_shows_hdr10plus(probe_json: &str, frame: &Value) -> bool {
     }
     apply_frame_hdr10plus(&mut result, frame);
     result.hdr_format.as_deref() == Some("HDR10+")
+}
+
+/// Whether a file's first frame carries an ST 2094-40 record: for a Dolby
+/// Vision title with an HDR10 base, whether that base carries authored
+/// HDR10+ (`store::hdr10plus_authored`). The same record test as the plain
+/// HDR10 relabel ([`frame_shows_hdr10plus`]); the Dolby Vision label is left
+/// as it is, because the record decides the label and this is a second fact.
+/// `None` when the document holds no frame: ffprobe can exit cleanly
+/// without decoding one, and that is no answer, never "no HDR10+".
+pub fn first_frame_carries_hdr10plus(frame: &Value) -> Option<bool> {
+    let first = frame
+        .get("frames")
+        .and_then(Value::as_array)
+        .and_then(|frames| frames.first())?;
+    Some(
+        first
+            .get("side_data_list")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| carries_hdr10plus(entries)),
+    )
 }
 
 /// The scanner's bounded first-frame read (one frame, one thread, 30 s /
@@ -765,6 +989,7 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
     if result.field_order.is_none() {
         result.field_order = Some(crate::domain::FIELD_ORDER_UNKNOWN.to_owned());
     }
+    apply_sampled_dolby_vision(&mut result, json);
     result
 }
 
@@ -1127,6 +1352,7 @@ pub(crate) fn detect_dolby_vision(stream: &Value) -> DolbyVisionFacts {
                 .and_then(|v| v.as_i64()),
             el_present: flag("el_present_flag"),
             rpu_present: flag("rpu_present_flag"),
+            in_band_only: false,
         };
     }
     DolbyVisionFacts::default()
@@ -1420,8 +1646,13 @@ pub(crate) mod tests {
     async fn wait_for_pid(mode: &str) -> u32 {
         let path = child_pid_file(mode);
         for _ in 0..200 {
-            if let Ok(pid) = std::fs::read_to_string(&path) {
-                return pid.parse().expect("numeric child pid");
+            // The fixture may be caught between creating the file and
+            // writing its pid: only a whole number counts.
+            if let Some(pid) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                return pid;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2021,6 +2252,33 @@ pub(crate) mod tests {
                     "dv_bl_signal_compatibility_id": 1}]);
         let result = parse_probe_json(&dovi);
         assert!(!hdr10plus_left_to_frames(&result));
+    }
+
+    #[test]
+    fn a_first_frame_carries_hdr10plus_only_with_an_st_2094_40_record() {
+        assert_eq!(
+            first_frame_carries_hdr10plus(&hdr10plus_first_frame()),
+            Some(true)
+        );
+        for side_data in [
+            json!([{"side_data_type": "Mastering display metadata"}]),
+            json!([{"side_data_type": "HDR Dynamic Metadata CUVA 005.1 2021 (Vivid)"}]),
+            json!([{"side_data_type": "Dolby Vision RPU Data"}]),
+            json!([]),
+        ] {
+            assert_eq!(
+                first_frame_carries_hdr10plus(&first_frame("smpte2084", side_data.clone())),
+                Some(false),
+                "{side_data}"
+            );
+        }
+        assert_eq!(
+            first_frame_carries_hdr10plus(&json!({"frames": [{}]})),
+            Some(false)
+        );
+        // No decoded frame is no answer.
+        assert_eq!(first_frame_carries_hdr10plus(&json!({})), None);
+        assert_eq!(first_frame_carries_hdr10plus(&json!({"frames": []})), None);
     }
 
     #[test]

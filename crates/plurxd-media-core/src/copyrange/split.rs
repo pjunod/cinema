@@ -143,6 +143,7 @@ impl SplitRange {
                 language: request.language,
                 default: true,
                 channels: Some(audio.channels),
+                joc_complexity: None,
                 codec: audio.codec.to_owned(),
                 budget: None,
             }],

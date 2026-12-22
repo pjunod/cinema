@@ -3503,10 +3503,20 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
         peer_payload["reference"],
         serde_json::to_value(&target).expect("reference")
     );
-    assert_eq!(
-        peer_payload["decision"],
-        serde_json::to_value(prepared.decision_for_test()).expect("complete engine")
+    // The closed peer wire carries the complete engine decision except the
+    // sent-stream description, which the receiver writes under its own file
+    // identity (`source_decision_payload`, `project_decoded_decision`).
+    let mut expected_decision =
+        serde_json::to_value(prepared.decision_for_test()).expect("complete engine");
+    assert!(
+        expected_decision
+            .as_object_mut()
+            .expect("decision object")
+            .remove("sent_stream")
+            .is_some(),
+        "Source's own direct-play decision describes the sent stream"
     );
+    assert_eq!(peer_payload["decision"], expected_decision);
     let mut wrong = decision_input();
     wrong.reference.server_id = uuid::Uuid::new_v4();
     assert!(
@@ -4005,6 +4015,122 @@ async fn shared_decision_withholds_dolby_vision_from_an_unaffirmed_receiver() {
     let affirmed = decide(affirming).await;
     assert!(affirmed.decision.preserve_dolby_vision);
     assert_eq!(affirmed.decision.delivered_dynamic_range, "dolby_vision");
+}
+
+/// A Dolby Vision title found only in its own pictures (a verified packet
+/// sample, no configuration record) is routed by its base layer for a
+/// receiver exactly as for a Local viewer, even when the receiver affirms
+/// Dolby Vision relay and the client lists the profile.
+///
+/// The receiver never routes a shared file: the Source plans every shared
+/// decision and Start from its own planning snapshot, which projects the
+/// in-band-only fact from the stored graft in both stores. So the fact needs
+/// no place on the shared wire (`SourceDolbyVision` is label-only), and a
+/// receiver, whatever its version, can only be handed what the Source planned.
+#[tokio::test]
+async fn shared_decision_routes_an_in_band_only_title_by_its_base_layer() {
+    let _serial = BODY_FIXTURES.lock().await;
+    let mut fixture = body_fixture().await;
+    fixture.state.system = Arc::new(crate::state::SystemInfo {
+        dovi_rpu: true,
+        ..(*fixture.state.system).clone()
+    });
+    let source = fixture._directory.path().join("sampled-p8.mkv");
+    std::fs::write(&source, b"planning fixture source presence").expect("source");
+    let writer = rusqlite::Connection::open(&fixture.path).expect("writer");
+    // What the scanner stores for a sampled Profile 8: the profile and RPU
+    // from the sample, no level, compatibility id or enhancement-layer fact,
+    // and the graft beside the FFprobe measurements.
+    writer.execute("INSERT INTO files(id,item_id,path,size,mtime,duration_ms,container,video_codec,video_profile,width,height,bit_depth,bitrate,hdr,hdr_format,dv_profile,dv_rpu_present,probe_json,audio_streams) VALUES(0,?1,?2,20,1000,60000,'mkv','hevc','Main 10',3840,2160,10,1000000,'dolby_vision','Dolby Vision · Profile 8 (HDR10-compatible)',8,1,?3,'[{\"index\":0,\"codec\":\"aac\",\"channels\":2,\"default\":true}]')",rusqlite::params![fixture.item,source.to_str().expect("path"),r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","color_transfer":"smpte2084"}],"plurx_dv_packet_sample_v1":{"origin":"source_packet_sample","stream_index":0,"sampled_profile":8,"packets":16,"base_transfer":"smpte2084"}}"#]).expect("Source file");
+    let caps: plurx_core::playback::DeviceCaps = serde_json::from_value(json!({
+        "v":2,"video":[{"codec":"hevc","profiles":["main10"],"max_height":2160,"present":["sdr","pq"],"dv_profiles":[8]}],
+        "audio":["aac"],"containers":["mp4"],"transports":["hls"],"hls_hevc_sample_entries":["hvc1"],"dv_transport":"hls"
+    })).expect("caps");
+    // The exact read `source_decision` plans a shared file from.
+    let shared = fixture
+        .state
+        .store
+        .playback_planning_snapshot(0, &crate::transcode::QUALITY_PLANNING_KEYS)
+        .await
+        .expect("planning snapshot read")
+        .expect("planning snapshot")
+        .file;
+    assert!(shared.dolby_vision.in_band_only);
+    assert!(plurx_core::playback::dolby_vision_in_band_only(&shared));
+    let local = fixture
+        .state
+        .store
+        .get_file(0)
+        .await
+        .expect("file read")
+        .expect("file");
+    assert!(local.dolby_vision.in_band_only);
+    let mut affirming = axum::http::HeaderMap::new();
+    affirming.insert(
+        super::super::shared_source_playback::receiver_presentation::DOLBY_VISION_RECEIVER_HEADER,
+        super::super::shared_source_playback::receiver_presentation::DOLBY_VISION_RECEIVER_HEADER_VALUE
+            .parse()
+            .expect("header"),
+    );
+    let decide = |file: plurx_core::domain::MediaFile, caps: plurx_core::playback::DeviceCaps| {
+        let state = fixture.state.clone();
+        async move {
+            super::super::stream::decision_for_source_file(
+                &state,
+                file,
+                super::super::stream::Caps {
+                    caps_v2: Some(caps),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("decision")
+        }
+    };
+    let local_decision = decide(local, caps.clone()).await;
+    // The same title with a record to hand over is preserved for this
+    // receiver, so what follows turns on the in-band-only fact alone.
+    let mut recorded = shared.clone();
+    recorded.dolby_vision.in_band_only = false;
+    let recorded = decide(
+        recorded,
+        super::super::shared_playback::receiver_decision_caps(&affirming, caps.clone()),
+    )
+    .await;
+    assert!(recorded.decision.preserve_dolby_vision);
+    assert_eq!(recorded.decision.delivered_dynamic_range, "dolby_vision");
+    for headers in [affirming, axum::http::HeaderMap::new()] {
+        let receiver_caps =
+            super::super::shared_playback::receiver_decision_caps(&headers, caps.clone());
+        let shared_decision = decide(shared.clone(), receiver_caps).await;
+        // The base layer: no Dolby Vision claimed preserved, converted or
+        // delivered, and no strip remux beyond what the container needs.
+        assert!(!shared_decision.decision.preserve_dolby_vision);
+        assert!(!shared_decision.decision.convert_dolby_vision);
+        assert_eq!(shared_decision.decision.delivered_dynamic_range, "hdr10");
+        assert_eq!(
+            shared_decision.decision.delivered_dolby_vision_profile,
+            None
+        );
+        // And the same plan a Local viewer with these caps gets.
+        assert_eq!(
+            serde_json::to_value(&shared_decision.decision).expect("shared JSON"),
+            serde_json::to_value(&local_decision.decision).expect("local JSON"),
+        );
+    }
+    // And this is the read and the planner the Source's shared decision uses.
+    let source = include_str!("../shared_playback.rs");
+    let handler = &source[source
+        .find("pub(super) async fn source_decision(")
+        .expect("source_decision")..];
+    let handler = &handler[..handler.find("\n}\n").expect("handler end")];
+    let snapshot = handler
+        .find(".playback_planning_snapshot(")
+        .expect("plans from the planning snapshot");
+    let planned = handler
+        .find("stream::decision_for_source_file(state, snapshot.file,")
+        .expect("decides on the snapshot's file");
+    assert!(snapshot < planned);
 }
 
 /// Regression (M4 Air, 2026-11-22, 'Avatar' and '69 Minutes'): every shared

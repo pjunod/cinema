@@ -4,7 +4,8 @@
 
 `Keys.key(crate)` is SHA-256 over `rust-units-key-v1`, the crate name, and the
 sorted `mode input-digest path` lines of its input set, all read from git objects of
-one commit (no checkout). The digest is the Git blob ID except for the shared manifest contribution described below. The input set
+one commit (no checkout). The digest is the Git blob ID except for the shared
+manifest contribution described below. The input set
 ([`rust-unit-inputs.toml`](../../validation/rust-unit-inputs.toml) explains it
 in place) is:
 
@@ -19,10 +20,12 @@ in place) is:
    Host builds, ambiguous declarations and other feature changes keep the
    conservative rule. The member, consumers, explicit file readers and
    workspace checks still use the original manifest bytes.
-   The key also includes the `harness`: this workflow (which pins the CI image digest and the
-   nextest release), `compile.yml` (§4a), `.config/nextest.toml`, the FFmpeg,
-   native-deps and Cargo cache actions, the scripts the build runs,
-   `validation/rust_units.py` and the inputs file itself;
+   The key also includes the `harness`: `rust-units.yml` (which pins the CI
+   image digest and the nextest release),
+   `compile.yml` ([§4a](RUST-UNIT-FANOUT.md#4a-development-checks-count)),
+   `.config/nextest.toml`, the FFmpeg, native-deps and Cargo cache actions, the
+   scripts the build runs, `validation/rust_units.py` and the inputs file
+   itself;
 3. the directories of the crate and of every workspace crate in its closure:
    its normal, build and dev dependencies, then their normal and build
    dependencies (a dependency's dev-dependencies are not part of your test

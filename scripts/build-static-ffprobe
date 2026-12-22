@@ -4,8 +4,8 @@
 set -eu
 
 version=8.1.3
-source_tag=8.1.3-1
-source_sha256=87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140
+source_tag=8.1.3-2
+source_sha256=f8fefe98e57cb02b884bc67b843712071b7c652822b86786fd64da7e015e4078
 source_url="https://codeload.github.com/jellyfin/jellyfin-ffmpeg/tar.gz/refs/tags/v${source_tag}"
 # Origin facts and the producer must use the same demux/codec implementation,
 # including Jellyfin's AC-4 timestamp patches. A matching FFmpeg version alone

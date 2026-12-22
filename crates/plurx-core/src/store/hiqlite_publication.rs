@@ -548,7 +548,7 @@ impl FencedPublicationStore for HiqliteAuthStore {
             .source_directory
             .as_deref()
             .ok_or_else(|| StoreError::Task("repair_blocked".to_owned()))?;
-        let (lower, upper) = super::show_directory_path_bounds(source_directory)?;
+        let (lower, upper) = super::directory_family_path_bounds(source_directory)?;
 
         let artwork_guard = if snapshot
             .dependency_rows

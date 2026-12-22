@@ -1157,7 +1157,12 @@ pub async fn worker_pass(
             None
         };
         let admission = if generation {
-            match state.local.transcode.admit_fragment().await {
+            match state
+                .local
+                .transcode
+                .admit_fragment(crate::subtitle_transcription::TRANSCRIPTION_THREADS)
+                .await
+            {
                 Some(admission) if state.local.transcode.fragment_worker_idle(&admission) => {
                     Some(std::sync::Arc::new(admission))
                 }
@@ -2062,7 +2067,7 @@ mod tests {
         let state = state(root.path());
         let admission = state
             .transcode
-            .admit_fragment()
+            .admit_fragment(1)
             .await
             .expect("idle admission");
         let admission = std::sync::Arc::new(admission);
@@ -2887,6 +2892,7 @@ mod tests {
 
     /// A cached model with no accepted receipt (a cancelled install) gets a
     /// self-install, never an automatic verification.
+    #[cfg(unix)]
     #[tokio::test]
     async fn unverified_cache_is_repaired_by_a_self_install_not_an_automatic_verify() {
         use std::os::unix::fs::PermissionsExt;

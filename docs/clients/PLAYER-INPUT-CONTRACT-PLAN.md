@@ -86,7 +86,7 @@ one line), idle CSS (`:320`, `:335`, `:339`, `:364`, `:377`). Tests:
 `routing[surface][state][input]`; and `tests/playback/playback-info-fields.json`
 — `modes`, `sections`, `formats`, `health_pill`, `fields[]` with `id`,
 `label`, `section`, `modes`, `format`, optional `placement: notes`,
-`available_on`, `always`. `scripts/player-contract-table` renders §2 and §7
+`available_on`, and a forced-display flag removed on 2026-12-13. `scripts/player-contract-table` renders §2 and §7
 of the contract doc; `tests/playback/player-input-contract.test.js` guards
 all of it.
 

@@ -1397,7 +1397,7 @@ pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("dispatch ordinal");
-    if version != 160 {
+    if !matches!(version, 160 | 161) {
         return;
     }
     let shape = dispatch_fixture_shape(conn);
@@ -1407,6 +1407,9 @@ pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
             .query_row(&query, [], |row| row.get(0))
             .expect("dispatch envelope inventory");
         assert_eq!(count, 0, "dispatch family must be empty: {query}");
+    }
+    if version == 161 {
+        plan.push("DROP INDEX dvr_recordings_airing_page;".to_owned());
     }
     plan.push("PRAGMA user_version=159;".to_owned());
     conn.execute_batch(&plan.join("\n"))
@@ -1891,19 +1894,99 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the v166 Dolby Vision active-area table and its file trigger from a
+/// historical Store fixture. An outcome cannot be rewound, so the fixture
+/// must hold none.
+pub(super) fn rewind_empty_dv_active_area_to_v165(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("active-area ordinal");
+    if version != 166 {
+        return;
+    }
+    within_fixture_savepoint(conn, || {
+        let outcomes: i64 = conn
+            .query_row("SELECT count(*) FROM dv_active_area", [], |r| r.get(0))
+            .expect("active-area row count");
+        assert_eq!(
+            outcomes, 0,
+            "historical fixture must not discard an active-area outcome"
+        );
+        conn.execute_batch(
+            "DROP TRIGGER dv_active_area_file_delete; \
+             DROP TABLE dv_active_area; \
+             PRAGMA user_version=165;",
+        )
+        .expect("rewind the empty active-area extension");
+    });
+}
+
+/// Remove the v163 and v164 subtitle scheduling indexes and the v165 waiter
+/// consumer index. Indexes hold no data, so the rewind discards nothing.
+fn rewind_subtitle_indexes_to_v162(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("subtitle index ordinal");
+    let plan = match version {
+        165 => {
+            "DROP INDEX background_job_waiters_consumer;
+                DROP INDEX background_jobs_subtitle_operation;
+                DROP INDEX live_subtitle_translation_operations;
+                PRAGMA user_version=162;"
+        }
+        164 => {
+            "DROP INDEX background_jobs_subtitle_operation;
+                DROP INDEX live_subtitle_translation_operations;
+                PRAGMA user_version=162;"
+        }
+        163 => "DROP INDEX live_subtitle_translation_operations; PRAGMA user_version=162;",
+        _ => return,
+    };
+    conn.execute_batch(plan)
+        .expect("rewind the subtitle scheduling indexes");
+}
+
+/// Remove the empty native identity extension from a historical Store fixture.
+pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
+    within_fixture_savepoint(conn, || rewind_subtitle_indexes_to_v162(conn));
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("native identity ordinal");
+    if version != 162 {
+        return;
+    }
+    within_fixture_savepoint(conn, || {
+        let identities: i64 = conn
+            .query_row("SELECT count(*) FROM storage_identity", [], |r| r.get(0))
+            .expect("native identity row count");
+        assert_eq!(
+            identities, 0,
+            "historical fixture must not discard a native identity"
+        );
+        conn.execute_batch("DROP TABLE storage_identity; PRAGMA user_version=161;")
+            .expect("rewind the unused native identity extension");
+    });
+}
+
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: dispatch (v160), the
-    // Activity later-run indexes (v159), then terminal history sweep version 2
-    // (v158), then provisional subtitle source proofs (v157), then F+
-    // retention by key (v156), then the terminal history sweep (v155), then the
-    // apply-path indexes (v154), then per-job required resources (v153), then
-    // access tokens (v152), then the title Prepare request (v151), then the
-    // AI authority overlay and older ones.
+    // Rewind appended extensions in reverse order: the DV active-area table
+    // (v166) is the newest, then the waiter consumer index (v165) and the
+    // subtitle scheduling indexes (v164, v163) with native identity (v162),
+    // then DVR paging (v161) and dispatch (v160), the Activity
+    // later-run indexes (v159), then terminal history sweep version 2 (v158),
+    // then provisional subtitle source proofs (v157), then F+ retention by key
+    // (v156), then the terminal history sweep (v155), then the apply-path
+    // indexes (v154), then per-job required resources (v153), then access
+    // tokens (v152), then the title Prepare request (v151), then the AI
+    // authority overlay and older ones. Keep the lease rewind inside the same
+    // savepoint.
     // The v152 ordinal with the per-job view exists only inside this
     // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
+        rewind_empty_dv_active_area_to_v165(conn);
+        rewind_empty_native_identity_to_v161(conn);
         rewind_dispatch_to_v159(conn);
         rewind_later_run_indexes_to_v158(conn);
         rewind_history_sweep_v2_to_v157(conn);
@@ -1914,8 +1997,6 @@ fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
         rewind_job_resources_to_v152(conn);
         rewind_empty_access_tokens_to_v151(conn);
         rewind_title_v4_to_v150(conn);
-    });
-    within_fixture_savepoint(conn, || {
         // The lease rewind also removes the v148 AI overlay. Keep the
         // intermediate ordinals inside this transaction.
         rewind_ai_authority_to_v144(conn);

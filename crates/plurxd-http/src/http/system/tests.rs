@@ -845,8 +845,18 @@ fn prometheus_scrape_has_no_store_operation() {
     assert!(!compact.contains("Client"));
     assert!(!compact.contains("ReplicationMonitor"));
     assert!(!compact.contains("LocalDbRaft"));
-    assert!(compact.contains("prometheus_cluster_activity_authority()"));
+    assert!(compact.contains("state.cluster_observations.replicated_store_prometheus()"));
     assert!(compact.contains("prometheus_cluster_activity()"));
+
+    let passive_store_metrics = include_str!("../../../../plurxd-cluster/src/cluster.rs")
+        .split_once("pub fn replicated_store_prometheus")
+        .expect("passive cluster metrics")
+        .1
+        .split_once("pub fn timing_prometheus")
+        .expect("next passive observation")
+        .0;
+    assert!(passive_store_metrics.contains("prometheus_cluster_activity_authority()"));
+    assert!(!passive_store_metrics.contains(".store."));
 
     let substate = source
         .split_once("pub(crate) struct MetricsState")
@@ -1781,6 +1791,7 @@ async fn client_event_joins_and_persists_every_live_session_measurement() {
         suspended: true,
         suspend_count: 1,
         placement: Default::default(),
+        sent_stream: None,
     };
     emit_client_playback_event(Arc::clone(&store), event, Some(&info), None, None);
     let row = tokio::time::timeout(Duration::from_secs(2), async {
@@ -2183,7 +2194,12 @@ fn writer_abandoned_replies_render_by_request_and_outcome() {
             .count(),
         4,
     );
-    let facade = crate::cluster::Cluster::compose(crate::cluster::ClusterParts::standalone(), None);
+    let facade = crate::cluster::Cluster::new(
+        crate::serving_fence::ServingFence::local(),
+        plurx_core::cluster::membership::MembershipManager::unavailable(),
+        plurx_core::cluster::migration::status::ReplicationMonitor::sqlite(),
+        None,
+    );
     assert_eq!(
         facade.observations().writer_replies().len(),
         11,
@@ -2204,7 +2220,7 @@ fn applied_view_metrics_render_reads_reloads_mark_and_pool_wait() {
         sum_nanos: 1_500_000,
         cumulative_buckets: [1, 2, 2, 3, 3, 3, 3, 3],
     });
-    let rendered = render_applied_view_metrics(&standalone, &wait);
+    let rendered = render_applied_view_metrics(&standalone, Some(&wait));
     for line in [
         "# TYPE plurx_applied_view_reads_total counter\n",
         "plurx_applied_view_reads_total{view=\"settings\",source=\"view\",reason=\"ok\"} 0\n",
@@ -2232,7 +2248,7 @@ fn applied_view_metrics_render_reads_reloads_mark_and_pool_wait() {
     replicated.applied_index = Some(41);
     replicated.failed_replacements = 1;
     replicated.revisions = vec![("settings", 7), ("route", 9)];
-    let rendered = render_applied_view_metrics(&replicated, &wait);
+    let rendered = render_applied_view_metrics(&replicated, Some(&wait));
     for line in [
         "plurx_applied_view_proof{mode=\"replicated\"} 0\n",
         "plurx_applied_view_image_stable 0\n",
@@ -2289,4 +2305,79 @@ fn the_header_pill_counts_running_background_jobs_only() {
     assert_eq!(pill.label, "3 background jobs running");
     let one = running_jobs_activity(&[count("probe", "running", 1)]).expect("one");
     assert_eq!(one.label, "1 background job running");
+}
+
+#[test]
+fn system_io_merges_an_export_across_nodes_and_keeps_its_worst_state() {
+    let reading = |mount: &str, pressure: &str| {
+        serde_json::json!({"source":"nas:/20T","mount_point":mount,"read_bytes_per_s":1,
+            "write_bytes_per_s":0,"read_ms":9,"write_ms":0,"pressure":pressure})
+    };
+    let nodes = vec![
+        (
+            "a".to_string(),
+            serde_json::json!({"scan":{"disk":"nas:/20T","title":"T","started_ms":5},
+                "waits":[],"disks":[reading("/mnt/20T","ok")]}),
+        ),
+        (
+            "b".to_string(),
+            serde_json::json!({"scan":null,"waits":[],"disks":[reading("/media/20T","strained")]}),
+        ),
+    ];
+    let doc = super::system_io_document(&nodes, 1_765_210_860_000);
+    assert_eq!(doc["generated_at"], "2025-12-08T16:21:00Z");
+    assert_eq!(doc["devices"][0]["label"], "20T");
+    let devices = doc["devices"].as_array().expect("devices");
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["device_id"], "nas:/20T");
+    assert_eq!(devices[0]["state"], "strained");
+    let paths: Vec<_> = devices[0]["stores"]
+        .as_array()
+        .expect("stores")
+        .iter()
+        .map(|store| store["path"].as_str().expect("path"))
+        .collect();
+    assert_eq!(paths, ["/mnt/20T", "/media/20T"]);
+    let claims = doc["claims"].as_array().expect("claims");
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0]["device_id"], "nas:/20T");
+    assert_eq!(claims[0]["class"], "scan");
+    assert_eq!(claims[0]["started"], "1970-01-01T00:00:00Z");
+    assert_eq!(claims[0]["ttl"], 60);
+}
+
+#[test]
+fn constant_time_eq_needs_equal_bytes_and_length() {
+    assert!(super::constant_time_eq(b"key", b"key"));
+    assert!(!super::constant_time_eq(b"key", b"kez"));
+    assert!(!super::constant_time_eq(b"key", b"key2"));
+}
+
+/// The pill is read by every signed-in household member, in a header with
+/// room for a few words. The capture's file and its tuner's node are operator
+/// facts the recording routes already withhold, so the sentence must never
+/// regain them, whatever the record comes to carry.
+#[test]
+fn recording_pill_names_the_channel_and_time_left_and_nothing_private() {
+    let capture = |seconds_left: i64| -> crate::live_tv::dvr::DvrActivity {
+        serde_json::from_value(serde_json::json!({
+            "recording_id": "rec-1", "title": "Harbour Tonight",
+            "channel_number": "2.1", "channel_name": "Harbour One",
+            "bytes": 1_430_000_000_u64, "seconds_left": seconds_left, "percent": 40,
+        }))
+        .expect("capture")
+    };
+    assert_eq!(
+        super::dvr_activity_detail(&capture(87 * 60 + 12)),
+        "2.1 Harbour One · 87 min left"
+    );
+    // Rounded as the web client rounds its own copy of the sentence.
+    assert_eq!(
+        super::dvr_activity_detail(&capture(89)),
+        "2.1 Harbour One · 1 min left"
+    );
+    assert_eq!(
+        super::dvr_activity_detail(&capture(-5)),
+        "2.1 Harbour One · 0 min left"
+    );
 }

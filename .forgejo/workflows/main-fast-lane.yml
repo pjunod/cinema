@@ -164,6 +164,11 @@ jobs:
   worker_control_proof:
     name: production worker controller proof
     needs: scope
+    # Scope's `worker_control` says whether the PR's base...head diff touches a
+    # proof input (validation/worker_control_scope.py holds the one list, and
+    # every uncertainty selects the proof). An unaffected PR never queues here
+    # on the two-slot heavy pool; the promotion gate then requires this job to
+    # be skipped, and to succeed whenever `worker_control` is true.
     if: >-
       github.server_url != 'https://github.com' && (
       github.event.pull_request.draft == false && needs.scope.outputs.lane_requested == 'true' &&
@@ -217,36 +222,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Select affected worker controller proof inputs
-        id: worker-control-inputs
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          if [ -z "$PR_BASE_SHA" ] || [ -z "$PR_HEAD_SHA" ]; then
-            echo "pull request base/head SHA is missing" >&2
-            exit 1
-          fi
-          changed="$(git diff --name-only "$PR_BASE_SHA...$PR_HEAD_SHA")"
-          affected=false
-          while IFS= read -r path; do
-            case "$path" in
-              crates/plurx-worker-control/*|verification/worker-control/*|\
-              crates/plurxd-app/src/library_work.rs|crates/plurxd-app/src/library_work/env.rs|\
-              crates/plurxd/Cargo.toml|crates/plurxd-app/Cargo.toml|\
-              Cargo.toml|Cargo.lock|rust-toolchain.toml|\
-              scripts/check-worker-control|validation/worker_control_resume.py|\
-              .forgejo/workflows/main-fast-lane.yml)
-                affected=true
-                break
-                ;;
-            esac
-          done <<< "$changed"
-          printf 'affected=%s\n' "$affected" >> "$GITHUB_OUTPUT"
-          echo "Worker controller proof inputs affected: $affected"
       - name: Require the pinned image's proof prerequisites
-        if: steps.worker-control-inputs.outputs.affected == 'true'
         run: |
           set -euo pipefail
           python3 -c 'import platform, sys; assert sys.version_info[:3] == (3, 12, 15) and sys.platform == "linux" and platform.machine() == "x86_64"'
@@ -255,12 +231,10 @@ jobs:
           gcc -dumpfullversion
       - name: Prepare same-PR worker proof resumption
         id: worker-control-resume
-        if: steps.worker-control-inputs.outputs.affected == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -m validation.worker_control_resume
       - name: Cache the pinned worker controller toolchain
-        if: steps.worker-control-inputs.outputs.affected == 'true'
         env:
           PLURX_WORKER_CACHE_BASE: ${{ github.server_url }}/api/packages/noirr/generic/plurx-worker-control-toolchain
           PLURX_WORKER_CACHE_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -277,7 +251,6 @@ jobs:
             --output target/worker-control-tools/archives/kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz
           unset PLURX_WORKER_CACHE_TOKEN
       - name: Run the pinned production worker controller proof
-        if: steps.worker-control-inputs.outputs.affected == 'true'
         run: >-
           python3 scripts/check-worker-control full
           --cache-dir target/worker-control-tools
@@ -285,7 +258,7 @@ jobs:
           --resume-from "${{ steps.worker-control-resume.outputs.resume_dir }}"
           --provision
       - name: Attach worker proof resume provenance
-        if: always() && steps.worker-control-inputs.outputs.affected == 'true'
+        if: always()
         run: |
           set -euo pipefail
           output_dir="$GITHUB_WORKSPACE/target/verification/worker-control-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -294,13 +267,44 @@ jobs:
           test -s "$origin"
           cp -- "$origin" "$output_dir/resume-origin.json"
       - name: Preserve worker controller proof receipts and logs
-        if: always() && steps.worker-control-inputs.outputs.affected == 'true'
+        if: always()
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: worker-control-proof-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/verification/worker-control-${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: error
           retention-days: 90
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
+  # The structural subset of preflight (image toolchain, runner roster) in
+  # seconds, so the compile surfaces start beside preflight's long Python,
+  # Node and formal suites instead of after them. The promotion gate still
+  # requires preflight, and requires this too, so neither can be skipped past.
+  structure:
+    name: structural gate
+    needs: scope
+    if: github.server_url != 'https://github.com'
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check the image toolchain and runner roster
+        run: scripts/ci-structure-check
       - name: Restore persistent runner workspace ownership
         if: always()
         run: |
@@ -472,14 +476,13 @@ jobs:
 
   rust_compile:
     name: fast Rust gate
-    needs: [scope, preflight]
-    # Cheap gate: every ready push. A requested run still waits for its
-    # preflight to pass before allocating this job.
+    needs: [scope, structure]
+    # Cheap gate: every ready push. It waits only for the structural gate;
+    # preflight's long suites run beside it and the promotion gate requires them.
     if: >-
       github.server_url != 'https://github.com' && (
       !cancelled() && needs.scope.result == 'success' &&
-      (needs.preflight.result == 'success' ||
-       (needs.scope.outputs.lane_requested != 'true' && needs.preflight.result == 'skipped')) &&
+      needs.structure.result == 'success' &&
       (needs.scope.outputs.rust == 'true') )
     # The nonvoter compile pool, in the pinned rust-gate image: no per-run apt
     # or toolchain downloads. The container's limits are the job's bound on
@@ -544,7 +547,7 @@ jobs:
           cargo clippy --version
           node --version | grep -Fx 'v22.23.4'
       - name: Size Cargo parallelism from the container's limits
-        run: python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"
+        run: python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV"
       - name: Install the pinned FFmpeg
         uses: ./.github/actions/ffmpeg
         with:
@@ -556,6 +559,9 @@ jobs:
           lane: main-fast-rust
       - name: Run the Rust gate
         run: make fast-rust-gate
+      - name: Report the build's memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         continue-on-error: true
@@ -576,12 +582,12 @@ jobs:
   # The merge-base check classifies failures for diagnosis.
   rust_units:
     name: Rust unit tests
-    needs: [scope, preflight]
-    # Requested lane only: its preflight ran and passed.
+    needs: [scope, structure]
+    # Requested lane only, once the structural gate passed.
     if: >-
       github.server_url != 'https://github.com' && (
       !cancelled() && needs.scope.result == 'success' &&
-      needs.scope.outputs.lane_requested == 'true' && needs.preflight.result == 'success' &&
+      needs.scope.outputs.lane_requested == 'true' && needs.structure.result == 'success' &&
       (needs.scope.outputs.rust_units == 'true') )
     uses: ./.forgejo/workflows/rust-units.yml
     with:
@@ -590,14 +596,13 @@ jobs:
 
   web_compile:
     name: fast web syntax gate
-    needs: [scope, preflight]
-    # Cheap gate: every ready push. A requested run still waits for its
-    # preflight to pass before allocating this job.
+    needs: [scope, structure]
+    # Cheap gate: every ready push. It waits only for the structural gate;
+    # preflight's long suites run beside it and the promotion gate requires them.
     if: >-
       github.server_url != 'https://github.com' && (
       !cancelled() && needs.scope.result == 'success' &&
-      (needs.preflight.result == 'success' ||
-       (needs.scope.outputs.lane_requested != 'true' && needs.preflight.result == 'skipped')) &&
+      needs.structure.result == 'success' &&
       (needs.scope.outputs.web_layout == 'true') )
     runs-on: [self-hosted, Linux, X64, lab, general]
     container:
@@ -664,12 +669,12 @@ jobs:
 
   apple_compile:
     name: Apple compile and native TV navigation
-    needs: [scope, preflight]
-    # Requested lane only: its preflight ran and passed.
+    needs: [scope, structure]
+    # Requested lane only, once the structural gate passed.
     if: >-
       github.server_url != 'https://github.com' && (
       !cancelled() && needs.scope.result == 'success' &&
-      needs.scope.outputs.lane_requested == 'true' && needs.preflight.result == 'success' &&
+      needs.scope.outputs.lane_requested == 'true' && needs.structure.result == 'success' &&
       (needs.scope.outputs.apple == 'true' || needs.scope.outputs.desktop_macos == 'true') )
     runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.2]
     # 32 native journeys take 81-163 s each (about 60 min, up to 87) after the compile.
@@ -748,23 +753,32 @@ jobs:
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
+          # Reuse needs the receipt and transcript only.
+          path: |
+            ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json
+            ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/xcodebuild.log
           if-no-files-found: error
-          # About 300 MB per run. Held 90 days, they reached 29 GB on the forge's
-          # disk and kept growing; 14 is the server default every other evidence
-          # artifact uses. Native receipts adopt journeys from the last 14 days.
           retention-days: 14
+      - name: Preserve short-lived TV diagnostics
+        if: always() && needs.scope.outputs.apple == 'true' && steps.native_receipts.outputs.tv_navigation != 'true'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: tv-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/screenshots
+            ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/navigation.xcresult
+          if-no-files-found: warn
+          retention-days: 3
 
   android_compile:
     name: fast Android compile
-    needs: [scope, preflight]
-    # Cheap gate: every ready push. A requested run still waits for its
-    # preflight to pass before allocating this job.
+    needs: [scope, structure]
+    # Cheap gate: every ready push. It waits only for the structural gate;
+    # preflight's long suites run beside it and the promotion gate requires them.
     if: >-
       github.server_url != 'https://github.com' && (
       !cancelled() && needs.scope.result == 'success' &&
-      (needs.preflight.result == 'success' ||
-       (needs.scope.outputs.lane_requested != 'true' && needs.preflight.result == 'skipped')) &&
+      needs.structure.result == 'success' &&
       (needs.scope.outputs.android_jvm == 'true') )
     runs-on: [self-hosted, Linux, X64, lab, android-kvm]
     timeout-minutes: 10
@@ -811,6 +825,7 @@ jobs:
     needs:
       - paperwork
       - scope
+      - structure
       - preflight
       - worker_control_proof
       - rust_compile
@@ -834,8 +849,10 @@ jobs:
         env:
           PAPERWORK_RESULT: ${{ needs.paperwork.result }}
           SCOPE_RESULT: ${{ needs.scope.result }}
+          STRUCTURE_RESULT: ${{ needs.structure.result }}
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
           WORKER_CONTROL_RESULT: ${{ needs.worker_control_proof.result }}
+          WORKER_CONTROL_REQUIRED: ${{ needs.scope.outputs.worker_control }}
           RUST_RESULT: ${{ needs.rust_compile.result }}
           RUST_UNITS_RESULT: ${{ needs.rust_units.result }}
           RUST_UNITS_REQUIRED: ${{ needs.scope.outputs.rust_units }}
@@ -851,6 +868,11 @@ jobs:
           if [ "$SCOPE_RESULT" != success ]; then
             echo "Required scope did not pass: $SCOPE_RESULT"; exit 1
           fi
+          # The compile surfaces wait only for the structural gate; a skipped
+          # one below would otherwise hide its failure.
+          if [ "$STRUCTURE_RESULT" != success ]; then
+            echo "Required structural gate did not pass: $STRUCTURE_RESULT"; exit 1
+          fi
           if [ "$PREFLIGHT_RESULT" != success ]; then
             echo "Required preflight did not pass: $PREFLIGHT_RESULT"; exit 1
           fi
@@ -860,10 +882,21 @@ jobs:
             false) ;;
             *) echo "Missing or invalid Rust unit scope: $RUST_UNITS_REQUIRED"; exit 1 ;;
           esac
-          if [ "$WORKER_CONTROL_RESULT" != success ]; then
-            echo "The required production worker controller proof ended with: $WORKER_CONTROL_RESULT"
-            exit 1
-          fi
+          # Scope selects the proof whenever the diff touches one of its inputs
+          # or cannot be read; only an unselected proof may be skipped.
+          case "$WORKER_CONTROL_REQUIRED" in
+            true)
+              if [ "$WORKER_CONTROL_RESULT" != success ]; then
+                echo "The required production worker controller proof ended with: $WORKER_CONTROL_RESULT"
+                exit 1
+              fi ;;
+            false)
+              if [ "$WORKER_CONTROL_RESULT" != skipped ]; then
+                echo "The unselected production worker controller proof ended with: $WORKER_CONTROL_RESULT"
+                exit 1
+              fi ;;
+            *) echo "Missing or invalid worker controller proof scope: $WORKER_CONTROL_REQUIRED"; exit 1 ;;
+          esac
           for result in \
             "$RUST_RESULT" "$RUST_UNITS_RESULT" "$WEB_RESULT" "$APPLE_RESULT" \
             "$ANDROID_RESULT"; do

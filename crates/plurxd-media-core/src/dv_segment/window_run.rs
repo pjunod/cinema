@@ -1373,7 +1373,7 @@ mod tests {
     #[test]
     fn run_outputs_are_private_fifos_whose_read_end_exists_first() {
         use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-        let cache = tempfile::tempdir().expect("cache");
+        let cache = crate::test_tempdir().expect("cache");
         let (created, tail) = outputs(
             cache.path(),
             &window(0, 48048),
@@ -1401,7 +1401,7 @@ mod tests {
     #[tokio::test]
     async fn a_fifo_reader_hands_off_only_once_its_window_begins() {
         use std::io::{Read, Write};
-        let cache = tempfile::tempdir().expect("cache");
+        let cache = crate::test_tempdir().expect("cache");
         let (output, [_, nut]) =
             RunOutput::create(cache.path(), &window(48048, 96096)).expect("output");
         let (exit_sender, mut exit) = watch::channel(None);
@@ -1443,7 +1443,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_run_window_completes_when_the_helper_begins_the_next() {
-        let next = tempfile::tempdir().expect("next");
+        let next = crate::test_tempdir().expect("next");
         let held = Arc::new(
             plurx_core::fs_secure::open_directory_nofollow_blocking(next.path()).expect("held"),
         );
@@ -1462,7 +1462,7 @@ mod tests {
         last.await.expect("join").expect("complete");
 
         // A helper failure before the next window began fails this one.
-        let other = tempfile::tempdir().expect("other");
+        let other = crate::test_tempdir().expect("other");
         let held = Arc::new(
             plurx_core::fs_secure::open_directory_nofollow_blocking(other.path()).expect("held"),
         );
@@ -1557,7 +1557,7 @@ mod tests {
     }
 
     async fn fixture() -> Fixture {
-        let cache = tempfile::tempdir().expect("cache");
+        let cache = crate::test_tempdir().expect("cache");
         let family = reservation();
         let (created, tail) = outputs(
             cache.path(),

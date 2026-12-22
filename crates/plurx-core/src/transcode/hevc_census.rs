@@ -329,6 +329,7 @@ mod tests {
 
     fn hevc() -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 4190,
             item_id: 1,
@@ -350,6 +351,7 @@ mod tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: None,
             audio_streams: vec![],
             subtitle_streams: vec![],

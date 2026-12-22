@@ -21,7 +21,11 @@ On `maca`, `gha-maca-linux-arm-01` serves `release-arm64`. CI packaging uses
 9 GiB persistent swap and a 48 GiB sparse disk. The native release compiler
 peaked at 6.9 GiB RSS. Each guest has its own Docker engine and registration.
 The CI guest sets `PLURX_CI_BUILDKIT_MAX_GB=10` to cap its reusable build
-cache. The retired `gha-macb-linux-arm-01` registration stays in Forgejo history.
+cache. One package build leaves 14.6 to 15.3 GB there (jobs 154028 and 154123,
+2026-12-13), so at that cap the post-build prune removes what the build just
+made and the next run compiles cold. The build's Rust toolchain does not rely
+on that cache: it is a pinned image
+([RUST-TOOLCHAIN-IMAGE.md](RUST-TOOLCHAIN-IMAGE.md)). The retired `gha-macb-linux-arm-01` registration stays in Forgejo history.
 
 Keep `async-proof-owned` on the existing `gha-lab5-general-03` slot.
 The owning `codex/async-store-refinement` branch records its target-only
@@ -50,7 +54,7 @@ general/high-cpu pool while six more measurements waited behind it.
 | `lab4` swap | The existing 8 GiB swap file is activated and restored in fstab; no new disk allocation. |
 | General VM jobs | Runner container options: `--cpus 3 --memory 7g --memory-swap 14g --pids-limit 4096`; one Cargo job and two Rust test threads. Host-mode runner services also have a 7 GiB cgroup cap and 300% CPU quota. |
 | Coverage | Reserved `lab6` second VM, `ci-coverage` label only, two CPUs and 6 GiB memory. Manual dispatch replaces push-triggered coverage. |
-| `lab3` | The plurx learner. Both general runner VMs retired, `boot.autostart=false`; neither belongs to a recovery allowlist. One host-mode compile carrier, `gha-lab3-plurx-compile-01`, runs in `plurx-heavy.slice` (20 GiB, no swap, CPUs 0-3, 4096 tasks). Production, the forge and observability retain the rest. |
+| `lab3` | The plurx learner, and host of the forge and the curator service. It carries no active Plurx CI runner. Both general runner VMs are retired (`boot.autostart=false`, in no recovery allowlist), and the host-mode compile carrier `gha-lab3-plurx-compile-01` was paused on 2026-12-10 because lab3 is the most loaded node. |
 | Apple janitor | Fixed 25 GiB job reserve, no reset for a cache below 1 GiB, verified bounded bootstrap retries, unloaded-daemon recovery before cache inspection, five-minute checks. Intentional `launchctl disable` is respected. |
 
 Each active guest has a persistent 4 GiB swap file. Reconciliation creates it
@@ -99,20 +103,20 @@ The current nonvoter capacity and voter bounds below supersede this earlier reci
 ### Dedicated nonvoter compiler capacity
 
 Two labels promise the same 20 GiB / 4 CPU / cpuset 0-3 / 4096 PIDs /
-no-swap box. `ci-nonvoter-release-amd64` pins the publishing jobs that ran on heavy (the AMD
-legs of `publish_main`, the release image and the media runtime, and the Linux
-player APT releases) to one fixed build host: the repository-only
-`gha-lab1-plurx-heavy-01` worker, its only carrier. `ci-nonvoter-heavy-amd64`
-is the multi-host heavy test pool for host-mode jobs, `package_smoke` and the
-other heavy test lanes; that same lab1 worker is its only carrier until
-another host qualifies (see `validation/runner-fleet.toml` for how a carrier
-joins).
+no-swap box. `ci-nonvoter-release-amd64` routes the AMD64 image and media runtime
+publishers and the Linux player APT releases to qualified repository-only
+workers on lab1 and jump1. Each physical nonvoter carries one release worker.
+Verify effective cgroups for the runner, Docker and BuildKit and record a
+successful bounded pickup before enrolling a carrier. `ci-nonvoter-heavy-amd64`
+is the separate heavy test pool for host-mode jobs, `package_smoke` and the
+other heavy test lanes. The Incus nightly jobs still require the lab1
+worker's heavy and Incus labels together. See `validation/runner-fleet.toml`
+for how a carrier joins.
 Forgejo registrations 62 (`gha-lab1-plurx-heavy-02`) and 63
 (`gha-lab2-plurx-heavy-01`) left CI eligibility on 2026-11-13: 62 shared
 `lab1`'s 20 GiB parent slice with 01; 63's service had a 20 GiB bound inside
 an Android guest with ~10 GiB actual memory. Both are stopped and disabled;
-registrations and caches remain. The capacity-one lab1 worker and existing
-lab2 Store worker remain the two physical `ci-nonvoter-store` carriers.
+registrations and caches remain. The roster also records the Store roles on lab1 and jump1 (lab2's Store slot retired on 2026-12-19, when the host became the Forgejo host).
 The older `lab1` organization registration stays under maintenance labels,
 and its three previous GitHub/Forgejo schedulers remain stopped. Preserve
 those registrations and their private rollback backups.
@@ -120,14 +124,13 @@ those registrations and their private rollback backups.
 #### Compile pool: `ci-nonvoter-compile-amd64`
 
 The three `rust_compile` gates and `cluster_daemon` request this pool. Their `container.options` and first-step cgroup check pin the same
-4-CPU / 20 GiB box on any carrier: lab1's heavy worker (which carries both
-labels) and the capacity-one carriers on x1e, intelmac and lab3 (the plurx
-learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
+4-CPU / 20 GiB box on any carrier, including lab1, jump1, x1e, intelmac and
+lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
 paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs, the receipt-pinned unit suite
 `check` (its job block digest is `validation/workspace_rust_continuation.py`
 `CURRENT_JOB`) and the disk-gated `web_layout`/`vod_web` pair stay on the
 heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
-the single-carrier `ci-nonvoter-release-amd64`. lab5 shares 30 GiB and cores 0-3 with other runners
+the dedicated `ci-nonvoter-release-amd64` pool. lab5 shares 30 GiB and cores 0-3 with other runners
 and a `plurxd`; its worker adds `--oom-score-adj=500` so the kernel picks a CI
 container before `plurxd`. Watch lab5 memory and root disk.
 
@@ -381,7 +384,12 @@ state it decides `within budget` and deletes nothing. Then, only if the Docker
 filesystem is still under its reserve, it prunes stopped containers older than a week, images
 unused for two weeks, and daemon build cache older than a week. If still short
 and no job container has appeared, it finishes step 2 below (all daemon build
-cache, dangling images). Named `plurx-<runner>` buildx builders are untouched.
+cache, dangling images). If the host is still under its reserve after that,
+it removes idle named `plurx-<runner>` BuildKit state volumes
+(`buildx_buildkit_plurx-<runner>0_state` that no container mounts), oldest
+first, and stops as soon as the reserve is met. A builder in use is never
+touched: Docker refuses to remove a volume a container mounts. The receipt
+counts these as `builder_states`.
 
 On Linux, a cache smaller than 1 GiB is left warm unless deleting it can close
 the measured free-space gap. A Forgejo container in the created, running,
@@ -530,6 +538,33 @@ half a 78 GB guest, so that demand would be reported and ignored. Placement
 must provide the room. `test_no_lane_asks_for_more_disk_than_the_janitor_reserves`
 names and counts these exceptions, and fails if another lane copies the bar.
 
+### Every pruner keeps the job's reserve, not only the janitor
+
+The band above was closed in the janitor in September and left open in the two
+in-job pruners. `scripts/ci-cache-prune` (Cargo) and `scripts/ci-buildkit-prune`
+(the packaging lane's named builder) each kept 20 % of the filesystem free, and
+`ci-buildkit-prune` kept nothing at all when the runner could not enter the
+Docker root (root:root 0710), which is every Linux runner whose jobs run as
+`runner`. On 2026-12-19 `gha-lab1-plurx-heavy-01` showed the result: a 117 GiB
+guest holding a 30 GiB Cargo cache, ~16 GiB of images and a 34 GiB BuildKit
+state, each inside its own budget, with 22 G free. Every Rust job was refused
+(`22G available at /workspace/noirr/plurx, need 25G`), plurx lane runs 17238
+and 17244 among them. The janitor pruned everything it was allowed to and
+reported that pruning could not reach the reserve. The builder's state lived in
+a volume it was not allowed to take, and the in-job pruner that could shrink it
+runs only at the end of a packaging job. That runner was getting no packaging
+jobs.
+
+Now all three use one reserve: `max(their share rule, the job's disk
+requirement)`, with the requirement dropped on a filesystem too small to free
+it (the janitor's `floor_kb_for` rule). `ci-buildkit-prune` measures the space
+from inside the builder container, which is where `--min-free-space` is
+enforced, and falls back to the Docker root. Both in-job pruners report a
+reserve they cannot restore as a warning, not a failed job. What holds the rest
+of the disk is outside their caches, and the next build is guarded by
+`ci-require-disk` anyway. The janitor is the one that reaches the rest,
+including idle BuildKit state, as described above.
+
 ### Two side effects of raising the reserve, stated rather than discovered
 
 - **Docker prunes sooner.** The Docker block calls the same `floor_kb_for`, so
@@ -581,9 +616,11 @@ janitor becomes the thing that breaks CI.
 
 `tests/operations/test_ci_cache.py` — that the runner-local path is what a
 self-hosted runner takes, that no rollout input can move it, that the floor
-stays satisfiable on a 78 GiB volume, and that the audit reports and never
-deletes. `tests/operations/test_ci_janitor.py` — that the janitor leaves a
+stays satisfiable on a 78 GiB volume and keeps a job's 25 GiB on one, that the
+BuildKit reserve is measured in the builder and is never below a job's, and
+that the audit reports and never deletes. `tests/operations/test_ci_janitor.py` — that the janitor leaves a
 cache inside its budget completely alone, resets an over-budget one whole,
-never touches a working runner, never leaves a runner stopped, and refuses a
-`cache.dir` that is not one. `tests/operations/test_contracts.py` pins the same
+never touches a working runner, never leaves a runner stopped, refuses a
+`cache.dir` that is not one, and takes idle BuildKit state only below the
+reserve, oldest first, never a builder in use or one that is not plurx's. `tests/operations/test_contracts.py` pins the same
 shape per lane.

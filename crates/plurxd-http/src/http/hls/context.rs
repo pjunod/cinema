@@ -618,6 +618,7 @@ mod finite_hevc_init_tests {
 
     fn source() -> plurx_core::domain::MediaFile {
         plurx_core::domain::MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 5,
             item_id: 1,
@@ -639,6 +640,7 @@ mod finite_hevc_init_tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: Some(20_000_000),
             audio_streams: vec![],
             subtitle_streams: vec![],

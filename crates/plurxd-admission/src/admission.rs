@@ -158,6 +158,15 @@ struct PermitState {
     hardware_companion: usize,
     /// The companion share of `software_background_permits`.
     software_companion_permits: usize,
+    /// The companion share of `software_background_used`.
+    software_companion_used: usize,
+    /// Threads granted over budget as foreground-helper headroom; counted in
+    /// `software_live_used` too. See [`SwPool::take_helper_headroom`].
+    software_helper_headroom: usize,
+    /// Background permits held exclusively (idle-node maintenance, see
+    /// [`TranscodePermit::hold_background_exclusively`]). While any is held,
+    /// no other background work takes software threads, whatever fits.
+    exclusive_background: usize,
     /// The current disposable read's yield request. Its original permit still
     /// owns the capacity; waiting starts hold only a weak reference here.
     disposable_background: Weak<DisposableBackground>,
@@ -253,6 +262,7 @@ impl PermitState {
                 self.software_background_used += weight;
                 if priority == Priority::Companion {
                     self.software_companion_permits += 1;
+                    self.software_companion_used += weight;
                 }
             }
         }
@@ -320,6 +330,13 @@ impl PermitState {
             || self.has_reservation()
     }
 
+    /// Whether an exclusive maintenance hold keeps this background request
+    /// out. The holder's own extra step, admitted inside
+    /// [`admit_as_exclusive_holder`], is not kept out by its own hold.
+    fn excludes_other_background(&self) -> bool {
+        self.exclusive_background > usize::from(EXCLUSIVE_HOLDER.with(std::cell::Cell::get))
+    }
+
     fn companion_blocked(&self) -> bool {
         self.background_paused() || self.live_waiting > 0
     }
@@ -335,6 +352,9 @@ pub struct PoolSnapshot {
     pub background_active: bool,
     /// Unclaimed handoff reservations (counted in the used figures above).
     pub reservations: usize,
+    /// Foreground-helper threads granted over budget (counted in
+    /// `software_used`), which is how `software_used` can exceed the budget.
+    pub helper_headroom: usize,
 }
 
 /// A held hardware slot. Releases on drop — which is what keeps the count
@@ -386,6 +406,10 @@ pub struct SwPermit {
     owner: PermitOwner,
     weight: usize,
     family: AtomicU64,
+    /// Granted as foreground-helper headroom over a live-full budget
+    /// ([`SwPool::take_helper_headroom`]); its release also returns the
+    /// headroom.
+    headroom: bool,
 }
 
 impl SwPermit {
@@ -414,6 +438,11 @@ impl Drop for SwPermit {
                 debug_assert!(permits.software_live_used >= self.weight);
                 permits.software_live_permits = permits.software_live_permits.saturating_sub(1);
                 permits.software_live_used = permits.software_live_used.saturating_sub(self.weight);
+                if self.headroom {
+                    debug_assert!(permits.software_helper_headroom >= self.weight);
+                    permits.software_helper_headroom =
+                        permits.software_helper_headroom.saturating_sub(self.weight);
+                }
             }
             PermitOwner::Background | PermitOwner::Companion => {
                 debug_assert!(permits.software_background_permits > 0);
@@ -424,8 +453,11 @@ impl Drop for SwPermit {
                     permits.software_background_used.saturating_sub(self.weight);
                 if self.owner == PermitOwner::Companion {
                     debug_assert!(permits.software_companion_permits > 0);
+                    debug_assert!(permits.software_companion_used >= self.weight);
                     permits.software_companion_permits =
                         permits.software_companion_permits.saturating_sub(1);
+                    permits.software_companion_used =
+                        permits.software_companion_used.saturating_sub(self.weight);
                 }
             }
         }
@@ -459,7 +491,9 @@ impl SwPool {
         }
         match priority {
             Priority::Live if permits.preempting_background_active() => return None,
-            Priority::Background if permits.background_blocked() => {
+            Priority::Background
+                if permits.background_blocked() || permits.excludes_other_background() =>
+            {
                 return None;
             }
             Priority::Companion if permits.companion_blocked() => return None,
@@ -486,6 +520,7 @@ impl SwPool {
             owner: priority.into(),
             weight,
             family: AtomicU64::new(0),
+            headroom: false,
         })
     }
 
@@ -561,6 +596,59 @@ impl SwPool {
             owner: PermitOwner::Live,
             weight,
             family: AtomicU64::new(0),
+            headroom: false,
+        })
+    }
+
+    /// Take one thread over a live-full budget for a foreground helper child
+    /// of an already-playing presentation: a text subtitle track a viewer
+    /// turned on while their own software transcode holds the whole budget.
+    ///
+    /// Interim until family accounting can charge helper children to their
+    /// presentation (plan §6.3). Like [`Self::take_forced`] the overcommit is
+    /// recorded, not hidden: the pool goes over budget, every later admission
+    /// sees it, and [`PoolSnapshot::helper_headroom`] reports it. Unlike it,
+    /// it is narrow:
+    ///
+    /// - only when work that will not yield fills the budget: live and
+    ///   speculative usage (prepared successors count as live here; pre-empting
+    ///   them would cost more than one recorded thread) plus companion work,
+    ///   which is never asked to yield. Never past background ownership,
+    ///   which still yields through the queue;
+    /// - never across a playback trial or an exclusive family;
+    /// - at most `cap` threads node-wide, the core the software budget
+    ///   already leaves for the daemon and the OS.
+    pub fn take_helper_headroom(&self, budget: usize, cap: usize) -> Option<SwPermit> {
+        const WEIGHT: usize = 1;
+        let mut permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if permits.blocks_playback_trial(true) {
+            return None;
+        }
+        if permits.family_blocked(None) || permits.preempting_background_active() {
+            return None;
+        }
+        if permits.software_live_used + permits.software_companion_used + WEIGHT <= budget {
+            // Yielding background work holds part of the budget: the ordinary
+            // admission path waits for it.
+            return None;
+        }
+        if permits.software_helper_headroom + WEIGHT > cap {
+            return None;
+        }
+        permits.software_live_permits += 1;
+        permits.software_live_used += WEIGHT;
+        permits.software_helper_headroom += WEIGHT;
+        drop(permits);
+        Some(SwPermit {
+            permits: Arc::clone(&self.permits),
+            owner: PermitOwner::Live,
+            weight: WEIGHT,
+            family: AtomicU64::new(0),
+            headroom: true,
         })
     }
 
@@ -584,6 +672,7 @@ impl SwPool {
             owner: PermitOwner::Live,
             weight,
             family: AtomicU64::new(0),
+            headroom: false,
         }
     }
 }
@@ -654,6 +743,46 @@ impl TranscodeResourceEstimate {
 pub struct TranscodePermit {
     hardware: Option<HwSlot>,
     software: Option<SwPermit>,
+    exclusive: Option<ExclusiveBackground>,
+}
+
+thread_local! {
+    /// Set while the exclusive maintenance holder admits its own extension.
+    static EXCLUSIVE_HOLDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run a synchronous admission for the holder of an exclusive maintenance
+/// permit, such as a title scan's FEL qualification step. Its own hold does
+/// not refuse it; every other background request is still refused. The
+/// caller must hold the exclusivity (`TranscodePermit::holds_background_exclusively`).
+pub fn admit_as_exclusive_holder<R>(admit: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EXCLUSIVE_HOLDER.with(|holder| holder.set(false));
+        }
+    }
+    EXCLUSIVE_HOLDER.with(|holder| holder.set(true));
+    let _reset = Reset;
+    admit()
+}
+
+/// Keeps other background work out of the software pool while the
+/// maintenance permit that holds it lives. Released with that permit.
+#[derive(Debug)]
+struct ExclusiveBackground {
+    permits: Arc<Mutex<PermitState>>,
+}
+
+impl Drop for ExclusiveBackground {
+    fn drop(&mut self) {
+        let mut permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        debug_assert!(permits.exclusive_background > 0);
+        permits.exclusive_background = permits.exclusive_background.saturating_sub(1);
+    }
 }
 
 /// Owns one reversible pause of discretionary background work.
@@ -709,6 +838,36 @@ pub enum BackgroundYield {
 }
 
 impl TranscodePermit {
+    /// Hold the software pool for this background permit's owner alone.
+    /// Idle-node maintenance claims only the threads its work uses, but
+    /// other background work must still not start beside it: before claims
+    /// were bounded, the whole-budget claim kept it out. Companion work and
+    /// live admission rules are unchanged. False for a permit that is not a
+    /// software background permit.
+    pub fn holds_background_exclusively(&self) -> bool {
+        self.exclusive.is_some()
+    }
+
+    pub fn hold_background_exclusively(&mut self) -> bool {
+        let Some(software) = self.software.as_ref() else {
+            return false;
+        };
+        if software.owner != PermitOwner::Background {
+            return false;
+        }
+        if self.exclusive.is_none() {
+            software
+                .permits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .exclusive_background += 1;
+            self.exclusive = Some(ExclusiveBackground {
+                permits: Arc::clone(&software.permits),
+            });
+        }
+        true
+    }
+
     pub fn register_disposable_background(&self) -> Option<Arc<DisposableBackground>> {
         let software = self.software.as_ref()?;
         if software.owner == PermitOwner::Live {
@@ -923,9 +1082,57 @@ impl Admissions {
             .software_used()
     }
 
+    /// Software threads a live start cannot use right now: everything held,
+    /// or the whole budget while background work it must wait out runs.
+    /// Placement reads this as the node's busy share, so a node running
+    /// bounded maintenance still looks busy to a live start.
+    pub fn software_in_use_for_live(&self, budget: usize) -> usize {
+        let permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if permits.preempting_background_active() {
+            budget.max(permits.software_used())
+        } else {
+            permits.software_used()
+        }
+    }
+
+    /// Hardware slots and software threads held by everything except
+    /// companion work. A companion is admitted only beside what it fits
+    /// with, and it never preempts, so a bounded background job measures
+    /// its competition without it: companion work beside a scan does not
+    /// cancel the scan.
+    pub fn in_use_beside_companions(&self) -> (usize, usize) {
+        let permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            permits
+                .hardware_used()
+                .saturating_sub(permits.hardware_companion),
+            permits
+                .software_used()
+                .saturating_sub(permits.software_companion_used),
+        )
+    }
+
     /// A handle a detached task can carry — see [`SwPool`].
     pub fn software_pool(&self) -> SwPool {
         self.software.clone()
+    }
+
+    /// One thread of foreground-helper headroom over a live-full budget, as a
+    /// permit; see [`SwPool::take_helper_headroom`].
+    pub fn try_admit_helper_headroom(&self, budget: usize, cap: usize) -> Option<TranscodePermit> {
+        self.software
+            .take_helper_headroom(budget, cap)
+            .map(|software| TranscodePermit {
+                hardware: None,
+                software: Some(software),
+                exclusive: None,
+            })
     }
 
     /// Take a software permit if the pool has room, against `budget` threads.
@@ -1032,7 +1239,12 @@ impl Admissions {
         });
         match priority {
             Priority::Live if permits.preempting_background_active() => return None,
-            Priority::Background if permits.background_blocked() => return None,
+            Priority::Background
+                if permits.background_blocked()
+                    || (software_needed > 0 && permits.excludes_other_background()) =>
+            {
+                return None
+            }
             Priority::Companion if permits.companion_blocked() => return None,
             Priority::Speculative
                 if (permits.live_waiting > 0 && claim.is_none()) || permits.background_active() =>
@@ -1087,7 +1299,9 @@ impl Admissions {
                         owner: priority.into(),
                         weight: estimate.cpu_threads,
                         family: AtomicU64::new(0),
+                        headroom: false,
                     }),
+                    exclusive: None,
                 })
                 .collect(),
         )
@@ -1306,9 +1520,14 @@ impl Admissions {
                     owner: PermitOwner::Live,
                     weight: estimate.cpu_threads,
                     family: AtomicU64::new(id),
+                    headroom: false,
                 }
             });
-            admitted.push(TranscodePermit { hardware, software });
+            admitted.push(TranscodePermit {
+                hardware,
+                software,
+                exclusive: None,
+            });
         }
         Some((id, admitted))
     }
@@ -1412,6 +1631,16 @@ impl Admissions {
             .background_active()
     }
 
+    /// Does background work hold a permit a live start would have to wait
+    /// out? Companion work does not count: it runs beside a live start that
+    /// fits and yields to one that waits.
+    pub fn preempting_background_is_active(&self) -> bool {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .preempting_background_active()
+    }
+
     /// Hold `estimate` of capacity for one handoff claimant for `ttl`. Taken
     /// while the yielding predecessor still owns its permit, so the pool is
     /// briefly over-counted rather than ever briefly open.
@@ -1459,6 +1688,7 @@ impl Admissions {
             live_waiting: permits.live_waiting,
             background_active: permits.background_active(),
             reservations: permits.live_reservations(None).count(),
+            helper_headroom: permits.software_helper_headroom,
         }
     }
 
@@ -2229,6 +2459,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exclusive_background_keeps_other_background_out_until_released() {
+        let admissions = Admissions::new();
+        let one = TranscodeResourceEstimate {
+            hardware_slot: false,
+            cpu_threads: 1,
+            decoder_threads: None,
+        };
+        let mut maintenance = admissions
+            .try_admit_bundle(1, 4, &one, Priority::Background)
+            .expect("bounded maintenance");
+        assert!(maintenance.hold_background_exclusively());
+        assert!(admissions
+            .try_admit_software(4, 1, Priority::Background)
+            .is_none());
+        assert!(admissions
+            .try_admit_bundle(1, 4, &one, Priority::Background)
+            .is_none());
+        assert_eq!(admissions.software_in_use_for_live(4), 4);
+        assert!(maintenance.holds_background_exclusively());
+        let two = TranscodeResourceEstimate {
+            hardware_slot: false,
+            cpu_threads: 2,
+            decoder_threads: None,
+        };
+        let extension = admit_as_exclusive_holder(|| {
+            admissions.try_admit_bundle(1, 4, &two, Priority::Background)
+        })
+        .expect("the holder's own step is not refused by its hold");
+        assert!(
+            admissions
+                .try_admit_bundle(1, 4, &one, Priority::Background)
+                .is_none(),
+            "the exemption ends with the holder's admission"
+        );
+        drop(extension);
+        let companion = admissions
+            .try_admit_software(4, 1, Priority::Companion)
+            .expect("bounded companion work still fits");
+        assert!(admissions
+            .try_admit_software(4, 1, Priority::Live)
+            .is_none());
+        drop(companion);
+        drop(maintenance);
+        assert_eq!(admissions.software_in_use_for_live(4), 0);
+        assert!(admissions
+            .try_admit_software(4, 1, Priority::Background)
+            .is_some());
+    }
+
+    #[test]
+    fn companion_capacity_is_excluded_from_competing_use_until_released() {
+        let admissions = Admissions::new();
+        let estimate = |cpu_threads| TranscodeResourceEstimate {
+            hardware_slot: false,
+            cpu_threads,
+            decoder_threads: None,
+        };
+        let maintenance = admissions
+            .try_admit_bundle(1, 4, &estimate(1), Priority::Background)
+            .expect("bounded maintenance");
+        let companion = admissions
+            .try_admit_bundle(1, 4, &estimate(2), Priority::Companion)
+            .expect("companion fits beside it");
+        assert_eq!(admissions.software_in_use(), 3);
+        assert_eq!(admissions.in_use_beside_companions(), (0, 1));
+        drop(companion);
+        assert_eq!(admissions.in_use_beside_companions(), (0, 1));
+        drop(maintenance);
+        assert_eq!(admissions.in_use_beside_companions(), (0, 0));
+        assert_eq!(admissions.software_in_use(), 0);
+    }
+
+    #[test]
     fn upgrade_pause_interrupts_background_work_and_reopens_on_drop() {
         let admissions = Admissions::new();
         let estimate = TranscodeResourceEstimate {
@@ -2552,7 +2855,8 @@ mod tests {
                 software_used: 0,
                 live_waiting: 0,
                 background_active: false,
-                reservations: 0
+                reservations: 0,
+                helper_headroom: 0,
             }
         );
     }

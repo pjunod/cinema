@@ -44,7 +44,7 @@ async fn admitted() -> (
     .with_serving_authority(serving.authority());
     let admission = Arc::new(
         manager
-            .admit_fragment()
+            .admit_fragment(1)
             .await
             .expect("same original admission"),
     );
@@ -178,7 +178,7 @@ async fn lost_legacy_waiter(after_metadata: bool) {
     assert!(pool.software_used > 0 && heavy);
     assert_unknown(&serving, 1).await;
     assert!(
-        manager.admit_fragment().await.is_none(),
+        manager.admit_fragment(1).await.is_none(),
         "no replacement admission"
     );
 
@@ -212,7 +212,7 @@ async fn lost_legacy_waiter(after_metadata: bool) {
     // The original uncertainty stays sticky for restart, while ordinary
     // intake can use capacity once that operation's actual permits are gone.
     let replacement = manager
-        .admit_fragment()
+        .admit_fragment(1)
         .await
         .expect("normal intake resumes after the original permits actually dispose");
     assert!(original.upgrade().is_none());

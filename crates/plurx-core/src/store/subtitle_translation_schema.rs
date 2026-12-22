@@ -196,6 +196,7 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
         ))
     }
 }
+
 pub(crate) fn retarget_already_applied(conn: &rusqlite::Connection) -> Result<bool, StoreError> {
     let generation = version(&rows(conn)?)?;
     let marker: i64 = conn.query_row(
@@ -245,6 +246,10 @@ pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreErro
             "progressive translation schema missing".into(),
         ));
     }
+    verify_sqlite_marker(conn)
+}
+
+fn verify_sqlite_marker(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     let count: i64 = conn.query_row(
         "SELECT count(*) FROM subtitle_translation_schema WHERE singleton=1 AND version=1",
         [],
@@ -271,12 +276,20 @@ pub(crate) fn verify_finish_predecessor(conn: &rusqlite::Connection) -> Result<(
 pub(crate) fn verify_provisional_predecessor(
     conn: &rusqlite::Connection,
 ) -> Result<(), StoreError> {
-    if version(&rows(conn)?)? != Some(4) {
+    if !sqlite_has_finish_shape(conn)? {
         return Err(StoreError::Migration(
             "unrecognized translation provisional proof upgrade source".into(),
         ));
     }
     Ok(())
+}
+
+pub(super) fn sqlite_has_finish_shape(conn: &rusqlite::Connection) -> Result<bool, StoreError> {
+    if version(&rows(conn)?)? != Some(4) {
+        return Ok(false);
+    }
+    verify_sqlite_marker(conn)?;
+    Ok(true)
 }
 
 #[cfg(test)]

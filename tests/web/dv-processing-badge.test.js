@@ -161,19 +161,21 @@ test('an empty active list or an absent field renders nothing extra',()=>{
 test('the Enhancement info row lists each details[].text on its own neutral line',()=>{
   const context=enhancementSetup(nativeEnhancement);
   const statsSource=fs.readFileSync(path.join(root,'player/stats.js'),'utf8');
-  vm.runInContext(statsSource.slice(statsSource.indexOf('const PLAYBACK_INFO_FIELDS='),
-    statsSource.indexOf('function playbackInfoOverview(')),context);
+  context.esc=value=>String(value??'');
+  vm.runInContext(statsSource.slice(0,statsSource.indexOf('\n}\n',statsSource.indexOf('\nfunction playbackInfoWire('))+3),context);
   const row=context.playerEnhancementRow(context.PLAYER);
-  const telemetry={enhancement:row.value,enhancement_note:row.note};
-  const rendered=context.playbackInfoRows('details',telemetry).find(r=>r.id==='enhancement');
-  assert.ok(rendered,'the shared contract row reaches the web ledger');
+  const model=context.playbackInfoModel({kind:'T',methodKind:'T',state:'playing',source:{},sent:null,
+    values:{enhancement:row.value},notes:{enhancement:row.note}});
+  const group=model.pages.find(page=>page.id==='picture').groups.find(g=>g.title==='Dolby Vision');
+  const rendered=group&&group.rows.find(r=>r.id==='enhancement');
+  assert.ok(rendered,'the shared contract row reaches the web panel');
   assert.equal(rendered.label,'Enhancement');
   assert.equal(rendered.value,'DYN');
   assert.deepEqual(rendered.note.split('\n'),nativeEnhancement.details.map(d=>d.text));
-  assert.equal(rendered.tone,'','neutral, never warn/bad');
+  assert.equal(rendered.role,'','neutral, never warn/bad');
   assert.match(statsSource,/enhancement_note:enhancement\?enhancement\.note:null/,'telemetry carries the lines');
   const css=fs.readFileSync(path.join(root,'app.css'),'utf8');
-  assert.match(css,/\.pi-row small\[data-stats-note="enhancement"\]\{white-space:pre-line\}/);
+  assert.match(css,/\.pi-v small\{[^}]*white-space:pre-line\}/);
   assert.match(css,/\.vbadge\.enh,\.vbadge\.tonemap\{[^}]*var\(--enhance\)/);
 });
 test('every session attach replaces the enhancement; prepared swaps adopt the successor own, never the predecessor one',()=>{
@@ -395,6 +397,7 @@ test('closed playback info still samples attached session facts and repaints the
     playbackFileContextForPlayer:()=>({source_ref:{kind:'local'}}),
     api:async()=>{requests++;return {id:'active',tone_map_peak_nits:1000,tone_map_peak_source:'mdcv'};},
     performance:{now:()=>1},updateStats:()=>{},renderPlayerInfo:()=>{repaints++;},
+    PI_PLAYER:{open:false},playbackInfoStripOn:()=>false,
   });
   const stats=fs.readFileSync(path.join(root,'player/stats.js'),'utf8');
   vm.runInContext(stats.slice(stats.indexOf('function statsStreamFormat('),stats.indexOf('function statsToneMapPeak(')),context);

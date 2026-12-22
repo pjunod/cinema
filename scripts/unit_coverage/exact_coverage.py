@@ -226,6 +226,8 @@ def export(args):
         # their large instrumented executables or counting shared lines twice.
         lcov_command = [item for item in command if item != '--summary-only']
         lcov_command[2] = '-format=lcov'
+        # Line records only: per-instantiation function records add no line identity.
+        lcov_command.insert(3, '-skip-functions')
         with (output / 'coverage.lcov').open('x') as handle, (output / 'lcov.log').open('x') as log:
             subprocess.run(lcov_command, stdout=handle, stderr=log, check=True)
     result = json.loads(report.read_text())

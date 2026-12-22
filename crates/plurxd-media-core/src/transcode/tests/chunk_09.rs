@@ -1101,33 +1101,15 @@ fn every_qualification_refusal_says_what_to_do_about_it() {
     }
 }
 
-/// The generation id off the queue is stable across the resume passes of
-/// one production.
-///
-/// It is the digest checkpoint's key. A value that changed per pass would
-/// throw away the checkpoint every time and rehash the whole film, which
-/// on a long title is the difference between finishing and never
-/// finishing.
-/// The anime rule's two halves, on the shape that broke each of them.
-///
-/// `select_tracks_with_prefs` is the one place the server chooses a burn
-/// nobody asked for, and it had no HDR guard at all: a dual-audio HDR
-/// release with a default English PGS track was tone-mapped to draw a
-/// subtitle the viewer never selected and could not turn off.
-///
-/// The fix must not take REQ-SUB-2 with it. A standard fansub or BD remux
-/// carries exactly one ASS track, and `deliverable_as_default` — correctly
-/// — says a viewer cannot see an ASS track *without* a burn. Handing that
-/// predicate to this pick would make the anime rule select Japanese audio
-/// and no subtitles at all, silently, on every such file.
 #[test]
-fn the_implicit_anime_burn_survives_ass_and_stops_at_an_hdr_delivery() {
-    fn anime(codec: &str, hdr: Option<&str>) -> plurx_core::domain::MediaFile {
+fn a_japanese_dub_does_not_change_session_audio_or_burn_subtitles() {
+    fn movie(codec: &str) -> plurx_core::domain::MediaFile {
         plurx_core::domain::MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 4_242,
             item_id: 1,
-            path: "/media/Ash.Season.S01E01.mkv".into(),
+            path: "/media/Multilingual Remux.mkv".into(),
             size: 1,
             mtime: 1,
             duration_ms: Some(1_440_000),
@@ -1138,13 +1120,14 @@ fn the_implicit_anime_burn_survives_ass_and_stops_at_an_hdr_delivery() {
             video_profile: None,
             width: Some(1920),
             height: Some(1080),
-            bit_depth: Some(if hdr.is_some() { 10 } else { 8 }),
-            hdr: hdr.map(str::to_owned),
-            hdr_format: hdr.map(str::to_owned),
+            bit_depth: Some(10),
+            hdr: Some("dolby_vision".into()),
+            hdr_format: Some("Dolby Vision".into()),
             max_cll: None,
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: Some(8_000_000),
             audio_streams: vec![
                 plurx_core::domain::AudioStream {
@@ -1178,51 +1161,46 @@ fn the_implicit_anime_burn_survives_ass_and_stops_at_an_hdr_delivery() {
     }
     let prefs = plurx_core::tracks::LangPrefs::default();
 
-    // The regression the predicate would have caused: one ASS track, SDR.
-    let ass = anime("ass", None);
-    let picked = TranscodeManager::select_tracks_with_prefs(&ass, None, None, &prefs, false);
-    assert_eq!(picked.audio_index, Some(1), "Japanese audio, not the dub");
-    assert_eq!(
-        picked
-            .subtitle_burn
-            .as_ref()
-            .map(|burn| burn.subtitle_index),
-        Some(0),
-        "REQ-SUB-2: the one ASS track is what the viewer is here for"
-    );
+    let file = movie("ass");
+    let select = |audio, subtitle, prefs: &plurx_core::tracks::LangPrefs, hdr| {
+        TranscodeManager::select_tracks_with_prefs(&file, audio, subtitle, prefs, hdr)
+    };
+    let automatic = select(None, None, &prefs, false);
+    assert_eq!(automatic.audio_index, Some(0));
+    assert!(automatic.subtitle_burn.is_none());
 
-    // The defect: the same rule on an HDR delivery, where the burn costs
-    // the grade and nobody asked for it. No subtitle, never a downgrade.
-    let hdr = anime("hdmv_pgs_subtitle", Some("dolby_vision"));
-    let refused = TranscodeManager::select_tracks_with_prefs(&hdr, None, None, &prefs, true);
-    assert_eq!(refused.audio_index, Some(1));
-    assert!(
-        refused.subtitle_burn.is_none(),
-        "an implicit burn may not spend the delivered grade"
-    );
-    // The same file on an SDR base keeps the old behaviour exactly.
-    let allowed = TranscodeManager::select_tracks_with_prefs(&hdr, None, None, &prefs, false);
+    let japanese = plurx_core::tracks::LangPrefs {
+        audio_lang: "jpn".into(),
+        ..prefs.clone()
+    };
+    let audio_and_subtitles = select(None, None, &japanese, false);
+    assert_eq!(audio_and_subtitles.audio_index, Some(1));
     assert_eq!(
-        allowed
-            .subtitle_burn
-            .as_ref()
-            .map(|burn| burn.subtitle_index),
+        audio_and_subtitles.subtitle_burn.map(|burn| burn.subtitle_index),
         Some(0)
     );
+    assert!(select(None, None, &japanese, true).subtitle_burn.is_none());
+    assert!(select(Some(1), None, &japanese, false).subtitle_burn.is_none());
 
-    // And an explicit choice is untouched by the guard — that one the
-    // viewer did ask for, and session creation is what judges it.
-    let explicit = TranscodeManager::select_tracks_with_prefs(&hdr, None, Some(0), &prefs, true);
-    assert_eq!(
-        explicit
-            .subtitle_burn
-            .as_ref()
-            .map(|burn| burn.subtitle_index),
-        Some(0),
-        "an override is the viewer's own decision, not the server's guess"
-    );
+    assert!(select(None, Some(-1), &japanese, false).subtitle_burn.is_none());
+    let subtitles_off = plurx_core::tracks::LangPrefs {
+        sub_mode: plurx_core::tracks::SubMode::Off,
+        ..japanese
+    };
+    assert!(select(None, None, &subtitles_off, false).subtitle_burn.is_none());
+
+    let explicit = select(Some(1), Some(0), &prefs, true);
+    assert_eq!(explicit.audio_index, Some(1));
+    assert_eq!(explicit.subtitle_burn.map(|burn| burn.subtitle_index), Some(0));
 }
 
+/// The generation id off the queue is stable across the resume passes of
+/// one production.
+///
+/// It is the digest checkpoint's key. A value that changed per pass would
+/// throw away the checkpoint every time and rehash the whole film, which
+/// on a long title is the difference between finishing and never
+/// finishing.
 #[test]
 fn the_generation_identity_is_the_final_directory_and_survives_a_fence() {
     // The three shapes `produce_normalized` builds, spelled the way it
@@ -2169,6 +2147,7 @@ fn audio_intent_fingerprint_keys_the_claim_not_a_refreshed_server_answer() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            limits: None,
             evidence: None,
             codec: "aac".into(),
             max_channels: 6,
@@ -2267,6 +2246,7 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            limits: None,
             evidence: None,
             codec: "aac".into(),
             max_channels: 6,
@@ -2492,6 +2472,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            limits: None,
             evidence: None,
             codec: "aac".into(),
             max_channels: 6,
@@ -2647,6 +2628,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
         sinks: vec![
             claim.sinks[0].clone(),
             AudioSink {
+                limits: None,
                 evidence: None,
                 codec: "eac3".into(),
                 max_channels: 6,

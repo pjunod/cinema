@@ -101,7 +101,7 @@ impl Encoder {
 /// quarters or more of the best throughput, 23 to 27 ms per text against
 /// 18 to 22 ms at eight threads; `embed_thread_scaling` measures it
 /// and plan §3.7(d) records the runs.
-const EMBED_THREADS: usize = 2;
+pub(crate) const EMBED_THREADS: usize = 2;
 static EMBED_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 fn on_embed_pool<R: Send>(work: impl FnOnce() -> R + Send) -> Result<R> {
     let pool = EMBED_POOL.get_or_init(|| {

@@ -39,7 +39,7 @@ async fn admitted() -> (
     .with_serving_authority(serving.authority());
     let admission = Arc::new(
         manager
-            .admit_fragment()
+            .admit_fragment(1)
             .await
             .expect("same original admission"),
     );
@@ -168,7 +168,7 @@ async fn actual_open_timeout_retains_original_work_and_unknown_after_worker_exit
     assert!(pool.software_used > 0 && heavy);
     assert_eq!(assert_same_unknown(&serving).await.admissions_in_flight, 1);
     assert!(
-        manager.admit_fragment().await.is_none(),
+        manager.admit_fragment(1).await.is_none(),
         "no replacement permit"
     );
 
@@ -197,7 +197,7 @@ async fn actual_open_timeout_retains_original_work_and_unknown_after_worker_exit
     assert_eq!(pool.software_used, 0);
     assert!(!heavy);
     assert_eq!(assert_same_unknown(&serving).await.admissions_in_flight, 0);
-    let unrelated = manager.admit_fragment().await;
+    let unrelated = manager.admit_fragment(1).await;
     assert!(
         unrelated.is_some(),
         "disposed original work leaves unrelated admission capacity available"

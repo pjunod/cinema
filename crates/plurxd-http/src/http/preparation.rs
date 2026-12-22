@@ -526,6 +526,7 @@ mod tests {
     }
     fn media_file(path: std::path::PathBuf) -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 77,
             item_id: 1,
@@ -547,6 +548,7 @@ mod tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: Some(8_000_000),
             audio_streams: vec![],
             subtitle_streams: vec![],
