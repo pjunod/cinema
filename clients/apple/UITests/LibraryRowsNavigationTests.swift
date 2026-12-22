@@ -211,6 +211,7 @@ final class LibraryRowsNavigationTests: XCTestCase {
         let previous = address.value as? String ?? ""
         address.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count) + origin)
         let connect = app.buttons["Connect"]
+        XCTAssertTrue(connect.exists && connect.isEnabled, app.debugDescription)
         // Servers found on the tester's own network can push it under the keyboard.
         if connect.isHittable { connect.tap() } else { address.typeText("\n") }
         XCTAssertTrue(app.textFields["Username"].waitForExistence(timeout: 10), app.debugDescription)
