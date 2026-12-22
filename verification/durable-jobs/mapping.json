@@ -1803,7 +1803,7 @@
         "table": "Family dispatch: enqueue uses the lifecycle envelope",
         "scope": "item",
         "item": "const ENQUEUE_SQL",
-        "item_sha256": "46685f927641d6932c704e13bd5b9ea261b5c870dad9bd12b35dee9ba07837f6"
+        "item_sha256": "3c8a0478788f4f431334963e9f92eba397f0eafa42325b51cdda2fac913a5edc"
       },
       {
         "anchor": "CREATE TRIGGER job_dispatch_background_job_enqueue_command\n",
