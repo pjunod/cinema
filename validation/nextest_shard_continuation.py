@@ -252,7 +252,8 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
 # bound changes.
 # main-fast-lane.yml re-reviewed for the macOS type-check: rust_compile gains one step,
-# `scripts/check-macos-cross`, after the Clippy gate. No unit select, build, shard, verdict or
+# `scripts/check-macos-cross`, after the Clippy gate, and its image is re-pinned to the build
+# that adds that target's rust-std. No unit select, build, shard, verdict or
 # report command, filter, image or bound changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  # main-fast-lane.yml and rust-units.yml re-reviewed for the light class: their container
@@ -260,7 +261,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # promotion gate; rust-units select, verdict and gate) run on ci-fleet-plurx-light-v1, whose
  # VM has no swap, so --memory-swap goes and --memory/--cpus shrink. Every compile and test
  # command, filter, image, needs edge and shard step is unchanged.
- '.github/workflows/main-fast-lane.yml': '014dc99bceceef2aada9178e1cbe95d8a95e94daee970e09e77c83db68a107ac',
+ '.github/workflows/main-fast-lane.yml': 'cff8714dff15c204e5de8763c6acaa5e55666d06572628c68f2fd3c8dddccf54',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
