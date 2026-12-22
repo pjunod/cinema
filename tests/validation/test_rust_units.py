@@ -64,6 +64,7 @@ def main_promotion_gate(**outputs):
                   PREFLIGHT_RESULT="success",
                   WORKER_CONTROL_RESULT="success", WORKER_CONTROL_REQUIRED="true",
                   RUST_UNITS_REQUIRED="true", RUST_UNITS_RESULT="success",
+                  RUST_REQUIRED="false", RUST_REUSE_RESULT="skipped", RUST_REUSED="",
                   RUST_RESULT="skipped", WEB_RESULT="skipped", APPLE_RESULT="skipped", ANDROID_RESULT="skipped")
     values.update(outputs)
     environment = os.environ.copy()
