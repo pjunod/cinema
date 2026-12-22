@@ -395,7 +395,16 @@ impl LiveDeliveryPlan {
     /// unscaled encode keeps whatever frame the tuner delivers, which the plan
     /// only probed, and no filter fixes the frame rate, so neither is a value
     /// the plan decides.
-    pub fn sent_stream(&self, session_id: &str) -> plurx_core::playback::sent_stream::SentStream {
+    ///
+    /// `encoder` is the one running this session, when known. The profile is
+    /// reported only when the command pins it: constrained baseline for a
+    /// decoder that needs it, otherwise High on the software encoder. A
+    /// hardware encoder is left to its default, which nothing here states.
+    pub fn sent_stream(
+        &self,
+        session_id: &str,
+        encoder: Option<plurx_core::transcode::Encoder>,
+    ) -> plurx_core::playback::sent_stream::SentStream {
         use plurx_core::playback::sent_stream::{
             Packaging, Reading, SentAudio, SentContainer, SentSessionKind, SentStream, SentVideo,
             TrackAction,
@@ -417,6 +426,15 @@ impl LiveDeliveryPlan {
                     codec: Some(self.output.video_codec.as_str())
                         .filter(|codec| !codec.is_empty())
                         .map(|codec| Reading::planned(codec.to_owned())),
+                    // The words a VOD encode's output contract uses.
+                    profile: if self.constrained_baseline {
+                        Some("constrainedbaseline")
+                    } else if encoder == Some(plurx_core::transcode::Encoder::Software) {
+                        Some("high")
+                    } else {
+                        None
+                    }
+                    .map(|profile| Reading::planned(profile.to_owned())),
                     width: (scaled && self.output.width > 0)
                         .then(|| Reading::planned(u32::from(self.output.width))),
                     height: scaled.then(|| Reading::planned(u32::from(self.output.height))),
@@ -1270,8 +1288,8 @@ mod tests {
         use plurx_core::playback::sent_stream::{
             Reading, SentContainer, SentSessionKind, TrackAction,
         };
-        let encoded =
-            planned_output(LiveTrackAction::Encode, LiveTrackAction::Encode).sent_stream("cap-1");
+        let encoded = planned_output(LiveTrackAction::Encode, LiveTrackAction::Encode)
+            .sent_stream("cap-1", None);
         assert!(encoded.describes(SentSessionKind::LiveTv, "cap-1"));
         assert_eq!(
             encoded.container,
@@ -1297,12 +1315,12 @@ mod tests {
         let mut unscaled = planned_output(LiveTrackAction::Encode, LiveTrackAction::Encode);
         unscaled.output.width = 3840;
         unscaled.output.height = 2160;
-        let video = unscaled.sent_stream("cap-1").video.expect("video");
+        let video = unscaled.sent_stream("cap-1", None).video.expect("video");
         assert_eq!((video.width, video.height), (None, None));
         assert_eq!(video.codec, Some(Reading::planned("h264".to_owned())));
 
         let copied =
-            planned_output(LiveTrackAction::Copy, LiveTrackAction::Copy).sent_stream("cap-1");
+            planned_output(LiveTrackAction::Copy, LiveTrackAction::Copy).sent_stream("cap-1", None);
         let json = serde_json::to_value(&copied).expect("serialize");
         assert_eq!(
             json["video"],
@@ -1315,6 +1333,32 @@ mod tests {
                 "source_index": {"value": 1, "basis": "planned"},
             })
         );
+    }
+
+    #[test]
+    fn live_sent_stream_reports_the_profile_only_when_the_command_pins_it() {
+        use plurx_core::{playback::sent_stream::Reading, transcode::Encoder};
+        let profile = |plan: &LiveDeliveryPlan, encoder| {
+            plan.sent_stream("cap-1", encoder)
+                .video
+                .expect("video")
+                .profile
+        };
+        let mut plan = planned_output(LiveTrackAction::Encode, LiveTrackAction::Encode);
+        // A hardware encoder's default, or an encoder not yet chosen, is unknown.
+        assert_eq!(profile(&plan, None), None);
+        assert_eq!(profile(&plan, Some(Encoder::Nvenc)), None);
+        assert_eq!(
+            profile(&plan, Some(Encoder::Software)),
+            Some(Reading::planned("high".to_owned()))
+        );
+        plan.constrained_baseline = true;
+        assert_eq!(
+            profile(&plan, Some(Encoder::Software)),
+            Some(Reading::planned("constrainedbaseline".to_owned()))
+        );
+        let copied = planned_output(LiveTrackAction::Copy, LiveTrackAction::Copy);
+        assert_eq!(profile(&copied, None), None);
     }
 
     #[test]

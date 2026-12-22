@@ -2034,9 +2034,10 @@ impl LiveTvSession {
             owner_node_id: owner_node_id.to_owned(),
             encoder: state.encoder.clone(),
             output_height: self.output().height,
-            sent_stream: self
-                .delivery()
-                .map(|plan| plan.sent_stream(&self.capability)),
+            sent_stream: self.delivery().map(|plan| {
+                let software = state.encoder == Encoder::Software.label();
+                plan.sent_stream(&self.capability, software.then_some(Encoder::Software))
+            }),
             delivery: self.delivery(),
             split_master: state
                 .publication

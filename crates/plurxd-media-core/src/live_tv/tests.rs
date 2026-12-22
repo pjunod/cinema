@@ -5332,6 +5332,58 @@ async fn live_hevc_copy_preserves_leading_picture_timestamps() {
     }
 }
 
+/// The status names the profile the running FFmpeg command pins: the last
+/// `-profile:v` wins, and no `-profile:v` means no reported value.
+#[tokio::test]
+async fn live_status_reports_the_video_profile_its_command_pins() {
+    let system = SystemInfo {
+        ffmpeg: "/fixture/ffmpeg".to_owned(),
+        ..SystemInfo::default()
+    };
+    for (encoder, constrained_baseline, pinned, reported) in [
+        (Encoder::Software, false, Some("high"), Some("high")),
+        (
+            Encoder::Software,
+            true,
+            Some("baseline"),
+            Some("constrainedbaseline"),
+        ),
+        (Encoder::Nvenc, false, None, None),
+    ] {
+        let mut delivery = test_encode_delivery(720);
+        delivery.constrained_baseline = constrained_baseline;
+        let plan = LiveTvTranscodePlan::new(&system, delivery.clone(), Some(encoder), None)
+            .expect("prepare live-TV plan");
+        let command = live_ffmpeg_command(&system, &plan, Path::new("/fixture/live"))
+            .expect("build live-TV command");
+        let arguments = command
+            .as_std()
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let last = arguments
+            .windows(2)
+            .rev()
+            .find(|pair| pair[0] == "-profile:v")
+            .map(|pair| pair[1].as_str());
+        assert_eq!(last, pinned, "{encoder:?}");
+
+        let session = test_session(PathBuf::from("/fixture/live"), 1);
+        session.state.lock().expect("state").encoder = encoder.label().to_owned();
+        session.set_delivery(delivery);
+        let video = session
+            .status("node-a")
+            .sent_stream
+            .and_then(|sent| sent.video)
+            .expect("sent video");
+        assert_eq!(
+            video.profile.map(|profile| profile.value).as_deref(),
+            reported,
+            "{encoder:?}"
+        );
+    }
+}
+
 /// Live TV has no pre-body codec facts, so its plan freezes the explicit
 /// software-auto input contract instead of reusing a movie cache plan.
 #[test]
