@@ -64,6 +64,7 @@ pub mod source_fence;
 pub mod source_generation;
 pub mod source_input;
 pub mod source_probe;
+pub mod still_picture;
 pub mod storeprobe;
 pub mod subtitle_models;
 pub mod subtitle_ranges;
