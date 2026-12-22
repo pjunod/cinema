@@ -2425,6 +2425,41 @@ async fn watch_once_cold(manager: &Arc<LiveTvManager>) -> LiveTvProvisional {
     provisional
 }
 
+#[test]
+fn live_tv_start_errors_count_only_the_workers_own_failures() {
+    use crate::cluster_features::Reason;
+    use LiveTvError as E;
+    let m = String::new;
+    for error in [
+        E::ChannelNotFound(m()),
+        E::DrmUnsupported(m()),
+        E::CodecUnsupported(m()),
+        E::Disabled(m()),
+        E::Conflict(m()),
+        E::CapabilityExpired(m()),
+        E::InvalidConfig(m()),
+        E::OwnerUnavailable(m()),
+    ] {
+        assert_eq!(error.worker_outcome(), None, "{error:?} is the caller's");
+    }
+    for error in [
+        E::Capacity(m()),
+        E::EncoderCapacity(m()),
+        E::TunerUnavailable(m()),
+    ] {
+        assert_eq!(error.worker_outcome(), Some(Reason::Refused), "{error:?}");
+    }
+    for error in [
+        E::DeviceUnavailable(m()),
+        E::InvalidResponse(m()),
+        E::StartupTimeout(m()),
+        E::SourceFormatChanged(m()),
+        E::StreamFailed(m()),
+    ] {
+        assert_eq!(error.worker_outcome(), Some(Reason::Failed), "{error:?}");
+    }
+}
+
 /// The cluster Features page counts a start once, on the worker that took
 /// it: not the device reads it made on the way, not a replay of it, and not
 /// a start that was never this worker's (misaddressed, malformed).

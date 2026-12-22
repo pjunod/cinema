@@ -546,11 +546,12 @@ fn sampled_core_counters_record_only_what_happened_since_the_last_sample() {
 #[test]
 fn an_idle_live_tv_worker_is_idle_and_held_streams_are_its_work() {
     let worker = |enabled: bool, held: u64| {
-        move |feature: Feature| FeatureFacts {
-            setting: FeatureSetting::toggle(enabled),
-            applicable: true,
-            active: (feature == Feature::LivetvWorkers).then_some(held),
-        }
+        let inputs = LocalFeatureInputs {
+            live_tv: enabled,
+            live_tv_streams: held,
+            ..LocalFeatureInputs::default()
+        };
+        move |feature: Feature| feature_facts(&inputs, feature)
     };
     // Enabled, nothing tuned, nothing failed: idle and ready on every node,
     // whatever the tuner cache last saw. This is the regression: every node
@@ -589,38 +590,4 @@ fn an_idle_live_tv_worker_is_idle_and_held_streams_are_its_work() {
     let off = local_features_from(&recorder, T0, "node-a".into(), None, worker(false, 3));
     let cell = cell_of(&off, Feature::LivetvWorkers);
     assert_eq!((cell.state.as_str(), cell.active), ("off", None));
-}
-
-#[test]
-fn live_tv_start_errors_count_only_the_workers_own_failures() {
-    use crate::live_tv::LiveTvError as E;
-    let m = String::new;
-    for error in [
-        E::ChannelNotFound(m()),
-        E::DrmUnsupported(m()),
-        E::CodecUnsupported(m()),
-        E::Disabled(m()),
-        E::Conflict(m()),
-        E::CapabilityExpired(m()),
-        E::InvalidConfig(m()),
-        E::OwnerUnavailable(m()),
-    ] {
-        assert_eq!(error.worker_outcome(), None, "{error:?} is the caller's");
-    }
-    for error in [
-        E::Capacity(m()),
-        E::EncoderCapacity(m()),
-        E::TunerUnavailable(m()),
-    ] {
-        assert_eq!(error.worker_outcome(), Some(Reason::Refused), "{error:?}");
-    }
-    for error in [
-        E::DeviceUnavailable(m()),
-        E::InvalidResponse(m()),
-        E::StartupTimeout(m()),
-        E::SourceFormatChanged(m()),
-        E::StreamFailed(m()),
-    ] {
-        assert_eq!(error.worker_outcome(), Some(Reason::Failed), "{error:?}");
-    }
 }
