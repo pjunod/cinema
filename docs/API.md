@@ -2989,7 +2989,9 @@ the player's stage timeline (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md).
 `stage` is `first_frame` (waiting for the first frame), `qualifying` (waiting
 for the title's quality measurement), `preparing` (the processed trial) or
 `declined`; staged is the `prepare` action and active is
-`effective_processing`, so neither repeats here. `blocking` is
+`effective_processing`, so neither repeats here. A staged successor the server
+takes back before the switch (its capacity was needed, or it expired) is
+reported as `declined` with its reason. `blocking` is
 `{type: "job", kind, file_id, job_id?}` (the title scan, named for View job),
 `{type: "slot_trial"}` or `{type: "awaiting_first_frame"}`. It rides its own
 private header, so an older ingress drops it and the response is what it was.

@@ -122,6 +122,7 @@ clap = { version = "4", features = ["derive", "env"] }
 # POSIX signals: SIGSTOP/SIGCONT to hold a transcode that has run ahead of the
 # playhead (plurxd only, and only on the platforms plurxd runs on).
 libc = "0.2"
+socket2 = "0.6"
 uuid = { version = "1", features = ["v4"] }
 qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
 # Dev
