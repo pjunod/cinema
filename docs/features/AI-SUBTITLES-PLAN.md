@@ -162,7 +162,10 @@ The automatic re-verify after boot works: `refresh_local` → `requalify_accepte
 ### 3.4 Quality
 
 - Speech detection (whisper.cpp's Silero VAD) runs before decoding, so
-  silence and music produce no cues.
+  silence and music produce no cues. Detection alone lets some music and
+  noise through, and the recognizer then names the sound (`*music*`,
+  `(laughing)`). A cue that holds only such labels is left out; speech beside
+  a label and sung words are kept.
 - More threads: the worker takes its CPU budget from software admission
   instead of the hard-coded 2.
 - GPU: a Vulkan variant of the engine for the nodes' Intel and AMD iGPUs,
@@ -276,6 +279,9 @@ deploys the effort's landing.
   survives a restart.
 - After a plurxd restart, every node that was ready is still ready, with no
   admin action.
+- A translation in progress continues after an upgrade. It waits for the new
+  build's model self-test; the model digest and adapter contract, not the
+  server executable, decide whether its finished cues still apply.
 - Silence and music produce no cues on the qualification fixtures.
 - A 5.1 film starts live translation without `source_clock_unsupported`.
 

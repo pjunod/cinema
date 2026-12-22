@@ -788,8 +788,10 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
         "active_job"
     ),
     r#">=2 THEN 'user_quota'
-    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND active_job IS NULL
-      AND (SELECT COUNT(*) FROM background_jobs WHERE kind IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind') = 'subtitle_text_model_operation' AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind='subtitle_text_model_operation' AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
     WHEN json_extract(body,'$.payload.kind')='subtitle_transcribe_managed' AND NOT ("#,
     subtitle_managed_admission!(),
     r#") THEN 'producer_fenced'

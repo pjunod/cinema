@@ -1024,8 +1024,38 @@ fn signal_core_cues(owned: OwnedCues, vad_empty: bool) -> Result<Vec<Translation
     Ok(owned.cues)
 }
 
-/// Intersect time domains only. Complete cue text is retained literally; this
-/// never promises word alignment or silently deduplicates repeated speech.
+/// Whether a cue holds no speech, only the recognizer's name for a sound:
+/// `*music*`, `[Music]`, `(laughing)`, or bare note signs. Speech detection
+/// lets some music and noise through, and the recognizer labels it, often for
+/// a whole core. Sung words between note signs are speech.
+#[cfg(unix)]
+fn sound_label(text: &str) -> bool {
+    let mut rest = text;
+    loop {
+        rest = rest
+            .trim_start_matches(|c: char| c.is_whitespace() || "♪♫♬♩🎵🎶-–—.,;:!?…\"'".contains(c));
+        let Some(open) = rest.chars().next() else {
+            return true;
+        };
+        let close = match open {
+            '[' => ']',
+            '(' => ')',
+            '*' => '*',
+            '（' => '）',
+            '【' => '】',
+            _ => return false,
+        };
+        let inside = &rest[open.len_utf8()..];
+        let Some(end) = inside.find(close) else {
+            return false;
+        };
+        rest = &inside[end + close.len_utf8()..];
+    }
+}
+
+/// Intersect time domains only. Complete cue text is retained literally, and a
+/// cue that only names a sound is left out; this never promises word alignment
+/// or silently deduplicates repeated speech.
 #[cfg(unix)]
 fn owned_cues(
     vtt: &str,
@@ -1097,6 +1127,10 @@ fn owned_cues(
         // A cue past the decoded audio is not speech any core can own.
         if absolute(from)? < decoded_end {
             recognized += 1;
+        }
+        // Counted above, because the recognizer did answer; shown to nobody.
+        if sound_label(&text) {
+            continue;
         }
         let start = absolute(from)?.max(begin);
         let stop = absolute(to)?.min(end).min(decoded_end);
@@ -2705,6 +2739,34 @@ mod tests {
             "00:00:01.000 --> 00:00:03.000",
         );
         assert!(owned_cues(&decreasing, &asset, 0, 0, 4 * RATE, 0, 4_000).is_err());
+    }
+
+    #[test]
+    fn a_core_of_sound_labels_is_empty_rather_than_captioned_or_failed() {
+        let asset = "a".repeat(64);
+        let labels = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n *music*\n\n00:00:02.000 --> 00:00:03.000\n[Music] (audience laughing)\n\n00:00:03.000 --> 00:00:04.000\n♪♪\n\n";
+        let owned = owned_cues(labels, &asset, 0, 0, 4 * RATE, 0, 4_000).expect("labels");
+        assert_eq!((owned.recognized, owned.cues.len()), (3, 0));
+        assert!(signal_core_cues(owned, false)
+            .expect("the recognizer answered; nothing was said")
+            .is_empty());
+
+        let mixed = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n*Song*\n\n00:00:01.000 --> 00:00:02.000\n(laughs) No!\n\n00:00:02.000 --> 00:00:04.000\n♪ The sky is blue ♪\n\n";
+        let cues = owned_cues(mixed, &asset, 0, 0, 4 * RATE, 0, 4_000)
+            .expect("mixed")
+            .cues;
+        assert_eq!(
+            cues.iter().map(|cue| cue.text.as_str()).collect::<Vec<_>>(),
+            ["(laughs) No!", "♪ The sky is blue ♪"]
+        );
+        // The store recomputes each ID from its place among the kept cues.
+        for (index, cue) in cues.iter().enumerate() {
+            assert_eq!(
+                cue.cue_id,
+                cue_id(&asset, 0, index, cue.start_ms, cue.end_ms, &cue.text).expect("id")
+            );
+        }
+        assert!(!sound_label("*unclosed"));
     }
 
     #[test]
