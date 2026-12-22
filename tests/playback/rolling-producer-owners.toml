@@ -5376,7 +5376,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/tests/chunk_06.rs" = 12
 # Split negotiation bounds the existing quorum capability observation
 # inside the public start deadline.
-"crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 13
+"crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 15
 "crates/plurxd-http/src/http/hls/tests/route_view.rs" = 1
 "crates/plurxd-http/src/http/images.rs" = 13
 "crates/plurxd-http/src/http/images/tests.rs" = 5
@@ -7286,6 +7286,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # +3 #1595 (d722b0c36): test-only, in http/hls/tests/processed_upgrade_runs.rs;
 # two 2 s test timeouts (registration seam, staging join) and the 260 ms
 # control-cadence sleep.
+# +2 #2838 (staged-upgrade withdrawal reporting): test-only, in
+# http/hls/tests/processed_upgrade_runs.rs; one helper polls the status every
+# 5 ms inside a 5 s timeout on the test's own task. Expiry fails the test. No
+# new task, producer or process.
 # Sharing outage policy (A6 M1): +4. SessionGrace::resolve_from bounds one
 # recovery wait with timeout_at and UnknownSpan paces its re-reads with
 # sleep, both on the owner's own task (no new task or timer owner); two
