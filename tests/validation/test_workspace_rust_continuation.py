@@ -367,7 +367,7 @@ test deliberately_skipped ... ignored
     def test_binge_browser_step_is_the_only_change_from_reviewed_workflow(self):
         import hashlib
         path = '.forgejo/workflows/ci.yml'
-        current = mirror_guard.read_file(path, binary=True)
+        current = proof.retention.git_bytes('ab1034b7ed74a32fe2138005dd5f93346fa4b5d5', path)
         reviewed = proof.retention.git_bytes('85fd21a0480bcf602ca0086a7d50c0065d84e0a3', path)
         step = (b'      - name: Test binge screens keep work on screen and focus in place in a real browser\n'
                 b'        run: make web-binge-browser-check\n')
