@@ -21,10 +21,12 @@ class WebUnitReceiptTests(unittest.TestCase):
         trees = [{path: ('100644', 'blob', 'a')}, {path: ('100644', 'blob', 'b')}]
         pair = (hashlib.sha256(old).hexdigest(), hashlib.sha256(new).hexdigest())
         with patch.object(web, 'TRANSITIONS', {path: pair}), \
-                patch.object(web, 'MAKEFILE_SHA256', hashlib.sha256(b'make').hexdigest()):
+                patch.object(web.recipe_pins, 'require_reviewed_makefile') as reviewed:
             with patch.object(web, 'source_inputs', side_effect=trees), \
                     patch.object(web.subprocess, 'check_output', side_effect=[old, new, b'make', b'make']):
                 self.assertEqual(web.unchanged_inputs('old', 'new')['reviewed_transitions'], [path])
+            self.assertEqual([call.args[:2] for call in reviewed.call_args_list],
+                             [(b'make', web.recipe_pins.WEB_RULES)] * 2)
             for altered in [new + b' unrelated change']:
                 with patch.object(web, 'source_inputs', side_effect=trees), \
                         patch.object(web.subprocess, 'check_output', side_effect=[old, altered]), \
@@ -111,17 +113,18 @@ class WebUnitReceiptTests(unittest.TestCase):
         current = '44d9e4c0b78eb347070c1ce851af5ca6218c127f'
         # Check the known historical pair with its original reviewed pins.
         # Actual requested-lane heads must pass the current pins and cannot
-        # adopt this old workflow or Makefile inventory.
+        # adopt this old workflow. test_recipe_pins.py covers Makefile refusals.
         pins = patch.multiple(
             web,
             CURRENT_JOB_SHA256='fe2c06e2f7313d1bd2471420c201d051ccb1dba8ab9ffb3c3639c4ee539ee641',
-            MAKEFILE_SHA256='a7b767c0bc813c46c2fedd64fe465cc44748fb660f088c78a13e30d9a528440b',
         )
         self.addCleanup(pins.stop)
+        inventory = patch.object(web.recipe_pins, 'require_reviewed_makefile')
+        self.addCleanup(inventory.stop)
         with self.assertRaises(ReceiptError):
             web.producer(prior, web.git('rev-parse', 'HEAD'))
-        self.assertRaises(ReceiptError, web.unchanged_inputs, prior, prior)
         pins.start()
+        inventory.start()
         self.assertEqual(web.producer(prior, current), 'wrapped')
         self.assertEqual(web.unchanged_inputs(prior, prior)['reviewed_transitions'], [])
 

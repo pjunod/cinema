@@ -216,6 +216,15 @@ test deliberately_skipped ... ignored
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(current, proof.HISTORICAL_JOBS)
 
+    def assert_independent_change(self, current, changed):
+        """No receipt relies on that job: same recipe now, and never by the closed table."""
+        self.assertNotEqual(current, changed)
+        self.assertEqual(proof.selected_preflight_projection(changed),
+                         proof.selected_preflight_projection(current))
+        with patch.object(proof, 'pinned_workflow', return_value=False), \
+                self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(changed)
+
     def test_reviewed_docker_volume_ownership_workflow_preserves_the_pinned_recipe(self):
         previous = proof.retention.git_bytes(
             '7ee9ddfec4a2c882e3f843425bf5769662135f1e', '.github/workflows/ci.yml',
@@ -238,7 +247,9 @@ test deliberately_skipped ... ignored
         known = dict(proof.COVERAGE_WORKFLOW_BASES)
         known.pop(sha256(mirror_guard.historical_recipe(raw)).hexdigest(), None)
 
-        with patch.object(proof, 'COVERAGE_WORKFLOW_BASES', known):
+        # The closed table's own path, which commits before per-job pins still take.
+        with patch.object(proof, 'COVERAGE_WORKFLOW_BASES', known), \
+                patch.object(proof, 'pinned_workflow', return_value=False):
             self.assertEqual(
                 proof.continuation_preflight_recipe(raw),
                 proof.continuation_preflight_recipe(raw.replace(explicit, implicit, 1)),
@@ -273,10 +284,8 @@ test deliberately_skipped ... ignored
         web = proof.job_body(current, 'web_layout', 'vod_web')
         deadline = b'    timeout-minutes: 75\n'
         self.assertIn(deadline, web)
-        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
-            proof.selected_preflight_projection(
-                current.replace(web, web.replace(deadline, b'    timeout-minutes: 76\n'), 1),
-            )
+        self.assert_independent_change(
+            current, current.replace(web, web.replace(deadline, b'    timeout-minutes: 76\n'), 1))
 
     def test_official_daemon_fixture_preserves_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
@@ -301,8 +310,7 @@ test deliberately_skipped ... ignored
         wal = proof.job_body(current, 'cluster_wal', 'cluster_daemon')
         self.assertIn(b'    timeout-minutes: 90\n', wal)
         changed = wal.replace(b'    timeout-minutes: 90\n', b'    timeout-minutes: 91\n')
-        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
-            proof.selected_preflight_projection(current.replace(wal, changed, 1))
+        self.assert_independent_change(current, current.replace(wal, changed, 1))
 
     def test_official_daemon_shards_preserve_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
@@ -332,9 +340,8 @@ test deliberately_skipped ... ignored
             (daemon, b'timeout-minutes: 75', b'timeout-minutes: 76'),
         ):
             self.assertEqual(job.count(original), 1)
-            changed = current.replace(job, job.replace(original, altered, 1), 1)
-            with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
-                proof.selected_preflight_projection(changed)
+            self.assert_independent_change(
+                current, current.replace(job, job.replace(original, altered, 1), 1))
 
     def test_apk_retention_preserves_reviewed_preflight(self):
         path = '.forgejo/workflows/ci.yml'
@@ -399,9 +406,8 @@ test deliberately_skipped ... ignored
             (step, step + b'      - name: Unreviewed browser step\n        run: make web-unit-check\n'),
         ):
             self.assertEqual(web.count(original), 1)
-            changed = current.replace(web, web.replace(original, altered, 1), 1)
-            with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
-                proof.selected_preflight_projection(changed)
+            self.assert_independent_change(
+                current, current.replace(web, web.replace(original, altered, 1), 1))
 
     def test_promotion_partitions_preserve_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
@@ -419,7 +425,7 @@ test deliberately_skipped ... ignored
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
             proof.selected_preflight_projection(changed)
 
-    def test_coverage_toolchain_pin_drift_cannot_reuse_native_passes(self):
+    def test_coverage_toolchain_pin_is_outside_the_continued_recipe(self):
         raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         proof.selected_preflight_projection(raw)
         before, coverage = raw.split(b'\n  rust_coverage:\n', 1)
@@ -427,8 +433,8 @@ test deliberately_skipped ... ignored
         setup = coverage.split(b'      - id: cargo-cache', 1)[0]
         self.assertEqual(setup.count(action), 1)
         changed = coverage.replace(action, action + b'0', 1)
-        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
-            proof.selected_preflight_projection(before + b'\n  rust_coverage:\n' + changed)
+        # A coverage run never supplies native passes (authenticate_native_inputs).
+        self.assert_independent_change(raw, before + b'\n  rust_coverage:\n' + changed)
 
     def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
         raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
@@ -449,11 +455,14 @@ test deliberately_skipped ... ignored
         for old, new in (
             (b'TMPDIR="$scratch" make cluster-daemon-check\n', b'make cluster-daemon-check\n'),
             (b'export TMPDIR="$scratch"\n', b'export TMPDIR="$RUNNER_TEMP"\n'),
-            (b"matrix.partition == 'store'", b"matrix.partition == 'daemon'"),
         ):
             self.assertEqual(raw.count(old), 1)
-            with self.subTest(old=old), self.assertRaises(receipts.ReceiptError):
-                proof.selected_preflight_projection(raw.replace(old, new, 1))
+            with self.subTest(old=old):
+                self.assert_independent_change(raw, raw.replace(old, new, 1))
+        old = b"matrix.partition == 'store'"
+        self.assertEqual(raw.count(old), 1)
+        with self.assertRaises(receipts.ReceiptError):
+            proof.selected_preflight_projection(raw.replace(old, b"matrix.partition == 'daemon'", 1))
 
         for invalid_baseline in (None, b'changed coverage-off recipe'):
             with self.subTest(baseline=invalid_baseline), patch.object(
