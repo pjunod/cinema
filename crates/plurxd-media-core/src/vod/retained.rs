@@ -645,6 +645,26 @@ pub fn copy_output_cap(
         .and_then(|added| copy_preparation_footprint(source_size, added))
 }
 
+/// The reservation an encoded preparation of a `source_size`-byte source
+/// holds while it runs. An encode's size is not bounded by its plan: the rate
+/// is a target the encoders do not hold over a whole title (`-qmax` has
+/// overridden `-maxrate` to 151 Mb/s), and a codec change can need more bits
+/// than the source spent, so the bound is twice the source and its metadata.
+pub(crate) fn encoded_output_cap(source_size: i64) -> Option<u64> {
+    u64::try_from(source_size)
+        .ok()?
+        .checked_mul(2)?
+        .checked_add(64 * 1024 * 1024)
+}
+
+/// Whether the retained-output budget can hold an encoded preparation's
+/// reservation. The reservation is never cut down to the budget: one asking
+/// for all of it is admitted only while nothing else is retained, and while
+/// it runs no viewer's rolling output can be kept.
+pub fn encoded_fits_output_budget(source_size: i64, budget: u64) -> bool {
+    encoded_output_cap(source_size).is_some_and(|cap| cap <= budget)
+}
+
 /// What the output drain does with a queued copy row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueuedCopyCap {

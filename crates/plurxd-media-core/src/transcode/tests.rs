@@ -14,6 +14,9 @@ include!("tests/chunk_09.rs");
 #[path = "tests/attempt_settlement.rs"]
 mod attempt_settlement;
 
+#[path = "tests/output_preparation_turn.rs"]
+mod output_preparation_turn;
+
 #[path = "tests/rolling_sent_stream.rs"]
 mod rolling_sent_stream;
 

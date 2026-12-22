@@ -1449,6 +1449,14 @@ pub fn record_superseded_copy_preparation_drained() {
     SUPERSEDED_COPY_PREPARATION_DRAINS.fetch_add(1, Ordering::Relaxed);
 }
 
+static OVERSIZED_ENCODED_PREPARATION_DRAINS: AtomicU64 = AtomicU64::new(0);
+
+/// A queued encoded preparation cancelled because its reservation is larger
+/// than the retained-output budget, so no claim could ever admit it.
+pub fn record_oversized_encoded_preparation_drained() {
+    OVERSIZED_ENCODED_PREPARATION_DRAINS.fetch_add(1, Ordering::Relaxed);
+}
+
 fn render_output_preparation_drains(out: &mut String) {
     render_counters(
         out,
@@ -1467,6 +1475,11 @@ fn render_output_preparation_drains(out: &mut String) {
     out.push_str(&format!(
         "# HELP {name} Queued copy preparation rows cancelled because they ask for more than their footprint, the former twice-the-source cap (reason copy_cap_superseded).\n# TYPE {name} counter\n{name} {}\n",
         SUPERSEDED_COPY_PREPARATION_DRAINS.load(Ordering::Relaxed)
+    ));
+    let name = "plurx_output_preparation_oversized_encoded_drained_total";
+    out.push_str(&format!(
+        "# HELP {name} Queued encoded preparation rows cancelled because their reservation is larger than the retained-output budget (reason encoded_larger_than_output_budget).\n# TYPE {name} counter\n{name} {}\n",
+        OVERSIZED_ENCODED_PREPARATION_DRAINS.load(Ordering::Relaxed)
     ));
 }
 

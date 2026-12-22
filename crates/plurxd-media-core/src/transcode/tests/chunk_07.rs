@@ -96,8 +96,7 @@ async fn node_backend_override_filters_claims_and_preserves_cluster_policy() {
             &worker,
             1_000_000_000,
             0,
-            &[],
-        )
+            &[], &mut Default::default(),)
         .await
         .expect("claim");
         if preference == "nvenc" {

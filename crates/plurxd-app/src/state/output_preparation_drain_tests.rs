@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use crate::vodserve::copy_preparation_fixture::{
     d2_job_state, d2_queue_copy_row, d2_queue_copy_row_sized, d2_queue_copy_row_with_id,
-    d2_store_with_file, CopyPreparationAuthority,
+    d2_queue_encoded_row_sized, d2_store_with_file, CopyPreparationAuthority,
 };
 use plurx_core::store::{SqliteStore, Store};
 
@@ -134,6 +134,7 @@ async fn the_output_drain_cancels_copies_the_budget_can_never_hold() {
             i64::MAX,
             budget - 1,
             &[],
+            &mut Default::default(),
         )
         .await
         .expect("claim pass")
@@ -378,4 +379,198 @@ async fn a_row_claimed_during_the_drain_settles_and_never_stays_cancelling() {
         JobState::Cancelling,
         "a cancelling row whose executor is gone settles at lease expiry"
     );
+}
+
+/// Regression: an encoded preparation asked for twice its source, clamped to
+/// the budget, so with `cache.max_gb = 50` every source over 25 GiB asked for
+/// all of it and waited for a registry with nothing in it. The drain retires
+/// those rows and keeps the ones the budget can hold beside other output.
+#[tokio::test]
+async fn the_output_drain_cancels_encodes_the_budget_can_never_hold() {
+    use plurx_core::store::background_jobs::JobState;
+    let (store, file, base) = d2_store_with_file().await;
+    let jobs = Arc::new(crate::job_manager::JobManager::new(
+        Arc::clone(&store),
+        base.path().join("art"),
+    ));
+    for (key, value) in [
+        (
+            plurx_core::store::keys::VOD_OUTPUT_PREPARATION,
+            "copy_and_encoded",
+        ),
+        (plurx_core::store::keys::CACHE_MAX_GB, "50"),
+    ] {
+        store.put_setting(key, value).await.expect("setting");
+    }
+    let budget: i64 = 50 << 30;
+    let clamped =
+        d2_queue_encoded_row_sized(&store, &file, "test-local", "clamped", 59 << 30, budget).await;
+    let fits = d2_queue_encoded_row_sized(
+        &store,
+        &file,
+        "test-local",
+        "fits",
+        20 << 30,
+        (40 << 30) + (64 << 20),
+    )
+    .await;
+    assert_eq!(jobs.drain_output_preparation_from_store().await, 1);
+    assert_eq!(d2_job_state(&store, &clamped).await, JobState::Cancelled);
+    assert_eq!(d2_job_state(&store, &fits).await, JobState::Queued);
+    assert_eq!(jobs.drain_output_preparation_from_store().await, 0);
+    // Lowering the budget makes a queued row unpublishable.
+    store
+        .put_setting(plurx_core::store::keys::CACHE_MAX_GB, "30")
+        .await
+        .expect("lower budget");
+    assert_eq!(jobs.drain_output_preparation_from_store().await, 1);
+    assert_eq!(d2_job_state(&store, &fits).await, JobState::Cancelled);
+}
+
+/// A node's producer, its store and a queued copy, while maintenance holds
+/// the heavy lane.
+struct BusyNode {
+    store: Arc<dyn Store>,
+    jobs: Arc<crate::job_manager::JobManager>,
+    transcode: Arc<crate::transcode::TranscodeManager>,
+    row: String,
+    _base: tempfile::TempDir,
+}
+
+const COPY_LANE: crate::background_jobs::PreparationLanes =
+    crate::background_jobs::PreparationLanes {
+        speculative: false,
+        output: crate::vodserve::OutputPreparation::Copy,
+    };
+
+async fn busy_node() -> BusyNode {
+    let (store, file, base) = d2_store_with_file().await;
+    for (key, value) in [
+        (
+            plurx_core::store::keys::VOD_OUTPUT_PREPARATION,
+            crate::vodserve::OutputPreparation::COPY,
+        ),
+        (plurx_core::store::keys::CACHE_MAX_GB, "50"),
+    ] {
+        store.put_setting(key, value).await.expect("setting");
+    }
+    let row = d2_queue_copy_row(&store, &file, "test-local", "busy").await;
+    let jobs = Arc::new(crate::job_manager::JobManager::new(
+        Arc::clone(&store),
+        base.path().join("art"),
+    ));
+    let transcode = Arc::new(
+        crate::transcode::TranscodeManager::new(
+            Arc::clone(&store),
+            base.path().join("work"),
+            plurx_core::transcode::EncoderCaps::default(),
+            plurx_core::transcode::Pipeline::Cpu,
+        )
+        .with_decoders(vec!["hevc".to_owned()])
+        .with_cache(
+            base.path().join("cache"),
+            "busy-test".into(),
+            "test-local".into(),
+        ),
+    );
+    // The producer claims nothing before the node's first scratch sample.
+    std::fs::create_dir_all(base.path().join("cache")).expect("cache root");
+    let sampler = tokio::spawn(Arc::clone(&transcode).scratch_space_loop());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while transcode.pretranscode_capabilities().scratch_bytes == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("scratch sample");
+    sampler.abort();
+    BusyNode {
+        store,
+        jobs,
+        transcode,
+        row,
+        _base: base,
+    }
+}
+
+impl BusyNode {
+    fn start_pass(&self) -> tokio::task::JoinHandle<()> {
+        let jobs = Arc::clone(&self.jobs);
+        tokio::spawn(jobs.work_pretranscode_queue(Arc::clone(&self.transcode), COPY_LANE))
+    }
+
+    async fn claims(&self) -> i64 {
+        self.store
+            .background_job(&self.row)
+            .await
+            .expect("job")
+            .expect("row")
+            .fence
+    }
+}
+
+/// Regression: the producer ended its pass at `foreground_or_offline_busy`
+/// before it read its queue whenever any maintenance ran, so on a node with
+/// a standing backlog it never claimed a viewer's output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_producer_pass_waits_behind_maintenance_and_then_claims_the_output() {
+    let node = busy_node().await;
+    let running = node
+        .transcode
+        .admit_fragment(1)
+        .await
+        .expect("maintenance runs");
+    let pass = node.start_pass();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!pass.is_finished(), "the pass waits for the running job");
+    assert_eq!(node.claims().await, 0);
+    drop(running);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while node.claims().await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the queued output is claimed once the lane is free");
+    node.jobs.stop_producing();
+    tokio::time::timeout(Duration::from_secs(60), pass)
+        .await
+        .expect("the pass ends")
+        .expect("pass");
+}
+
+/// Stop, and turning the output setting off, both end the wait; the row keeps
+/// its place and the next pass can start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_producer_pass_ends_on_stop_or_when_its_setting_changes() {
+    for stop in [true, false] {
+        let node = busy_node().await;
+        let running = node
+            .transcode
+            .admit_fragment(1)
+            .await
+            .expect("maintenance runs");
+        let pass = node.start_pass();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!pass.is_finished(), "the pass waits for the running job");
+        if stop {
+            assert!(node.jobs.stop_producing(), "a waiting pass can be stopped");
+        } else {
+            node.store
+                .put_setting(
+                    plurx_core::store::keys::VOD_OUTPUT_PREPARATION,
+                    crate::vodserve::OutputPreparation::OFF,
+                )
+                .await
+                .expect("output preparation off");
+        }
+        tokio::time::timeout(Duration::from_secs(30), pass)
+            .await
+            .expect("the wait ends with the lane still held")
+            .expect("pass");
+        assert_eq!(node.claims().await, 0);
+        assert!(!node.jobs.stop_producing(), "no pass is left running");
+        drop(running);
+        assert!(node.transcode.admit_fragment(1).await.is_some());
+    }
 }

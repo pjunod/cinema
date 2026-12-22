@@ -4951,6 +4951,13 @@ claimed meanwhile goes to `cancelling` and is settled by its executor's
 heartbeat, or by store upkeep at lease expiry. Activity shows them cancelled.
 Copies whose footprint is over `cache.max_gb` go too, as do rows on the old 2×
 cap (`plurx_output_preparation_{oversized,superseded}_copy_drained_total`).
+An encoded output reserves twice its source. One over `cache.max_gb` is not
+queued, and a queued one is cancelled
+(`plurx_output_preparation_oversized_encoded_drained_total`).
+
+**Its turn.** A queued output waits in the node's background lane behind the
+running job. It never interrupts one; manual scans and viewers go first. Each
+`producer_pass` event says why a pass left rows queued.
 
 **Stop.** A running preparation publishes itself as the producer in Activity.
 Stop there cancels the job on the node that answers the request. It does not

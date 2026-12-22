@@ -392,6 +392,14 @@ impl TranscodeManager {
         encoding: &crate::vodencode::Encoding,
     ) -> Result<Option<(String, bool)>, String> {
         use plurx_core::store::background_jobs::JobPayload;
+        // As for a copy: a reservation larger than the whole budget can never
+        // be admitted, so queuing it only leaves an unclaimable job behind.
+        if !crate::vodserve::retained::encoded_fits_output_budget(
+            file.size,
+            settings.output_budget_bytes,
+        ) {
+            return Ok(None);
+        }
         let node = request
             .candidate_context
             .as_ref()
@@ -406,19 +414,7 @@ impl TranscodeManager {
         if !source.unchanged().await || source.object_version() != encoding.source_object_version {
             return Err("encoded source changed before queue publication".to_owned());
         }
-        // Allocation budget, never measured wire cost. Actual writes remain
-        // bounded by the same full-footprint preparation reservation. Unlike
-        // a copy's (`copy_preparation_footprint`), an encode's size is not
-        // bounded by its plan: the rate is a target the encoders do not hold
-        // over a whole title (`-qmax` has overridden `-maxrate` to 151 Mb/s),
-        // and a codec change can need more bits than the source spent, so
-        // the source-relative bound stays.
-        let cap = u64::try_from(file.size)
-            .ok()
-            .and_then(|bytes| bytes.checked_mul(2))
-            .and_then(|bytes| bytes.checked_add(64 * 1024 * 1024))
-            .map(|bytes| bytes.min(settings.output_budget_bytes))
-            .filter(|bytes| *bytes > 0)
+        let cap = crate::vodserve::retained::encoded_output_cap(file.size)
             .ok_or("encoded retention cap unavailable")?;
         let payload = JobPayload::EncodedOutputPrepare {
             encoded_output_version: 1,

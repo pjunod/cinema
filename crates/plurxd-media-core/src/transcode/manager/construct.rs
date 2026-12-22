@@ -113,8 +113,12 @@ impl crate::background_jobs::BackgroundAdmission for TranscodeManager {
         PretranscodeFence::new(job, durable, admission, original_claim)
     }
 
-    fn admit_encoded_preparation(&self) -> Option<EncodedPreparationAdmission> {
-        self.admit_encoded_preparation()
+    async fn admit_encoded_preparation(&self) -> Option<EncodedPreparationAdmission> {
+        TranscodeManager::admit_encoded_preparation(self).await
+    }
+
+    async fn admit_copy_preparation(&self, threads: usize) -> Option<FragmentAdmission> {
+        TranscodeManager::admit_copy_preparation(self, threads).await
     }
 
     async fn admit_fragment(&self, threads: usize) -> Option<FragmentAdmission> {
@@ -1994,6 +1998,18 @@ impl TranscodeManager {
             .await
     }
 
+    /// A copy preparation's turn on the heavy lane. A playback asked for the
+    /// output, so it waits in the lane's FIFO behind the running job. A single
+    /// try loses the lane to every maintenance job that starts first, for as
+    /// long as any is queued. It never asks the running job to yield: a manual
+    /// scan and playback qualification still go first, and foreground work
+    /// found at the turn refuses it.
+    pub(crate) async fn admit_copy_preparation(&self, threads: usize) -> Option<FragmentAdmission> {
+        let heavy = self.queued_maintenance_turn().await?;
+        let threads = threads.min(self.software_budget().await).max(1);
+        self.admit_source_work_with_heavy(threads, heavy).await
+    }
+
     async fn admit_source_work(&self, threads: usize) -> Option<FragmentAdmission> {
         if !self.pretranscode_worker_idle() {
             return None;
@@ -2153,14 +2169,13 @@ impl TranscodeManager {
 
     /// Own the existing heavy-worker lane, not an encoder estimate invented
     /// before exact resolution. The rendition driver admits the real bundle.
-    pub(crate) fn admit_encoded_preparation(&self) -> Option<EncodedPreparationAdmission> {
-        let restart_admission = self.serving_authority.try_restart_admission_now()?;
+    /// Queues for the lane as [`Self::admit_copy_preparation`] does.
+    pub(crate) async fn admit_encoded_preparation(&self) -> Option<EncodedPreparationAdmission> {
+        let heavy = self.queued_maintenance_turn().await?;
+        let restart_admission = self.serving_authority.try_restart_admission().await?;
         if !self.pretranscode_worker_idle() {
             return None;
         }
-        let heavy = Arc::clone(&self.background_heavy)
-            .try_acquire_owned()
-            .ok()?;
         Some(EncodedPreparationAdmission::new(heavy, restart_admission))
     }
 
@@ -2268,7 +2283,7 @@ impl TranscodeManager {
     /// Why background work that holds no admission should not start now:
     /// foreground demand or an offline download, but not another
     /// background job, which it queues behind instead.
-    pub(crate) fn background_yield_reason(&self) -> Option<&'static str> {
+    pub fn background_yield_reason(&self) -> Option<&'static str> {
         self.pretranscode_publication_yield_reason()
     }
 

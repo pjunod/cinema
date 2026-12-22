@@ -163,6 +163,93 @@ pub async fn d2_queue_copy_row_with_id(
     id
 }
 
+/// A queued encoded preparation row for a source of `source_size` bytes,
+/// asking for `scratch_bytes`.
+pub async fn d2_queue_encoded_row_sized(
+    store: &Arc<dyn Store>,
+    file: &MediaFile,
+    target: &str,
+    tag: &str,
+    source_size: i64,
+    scratch_bytes: i64,
+) -> String {
+    use plurx_core::playback::audio::{AudioAction, AudioClaim, AudioDelivery};
+    use plurx_core::store::background_jobs::*;
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = crate::media_sessions::unix_ms();
+    let dedupe = format!("encoded-{tag}");
+    let intent = EncodedOutputIntent {
+        target_node_id: target.into(),
+        target_height: 360,
+        requested_height: Some(360),
+        copy_for_burn: None,
+        audio_index: None,
+        audio_offset_ms: 0,
+        audio_claim: AudioClaim {
+            muxed_copy: None,
+            hls_truehd_sample_entry: None,
+            decoders: vec!["aac".into()],
+            sinks: vec![],
+        },
+        audio_delivery: AudioDelivery {
+            action: AudioAction::None,
+            downmix: None,
+            source_index: None,
+            reason: "no_audio".into(),
+        },
+        subtitle_burn: None,
+        subtitle_digest: None,
+        hdr10_requested: false,
+        grade: plurx_core::transcode::OutputGrade::Sdr,
+        normalized_geometry: false,
+        profile: None,
+        width: 640,
+        height: 360,
+        plan_digest: "a".repeat(64),
+        executable_digest: "b".repeat(64),
+        engine_digest: "c".repeat(64),
+        candidate_id: None,
+        candidate_digest: None,
+    };
+    assert!(matches!(
+        store
+            .enqueue_job(EnqueueJob {
+                id: id.clone(),
+                payload: JobPayload::EncodedOutputPrepare {
+                    encoded_output_version: 1,
+                    file_id: file.id,
+                    source_generation: "g".repeat(16),
+                    source_size,
+                    source_mtime: file.mtime,
+                    source_object_version: "g".repeat(16),
+                    policy_generation: "encoded:1".into(),
+                    intent,
+                    candidate_catalog: None,
+                    scratch_bytes,
+                    reason: "recent_demand".into(),
+                },
+                dedupe_key: dedupe.clone(),
+                priority: 1,
+                not_before_ms: now,
+                now_ms: now,
+                request: JobRequest {
+                    scope: "encoded".into(),
+                    request_id: dedupe,
+                    request_digest: "d".repeat(64),
+                    consumer_kind: "encoded_output".into(),
+                    consumer_ref: file.id.to_string(),
+                    target_node_id: Some(target.into()),
+                    deadline_ms: None,
+                    retain_identity: false,
+                },
+            })
+            .await
+            .expect("enqueue"),
+        EnqueueOutcome::Accepted { .. }
+    ));
+    id
+}
+
 pub async fn d2_store_with_file() -> (Arc<dyn Store>, MediaFile, tempfile::TempDir) {
     d2_store_with_source_len(None).await
 }
