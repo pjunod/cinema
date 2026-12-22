@@ -4007,6 +4007,32 @@ pub fn compare_in_band_parameter_sets(
     })
 }
 
+/// Whether every HEVC random access sample of `fragment` carries a PPS before
+/// its first slice.
+///
+/// A copy that keeps its in-band sets because they change is entered by a seek
+/// at any of these samples. One without its own PPS decodes with the sample
+/// entry's, or with whichever definition the decoder met last.
+pub fn hevc_entries_carry_pps(init: &Init, fragment: &Fragment) -> Result<bool, Fmp4Error> {
+    let Some(video) = init.video() else {
+        return Ok(true);
+    };
+    for (_, bytes) in fragment.samples_with_bytes(video.id) {
+        let bytes = bytes.ok_or_else(|| {
+            Fmp4Error::Malformed("a sample points past the end of its fragment".into())
+        })?;
+        for nal in length_prefixed_nals(bytes, video.nal_length_size) {
+            match hevc_nal_type(nal) {
+                Some(34) => break,
+                Some(16..=21) => return Ok(false),
+                Some(0..=31) => break,
+                _ => {}
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn without_trailing_zero_bytes(nal: &[u8]) -> &[u8] {
     let end = nal
         .iter()

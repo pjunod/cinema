@@ -387,6 +387,8 @@ pub(crate) async fn run_source_census(
             result = Err("copy_head_child_failed".into());
         }
     }
+    // Before the close below can fail a read nobody needed.
+    let (exhausted, read_failed) = (reads.ceiling_exhausted(), reads.failed());
     let receipt = running.settle(result.is_ok()).await?;
     result?;
     if !receipt.exit_success() {
@@ -395,9 +397,9 @@ pub(crate) async fn run_source_census(
     // ffmpeg ends a refused read as end of file and exits 0 with no packet:
     // name the read, not the file it never saw.
     let head = |error: String| {
-        if reads.ceiling_exhausted() {
+        if exhausted {
             "copy_head_read_limit".to_owned()
-        } else if reads.failed() {
+        } else if read_failed {
             "copy_head_read_failed".to_owned()
         } else {
             error

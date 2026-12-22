@@ -130,12 +130,14 @@ gone. The pass stays bound by reading the source.
 the recipe a `varying` census selects) reads the same tap under one looser
 rule, `Scan::for_range_copy`. Its PPS may be redefined under the same id and
 SPS, before the first slice of a packet, because every definition ships with
-the pictures that use it. Once the PPS has two definitions, every random
-access packet must carry its own; a seek to one that does not would decode
-with whichever definition came last. Everything else in the table still
-refuses, a changed VPS or SPS included: they describe the stream the init
-promised. A range of a film that promotes its sets cannot see the record, so
-there every random access packet must carry its PPS from the start. The
+the pictures that use it. Everything else in the table still refuses, a
+changed VPS or SPS included: they describe the stream the init promised.
+Such a copy must also serve a PPS in every random access sample, or a seek to
+one without it would decode with whichever definition came last. The tap
+cannot show this, because its filter writes the record's sets into each
+keyframe, so the copy asks the samples it is about to serve
+(`fmp4::hevc_entries_carry_pps`) and refuses as
+`hevc_configuration_unsupported`. The
 range's digest then covers the VPS, the SPS and the PPS's ids under its own
 domain, `plurx.hevc-configuration.retained.v1`, so ranges agree wherever they
 start and never pass for a range of constant sets. An index sealed from such

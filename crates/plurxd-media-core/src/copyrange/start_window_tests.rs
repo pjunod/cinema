@@ -330,18 +330,18 @@ async fn a_title_shorter_than_the_window_starts_once_complete() {
     assert!(window.produced_ms < 48_000);
 }
 
-/// Two 12 s HEVC encodes joined into one title, and the copy recipe a
-/// `Varying` census selects for it: its in-band parameter sets are kept.
-fn varying_title(first: &str, second: &str) -> (tempfile::TempDir, MediaFile, CopyVideoOptions) {
+/// 12 s HEVC encodes joined into one title, and the copy recipe a `Varying`
+/// census selects for it: its in-band parameter sets are kept.
+fn varying_title(parts: &[&str]) -> (tempfile::TempDir, MediaFile, CopyVideoOptions) {
     plurx_core::testfixtures::require_ffmpeg();
     let fixture = crate::test_tempdir().expect("fixture directory");
     let common = "keyint=48:min-keyint=48:open-gop=0:scenecut=0:repeat-headers=1:log-level=none:pools=1:frame-threads=1";
-    for (name, params) in [
-        ("a.mkv", format!("{common}:{first}")),
-        ("b.mkv", format!("{common}:{second}")),
-    ] {
+    let mut names = String::new();
+    for (at, part) in parts.iter().enumerate() {
+        let params = format!("{common}:{part}");
+        names.push_str(&format!("file '{at}.mkv'\n"));
         encode(
-            &fixture.path().join(name),
+            &fixture.path().join(format!("{at}.mkv")),
             12,
             &[
                 "-c:v",
@@ -354,7 +354,7 @@ fn varying_title(first: &str, second: &str) -> (tempfile::TempDir, MediaFile, Co
         );
     }
     let list = fixture.path().join("parts.txt");
-    std::fs::write(&list, "file 'a.mkv'\nfile 'b.mkv'\n").expect("concat list");
+    std::fs::write(&list, names).expect("concat list");
     let path = fixture.path().join("varying.mkv");
     let mut join = std::process::Command::new(plurx_core::testfixtures::ffmpeg());
     join.args([
@@ -364,7 +364,7 @@ fn varying_title(first: &str, second: &str) -> (tempfile::TempDir, MediaFile, Co
     .args(["-c", "copy", "-f", "matroska"])
     .arg(&path);
     plurx_core::testfixtures::run(&mut join);
-    let file = media_file(path, "hevc", "Main", 24_000);
+    let file = media_file(path, "hevc", "Main", 12_000 * parts.len() as i64);
     let census = plurx_core::transcode::hevc_census::Census {
         revision: plurx_core::transcode::hevc_census::REVISION,
         verdict: plurx_core::transcode::hevc_census::Verdict::Varying,
@@ -387,6 +387,9 @@ fn varying_title(first: &str, second: &str) -> (tempfile::TempDir, MediaFile, Co
     (fixture, file, video)
 }
 
+const FIRST_PPS: &str = "bframes=0:ref=1:cbqpoffs=-6:crqpoffs=-6";
+const SECOND_PPS: &str = "bframes=0:ref=1:cbqpoffs=-1:crqpoffs=-2";
+
 /// The film A Family Affair (shared-library file 7018): its PPS changes under
 /// one id at chunk boundaries and every keyframe carries its own. Its census
 /// recorded `Varying` and chose a copy that keeps those sets, which decodes;
@@ -394,10 +397,7 @@ fn varying_title(first: &str, second: &str) -> (tempfile::TempDir, MediaFile, Co
 /// `hevc_configuration_unsupported`, for every client (2026-12-21).
 #[tokio::test]
 async fn a_title_that_redefines_its_pps_starts_when_its_copy_keeps_the_sets() {
-    let (_fixture, file, video) = varying_title(
-        "bframes=0:ref=1:cbqpoffs=-6:crqpoffs=-6",
-        "bframes=0:ref=1:cbqpoffs=-1:crqpoffs=-2",
-    );
+    let (_fixture, file, video) = varying_title(&[FIRST_PPS, SECOND_PPS]);
     // The change is 12 s in; the hls.js window needs 16 s.
     let window = rehearse(&file, video, 0.0, 16_000, None)
         .await
@@ -421,11 +421,26 @@ async fn a_title_that_redefines_its_pps_starts_when_its_copy_keeps_the_sets() {
     assert_eq!(refused, "hevc_configuration_unsupported");
 }
 
+/// The third part is coded with the second PPS and carries none, so a player
+/// that seeks into it holds the first. The source tap cannot show it: its
+/// filter writes the record's PPS into those keyframes.
+#[tokio::test]
+async fn a_kept_redefinition_is_refused_where_a_keyframe_is_served_without_its_pps() {
+    let bare = format!("{SECOND_PPS}:repeat-headers=0");
+    let (_fixture, file, video) = varying_title(&[FIRST_PPS, SECOND_PPS, &bare]);
+    for (start, forward_ms) in [(0.0, 28_000), (26.0, 4_000)] {
+        let refused = rehearse(&file, video, start, forward_ms, None)
+            .await
+            .expect_err("a keyframe without its PPS refuses the copy");
+        assert_eq!(refused, "hevc_configuration_unsupported", "from {start} s");
+    }
+}
+
 /// A new SPS is a different stream from the one the init promised, whatever
 /// the copy keeps.
 #[tokio::test]
 async fn a_title_whose_sps_changes_is_refused_hevc_configuration_unsupported() {
-    let (_fixture, file, video) = varying_title("bframes=0:ref=1", "bframes=3:ref=4");
+    let (_fixture, file, video) = varying_title(&["bframes=0:ref=1", "bframes=3:ref=4"]);
     // The change is 12 s in; the hls.js window needs 16 s.
     let refused = rehearse(&file, video, 0.0, 16_000, None)
         .await

@@ -859,6 +859,20 @@ impl ObservedCopyMux {
                     return Err(format!("copy_hdr10plus_untimed:{reason}"));
                 }
             }
+            // The tap shows the source with the record's sets written into
+            // every keyframe, so only the samples about to be served can say
+            // whether a seek to one finds the PPS it was coded with.
+            if self.inspect_hevc
+                && self.retain_parameter_sets
+                && !fmp4::hevc_entries_carry_pps(normalizers.av_init(), &av)
+                    .map_err(av_observation_error)?
+            {
+                tracing::warn!(
+                    target: "plurxd::transcode",
+                    "Source copy keeps changing parameter sets but serves a keyframe without its PPS"
+                );
+                return Err(refusal_code(self.faults.fault().is_none()));
+            }
             let av_video = normalizers.av_init().video().ok_or("copy_video_missing")?;
             let av_dts = av
                 .track(av_video.id)

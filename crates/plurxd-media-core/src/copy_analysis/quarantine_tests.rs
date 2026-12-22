@@ -384,6 +384,43 @@ fn observations_contradict_a_published_index_only_where_they_differ() {
     assert_eq!(adopted.contradiction(&published), None);
 }
 
+/// Rows of a copy that keeps changing parameter sets seal the refusal the
+/// index pass writes for such a film. A proof here would let another recipe
+/// delete those sets.
+#[test]
+fn a_set_that_keeps_changing_parameter_sets_never_seals_a_proof() {
+    let init = muxer_init();
+    let all = rows(4, 4_500);
+    let source = source();
+    let attestation = physical::VerifiedFullSource::LegacyFull(
+        plurx_core::store::FragmentIndexSourceObservation {
+            node_id: source.origin_node_id.clone(),
+            file_id: source.file_id,
+            object_version: format!(
+                "{}{}",
+                crate::fragment_index_cluster::FULL_COPY_PREFIX,
+                source.object_version
+            ),
+            source_size: source.source_size,
+            source_mtime: source.source_mtime,
+            source_sha256: SOURCE_SHA256.into(),
+            observed_at_ms: NOW,
+        },
+    );
+    for retains in [false, true] {
+        let mut set = set_of(&init, &all, true);
+        set.retains_parameter_sets = retains;
+        let sealed = set.seal(&attestation).expect("a complete set seals");
+        let proof = sealed
+            .index
+            .promotion
+            .hevc_configuration
+            .expect("an HEVC configuration record");
+        assert_eq!(proof.refusal.is_some(), retains);
+        assert_eq!(proof.permits(&source.object_version), !retains);
+    }
+}
+
 /// The head decision of a set of observations, against a real store and the
 /// origin's installed blob. Covers items 1 and 2 up to the claim: a healthy
 /// head agreeing with the rows is done whichever generation built it; rows

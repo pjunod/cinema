@@ -55,10 +55,7 @@ pub struct Scan {
     retains: bool,
     /// The PPS was redefined: by a packet, or against the record.
     redefined: bool,
-    /// A random access packet carried no PPS of its own.
-    bare_entry: bool,
-    /// What the packet being read has carried so far.
-    packet_pps: bool,
+    /// The packet being read has carried a slice.
     packet_slice: bool,
 }
 
@@ -86,11 +83,13 @@ impl Scan {
     /// The scan for one range of a live copy. `retains_parameter_sets` is
     /// `CopyVideoOptions::retains_hevc_parameter_sets`: such a copy ships
     /// every in-band set, so its PPS may be redefined under the same id and
-    /// SPS, as chunk-encoded films do at their shot boundaries. It may not
-    /// where a player could enter the film without the definition: once the
-    /// PPS has two definitions, every random access packet must carry its own,
-    /// or a seek there would decode with whichever came last. The VPS and SPS
-    /// describe the stream the init promised and still may never change.
+    /// SPS, as chunk-encoded films do at their shot boundaries. The VPS and
+    /// SPS describe the stream the init promised and still may never change.
+    ///
+    /// Whether every random access packet carries its own PPS, so a seek
+    /// decodes with the right one, cannot be judged here: the tap's
+    /// `hevc_mp4toannexb` writes the record's sets into each keyframe. The
+    /// copy asks its served samples (`fmp4::hevc_entries_carry_pps`).
     pub fn for_range_copy(promotes_parameter_sets: bool, retains_parameter_sets: bool) -> Self {
         Self {
             retains: retains_parameter_sets,
@@ -179,7 +178,6 @@ impl Scan {
             return;
         }
         self.packets += 1;
-        self.packet_pps = false;
         self.packet_slice = false;
         let before = self.slices;
         let mut rest = sample;
@@ -200,12 +198,6 @@ impl Scan {
         }
         if self.refusal.is_none() && self.slices == before {
             self.reject("video packet has no inspected slices");
-        }
-        // A promoting copy's record is the head's first packet, which a seeked
-        // range never reads, so its range cannot tell a redefinition from the
-        // record and always needs the entry's own PPS.
-        if self.retains && self.bare_entry && (self.redefined || self.in_band_first) {
-            self.reject(PARAMETER_SETS_CHANGE);
         }
     }
 
@@ -254,7 +246,6 @@ impl Scan {
             return;
         }
         let kind = usize::from(nal_type - VPS);
-        self.packet_pps |= nal_type == PPS;
         let mut redefines = None;
         if let Some(previous) = &self.sets[kind] {
             if previous.bytes == bytes {
@@ -315,10 +306,7 @@ impl Scan {
             self.reject(UNPROVED_SLICE_CONFIGURATION);
             return;
         }
-        if !self.packet_slice {
-            self.packet_slice = true;
-            self.bare_entry |= (16..=21).contains(&nal_type) && !self.packet_pps;
-        }
+        self.packet_slice = true;
         self.slices += 1;
     }
 
@@ -808,20 +796,6 @@ mod tests {
         let proof = scan(Scan::for_range_copy(false, true), &record, &film);
         assert_eq!(proof.refusal.as_deref(), Some(PARAMETER_SETS_CHANGE));
 
-        // An entry without its own PPS would decode with whichever came last:
-        // refused whether the redefinition is before or after it.
-        let mut after = film.clone();
-        after.extend(entries(&samples[..second], 0, None));
-        let mut before = entries(&samples[..second], 0, None);
-        before.extend(film[second..].iter().cloned());
-        for film in [after, before] {
-            assert_eq!(
-                range(Scan::for_range_copy(false, true), &record, &film)
-                    .err()
-                    .as_deref(),
-                Some(PARAMETER_SETS_CHANGE)
-            );
-        }
         // Without a redefinition the record serves every entry, as before.
         let bare = entries(&samples, 0, None);
         assert!(range(Scan::for_range_copy(false, true), &record, &bare).is_ok());
