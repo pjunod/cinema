@@ -17914,24 +17914,26 @@ fn a_prepare_carries_the_time_left_before_its_preparation_deadline() {
         media_origin_ms: 0,
         effective_selection: Box::new(selection.clone()),
     };
-    let mut state = ControlState::default();
-    state.prepared_action = Some(PreparedActionBinding {
-        successor: PreparedSuccessorAction {
-            delivered_dolby_vision_profile: None,
-            delivered_hdr10plus: None,
-            processed_transition: None,
-            enhancement: None,
-            control: None,
-            staged_incarnation_id: uuid::Uuid::new_v4().to_string(),
-            deadline_ms,
-            session_id: "session".to_owned(),
-            playlist_url: "/hls/session/index.m3u8".to_owned(),
-            media_origin_ms: 0,
-            effective_selection: selection.clone(),
-        },
-        action: stored.clone(),
-        acknowledgement: None,
-    });
+    let mut state = ControlState {
+        prepared_action: Some(PreparedActionBinding {
+            successor: PreparedSuccessorAction {
+                delivered_dolby_vision_profile: None,
+                delivered_hdr10plus: None,
+                processed_transition: None,
+                enhancement: None,
+                control: None,
+                staged_incarnation_id: uuid::Uuid::new_v4().to_string(),
+                deadline_ms,
+                session_id: "session".to_owned(),
+                playlist_url: "/hls/session/index.m3u8".to_owned(),
+                media_origin_ms: 0,
+                effective_selection: selection.clone(),
+            },
+            action: stored.clone(),
+            acknowledgement: None,
+        }),
+        ..ControlState::default()
+    };
     let expires = |action: ControlAction| match action {
         ControlAction::Prepare { expires_in_ms, .. } => expires_in_ms,
         other => panic!("expected a prepare, got {other:?}"),
