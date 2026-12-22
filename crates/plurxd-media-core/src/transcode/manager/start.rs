@@ -4050,10 +4050,18 @@ impl TranscodeManager {
                         .max(0)
                 });
         let completion_tolerance_ms = (transcode::SEGMENT_SECONDS as i64).saturating_mul(1_000);
+        #[cfg(target_os = "linux")]
+        let copy_progress_budget = if selected_core_copy {
+            CORE_COPY_PROGRESS_STALL
+        } else {
+            PROGRESS_STALL
+        };
+        #[cfg(not(target_os = "linux"))]
+        let copy_progress_budget = PROGRESS_STALL;
         let policy = if segmenting {
             crate::playback_control::InitialProducerPolicy::copy(
                 presentation_contract_fingerprint,
-                PROGRESS_STALL,
+                copy_progress_budget,
                 retry.as_ref().map(|retry| retry.actor_recipe.clone()),
             )
         } else {

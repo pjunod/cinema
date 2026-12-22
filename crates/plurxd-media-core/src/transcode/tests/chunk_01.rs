@@ -797,6 +797,78 @@ async fn channel_playback_repair_installs_normalized_native_hls_retry() {
     );
 }
 
+/// 2026-12-20: a core copy that was still publishing was ended by its startup
+/// deadline 30 s after it began, because nothing reported its progress.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_publishing_core_copy_outlives_startup_and_a_full_window() {
+    use plurx_core::adaptive_resources::runtime::copy_vod::CopyProducerProgress;
+
+    let (control, mut registration) =
+        crate::playback_control::RollingControlHandle::spawn_prepublication_producer_for_test(
+            "core-copy-progress",
+        );
+    registration.register().await.expect("register executor");
+    control
+        .bind_response_publication_contract(
+            "frozen-presentation".into(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("bind frozen presentation");
+    let attempt = control
+        .begin_initial_producer_attempt(crate::playback_control::InitialProducerPolicy::copy(
+            "frozen-presentation".into(),
+            CORE_COPY_PROGRESS_STALL,
+            None,
+        ))
+        .await
+        .expect("install copy policy");
+    let (sender, receiver) = tokio::sync::watch::channel(CopyProducerProgress::default());
+    let observed = control.clone();
+    let observer = tokio::spawn(async move {
+        observe_core_copy_progress(&observed, attempt, receiver).await;
+    });
+
+    // Produce past the 30 s startup budget at real time, the slowest pace
+    // that sustains playback, with the longest admitted keyframe interval.
+    for step in 1..=16_i64 {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(control.renew_media("segment").await, "live at step {step}");
+        if step % 4 == 0 {
+            sender.send_modify(|progress| progress.received_ms = step * 4_000);
+        }
+    }
+    // A full window stops the parser on purpose, for longer than the
+    // progress budget.
+    sender.send_modify(|progress| progress.waiting_for_room = true);
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(control.renew_media("segment").await);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), registration.next_decision())
+            .await
+            .is_err(),
+        "a producing or deliberately held copy was ended"
+    );
+
+    // Once it has room again, a copy that stops producing is still caught.
+    sender.send_modify(|progress| progress.waiting_for_room = false);
+    let decision = tokio::time::timeout(CORE_COPY_PROGRESS_STALL * 2, registration.next_decision())
+        .await
+        .expect("a wedged copy is still ended");
+    let crate::playback_control::RollingProducerExecutorPoll::Decision(decision) = decision else {
+        panic!("a wedged copy did not produce a decision");
+    };
+    assert_eq!(
+        decision.as_ref().reason(),
+        crate::playback_control::ProducerDecisionReason::ProgressDeadline
+    );
+    drop(sender);
+    observer.await.expect("observer ends with its producer");
+}
+
 #[tokio::test]
 async fn channel_playback_repair_validates_distinct_init_before_publication() {
     let dir = crate::test_tempdir().expect("copy init directory");

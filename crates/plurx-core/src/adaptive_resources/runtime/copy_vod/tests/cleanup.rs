@@ -415,6 +415,13 @@ async fn selected_copy_named_arm_starts_same_root_replays_release_and_fully_join
         .wait_producer_result(deadline())
         .await
         .expect("actual original parser terminal, not latch-delivery inference");
+    // The media its parser received is what the actor times a producer by.
+    let progress = *output.producer_progress().borrow();
+    assert!(
+        parser.segments == 0 || progress.received_ms > 0,
+        "{progress:?}"
+    );
+    assert!(!progress.waiting_for_room, "{progress:?}");
     // Failure-only watchdog around the SAME borrowed native wait. Elapsed
     // fails the fixture; it cannot establish a join, closure, or refund.
     let producer = tokio::time::timeout_at(deadline().into(), owner.stop_producer(false))

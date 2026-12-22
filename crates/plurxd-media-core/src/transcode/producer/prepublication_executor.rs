@@ -635,6 +635,71 @@ async fn publish_copy_reader_outcome(
     classification == crate::playback_control::CopyProducerExitClassification::Completed
 }
 
+/// Record one deliberate stop or restart of the core copy parser. There is no
+/// process to signal: the parser holds its own pipe at a full window, so this
+/// acknowledges a transition that has already happened. False ends reporting,
+/// because the attempt is no longer the actor's.
+#[cfg(target_os = "linux")]
+async fn report_core_copy_flow(
+    control: &crate::playback_control::RollingControlHandle,
+    producer_attempt: u64,
+    held: bool,
+) -> bool {
+    loop {
+        {
+            let transition = control.lock_producer_transition();
+            if control.current_producer_attempt() != producer_attempt
+                || !control.producer_transition_is_live(&transition)
+            {
+                return false;
+            }
+            if control.reserve_producer_flow_applied(&transition, producer_attempt) {
+                control.finish_producer_flow_applied(&transition, producer_attempt, held, true);
+                return true;
+            }
+        }
+        // As for a signalled child, wait for barrier capacity outside the
+        // fence and then authorize this attempt again.
+        if !control.wait_for_producer_flow_capacity().await {
+            return false;
+        }
+    }
+}
+
+/// Give the actor the facts an ordinary child reports through `-progress` and
+/// its flow signals. The core parser has neither, so without this its startup
+/// deadline ends every copy that is still producing when it expires.
+#[cfg(target_os = "linux")]
+pub(super) async fn observe_core_copy_progress(
+    control: &crate::playback_control::RollingControlHandle,
+    producer_attempt: u64,
+    mut progress: tokio::sync::watch::Receiver<
+        plurx_core::adaptive_resources::runtime::copy_vod::CopyProducerProgress,
+    >,
+) {
+    let mut held = false;
+    loop {
+        let observed = *progress.borrow_and_update();
+        if observed.received_ms > 0 {
+            control.observe_producer_progress(
+                producer_attempt,
+                Some(observed.received_ms),
+                None,
+                None,
+            );
+        }
+        if observed.waiting_for_room != held {
+            if !report_core_copy_flow(control, producer_attempt, observed.waiting_for_room).await {
+                return;
+            }
+            held = observed.waiting_for_room;
+        }
+        if progress.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Register the selected copy actor observer after core has registered the
 /// original parser/root jobs. This task only classifies their result; core
 /// retains every native JoinHandle and the typed close operation.
@@ -661,8 +726,27 @@ pub(super) async fn spawn_core_copy_result_owner(
         if ready.await.is_err() {
             return;
         }
-        let deadline = Instant::now() + Duration::from_secs(60 * 60);
-        let classification = match output.wait_producer_result(deadline).await {
+        // A paused or paced copy outlives any one wait. Keep observing until
+        // the parser itself is terminal or its result is held as uncertain.
+        let result = async {
+            loop {
+                let deadline = Instant::now() + Duration::from_secs(60 * 60);
+                match output.wait_producer_result(deadline).await {
+                    Err(_) if Instant::now() >= deadline => {}
+                    result => return result,
+                }
+            }
+        };
+        tokio::pin!(result);
+        let progress = output.producer_progress();
+        let result = tokio::select! {
+            biased;
+            result = &mut result => result,
+            () = observe_core_copy_progress(&session.control, producer_attempt, progress) => {
+                result.await
+            }
+        };
+        let classification = match result {
             Ok(result) if result.completed => {
                 crate::playback_control::CopyProducerExitClassification::Completed
             }
