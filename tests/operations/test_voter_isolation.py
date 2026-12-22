@@ -233,7 +233,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                         ("ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64")]
     # Jobs that size Cargo from their verified container instead of pinning
     # CARGO_BUILD_JOBS=1 (docs/ci/RUST-GATE-IMAGE.md).
-    SIZED_JOBS = frozenset({(".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
+    SIZED_JOBS = frozenset({(".forgejo/workflows/ci.yml", "check"),
+                            (".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
                             (".forgejo/workflows/effort-ci.yml", "rust_compile"),
                             (".forgejo/workflows/rust-gate-image.yml", "probe"),
                             (".forgejo/workflows/rust-units.yml", "rust_units_archive"),
@@ -446,7 +447,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                                              "publish_main"})
                     if (path, name) in self.SIZED_JOBS:
                         self.assertNotIn("CARGO_BUILD_JOBS:", header)
-                        profile = (" --profile archive" if (path, name) == self.ARCHIVE_JOB
+                        profile = (" --profile archive" if (path, name) == self.ARCHIVE_JOB or name == "check"
                                    else " --profile check" if name in {"rust_compile", "probe"} else "")
                         self.assertIn("      - name: Size Cargo parallelism from the container's limits\n"
                                       f"        run: python3 scripts/ci-cargo-jobs{profile} >> \"$GITHUB_ENV\"\n", job)

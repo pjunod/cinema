@@ -650,7 +650,6 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}
     env:
-      CARGO_BUILD_JOBS: "1"
       RUST_TEST_THREADS: "2"
       # Match rust-units.yml and the Store harness: debug source-actor
       # futures need 8 MiB test threads (docs/ci/RUST-UNIT-FANOUT.md).
@@ -742,6 +741,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      # The archive profile was measured on this build (scripts/ci-cargo-jobs): one job
+      # took about 47 minutes in this container, four took 12, with no OOM kill.
+      - name: Size Cargo parallelism from the container's limits
+        run: python3 scripts/ci-cargo-jobs --profile archive >> "$GITHUB_ENV"
       - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
           components: rustfmt, clippy

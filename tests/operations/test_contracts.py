@@ -3778,7 +3778,8 @@ assert.equal(context.ACT_TIMER, null);
             "      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096\n",
             header,
         )
-        self.assertIn('    env:\n      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "2"\n', header)
+        self.assertIn('    env:\n      RUST_TEST_THREADS: "2"\n', header)
+        self.assertNotIn("CARGO_BUILD_JOBS:", job)
         self.assertIn('      RUST_MIN_STACK: "8388608"\n', header)
         self.assertRegex(header, r"(?m)^    timeout-minutes: 240$")
         official_partition = workflow_step_blocks(job)["Run an official Rust partition"]
