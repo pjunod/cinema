@@ -69,7 +69,8 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # web-unit-check.
 # The standalone default build chooses the daemon variant in the docker and
 # docker-up recipes; no web command changes.
-MAKEFILE_SHA256 = '536ef5b0f3cd934c451f856c2b896d8c2896f61137eb0c596c2b20e215cc2632'
+# The slow-apply stage tests join cluster-wal-check; no web command changes.
+MAKEFILE_SHA256 = '322bd2f912b67bce67f7832d7546207e18ab63d6e0dfc9d5d44b7af6b4cbc731'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

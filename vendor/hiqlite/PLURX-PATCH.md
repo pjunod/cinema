@@ -1,7 +1,7 @@
 # Vendored Hiqlite 0.14.0
 
 This directory is the crates.io `hiqlite` 0.14.0 package, licensed under
-Apache-2.0. Plurx carries thirty-nine patches for clustered deployments. An
+Apache-2.0. Plurx carries forty patches for clustered deployments. An
 upstream release can retire the twelve generic bugs and the one dependency-only
 constraint. Twenty-six patches encode Plurx policies.
 
@@ -741,9 +741,9 @@ patch description remains the historical/local contract; row 19 stays
   `stages_separate_a_recompiled_statement_from_a_cached_one` and
   `stages_count_failed_statements_and_survive_later_writer_requests` tests
   cover it.
-  Files: `src/store/state_machine/sqlite/apply_stages.rs`, `writer.rs`,
-  `state_machine.rs` and `state_machine/apply_diagnostics.rs` beside it, and
-  `src/applied_mark.rs`.
+  Files: `src/store/state_machine/sqlite/apply_stages.rs`,
+  `src/store/state_machine/sqlite/mod.rs`, `writer.rs`, `state_machine.rs` and
+  `state_machine/apply_diagnostics.rs` beside it, and `src/applied_mark.rs`.
 
 Remove this vendor when both halves of its exit hold. First, the rows an
 upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34 and 36: the

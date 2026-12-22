@@ -161,7 +161,8 @@ BUILD_SPECS = {
     # native recipe changes.
     # The standalone default build chooses the daemon variant in the docker
     # and docker-up recipes; no native recipe changes.
-    'Makefile': '536ef5b0f3cd934c451f856c2b896d8c2896f61137eb0c596c2b20e215cc2632',
+    # The slow-apply stage tests join cluster-wal-check; no native recipe changes.
+    'Makefile': '322bd2f912b67bce67f7832d7546207e18ab63d6e0dfc9d5d44b7af6b4cbc731',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
