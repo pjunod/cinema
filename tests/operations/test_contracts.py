@@ -5419,7 +5419,13 @@ assert.equal(context.ACT_TIMER, null);
         general = local("Linux", "X64", "lab", "general")
         # Container jobs that ran on `general` run in a one-job CI Fleet VM of
         # the light label class (FIRECRACKER_LABEL_CLASSES.md in noirr/ci-fleet);
-        # host-mode jobs stay on `general` until the host class exists.
+        # host-mode jobs stay on `general` until the host class exists. So do
+        # the jobs that download from a package registry, which a guest's
+        # egress proxy refuses (test_web_types.py names them).
+        registry_jobs = {
+            (".forgejo/workflows/main-fast-lane.yml", "web_compile"),
+            (".forgejo/workflows/effort-ci.yml", "web_static"),
+        }
         light = "    runs-on: [ci-fleet-plurx-light-v1]"
         # Container-bounded heavy and compile jobs run in a one-job VM of the
         # heavy label class.
@@ -5455,7 +5461,8 @@ assert.equal(context.ACT_TIMER, null);
                 if runs_on is None:
                     self.assertIn("\n    uses:", block, f"{path}:{name} has no runner")
                     continue
-                expected = light if "\n    container:" in block else general
+                in_class = "\n    container:" in block and (path, name) not in registry_jobs
+                expected = light if in_class else general
                 if (
                     path == ".forgejo/workflows/ci.yml" and name == "apple"
                 ) or (
@@ -5463,6 +5470,9 @@ assert.equal(context.ACT_TIMER, null);
                     and name == "apple_compile"
                 ):
                     expected = apple
+                elif path == ".forgejo/workflows/effort-ci.yml" and name == "preflight":
+                    # It can stage NumPy from PyPI, so it stays off the class too.
+                    expected = release_high_cpu
                 elif path == ".forgejo/workflows/ci.yml" and name in {
                     "check", "cluster_daemon"
                 }:
@@ -6055,9 +6065,9 @@ assert.equal(context.ACT_TIMER, null);
         # from its own container, so it declares one of the class's tiers
         # (FIRECRACKER_LABEL_CLASSES.md in noirr/ci-fleet; tiers from measured
         # peaks): 3 vCPUs and 7 GiB for the preflights and the jobs that
-        # compile or fuzz, 3 and 4 GiB for paperwork, landing, the Python
-        # receipts and the web syntax gate, 2 and 2 GiB for the rest. Never
-        # swap: the VM has none, and ci-fleet's catalog refuses it.
+        # compile or fuzz, 3 and 4 GiB for paperwork and landing, 2 and 2 GiB
+        # for the rest. Never swap: the VM has none, and ci-fleet's catalog
+        # refuses it.
         self.assertEqual(
             "--memory 4096m --memory-swap 4096m --cpus 2 --cpuset-cpus 0-1 --pids-limit 4096",
             expected.group(2),
@@ -6127,8 +6137,8 @@ assert.equal(context.ACT_TIMER, null);
                 if light in selected:
                     expected_labels = light
                 else:
-                    expected_labels = general
-                    if not any(set(labels) == set(general) for labels in selected):
+                    expected_labels = (*general, "high-cpu") if (relative, name) in bounded_preflights else general
+                    if not any(set(labels) == set(expected_labels) for labels in selected):
                         continue
                 header = block.split("    steps:\n", 1)[0]
                 with self.subTest(job=where):

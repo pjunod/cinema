@@ -1678,14 +1678,31 @@ impl SubtitleSourceStamp {
     }
 }
 
+/// The subtitle-source manifest format this build reads and writes. It is
+/// part of every request's pipeline version, so it lives here, beside the
+/// rule that decides whether any live worker can still claim one.
+pub const SUBTITLE_SOURCE_MANIFEST_VERSION: u32 = 1;
+
+/// The pipeline version a subtitle-source request carries for a worker whose
+/// ffmpeg engine digest is `engine`. The claim matches it exactly.
+#[must_use]
+pub fn subtitle_source_pipeline_version(engine: &str) -> String {
+    format!("subtitle-source:{SUBTITLE_SOURCE_MANIFEST_VERSION}:{engine}")
+}
+
 pub const SUBTITLE_SOURCE_REPAIR_LIMIT: i64 = 3;
 pub const SUBTITLE_SOURCE_REPAIR_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS: i64 = 120_000;
 
 /// Background subtitle requests still waiting for a worker. Backfill adds
 /// work only while this is below its depth target, so the backlog it keeps is
-/// bounded by what the workers can take, not by the uncovered library.
-pub(crate) const SUBTITLE_BACKFILL_QUEUED: &str = "SELECT COUNT(*) AS count FROM analysis_requests WHERE component = 'subtitle_source' AND trigger = 'background' AND state = 'queued'";
+/// bounded by what the workers can take, not by the uncovered library. Rows
+/// no live worker can claim (`$1`, the live engine digests or NULL) are not
+/// runway, so they cannot hold the backfill shut.
+pub(crate) fn subtitle_backfill_queued_sql() -> String {
+    let stranded = analysis_request_stranded_sql("$1");
+    format!("SELECT COUNT(*) AS count FROM analysis_requests WHERE component = 'subtitle_source' AND trigger = 'background' AND state = 'queued' AND NOT {stranded}")
+}
 
 /// An already-ready request can still have an eligible ordinal without
 /// settled extraction coverage. Keep this predicate identical in the two
@@ -2017,8 +2034,8 @@ pub const ANALYSIS_BACKLOG_BOUND_FACTOR: i64 = 4;
 /// missed.
 pub(crate) const REMOVED_TARGET_FENCE_PREFIX: &str = "internal.cluster_job_owner_removed.";
 
-/// What the last worker inventory read knows about who can run a
-/// fragment-index request: the fresh engine digest each reporting node runs,
+/// What the last worker inventory read knows about who can run an analysis
+/// request: the fresh engine digest each reporting node runs,
 /// and the committed members (this node included) when membership could be
 /// read.
 ///
@@ -2030,8 +2047,13 @@ pub(crate) const REMOVED_TARGET_FENCE_PREFIX: &str = "internal.cluster_job_owner
 /// target is fenced as removed. So it is **stranded** exactly when no live
 /// worker runs its digest, or its target is removed
 /// ([`analysis_request_stranded_sql`] in SQL, [`Self::is_stranded`] for a row
-/// in hand). Which of the two remedies applies depends on the target
-/// ([`Self::remedy`]).
+/// in hand). Which remedy applies depends on the target ([`Self::remedy`]).
+///
+/// A subtitle-source request names no target: any member running its engine
+/// may claim it, so it is stranded exactly when no live worker's engine
+/// yields its pipeline version ([`subtitle_source_pipeline_version`]). The SQL
+/// half also spares a pending prediction, which its producer replaces; that is
+/// a Store fact, like the removed-target fence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveAnalysisEngines {
     /// Node id to the engine digest it reported inside the freshness window.
@@ -2057,6 +2079,12 @@ pub enum StrandedRemedy {
     /// absence of evidence retires nothing. It stays counted `incompatible`
     /// until the target reports again or membership removes it.
     TargetSilent,
+    /// A subtitle source, which has no target to wait for. Backfill demand is
+    /// derived from coverage, so the row is retired and the next backfill
+    /// pass finds the file again; a viewer's request is enqueued under a live
+    /// engine first. Only while every member reports
+    /// ([`LiveAnalysisEngines::every_member_reports`]).
+    SubtitleSource,
 }
 
 impl LiveAnalysisEngines {
@@ -2077,16 +2105,37 @@ impl LiveAnalysisEngines {
     /// refuse a fenced target themselves).
     #[must_use]
     pub fn is_stranded(&self, request: &AnalysisRequest) -> bool {
-        request.component == "fragment_index"
-            && !request
-                .pipeline_version
-                .starts_with(super::analysis_coordination::PIPELINE_PREFIX)
-            && request.state == "queued"
-            && request.result_cache_key.is_empty()
-            && !self
+        if request.state != "queued" || !request.result_cache_key.is_empty() {
+            return false;
+        }
+        match request.component.as_str() {
+            "fragment_index" => {
+                !request
+                    .pipeline_version
+                    .starts_with(super::analysis_coordination::PIPELINE_PREFIX)
+                    && !self
+                        .engines
+                        .values()
+                        .any(|engine| engine == &request.pipeline_version)
+            }
+            "subtitle_source" => !self
                 .engines
                 .values()
-                .any(|engine| engine == &request.pipeline_version)
+                .any(|engine| subtitle_source_pipeline_version(engine) == request.pipeline_version),
+            _ => false,
+        }
+    }
+
+    /// Whether every committed member has a fresh engine report. A subtitle
+    /// source names no target, so a silent member may be the one worker that
+    /// can still claim it: without a full inventory, none is retired.
+    #[must_use]
+    pub fn every_member_reports(&self) -> bool {
+        self.members.as_ref().is_some_and(|members| {
+            members
+                .iter()
+                .all(|member| self.engines.contains_key(member))
+        })
     }
 
     /// The remedy for a stranded request, `None` when it is not stranded.
@@ -2094,6 +2143,9 @@ impl LiveAnalysisEngines {
     pub fn remedy(&self, request: &AnalysisRequest) -> Option<StrandedRemedy> {
         if !self.is_stranded(request) {
             return None;
+        }
+        if request.component == "subtitle_source" {
+            return Some(StrandedRemedy::SubtitleSource);
         }
         Some(match self.engines.get(&request.target_node_id) {
             Some(engine) => StrandedRemedy::TargetEngine(engine.clone()),
@@ -2115,14 +2167,56 @@ impl LiveAnalysisEngines {
 /// unknown — then nothing is stranded, every row counts as before.
 pub(crate) fn analysis_request_stranded_sql(live: &str) -> String {
     let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
+    let subtitle = subtitle_source_pipeline_version("");
     format!(
-        "({live} IS NOT NULL AND component = 'fragment_index' AND state = 'queued' \
-          AND pipeline_version NOT GLOB '{coordinator}*' \
-          AND COALESCE(result_cache_key, '') = '' \
-          AND (pipeline_version NOT IN (SELECT value FROM json_each({live})) \
-            OR EXISTS (SELECT 1 FROM settings \
-              WHERE key = '{REMOVED_TARGET_FENCE_PREFIX}' || target_node_id)))"
+        "({live} IS NOT NULL AND state = 'queued' AND COALESCE(result_cache_key, '') = '' \
+          AND ((component = 'fragment_index' \
+              AND pipeline_version NOT GLOB '{coordinator}*' \
+              AND (pipeline_version NOT IN (SELECT value FROM json_each({live})) \
+                OR EXISTS (SELECT 1 FROM settings \
+                  WHERE key = '{REMOVED_TARGET_FENCE_PREFIX}' || target_node_id))) \
+            OR (component = 'subtitle_source' \
+              AND request_id NOT IN \
+                (SELECT request_id FROM background_predictions WHERE state = 'pending') \
+              AND pipeline_version NOT IN \
+                (SELECT '{subtitle}' || value FROM json_each({live})))))"
     )
+}
+
+/// The most requests one [`ClusterFragmentIndexStore::retire_stranded_subtitle_requests`]
+/// write may name: one reconciliation page.
+pub const MAX_STRANDED_SUBTITLE_RETIREMENTS: usize = 100;
+
+/// The two statements of that write, in order, for one transaction. Each
+/// binds the clock, the ids and the live engine digests as `$1`, `$2`, `$3`.
+pub(crate) fn retire_stranded_subtitle_sql() -> [String; 2] {
+    let stranded = analysis_request_stranded_sql("$3");
+    let rows = format!("request_id IN (SELECT value FROM json_each($2)) AND component = 'subtitle_source' AND cancel_requested = 0 AND {stranded}");
+    [
+        format!("INSERT INTO subtitle_source_repair_epochs (file_id, source_size, source_mtime, pipeline_version, next_epoch) SELECT file_id, source_size, source_mtime, pipeline_version, 1 FROM analysis_requests WHERE $1 >= 0 AND {rows} ON CONFLICT(file_id, source_size, source_mtime, pipeline_version) DO UPDATE SET next_epoch = next_epoch + 1"),
+        format!("UPDATE analysis_requests SET state = 'cancelled', fence = fence + 1, cancel_requested = 1, last_error_code = 'engine_changed', updated_at_ms = $1 WHERE {rows}"),
+    ]
+}
+
+/// Both stores' bound parameters for that write: the ids and the live engine
+/// digests, each a JSON array. `None` when there is nothing to do: no ids, or
+/// an empty inventory, which is unknown rather than "every engine retired".
+pub(crate) fn stranded_subtitle_parameters(
+    request_ids: &[String],
+    live: &LiveAnalysisEngines,
+) -> Result<Option<(String, String)>, StoreError> {
+    if request_ids.len() > MAX_STRANDED_SUBTITLE_RETIREMENTS {
+        return Err(StoreError::Task(
+            "too many stranded subtitle retirements in one write".to_owned(),
+        ));
+    }
+    if request_ids.is_empty() || live.engines.is_empty() {
+        return Ok(None);
+    }
+    let encode = |values: &[String]| {
+        serde_json::to_string(values).map_err(|error| StoreError::Task(error.to_string()))
+    };
+    Ok(Some((encode(request_ids)?, encode(&live.digests())?)))
 }
 
 /// Diagnose an insert refusal within the transaction that took the admission
@@ -2346,7 +2440,13 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
     /// overshoot the depth only by the batches enqueued while this replica
     /// lags (normally the last one), or skip one tick's top-up, so no
     /// quorum read is spent on it.
-    async fn subtitle_backfill_queued(&self) -> Result<i64, StoreError>;
+    ///
+    /// Rows stranded against `live_engines` are not counted; `None` (an
+    /// unknown inventory) counts every row.
+    async fn subtitle_backfill_queued(
+        &self,
+        live_engines: Option<&LiveAnalysisEngines>,
+    ) -> Result<i64, StoreError>;
 
     /// Atomically join or create a request. `None` means the bounded repair
     /// budget has been exhausted for this stamp during the preceding day.
@@ -2640,6 +2740,23 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
         replacement: &NewAnalysisRequest,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+
+    /// Retire those of `request_ids` (at most
+    /// [`MAX_STRANDED_SUBTITLE_RETIREMENTS`]) that are still stranded
+    /// subtitle sources: queued under a pipeline version no engine in `live`
+    /// yields, so no worker can claim them. The write re-evaluates the rule,
+    /// so a row claimed or already retired since it was read is left alone.
+    /// It also advances the source's repair epoch for that version, without
+    /// spending its repair allowance: request ids derive from the epoch, so
+    /// a rollback to the old engine can queue the file again.
+    /// Queue upkeep then retires the job that carried each one. Returns how
+    /// many it retired.
+    async fn retire_stranded_subtitle_requests(
+        &self,
+        request_ids: &[String],
+        live: &LiveAnalysisEngines,
+        now_ms: i64,
+    ) -> Result<u64, StoreError>;
 
     /// Terminal requests that a bulk reopen should actually act on.
     ///

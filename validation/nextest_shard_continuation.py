@@ -261,7 +261,9 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # rust-units.yml rust_units_baseline, run on ci-fleet-plurx-heavy-v1. Only
  # `runs-on` and its comments change; the archive keeps its compile-pool and
  # AWS routes.
- '.github/workflows/main-fast-lane.yml': '08ddbf83dfece705386d1471eec3f65feb0fc1787dd551c667200ce624afc3da',
+ # Then web_compile alone went back to `general` and its earlier container
+ # options: a guest cannot download its pinned tsc. No step changed.
+ '.github/workflows/main-fast-lane.yml': '9eca1c7b8a354f9825a9cba16aad57dbbcabb255c6a309910efdf5c22433cc59',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
