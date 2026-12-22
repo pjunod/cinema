@@ -9,9 +9,20 @@ import shutil
 import socket
 import subprocess
 
+# A stopping runner takes no new job and finishes the one it has. That needs
+# SIGTERM for the runner alone (mixed), a runner that waits the whole job limit
+# (`runner.timeout`, 3h unless set) and a systemd that waits longer than both.
+SHUTDOWN_TIMEOUT = "3h"
+STOP_MINUTES = 181
+GRACEFUL_STOP = f"KillMode=mixed\nTimeoutStopSec={STOP_MINUTES}min\n"
+# Stopping a retired runner blocks until its job ends, inside the guest and in
+# the host's `incus exec` around it, which also needs time for everything else.
+STOP_WAIT = STOP_MINUTES * 60 + 240
+GUEST_WAIT = STOP_WAIT + 2100
 
-def run(*args, **kwargs):
-    result = subprocess.run(args, capture_output=True, text=True, timeout=2100, **kwargs)
+
+def run(*args, timeout=2100, **kwargs):
+    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, **kwargs)
     if result.returncode:
         raise RuntimeError(f"{args[0]} failed ({result.returncode}): {result.stderr.strip()}")
     return result.stdout
@@ -38,7 +49,7 @@ def configuration(source, labels, cpus):
     memory_gib = 6 if "ci-coverage" in labels else 7
     total_gib = 10 if "ci-coverage" in labels else 14
     def runner(section):
-        section = field(field(section, "capacity", "1"), "shutdown_timeout", "30m")
+        section = field(field(section, "capacity", "1"), "shutdown_timeout", SHUTDOWN_TIMEOUT)
         section = field(section, "labels", "\n" + "".join(f"    - {label}:host\n" for label in labels).rstrip())
         match = re.search(r"^  envs:(.*)\n", section, re.M)
         if not match:
@@ -124,6 +135,21 @@ def restart_when_idle(unit, pending, changed, containers, execute=run):
     return True
 
 
+def budget_dropin(cpus, memory_gib, total_gib):
+    return f"[Service]\nMemoryHigh={memory_gib - 1}G\nMemoryMax={memory_gib}G\nMemorySwapMax={total_gib - memory_gib}G\nCPUQuota={cpus * 100}%\nRestart=always\nRestartSec=5\n{GRACEFUL_STOP}Environment=CARGO_BUILD_JOBS=1\nEnvironment=RUST_TEST_THREADS=2\n"
+
+
+def retired_dropin(unit):
+    # A GitHub runner is only ever retired idle and has no such drain.
+    return "[Service]\n" + (GRACEFUL_STOP if unit.startswith("forgejo-runner") else "TimeoutStopSec=30min\n")
+
+
+def stop_retired(units, execute=run):
+    """Stop them together, so the wait is one job limit however many there are."""
+    if units:
+        execute("systemctl", "disable", "--now", *sorted(units), timeout=STOP_WAIT)
+
+
 def guest(spec):
     unit, labels = spec["unit"], spec["labels"]
     if not re.fullmatch(r"forgejo-runner-gha-[a-z0-9-]+\.service", unit):
@@ -170,14 +196,13 @@ def guest(spec):
     cpus = 2 if coverage else 3
     memory_gib = 6 if coverage else 7
     total_gib = 10 if coverage else 14
-    changed |= write_owned(directory / "20-resource-budget.conf", f"[Service]\nMemoryHigh={memory_gib - 1}G\nMemoryMax={memory_gib}G\nMemorySwapMax={total_gib - memory_gib}G\nCPUQuota={cpus * 100}%\nRestart=always\nRestartSec=5\nTimeoutStopSec=30min\nEnvironment=CARGO_BUILD_JOBS=1\nEnvironment=RUST_TEST_THREADS=2\n")
+    changed |= write_owned(directory / "20-resource-budget.conf", budget_dropin(cpus, memory_gib, total_gib))
     for other in set(retired):
         directory = Path("/etc/systemd/system") / (other + ".d")
         directory.mkdir(exist_ok=True)
-        write_owned(directory / "20-drain.conf", "[Service]\nTimeoutStopSec=30min\n")
+        write_owned(directory / "20-drain.conf", retired_dropin(other))
     run("systemctl", "daemon-reload")
-    for other in set(retired):
-        run("systemctl", "disable", "--now", other)
+    stop_retired(set(retired))
     run("systemctl", "enable", unit)
     containers = run("docker", "ps", "--filter", "name=ACTIONS-TASK-", "--format", "{{.Names}}").splitlines()
     for name in containers:
@@ -204,7 +229,7 @@ def main():
         instance = instances.get(spec["vm"])
         if not instance or instance["location"] != host or instance["status"] != "Running":
             raise RuntimeError("reconciliation requires an existing local running guest")
-        result = run("incus", "exec", "--project", project, spec["vm"], "--", "python3", "-", "--guest", json.dumps(spec), input=Path(__file__).read_text())
+        result = run("incus", "exec", "--project", project, spec["vm"], "--", "python3", "-", "--guest", json.dumps(spec), input=Path(__file__).read_text(), timeout=GUEST_WAIT)
         print(result.strip())
 
 

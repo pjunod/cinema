@@ -193,12 +193,13 @@ sudo systemctl set-property user-1000.slice MemoryHigh=4G MemoryMax=6G MemorySwa
 ```
 
 Each guest runner's `config.yml` keeps `capacity: 1`,
-`shutdown_timeout: 30m`, `CARGO_BUILD_JOBS: "1"` and `RUST_TEST_THREADS: "2"`
+`shutdown_timeout: 3h`, `CARGO_BUILD_JOBS: "1"` and `RUST_TEST_THREADS: "2"`
 under `runner.envs`, plus the table's resource flags under `container.options`.
 Its `20-resource-budget.conf` systemd drop-in sets `MemoryHigh=6G`,
 `MemoryMax=7G`, `MemorySwapMax=7G`, `CPUQuota=300%`. Coverage uses 5G/6G/4G
 and 200% CPU. Both set
-`Restart=always`, `RestartSec=5` and `TimeoutStopSec=30min`. Reconcile again after a job finishes to apply a deferred restart; do not
+`Restart=always`, `RestartSec=5`, `KillMode=mixed` and `TimeoutStopSec=181min`
+(why: ["A stop waits for the job"](#a-stop-waits-for-the-job)). Reconcile again after a job finishes to apply a deferred restart; do not
 stop a daemon or reboot a VM with a live job.
 
 [`deploy/runner-recovery/`](../../deploy/runner-recovery/) installs a
@@ -326,7 +327,7 @@ directory and loaded it again, and the runner was back `idle` in Forgejo
 twenty seconds later.
 
 One difference there is not cosmetic. `systemctl stop` drains — the Linux
-installer raises `TimeoutStopSec` to thirty minutes so that it can — and
+installer raises `TimeoutStopSec` to 181 minutes so that it can — and
 `launchctl bootout` does not: SIGTERM, then SIGKILL about twenty seconds later,
 which on that runner is a killed Xcode build. So on macOS the idle check is the
 whole safety mechanism rather than a courtesy, and it is stricter: the daemon
@@ -585,9 +586,38 @@ cat /var/lib/plurx-ci-janitor/last-run.json      # the last pass, in one line
 plurx-ci-janitor --dry-run                       # decide out loud, delete nothing
 ```
 
-The installer also drops `TimeoutStopSec=30min` onto every runner unit. Without
-it systemd kills a running job ninety seconds into a graceful stop, and the
-janitor becomes the thing that breaks CI.
+### A stop waits for the job
+
+The installer also drops `KillMode=mixed` and `TimeoutStopSec=181min` onto every
+runner unit; `plurx-runner-reconcile` writes the same two into its guests.
+Without them systemd signals the job's own processes along with the runner and
+kills whatever is left ninety seconds later, and the janitor becomes the thing
+that breaks CI.
+
+- **`KillMode=mixed`** sends SIGTERM to the runner alone. It stops taking jobs
+  and finishes the one it has, for up to its `runner.shutdown_timeout`.
+- **181 minutes** is the longest job, `runner.timeout` (3h unless set), plus a
+  minute, so systemd never cuts a drain short. It was thirty minutes, which
+  outlasted the ninety-second default but not a long job. A runner with a
+  longer `runner.timeout` needs a longer value in a later drop-in.
+- **`runner.shutdown_timeout`** must be at least `runner.timeout` too. The
+  reconciler writes `3h`. The janitor installer does not edit runner configs:
+  ci-fleet's agent raises the value once the unit leaves room for it, with one
+  drain and restart per runner.
+
+With all three, ci-fleet's Drain stops a busy runner at once, and the runner
+takes no further job. Without them the agent waits for a moment with no job, and
+the runner can take another until then.
+
+An idle runner still stops at once. `systemctl stop` or `restart` on a busy one
+now blocks for as long as the job runs, so use `--no-block` or drain it first.
+**Drain before a reboot as well**: systemd forces a reboot or power-off through
+after 30 minutes (`JobTimeoutSec` on `reboot.target`) whatever a unit asks for,
+so the longer value neither delays a reboot further nor protects a job past it.
+
+The janitor's own cache reset is stricter than this and unchanged: it needs a
+drain longer than the job limit that also fits its 20-minute stop budget
+(`PLURX_JANITOR_STOP_TIMEOUT`), so a runner with a 3h limit defers the reset.
 
 ## What this deliberately does not do
 

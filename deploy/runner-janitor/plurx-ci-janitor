@@ -276,10 +276,14 @@ import sys
 def seconds(value):
     if value == "infinity":
         return float("inf")
-    match = re.fullmatch(r"([1-9][0-9]*)(s|min|m|h)", value)
-    if not match:
-        raise ValueError("unrecognized duration")
-    return int(match[1]) * {"s": 1, "m": 60, "min": 60, "h": 3600}[match[2]]
+    # systemd prints a span in parts: 181min reads back as `3h 1min`.
+    total = 0
+    for part in value.split(" "):
+        match = re.fullmatch(r"([1-9][0-9]*)(s|min|m|h)", part)
+        if not match:
+            raise ValueError("unrecognized duration")
+        total += int(match[1]) * {"s": 1, "m": 60, "min": 60, "h": 3600}[match[2]]
+    return total
 
 try:
     unit = dict(line.split("=", 1) for line in sys.argv[2].splitlines())

@@ -162,6 +162,27 @@ class RunnerReconcileCase(unittest.TestCase):
         loader.exec_module(module)
         return module
 
+    def test_a_stopping_runner_finishes_its_job(self):
+        module = self.swap_module()
+        source = "runner:\n  timeout: 3h\n  shutdown_timeout: 30m\n  envs: {}\ncontainer:\n  options: old\n"
+        self.assertIn("  shutdown_timeout: 3h\n", module.configuration(source, ["general"], 3))
+        for text in (module.budget_dropin(3, 7, 14),
+                     module.retired_dropin("forgejo-runner-gha-old.service")):
+            self.assertIn("\nKillMode=mixed\nTimeoutStopSec=181min\n", text)
+        # Not this drain contract: GitHub's service is only stopped when idle.
+        self.assertNotIn("KillMode", module.retired_dropin("actions.runner.old.service"))
+
+    def test_reconcile_outwaits_the_retired_runners_it_stops(self):
+        module = self.swap_module()
+        calls = []
+        module.stop_retired({"b.service", "a.service"}, lambda *args, **kwargs: calls.append((args, kwargs)))
+        module.stop_retired(set(), lambda *args, **kwargs: calls.append((args, kwargs)))
+        # One call stops both side by side; two calls could wait twice as long.
+        self.assertEqual(calls, [(("systemctl", "disable", "--now", "a.service", "b.service"),
+                                  {"timeout": module.STOP_WAIT})])
+        self.assertGreater(module.STOP_WAIT, 181 * 60)
+        self.assertGreater(module.GUEST_WAIT, module.STOP_WAIT)
+
     def test_swap_refuses_to_consume_disk_reserve(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
