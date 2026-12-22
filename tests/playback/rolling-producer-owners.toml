@@ -5130,7 +5130,6 @@ must_catch = [
 "crates/plurxd-http/src/http/internal_activity.rs" = 1
 "crates/plurxd-http/src/http/tests.rs" = 1
 "crates/plurxd-media-core/src/chapter_markers.rs" = 1
-"crates/plurxd-media-core/src/dv_disk.rs" = 4
 "crates/plurxd-media-core/src/ffmpeg.rs" = 2
 "crates/plurxd-media-core/src/fragindex.rs" = 1
 "crates/plurxd-media-core/src/live_tv.rs" = 3
@@ -5377,7 +5376,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/tests/chunk_06.rs" = 12
 # Split negotiation bounds the existing quorum capability observation
 # inside the public start deadline.
-"crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 13
+"crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 15
 "crates/plurxd-http/src/http/hls/tests/route_view.rs" = 1
 "crates/plurxd-http/src/http/images.rs" = 13
 "crates/plurxd-http/src/http/images/tests.rs" = 5
@@ -5482,6 +5481,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/decode_facts/source_session.rs" = 5
 "crates/plurxd-media-core/src/decode_facts/tests.rs" = 6
 "crates/plurxd-media-core/src/dv_disk.rs" = 7
+"crates/plurxd-media-core/src/dv_disk/capacity.rs" = 7
+"crates/plurxd-media-core/src/dv_disk/capacity_tests.rs" = 6
 "crates/plurxd-media-core/src/dv_disk/tests.rs" = 4
 "crates/plurxd-media-core/src/dv_runtime.rs" = 8
 "crates/plurxd-media-core/src/dv_segment.rs" = 15
@@ -5556,7 +5557,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Two waits use the same deadline for the owned phase and clock reads. A test bounds slot reuse.
 "crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 7
 "crates/plurxd-media-core/src/subtitles.rs" = 9
-"crates/plurxd-media-core/src/subtitles/tests.rs" = 10
+# The shared-flight test waits, bounded, for the detached flight to publish its sidecar.
+"crates/plurxd-media-core/src/subtitles/tests.rs" = 12
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 28
 # This is the same bounded return-segment poll counted under all-async-sleeps.
 # The owned Profile 8.1 candidate has one fixed producer budget.
@@ -7283,6 +7285,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # +3 #1595 (d722b0c36): test-only, in http/hls/tests/processed_upgrade_runs.rs;
 # two 2 s test timeouts (registration seam, staging join) and the 260 ms
 # control-cadence sleep.
+# +2 #2838 (staged-upgrade withdrawal reporting): test-only, in
+# http/hls/tests/processed_upgrade_runs.rs; one helper polls the status every
+# 5 ms inside a 5 s timeout on the test's own task. Expiry fails the test. No
+# new task, producer or process.
 # Sharing outage policy (A6 M1): +4. SessionGrace::resolve_from bounds one
 # recovery wait with timeout_at and UnknownSpan paces its re-reads with
 # sleep, both on the owner's own task (no new task or timer owner); two
@@ -8033,7 +8039,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/live_tv.rs" = 2
 "crates/plurxd-media-core/src/live_tv/atsc_audio_tests.rs" = 3
 "crates/plurxd-media-core/src/live_tv/caption_probe.rs" = 5
-"crates/plurxd-media-core/src/live_tv/tests.rs" = 6
+"crates/plurxd-media-core/src/live_tv/tests.rs" = 7
 "crates/plurxd-media-core/src/live_tv/videotoolbox_tests.rs" = 5
 "crates/plurxd-media-core/src/m7_copy.rs" = 1
 "crates/plurxd-media-core/src/macos_video.rs" = 7
@@ -8338,7 +8344,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/hevc_census.rs" = 6
 "crates/plurxd-media-core/src/live_tv.rs" = 14
 "crates/plurxd-media-core/src/live_tv/atsc_audio_tests.rs" = 1
-"crates/plurxd-media-core/src/live_tv/tests.rs" = 15
+"crates/plurxd-media-core/src/live_tv/tests.rs" = 17
 "crates/plurxd-media-core/src/live_tv/videotoolbox_tests.rs" = 1
 "crates/plurxd-media-core/src/live_tv/webhook.rs" = 2
 "crates/plurxd-media-core/src/media_pool.rs" = 3
@@ -9586,7 +9592,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-media-core/src/cachekeep.rs" = 10
 "crates/plurxd-media-core/src/chapter_markers.rs" = 5
 "crates/plurxd-media-core/src/copyseg.rs" = 1
-"crates/plurxd-media-core/src/dv_disk.rs" = 4
+"crates/plurxd-media-core/src/dv_disk.rs" = 5
 "crates/plurxd-media-core/src/dv_disk/tests.rs" = 1
 # A readiness error kills and joins the window helper before the owner can retry.
 "crates/plurxd-media-core/src/dv_runtime.rs" = 15
@@ -9759,6 +9765,8 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 2
 "crates/plurxd-http/src/lib.rs" = 1
 "crates/plurxd-http/src/sharing_host.rs" = 1
+"crates/plurxd-media-core/src/dv_disk.rs" = 1
+"crates/plurxd-media-core/src/dv_disk/capacity_tests.rs" = 1
 "crates/plurxd-media-core/src/dv_segment.rs" = 1
 "crates/plurxd-media-core/src/dv_segment/window_run.rs" = 2
 "crates/plurxd-media-core/src/ffmpeg/tests.rs" = 3
