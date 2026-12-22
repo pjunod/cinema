@@ -537,13 +537,10 @@ not tests claimed to exist or pass.
    Store protocol with exact identity, proof, and repeatable acknowledgement.
 4. **No queue purge to manufacture progress.** Accepted work and consumer
    identities survive recovery; history retention is not useful completion.
-   Work that no live worker can claim is different: an engine change strands
-   queued requests that name the old engine, and leaving them holds the queue
-   shut. Once every member has reported its engine, the background reconciler
-   moves a viewer's request to a live engine before retiring the old row. It
-   retires subtitle backfill rows without a successor, because that demand is
-   derived from coverage: while backfill is on, a later pass finds the file
-   again once the retired row has settled (two minutes).
+   Requests that name an engine no node runs are different: nothing can claim
+   them. Once every member has reported its engine, the reconciler retires
+   them: a viewer's request after a live successor is secured, a backfill
+   request without one, since an enabled backfill finds the file again.
 5. **No toggle for crash recovery correctness.** This is automatic internal
    infrastructure. Maintenance pause is a meaningful operator control, not a
    Developer feature gate for an unfinished fix.
