@@ -45,7 +45,7 @@ and is kept per layout so switching back restores it):
 Themes: the three shipped themes (**Classic**, **Terminal**, **noirr**)
 are untouched. Five proposed additions: **Amber**, **Giallo**, **Silver**,
 **Void**, **VHS** (§4). Giallo and Silver fill the two slots
-[BRAND.md](../../brand/BRAND.md) has reserved since the kit was drawn
+[BRAND.md](../brand/BRAND.md) has reserved since the kit was drawn
 ("giallo / silver — someday").
 
 The mockups, one file per surface class:
@@ -171,7 +171,7 @@ environment). Layouts map to navigation scaffolds, not shared code:
 | guide | vertical channel list (now/next) | guide grid | full-screen guide grid (the natural home) |
 
 The theater TV row adopts the decisions already recorded in
-[brand/NOIRR_PLAYER.md](../../brand/NOIRR_PLAYER.md): one quiet nav row,
+[docs/brand/NOIRR_PLAYER.md](../brand/NOIRR_PLAYER.md): one quiet nav row,
 focused title owns the upper half, landscape cards for in-progress /
 posters for browsing, no admin surfaces on the television, playback in
 true black. TV focus is always scale + ring + depth together — never
@@ -256,7 +256,7 @@ video items.
 collapsed behind one control.*
 
 ![theater on TV](../img/mockups/tv-theater-noirr.png)
-*The TV expression follows brand/NOIRR_PLAYER.md: quiet nav row, focused
+*The TV expression follows docs/brand/NOIRR_PLAYER.md: quiet nav row, focused
 title owns the upper half.*
 
 ### 3.4 `deck` — the operator's console

@@ -370,7 +370,7 @@ VIEW ModelView
 class MappingFailClosedTests(unittest.TestCase):
     def test_unreviewed_fable_mapping_cannot_be_accepted(self) -> None:
         mapping = copy.deepcopy(formal.read_json(formal.MAPPING_PATH, "test mapping"))
-        mapping["model_file"] = "verification/durable-jobs/__runner_test_missing__.tla"
+        mapping["model_file"] = "formal/durable-jobs/__runner_test_missing__.tla"
         mapping["model_sha256"] = None
         mapping["source_mapping"] = {"status": "pending_fable_authority", "tables": []}
         drift, _ = formal.mapping_inputs(mapping)
@@ -384,13 +384,13 @@ class MappingFailClosedTests(unittest.TestCase):
             if args == ("rev-parse", "--verify", "HEAD^{tree}"):
                 return ["b" * 40]
             if args == ("diff", "--name-only", "-z", "HEAD", "--"):
-                return ["verification/durable-jobs/DurableJobs.tla"]
+                return ["formal/durable-jobs/DurableJobs.tla"]
             if args == ("ls-files", "--others", "--exclude-standard", "-z"):
-                return ["verification/durable-jobs/smoke.cfg"]
+                return ["formal/durable-jobs/smoke.cfg"]
             self.fail(f"unexpected git identity request: {args}")
 
         mapping = {
-            "model_file": "verification/durable-jobs/DurableJobs.tla",
+            "model_file": "formal/durable-jobs/DurableJobs.tla",
             "configs": {"smoke.cfg": {}},
             "source_mapping": {"tables": []},
         }
@@ -399,8 +399,8 @@ class MappingFailClosedTests(unittest.TestCase):
         self.assertEqual(result["commit"], "a" * 40)
         self.assertEqual(result["tree"], "b" * 40)
         self.assertTrue(result["dirty"])
-        self.assertIn("verification/durable-jobs/smoke.cfg", result["untracked_paths"])
-        self.assertIn("verification/durable-jobs/smoke.cfg", result["governed_dirty_paths"])
+        self.assertIn("formal/durable-jobs/smoke.cfg", result["untracked_paths"])
+        self.assertIn("formal/durable-jobs/smoke.cfg", result["governed_dirty_paths"])
 
 
 class TLCMetadataCleanupTests(unittest.TestCase):

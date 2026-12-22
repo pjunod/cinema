@@ -1938,7 +1938,7 @@ test_anchor = "func testCiphertextTamperingCannotRecoverOrFetchTheUpstream"
 id = "apple.tv-settings-visible-picker-names"
 commits = ["969d22611974bd79616ad36cda09e27e049bcd05"]
 source = "clients/apple/Sources/SettingsView.swift"
-source_anchor = "struct SettingsPicker<Selection: Hashable, Content: View>: View"
+source_anchor = "struct SettingsPicker<Selection: Hashable"
 test = "clients/apple/UITests/TVSecondaryNavigationTests.swift"
 test_anchor = "func testSettingsPickerHelpReportAndExactReturn"
 

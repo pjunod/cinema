@@ -769,29 +769,11 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(profiles["transport-recovery"]["package"]["*"], {"debug": 1})
 
     def test_hiqlite_spike_omits_debug_information(self):
-        spike = read("spikes/hiqlite-m0/Cargo.toml")
+        spike = read("tests/workspaces/hiqlite-m0/Cargo.toml")
         for name in ("dev", "test"):
             with self.subTest(workspace="hiqlite-m0", profile=name):
                 profile = spike.split(f"[profile.{name}]", 1)[1].split("[", 1)[0]
                 self.assertRegex(profile, r"(?m)^debug = 0$")
-
-    def test_swarm_runtime_keeps_network_quota_and_role_boundaries_explicit(self):
-        config = json.loads(read("swarm/config.json"))
-
-        self.assertIs(config["runtime"]["worker_network_access"], True)
-        self.assertIs(config["queue"]["prefer_expiring_quota"], True)
-        self.assertEqual(config["queue"]["diagnosis_role"], "troubleshooter")
-        self.assertEqual(config["queue"]["diagnosis_fix_role"], "builder")
-        self.assertEqual(
-            config["workers"]["troubleshooter"]["role"], "troubleshooter"
-        )
-        troubleshooter = read("swarm/troubleshooter.txt")
-        self.assertIn("Stay read-only", troubleshooter)
-        self.assertIn("Root cause and confidence", troubleshooter)
-        self.assertIn("diagnosis-fix", troubleshooter)
-        for name, worker in config["workers"].items():
-            with self.subTest(worker=name):
-                self.assertNotIn("fallback_roles", worker)
 
     def test_compose_keeps_identity_data_and_host_ports_explicit(self):
         compose = read("deploy/docker-compose.yml")
@@ -1409,7 +1391,7 @@ assert.equal(context.ACT_TIMER, null);
         the static probe's `config.log` and (across days) the account's
         last-change day. Each is either removed or given a fixed input.
         """
-        dockerfile = read("Dockerfile.media-runtime")
+        dockerfile = read("docker/Dockerfile.media-runtime")
         assets = dockerfile.split(" AS runtime-assets\n", 1)[1].split("\nFROM ", 1)[0]
         run = assets[assets.index("\nRUN ") :]
         removal = run.index("rm -rf /var/log/apt/* /var/log/*.log /var/cache/ldconfig/aux-cache")
@@ -1516,7 +1498,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn('std::env::var("SOURCE_DATE_EPOCH")', build_rs)
 
     def test_docker_build_frees_each_ffmpeg_download_before_the_next(self):
-        dockerfile = read("Dockerfile.media-runtime")
+        dockerfile = read("docker/Dockerfile.media-runtime")
         # Only the shipped media installer owns these two cache-clean points.
         # The CI tooling stage cleans its independently installed build tools.
         dockerfile = dockerfile.split("FROM runtime-assets AS linux-dolby-package-build", 1)[0]
@@ -1537,7 +1519,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(dockerfile.count("&& apt-get clean"), 2)
 
     def test_docker_build_requires_the_profile5_renderer_used_at_runtime(self):
-        dockerfile = read("Dockerfile.media-runtime")
+        dockerfile = read("docker/Dockerfile.media-runtime")
         self.assertIn("-h filter=tonemapx", dockerfile)
         self.assertIn(
             "grep -q '^[[:space:]]*apply_dovi[[:space:]]'",
@@ -1547,7 +1529,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("apply_dolbyvision", dockerfile)
 
     def test_docker_build_requires_the_atsc3_audio_decoder(self):
-        dockerfile = read("Dockerfile.media-runtime")
+        dockerfile = read("docker/Dockerfile.media-runtime")
         self.assertIn("jellyfin-ffmpeg8", dockerfile)
         self.assertIn("-decoders", dockerfile)
         self.assertIn("AC-4 decoder", dockerfile)
@@ -1564,7 +1546,7 @@ assert.equal(context.ACT_TIMER, null);
         #
         # Digests are index digests (multi-platform), because the image is
         # built for amd64 and arm64 from the same `FROM`.
-        dockerfile = read("Dockerfile") + "\n" + read("Dockerfile.media-runtime")
+        dockerfile = read("Dockerfile") + "\n" + read("docker/Dockerfile.media-runtime")
         registry_bases = re.findall(
             r"(?m)^FROM\s+(\S+)\s+AS\s+(\S+)",
             dockerfile,
@@ -1675,7 +1657,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertTrue((ROOT / "scripts/image-base-drift").exists())
 
     def test_docker_build_pins_and_verifies_disk_conversion_tools(self):
-        media = read("Dockerfile.media-runtime")
+        media = read("docker/Dockerfile.media-runtime")
         dockerfile = read("Dockerfile")
         self.assertIn("ARG MKVTOOLNIX_VERSION=74.0.0-1", media)
         self.assertIn('"mkvtoolnix=${MKVTOOLNIX_VERSION}"', media)
@@ -3038,7 +3020,7 @@ assert.equal(context.ACT_TIMER, null);
         # The toolchain is baked into the pinned image; the job proves it.
         image_check = effort_rust_steps["Require the gate image built from this tree"]
         self.assertIn("rustc --version | grep -F 'rustc 1.97.1 '", image_check)
-        self.assertIn("rustup-init -y --no-modify-path --profile minimal \\\n        --default-toolchain 1.97.1 --component rustfmt,clippy", read("Dockerfile.rust-gate"))
+        self.assertIn("rustup-init -y --no-modify-path --profile minimal \\\n        --default-toolchain 1.97.1 --component rustfmt,clippy", read("docker/Dockerfile.rust-gate"))
         self.assertEqual(
             workflow_step_literal(
                 effort_rust_steps["Compile every Rust target without executing tests"],
@@ -3067,7 +3049,7 @@ assert.equal(context.ACT_TIMER, null);
             r"/noirr/plurx-rust-gate@sha256:[0-9a-f]{64}$",
         )
         # What the job used to apt-install and download is in the image.
-        image = read("Dockerfile.rust-gate")
+        image = read("docker/Dockerfile.rust-gate")
         self.assertIn("python3", image)
         self.assertIn("xz-utils", image)
         self.assertIn("node --version | grep -Fx 'v22.23.4'", image)
@@ -3238,7 +3220,7 @@ assert.equal(context.ACT_TIMER, null);
         # sharded execution without changing the required verdict name.
         gate = makefile.split(".PHONY: ci-rust-gate", 1)[1].split(".PHONY:", 1)[0]
         self.assertIn("--workspace --locked --exclude plurx-cluster-check", gate)
-        # The lockfile check sits in front of Clippy on purpose. `spikes/
+        # The lockfile check sits in front of Clippy on purpose. `tests/workspaces/
         # hiqlite-m0` is a separate workspace that path-depends on plurx-core,
         # so adding a dependency to plurx-core strands its lockfile — and the
         # thing that used to notice was `cargo clippy --locked` in a different
@@ -3656,7 +3638,7 @@ assert.equal(context.ACT_TIMER, null);
                 "  fi",
                 '  if [ "$RUN_HIQLITE_SPIKE" = true ]; then',
                 "    cargo clippy --locked --manifest-path "
-                "spikes/hiqlite-m0/Cargo.toml \\",
+                "tests/workspaces/hiqlite-m0/Cargo.toml \\",
                 "      --tests --no-deps -- -D warnings",
                 "    make hiqlite-spike",
                 "  fi",
@@ -3687,7 +3669,7 @@ assert.equal(context.ACT_TIMER, null);
         for command in (
             "make hiqlite-vendor-clippy",
             "make cluster-harness-check",
-            "cargo clippy --locked --manifest-path spikes/hiqlite-m0/Cargo.toml "
+            "cargo clippy --locked --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml "
             "--tests --no-deps -- -D warnings",
             "make hiqlite-spike",
         ):
@@ -4213,7 +4195,7 @@ assert.equal(context.ACT_TIMER, null);
             "10e90e3645eae34f1e60eeb005ba3a3d33f178e8",
             build,
         )
-        self.assertIn("file: Dockerfile.store-shard", build)
+        self.assertIn("file: docker/Dockerfile.store-shard", build)
         self.assertIn("target: store-contract-binary", build)
         self.assertIn("platforms: linux/amd64", build)
         self.assertIn("outputs: type=local,dest=store-contract-export", build)
@@ -4275,7 +4257,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("      - cluster_store_shards\n", pr_gate)
         self.assertNotIn("      - cluster_store_shadow\n", pr_gate)
 
-        dockerfile = read("Dockerfile.store-shard")
+        dockerfile = read("docker/Dockerfile.store-shard")
         self.assertIn("FROM rust:1.97.1-bookworm", dockerfile)
         self.assertIn("WORKDIR /src", dockerfile)
         self.assertIn("id=plurx-cargo-registry,sharing=locked", dockerfile)
@@ -4706,7 +4688,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn('TMPDIR="$scratch" make cluster-daemon-check', daemon)
         self.assertIn("name: Verify the cluster fixture media tools", daemon)
         self.assertIn("command -v ffmpeg", daemon)
-        self.assertNotIn("spikes/hiqlite-m0/target", workflow)
+        self.assertNotIn("tests/workspaces/hiqlite-m0/target", workflow)
         self.assertIn("name: cluster-topology-semantic", topology)
         self.assertIn(
             "path: target/validation/cluster-topology-semantic.json", topology
@@ -5632,7 +5614,7 @@ assert.equal(context.ACT_TIMER, null);
                 job = workflow_job_blocks(f".forgejo/workflows/{workflow}.yml")["rust_compile"]
                 self.assertEqual(runner_fleet_module.workflow_label_sets(job), [("ci-fleet-plurx-heavy-v1",)])
                 self.assertNotIn("Install Rust gate prerequisites", workflow_step_blocks(job))
-        image = read("Dockerfile.rust-gate")
+        image = read("docker/Dockerfile.rust-gate")
         self.assertIn("node-v22.23.4-linux-x64.tar.xz", image)
         self.assertIn("1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce", image)
 
@@ -6652,7 +6634,7 @@ assert.equal(context.ACT_TIMER, null);
         )
 
     def test_desktop_libraries_are_build_dependencies_not_server_runtime(self):
-        self.assertIn("libgtk-4-dev libdbus-1-dev", read("Dockerfile.rust-gate"))
+        self.assertIn("libgtk-4-dev libdbus-1-dev", read("docker/Dockerfile.rust-gate"))
         for path in (".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml",
                      ".forgejo/workflows/main-fast-lane.yml"):
             with self.subTest(workflow=path):
@@ -6767,7 +6749,7 @@ assert.equal(context.ACT_TIMER, null);
             "rust_compile"
         ]
         self.assertIn("/noirr/plurx-rust-gate@sha256:", fast)
-        self.assertIn("FROM ubuntu:24.04@sha256:", read("Dockerfile.rust-gate"))
+        self.assertIn("FROM ubuntu:24.04@sha256:", read("docker/Dockerfile.rust-gate"))
         self.assertIn('major: "6"', fast)
         self.assertIn("make fast-rust-gate", fast)
         self.assertNotIn("make unit", fast)

@@ -1,0 +1,9 @@
+# Media3 renames every format of a merged item, so the id configured on a
+# sidecar never matches on its own while a file plays directly.
+[[fixes]]
+id = "android.direct-play-sidecar-captions"
+commits = ["63b68a02439ff8b0cb3bd39cf1f41f2c8432a654"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/NativeSubtitleRetry.kt"
+source_anchor = "internal fun Tracks.sidecarTextTrack(configuredId: String): Pair<TrackGroup, Int>? ="
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DirectPlaySidecarCaptionTest.kt"
+test_anchor = "@Test fun aSavedTrackBesideADirectlyPlayedFileIsFoundAndDrawsItsCaption() {"

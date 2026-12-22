@@ -348,7 +348,7 @@ def runtime_contract(args, runtime):
         provider = runtime.get('compose_service')
         if not isinstance(provider, dict) or provider.get('build', {}).get('context') != str(ROOT):
             raise ValueError('Docker provider must build the current source checkout')
-        if provider.get('build', {}).get('dockerfile') != 'Dockerfile.pi':
+        if provider.get('build', {}).get('dockerfile') != 'docker/Dockerfile.pi':
             raise ValueError('Docker provider must select the managed Pi Dockerfile')
         docker_files(args, runtime)
 
@@ -417,7 +417,7 @@ def prepare_compose_runtime(existing_profile=None):
         service = value.get('compose_service') if isinstance(value, dict) else None
         if not isinstance(value, dict) or value.get('schema') != 1 or not isinstance(service, dict):
             raise ValueError('Pi runtime provider omitted its versioned Compose service')
-        if service.get('build', {}).get('context') != str(ROOT) or service.get('build', {}).get('dockerfile') != 'Dockerfile.pi':
+        if service.get('build', {}).get('context') != str(ROOT) or service.get('build', {}).get('dockerfile') != 'docker/Dockerfile.pi':
             raise ValueError('Pi runtime provider must build the current Pi checkout')
         if set(service) - {'image', 'build', 'devices', 'group_add', 'environment'}:
             raise ValueError('Pi runtime provider returned unsupported Compose settings')
