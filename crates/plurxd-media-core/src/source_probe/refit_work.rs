@@ -14,6 +14,11 @@
 //! attempt resumes there. It is listed, cancellable and retryable from the
 //! background-jobs page; a failed or cancelled identity is not demanded
 //! again until its source changes or an administrator retries it.
+//!
+//! A title is fitted twice ([`Method`]): first quickly, from a sample of its
+//! pictures (`docs/streaming/FEL-RPU-REFIT-QUICK.md`), then in full. Each is
+//! an ordinary job of its own identity, and the full table replaces the quick
+//! one.
 #[cfg(any(test, feature = "test-support"))]
 #[path = "refit_work_tests.rs"]
 pub mod tests;
@@ -31,8 +36,8 @@ use plurx_core::{
     error::StoreError,
     store::{
         background_jobs::{
-            CancelJob, CandidateCursor, ClaimJob, EnqueueJob, EnqueueOutcome, JobKind, JobPayload,
-            JobRequest, JobSettlement, JobState, PrioritizedEnhancementJob,
+            BackgroundJob, CancelJob, CandidateCursor, ClaimJob, EnqueueJob, EnqueueOutcome,
+            JobKind, JobPayload, JobRequest, JobSettlement, JobState, PrioritizedEnhancementJob,
         },
         dv_refit_jobs::{
             RebindRefit, RecentPosition, RefitDemand, RefitSceneRow, RefitTitle, RefitWalk,
@@ -40,13 +45,17 @@ use plurx_core::{
     },
     transcode::{
         dv_refit::FIT_VERSION,
+        dv_refit_quick::QUICK_FIT_VERSION,
         dv_refit_title::{self, RefitSource},
     },
 };
 use std::{
     future::Future,
     pin::Pin,
-    sync::{atomic::AtomicI64, Arc},
+    sync::{
+        atomic::{AtomicI64, AtomicU32, Ordering::Relaxed},
+        Arc,
+    },
 };
 use tokio_util::sync::CancellationToken;
 
@@ -67,6 +76,59 @@ pub(super) struct RefitTask {
     probe_pipeline: String,
     probe_after: Option<CandidateCursor>,
 }
+
+/// The two fits of a title. They differ in what the helper decodes and in
+/// how the title is judged, so each has its own helper identity and version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Method {
+    /// Minutes: the title's random-access pictures.
+    Quick,
+    /// Hours: every picture. Its verdict is the title's.
+    Full,
+}
+
+impl Method {
+    /// A quick fit that can start comes before any full one: it costs a small
+    /// share of a full fit, and gives most of its result. A title's own full
+    /// fit also waits for its quick one ([`quick_first`]).
+    pub(super) const ORDER: [Self; 2] = [Self::Quick, Self::Full];
+
+    pub(super) fn version(self) -> &'static str {
+        match self {
+            Self::Quick => QUICK_FIT_VERSION,
+            Self::Full => FIT_VERSION,
+        }
+    }
+
+    pub(super) fn helper(self, tools: &ToolSet) -> String {
+        match self {
+            Self::Quick => tools.refit_quick_identity(),
+            Self::Full => tools.refit_helper_identity(),
+        }
+    }
+
+    pub(super) fn of(source: &RefitSource) -> Self {
+        if source.fit_version == QUICK_FIT_VERSION {
+            Self::Quick
+        } else {
+            Self::Full
+        }
+    }
+}
+
+/// Where each method's two demand walks stand.
+#[derive(Debug, Default)]
+pub(super) struct MethodTurns {
+    pub(super) quick: RefitTurns,
+    pub(super) full: RefitTurns,
+    /// Quick fits interrupted in a row since the last one that ended, or the
+    /// last full fit that started ahead of them.
+    pub(super) interrupted: Arc<AtomicU32>,
+}
+
+/// After this many interrupted quick fits in a row, one full fit goes first:
+/// it keeps what it decodes, so a busy node still gets somewhere.
+pub(super) const MAX_INTERRUPTED_QUICK: u32 = 3;
 
 /// Demanded titles read at a time.
 const DEMAND_PAGE: u32 = 16;
@@ -163,10 +225,45 @@ pub(super) enum Attempt<Fit> {
 #[async_trait::async_trait]
 pub(super) trait RefitLane: Send {
     type Fit: Send;
+    /// The methods this node fits with now, in order.
+    fn methods(&self) -> Vec<Method>;
+    /// The method the next calls are for.
+    fn select(&mut self, method: Method);
     async fn page(&mut self, walk: RefitWalk) -> Result<Vec<RefitDemand>, StoreError>;
     async fn try_start(&mut self, demand: &RefitDemand) -> Result<Attempt<Self::Fit>, StoreError>;
     /// The backlog walk reached its end.
     async fn backlog_ended(&mut self);
+}
+
+/// Starts the first startable fit: a full one only when no quick one can
+/// start here, or when [`MAX_INTERRUPTED_QUICK`] have been interrupted.
+pub(super) async fn start_methods<Lane: RefitLane>(
+    lane: &mut Lane,
+    turns: &mut MethodTurns,
+) -> Result<Option<Lane::Fit>, StoreError> {
+    let full_first = turns.interrupted.load(Relaxed) >= MAX_INTERRUPTED_QUICK;
+    let mut methods = lane.methods();
+    if full_first {
+        methods.reverse();
+    }
+    for method in methods {
+        lane.select(method);
+        let walks = match method {
+            Method::Quick => &mut turns.quick,
+            Method::Full => &mut turns.full,
+        };
+        match start_next(lane, walks).await? {
+            Attempt::Started(fit) => {
+                if full_first && method == Method::Full {
+                    turns.interrupted.store(0, Relaxed);
+                }
+                return Ok(Some(fit));
+            }
+            Attempt::Passed => {}
+            Attempt::NoRoom => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 
 /// Starts the first startable title of the walk whose turn it is, else of
@@ -175,7 +272,7 @@ pub(super) trait RefitLane: Send {
 pub(super) async fn start_next<Lane: RefitLane>(
     lane: &mut Lane,
     turns: &mut RefitTurns,
-) -> Result<Option<Lane::Fit>, StoreError> {
+) -> Result<Attempt<Lane::Fit>, StoreError> {
     for turn in turns.order() {
         for page in 0..WALK_PAGES {
             let demands = lane.page(turns.walk(turn, page == 0)).await?;
@@ -189,17 +286,17 @@ pub(super) async fn start_next<Lane: RefitLane>(
             for demand in demands {
                 let attempt = lane.try_start(&demand).await;
                 if matches!(attempt, Ok(Attempt::NoRoom)) {
-                    return Ok(None);
+                    return Ok(Attempt::NoRoom);
                 }
                 turns.passed(turn, &demand);
                 if let Attempt::Started(fit) = attempt? {
                     turns.started(turn);
-                    return Ok(Some(fit));
+                    return Ok(Attempt::Started(fit));
                 }
             }
         }
     }
-    Ok(None)
+    Ok(Attempt::Passed)
 }
 
 /// This node's lane: its helper, and the room for one fit once admitted.
@@ -207,12 +304,14 @@ struct NodeLane<'a> {
     state: &'a ProbeDeps,
     boot: &'a str,
     tools: Arc<ToolSet>,
-    helper: String,
+    method: Method,
     probe_pipeline: String,
     include_all: bool,
     /// Only the queued jobs an administrator moved to the front may start.
     prioritized: bool,
     admission: Option<crate::transcode::FragmentAdmission>,
+    /// [`MethodTurns::interrupted`].
+    interrupted: Arc<AtomicU32>,
 }
 
 /// The fit identity (decision G): the source, the selected video stream,
@@ -228,7 +327,7 @@ pub(super) fn identity(source: &RefitSource) -> String {
             source.source_mtime,
             source.video_index,
             &source.helper_identity,
-            FIT_VERSION,
+            &source.fit_version,
         ))
         .expect("refit request identity"),
     ));
@@ -247,7 +346,7 @@ pub(super) fn enqueue_request(source: &RefitSource, now: i64) -> EnqueueJob {
             video_index: source.video_index,
             probe_revision: source.probe_revision,
             helper_identity: source.helper_identity.clone(),
-            fit_version: FIT_VERSION.into(),
+            fit_version: source.fit_version.clone(),
         },
         dedupe_key: key,
         priority: 0,
@@ -275,9 +374,9 @@ pub(crate) async fn enabled(store: &dyn plurx_core::store::Store) -> Result<bool
         .any(|key| plurx_core::store::stored_switch(settings.get(*key).map(String::as_str), false)))
 }
 
-/// The demand's source for the stream its probe selects, or `None` when the
-/// probe names no usable video stream.
-pub(super) fn source_of(demand: &RefitDemand, helper: &str) -> Option<RefitSource> {
+/// The demand's source for the stream its probe selects, fitted with
+/// `method`, or `None` when the probe names no usable video stream.
+pub(super) fn source_of(demand: &RefitDemand, helper: &str, method: Method) -> Option<RefitSource> {
     let document: serde_json::Value = serde_json::from_str(&demand.probe_json).ok()?;
     let index = super::dv_title::selected_video_index(&document)?;
     Some(RefitSource {
@@ -287,6 +386,7 @@ pub(super) fn source_of(demand: &RefitDemand, helper: &str) -> Option<RefitSourc
         video_index: i64::from(index),
         probe_revision: demand.probe_revision,
         helper_identity: helper.to_owned(),
+        fit_version: method.version().to_owned(),
     })
 }
 
@@ -305,16 +405,62 @@ pub(super) fn rebind_of(demand: &RefitDemand, source: &RefitSource) -> Option<Re
         source_mtime: source.source_mtime,
         video_index: source.video_index,
         helper_identity: source.helper_identity.clone(),
-        fit_version: FIT_VERSION.into(),
+        fit_version: source.fit_version.clone(),
         identity: key,
         probe_revision: source.probe_revision,
     })
 }
 
-fn claimed_source(
-    mut source: RefitSource,
-    job: &plurx_core::store::background_jobs::BackgroundJob,
-) -> Result<RefitSource, StoreError> {
+/// Whether `identity_key` is one of the fits this helper gives the demand's
+/// source.
+pub(super) fn is_current(identity_key: &str, demand: &RefitDemand, tools: &ToolSet) -> bool {
+    Method::ORDER.into_iter().any(|method| {
+        source_of(demand, &method.helper(tools), method)
+            .is_some_and(|source| identity(&source) == identity_key)
+    })
+}
+
+fn stalled_yields(job: &BackgroundJob) -> i64 {
+    job.checkpoint
+        .as_ref()
+        .and_then(|c| c.get(STALLED_YIELDS))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
+}
+
+/// Whether the title's quick fit is queued and only waits out a delay, so a
+/// full one would keep it from its curves for hours. One preempted more than
+/// [`MAX_STALLED_YIELDS`] times in a row no longer holds the full fit back:
+/// that resumes where it stopped, and gets somewhere on a busy node.
+pub(super) async fn quick_first(
+    store: &dyn plurx_core::store::Store,
+    demand: &RefitDemand,
+    quick_helper: &str,
+    node: &str,
+) -> Result<bool, StoreError> {
+    // One sent to another node may wait for as long as that node is away.
+    let Some(queued) = demand.queued_quick.as_ref().filter(|queued| {
+        queued
+            .target_node_id
+            .as_deref()
+            .is_none_or(|target| target == node)
+    }) else {
+        return Ok(false);
+    };
+    if source_of(demand, quick_helper, Method::Quick)
+        .is_none_or(|source| identity(&source) != queued.identity)
+    {
+        return Ok(false);
+    }
+    Ok(store
+        .background_job(&queued.job_id)
+        .await?
+        .is_some_and(|job| {
+            job.state == JobState::Queued && stalled_yields(&job) <= MAX_STALLED_YIELDS
+        }))
+}
+
+fn claimed_source(mut source: RefitSource, job: &BackgroundJob) -> Result<RefitSource, StoreError> {
     let JobPayload::DvRefit { probe_revision, .. } = job.supported_payload()? else {
         return Err(StoreError::Task(
             "claimed F+ job has another payload kind".into(),
@@ -338,16 +484,18 @@ async fn prune(state: &ProbeDeps) {
 
 impl RefitTask {
     /// Starts at most one fit, after the title lane found no title scan to
-    /// run: from the walk whose turn it is, else from the other.
+    /// run: a quick one while any title needs it, else a full one, each from
+    /// the walk whose turn it is, else from the other.
     pub(super) async fn start(
         state: &ProbeDeps,
         boot: &str,
-        turns: &mut RefitTurns,
+        turns: &mut MethodTurns,
     ) -> Result<Option<Self>, StoreError> {
         let Some(mut lane) = NodeLane::ready(state, boot, false).await? else {
             return Ok(None);
         };
-        start_next(&mut lane, turns).await
+        lane.interrupted = Arc::clone(&turns.interrupted);
+        start_methods(&mut lane, turns).await
     }
 
     /// Starts the first startable fit an administrator moved to the front.
@@ -359,22 +507,25 @@ impl RefitTask {
         let Some(mut lane) = NodeLane::ready(state, boot, true).await? else {
             return Ok(None);
         };
-        for job in jobs.iter().filter(|job| job.kind == JobKind::DvRefit) {
-            let walk = RefitWalk::Files {
-                after_file_id: job.file_id.saturating_sub(1),
-            };
-            let demand = lane.demands(walk, 1).await?.into_iter().next();
-            if let Some(demand) = demand.filter(|demand| {
-                demand.file_id == job.file_id
-                    && demand
-                        .queued
-                        .as_ref()
-                        .is_some_and(|queued| queued.job_id == job.id)
-            }) {
-                match lane.try_start(&demand).await? {
-                    Attempt::Started(task) => return Ok(Some(task)),
-                    Attempt::Passed => {}
-                    Attempt::NoRoom => return Ok(None),
+        for method in lane.methods() {
+            lane.method = method;
+            for job in jobs.iter().filter(|job| job.kind == JobKind::DvRefit) {
+                let walk = RefitWalk::Files {
+                    after_file_id: job.file_id.saturating_sub(1),
+                };
+                let demand = lane.demands(walk, 1).await?.into_iter().next();
+                if let Some(demand) = demand.filter(|demand| {
+                    demand.file_id == job.file_id
+                        && demand
+                            .queued
+                            .as_ref()
+                            .is_some_and(|queued| queued.job_id == job.id)
+                }) {
+                    match lane.try_start(&demand).await? {
+                        Attempt::Started(task) => return Ok(Some(task)),
+                        Attempt::Passed => {}
+                        Attempt::NoRoom => return Ok(None),
+                    }
                 }
             }
         }
@@ -456,19 +607,26 @@ impl<'a> NodeLane<'a> {
         Ok(Some(Self {
             state,
             boot,
-            helper: tools.refit_helper_identity(),
+            method: Method::Full,
             tools,
             probe_pipeline,
             include_all: enabled(state.store.as_ref()).await?,
             prioritized,
             admission: None,
+            interrupted: Arc::default(),
         }))
     }
 
     async fn demands(&self, walk: RefitWalk, limit: u32) -> Result<Vec<RefitDemand>, StoreError> {
         self.state
             .store
-            .dv_refit_demands(&self.helper, FIT_VERSION, self.include_all, walk, limit)
+            .dv_refit_demands(
+                &self.method.helper(&self.tools),
+                self.method.version(),
+                self.include_all,
+                walk,
+                limit,
+            )
             .await
     }
 }
@@ -477,23 +635,64 @@ impl<'a> NodeLane<'a> {
 impl RefitLane for NodeLane<'_> {
     type Fit = RefitTask;
 
+    /// Only a fit for a client platform has a quick one: a disk conversion
+    /// needs the full verdict before it discards an enhancement layer.
+    fn methods(&self) -> Vec<Method> {
+        Method::ORDER
+            .into_iter()
+            .filter(|method| self.include_all || *method == Method::Full)
+            .collect()
+    }
+
+    fn select(&mut self, method: Method) {
+        self.method = method;
+    }
+
     async fn page(&mut self, walk: RefitWalk) -> Result<Vec<RefitDemand>, StoreError> {
         self.demands(walk, DEMAND_PAGE).await
     }
 
     async fn backlog_ended(&mut self) {
-        prune(self.state).await;
+        if self.method == Method::Full {
+            prune(self.state).await;
+        }
     }
 
     async fn try_start(&mut self, demand: &RefitDemand) -> Result<Attempt<RefitTask>, StoreError> {
         let state = self.state;
-        let Some(source) = source_of(demand, &self.helper) else {
+        if demand.outranked {
+            // Left over from before the full table landed.
+            if let Some(queued) = &demand.queued_quick {
+                state
+                    .store
+                    .cancel_job(CancelJob {
+                        job_id: queued.job_id.clone(),
+                        now_ms: now_ms(),
+                    })
+                    .await?;
+            }
+            return Ok(Attempt::Passed);
+        }
+        let Some(source) = source_of(demand, &self.method.helper(&self.tools), self.method) else {
             return Ok(Attempt::Passed);
         };
         if let Some(rebind) = rebind_of(demand, &source) {
             if !self.prioritized {
                 state.store.rebind_dv_refit(rebind).await?;
             }
+            return Ok(Attempt::Passed);
+        }
+        if self.method == Method::Full
+            && self.include_all
+            && !self.prioritized
+            && quick_first(
+                state.store.as_ref(),
+                demand,
+                &Method::Quick.helper(&self.tools),
+                &state.node_id,
+            )
+            .await?
+        {
             return Ok(Attempt::Passed);
         }
         let Some(file) = state.store.get_file(demand.file_id).await? else {
@@ -519,8 +718,12 @@ impl RefitLane for NodeLane<'_> {
             _ if self.prioritized => return Ok(Attempt::Passed),
             stale => {
                 // A queued job for an identity that is no longer current
-                // (an older helper or source) can never publish.
-                if let Some(stale) = stale {
+                // (an older helper or source) can never publish. The title's
+                // other fit is current, and keeps its place.
+                if let Some(stale) = stale
+                    .as_ref()
+                    .filter(|queued| !is_current(&queued.identity, demand, &self.tools))
+                {
                     state
                         .store
                         .cancel_job(CancelJob {
@@ -595,6 +798,12 @@ impl RefitLane for NodeLane<'_> {
             self.admission.take().expect("admitted"),
             job,
             active,
+            demand
+                .queued_quick
+                .as_ref()
+                .filter(|_| self.method == Method::Full)
+                .map(|queued| queued.job_id.clone()),
+            Arc::clone(&self.interrupted),
             cancel.clone(),
         );
         Ok(Attempt::Started(RefitTask {
@@ -621,6 +830,7 @@ pub(super) async fn rows(
                 .await
                 .map_err(|error| format!("F+ solve: {error}"))?
         }
+        HelperRun::Quick(rows) => Ok(*rows),
         HelperRun::Refused(reason) => Ok((dv_refit_title::refusal(source, &reason), Vec::new())),
     }
 }
@@ -630,7 +840,7 @@ pub(super) async fn rows(
 /// attempt lost the title (its token no longer settles anything).
 pub(super) async fn settle_run(
     fence: &crate::background_jobs::JobFence,
-    job: &plurx_core::store::background_jobs::BackgroundJob,
+    job: &BackgroundJob,
     source: &RefitSource,
     run: Result<HelperRun, RunError>,
 ) -> Option<JobSettlement> {
@@ -673,6 +883,9 @@ pub(super) async fn settle_run(
             None
         }
         Ok(RefitPublication::Fenced) => None,
+        Ok(RefitPublication::Outranked) => Some(JobSettlement::Stop {
+            error_code: "refit_already_full".into(),
+        }),
         Ok(RefitPublication::Invalid(error)) => {
             tracing::warn!(target: "plurxd::dv", file_id = source.file_id, %error,
                 "F+ table refused before publication");
@@ -687,23 +900,27 @@ pub(super) async fn settle_run(
 
 /// How an interrupted attempt settles. A preemption that kept new scenes
 /// yields (the next attempt resumes there); one that kept nothing new adds
-/// to a stall count, and past [`MAX_STALLED_YIELDS`] it retries instead.
+/// to a stall count, and past [`MAX_STALLED_YIELDS`] it retries instead. A
+/// quick fit never keeps anything, so being preempted says nothing against
+/// it: it yields for longer each time, up to ten minutes, and never fails.
 pub(super) fn interrupted(
-    job: &plurx_core::store::background_jobs::BackgroundJob,
+    job: &BackgroundJob,
     kept_before: usize,
     kept_after: usize,
 ) -> JobSettlement {
     let stalled = if kept_after > kept_before {
         0
     } else {
-        job.checkpoint
-            .as_ref()
-            .and_then(|c| c.get(STALLED_YIELDS))
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0)
-            .saturating_add(1)
+        stalled_yields(job).saturating_add(1)
     };
-    if stalled > MAX_STALLED_YIELDS {
+    let quick = matches!(job.supported_payload(),
+        Ok(JobPayload::DvRefit { fit_version, .. }) if fit_version == QUICK_FIT_VERSION);
+    let delay_ms = if quick {
+        crate::background_jobs::retry_delay_ms(&job.id, stalled - 1)
+    } else {
+        5000
+    };
+    if stalled > MAX_STALLED_YIELDS && !quick {
         return JobSettlement::Retry {
             error_code: "refit_preempted".into(),
             not_before_ms: now_ms().saturating_add(crate::background_jobs::retry_delay_ms(
@@ -714,7 +931,7 @@ pub(super) fn interrupted(
     }
     JobSettlement::Yield {
         error_code: Some("refit_interrupted".into()),
-        not_before_ms: now_ms().saturating_add(5000),
+        not_before_ms: now_ms().saturating_add(delay_ms),
         checkpoint: Some(serde_json::Value::Object(
             [(STALLED_YIELDS.to_owned(), stalled.into())]
                 .into_iter()
@@ -733,8 +950,11 @@ pub(super) async fn execute(
     source: RefitSource,
     tools: Arc<ToolSet>,
     admission: crate::fragment_admission::FragmentAdmission,
-    job: plurx_core::store::background_jobs::BackgroundJob,
+    job: BackgroundJob,
     active: ActiveBackgroundJob,
+    // The title's queued quick fit, which a full table leaves nothing to do.
+    leftover_quick: Option<String>,
+    interrupted_quick: Arc<AtomicU32>,
     shutdown: CancellationToken,
 ) -> bool {
     let admission = Arc::new(admission);
@@ -768,9 +988,25 @@ pub(super) async fn execute(
                     .ok()
                     == source_version
         },
-        super::dv_refit::run(&file, index, &tools, &spool),
+        async {
+            match Method::of(&source) {
+                Method::Full => super::dv_refit::run(&file, index, &tools, &spool).await,
+                Method::Quick => {
+                    super::dv_refit::run_quick(&file, index, &tools, &spool, &source).await
+                }
+            }
+        },
     )
     .await;
+    if Method::of(&source) == Method::Quick {
+        // Solved, declined or interrupted, nothing of a sparse run is reused.
+        spool.discard().await;
+        if shutdown.is_cancelled() || cancel.is_cancelled() {
+            interrupted_quick.fetch_add(1, Relaxed);
+        } else {
+            interrupted_quick.store(0, Relaxed);
+        }
+    }
     let mut published = false;
     let settlement = if shutdown.is_cancelled() || cancel.is_cancelled() {
         // A scheduler preemption (a waiting viewer, a probe, shutdown) keeps
@@ -804,6 +1040,18 @@ pub(super) async fn execute(
         }
     }
     active.finish().await;
+    if let Some(job_id) = leftover_quick.filter(|_| published) {
+        let cancelled = state
+            .store
+            .cancel_job(CancelJob {
+                job_id,
+                now_ms: now_ms(),
+            })
+            .await;
+        if let Err(error) = cancelled {
+            tracing::warn!(target: "plurxd::dv", %error, "leftover quick F+ fit not cancelled");
+        }
+    }
     drop(admission);
     published
 }

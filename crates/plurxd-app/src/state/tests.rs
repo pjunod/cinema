@@ -8017,6 +8017,7 @@ fn a_pairing_refusal_keeps_the_enhancement_layer_on_disk() {
         video_index: 0,
         probe_revision: 3,
         helper_identity: "helper".into(),
+        fit_version: plurx_core::transcode::dv_refit::FIT_VERSION.into(),
     };
     let paired = refusal(
         &source,

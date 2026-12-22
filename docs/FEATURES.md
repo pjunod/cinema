@@ -707,6 +707,8 @@ and [PLAYBACK.md](PLAYBACK.md).
   disk conversion asks for it; it shows as "Dolby Vision F+ curve fit" in
   Activity, resumes after a preemption, and a failed or cancelled title is not
   refit again until its file changes or you retry.
+  Recently played or added titles go first. While a switch is on, a quick fit
+  from a sample of the title's pictures serves until the full fit replaces it.
 - **Permanent conversion** (Profile 7 to 8.1 on disk) is the admin-only
   library action described in §12; it waits for a current fit or recorded
   refusal before dropping an enhancement layer.
