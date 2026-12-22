@@ -8706,10 +8706,15 @@ async fn a_queued_output_its_node_has_no_room_for_says_so_in_activity() {
     );
 
     let (root, _) = state.transcode.cache_location().expect("cache");
-    if let Some(cache) = crate::playback_cache::lookup(root) {
-        cache.available_bytes(root).await.expect("inventory");
-    }
+    let cache = crate::playback_cache::lookup(root).expect("shared cache");
+    cache.configure_for_test(u64::MAX);
     state.transcode.test_settle_output_room(ROOM);
+    assert_eq!(
+        state.transcode.observed_output_room(Some(50 << 30)),
+        None,
+        "an outdated cache inventory is not a lack of room"
+    );
+    cache.available_bytes(root).await.expect("inventory");
     assert_eq!(
         state.transcode.observed_output_room(Some(50 << 30)),
         Some(ROOM)

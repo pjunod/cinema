@@ -2418,4 +2418,11 @@ fn a_peers_output_room_is_read_from_its_snapshot_and_never_guessed() {
         HashMap::from([("full".to_owned(), 0)])
     );
     assert!(peer_output_rooms(&PeerActivityRead::DirectoryUnavailable, &asked).is_empty());
+
+    let household = NodeWork {
+        output_room_bytes: Some(1),
+        ..NodeWork::default()
+    }
+    .for_household();
+    assert_eq!(household.output_room_bytes, None, "administrators only");
 }

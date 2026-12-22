@@ -992,6 +992,9 @@ struct RetainedState {
     rolling_retired: VecDeque<Arc<RollingArtifact>>,
     bytes: u64,
     preparations: HashMap<uuid::Uuid, u64>,
+    /// The preparations still being built. Leftovers awaiting cleanup stay in
+    /// `preparations` only.
+    constructing: HashSet<uuid::Uuid>,
     cold_capacity: u64,
     cold_ready: bool,
     assembling: bool,
@@ -1007,6 +1010,18 @@ struct RetainedState {
 }
 
 impl RetainedState {
+    fn remaining(&self, budget: u64) -> u64 {
+        let reserved = self
+            .preparations
+            .values()
+            .fold(0_u64, |sum, bytes| sum.saturating_add(*bytes));
+        budget.saturating_sub(
+            self.bytes
+                .saturating_add(self.cold_capacity)
+                .saturating_add(reserved),
+        )
+    }
+
     fn artifact_count(&self) -> usize {
         self.entries.len()
             + self.retired.len()
@@ -1203,6 +1218,7 @@ impl RetainedArtifactRegistry {
         }
         let nonce = uuid::Uuid::new_v4();
         state.preparations.insert(nonce, cap);
+        state.constructing.insert(nonce);
         Some(Arc::new(
             super::copy_preparation::PreparationAllowance::new(shared, nonce, cap),
         ))
@@ -1211,24 +1227,29 @@ impl RetainedArtifactRegistry {
     /// What `budget` still admits beside retained bytes and open
     /// reservations.
     pub(super) fn remaining(&self, budget: u64) -> u64 {
-        let state = self.state.lock().expect("retained registry lock");
-        let reserved = state
-            .preparations
-            .values()
-            .fold(0_u64, |sum, bytes| sum.saturating_add(*bytes));
-        budget.saturating_sub(
-            state
-                .bytes
-                .saturating_add(state.cold_capacity)
-                .saturating_add(reserved),
-        )
+        self.state
+            .lock()
+            .expect("retained registry lock")
+            .remaining(budget)
     }
 
-    /// Whether the startup inventories are done, so [`Self::remaining`] counts
-    /// everything already on disk.
-    pub(super) fn capacity_known(&self) -> bool {
+    /// [`Self::remaining`] as the next preparation claim will find it. `None`
+    /// until the startup inventories are done, and while a preparation is
+    /// being built: it holds its whole cap and gives back what it does not
+    /// use before the next claim, so what is left now is not what others
+    /// wait for.
+    pub(super) fn settled_remaining(&self, budget: u64) -> Option<u64> {
         let state = self.state.lock().expect("retained registry lock");
-        state.startup_done && state.cold_ready
+        (state.startup_done && state.cold_ready && state.constructing.is_empty())
+            .then(|| state.remaining(budget))
+    }
+
+    pub(super) fn end_construction(&self, nonce: uuid::Uuid) {
+        self.state
+            .lock()
+            .expect("retained registry lock")
+            .constructing
+            .remove(&nonce);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1268,11 +1289,9 @@ impl RetainedArtifactRegistry {
     }
 
     pub(super) fn release_preparation(&self, nonce: uuid::Uuid) {
-        self.state
-            .lock()
-            .expect("retained registry lock")
-            .preparations
-            .remove(&nonce);
+        let mut state = self.state.lock().expect("retained registry lock");
+        state.preparations.remove(&nonce);
+        state.constructing.remove(&nonce);
     }
     pub(super) fn retire_prepared(&self, artifact: Arc<RetainedVodArtifact>) {
         self.state

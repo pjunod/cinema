@@ -810,7 +810,9 @@ async fn explain_output_waits(state: &AppState, rows: &mut [Value], jobs: Vec<&B
 
 /// `waiting_on: output_capacity:<node>` on a queued output preparation the
 /// claim's own rule skips for room. It is a wait, not a block: it ends by
-/// itself when the node's kept output shrinks. A blocked row keeps its reason.
+/// itself when the node's kept output shrinks. A row the list shows as blocked
+/// keeps that reason; a job's detail does not work out blocking, so it names
+/// the lack of room alone.
 fn mark_output_wait(row: &mut Value, job: &BackgroundJob, rooms: &HashMap<String, i64>) {
     if job.state != JobState::Queued || row["blocked"] == true {
         return;

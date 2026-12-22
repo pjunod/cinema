@@ -2294,8 +2294,9 @@ impl TranscodeManager {
     /// The room an output preparation has on this node, from the inputs its
     /// claim loop uses, for Activity. Never waits: the shared cache answers
     /// from its last inventory. `None` when the loop would not reach a claim
-    /// (no cache, no budget, no fresh scratch sample) or an inventory is not
-    /// settled, so an unknown is never reported as a lack of room.
+    /// (no cache, no budget, no fresh scratch sample), an inventory is not
+    /// settled, or a preparation is being built (the others wait their turn),
+    /// so an unknown is never reported as a lack of room.
     pub fn observed_output_room(&self, budget: Option<u64>) -> Option<i64> {
         let (root, _) = self.cache_location()?;
         let scratch = self.pretranscode_capabilities().scratch_bytes;
@@ -2306,7 +2307,7 @@ impl TranscodeManager {
             Some(cache) => cache.last_known_available(root)?,
             None => u64::MAX,
         };
-        let capacity = self.vod.known_retained_remaining(budget?)?.min(shared);
+        let capacity = self.vod.settled_retained_remaining(budget?)?.min(shared);
         Some(crate::background_jobs::output_preparation_room(
             scratch,
             i64::try_from(capacity).unwrap_or(i64::MAX),
