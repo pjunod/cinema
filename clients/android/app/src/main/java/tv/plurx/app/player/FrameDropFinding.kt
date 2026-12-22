@@ -80,6 +80,20 @@ internal class FrameDropFinding {
     }
 }
 
+/** What the player says at one sample, and whether drops then count. */
+internal data class FrameDropEvidence(
+    /** The attached decoder has put a frame on screen. */
+    val rendered: Boolean,
+    /** Playing in the foreground, not paused or buffering. */
+    val advancing: Boolean,
+    /** A seek, a reopen or a quality change is in progress. */
+    val changing: Boolean,
+    val runwayMs: Long,
+) {
+    val playing: Boolean get() = rendered && advancing
+    val eligible: Boolean get() = playing && !changing && runwayMs >= 10_000L
+}
+
 /** What Playback info draws about sustained frame drops (amendment §1). */
 internal data class FrameDropReading(val lowerQualityOffered: Boolean) {
     val suggestion: String? get() = "Try a lower quality.".takeIf { lowerQualityOffered }

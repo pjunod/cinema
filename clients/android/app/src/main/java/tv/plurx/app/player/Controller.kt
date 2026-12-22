@@ -224,7 +224,18 @@ class Controller internal constructor(
         val counters = runCatching { player.videoDecoderCounters }.getOrNull()
         counters?.ensureUpdated()
         val size = player.videoSize
-        val playing = establishedPlayback && presentationForeground && player.isPlaying
+        val evidence = FrameDropEvidence(
+            // The attached decoder's own proof of a picture. `establishedPlayback`
+            // cannot answer this: a refused reopen leaves it cleared over a
+            // stream that never stopped.
+            rendered = (counters?.renderedOutputBufferCount ?: 0) > 0,
+            advancing = presentationForeground && player.isPlaying,
+            changing = playbackIntent.pendingSeek != null || directedChangeOutstanding(directedChange) ||
+                // A prepared successor decodes beside this stream, so drops
+                // then say nothing about the stream alone.
+                preparedPlayer != null || stallGuard.requestPending,
+            runwayMs = player.bufferedPosition - player.currentPosition,
+        )
         framesKeepDropping = frameDropFinding.observe(
             // A new session, decoder or raster is a new stream to the viewer.
             stream = listOf(player, sessionId, progressiveStreamId, counters?.let(System::identityHashCode), size.width, size.height),
@@ -232,11 +243,8 @@ class Controller internal constructor(
             positionMs = positionMs,
             rate = player.playbackParameters.speed,
             dropped = counters?.droppedBufferCount?.toLong(),
-            playing = playing,
-            // A prepared successor decodes beside this stream, so drops then
-            // say nothing about the stream alone.
-            eligible = playing && playbackIntent.pendingSeek == null && !directedChangeOutstanding(directedChange) &&
-                preparedPlayer == null && player.bufferedPosition - player.currentPosition >= 10_000L,
+            playing = evidence.playing,
+            eligible = evidence.eligible,
         )
     }
 

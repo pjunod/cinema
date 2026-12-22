@@ -121,6 +121,9 @@ internal class ControllerStallGuard(
     fun defersPredecessorRecovery(recipeReplacementPending: Boolean): Boolean =
         recipeReplacementPending || pendingRequest == requestVersion
 
+    /** A create that may still replace the attached stream; a refused one no longer can. */
+    val requestPending: Boolean get() = pendingRequest == requestVersion
+
     fun isCurrent(version: Long): Boolean = version == requestVersion
 
     fun invalidateForUserAction() {

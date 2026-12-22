@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import tv.plurx.app.data.PlaybackQuality
 
 /** When Playback info says that frames keep dropping (PLAYBACK-INFO-FINDING-AMENDMENT.md §2). */
@@ -103,6 +104,63 @@ class FrameDropFindingTest {
         rig.finding.autoReopens()
         assertFalse(rig.play(29, dropsPerSecond = 5))
         assertTrue(rig.play(1, dropsPerSecond = 5))
+    }
+
+    @Test fun aRefusedReopenLeavesTheStreamCountingAgain() {
+        val guard = ControllerStallGuard(StallReopenBudget())
+        fun evidence() = FrameDropEvidence(rendered = true, advancing = true, changing = guard.requestPending, runwayMs = 20_000)
+        val rig = Rig()
+        fun play(seconds: Int, drops: Long): Boolean {
+            repeat(seconds) { evidence().let { rig.play(1, drops, playing = it.playing, eligible = it.eligible) } }
+            return rig.shown
+        }
+        assertTrue(play(5, 5))
+        // Auto asks for a reopen; the server takes three seconds to refuse it.
+        rig.finding.autoReopens()
+        val request = guard.beginRequest()
+        assertFalse("evidence during the create", evidence().eligible)
+        assertFalse(play(3, 5))
+        guard.finishRequest(request)
+        assertTrue(evidence().eligible)
+        assertFalse(play(26, 5))
+        assertTrue("drops on the stream that stayed show again", play(1, 5))
+        // Another reopen is refused over smooth playback: nothing stays on screen.
+        guard.finishRequest(guard.beginRequest())
+        assertFalse(play(31, 0))
+    }
+
+    @Test fun aRequestThatWasSupersededIsNotPending() {
+        val guard = ControllerStallGuard(StallReopenBudget())
+        assertFalse(guard.requestPending)
+        guard.beginRequest()
+        assertTrue(guard.requestPending)
+        guard.invalidateForUserAction()
+        assertFalse(guard.requestPending)
+    }
+
+    @Test fun onlyAMovingWellSuppliedUnchangedPictureIsEvidence() {
+        val good = FrameDropEvidence(rendered = true, advancing = true, changing = false, runwayMs = 10_000)
+        assertTrue(good.playing && good.eligible)
+        assertFalse(good.copy(rendered = false).playing)
+        assertFalse(good.copy(advancing = false).playing)
+        assertTrue(good.copy(changing = true).playing)
+        for (bad in listOf(good.copy(rendered = false), good.copy(advancing = false), good.copy(changing = true), good.copy(runwayMs = 9_999)))
+            assertFalse("$bad", bad.eligible)
+    }
+
+    /** No unit test can run the controller, so its three connections are pinned in the source. */
+    @Test fun theControllerSamplesHoldsAndPublishesTheFinding() {
+        fun source(name: String) = File("src/main/java/tv/plurx/app/player/$name").readText()
+        val controller = source("Controller.kt")
+        val loop = controller.substringAfter("stallWatchdogJob = scope.launch {").substringBefore("openStallTracker.nextSampleDelayMs(")
+        assertTrue("the one-second loop samples it", "sampleFrameDropFinding(mediaPositionMs, observedAtMs)" in loop)
+        val reopen = controller.substringAfter("if (noteAutoDecodeFailure(pressure = evidence)) {").substringBefore("}")
+        assertTrue("held before the reopen starts", reopen.indexOf("frameDropFinding.autoReopens()") in 0 until reopen.indexOf("restartAt("))
+        val sampler = controller.substringAfter("private fun sampleFrameDropFinding(").substringBefore("/** One `prepared_seam` beacon.")
+        assertTrue("reads the decoder's own count", "counters?.droppedBufferCount" in sampler)
+        for (gate in listOf("autoActiveCandidateId", "playbackQuality", "autoExecuting", "establishedPlayback &&"))
+            assertFalse("the finding must not depend on $gate", gate in sampler)
+        assertTrue("the panel reads it", "finding = if (controller.framesKeepDropping)" in source("PlayerScreen.kt"))
     }
 
     @Test fun aLowerQualityIsSuggestedOnlyWhenTheMenuHasOne() {
