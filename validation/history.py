@@ -1424,10 +1424,8 @@ def discover_issues(
     for sha in needs_patch:
         evidence[sha] = bool(TEST_ADDITION_RE.search(patches[sha]))
 
-    # Each catalog pattern compiled once for the whole audit. Going through
-    # `matches` per path leaned on `glob_regex`'s bounded cache, which a
-    # cyclic scan of a catalog larger than the bound (1,165 patterns against
-    # 1,024 on 2026-12-06) misses every time: minutes of recompiling.
+    # Each catalog pattern resolved once for the whole audit, not looked up
+    # again for every path.
     compiled = [
         (point.id, tuple(glob_regex(pattern) for pattern in point.paths)) for point in catalog.points
     ]

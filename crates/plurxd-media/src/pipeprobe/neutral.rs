@@ -32,10 +32,6 @@
 //! - **A claim of the CPU curve.** A graph whose terms name the CPU chain's
 //!   Hable ([`Pipeline::tone_map_terms`]) claims the identical picture, so each
 //!   panel's mean Y/U/V must be within [`MAX_CLAIM_DELTA`] levels.
-//! - **Metal** keeps its qualified whole-frame contract (pooled Y/U/V within
-//!   [`MAX_CLAIM_DELTA`]), which caught its reference-white and peak-unit
-//!   errors; the rules above are logged for it, report-only, until measured
-//!   on Apple hardware ([`judge`]).
 //!
 //! Pure: layout, measurement and judgement are arithmetic over decoded bytes,
 //! checked by unit tests rather than on a production node.
@@ -215,68 +211,14 @@ pub(super) fn claims_cpu_curve(candidate: Pipeline) -> bool {
         .is_some_and(|terms| terms.starts_with("tonemap=hable"))
 }
 
-/// The three panels' means pooled by measured rows: the whole-frame figure
-/// Metal was qualified against.
-fn pooled(m: &Measure) -> Yuv {
-    let mut acc = Yuv::default();
-    let mut rows = 0.0;
-    for panel in Panel::ALL {
-        let (top, bottom) = panel.rows();
-        let weight = (bottom - top) as f64;
-        let p = m.panels[panel.index()];
-        acc.y += p.y * weight;
-        acc.u += p.u * weight;
-        acc.v += p.v * weight;
-        rows += weight;
-    }
-    Yuv {
-        y: acc.y / rows,
-        u: acc.u / rows,
-        v: acc.v / rows,
-    }
-}
-
 /// Judge one candidate's neutral render against the CPU chain's. `Ok` carries
 /// a one-line summary for the log; `Err` names the first rule broken, where,
 /// and by how much.
-///
-/// Metal keeps the contract it was qualified against on Apple hardware: the
-/// pooled mean Y/U/V within [`MAX_CLAIM_DELTA`] levels. Its per-panel and
-/// exposure verdict is computed and logged but does not bind until it has been
-/// measured on a Mac (docs/streaming/TONE-MAP-NEUTRAL-GATE.md), because a
-/// false rejection there reroutes the sessions the macOS context exists for.
 pub(super) fn judge(
     candidate: Pipeline,
     sample: &Measure,
     reference: &Measure,
 ) -> Result<String, String> {
-    if candidate != Pipeline::VtToneMapMetal {
-        return rules(candidate, sample, reference);
-    }
-    let (s, r) = (pooled(sample), pooled(reference));
-    let delta = (s.y - r.y)
-        .abs()
-        .max((s.u - r.u).abs())
-        .max((s.v - r.v).abs());
-    if delta > MAX_CLAIM_DELTA {
-        return Err(format!(
-            "the whole frame differs from the CPU reference by {delta:.2} levels (Metal's \
-             qualified limit {MAX_CLAIM_DELTA:.0}; Y/U/V {:.1}/{:.1}/{:.1} vs \
-             {:.1}/{:.1}/{:.1})",
-            s.y, s.u, s.v, r.y, r.u, r.v
-        ));
-    }
-    let report = match rules(candidate, sample, reference) {
-        Ok(summary) => format!("would pass: {summary}"),
-        Err(why) => format!("would fail: {why}"),
-    };
-    Ok(format!(
-        "whole frame within {delta:.2} levels; per-panel rules (report-only) {report}"
-    ))
-}
-
-/// Every rule of the gate, first failure wins.
-fn rules(candidate: Pipeline, sample: &Measure, reference: &Measure) -> Result<String, String> {
     for panel in Panel::ALL {
         let p = panel.index();
         for (bin, (s, r)) in sample.bins[p].iter().zip(&reference.bins[p]).enumerate() {
@@ -429,11 +371,19 @@ pub(super) const LAB3_MINUS_ONE_STOP: [[u8; 4]; 3] =
     [[125, 180, 200, 212], [35, 41, 48, 50], [72, 72, 72, 73]];
 /// The same on lab6 (AMD Phoenix, VA-API encoder).
 #[cfg(test)]
-pub(super) const M6_HABLE: [[u8; 4]; 3] =
+pub(super) const LAB6_HABLE: [[u8; 4]; 3] =
     [[154, 208, 224, 232], [38, 53, 62, 69], [90, 90, 91, 91]];
 #[cfg(test)]
-pub(super) const M6_BT2390: [[u8; 4]; 3] =
+pub(super) const LAB6_BT2390: [[u8; 4]; 3] =
     [[168, 222, 232, 235], [37, 52, 62, 70], [94, 95, 95, 96]];
+
+/// The same on an Apple M5 Max (VideoToolbox encoder), CPU chain and Metal.
+#[cfg(test)]
+pub(super) const MAC_HABLE: [[u8; 4]; 3] =
+    [[161, 208, 224, 232], [39, 53, 62, 68], [90, 90, 91, 91]];
+#[cfg(test)]
+pub(super) const MAC_METAL: [[u8; 4]; 3] =
+    [[161, 208, 223, 231], [40, 53, 62, 69], [90, 90, 91, 91]];
 
 /// A decoded two-frame render whose bins read `table`, with neutral chroma.
 #[cfg(test)]
@@ -476,25 +426,32 @@ mod tests {
         assert_ne!(row(85), row(86));
     }
 
-    /// Metal binds on its qualified whole-frame contract: panel errors that
-    /// cancel pass it (the per-panel verdict is only reported), while another
-    /// graph claiming the same curve fails on the first panel.
+    /// Panel errors that cancel over the whole frame must not pass, on Metal
+    /// as on any other graph claiming the CPU chain's curve.
     #[test]
-    fn metal_binds_on_its_qualified_whole_frame_contract() {
+    fn metal_is_held_to_every_panel() {
         let reference = measured(LAB3_HABLE);
         let mut split = reference.clone();
         split.panels[Panel::Peak.index()].y += 3.0;
         split.panels[Panel::Shadow.index()].y -= 3.0;
-        let summary = judge(Pipeline::VtToneMapMetal, &split, &reference).expect("pooled");
-        assert!(summary.contains("report-only) would fail:"), "{summary}");
-        let why = judge(Pipeline::TonemapOpencl, &split, &reference).expect_err("per panel");
-        assert!(why.contains("claims the CPU chain's curve"), "{why}");
-        let mut dim = reference.clone();
-        for panel in &mut dim.panels {
-            panel.y -= 3.0;
+        for pipeline in [Pipeline::VtToneMapMetal, Pipeline::TonemapOpencl] {
+            let why = judge(pipeline, &split, &reference).expect_err("per panel");
+            assert!(why.contains("claims the CPU chain's curve"), "{why}");
         }
-        let why = judge(Pipeline::VtToneMapMetal, &dim, &reference).expect_err("whole frame");
-        assert!(why.contains("Metal's qualified limit 2"), "{why}");
+    }
+
+    /// The shipped Metal graph as measured on an M5 Max (2026-12-21).
+    #[test]
+    fn the_measured_metal_render_passes_every_rule() {
+        // Its peak bins read a level of tint; every bin carries it here.
+        let tinted = clip(|p, b| MAC_METAL[p.index()][b], (129, 129), 2);
+        let summary = judge(
+            Pipeline::VtToneMapMetal,
+            &measure(&tinted).expect("whole frames"),
+            &measured(MAC_HABLE),
+        )
+        .expect("the shipped Metal graph");
+        assert!(summary.starts_with("midtones +0.00 stops"), "{summary}");
     }
 
     #[test]
@@ -538,7 +495,7 @@ mod tests {
 
     #[test]
     fn bt2390_passes_on_both_vendors() {
-        for (sample, reference) in [(LAB3_BT2390, LAB3_HABLE), (M6_BT2390, M6_HABLE)] {
+        for (sample, reference) in [(LAB3_BT2390, LAB3_HABLE), (LAB6_BT2390, LAB6_HABLE)] {
             for pipeline in [Pipeline::Libplacebo, Pipeline::LibplaceboVaapi] {
                 judge(pipeline, &measured(sample), &measured(reference))
                     .unwrap_or_else(|why| panic!("{pipeline:?}: {why}"));

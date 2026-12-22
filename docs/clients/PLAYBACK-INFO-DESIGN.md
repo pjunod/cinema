@@ -11,12 +11,11 @@ and the Marquee design contract, both of 2026-12-06 · **Written:** 2026-12-12
 · **Scope:** the design; the build order and file ownership are in the
 implementation plan
 
-Two independent reviews of the playback info screens were written on
-2026-12-12, one by Fable (Claude) and one by Astra (Codex). This document is
-the single design the two agents settled on. Read §1 for the design in one
-page, §2 for what each page holds, §3 for how it looks and moves on each of
-the six surfaces, §3.1 for how it meets the UI design reference, and §6 for
-the repairs it depends on. The renderings are in
+Fable (Claude) and Astra (Codex) each reviewed the playback info screens on
+2026-12-12. This is the single design they settled on. Read §1 for the design
+in one page, §2 for what each page holds, §3 for how it looks and moves on the
+six surfaces, §3.1 for how it meets the UI design reference, and §6 for the
+repairs it depends on. The renderings are in
 [renderings/](playback-info-design/renderings/); the generator is [build.py](playback-info-design/build.py). Sample
 values in the renderings are invented.
 

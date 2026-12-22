@@ -2138,10 +2138,8 @@ impl crate::playback_cache::CacheOwner for SubtitleCacheOwner {
 }
 
 pub async fn subtitle_source_pipeline_version() -> String {
-    format!(
-        "subtitle-source:{}:{}",
-        crate::subtitle_source::MANIFEST_VERSION,
-        crate::ffmpeg::fragment_index_engine_digest().await
+    plurx_core::store::subtitle_source_pipeline_version(
+        &crate::ffmpeg::fragment_index_engine_digest().await,
     )
 }
 
