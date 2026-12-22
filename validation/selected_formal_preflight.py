@@ -61,7 +61,7 @@ def matches_current(receipt, historical, current, candidate, origin):
               and receipt['mapping_sha256'] == historical['mapping_sha256'] == current['mapping_sha256']
               and receipt['runner_sha256'] == retention.digest(retention.git_bytes(candidate, 'scripts/check-formal'))
               and receipt['toolchain']['manifest_sha256'] == retention.digest(
-                  retention.git_bytes(candidate, 'verification/durable-jobs/toolchain.json')),
+                  retention.git_bytes(candidate, 'formal/durable-jobs/toolchain.json')),
               'Worker-refinement smoke inputs differ from its authenticated execution')
 
 

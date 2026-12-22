@@ -69,8 +69,12 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # web-unit-check.
 # The standalone default build chooses the daemon variant in the docker and
 # docker-up recipes; no web command changes.
+# The root layout cleanup moves the isolated Cargo workspaces from spikes/ to
+# tests/workspaces/ (manifest paths and comments only); no web command changes.
 # Season air dates add tests/web/season-air-dates.test.js to web-unit-check.
-MAKEFILE_SHA256 = '5032803e290170222196a077ae18ed78dedbd78149039e1c5b1c1ad4a13e144a'
+# web-unit-check also runs tests/web/pgs-overlay-presentation.test.js, so a
+# pass under the shorter inventory is not evidence for this one.
+MAKEFILE_SHA256 = 'd4ffb5df25e14be3d0892a7cc27dbce982adf16b7f28b5b5e57268c7d36b40dc'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

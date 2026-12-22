@@ -35,7 +35,7 @@ The bodies carry neither caps nor an intent (`act.rs:2150-2197`), so the catalog
 - **No schema version bump.** A cluster schema bump makes voters on the old version refuse to open (`hq.rs:7452-7466`). D3's one schema change is additive triggers with their own extension marker (§4.1).
 - **Store twins** change together, through `crates/plurx-core/tests/store_contract.rs`. Replicated statements in one transaction do not roll back together (`hs.rs:2522-2531`): every statement carries its own predicate.
 - **Consistent-read census** (`store/consistent_read_census.rs`, 365 sites in 29 files): D3 adds no `query_consistent*` site; a removed site lowers its row in the same commit.
-- **Formal mappings.** `verification/{durable-jobs,operation-progress}/mapping.json` pin `hq.rs`, `store/sqlite/mod.rs`, `transcode/manager/construct.rs` and `produce.rs` by whole-file digest. A lane that edits one runs `scripts/check-formal`, refreshes the digest and states in its record that the anchored text is unchanged.
+- **Formal mappings.** `formal/{durable-jobs,operation-progress}/mapping.json` pin `hq.rs`, `store/sqlite/mod.rs`, `transcode/manager/construct.rs` and `produce.rs` by whole-file digest. A lane that edits one runs `scripts/check-formal`, refreshes the digest and states in its record that the anchored text is unchanged.
 - **Rolling-producer census:** D3 adds no spawn and no timer.
 - **E1c** (`claude/ps-e1c`, routes) is in flight; D3 designs nothing around route reads, and D3c rebases after E1c because both edit `hs.rs`.
 - **A1/B1** (PR #1525 to `effort/playback-start-phase2`): D3 states the interface it assumes (§3.6) and edits nothing in `vod/` or `transcode/source_actor.rs`.

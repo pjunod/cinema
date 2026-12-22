@@ -164,7 +164,7 @@ class CapsWireConformance(unittest.TestCase):
         code = re.sub(r"//[^\n]*", "", body)
         self.assertEqual(code.count(FIELD), 1)
         self.assertIn(
-            f'&&pgsOverlaySupported()?{{{FIELD}:["{PROTOCOL}"]}}:{{}}',
+            f'&&pgsOverlaySupported(document.getElementById("video"))?{{{FIELD}:["{PROTOCOL}"]}}:{{}}',
             re.sub(r"\s+", "", code),
         )
         self.assertIn("function pgsOverlaySupported(", source)

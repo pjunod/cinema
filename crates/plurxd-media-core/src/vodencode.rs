@@ -1392,6 +1392,20 @@ impl Encoding {
 /// reservation, not a process CPU quota or a one-thread profiling claim.
 pub(crate) const SOURCE_COPY_CPU_THREADS: usize = 4;
 
+/// How long a start may read a soundtrack's packets to prove a source copy.
+/// A fresh start gives up early because it can deliver another form. An
+/// issued layout has no other form: its proof is mandatory, so it may use a
+/// whole start deadline. Recovery and preparation end sooner, at their own.
+pub(crate) fn source_audio_probe_window(
+    layout: Option<&crate::transcode::VodCopyLayout>,
+) -> Duration {
+    if layout.is_some_and(|layout| !layout.pending()) {
+        crate::media_sessions::START_DEADLINE
+    } else {
+        Duration::from_secs(2)
+    }
+}
+
 #[allow(dead_code)] // The owned Source actor retains and consumes the actual permit.
 pub enum SourceCopyPermitRead {
     Admitted(EncodePermit),
@@ -2187,6 +2201,7 @@ impl Encoding {
             .is_some_and(plurx_core::transcode::VodSharedAudioRecipe::is_source_copy)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prefer_split_source_audio(
         &mut self,
         source: &std::fs::File,
@@ -2195,12 +2210,14 @@ impl Encoding {
         manager: &crate::transcode::TranscodeManager,
         file: &plurx_core::domain::MediaFile,
         reporter: &str,
+        window: Duration,
     ) -> bool {
-        self.probe_split_source_audio(source, held_probe, stream, manager, file, reporter)
+        self.probe_split_source_audio(source, held_probe, stream, manager, file, reporter, window)
             .await
             .is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn probe_split_source_audio(
         &mut self,
         source: &std::fs::File,
@@ -2209,6 +2226,7 @@ impl Encoding {
         manager: &crate::transcode::TranscodeManager,
         file: &plurx_core::domain::MediaFile,
         reporter: &str,
+        window: Duration,
     ) -> Option<()> {
         let track = self.shared_audio.as_mut()?;
         let probe: serde_json::Value = serde_json::from_str(held_probe).ok()?;
@@ -2249,12 +2267,9 @@ impl Encoding {
         }
         let index = u32::try_from(observed.get("index")?.as_u64()?).ok()?;
         let time_base = observed.get("time_base")?.as_str()?;
-        let probe = crate::ffmpeg::held_source_audio_packets(
-            source,
-            index,
-            Duration::from_secs(2),
-            64 * 1024 * 1024,
-        );
+        let probe = |remaining| {
+            crate::ffmpeg::held_source_audio_packets(source, index, remaining, 64 * 1024 * 1024)
+        };
         #[cfg(unix)]
         let evidence = crate::copy_analysis::packet_work::foreground(
             manager,
@@ -2273,6 +2288,7 @@ impl Encoding {
                 clock_reporter: reporter.to_owned(),
                 scanner: String::new(),
             },
+            window,
             probe,
         )
         .await?;
@@ -2280,7 +2296,7 @@ impl Encoding {
         let evidence = {
             let _ = (manager, file, reporter);
             source_audio_packet_evidence(
-                &probe.await.ok()?,
+                &probe(window).await.ok()?,
                 index,
                 time_base,
                 self.source_clock.origin_microseconds(),
@@ -2294,7 +2310,7 @@ impl Encoding {
                 channels,
                 rate,
                 evidence.clock_tolerance,
-                evidence.packets,
+                evidence.packets.clone(),
             )?)
             .then_some(())
     }

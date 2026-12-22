@@ -258,7 +258,7 @@ impl SourceViewerActor {
             {
                 return Err(ended);
             }
-            // Bodies close as their transfers end.
+            // A finished transfer frees its place (`hold_writer`).
             if current.bodies >= 64 {
                 return Err(pending);
             }
@@ -268,6 +268,7 @@ impl SourceViewerActor {
             owner: Arc::clone(&self.0),
             source: None,
             source_request: None,
+            writer: std::sync::OnceLock::new(),
         };
         let initial = self.0.gate.current_owned(&self.0.assignment).await?;
         // An observation older than its bound is refreshed by the next read.

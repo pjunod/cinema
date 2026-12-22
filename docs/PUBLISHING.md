@@ -479,7 +479,7 @@ name is **Cinema**. The repository, product target, bundle identifier, URL
 scheme, service discovery type, and compatibility paths remain `plurx` until a
 separate migration can preserve existing installs. App Store Connect still
 requires availability and legal clearance before the name is reserved; the
-visual decision in [brand/BRAND.md](../brand/BRAND.md) is not clearance.
+visual decision in [docs/brand/BRAND.md](brand/BRAND.md) is not clearance.
 
 ## 4. The store-facing keys in the repo, and what each one buys
 
