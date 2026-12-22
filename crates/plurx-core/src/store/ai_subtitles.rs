@@ -99,7 +99,7 @@ pub enum IntentAccess {
     },
     Reserve {
         request_id: String,
-        intent: Intent,
+        intent: Box<Intent>,
     },
     /// Move a watching text viewer's playhead, which the worker translates
     /// from. Only the receipt's own playback moves it, and only until that

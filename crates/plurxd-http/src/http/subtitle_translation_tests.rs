@@ -2185,7 +2185,7 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
     let request_id = uuid();
     let reserve = IntentAccess::Reserve {
         request_id,
-        intent: Intent {
+        intent: Box::new(Intent {
             id: id.clone(),
             digest: f.sha256.clone(),
             source: SourceRevision {
@@ -2207,7 +2207,7 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
             preparation: None,
             preparation_failed: None,
             audio_fallback: None,
-        },
+        }),
     };
     // The receipt outlives the queue's terminal-job retention window.
     let link = IntentAccess::Link {
@@ -2368,7 +2368,7 @@ async fn a_text_start_answers_before_its_track_is_extracted_and_keeps_its_viewer
         now,
         IntentAccess::Reserve {
             request_id: uuid(),
-            intent: Intent {
+            intent: Box::new(Intent {
                 id: uuid(),
                 digest: f.sha256.clone(),
                 source: source.clone(),
@@ -2386,7 +2386,7 @@ async fn a_text_start_answers_before_its_track_is_extracted_and_keeps_its_viewer
                 preparation: None,
                 preparation_failed: None,
                 audio_fallback: None,
-            },
+            }),
         },
     )
     .await
@@ -2557,7 +2557,7 @@ async fn an_interrupted_text_start_resumes_once_its_claim_lapses() {
         now,
         IntentAccess::Reserve {
             request_id: uuid(),
-            intent: Intent {
+            intent: Box::new(Intent {
                 id: uuid(),
                 digest: f.sha256.clone(),
                 source: SourceRevision {
@@ -2579,7 +2579,7 @@ async fn an_interrupted_text_start_resumes_once_its_claim_lapses() {
                 preparation: None,
                 preparation_failed: None,
                 audio_fallback: None,
-            },
+            }),
         },
     )
     .await

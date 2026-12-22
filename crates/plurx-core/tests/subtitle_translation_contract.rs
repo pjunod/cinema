@@ -170,7 +170,7 @@ async fn ai_intent_pins_the_route_and_viewer_release_is_scoped_to_its_playback()
             20_000,
             IntentAccess::Reserve {
                 request_id: request_id.clone(),
-                intent: initial.clone(),
+                intent: Box::new(initial.clone()),
             },
         )
         .await
@@ -183,11 +183,11 @@ async fn ai_intent_pins_the_route_and_viewer_release_is_scoped_to_its_playback()
             20_000,
             IntentAccess::Reserve {
                 request_id: request_id.clone(),
-                intent: Intent {
+                intent: Box::new(Intent {
                     route: IntentRoute::Text,
                     id: uuid::Uuid::new_v4().to_string(),
                     ..initial.clone()
-                },
+                }),
             },
         )
         .await
@@ -246,7 +246,7 @@ async fn a_text_request_is_prepared_by_one_owner_counted_and_settled_durably() {
             now,
             IntentAccess::Reserve {
                 request_id: uuid(),
-                intent: Intent {
+                intent: Box::new(Intent {
                     id: uuid(),
                     digest: "f".repeat(64),
                     source: source.clone(),
@@ -267,7 +267,7 @@ async fn a_text_request_is_prepared_by_one_owner_counted_and_settled_durably() {
                         track_index: 1,
                         speech_profile_id: "a".repeat(64),
                     }),
-                },
+                }),
             },
         )
     };

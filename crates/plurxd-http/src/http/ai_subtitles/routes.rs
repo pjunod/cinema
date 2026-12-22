@@ -262,7 +262,7 @@ pub(crate) async fn start(
                 issued_at_ms,
                 IntentAccess::Reserve {
                     request_id: input.request_id.clone(),
-                    intent: Intent {
+                    intent: Box::new(Intent {
                         playback_id: input
                             .playback_id
                             .clone()
@@ -285,7 +285,7 @@ pub(crate) async fn start(
                         preparation: None,
                         preparation_failed: None,
                         audio_fallback,
-                    },
+                    }),
                 },
             )
             .await?;
