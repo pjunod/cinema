@@ -1719,7 +1719,9 @@ mod tests {
         // and statement batch, and the guarded resource-capacity update.
         // Enhancement admin priority adds one atomic catalogue check and install.
         // Native Source startup checks the layout before publishing authority.
-        assert_eq!(methods.len(), 125);
+        // Retiring stranded subtitle requests bumps the repair epoch and
+        // cancels the rows in one batch (`retire_stranded_subtitle_requests`).
+        assert_eq!(methods.len(), 126);
     }
 
     mod source_inventory {
