@@ -115,7 +115,7 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
 # FFmpeg, libplacebo and libdovi built from pinned sources, with the compiler
 # and headers the helpers need. `scripts/media-runtime pin-dv-dependencies`
 # writes this digest and the dependency input identity below together.
-# The line below identifies the dependency stage of Dockerfile.media-runtime
+# The line below identifies the dependency stage of docker/Dockerfile.media-runtime
 # (its base, Debian snapshot and package list included) that this image was
 # published from. A contract fails when that recipe changes without a pin.
 # dv-dependency-recipe-sha256: 9872101c8f80468c5e841938d57c8b4582ac8d0c4369aa8130f03ff2f420d280
@@ -256,7 +256,7 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
     # (--max-filesize on unknown-length bodies). Only curl and libcurl4 come
     # from bookworm-backports, from a fixed snapshot so the build reproduces,
     # at exactly the versions below; the pin keeps every other package on
-    # bookworm. Same snapshot as Dockerfile.pi.
+    # bookworm. Same snapshot as docker/Dockerfile.pi.
     && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20260928T000000Z bookworm-backports main\n' \
          > /etc/apt/sources.list.d/plurx-ci-backports.list \
     && printf 'Package: *\nPin: release n=bookworm-backports\nPin-Priority: 1\n\nPackage: curl libcurl4\nPin: version 8.14.1-2+deb13u2~bpo13+1\nPin-Priority: 900\n' \

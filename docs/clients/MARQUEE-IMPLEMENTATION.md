@@ -61,7 +61,7 @@ one branch and went through one pull request into the effort; §6 says why.
 | W — web | `crates/plurxd/src/web/**`, `tests/web/**`, the `WEB_ASSETS` table in `crates/plurxd/src/http/web.rs`, [WEB-SHELL-LAYOUT.md](WEB-SHELL-LAYOUT.md) | Registry entries and picker; Marquee shell (sidebar, rail, bottom bar; top tabs on the TV surface); Home, library, item page; player chrome with pills and playback-method badge; Settings → Cluster per the rendering; the contrast test | `web-library` · `web-cluster`, and the TV renderings for the TV surface |
 | A — Apple | `clients/apple/**` | Enum cases, store, pickers; tvOS top tab pill, Home, item detail, player overlay content, Live TV mini-guide, each with a written focus map; iPad `.sidebarAdaptable` shell; iPhone detail and floating tab bar | `Main` · `tv-detail` · `tv-player` · `tv-live` · `ipad-home` · `phone-detail` |
 | D — Android | `clients/android/**` | Enum cases, store, pickers; phone, tablet and Android TV shells and the same screens, from the contract | none drawn |
-| Coordinator | This file, the two shared documents, [README.md](README.md) rows, the backlog row, `status.d/` | Effort branch, integration, review, lane, landing | — |
+| Coordinator | This file, the two shared documents, [README.md](README.md) rows, the backlog row, `docs/status/` | Effort branch, integration, review, lane, landing | — |
 
 Task W can be built and tested without lab access. Tasks A and D need the
 Apple build loop and the Android toolchain; they are not to be written blind.
@@ -209,8 +209,7 @@ hosts on the TV surface, and Marquee residue after leaving it on the web.
 - **iPhone and iPad are the Standard shell with Marquee's item page and
   tint.** There is no Marquee sidebar on iPad beyond `.sidebarAdaptable`, and
   no quality pills or playback-method badge in the iOS player.
-- **Android reuses `MeridianLibraries` for Libraries.** The focused poster
-  still grows to 1.08×; the contract says 1.05 to 1.06.
+- **Android reuses `MeridianLibraries` for Libraries.**
 - **`text-3` has no slot on Apple or Android;** the tertiary text colour is
   used on the web only.
 - **Switching layout keeps the previous layout's library toolbar and
@@ -235,6 +234,27 @@ hosts on the TV surface, and Marquee residue after leaving it on the web.
 - **Fixed after the review:** on the TV surface the tab pill now scrolls
   inside itself when libraries are many, and poster resolution badges are
   outlined token pills.
+
+### Library and full guide on Google TV, against their renderings
+
+`tv-library` and `tv-guide` joined the contract on 2026-12-21, after the
+screens had landed for every Android layout in #2398, #2432 and #2434
+(`E-A53D072686`). The owner approved these choices that day:
+
+- **The library toolbar stays on screen on a television,** so Up reaches it
+  from anywhere. On a phone, upright or sideways, it leaves with the posters
+  and returns on the first scroll back. It is never an item of the list: as
+  one it was rebuilt on every sort and search and dropped the remote's focus.
+- **Posters follow the Poster size setting,** about nine across at Medium on a
+  television, because the larger ones filled half the screen.
+
+What differs on Android:
+
+- **Guide rows are 37 dp with 31 dp tiles,** not 44 and 40, so the grid keeps
+  the number of channels it showed before.
+- **Tile fills are the text colour at a fixed tint,** not `surface` and
+  `raised`: the temporary guide's own panel is `surface`, so a `surface` tile
+  disappears on it.
 
 ### What was built from the contract with no rendering
 

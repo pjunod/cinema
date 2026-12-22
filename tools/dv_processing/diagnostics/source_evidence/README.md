@@ -87,8 +87,9 @@ Unlike a scan, the walk stores nothing for a verified sample that earns no
 promotion, such as a Profile 8 SDR base. Those rows are re-read only when the
 pipeline digest changes.
 
-Dual-track seeks still need a two-track demux consumer with independently
-established layer associations, and proof of post-seek picture pairing.
+The [two-track reader](../two_track_reader/README.md) consumes both tracks,
+establishes their association and checks picture pairing after a seek. It is
+offline too.
 No hardware result is claimed.
 
 ## Reproduce

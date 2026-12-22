@@ -292,6 +292,92 @@ test("under the docking threshold the panel is a sheet and the picture keeps its
   }finally{await browser.close();}
 });
 
+// A page longer than its panel reads to the end and back from the keyboard.
+// The tabs and header buttons sit beside the scroller, not in it, so a Page
+// Down left to the browser scrolled the title page behind the player.
+function longPageByKeyboard(viewport,form){
+  return async()=>{
+    const {browser,page,errors}=await openPlayer(viewport);
+    try{
+      await page.evaluate(()=>{playerActivity();toggleStats();playbackInfoGo(PI_PLAYER,"diagnostics");});
+      const read=()=>page.evaluate(()=>{const b=document.querySelector("#statsov .pi-body"),a=document.activeElement;
+        return {form:PI_PLAYER.form,top:Math.round(b.scrollTop),end:b.scrollHeight-b.clientHeight,view:b.clientHeight,behind:window.scrollY,
+          inside:document.getElementById("statsov").contains(a),at:a.dataset.piTab||a.dataset.piAction||a.dataset.piOpen||a.tagName};});
+      const press=async key=>{await page.keyboard.press(key);await page.waitForTimeout(60);return read();};
+      const start=await read(),home=form==="dock"?"diagnostics":"back";
+      assert.deepEqual([start.form,start.at,start.top],[form,home,0]);
+      assert.ok(start.end>100,`the page is longer than the panel (${JSON.stringify(start)})`);
+      // Page keys, from the header and from a control inside the page.
+      for(const from of [`[data-pi-key="${form==="dock"?"tab:diagnostics":"act:back"}"]`,'[data-pi-action="copy"]']){
+        await page.evaluate(sel=>document.querySelector("#statsov "+sel).focus(),from);
+        const focus=(await read()).at;
+        let now=await press("PageDown");
+        assert.ok(now.top>0,`Page Down scrolls the page from ${from} (${JSON.stringify(now)})`);
+        assert.ok(now.top<now.view,"a page at a time, with nothing skipped");
+        for(let i=0;i<6&&now.top<now.end-1;i++)now=await press("PageDown");
+        assert.ok(now.top>=now.end-1,`Page Down reaches the end (${JSON.stringify(now)})`);
+        for(let i=0;i<7&&now.top>0;i++)now=await press("PageUp");
+        assert.equal(now.top,0,"Page Up returns to the start");
+        assert.ok((now=await press("End")).top>=now.end-1,"End");
+        assert.equal((now=await press("Home")).top,0,"Home");
+        assert.equal(now.at,focus,"the page keys leave focus where it was");
+      }
+      // Arrows: Down reaches the page's control, then reads on; Up reads back.
+      await page.evaluate(sel=>document.querySelector("#statsov "+sel).focus(),`[data-pi-key="${form==="dock"?"tab:diagnostics":"act:back"}"]`);
+      let now=start,last=0;
+      for(let i=0;i<40&&now.top<now.end-1;i++){now=await press("ArrowDown");
+        assert.ok(now.top>=last&&now.top-last<now.view,"Down only moves on");last=now.top;assert.equal(now.inside,true);}
+      assert.ok(now.top>=now.end-1,`Down reads to the end (${JSON.stringify(now)})`);
+      for(let i=0;i<40&&now.top>0;i++){now=await press("ArrowUp");assert.ok(now.top<=last,"Up only moves back");last=now.top;}
+      assert.equal(now.top,0,"Up reads back to the start");
+      assert.equal(now.at,"copy");
+      assert.equal((await press("ArrowUp")).at,form==="dock"?home:"close","then Up leaves the page for the header");
+      assert.equal(now.behind,0,"the page behind the player never moved");
+      const before=await geometry(page);
+      assert.equal(before.paused,false);
+      await press("PageDown");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(()=>!PI_PLAYER.open);
+      const closed=await geometry(page);
+      assert.equal(closed.active,"statsbtn");
+      assert.equal(closed.paused,false);
+      assert.ok(closed.time>=before.time&&closed.time-before.time<3,"reading does not seek");
+      assert.deepEqual(errors,[]);
+    }finally{await browser.close();}
+  };
+}
+test("a long page reads to the end and back by keyboard in the docked panel",longPageByKeyboard({width:1440,height:640},"dock"));
+test("a long page reads to the end and back by keyboard in the bottom sheet",longPageByKeyboard({width:420,height:860},"bottom"));
+
+test("Down after Page Down never scrolls the page back to a half-passed row",async()=>{
+  const {browser,page}=await openPlayer({width:1440,height:330});
+  try{
+    await page.evaluate(()=>{playerActivity();toggleStats();playbackInfoGo(PI_PLAYER,"overview");});
+    const top=()=>page.evaluate(()=>document.querySelector("#statsov .pi-body").scrollTop);
+    await page.keyboard.press("PageDown");
+    let last=await top();
+    assert.ok(last>0);
+    for(let i=0;i<4;i++){await page.keyboard.press("ArrowDown");const now=await top();assert.ok(now>=last,`${last} → ${now}`);last=now;}
+  }finally{await browser.close();}
+});
+
+test("Down leaves any tab for the page, and a page without controls still scrolls",async()=>{
+  const {browser,page}=await openPlayer({width:1440,height:420});
+  try{
+    await page.evaluate(()=>{playerActivity();toggleStats();playbackInfoGo(PI_PLAYER,"picture");});
+    const read=()=>page.evaluate(()=>{const b=document.querySelector("#statsov .pi-body");
+      return {top:Math.round(b.scrollTop),end:b.scrollHeight-b.clientHeight,at:document.activeElement?.dataset.piTab||null};});
+    let now=await read();
+    assert.ok(now.end>1,`Picture overflows at this height (${JSON.stringify(now)})`);
+    for(let i=0;i<40&&now.top<now.end-1;i++){await page.keyboard.press("ArrowDown");now=await read();assert.equal(now.at,"picture");}
+    assert.ok(now.top>=now.end-1);
+    for(let i=0;i<40&&now.top>0;i++){await page.keyboard.press("ArrowUp");now=await read();}
+    assert.deepEqual([now.top,now.at],[0,"picture"]);
+    await page.keyboard.press("ArrowRight");
+    assert.notEqual((await read()).at,"picture","Left and Right still move along the tabs");
+  }finally{await browser.close();}
+});
+
 // Any player box under 1356 px gets the side sheet: the fault notice and the
 // buffering indicator must stay beside it, not under it.
 function sideSheetSurfaces(viewport){
@@ -390,6 +476,28 @@ test("Live TV: the open panel follows the picture into fullscreen and back to th
     // with the pointer (a click gives the page the activation it needs).
     assert.equal(await page.evaluate(()=>document.getElementById("live-tv-stats").getAttribute("aria-modal")),"true");
     await page.mouse.click(8,8);
+    // Focus is now on the page, and the sheet still owns its keys.
+    // A stylesheet, not an inline style: the 1 s refresh drops unknown attributes.
+    await page.addStyleTag({content:"#live-tv-stats .pi-body{max-height:120px}"});
+    await page.evaluate(()=>{playbackInfoGo(PI_LIVE,"diagnostics");document.activeElement.blur();});
+    assert.equal(await page.evaluate(()=>document.getElementById("live-tv-stats").contains(document.activeElement)),false);
+    await page.keyboard.press("End");
+    const sheet=await page.evaluate(()=>{const b=document.querySelector("#live-tv-stats .pi-body");return {top:b.scrollTop,end:b.scrollHeight-b.clientHeight,behind:scrollY};});
+    assert.ok(sheet.end>1&&sheet.top>=sheet.end-1&&sheet.behind===0,`End reads the sheet, not the page behind (${JSON.stringify(sheet)})`);
+    // Modified keys stay the browser's, and a dialog on top keeps its own.
+    await page.keyboard.press("Alt+ArrowUp");
+    assert.equal(await page.evaluate(()=>document.getElementById("live-tv-stats").contains(document.activeElement)),false);
+    await page.evaluate(()=>{const d=document.createElement("dialog");d.id="over";d.innerHTML="<button>One</button><button>Two</button>";document.body.append(d);d.showModal();});
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(()=>document.activeElement.textContent),"Two","Tab walks the dialog above the sheet");
+    await page.keyboard.press("Escape");
+    assert.deepEqual(await page.evaluate(()=>[document.getElementById("over").open,PI_LIVE.open]),[false,true],"Escape closes the dialog, not the sheet");
+    await page.evaluate(()=>{document.getElementById("over").remove();document.activeElement.blur();});
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(()=>!PI_LIVE.open);
+    await page.evaluate(()=>openLiveTvStats());
+    await page.waitForFunction(()=>PI_LIVE.open);
+    await page.mouse.click(8,8);
     await page.evaluate(()=>fullscreenLiveTv());
     await page.waitForFunction(()=>document.fullscreenElement===liveTvHost()&&liveTvHost().dataset.mode==="full");
     await page.waitForTimeout(250);
@@ -397,6 +505,16 @@ test("Live TV: the open panel follows the picture into fullscreen and back to th
     assert.deepEqual([full.fullscreen,full.insideFullscreen,full.visible,full.form],[true,true,true,"dock"],JSON.stringify(full));
     assert.equal(await page.evaluate(()=>PI_LIVE.open),true);
     await shot(page,"live-tv-fullscreen-panel");
+    // The same reading keys as the file player's panel.
+    await page.evaluate(()=>playbackInfoGo(PI_LIVE,"diagnostics"));
+    const liveTop=()=>page.evaluate(()=>{const b=document.querySelector("#live-tv-stats .pi-body");return {top:b.scrollTop,end:b.scrollHeight-b.clientHeight};});
+    assert.ok((await liveTop()).end>1);
+    await page.keyboard.press("PageDown");
+    assert.ok((await liveTop()).top>0,"Page Down scrolls the Live TV panel");
+    await page.keyboard.press("PageUp");
+    assert.equal((await liveTop()).top,0);
+    for(let i=0;i<6;i++)await page.keyboard.press("ArrowDown");
+    assert.ok((await liveTop()).top>0,"Down reads on in the Live TV panel");
     // Docked beside the fullscreen picture the panel is not modal: with focus
     // outside it, M mutes as it does without the panel.
     await page.evaluate(()=>{document.activeElement?.blur();const v=document.getElementById("live-tv-video");v.muted=false;});
