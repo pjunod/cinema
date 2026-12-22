@@ -2551,14 +2551,14 @@ mod tests {
     #[test]
     fn a_core_of_sound_labels_is_empty_rather_than_captioned_or_failed() {
         let asset = "a".repeat(64);
-        let labels = "WEBVTT\n\n00:00.000 --> 00:02.000\n *music*\n\n00:02.000 --> 00:03.000\n[Music] (audience laughing)\n\n00:03.000 --> 00:04.000\n♪♪\n\n";
+        let labels = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n *music*\n\n00:00:02.000 --> 00:00:03.000\n[Music] (audience laughing)\n\n00:00:03.000 --> 00:00:04.000\n♪♪\n\n";
         let owned = owned_cues(labels, &asset, 0, 0, 4 * RATE, 0, 4_000).expect("labels");
         assert_eq!((owned.recognized, owned.cues.len()), (3, 0));
         assert!(signal_core_cues(owned, false)
             .expect("the recognizer answered; nothing was said")
             .is_empty());
 
-        let mixed = "WEBVTT\n\n00:00.000 --> 00:01.000\n*Song*\n\n00:01.000 --> 00:02.000\n(laughs) No!\n\n00:02.000 --> 00:04.000\n♪ The sky is blue ♪\n\n";
+        let mixed = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n*Song*\n\n00:00:01.000 --> 00:00:02.000\n(laughs) No!\n\n00:00:02.000 --> 00:00:04.000\n♪ The sky is blue ♪\n\n";
         let cues = owned_cues(mixed, &asset, 0, 0, 4 * RATE, 0, 4_000)
             .expect("mixed")
             .cues;

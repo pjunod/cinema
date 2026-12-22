@@ -456,6 +456,93 @@ fn page_cursor(kind: &str, user: i64, asset: &str, lease: &Value) -> Cursor {
 }
 
 #[tokio::test]
+async fn a_text_translation_waits_for_the_model_to_be_verified_after_a_restart() {
+    use crate::{
+        subtitle_text_translation::{manager::worker_pass, TEST_WORKER_OBSERVATIONS},
+        subtitle_translation_app::text_worker,
+    };
+    use plurx_core::store::background_jobs::{EnqueueJob, JobPayload, JobRequest, JobState};
+    let f = fixture().await;
+    let enabled = json!({"version":1,"revision":"0","enabled":true,
+        "model_id":"opus-mt-mul-en","target_language":"en"});
+    f.state
+        .store
+        .put_setting("subtitles.text_translation.config.v1", &enabled.to_string())
+        .await
+        .expect("text translation on");
+    let now = crate::clock::clock_ms();
+    let id = uuid::Uuid::new_v4().to_string();
+    f.state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload: JobPayload::SubtitleTextTranslateArtifact {
+                file_id: f.file.id,
+                source_size: f.file.size,
+                source_mtime: f.file.mtime,
+                subtitle_index: 0,
+                input_sha256: "a".repeat(64),
+                source_language: "de".into(),
+                target_language: "en".into(),
+                engine_sha256: "e".repeat(64),
+                model_id: "opus-mt-mul-en".into(),
+                model_sha256: "b".repeat(64),
+                adapter_contract: "candle-marian-0.11-v1".into(),
+                target_node_id: f.state.node_id.clone(),
+                admin_user_id: f.admin.id,
+            },
+            dedupe_key: "subtitle-text:restart".into(),
+            priority: 1,
+            not_before_ms: now,
+            now_ms: now,
+            request: JobRequest {
+                scope: format!("subtitle-text-user:{}", f.admin.id),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "d".repeat(64),
+                consumer_kind: "subtitle_text_translation".into(),
+                consumer_ref: "restart".into(),
+                target_node_id: Some(f.state.node_id.clone()),
+                deadline_ms: Some(now + 86_400_000),
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("queue the translation");
+    let pass = |status: &'static str| {
+        let state = f.state.clone();
+        async move {
+            TEST_WORKER_OBSERVATIONS
+                .scope(
+                    vec![json!({"status":status})],
+                    worker_pass(&text_worker(&state), &Default::default()),
+                )
+                .await
+                .expect("worker pass")
+        }
+    };
+    let job_state = || async {
+        f.state
+            .store
+            .background_job(&id)
+            .await
+            .expect("read job")
+            .expect("job")
+            .state
+    };
+    assert!(!pass("unverified_cache").await);
+    assert_eq!(job_state().await, JobState::Queued);
+    // Once verified it is claimed. This fixture has no subtitle to read.
+    assert!(pass("verified").await);
+    assert_eq!(job_state().await, JobState::Failed);
+    let job = f.state.store.background_job(&id).await.expect("read job");
+    let reason = job.expect("job").last_error_code.unwrap_or_default();
+    assert!(
+        reason.starts_with("subtitle_") || reason.starts_with("source_"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
 async fn settings_models_and_options_project_saved_preferences_without_qualifying_a_worker() {
     let f = fixture().await;
     let saved = body(
@@ -2153,86 +2240,6 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
     assert_eq!(cues["state"], "failed");
     assert_eq!(cues["cues"], json!([]));
     assert_eq!(cues["ready_to_ms"], 0);
-}
-
-#[tokio::test]
-async fn a_text_translation_waits_for_the_model_to_be_verified_after_a_restart() {
-    use crate::{
-        subtitle_text_translation::{manager::worker_pass, TEST_WORKER_OBSERVATIONS},
-        subtitle_translation_app::text_worker,
-    };
-    use plurx_core::store::background_jobs::{EnqueueJob, JobPayload, JobRequest, JobState};
-    let f = fixture().await;
-    let now = crate::clock::clock_ms();
-    let id = uuid::Uuid::new_v4().to_string();
-    f.state
-        .store
-        .enqueue_job(EnqueueJob {
-            id: id.clone(),
-            payload: JobPayload::SubtitleTextTranslateArtifact {
-                file_id: f.file.id,
-                source_size: f.file.size,
-                source_mtime: f.file.mtime,
-                subtitle_index: 0,
-                input_sha256: "a".repeat(64),
-                source_language: "de".into(),
-                target_language: "en".into(),
-                engine_sha256: "e".repeat(64),
-                model_id: "opus-mt-mul-en".into(),
-                model_sha256: "b".repeat(64),
-                adapter_contract: "candle-marian-0.11-v1".into(),
-                target_node_id: f.state.node_id.clone(),
-                admin_user_id: f.admin.id,
-            },
-            dedupe_key: "subtitle-text:restart".into(),
-            priority: 1,
-            not_before_ms: now,
-            now_ms: now,
-            request: JobRequest {
-                scope: format!("subtitle-text-user:{}", f.admin.id),
-                request_id: uuid::Uuid::new_v4().to_string(),
-                request_digest: "d".repeat(64),
-                consumer_kind: "subtitle_text_translation".into(),
-                consumer_ref: "restart".into(),
-                target_node_id: Some(f.state.node_id.clone()),
-                deadline_ms: Some(now + 86_400_000),
-                retain_identity: false,
-            },
-        })
-        .await
-        .expect("queue the translation");
-    let pass = |status: &'static str| {
-        let state = f.state.clone();
-        async move {
-            TEST_WORKER_OBSERVATIONS
-                .scope(
-                    vec![json!({"status":status})],
-                    worker_pass(&text_worker(&state), &Default::default()),
-                )
-                .await
-                .expect("worker pass")
-        }
-    };
-    let job_state = || async {
-        f.state
-            .store
-            .background_job(&id)
-            .await
-            .expect("read job")
-            .expect("job")
-            .state
-    };
-    assert!(!pass("unverified_cache").await);
-    assert_eq!(job_state().await, JobState::Queued);
-    // Once verified it is claimed. This fixture has no subtitle to read.
-    assert!(pass("verified").await);
-    assert_eq!(job_state().await, JobState::Failed);
-    let job = f.state.store.background_job(&id).await.expect("read job");
-    let reason = job.expect("job").last_error_code;
-    assert!(
-        reason.starts_with("subtitle_") || reason.starts_with("source_"),
-        "{reason}"
-    );
 }
 
 #[tokio::test]

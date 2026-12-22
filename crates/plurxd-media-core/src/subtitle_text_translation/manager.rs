@@ -705,21 +705,6 @@ pub(crate) fn safe_reason(message: &str) -> &'static str {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_the_model_and_adapter_decide_whether_an_older_servers_job_goes_on() {
-        assert!(same_recipe("model", "model", ADAPTER_CONTRACT).is_ok());
-        let reason =
-            |result: Result<(), StoreError>| safe_reason(&result.expect_err("refused").to_string());
-        assert_eq!(
-            reason(same_recipe("model", "other", ADAPTER_CONTRACT)),
-            "model_changed"
-        );
-        assert_eq!(
-            reason(same_recipe("model", "model", "candle-marian-0.12-v1")),
-            "engine_changed"
-        );
-    }
-
     /// A background producer holds the node's one heavy turn. The single
     /// try a background text translation makes loses to it; a translation a
     /// viewer waits on queues as a preempting viewer, takes the turn as soon
@@ -823,5 +808,20 @@ mod tests {
         assert!(first_slice(&job));
         job.checkpoint = Some(serde_json::json!({"completed_cues": 8}));
         assert!(!first_slice(&job));
+    }
+
+    #[test]
+    fn only_the_model_and_adapter_decide_whether_an_older_servers_job_goes_on() {
+        assert!(same_recipe("model", "model", ADAPTER_CONTRACT).is_ok());
+        let reason =
+            |result: Result<(), StoreError>| safe_reason(&result.expect_err("refused").to_string());
+        assert_eq!(
+            reason(same_recipe("model", "other", ADAPTER_CONTRACT)),
+            "model_changed"
+        );
+        assert_eq!(
+            reason(same_recipe("model", "model", "candle-marian-0.12-v1")),
+            "engine_changed"
+        );
     }
 }
