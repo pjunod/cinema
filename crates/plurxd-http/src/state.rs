@@ -190,6 +190,8 @@ pub struct AppState {
     /// Where extracted subtitles are kept, keyed by file identity and source
     /// fingerprint — see `http::stream::subtitles_vtt`.
     pub subs_dir: PathBuf,
+    /// This node's scrub preview sets, shared by the routes and the sweep.
+    pub scrub_previews: Arc<crate::scrub_previews::ScrubPreviews>,
     pub jobs: Arc<JobManager>,
     pub(crate) backup: Arc<crate::backup::BackupManager>,
     pub transcode: Arc<TranscodeManager>,
@@ -682,6 +684,8 @@ impl AppState {
             &playback_cache,
             &runtime_cache,
         );
+        let scrub_previews = crate::scrub_previews::ScrubPreviews::new(&runtime_cache);
+        scrub_previews.register_playback_cache(&playback_cache);
         crate::subtitle_source::register_playback_cache(
             &playback_cache,
             &runtime_cache,
@@ -771,6 +775,7 @@ impl AppState {
             shared_cache,
             playback_cache,
             subs_dir,
+            scrub_previews,
             jobs,
             backup,
             transcode,

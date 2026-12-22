@@ -57,6 +57,7 @@ pub mod progressive;
 pub mod renditiondir;
 pub mod rolling_provenance;
 pub mod scratch_put;
+pub mod scrub_previews;
 pub mod shared_cache;
 pub mod sharing_connection_custody;
 pub mod source_custody;

@@ -1160,6 +1160,7 @@ function developerPanels(){
       shippedSource("pgsOverlayCard"),
       shippedSource("subtitleBackfillCard"),
       shippedSource("chapterThumbnailsCard"),
+      shippedSource("scrubPreviewsCard"),
       shippedSource("liveTvGuideCard"), shippedSource("liveTvDeinterlaceCard"),
       shippedConst("DEV_READINESS_LABEL"), shippedConst("LIVE_TV_GUIDE_DRAFT"),
       shippedSource("devReadinessRow"), shippedSource("devReadinessPill"),
@@ -1341,6 +1342,12 @@ test("Developer holds three switches; everything else keeps its saves in its own
   assert.match(
     panels.playbackPanel({ ...settings, chapter_thumbnails: false }, readiness),
     /TOG:chthumb\|[^|]*\|[^|]*\|checked=false/,
+  );
+  assert.match(graduatedPlayback, /TOG:scrubprev\|[^|]*\|[^|]*\|checked=true/);
+  assert.match(graduatedPlayback, /FOOT:saveScrubPreviews/);
+  assert.match(
+    panels.playbackPanel({ ...settings, scrub_previews: false }, readiness),
+    /TOG:scrubprev\|[^|]*\|[^|]*\|checked=false/,
   );
   // The decoder controls sit inside Advanced server delivery: they change how
   // the server transcodes, not what a viewer picks.

@@ -1906,6 +1906,12 @@ impl TranscodeManager {
         let _ = waiters.wait_for(|count| *count > 0).await;
     }
 
+    /// The scrub preview sweep decodes one frame at a time on one thread, and
+    /// only on a node with nothing else to do.
+    pub(crate) async fn admit_scrub_previews(&self) -> Option<FragmentAdmission> {
+        self.admit_source_work(1).await
+    }
+
     /// The title scanner has one software decoder thread and never uses a GPU.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) async fn admit_dv_title(

@@ -1,0 +1,1002 @@
+//! The idle sweep that makes scrub preview sets.
+//!
+//! It is the lowest class of work on a node. A run holds one CPU thread, the
+//! node's single background lane and an idle-reader lease on the source, for
+//! at most [`RUN`]; then it lets go for [`GAP`] so any waiting job gets the
+//! lane first. Inside a run it stops, killing the frame it is decoding, when a
+//! viewer or an offline download wants capacity here, when anything else reads
+//! the same media root anywhere in the cluster, or when durable work is
+//! queued. What it had finished stays: a set is published sheet by sheet and
+//! resumed after its last sheet, across restarts too.
+//!
+//! Order: files a viewer opened that have no set, then the library newest
+//! first. A file another node holds a set for is left to that node.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use plurx_core::cluster::coordination::{LeaseClaim, StoreCoordinator};
+use plurx_core::domain::MediaFile;
+use plurx_core::store::background_jobs_resources::{
+    BackgroundSourceOwner, BackgroundSourceRegistration,
+};
+use plurx_core::store::Store;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    allotment, entries, generation, read_manifest, remove, tile_filter, write_manifest, HeldSet,
+    Manifest, ScrubPreviews, Stored, COLUMNS, MAX_SHEET_BYTES, ROWS, SHEET_QUALITY,
+    TILES_PER_SHEET, TILE_BOX,
+};
+use crate::fragment_admission::FragmentAdmission;
+
+/// How long one run keeps the background lane.
+const RUN: Duration = Duration::from_secs(20);
+/// How long the lane is free after a run.
+const GAP: Duration = Duration::from_secs(8);
+/// How long to wait after finding the node or the source busy.
+const BUSY: Duration = Duration::from_secs(20);
+/// How long to wait with nothing left to do, between looks for new files.
+const REST: Duration = Duration::from_secs(60);
+/// The whole library is walked again this often, for replaced files.
+const FULL_WALK: Duration = Duration::from_secs(6 * 60 * 60);
+/// The lease outlives a run, the frame it ends on and the sheet it writes.
+const LEASE: Duration = Duration::from_secs(90);
+/// A frame that takes longer comes from storage that is not answering.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+const LOCAL_POLL: Duration = Duration::from_millis(100);
+const SOURCE_POLL: Duration = Duration::from_secs(2);
+/// Files looked at before a turn gives way to the clock.
+const LOOKS_PER_TURN: usize = 200;
+const PAGE: i64 = 50;
+/// Shorter than this there is nothing to scrub through.
+const SHORTEST_MS: i64 = 60_000;
+/// A file changed more recently may still be a recording being written.
+const SETTLED_SECS: i64 = 600;
+/// A peer's unfinished set untouched for this long was left behind.
+const ABANDONED_MS: i64 = 60 * 60 * 1000;
+const HELD_ELSEWHERE_FOR: Duration = Duration::from_secs(6 * 60 * 60);
+const HELD_ELSEWHERE_MAX: usize = 20_000;
+/// A file that could not be made is tried again after this long.
+const FAILED_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Frames in a row that may time out before the file is put aside.
+const STALLS: u32 = 3;
+/// Roughly what one tile costs in a sheet, to make room before starting.
+const TILE_BYTES: u64 = 8 * 1024;
+
+/// What the daemon supplies: its settings view and its peers.
+#[async_trait::async_trait]
+pub trait SweepHost: Send + Sync {
+    /// The operator's switch.
+    async fn enabled(&self) -> bool;
+    /// The sets other reachable nodes hold for this file.
+    async fn elsewhere(&self, file_id: i64) -> Vec<(String, HeldSet)>;
+}
+
+#[derive(Clone)]
+pub struct SweepDeps {
+    pub store: Arc<dyn Store>,
+    pub node_id: String,
+    pub transcode: Arc<crate::transcode::TranscodeManager>,
+    pub runtime_cache: PathBuf,
+    pub previews: Arc<ScrubPreviews>,
+    pub host: Arc<dyn SweepHost>,
+}
+
+pub async fn run(deps: SweepDeps, shutdown: CancellationToken) {
+    let mut sweep = Sweep::new(deps);
+    loop {
+        let (pause, wakeable) = sweep.turn(&shutdown).await;
+        let woken = async {
+            if wakeable {
+                sweep.deps.previews.wake.notified().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(pause) => {}
+            () = woken => {}
+        }
+    }
+}
+
+/// A set being made. The sheet in progress is kept across runs in memory.
+struct Build {
+    file: MediaFile,
+    filter: String,
+    dir: PathBuf,
+    /// The note that this file cannot have a set, under these tools.
+    note: PathBuf,
+    wanted: bool,
+    stored: Stored,
+    next_tile: u32,
+    /// The sheet in progress, once the first frame gave the tile its size.
+    canvas: Vec<u8>,
+    /// The last good tile, repeated where a frame cannot be decoded.
+    last: Vec<u8>,
+    failed: u32,
+    stalled: u32,
+    /// Set when the file has no usable keyframes near a mark.
+    exact: bool,
+}
+
+/// Why a run ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    Finished,
+    /// Out of time, or told to yield; carry on later.
+    Paused,
+    /// The node, the lane or the source belongs to someone else now.
+    Busy,
+    /// The file changed, went away or stopped answering. Nothing is noted.
+    Dropped(&'static str),
+    /// The file cannot be decoded.
+    Failed(String),
+}
+
+enum Pick {
+    Build(Box<Build>),
+    More,
+    Nothing,
+}
+
+enum Look {
+    Take(Box<Build>),
+    Skip,
+}
+
+struct Sweep {
+    deps: SweepDeps,
+    build: Option<Box<Build>>,
+    page: VecDeque<MediaFile>,
+    /// Where the walk continues; `None` between walks.
+    before: Option<i64>,
+    /// The walk stops at this id: everything at or below was looked at.
+    floor: i64,
+    /// The newest id a finished walk covered.
+    covered: i64,
+    newest_seen: i64,
+    full_walk_at: Instant,
+    /// Set when the allotment is full of sets in better use than what the
+    /// walk offers, so only files a viewer wants are considered.
+    full: bool,
+    later: VecDeque<(i64, Instant)>,
+    elsewhere: HashMap<(i64, String), Instant>,
+}
+
+impl Sweep {
+    fn new(deps: SweepDeps) -> Self {
+        Self {
+            deps,
+            build: None,
+            page: VecDeque::new(),
+            before: Some(i64::MAX),
+            floor: 0,
+            covered: 0,
+            newest_seen: 0,
+            full_walk_at: Instant::now() + FULL_WALK,
+            full: false,
+            later: VecDeque::new(),
+            elsewhere: HashMap::new(),
+        }
+    }
+
+    /// One step, and how long to wait before the next. The flag says a file a
+    /// viewer asks for may cut the wait short.
+    async fn turn(&mut self, shutdown: &CancellationToken) -> (Duration, bool) {
+        if !self.deps.host.enabled().await {
+            self.set_building(None);
+            self.build = None;
+            return (REST, false);
+        }
+        if !self.deps.transcode.pretranscode_worker_idle() {
+            return (BUSY, false);
+        }
+        // A file someone is about to scrub goes before one nobody opened. The
+        // sheets already written stay and are resumed later.
+        let urgent = !super::locked(&self.deps.previews.wanted).is_empty();
+        if urgent && self.build.as_ref().is_some_and(|build| !build.wanted) {
+            if let Some(build) = self.build.take() {
+                self.look_later(build.file.id, GAP);
+            }
+        }
+        if self.build.is_none() {
+            match self.pick().await {
+                Ok(Pick::Build(build)) => self.build = Some(build),
+                Ok(Pick::More) => return (Duration::from_millis(200), false),
+                Ok(Pick::Nothing) => return (REST, true),
+                Err(error) => {
+                    tracing::debug!(target: "plurxd::scrub_previews", %error, "catalogue read failed");
+                    return (BUSY, false);
+                }
+            }
+        }
+        let Some(mut build) = self.build.take() else {
+            return (GAP, false);
+        };
+        self.set_building(Some(&build));
+        let ended = self.run_build(&mut build, shutdown).await;
+        let file_id = build.file.id;
+        match ended {
+            Ended::Paused => {
+                self.set_building(Some(&build));
+                self.build = Some(build);
+                return (GAP, false);
+            }
+            Ended::Busy => {
+                self.build = Some(build);
+                return (BUSY, false);
+            }
+            Ended::Finished => {
+                self.deps
+                    .previews
+                    .sets_built
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::debug!(target: "plurxd::scrub_previews", file_id,
+                    tiles = build.stored.manifest.tile_count, bytes = build.stored.bytes,
+                    "scrub preview set finished");
+            }
+            Ended::Dropped(reason) => {
+                tracing::debug!(target: "plurxd::scrub_previews", file_id, reason,
+                    "scrub preview set put aside");
+            }
+            Ended::Failed(reason) => {
+                self.deps
+                    .previews
+                    .sets_failed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(target: "plurxd::scrub_previews", file_id, reason,
+                    "scrub previews could not be made");
+                let _ = remove(&build.dir).await;
+                note_failure(&build.note, &reason).await;
+            }
+        }
+        self.set_building(None);
+        (GAP, false)
+    }
+
+    fn set_building(&self, build: Option<&Build>) {
+        *super::locked(&self.deps.previews.building) = build.map(|build| {
+            (
+                build.file.id,
+                build.stored.manifest.ready_tiles,
+                build.stored.manifest.tile_count,
+            )
+        });
+    }
+
+    fn look_later(&mut self, file_id: i64, after: Duration) {
+        if self.later.len() < 256 && !self.later.iter().any(|(id, _)| *id == file_id) {
+            self.later.push_back((file_id, Instant::now() + after));
+        }
+    }
+
+    async fn pick(&mut self) -> Result<Pick, plurx_core::error::StoreError> {
+        for _ in 0..LOOKS_PER_TURN {
+            let store = Arc::clone(&self.deps.store);
+            let (file, wanted) = if let Some(id) = self.deps.previews.next_wanted() {
+                (store.get_file(id).await?, true)
+            } else if let Some(at) = self
+                .later
+                .iter()
+                .position(|(_, due)| *due <= Instant::now())
+            {
+                let (id, _) = self.later.remove(at).unwrap_or((0, Instant::now()));
+                (store.get_file(id).await?, false)
+            } else {
+                match self.next_in_walk().await? {
+                    Some(file) => (Some(file), false),
+                    None => return Ok(Pick::Nothing),
+                }
+            };
+            let Some(file) = file else { continue };
+            match self.look(file, wanted).await {
+                Look::Take(build) => return Ok(Pick::Build(build)),
+                Look::Skip => {}
+            }
+        }
+        Ok(Pick::More)
+    }
+
+    /// The next file of the library walk, newest first. Between full walks
+    /// only files added since the last one are visited.
+    async fn next_in_walk(&mut self) -> Result<Option<MediaFile>, plurx_core::error::StoreError> {
+        if let Some(file) = self.page.pop_front() {
+            return Ok(self.visit(file));
+        }
+        if self.before.is_none() {
+            let full = Instant::now() >= self.full_walk_at;
+            let newest = self.deps.store.video_files_before(i64::MAX, 1).await?;
+            let newest = newest.first().map_or(0, |file| file.id);
+            if !full && newest <= self.covered {
+                return Ok(None);
+            }
+            self.floor = if full { 0 } else { self.covered };
+            self.full = false;
+            self.before = Some(i64::MAX);
+            if full {
+                self.full_walk_at = Instant::now() + FULL_WALK;
+                self.tidy().await;
+            }
+        }
+        let page = self
+            .deps
+            .store
+            .video_files_before(self.before.unwrap_or(i64::MAX), PAGE)
+            .await?;
+        self.before = page.last().map(|file| file.id);
+        self.page = page.into();
+        match self.page.pop_front() {
+            Some(file) => Ok(self.visit(file)),
+            None => {
+                self.end_walk();
+                Ok(None)
+            }
+        }
+    }
+
+    fn visit(&mut self, file: MediaFile) -> Option<MediaFile> {
+        if file.id <= self.floor || self.full {
+            self.end_walk();
+            return None;
+        }
+        self.newest_seen = self.newest_seen.max(file.id);
+        Some(file)
+    }
+
+    fn end_walk(&mut self) {
+        self.before = None;
+        self.page.clear();
+        self.covered = self.newest_seen;
+    }
+
+    /// Remove sets of files that were deleted or replaced.
+    async fn tidy(&self) {
+        for entry in entries(&self.deps.previews.root).await.unwrap_or_default() {
+            let Ok(file) = self.deps.store.get_file(entry.file_id).await else {
+                return;
+            };
+            let current = file.map(|file| format!("{}-{}", file.id, generation(&file)));
+            let name = entry.path.file_name().and_then(|name| name.to_str());
+            if !current.is_some_and(|current| {
+                name.is_some_and(|name| {
+                    name.strip_prefix(&current)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
+            }) {
+                let _ = remove(&entry.path).await;
+            }
+        }
+    }
+
+    /// Whether this file should get a set here now.
+    async fn look(&mut self, file: MediaFile, wanted: bool) -> Look {
+        let duration = file.duration_ms.unwrap_or(0);
+        if duration < SHORTEST_MS || file.video_codec.is_none() {
+            return Look::Skip;
+        }
+        let settled = crate::clock::clock_ms() / 1000 - file.mtime;
+        if settled < SETTLED_SECS {
+            let wait = u64::try_from(SETTLED_SECS - settled.max(0)).unwrap_or(0) + 5;
+            self.look_later(file.id, Duration::from_secs(wait));
+            return Look::Skip;
+        }
+        let tools = crate::still_picture::tools().await;
+        let Ok(filter) = tile_filter(&file, tools) else {
+            return Look::Skip;
+        };
+        let generation = generation(&file);
+        let dir = self.deps.previews.set_dir(file.id, &generation);
+        let note = failure_note(&dir, tools);
+        let stored = read_manifest(&dir).await;
+        if stored
+            .as_ref()
+            .is_some_and(|stored| stored.manifest.complete())
+            || failed_recently(&note).await
+        {
+            return Look::Skip;
+        }
+        let key = (file.id, generation.clone());
+        // A viewer asked and no node answered, so what was held is gone.
+        if wanted {
+            self.elsewhere.remove(&key);
+        }
+        if self
+            .elsewhere
+            .get(&key)
+            .is_some_and(|seen| seen.elapsed() < HELD_ELSEWHERE_FOR)
+        {
+            return Look::Skip;
+        }
+        let peers = self.deps.host.elsewhere(file.id).await;
+        if left_to_a_peer(&peers, &generation, &self.deps.node_id, stored.is_some()) {
+            // A finished set there makes the sheets here a duplicate.
+            if stored.is_some() {
+                let _ = remove(&dir).await;
+            }
+            if self.elsewhere.len() >= HELD_ELSEWHERE_MAX {
+                self.elsewhere.clear();
+            }
+            self.elsewhere.insert(key, Instant::now());
+            return Look::Skip;
+        }
+        let stored = stored.unwrap_or_else(|| Stored {
+            manifest: Manifest::planned(generation, duration),
+            bytes: 0,
+            written_ms: crate::clock::clock_ms(),
+        });
+        if !self.make_room(&file, &dir, &stored, wanted).await {
+            self.full |= !wanted;
+            return Look::Skip;
+        }
+        let next_tile = stored.manifest.ready_tiles;
+        Look::Take(Box::new(Build {
+            file,
+            filter,
+            dir,
+            note,
+            wanted,
+            stored,
+            next_tile,
+            canvas: Vec::new(),
+            last: Vec::new(),
+            failed: 0,
+            stalled: 0,
+            exact: false,
+        }))
+    }
+
+    /// Fit one more set in the allotment, giving up the least recently used
+    /// sets if this file has the better claim.
+    async fn make_room(&self, file: &MediaFile, dir: &Path, stored: &Stored, wanted: bool) -> bool {
+        let Some(budget) = crate::playback_cache::lookup(&self.deps.previews.root) else {
+            return true;
+        };
+        let Ok(ceiling) = budget.ceiling_bytes().await else {
+            return false;
+        };
+        let Ok(held) = entries(&self.deps.previews.root).await else {
+            return false;
+        };
+        let need = u64::from(stored.manifest.tile_count) * TILE_BYTES;
+        let claim = if wanted {
+            SystemTime::now()
+        } else {
+            SystemTime::UNIX_EPOCH
+                + Duration::from_secs(u64::try_from(file.scanned_at).unwrap_or(0))
+        };
+        let Some(victims) = victims(held, dir, need, allotment(ceiling), claim) else {
+            return false;
+        };
+        for victim in victims {
+            if remove(&victim).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn run_build(&self, build: &mut Build, shutdown: &CancellationToken) -> Ended {
+        let Some(admission) = self.deps.transcode.admit_scrub_previews().await else {
+            return Ended::Busy;
+        };
+        let store = Arc::clone(&self.deps.store);
+        let Ok(coordinator) = StoreCoordinator::new(Arc::clone(&store), self.deps.node_id.clone())
+        else {
+            return Ended::Busy;
+        };
+        let resource = format!("idle-read:{}:0", self.deps.node_id);
+        let Ok(LeaseClaim::Acquired(lease)) = coordinator.acquire(&resource, LEASE).await else {
+            return Ended::Busy;
+        };
+        let owner = BackgroundSourceOwner::IdleReader {
+            lease,
+            file_id: build.file.id,
+            source_size: build.file.size,
+            source_mtime: build.file.mtime,
+        };
+        let registered = store
+            .register_background_source_custody(owner.clone(), crate::clock::clock_ms())
+            .await;
+        let Ok(BackgroundSourceRegistration::Registered(custody)) = registered else {
+            crate::background_jobs::settle_read_lease(&store, &owner, None, false).await;
+            // A file whose row changed can never register; the rest waits.
+            return match store.get_file(build.file.id).await {
+                Ok(Some(now)) if same_revision(&now, &build.file) => Ended::Busy,
+                Ok(_) => Ended::Dropped("the file changed"),
+                Err(_) => Ended::Busy,
+            };
+        };
+        let ended = self.make_tiles(build, &owner, &admission, shutdown).await;
+        // Every child has been waited for, so nothing here reads the source.
+        crate::background_jobs::settle_read_lease(&store, &owner, Some(custody), true).await;
+        ended
+    }
+
+    async fn make_tiles(
+        &self,
+        build: &mut Build,
+        owner: &BackgroundSourceOwner,
+        admission: &FragmentAdmission,
+        shutdown: &CancellationToken,
+    ) -> Ended {
+        let until = Instant::now() + RUN;
+        let Ok(fence) = crate::source_fence::open_source_playback_fence(&build.file, None).await
+        else {
+            return Ended::Dropped("the file cannot be opened here");
+        };
+        // Cancelled by the watch below; every child is stopped through it.
+        let stop = shutdown.child_token();
+        let store = Arc::clone(&self.deps.store);
+        let watch = async {
+            let mut local = tokio::time::interval(LOCAL_POLL);
+            let mut asked = Instant::now();
+            loop {
+                local.tick().await;
+                if self.deps.transcode.fragment_must_yield(admission) {
+                    break;
+                }
+                if asked.elapsed() >= SOURCE_POLL {
+                    asked = Instant::now();
+                    if !store
+                        .background_source_may_continue(owner.clone(), crate::clock::clock_ms())
+                        .await
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                }
+            }
+            stop.cancel();
+            std::future::pending::<()>().await;
+        };
+        let work = async {
+            while build.next_tile < build.stored.manifest.tile_count {
+                if stop.is_cancelled() {
+                    return Ended::Busy;
+                }
+                if Instant::now() >= until {
+                    return Ended::Paused;
+                }
+                match self.one_tile(build, &stop).await {
+                    Ok(()) => {}
+                    Err(ended) => return ended,
+                }
+            }
+            Ended::Finished
+        };
+        let ended = tokio::select! {
+            ended = work => ended,
+            () = watch => Ended::Busy,
+        };
+        // A file replaced while it was read says nothing about the new one.
+        if matches!(ended, Ended::Failed(_)) && !fence.unchanged().await {
+            return Ended::Dropped("the file changed");
+        }
+        ended
+    }
+
+    /// Decode the next tile, and write its sheet when it is the last on it.
+    async fn one_tile(&self, build: &mut Build, stop: &CancellationToken) -> Result<(), Ended> {
+        let frame = self.frame(build, stop).await?;
+        let manifest = &mut build.stored.manifest;
+        match frame {
+            Some((width, height, pixels)) => {
+                if manifest.tile_width == 0 {
+                    (manifest.tile_width, manifest.tile_height) = (width, height);
+                }
+                if (manifest.tile_width, manifest.tile_height) == (width, height) {
+                    build.last = pixels;
+                } else {
+                    build.failed += 1;
+                }
+            }
+            None => build.failed += 1,
+        }
+        // The first frames may be undecodable; a file with none at all, or
+        // with a tenth of its marks missing, does not get a set.
+        let count = manifest.tile_count;
+        let none_yet = manifest.ready_tiles == 0 && build.last.is_empty();
+        if build.failed >= 5.max(count / 10) || (none_yet && build.failed >= 5) {
+            return Err(Ended::Failed(format!(
+                "{} of {} frames could not be decoded",
+                build.failed,
+                build.next_tile + 1
+            )));
+        }
+        place(build);
+        // The mark moves only once its sheet is written, so a run stopped
+        // while writing takes this tile again and writes the sheet then.
+        let made = build.next_tile + 1;
+        if made.is_multiple_of(TILES_PER_SHEET) || made == count {
+            self.finish_sheet(build, made, stop).await?;
+        }
+        build.next_tile = made;
+        Ok(())
+    }
+
+    /// One frame as packed RGB, or `None` when the source has none there.
+    async fn frame(
+        &self,
+        build: &mut Build,
+        stop: &CancellationToken,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, Ended> {
+        let at = tile_mark_ms(
+            &build.stored.manifest,
+            build.next_tile,
+            build.file.duration_ms.unwrap_or(0),
+        );
+        // Some streams mark no frame that decodes on its own, so the short way
+        // finds nothing in them. Until one frame has come out, a miss is
+        // tried again in full, and a file that needs that keeps to it.
+        let ways: &[bool] = match (build.exact, build.last.is_empty()) {
+            (true, _) => &[false],
+            (false, true) => &[true, false],
+            (false, false) => &[true],
+        };
+        for &keyframe in ways {
+            let mut command = tile_command(
+                &crate::ffmpeg::ffmpeg_bin(),
+                &build.file.path,
+                at,
+                &build.filter,
+                keyframe,
+                &self.deps.runtime_cache,
+            );
+            let most = (TILE_BOX.0 * TILE_BOX.1 * 3 + 64) as usize;
+            match run_child(&mut command, "scrub preview frame", most, stop).await {
+                Child::Stopped => return Err(Ended::Busy),
+                Child::TimedOut => {
+                    build.stalled += 1;
+                    if build.stalled >= STALLS {
+                        return Err(Ended::Dropped("the storage is not answering"));
+                    }
+                    return Ok(None);
+                }
+                Child::Output(bytes) => {
+                    build.stalled = 0;
+                    if let Some(frame) = parse_ppm(&bytes) {
+                        build.exact = !keyframe;
+                        return Ok(Some(frame));
+                    }
+                }
+                Child::Failed(reason) => {
+                    build.stalled = 0;
+                    tracing::debug!(target: "plurxd::scrub_previews",
+                        file_id = build.file.id, at, reason, "frame not decoded");
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn finish_sheet(
+        &self,
+        build: &mut Build,
+        made: u32,
+        stop: &CancellationToken,
+    ) -> Result<(), Ended> {
+        let index = (made - 1) / TILES_PER_SHEET;
+        let size = (
+            build.stored.manifest.tile_width * COLUMNS,
+            build.stored.manifest.tile_height * ROWS,
+        );
+        let sheet = self.write_sheet(build, index, size, stop).await?;
+        build.stored.bytes += sheet;
+        build.stored.manifest.ready_tiles = made;
+        build.stored.written_ms = crate::clock::clock_ms();
+        write_manifest(&build.dir, &build.stored)
+            .await
+            .map_err(|_| Ended::Dropped("the cache cannot be written"))?;
+        build.canvas.clear();
+        self.set_building(Some(build));
+        Ok(())
+    }
+
+    async fn write_sheet(
+        &self,
+        build: &Build,
+        index: u32,
+        size: (u32, u32),
+        stop: &CancellationToken,
+    ) -> Result<u64, Ended> {
+        const UNWRITABLE: Ended = Ended::Dropped("the cache cannot be written");
+        let raw = build.dir.join(".sheet.rgb");
+        let room = build.canvas.len() as u64 + MAX_SHEET_BYTES as u64;
+        let Ok(reservation) = crate::playback_cache::reserve(&build.dir, room).await else {
+            return Err(Ended::Dropped("the playback cache has no room"));
+        };
+        tokio::fs::create_dir_all(&build.dir)
+            .await
+            .map_err(|_| UNWRITABLE)?;
+        tokio::fs::write(&raw, &build.canvas)
+            .await
+            .map_err(|_| UNWRITABLE)?;
+        let mut command = sheet_command(
+            &crate::ffmpeg::ffmpeg_bin(),
+            &raw,
+            size,
+            &self.deps.runtime_cache,
+        );
+        let child = run_child(&mut command, "scrub preview sheet", MAX_SHEET_BYTES, stop).await;
+        let _ = tokio::fs::remove_file(&raw).await;
+        let jpeg = match child {
+            Child::Output(jpeg) if !jpeg.is_empty() && jpeg.len() < MAX_SHEET_BYTES => jpeg,
+            Child::Stopped => return Err(Ended::Busy),
+            _ => return Err(Ended::Dropped("the sheet could not be encoded")),
+        };
+        let temporary = build.dir.join(".sheet.jpg");
+        tokio::fs::write(&temporary, &jpeg)
+            .await
+            .map_err(|_| UNWRITABLE)?;
+        tokio::fs::rename(&temporary, build.dir.join(format!("{index}.jpg")))
+            .await
+            .map_err(|_| UNWRITABLE)?;
+        if let Some(reservation) = reservation {
+            reservation.commit(jpeg.len() as u64);
+        }
+        Ok(jpeg.len() as u64)
+    }
+}
+
+fn same_revision(a: &MediaFile, b: &MediaFile) -> bool {
+    a.size == b.size && a.mtime == b.mtime && a.path == b.path
+}
+
+/// Whether another node's set makes one here a duplicate. A finished set
+/// always does. An unfinished one does while it is being worked on; when two
+/// nodes started the same file, the one with the lower id finishes it.
+fn left_to_a_peer(
+    peers: &[(String, HeldSet)],
+    generation: &str,
+    own_node: &str,
+    started_here: bool,
+) -> bool {
+    peers.iter().any(|(node, set)| {
+        set.manifest.generation == generation
+            && (set.manifest.complete()
+                || (set.idle_ms < ABANDONED_MS && (!started_here || node.as_str() < own_node)))
+    })
+}
+
+/// The least recently used entries to remove so `need` more bytes fit, or
+/// `None` when that would take one used since this file's `claim`.
+fn victims(
+    mut held: Vec<super::SetUse>,
+    dir: &Path,
+    need: u64,
+    allotment: u64,
+    claim: SystemTime,
+) -> Option<Vec<PathBuf>> {
+    held.retain(|entry| entry.path != dir);
+    held.sort_by_key(|entry| entry.last_used);
+    let mut total = held
+        .iter()
+        .fold(need, |total, entry| total.saturating_add(entry.bytes));
+    let mut victims = Vec::new();
+    for entry in held {
+        if total <= allotment {
+            break;
+        }
+        if entry.last_used >= claim {
+            return None;
+        }
+        total -= entry.bytes;
+        victims.push(entry.path);
+    }
+    (total <= allotment).then_some(victims)
+}
+
+/// The middle of a tile's span, so the picture is at most half a step (and
+/// the distance to a keyframe) from any position that shows it.
+fn tile_mark_ms(manifest: &Manifest, tile: u32, duration_ms: i64) -> i64 {
+    let start = i64::from(tile) * manifest.interval_ms;
+    let end = (start + manifest.interval_ms).min(duration_ms).max(start);
+    start + (end - start) / 2
+}
+
+/// Copy the current tile (the last good one, or black) onto the sheet.
+fn place(build: &mut Build) {
+    let manifest = &build.stored.manifest;
+    if manifest.tile_width == 0 {
+        // No frame yet, so no size: these cells stay black.
+        return;
+    }
+    let (width, height) = (manifest.tile_width as usize, manifest.tile_height as usize);
+    let across = width * COLUMNS as usize * 3;
+    if build.canvas.is_empty() {
+        build.canvas = vec![0; across * height * ROWS as usize];
+    }
+    if build.last.len() != width * height * 3 {
+        return;
+    }
+    let cell = (build.next_tile % TILES_PER_SHEET) as usize;
+    let left = cell % COLUMNS as usize * width * 3;
+    let top = cell / COLUMNS as usize * height;
+    for (row, line) in build.last.chunks_exact(width * 3).enumerate() {
+        let start = (top + row) * across + left;
+        build.canvas[start..start + line.len()].copy_from_slice(line);
+    }
+}
+
+/// A binary PPM of one 8-bit RGB image: `P6`, width, height, 255, pixels.
+fn parse_ppm(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut rest = bytes;
+    let mut field = || {
+        let start = rest.iter().position(|byte| !byte.is_ascii_whitespace())?;
+        let tail = &rest[start..];
+        let end = tail.iter().position(u8::is_ascii_whitespace)?;
+        rest = &tail[end..];
+        std::str::from_utf8(&tail[..end]).ok()
+    };
+    if field()? != "P6" {
+        return None;
+    }
+    let width: u32 = field()?.parse().ok()?;
+    let height: u32 = field()?.parse().ok()?;
+    if field()? != "255"
+        || !(1..=TILE_BOX.0).contains(&width)
+        || !(1..=TILE_BOX.0).contains(&height)
+    {
+        return None;
+    }
+    let pixels = rest.get(1..)?;
+    (pixels.len() == width as usize * height as usize * 3).then(|| (width, height, pixels.to_vec()))
+}
+
+enum Child {
+    Output(Vec<u8>),
+    Failed(String),
+    TimedOut,
+    Stopped,
+}
+
+/// Run one child to its end. Stopping or timing out kills it and waits for
+/// it, so nothing is still reading when this returns.
+async fn run_child(
+    command: &mut tokio::process::Command,
+    what: &'static str,
+    most: usize,
+    stop: &CancellationToken,
+) -> Child {
+    let child = match crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
+        command,
+        crate::process_control::ChildWork::background(what),
+    ) {
+        Ok(child) => child,
+        Err(error) => return Child::Failed(error.to_string()),
+    };
+    let kill = stop.child_token();
+    let output = child.output_bytes_cancellable(most + 1, &kill);
+    tokio::pin!(output);
+    let result = tokio::select! {
+        result = &mut output => Some(result),
+        () = tokio::time::sleep(FRAME_TIMEOUT) => None,
+    };
+    let Some(result) = result else {
+        kill.cancel();
+        let _ = output.await;
+        return Child::TimedOut;
+    };
+    if stop.is_cancelled() {
+        return Child::Stopped;
+    }
+    match result {
+        Ok((status, bytes, _)) if status.success() && bytes.len() <= most => Child::Output(bytes),
+        Ok((status, _, diagnostics)) => {
+            Child::Failed(format!("ffmpeg exited {status}: {diagnostics}"))
+        }
+        Err(error) => Child::Failed(error.to_string()),
+    }
+}
+
+/// The frame at a mark. `keyframe` takes the first frame after the seek, the
+/// keyframe at or before the mark (in a transport stream, whose seek lands
+/// between keyframes, the next one); otherwise everything up to the mark is
+/// decoded.
+///
+/// The decoder is not told to skip other frames. That would halve the work on
+/// 4K, but an HEVC decoder that sees only keyframes more than 128 frames apart
+/// loses count of their order and shows the one after the next.
+pub(super) fn tile_command(
+    ffmpeg: &str,
+    source: &Path,
+    at_ms: i64,
+    filter: &str,
+    keyframe: bool,
+    runtime_cache: &Path,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(ffmpeg);
+    command.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+    if keyframe {
+        command.arg("-noaccurate_seek");
+    }
+    command.args(["-ss", &format!("{}.{:03}", at_ms / 1000, at_ms % 1000)]);
+    command.args(["-threads", "1", "-filter_threads", "1", "-i"]);
+    command.arg(source);
+    command.args([
+        "-map",
+        "0:V:0",
+        "-an",
+        "-sn",
+        "-dn",
+        "-frames:v",
+        "1",
+        "-vf",
+    ]);
+    command.arg(filter);
+    // A keyframe before the mark has a time below zero, and an output of
+    // constant frame rate drops those.
+    command.args(["-fps_mode", "passthrough", "-threads", "1"]);
+    command.args(["-f", "image2pipe", "-vcodec", "ppm", "pipe:1"]);
+    command.stdin(std::process::Stdio::null());
+    crate::producer_spawn::configure_ffmpeg_runtime(&mut command, runtime_cache);
+    command
+}
+
+/// Encode a finished sheet of packed RGB.
+pub(super) fn sheet_command(
+    ffmpeg: &str,
+    raw: &Path,
+    (width, height): (u32, u32),
+    runtime_cache: &Path,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(ffmpeg);
+    command.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+    command.args(["-threads", "1", "-filter_threads", "1"]);
+    command.args(["-f", "rawvideo", "-pixel_format", "rgb24", "-video_size"]);
+    command.args([&format!("{width}x{height}"), "-i"]);
+    command.arg(raw);
+    command.args(["-frames:v", "1", "-vf"]);
+    command.arg("scale=out_color_matrix=bt601:out_range=pc,format=yuvj420p");
+    command.args(["-threads", "1", "-q:v", SHEET_QUALITY]);
+    command.args(["-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]);
+    command.stdin(std::process::Stdio::null());
+    crate::producer_spawn::configure_ffmpeg_runtime(&mut command, runtime_cache);
+    command
+}
+
+/// Beside the set, not in it, and named for the renderers this node had: a
+/// new ffmpeg build gets another try.
+fn failure_note(dir: &Path, tools: crate::still_picture::StillTools) -> PathBuf {
+    let mut name = dir.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".failed-{}{}",
+        u8::from(tools.zscale),
+        u8::from(tools.dolby)
+    ));
+    dir.with_file_name(name)
+}
+
+async fn failed_recently(note: &Path) -> bool {
+    tokio::fs::metadata(note)
+        .await
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .is_some_and(|at| at.elapsed().is_ok_and(|age| age < FAILED_FOR))
+}
+
+async fn note_failure(note: &Path, reason: &str) {
+    let reason = &reason.as_bytes()[..reason.len().min(1024)];
+    let Ok(reservation) = crate::playback_cache::reserve(note, reason.len() as u64).await else {
+        return;
+    };
+    if let Some(parent) = note.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    if tokio::fs::write(note, reason).await.is_ok() {
+        if let Some(reservation) = reservation {
+            reservation.commit(reason.len() as u64);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "sweep_tests.rs"]
+mod tests;

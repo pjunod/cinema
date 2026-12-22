@@ -755,7 +755,20 @@ final class PlayerController: ObservableObject {
     /// This attachment has presented a frame (or, without a local picture,
     /// progressed). Playback info's Starting phase reads this, not TTFF.
     var hasPresentedFirstOutput: Bool { firstOutput.presented }
-    @Published private var firstOutput = PlaybackFirstOutputFact()
+    @Published private var firstOutput = PlaybackFirstOutputFact() {
+        // After the first picture, so asking never competes with the start.
+        didSet { if firstOutput.presented, !oldValue.presented { openScrubPreviews() } }
+    }
+    /// The seek bar's pictures. A downloaded film has none: its player makes
+    /// no requests, and shows the time alone.
+    let scrubPreviews = ScrubPreviews()
+    private func openScrubPreviews() {
+        #if os(iOS)
+        guard offlineId == nil else { return }
+        #endif
+        guard let model, let fileContext else { return }
+        scrubPreviews.open(ScrubPreviews.Source(model: model, context: fileContext))
+    }
     /// Which sessions' first status answer was a finished, admitted encode.
     /// Recorded with the panel's poll, which publishes in the same change.
     private var cachedTranscodes = CachedTranscodeDecisions()
