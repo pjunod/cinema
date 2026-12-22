@@ -1,0 +1,9 @@
+# E-90A3817DCA: mpv names no display on a DRM lease, so title choices on the
+# TV output are kept under the leased connector.
+[[fixes]]
+id = "linux-player.tv-route-remembers-title-choices"
+commits = ["dcb3f5b13a1b4126388ab0cdf1d678ae6437eaf9"]
+source = "clients/linux-player/plurx_player/title_controls.py"
+source_anchor = "displays = ([picture[\"connector\"]] if picture[\"active\"] == \"tv\""
+test = "clients/linux-player/tests/test_launcher.py"
+test_anchor = "def test_title_choices_are_remembered_on_the_television(self):"
