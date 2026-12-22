@@ -1535,34 +1535,6 @@ async fn a_queued_same_source_fit_publishes_under_its_claimed_probe_generation()
     assert_eq!(state(&fx.store, &job).await, JobState::Succeeded);
 }
 
-fn started(turns: &mut RefitTurns, titles: &mut Vec<RefitDemand>) -> (Turn, i64) {
-    // What `start` does with an idle node: the first title past the walk's
-    // position starts, and leaves the demand.
-    for turn in turns.order() {
-        let next = match turns.walk(turn) {
-            RefitWalk::Files { after_file_id } => titles
-                .iter()
-                .filter(|d| d.file_id > after_file_id)
-                .min_by_key(|d| d.file_id),
-            RefitWalk::Recent { after } => titles
-                .iter()
-                .filter(|d| {
-                    after.is_none_or(|at| (d.recent_at, d.file_id) < (at.recent_at, at.file_id))
-                })
-                .max_by_key(|d| (d.recent_at, d.file_id)),
-        };
-        let Some(next) = next.cloned() else {
-            turns.wrapped(turn);
-            continue;
-        };
-        turns.passed(turn, &next);
-        turns.started(turn);
-        titles.retain(|d| d.file_id != next.file_id);
-        return (turn, next.file_id);
-    }
-    panic!("no title left");
-}
-
 fn wanted(file_id: i64, recent_at: i64) -> RefitDemand {
     RefitDemand {
         file_id,
@@ -1577,51 +1549,137 @@ fn wanted(file_id: i64, recent_at: i64) -> RefitDemand {
     }
 }
 
-#[test]
-fn recent_and_backlog_titles_alternate_so_neither_waits_for_the_other() {
-    let mut turns = RefitTurns::default();
-    let mut titles: Vec<_> = (1..=6).map(|id| wanted(id, id)).collect();
-    assert_eq!(started(&mut turns, &mut titles), (Turn::Recent, 6));
-    // A new title arrives before every recent turn, for ever; the oldest
-    // files are still reached, one for each of them.
-    let mut backlog = Vec::new();
-    for new in 7..=11 {
-        titles.push(wanted(new, new));
-        let (turn, file) = started(&mut turns, &mut titles);
-        assert_eq!(turn, Turn::Backlog);
-        backlog.push(file);
-        assert_eq!(started(&mut turns, &mut titles), (Turn::Recent, new));
-    }
-    assert_eq!(backlog, [1, 2, 3, 4, 5]);
+/// A node's lane over plain lists: `start_next` is the real dispatch.
+#[derive(Default)]
+struct FakeLane {
+    titles: Vec<RefitDemand>,
+    /// Titles this node cannot open, and titles whose start fails.
+    unmounted: std::collections::HashSet<i64>,
+    failing: std::collections::HashSet<i64>,
+    full: bool,
+    laps: usize,
+    pages: usize,
 }
 
-#[test]
-fn a_walk_that_starts_nothing_keeps_its_turn_and_leaves_the_lane_to_the_other() {
-    let mut turns = RefitTurns::default();
-    turns.started(Turn::Recent);
-    assert_eq!(turns.order(), [Turn::Backlog, Turn::Recent]);
-    // The backlog's page held only titles this node cannot open.
-    turns.passed(Turn::Backlog, &wanted(4, 1));
-    assert_eq!(
-        turns.walk(Turn::Backlog),
-        RefitWalk::Files { after_file_id: 4 }
-    );
-    turns.started(Turn::Recent);
-    assert_eq!(turns.order(), [Turn::Backlog, Turn::Recent]);
-    turns.started(Turn::Backlog);
-    assert_eq!(turns.order(), [Turn::Recent, Turn::Backlog]);
-    // Recent titles this node cannot open are walked past, then looked at
-    // again once something starts from that walk.
-    turns.passed(Turn::Recent, &wanted(9, 50));
-    assert_eq!(
-        turns.walk(Turn::Recent),
-        RefitWalk::Recent {
-            after: Some(RecentPosition {
-                recent_at: 50,
-                file_id: 9
-            })
+#[async_trait::async_trait]
+impl RefitLane for FakeLane {
+    type Fit = i64;
+
+    async fn page(&mut self, walk: RefitWalk) -> Result<Vec<RefitDemand>, StoreError> {
+        self.pages += 1;
+        let mut page = self.titles.clone();
+        match walk {
+            RefitWalk::Files { after_file_id } => {
+                page.retain(|d| d.file_id > after_file_id);
+                page.sort_by_key(|d| d.file_id);
+            }
+            RefitWalk::Recent { after } => {
+                page.retain(|d| {
+                    after.is_none_or(|at| (d.recent_at, d.file_id) < (at.recent_at, at.file_id))
+                });
+                page.sort_by_key(|d| std::cmp::Reverse((d.recent_at, d.file_id)));
+            }
         }
-    );
-    turns.started(Turn::Recent);
-    assert_eq!(turns.walk(Turn::Recent), RefitWalk::Recent { after: None });
+        page.truncate(DEMAND_PAGE as usize);
+        Ok(page)
+    }
+
+    async fn try_start(&mut self, demand: &RefitDemand) -> Result<Attempt<i64>, StoreError> {
+        let id = demand.file_id;
+        if self.unmounted.contains(&id) {
+            return Ok(Attempt::Passed);
+        }
+        if self.full {
+            return Ok(Attempt::NoRoom);
+        }
+        if self.failing.contains(&id) {
+            return Err(StoreError::Task("start failed".into()));
+        }
+        self.titles.retain(|d| d.file_id != id);
+        Ok(Attempt::Started(id))
+    }
+
+    async fn backlog_ended(&mut self) {
+        self.laps += 1;
+    }
+}
+
+impl FakeLane {
+    fn of(titles: impl IntoIterator<Item = i64>) -> Self {
+        Self {
+            titles: titles.into_iter().map(|id| wanted(id, id)).collect(),
+            ..Self::default()
+        }
+    }
+
+    async fn next(&mut self, turns: &mut RefitTurns) -> Option<i64> {
+        start_next(self, turns).await.expect("dispatch")
+    }
+}
+
+#[tokio::test]
+async fn recent_and_backlog_titles_alternate_so_neither_waits_for_the_other() {
+    let mut turns = RefitTurns::default();
+    let mut lane = FakeLane::of(1..=6);
+    assert_eq!(lane.next(&mut turns).await, Some(6));
+    // A new title arrives before every recent turn, for ever; the oldest
+    // files are still reached, one for each of them.
+    for new in 7..=11 {
+        lane.titles.push(wanted(new, new));
+        assert_eq!(lane.next(&mut turns).await, Some(new - 6));
+        assert_eq!(lane.next(&mut turns).await, Some(new));
+    }
+}
+
+/// Forty titles of a library this node does not mount are the most recent:
+/// they cost neither walk its turn, and a play above them is seen at once.
+#[tokio::test]
+async fn unstartable_titles_at_the_top_do_not_cost_the_recent_walk_its_turn() {
+    let mut turns = RefitTurns::default();
+    let mut lane = FakeLane::of((1..=9).chain(100..140));
+    lane.unmounted = (100..140).collect();
+    assert_eq!(lane.next(&mut turns).await, Some(9));
+    assert_eq!(lane.next(&mut turns).await, Some(1));
+    assert_eq!(lane.next(&mut turns).await, Some(8));
+    assert_eq!(lane.next(&mut turns).await, Some(2));
+    lane.titles.retain(|d| d.file_id != 3);
+    lane.titles.push(wanted(3, 500));
+    assert_eq!(lane.next(&mut turns).await, Some(3));
+}
+
+/// More unstartable titles than one tick reads: the other walk gets the
+/// lane, and the walk goes on from its place while still seeing the top.
+#[tokio::test]
+async fn a_walk_past_its_page_bound_goes_on_from_its_place() {
+    let bound = i64::from(DEMAND_PAGE) * WALK_PAGES as i64;
+    let mut turns = RefitTurns::default();
+    let mut lane = FakeLane::of((1..=9).chain(1_000..1_000 + bound));
+    lane.unmounted = (1_000..1_000 + bound).collect();
+    assert_eq!(lane.next(&mut turns).await, Some(1), "the backlog's start");
+    assert_eq!(lane.pages, WALK_PAGES + 1);
+    assert_eq!(turns.order(), [Turn::Recent, Turn::Backlog]);
+    assert_eq!(lane.next(&mut turns).await, Some(9), "past the block");
+    assert_eq!(lane.next(&mut turns).await, Some(2));
+    lane.titles.push(wanted(20, 5_000));
+    assert_eq!(lane.next(&mut turns).await, Some(20), "a play at the top");
+}
+
+#[tokio::test]
+async fn a_full_node_keeps_the_titles_place_and_a_failing_start_is_passed() {
+    let mut turns = RefitTurns::default();
+    let mut lane = FakeLane::of(1..=3);
+    lane.full = true;
+    assert_eq!(lane.next(&mut turns).await, None);
+    assert_eq!(lane.pages, 1, "no other title would start either");
+    lane.full = false;
+    assert_eq!(lane.next(&mut turns).await, Some(3));
+    // The backlog's first title fails to start; the next tick goes on.
+    lane.failing.insert(1);
+    assert!(start_next(&mut lane, &mut turns).await.is_err());
+    assert_eq!(lane.next(&mut turns).await, Some(2));
+    // With nothing left to start, each lap of the backlog prunes.
+    lane.unmounted.insert(1);
+    let laps = lane.laps;
+    assert_eq!(lane.next(&mut turns).await, None);
+    assert_eq!(lane.laps, laps + 1);
 }

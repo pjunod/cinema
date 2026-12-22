@@ -110,6 +110,18 @@ async fn title_with(store: &Arc<dyn Store>, name: &str, profile: i64, fel: bool)
         )
         .await
         .expect("DV probe");
+    complete_title(store, id, fel && profile == 7).await;
+    if fel && profile == 7 && !name.contains("no-recipe") {
+        assert!(store
+            .put_dv_fel_verdict(id, file.size, file.mtime, &verdict)
+            .await
+            .expect("FEL verdict"));
+    }
+    store.get_file(id).await.expect("file").expect("file")
+}
+/// Publishes complete title facts for the file's current source.
+async fn complete_title(store: &Arc<dyn Store>, id: i64, fel: bool) {
+    let file = store.get_file(id).await.expect("file").expect("file");
     let scanner = "a".repeat(64);
     let demand = store
         .dv_title_demands(&scanner, 0, now())
@@ -123,7 +135,7 @@ async fn title_with(store: &Arc<dyn Store>, name: &str, profile: i64, fel: bool)
         .await
         .expect("bind")
         .expect("bound");
-    let identity = format!("{:064x}", id);
+    let identity = format!("{:032x}{id:032x}", file.mtime);
     let EnqueueOutcome::Accepted { job_id, .. } = store
         .enqueue_job(EnqueueJob {
             id: uuid::Uuid::new_v4().to_string(),
@@ -165,7 +177,7 @@ async fn title_with(store: &Arc<dyn Store>, name: &str, profile: i64, fel: bool)
                     max_l1_pq: Some(3900),
                     mastering_luminance: TitleConstant::Unknown,
                     mastering_primaries: TitleConstant::Unknown,
-                    el_kind: if fel && profile == 7 {
+                    el_kind: if fel {
                         TitleConstant::Consistent(plurx_core::scan::dv_title::TitleElKind::Fel)
                     } else {
                         TitleConstant::Consistent(plurx_core::scan::dv_title::TitleElKind::Mel)
@@ -178,13 +190,6 @@ async fn title_with(store: &Arc<dyn Store>, name: &str, profile: i64, fel: bool)
         .await
         .expect("title facts");
     assert!(matches!(published, JobPublishOutcome::Published { .. }));
-    if fel && profile == 7 && !name.contains("no-recipe") {
-        assert!(store
-            .put_dv_fel_verdict(id, file.size, file.mtime, &verdict)
-            .await
-            .expect("FEL verdict"));
-    }
-    store.get_file(id).await.expect("file").expect("file")
 }
 async fn demand(store: &Arc<dyn Store>, file: i64, helper: &str) -> Option<RefitDemand> {
     store
@@ -491,8 +496,45 @@ async fn the_recent_walk_puts_played_and_added_titles_first() {
             paged.push(next.file_id);
         }
         assert_eq!(paged, [a, c, b], "{backend}");
-        let files = walk(RefitWalk::Files { after_file_id: 0 }, 16).await;
-        assert_eq!(ids(&files), [a, b, c], "{backend}: file order is unchanged");
+        let in_file_order = walk(RefitWalk::Files { after_file_id: 0 }, 16).await;
+        assert_eq!(
+            ids(&in_file_order),
+            [a, b, c],
+            "{backend}: file order is unchanged"
+        );
+        // A replaced file counts from its own modification time, which a
+        // clock ahead of the scan cannot push past the scan itself.
+        let set_mtime = |file: MediaFile, mtime: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .upsert_file(
+                        file.item_id,
+                        file.path.to_str().expect("path"),
+                        file.size,
+                        mtime,
+                        &probe(7, "{}"),
+                    )
+                    .await
+                    .expect("replaced file");
+                complete_title(&store, file.id, true).await;
+            }
+        };
+        while now() / 1_000 <= played {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let ahead = now() / 1_000 + 1_000_000;
+        set_mtime(files[1].clone(), ahead).await;
+        let replaced = walk(RefitWalk::Recent { after: None }, 16).await;
+        assert_eq!(ids(&replaced), [b, a, c], "{backend}");
+        assert!(
+            (played + 1..=now() / 1_000).contains(&replaced[0].recent_at),
+            "{backend}: bounded by the scan"
+        );
+        // One copied with an old time kept stays where its addition put it.
+        set_mtime(files[1].clone(), 2).await;
+        let kept = walk(RefitWalk::Recent { after: None }, 16).await;
+        assert_eq!(ids(&kept), [a, c, b], "{backend}");
     })
     .await;
 }
