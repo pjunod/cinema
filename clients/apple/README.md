@@ -329,6 +329,15 @@ item has advanced for at least five seconds, a later interruption reconnects
 the same HDR delivery once and then stops visibly on an immediate repeat — it
 never hides a transport fault by switching established playback to SDR.
 
+The compatibility transcode lasts for the rest of the playback, and it narrows
+Auto with it. The `original` and `remux` rows of the quality catalog deliver
+the bytes the device just refused, so `autoCandidatesFor` drops them from every
+catalog read from then on, the standing Auto candidate is withdrawn before the
+reopen, and `executableQuality` sends an identity the catalog no longer holds
+as plain Auto. A create that asks for a transcode while naming a copy-route
+candidate is refused with 409 `candidate_copy_no_longer_compatible`, which
+would end the one stream the device could play.
+
 Both the decision and the session response also carry
 `delivered_dynamic_range` (`dolby_vision` / `hdr10` / `hlg` / `sdr`) — what the
 bytes on the wire actually hold, as opposed to what the file holds. The player
