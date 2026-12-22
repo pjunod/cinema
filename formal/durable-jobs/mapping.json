@@ -331,7 +331,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/hiqlite.rs:3585",
         "scope": "item",
         "item": "impl HiqliteAuthStore > fn migrate_schema",
-        "item_sha256": "b8f2d66f238e60dfc3850cbc079525b2698c8dbd79a9c81ff061916bca53c22e"
+        "item_sha256": "5501aafbbc1f1b8ebdab7e7323b62f70ba6671eb15663f08ee5753cc95a8536b"
       },
       {
         "anchor": "impl QueueSql for HiqliteAuthStore {",
@@ -731,7 +731,7 @@
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:5172",
         "scope": "item",
         "item": "impl JobManager > fn run_targeted",
-        "item_sha256": "61801a722b88c113e861203ead7cc2c721ddfb7c255565a082798d610563196d"
+        "item_sha256": "92107c291e9c4d5f03215d7b429e1fa1334c6ec98d560199c302f0dc3cba64bb"
       },
       {
         "anchor": "        };\n        let Some(lease) = self.acquire_job(\"provider:artwork\".to_owned()).await? else {\n            return Err(StoreError::Task(",
@@ -747,7 +747,7 @@
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:5856",
         "scope": "item",
         "item": "impl JobManager > fn run_scan",
-        "item_sha256": "845ea32e00dfcf765dbe509fed6468837344f9b42cdd29d1f99d3eeef201316b"
+        "item_sha256": "7885c8412c87c37f10b220a746f720304a77dd3239419cd09832b13919f1ab56"
       },
       {
         "anchor": "        match self.acquire_job(\"provider:artwork\".to_owned()).await {",
