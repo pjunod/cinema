@@ -545,9 +545,9 @@ COVERAGE_WORKFLOW_BASES = {
     'aec888f25e9066fcebd982512aa6d21bbb9bdf5ceb73696bb32946a5a3a10e6e': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
-    # The coverage report job also requires the native sharing restart run. The
-    # continued preflight and Rust check jobs have the same recipe as above.
-    '95fb9647c05dfc459caeb0a12ceaf50276718f140a062f609b6cb600c0c9be76': (
+    # Measured coverage also requires the native sharing restart run, at
+    # enrollment and in its report job. The continued preflight and Rust check jobs have the same recipe as above.
+    'b201a7030005293ac48a0683ec571393381f915c0da16c382c01c6430a55bb0e': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }

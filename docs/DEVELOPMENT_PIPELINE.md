@@ -61,6 +61,12 @@
 > publishes a matching complete artifact to the existing Forgejo badge branch.
 > See [the repair ledger](ci/UNIT-COVERAGE-REPAIR.md) for the test scope.
 >
+> **Coverage amendment, 2026-12-21:** Measured coverage now runs only on
+> `main`. It needs a successful
+> [sharing-restart-native.yml](../.forgejo/workflows/sharing-restart-native.yml)
+> run at the same commit, dispatched first; enrollment refuses without it.
+> That VM job is not admitted for promotion heads.
+>
 > When a full official Forgejo run on `main` is already planned, set
 > `measure_coverage=true` and `coverage_main_sha` to its exact commit.
 > This uses the complete instrumented Rust report as the release evidence

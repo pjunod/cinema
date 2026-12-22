@@ -850,6 +850,7 @@ class Campaign:
             'core_execution_scope': core_scope,
             'corpus': QUALIFICATION_WORKSPACE if self.qualification else
                       BASE_CORPUS + (['native-software-12'] if self.args.native else []),
+            'left_to_native_workflow': sorted(QUALIFIED_NATIVELY) if self.qualification else [],
             'native_tests': [name for _, name, _ in NATIVE] if self.args.native else [],
             'line_coverage': lines, 'report_sha256': digest(self.output / 'cov.json'),
             'object_manifests': ['objects-default/objects.json', 'expanded/objects/objects.json'],

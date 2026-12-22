@@ -1,7 +1,9 @@
 import copy
+import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import unittest
 from unittest import mock
 
@@ -44,17 +46,33 @@ class NativeRestartCase(unittest.TestCase):
                 self.assertIsNone(native_restart.successful_run(FakeAPI(jobs=jobs), 1, HEAD))
 
     def test_a_missing_run_fails_the_report_and_says_what_to_dispatch(self):
-        env = {"GITHUB_SHA": HEAD, "GITHUB_API_URL": "http://forge.invalid/api/v1",
+        env = {"GITHUB_SHA": HEAD, "GITHUB_REF": "refs/heads/main", "GITHUB_API_URL": "http://forge.invalid/api/v1",
                "GITHUB_REPOSITORY": "noirr/plurx", "GITHUB_TOKEN": "fixture"}
         with mock.patch.object(native_restart.receipts, "API", return_value=FakeAPI(jobs=[])):
-            with self.assertRaisesRegex(ReceiptError, "Dispatch it at this commit"):
+            with self.assertRaisesRegex(ReceiptError, "Dispatch it on main"):
                 native_restart.require(env)
 
-    def test_the_report_requires_the_run_before_it_merges(self):
+    def test_an_unmerged_head_is_refused_without_asking_for_an_impossible_run(self):
+        with self.assertRaisesRegex(ReceiptError, "only on main"):
+            native_restart.require({"GITHUB_SHA": HEAD, "GITHUB_REF": "refs/heads/effort/topic"})
+
+    def test_the_run_is_recorded_beside_the_measurement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "receipt.json"
+            path.write_text('{"schema": 1}')
+            native_restart.record(7, path)
+            self.assertEqual(json.loads(path.read_text()), {
+                "schema": 1, "native_restart": {"workflow": "sharing-restart-native.yml", "run": 7}})
+
+    def test_the_run_is_required_before_measuring_and_before_the_receipt_is_kept(self):
         workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
         report = workflow.split("\n  rust_coverage_report:\n", 1)[1].split("\n  badge:\n", 1)[0]
-        self.assertLess(report.index("python3 -m validation.native_restart"),
-                        report.index("python3 -m validation.coverage_report"))
+        self.assertLess(report.index("python3 -m validation.native_restart target/coverage-report/receipt.json"),
+                        report.index("name: Keep the complete coverage receipt"))
+        scope = workflow.split("\n  scope:\n", 1)[1].split("\n  mobile_version:\n", 1)[0]
+        enrolled = scope.split("- name: Require the native sharing restart run before measuring\n", 1)[1]
+        self.assertTrue(enrolled.startswith("        if: steps.coverage.outputs.measure == 'true'\n"))
+        self.assertIn("run: python3 -m validation.native_restart\n", enrolled.split("- name:", 1)[0])
 
     def test_the_vm_job_runs_the_one_test_outside_a_container(self):
         workflow = (ROOT / ".forgejo/workflows/sharing-restart-native.yml").read_text(encoding="utf-8")
