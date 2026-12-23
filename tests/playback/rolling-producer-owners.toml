@@ -3202,7 +3202,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
 # the delegated linger test adds one launching thread, two timers and a try_wait.
 "crates/plurx-core/src/process/contained_launch.rs" = 2
-"crates/plurx-core/src/process/fixed_probe.rs" = 7
+"crates/plurx-core/src/process/fixed_probe.rs" = 8
 "crates/plurx-core/src/process/fixed_probe/native_version.rs" = 3
 # One test collector stays gated after timeout to verify that the waiter joins it.
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 9
@@ -3443,6 +3443,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/source_probe/refit_work.rs" = 1
 "crates/plurxd-media-core/src/source_probe/refit_work_tests.rs" = 2
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 5
+"crates/plurxd-media-core/src/state/system_info.rs" = 2
 "crates/plurxd-media-core/src/storeprobe.rs" = 1
 "crates/plurxd-media-core/src/subtitle_models/admitted_work/tests.rs" = 2
 "crates/plurxd-media-core/src/subtitle_models/artifacts.rs" = 5
@@ -3557,7 +3558,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-telemetry/src/telemetry.rs" = 2
 # Main 7dfcde82b merge: main moved the root probe off tokio spawn_blocking onto media_io (8 -> 7).
 "crates/plurxd-telemetry/src/telemetry/tests.rs" = 5
-"crates/plurxd/src/lib.rs" = 2
+"crates/plurxd/src/lib.rs" = 3
 "crates/plurxd/src/startup_tests.rs" = 3
 "crates/plurxd/src/windows_service.rs" = 1
 # DV levels pass: one spawn_blocking pipe fold, awaited by the lane after the
@@ -5543,6 +5544,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 4
 "crates/plurxd-media-core/src/source_probe/refit_work_tests.rs" = 6
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 20
+"crates/plurxd-media-core/src/state/system_info.rs" = 1
 "crates/plurxd-media-core/src/subtitle_models/admitted_work/tests.rs" = 4
 "crates/plurxd-media-core/src/subtitle_models/mod.rs" = 3
 "crates/plurxd-media-core/src/subtitle_ranges.rs" = 4
@@ -5572,14 +5574,15 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # while a returned owner task is not yet marked finished; it decides nothing and the tick still frees the slot.
 "crates/plurxd-media-core/src/transcode/local_direct.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/cache.rs" = 1
-"crates/plurxd-media-core/src/transcode/manager/candidates.rs" = 4
+"crates/plurxd-media-core/src/transcode/manager/candidates.rs" = 5
 "crates/plurxd-media-core/src/transcode/manager/construct.rs" = 3
 "crates/plurxd-media-core/src/transcode/manager/control.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/create.rs" = 11
 "crates/plurxd-media-core/src/transcode/manager/describe.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/maintenance.rs" = 1
-"crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 3
+"crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 4
 "crates/plurxd-media-core/src/transcode/manager/native_fel.rs" = 1
+"crates/plurxd-media-core/src/transcode/manager/plan.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 4
 "crates/plurxd-media-core/src/transcode/manager/produce.rs" = 7
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 40
@@ -5607,7 +5610,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/source_subtitles.rs" = 2
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 9
 "crates/plurxd-media-core/src/transcode/tests/attempt_settlement.rs" = 9
-"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 14
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 16
 "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs" = 9
 "crates/plurxd-media-core/src/transcode/tests/chunk_03.rs" = 3
 "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs" = 18
@@ -5671,7 +5674,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/tests/retained_durable.rs" = 3
 "crates/plurxd-media-core/src/vod/tests/source_lifetime.rs" = 8
 "crates/plurxd-media-core/src/vodencode.rs" = 16
-"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 14
+"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 15
 "crates/plurxd-media-core/src/vodencode_tests.rs" = 13
 "crates/plurxd-media-core/src/vodserve.rs" = 1
 # Main 7dfcde82b merge: main's copy-memory pool and fixtures (2 -> 21); the effort's trial lane is in playback_trial.rs.
@@ -5696,7 +5699,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-telemetry/src/telemetry/writer_pressure.rs" = 3
 "crates/plurxd/src/lib.rs" = 2
 "crates/plurxd/src/shared_start_cli.rs" = 1
-"crates/plurxd/src/startup_tests.rs" = 1
+"crates/plurxd/src/startup_tests.rs" = 3
 "crates/plurxd/src/windows_service.rs" = 3
 # 503 since settle_producer_flow_signal_before joined
 # request_producer_flow_before: two tokio::time::timeout_at calls, each
@@ -8260,7 +8263,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/live_tv.rs" = 5
 "crates/plurxd-http/src/http/live_tv_http_tests.rs" = 1
 "crates/plurxd-http/src/http/maintenance_tests.rs" = 1
-"crates/plurxd-http/src/http/mod.rs" = 3
+"crates/plurxd-http/src/http/mod.rs" = 4
 "crates/plurxd-http/src/http/offline.rs" = 6
 "crates/plurxd-http/src/http/offload.rs" = 1
 "crates/plurxd-http/src/http/remote.rs" = 3
@@ -8374,6 +8377,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # FFmpeg and FFprobe fixture children are synchronously reaped.
 "crates/plurxd-media-core/src/source_probe/levels_work.rs" = 10
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 2
+"crates/plurxd-media-core/src/state/system_info.rs" = 3
 "crates/plurxd-media-core/src/subtitle_models/artifacts.rs" = 2
 "crates/plurxd-media-core/src/subtitle_ranges.rs" = 2
 "crates/plurxd-media-core/src/subtitle_ride_along/tests.rs" = 4
@@ -8437,7 +8441,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-telemetry/src/telemetry/tests.rs" = 1
 "crates/plurxd/src/lib.rs" = 5
 "crates/plurxd/src/shared_start_cli.rs" = 1
-"crates/plurxd/src/startup_tests.rs" = 2
+"crates/plurxd/src/startup_tests.rs" = 3
 # DV levels pass: the bounded stream copy and its source-lifetime mediation,
 # both awaited inside read_levels.
 # +2 for the Android-DV boundary regressions: one test-only finite FFmpeg

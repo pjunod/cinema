@@ -735,11 +735,11 @@ pub async fn optimize_transcoder(
         ));
     }
     crate::transcoder_optimization::start(
-        state.store,
-        state.node_id,
-        state.runtime_cache_dir,
-        state.system,
-        state.transcode,
+        state.store.clone(),
+        state.node_id.clone(),
+        state.runtime_cache_dir.clone(),
+        state.system.clone(),
+        state.transcode.clone(),
     )
     .await
     .map_err(ApiError::Conflict)?;
