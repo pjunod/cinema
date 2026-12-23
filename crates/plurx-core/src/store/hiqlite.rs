@@ -8076,15 +8076,37 @@ impl HiqliteAuthStore {
     /// this validation-only helper so every scenario still starts empty.
     #[doc(hidden)]
     pub async fn validation_reset_contract_state(&self) -> Result<(), StoreError> {
-        self.telemetry.clear().await?;
+        #[cfg(feature = "hiqlite-contract-tests")]
+        async fn observe_reset_stage<T>(
+            stage: &str,
+            operation: impl Future<Output = Result<T, StoreError>>,
+        ) -> Result<T, StoreError> {
+            let started = Instant::now();
+            let result = operation.await;
+            if result.is_err() {
+                // Libtest includes this diagnostic with the original test failure.
+                eprintln!(
+                    "replicated fixture reset failed: stage={stage} elapsed_ms={}",
+                    started.elapsed().as_millis(),
+                );
+            }
+            result
+        }
+
+        let clear_telemetry = self.telemetry.clear();
+        #[cfg(feature = "hiqlite-contract-tests")]
+        let clear_telemetry = observe_reset_stage("clear_local_telemetry", clear_telemetry);
+        clear_telemetry.await?;
         let mut statements = Vec::new();
         #[cfg(feature = "hiqlite-contract-tests")]
         {
             use super::adaptive_resource_attempts::{schema, transactions::Backend, validation};
             let absent = schema::absent_guard();
-            let state = self
-                .attempt_read(format!("SELECT json_quote({absent}) AS payload"))
-                .await?;
+            let state = observe_reset_stage(
+                "adaptive_schema_absence_check",
+                self.attempt_read(format!("SELECT json_quote({absent}) AS payload")),
+            )
+            .await?;
             let reset = match state.as_slice() {
                 // The membership harness can bootstrap without this optional schema.
                 // Recheck absence in the same transaction as the ordinary reset.
@@ -8092,7 +8114,7 @@ impl HiqliteAuthStore {
                     "INSERT INTO sharing_source_dispatch_guard SELECT 1,0 WHERE NOT({absent})"
                 )],
                 [value] if value == "0" => validation::reset_statements_for(
-                    self.attempt_layout().await?,
+                    observe_reset_stage("adaptive_layout_lookup", self.attempt_layout()).await?,
                     self.attempt_outage_fence(),
                 ),
                 _ => {
@@ -8311,8 +8333,12 @@ impl HiqliteAuthStore {
         for (sql, _) in &statements {
             validate_sql(sql)?;
         }
-        self.client()
-            .txn("validation_reset_contract_state", statements)
+        let transaction = self
+            .client()
+            .txn("validation_reset_contract_state", statements);
+        #[cfg(feature = "hiqlite-contract-tests")]
+        let transaction = observe_reset_stage("atomic_reset_transaction", transaction);
+        transaction
             .await?
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
