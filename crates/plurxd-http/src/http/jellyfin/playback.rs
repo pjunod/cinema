@@ -36,6 +36,39 @@ fn fingerprint(file: &MediaFile) -> Result<String, ApiError> {
         .map(|json| plurx_core::auth::hash_token(&json))
         .map_err(|_| ApiError::ServiceUnavailable("source identity unavailable".into()))
 }
+/// Whether two readings of the stored probe report the same FFprobe facts.
+/// plurx grafts its own measurements onto that document at any time, without
+/// the file changing, so those never count, and chapters count only once both
+/// documents measured them. Every other field does: [`source_facts`] decides
+/// on facts such as `refs` and `bit_rate` that the held-source comparison
+/// (`plurxd_media::ffprobe_compare`) may forgive. A measurement that also
+/// reclassifies the file, such as finding Dolby Vision, changes
+/// [`fingerprint`] instead. The store applies this same rule in SQL when it
+/// commits progress (`plurx_core::store::jellyfin_watch`).
+fn same_probe(negotiated: Option<&str>, current: Option<&str>) -> bool {
+    if negotiated == current {
+        return true;
+    }
+    let document = |raw: Option<&str>| {
+        let mut value: Value = serde_json::from_str(raw?).ok()?;
+        value
+            .as_object_mut()?
+            .retain(|key, _| !plurx_core::scan::probe::is_application_graft(key));
+        Some(value)
+    };
+    let (Some(mut negotiated), Some(mut current)) = (document(negotiated), document(current))
+    else {
+        return false;
+    };
+    if negotiated.get("chapters").is_none() || current.get("chapters").is_none() {
+        for value in [&mut negotiated, &mut current] {
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("chapters");
+            }
+        }
+    }
+    negotiated == current
+}
 pub(super) async fn live_item(
     client: &ClientUser,
     state: &AppState,
@@ -63,7 +96,7 @@ pub(super) async fn current_file(
     let selection: Value = serde_json::from_str(&play.negotiation.selection_json)
         .map_err(|_| ApiError::Conflict("play selection changed; renegotiate".into()))?;
     if let Some(probe) = selection["source"].get("probe") {
-        if *probe != serde_json::to_value(&snapshot.probe_json)? {
+        if !same_probe(probe.as_str(), snapshot.probe_json.as_deref()) {
             return Err(ApiError::Conflict("play probe changed; renegotiate".into()));
         }
     }
@@ -1035,7 +1068,9 @@ async fn info(
         .playback_planning_snapshot(file_id, &crate::transcode::QUALITY_PLANNING_KEYS)
         .await?
         .ok_or(ApiError::NotFound("play source"))?;
-    if fingerprint(&fresh.file)? != fingerprint(&file)? || fresh.probe_json != snapshot.probe_json {
+    if fingerprint(&fresh.file)? != fingerprint(&file)?
+        || !same_probe(snapshot.probe_json.as_deref(), fresh.probe_json.as_deref())
+    {
         return Err(ApiError::Conflict(
             "source changed during negotiation; retry".into(),
         ));
@@ -1874,5 +1909,54 @@ mod player_identity_tests {
         changed = original.clone();
         changed.client_family = JellyfinClientFamily::AndroidTv;
         assert_ne!(player_id(&original), player_id(&changed));
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn jellyfin_probe_comparison_ignores_grafts_and_keeps_every_ffprobe_fact() {
+        let base =
+            json!({"streams":[{"index":0,"refs":4,"bit_rate":"900"}],"format":{"size":"16"}});
+        let with = |key: &str, value: Value| {
+            let mut document = base.clone();
+            document[key] = value;
+            document
+        };
+        let same = |a: &Value, b: &Value| {
+            let (a, b) = (a.to_string(), b.to_string());
+            let forward = same_probe(Some(&a), Some(&b));
+            assert_eq!(forward, same_probe(Some(&b), Some(&a)));
+            forward
+        };
+        for admitted in [
+            with("plurx_hevc_parameter_sets", json!({"verdict":"constant"})),
+            with("plurx_dv_title_v1", json!({"complete":true})),
+            with("chapters", json!([{"id":0}])),
+        ] {
+            assert!(same(&base, &admitted), "{admitted}");
+        }
+        for refused in [
+            with("streams", json!([{"index":0,"refs":5,"bit_rate":"900"}])),
+            // One side silent about a fact the profile decision reads.
+            with("streams", json!([{"index":0,"bit_rate":"900"}])),
+            with("streams", json!([{"index":0,"refs":4,"bit_rate":"901"}])),
+            with("programs", json!([1])),
+            // Another FFprobe build read the file again.
+            with("plurx_probe_reporter", json!("ffprobe 9")),
+        ] {
+            assert!(!same(&base, &refused), "{refused}");
+        }
+        assert!(!same(
+            &with("chapters", json!([])),
+            &with("chapters", json!([{"id":0}]))
+        ));
+        let text = base.to_string();
+        assert!(same_probe(None, None));
+        assert!(!same_probe(Some(&text), None));
+        assert!(!same_probe(None, Some(&text)));
+        assert!(!same_probe(Some(&text), Some("not json")));
     }
 }

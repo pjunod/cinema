@@ -2680,6 +2680,51 @@ async fn stranded_backlog_does_not_hold_the_ceiling_against_runnable_work() {
     assert_eq!(joined.request_id, "runnable");
 }
 
+/// The enqueue cap's half of the rule: a submitted request is backlog while
+/// its build waits for an engine nobody runs, and work once somebody owns it.
+#[tokio::test]
+async fn a_submitted_request_is_stranded_only_while_its_build_is_unclaimed() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    seed_files(&store).await;
+    let stranded = |live: &str| {
+        let sql = format!(
+            "SELECT COUNT(*) FROM analysis_requests WHERE state = 'submitted' AND {}",
+            crate::store::fragment_index_cluster::analysis_request_stranded_sql("?1")
+        );
+        let live = serde_json::json!([live]).to_string();
+        store.with_conn(move |conn| {
+            conn.query_row(&sql, params![live], |row| row.get::<_, i64>(0))
+                .map_err(Into::into)
+        })
+    };
+    store
+        .enqueue_analysis_request(&request("submitted", false, 10))
+        .await
+        .expect("enqueue");
+    let claimed = store
+        .claim_analysis_request("node-a", 10, 1_010)
+        .await
+        .expect("claim")
+        .expect("request");
+    let build = NewClusterFragmentIndexJob {
+        trigger: claimed.trigger.clone(),
+        target_node_id: claimed.target_node_id.clone(),
+        ..job(1, 10, 11)
+    };
+    assert!(store
+        .submit_fragment_index_analysis(&claimed, &build, 11)
+        .await
+        .expect("submit"));
+    assert_eq!(stranded("another-engine").await.expect("count"), 1);
+    assert_eq!(stranded("test-pipeline").await.expect("count"), 0);
+    store
+        .fixture_claim_cluster_fragment_index("node-a", &[], 11, 1_011)
+        .await
+        .expect("claim build")
+        .expect("build");
+    assert_eq!(stranded("another-engine").await.expect("count"), 0);
+}
+
 /// Contract-owned copy work is runnable on its own dispatcher. A full queue
 /// can still join and settle admitted work, making space for the next request.
 #[tokio::test]

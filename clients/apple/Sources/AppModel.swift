@@ -26,6 +26,16 @@ final class AppModel: ObservableObject {
     /// The reader's lists, newest first; empty hides their Home rows.
     @Published var watchlist: [Item] = []
     @Published var favorites: [Item] = []
+    /// Everything on the reader's watchlist, not only what its Home row shows.
+    @Published private(set) var watchlistIDs: Set<Int> = []
+    private var watchlistBusy: Set<Int> = []
+    /// Bumped by every list change and read; an answer older than the latest is dropped.
+    private var listRevision = 0
+    /// A title's watched state changed here. Screens that hold their own copy
+    /// of the title take the new state from it instead of waiting for a reload.
+    let titleChanges = PassthroughSubject<Item, Never>()
+    /// Why the last long-press action did not happen; shown once at the root.
+    @Published var titleActionError: String?
     @Published var comingSoon: [ComingSoonEntry] = []
     @Published var libraries: [Library] = []
     @Published var libraryPreviews: [Int: [Item]] = [:]
@@ -444,14 +454,16 @@ final class AppModel: ObservableObject {
         let task = Task<Void, Never> { [weak self] in
             guard let self else { return }
             await self.performHomeLoad(api: capturedAPI, owner: owner)
+            // Cleared here, before any waiter resumes, so a caller that waited
+            // for this load can start the next one instead of rejoining it.
+            if self.homeLoadOwner == owner {
+                self.homeLoadTask = nil
+                self.homeLoadOwner = nil
+            }
         }
         homeLoadOwner = owner
         homeLoadTask = task
         await task.value
-        if homeLoadOwner == owner {
-            homeLoadTask = nil
-            homeLoadOwner = nil
-        }
     }
 
     @discardableResult
@@ -460,6 +472,7 @@ final class AppModel: ObservableObject {
         homeLoadTask?.cancel()
         homeLoadTask = nil
         homeLoadOwner = nil
+        titleActionError = nil
         return authenticationGeneration
     }
 
@@ -506,6 +519,7 @@ final class AppModel: ObservableObject {
             // next launch, sign-in, foreground or pull-to-refresh.
             async let loadedFeatures = api.features()
             // The reader's lists never cost Home its load.
+            let listRead = beginListRead()
             async let loadedWatchlist = try? api.list("watchlist")
             async let loadedFavorites = try? api.list("favorite")
             let loadedHubs = try await h
@@ -513,13 +527,11 @@ final class AppModel: ObservableObject {
             // Awaited before the ownership check so nothing suspends between
             // the check and publishing: a late answer for another sign-in
             // never lands.
-            let ownWatchlist = await loadedWatchlist ?? []
-            let ownFavorites = await loadedFavorites ?? []
+            let (ownWatchlist, ownFavorites) = await (loadedWatchlist, loadedFavorites)
             guard ownsHomeLoad(owner) else { return }
             hubs = loadedHubs
             libraries = loadedLibraries
-            watchlist = ownWatchlist
-            favorites = ownFavorites
+            showLists(watchlist: ownWatchlist, favorites: ownFavorites, revision: listRead)
             // Paint as soon as the responses that make a home screen useful
             // have arrived, not once the last shelf preview has.
             homeLoading = false
@@ -665,7 +677,7 @@ final class AppModel: ObservableObject {
         homeRowsTask?.cancel(); homeRowsTask = nil
         homeRows = nil
         // A person's lists are theirs: never shown to whoever signs in next.
-        watchlist = []
+        showWatchlist([])
         favorites = []
         comingSoon = []
         libraries = []
@@ -677,16 +689,106 @@ final class AppModel: ObservableObject {
         phase = .needLogin
     }
 
+    /// The server's own ceiling for one list.
+    private static let watchlistLimit = 500
+    private static let watchlistRowLimit = 20
+
+    /// `row` is the start of the list. When it is all of it, it also answers
+    /// what the hold menu asks; a longer list is read in full on the side, so
+    /// its length never holds up Home.
+    private func showWatchlist(_ row: [Item]) {
+        watchlist = row
+        guard row.count >= Self.watchlistRowLimit else {
+            watchlistIDs = Set(row.map(\.id))
+            return
+        }
+        watchlistIDs.formUnion(row.map(\.id))
+        let generation = authenticationGeneration
+        let revision = listRevision
+        let api = requireAPI()
+        Task {
+            guard let all = try? await api.list("watchlist", limit: Self.watchlistLimit),
+                  generation == authenticationGeneration, revision == listRevision else { return }
+            watchlistIDs = Set(all.map(\.id))
+        }
+    }
+
+    /// Publish one read of the lists unless a change or a newer read began
+    /// after it. A list that could not be read keeps what is shown.
+    private func showLists(watchlist row: [Item]?, favorites newFavorites: [Item]?, revision: Int) {
+        guard revision == listRevision else { return }
+        if let row { showWatchlist(row) }
+        if let newFavorites { favorites = newFavorites }
+    }
+
+    private func beginListRead() -> Int {
+        listRevision += 1
+        return listRevision
+    }
+
+    /// Show a title's new watched state on the shelves held here and on every
+    /// open screen that holds its own copy.
+    func publishTitleChange(_ changed: Item) {
+        hubs.continueWatching = hubs.continueWatching?.applyingReaderState(of: changed)
+        hubs.nextUp = hubs.nextUp?.applyingReaderState(of: changed)
+        hubs.recentlyAdded = hubs.recentlyAdded?.applyingReaderState(of: changed)
+        libraryPreviews = libraryPreviews.mapValues { $0.applyingReaderState(of: changed) }
+        watchlist = watchlist.applyingReaderState(of: changed)
+        favorites = favorites.applyingReaderState(of: changed)
+        titleChanges.send(changed)
+    }
+
+    /// Mark a title from its card: save it, show it on every open screen, then
+    /// refresh Home, where Continue Watching and Next Up depend on it.
+    func markWatched(_ item: Item, watched: Bool) async {
+        let generation = authenticationGeneration
+        do {
+            try await setWatched(itemId: item.id, watched: watched)
+            // Saved either way: a failed read only leaves cards to the reload.
+            let fresh = try? await itemDetail(item.id).item
+            guard generation == authenticationGeneration else { return }
+            if let fresh { publishTitleChange(fresh) }
+        } catch {
+            guard generation == authenticationGeneration else { return }
+            titleActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+        // A load already running may have read Home before this change, and
+        // `loadHome` would only join it.
+        await homeLoadTask?.value
+        guard generation == authenticationGeneration else { return }
+        await loadHome()
+    }
+
+    /// Add or remove a title from its card. The menu shows the change at once;
+    /// a failure puts it back and says why.
+    func setOnWatchlist(_ item: Item, listed: Bool) async {
+        guard watchlistBusy.insert(item.id).inserted else { return }
+        defer { watchlistBusy.remove(item.id) }
+        let generation = authenticationGeneration
+        // A read already under way may not include this change.
+        listRevision += 1
+        if listed { watchlistIDs.insert(item.id) } else { watchlistIDs.remove(item.id) }
+        do {
+            try await requireAPI().setListed(itemId: item.id, list: "watchlist", listed: listed)
+        } catch {
+            guard generation == authenticationGeneration, !noteAuthFailure(error) else { return }
+            if listed { watchlistIDs.remove(item.id) } else { watchlistIDs.insert(item.id) }
+            titleActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+        guard generation == authenticationGeneration else { return }
+        await refreshLists()
+    }
+
     /// Re-read the reader's lists after a toggle so Home matches on return.
     func refreshLists() async {
         let generation = authenticationGeneration
+        let revision = beginListRead()
         let api = requireAPI()
         async let w = try? api.list("watchlist")
         async let f = try? api.list("favorite")
         let (newWatchlist, newFavorites) = await (w, f)
         guard generation == authenticationGeneration else { return }
-        if let newWatchlist { watchlist = newWatchlist }
-        if let newFavorites { favorites = newFavorites }
+        showLists(watchlist: newWatchlist, favorites: newFavorites, revision: revision)
     }
 
     func trustReplacementServer(_ raw: String) async {
@@ -700,7 +802,7 @@ final class AppModel: ObservableObject {
 
     func changeServer() {
         beginAuthentication()
-        watchlist = []
+        showWatchlist([])
         favorites = []
         transientAuthentication = false
         busy = false
@@ -1128,7 +1230,7 @@ final class AppModel: ObservableObject {
         return inProgress + notStarted + completed
     }
 
-    static func resumableStartMs(positionMs: Int, durationMs: Int?) -> Int {
+    nonisolated static func resumableStartMs(positionMs: Int, durationMs: Int?) -> Int {
         guard positionMs > 3_000 else { return 0 }
         if let durationMs, durationMs > 0, Double(positionMs) > Double(durationMs) * 0.95 {
             return 0

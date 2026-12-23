@@ -112,6 +112,113 @@ final class AuthSessionSafetyTests: XCTestCase {
         try await body(model, settings, vault, defaults, name)
     }
 
+    // MARK: Changes made from a title card's menu
+
+    private let listed = #"{"items":[{"id":7,"kind":"movie","title":"Listed"}]}"#
+    private let unlisted = #"{"items":[]}"#
+    private var card: Item { get throws { try JSONDecoder().decode(Item.self, from: Data(#"{"id":7,"kind":"movie","title":"Listed"}"#.utf8)) } }
+
+    private func requestCount(_ path: String) -> Int { AuthSessionHTTP.requests.filter { $0.url?.path == path }.count }
+    private func waitForRequests(_ path: String, _ count: Int = 1) async {
+        for _ in 0..<500 where requestCount(path) < count { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertGreaterThanOrEqual(requestCount(path), count, path)
+    }
+
+    func testMarkingATitleReadsHomeAgainAfterALoadAlreadyRunning() async throws {
+        let answers: [String: AuthSessionHTTP.Answer] = [
+            "/api/v1/hubs": .http(200, "{}"), "/api/v1/libraries": .http(200, "[]"),
+            "POST /api/v1/items/7/scrobble": .http(200, #"{"ok":true}"#),
+            "/api/v1/items/7": .http(200, #"{"item":{"id":7,"kind":"movie","title":"Listed","watch":{"watched":true}}}"#),
+        ]
+        AuthSessionHTTP.configure(answers.merging(["/api/v1/hubs": .held]) { $1 })
+        try await withModel { model, _, _, _, _ in
+            model.phase = .ready
+            Session.shared.setCredentials(origin: model.origin, token: "saved-bearer")
+            var changes: [Item] = []
+            let observer = model.titleChanges.sink { changes.append($0) }
+            defer { observer.cancel() }
+            let running = Task { await model.loadHome() }
+            await waitForRequests("/api/v1/hubs")
+            AuthSessionHTTP.replaceAnswers(answers)
+            let item = try card
+            let marking = Task { await model.markWatched(item, watched: true) }
+            await waitForRequests("/api/v1/items/7")
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(requestCount("/api/v1/hubs"), 1)
+            AuthSessionHTTP.releaseHeld(status: 200, body: "{}")
+            await running.value
+            await marking.value
+            XCTAssertEqual(requestCount("/api/v1/hubs"), 2, "The running load read Home before the change")
+            XCTAssertEqual(changes.map(\.id), [7])
+            XCTAssertEqual(changes.first?.watch?.watched, true)
+            XCTAssertNil(model.titleActionError)
+        }
+    }
+
+    func testAChangedTitleUpdatesEveryShelfTheAppHolds() async throws {
+        try await withModel { model, _, _, _, _ in
+            let stale = try card
+            model.hubs.continueWatching = [stale]
+            model.hubs.recentlyAdded = [stale]
+            model.libraryPreviews = [1: [stale]]
+            model.watchlist = [stale]
+            model.favorites = [stale]
+            model.publishTitleChange(try JSONDecoder().decode(Item.self, from: Data(
+                #"{"id":7,"kind":"movie","title":"Listed","watch":{"watched":true}}"#.utf8)))
+            let shown = [model.hubs.continueWatching, model.hubs.recentlyAdded, model.libraryPreviews[1],
+                         model.watchlist, model.favorites]
+            XCTAssertEqual(shown.map { $0?.first?.isFullyWatched }, Array(repeating: true, count: 5))
+        }
+    }
+
+    func testAnOlderHomeLoadCannotUndoAWatchlistChange() async throws {
+        AuthSessionHTTP.configure(["/api/v1/hubs": .held, "/api/v1/libraries": .http(200, "[]"),
+                                   "/api/v1/lists/watchlist": .http(200, unlisted)])
+        try await withModel { model, _, _, _, _ in
+            model.phase = .ready
+            Session.shared.setCredentials(origin: model.origin, token: "saved-bearer")
+            let running = Task { await model.loadHome() }
+            await waitForRequests("/api/v1/hubs")
+            await waitForRequests("/api/v1/lists/watchlist")
+            try await Task.sleep(for: .milliseconds(50))
+            AuthSessionHTTP.replaceAnswers(["/api/v1/lists/watchlist": .http(200, listed)])
+            await model.setOnWatchlist(try card, listed: true)
+            XCTAssertEqual(model.watchlistIDs, [7])
+            AuthSessionHTTP.releaseHeld(status: 200, body: "{}")
+            await running.value
+            XCTAssertEqual(model.watchlistIDs, [7])
+            XCTAssertEqual(model.watchlist.map(\.id), [7])
+        }
+    }
+
+    func testAFailedWatchlistChangeIsPutBackAndExplained() async throws {
+        AuthSessionHTTP.configure(["/api/v1/lists/watchlist": .http(200, listed),
+                                   "DELETE /api/v1/items/7/watchlist": .http(500, "{}")])
+        try await withModel { model, _, _, _, _ in
+            model.phase = .ready
+            Session.shared.setCredentials(origin: model.origin, token: "saved-bearer")
+            await model.refreshLists()
+            await model.setOnWatchlist(try card, listed: false)
+            XCTAssertEqual(model.watchlistIDs, [7])
+            XCTAssertNotNil(model.titleActionError)
+        }
+    }
+
+    func testAnExpiredSessionDuringAWatchlistChangeLeavesNothingBehind() async throws {
+        AuthSessionHTTP.configure(["/api/v1/lists/watchlist": .http(200, listed),
+                                   "DELETE /api/v1/items/7/watchlist": .http(401, "{}")])
+        try await withModel { model, _, _, _, _ in
+            model.phase = .ready
+            Session.shared.setCredentials(origin: model.origin, token: "saved-bearer")
+            await model.refreshLists()
+            XCTAssertEqual(model.watchlistIDs, [7])
+            await model.setOnWatchlist(try card, listed: false)
+            XCTAssertEqual(model.phase, .needLogin)
+            XCTAssertTrue(model.watchlistIDs.isEmpty)
+            XCTAssertNil(model.titleActionError)
+        }
+    }
+
     func testConnectPromotesHTTPBeforeLoginAndNoRedirectAPIReads() async throws {
         let promoted = "https://saved.invalid:32443"
         AuthSessionHTTP.configure([
