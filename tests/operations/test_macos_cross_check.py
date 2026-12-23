@@ -76,6 +76,8 @@ class MacosCrossCheckTests(unittest.TestCase):
         # Not optional: no condition of its own and no tolerated failure.
         self.assertNotIn("continue-on-error", steps[STEP])
         self.assertNotIn("        if:", steps[STEP])
+        # A reusable pass is recorded only after this check has passed too.
+        self.assertLess(job.index("run: scripts/check-macos-cross\n"), job.index("- name: Record the pass for reuse\n"))
         # The cheap gate runs it on Linux, on the diffs that select Rust.
         header = job.split("    steps:\n", 1)[0]
         self.assertIn("needs.scope.outputs.rust == 'true'", header)
