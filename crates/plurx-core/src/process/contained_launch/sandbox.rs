@@ -2,9 +2,17 @@
 //! This is not a production recipe constructor or a complete resource bound.
 //! Filesystem rules and the architecture-checked syscall policy are both
 //! mandatory: O_PATH acquisition alone is not restricted by Landlock.
+//!
+//! [`confine_writes`] is the one separate, narrower profile: filesystem writes
+//! only, for a child whose driver stack cannot run under the syscall policy.
+//! It restricts no read, execution, syscall, socket or signal.
+use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
 
 pub(super) const MIN_ABI: libc::c_long = 6;
 const FILTER_CAPACITY: usize = 256;
@@ -36,6 +44,200 @@ struct RulesetAttributes {
 struct PathRule {
     allowed_access: u64,
     parent_fd: i32,
+}
+
+/// ABI3 is the first that handles truncation. Below it `truncate(2)` of any
+/// file the account can write stays open, so the profile is refused.
+const WRITE_MIN_ABI: libc::c_long = 3;
+const WRITE_FILE: u64 = 1 << 1;
+const REMOVE_DIR: u64 = 1 << 4;
+const REMOVE_FILE: u64 = 1 << 5;
+const MAKE_DIR: u64 = 1 << 7;
+const MAKE_REG: u64 = 1 << 8;
+const TRUNCATE: u64 = 1 << 14;
+/// `WRITE_FILE` and every right from `REMOVE_DIR` (bit 4) through `TRUNCATE`:
+/// all that creates, changes, moves or removes a filesystem object.
+const HANDLED_WRITES: u64 = WRITE_FILE | (((TRUNCATE << 1) - 1) & !(REMOVE_DIR - 1));
+/// Regular files and subdirectories; no links, sockets, FIFOs or devices, and
+/// no move between directories.
+const DIRECTORY_WRITES: u64 =
+    WRITE_FILE | TRUNCATE | MAKE_REG | MAKE_DIR | REMOVE_FILE | REMOVE_DIR;
+
+fn require_write_abi(abi: libc::c_long) -> io::Result<()> {
+    if abi >= WRITE_MIN_ABI {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        if abi < 0 {
+            "write confinement requires Landlock, which is unavailable here".to_owned()
+        } else {
+            format!(
+                "write confinement requires Landlock ABI {WRITE_MIN_ABI}, this kernel offers {abi}"
+            )
+        },
+    ))
+}
+
+/// Whether this kernel can enforce [`confine_writes`].
+pub fn write_confinement_available() -> io::Result<()> {
+    require_write_abi(available_abi())
+}
+
+/// Confine every filesystem write of the child, and of what it starts, to the
+/// trees under `directories` and the existing `files`. There is no unconfined
+/// form: a kernel that cannot enforce it refuses here, and a rule or
+/// restriction that fails in the child fails the spawn.
+///
+/// The restriction is applied in registration order among the command's
+/// `pre_exec` hooks. A later hook runs under it, so a caller must register
+/// [`crate::process::priority::apply`] first.
+pub fn confine_writes(
+    command: &mut std::process::Command,
+    directories: &[&Path],
+    files: &[&Path],
+) -> io::Result<()> {
+    write_confinement_available()?;
+    if directories.len().saturating_add(files.len()) > MAX_RULES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sandbox object count exceeds fixed limit",
+        ));
+    }
+    let rules = directories
+        .iter()
+        .map(|path| (path, DIRECTORY_WRITES, libc::O_DIRECTORY))
+        .chain(files.iter().map(|path| (path, WRITE_FILE, 0)))
+        .map(|(path, access, kind)| {
+            CString::new(path.as_os_str().as_bytes())
+                .map(|path| (path, access, kind))
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    // SAFETY: the hook makes raw syscalls on values allocated before the fork:
+    // no allocation, no lock. Every descriptor it opens it also closes, and it
+    // takes only free numbers, so no inherited descriptor is replaced.
+    unsafe {
+        command.pre_exec(move || restrict_writes(&rules));
+    }
+    Ok(())
+}
+
+/// Runs in the child before exec. A failure leaves descriptors to `_exit`.
+unsafe fn restrict_writes(rules: &[(CString, u64, libc::c_int)]) -> io::Result<()> {
+    let attributes = RulesetAttributes {
+        handled_access_fs: HANDLED_WRITES,
+        // Zero trailing fields are accepted by kernels that predate them.
+        handled_access_net: 0,
+        scoped: 0,
+    };
+    unsafe {
+        let ruleset = libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &attributes,
+            std::mem::size_of::<RulesetAttributes>(),
+            0u32,
+        ) as RawFd;
+        if ruleset < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for (path, access, kind) in rules {
+            let object = libc::open(
+                path.as_ptr(),
+                libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW | kind,
+            );
+            if object < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let rule = PathRule {
+                allowed_access: *access,
+                parent_fd: object,
+            };
+            if libc::syscall(libc::SYS_landlock_add_rule, ruleset, 1u32, &rule, 0u32) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::close(object);
+        }
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            || libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0u32) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        libc::close(ruleset);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    #[test]
+    fn write_confinement_is_refused_below_the_truncate_abi() {
+        assert_eq!(HANDLED_WRITES, 0x7ff2);
+        for abi in [-1, 1, 2] {
+            assert_eq!(
+                require_write_abi(abi).expect_err("refused").kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+        require_write_abi(3).expect("truncate is handled");
+    }
+
+    /// Kernel enforcement: needs Landlock ABI 3 on the machine running it.
+    #[test]
+    fn a_confined_child_writes_only_what_it_was_granted() {
+        let root = crate::test_tempdir().expect("root");
+        let granted = root.path().join("granted");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&granted).expect("granted");
+        std::fs::create_dir(&outside).expect("outside");
+        std::fs::write(outside.join("kept"), b"daemon state").expect("outside file");
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .env_clear()
+            .env("G", &granted)
+            .env("O", &outside)
+            .args([
+                "-c",
+                "set -u\n\
+                 ok() { \"$@\" >/dev/null 2>&1 || echo \"refused: $*\"; }\n\
+                 no() { \"$@\" >/dev/null 2>&1 && echo \"allowed: $*\"; }\n\
+                 ok /bin/mkdir \"$G/sub\"\n\
+                 ok /bin/sh -c 'echo a > \"$G/sub/tmp\"'\n\
+                 ok /bin/mv \"$G/sub/tmp\" \"$G/sub/entry\"\n\
+                 ok /bin/sh -c 'echo b > \"$G/sub/entry\"'\n\
+                 ok /bin/rm \"$G/sub/entry\"\n\
+                 ok /bin/cat \"$O/kept\"\n\
+                 no /bin/sh -c 'echo x >> \"$O/kept\"'\n\
+                 no /bin/sh -c ': > \"$O/kept\"'\n\
+                 no /usr/bin/truncate -s 0 \"$O/kept\"\n\
+                 no /bin/rm \"$O/kept\"\n\
+                 no /bin/mv \"$O/kept\" \"$G/kept\"\n\
+                 no /bin/mkdir \"$O/made\"\n\
+                 no /bin/sh -c 'echo x > \"$O/made\"'\n\
+                 no /bin/ln -s /etc \"$G/link\"\n\
+                 echo done\n",
+            ]);
+        confine_writes(&mut command, &[&granted], &[Path::new("/dev/null")])
+            .expect("kernel enforcement");
+        let output = command.output().expect("confined child");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "done\n");
+        assert_eq!(
+            std::fs::read(outside.join("kept")).expect("untouched"),
+            b"daemon state"
+        );
+    }
+
+    #[test]
+    fn a_grant_that_cannot_be_made_fails_the_spawn() {
+        let root = crate::test_tempdir().expect("root");
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "echo ran"]);
+        confine_writes(&mut command, &[&root.path().join("missing")], &[])
+            .expect("kernel enforcement");
+        assert!(command.output().is_err());
+    }
 }
 
 pub(super) struct PreparedSandbox {
