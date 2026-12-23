@@ -6,6 +6,19 @@ Dated qualification entries moved out of
 [ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md)
 to keep that ledger within the doc size budget. Append new dated entries here.
 
+## 2026-12-22 Progressive remux beside a finite trial
+
+A progressive remux that arrived while a finite trial was yielding answered
+503 at once. It now waits for the trial like the other protected owners, for
+at most 2.5 seconds (`stream.rs`, `PROGRESSIVE_TRIAL_YIELD_WAIT`), and answers
+the same 503 after that. Trials need a native cgroup root, which no shipped
+deployment provides, so this was latent.
+
+The remux still takes no CPU thread, like the rolling and VOD copies. A live
+thread charge would refuse or displace playback that works today, so it is
+decided for every local copy path together. On Linux its protected lane is
+held until reap, stderr join, source close and group quiescence.
+
 ## 2026-12-17 Subtitle extraction flight admission
 
 Subtitle extraction on the request path (the sidecar route, offline

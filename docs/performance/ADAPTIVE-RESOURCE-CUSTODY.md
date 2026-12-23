@@ -39,9 +39,9 @@ application owner is gone. Nonzero original overage is not cleared by task non-e
 Eight runtime/codec regressions are authored for these paths; exact-source
 compilation and behavioral execution are pending. This implements selected
 planning closure, not complete R1 selective recovery, native peak bounds or
-legacy admission coverage. Startup still refuses if
-`has_unreconciled_custody()` remains true after reconciliation, before competing
-legacy native work; its remaining replacement is tracked in the ledger.
+legacy admission coverage. Custody that stays unreconciled after startup
+reconciliation is held and charged while the daemon serves; see
+[Current refusal and platform behavior](#current-refusal-and-platform-behavior).
 
 ## Restart closure of fixed planning graphs — PID namespace extinction
 
@@ -71,7 +71,7 @@ fingerprint, so an edited audit fails. A different token, a non-init owner,
 an unknown boot or namespace, a witness registered or started earlier, and any
 graph with scratch, cgroup, tuner, remote or direct-source custody all stay
 held. A changed boot is not used. Native cgroup leaves are not P members; the
-native factory's clean-parent check fences them. The startup gate is unchanged.
+native factory's clean-parent check fences them.
 
 ## Historical storage and bridge record through b63cb217c
 

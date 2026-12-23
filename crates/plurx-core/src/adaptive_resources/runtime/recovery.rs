@@ -4,6 +4,8 @@
 #![cfg(target_os = "linux")]
 
 mod producer;
+#[cfg(test)]
+mod startup_tests;
 pub(super) use producer::RecoveredProducerNativeParts;
 pub(super) use producer::RecoveryRAdoption;
 pub(crate) use producer::{ImportedActiveR, NativeActiveRImportProof, RecoveredRAuthority};
