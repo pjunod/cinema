@@ -2316,6 +2316,8 @@ class Controller internal constructor(
         if (displayModeStartRequested) return
         displayModeStartRequested = true
         openingDestinationMs = position
+        // The wait starts here; a display-mode match is part of it.
+        firstFrame.opened(observedAtMs)
         val matcher = displayModeMatcher
         val owner = displayModeOwner
         if (matcher == null || owner == null) {
@@ -2434,7 +2436,7 @@ class Controller internal constructor(
         // route change). Only the untunnelled retry's own attempt may go on to
         // prove that tunnelling was the fault.
         tunneling.reopened(untunneledRetry = reason == UNTUNNELED_RETRY)
-        firstFrame.attempt(reason, observedAtMs)
+        firstFrame.attempt(observedAtMs, seekPending = playbackIntent.pendingSeek != null)
         return playbackTelemetry.begin(reason, observedAtMs, playbackIntent.pendingSeek?.sequence)
             .also { latestAttempt = it }
     }

@@ -10,10 +10,12 @@ import androidx.compose.runtime.setValue
  * "Started in"). The header's Starting state and its elapsed time read the same
  * record, so the two cannot disagree.
  *
- * The opening is the first attempt. A repair before the first frame (the
+ * The opening is when the start was asked for, or failing that the first
+ * attempt. A repair before the first frame (the
  * untunnelled retry, a fallback, a failover) begins another telemetry attempt
  * but not another opening: the viewer has been waiting since the first one.
- * A seek before the first frame leaves the start with no time to report.
+ * A seek before the first frame, or a later attempt still carrying one, leaves
+ * the start with no time to report.
  *
  * Media3 fires onRenderedFirstFrame on every in-place seek too (its renderer
  * resets the first-frame state on a position reset), and after a surface
@@ -22,16 +24,24 @@ import androidx.compose.runtime.setValue
  */
 internal class FirstFrameRecord {
     private var openedAtMs: Long? = null
+    private var attempted = false
     private var seekedBeforeFirstFrame = false
     var presented: Boolean by mutableStateOf(false)
         private set
     var timeToFirstFrameMs: Long? by mutableStateOf(null)
         private set
 
-    /** A playback attempt began; only the first one opens the playback. */
-    fun attempt(reason: String, atMs: Long) {
+    /** The start was asked for; only the first call counts. */
+    fun opened(atMs: Long) {
+        if (!presented && openedAtMs == null) openedAtMs = atMs
+    }
+
+    /** A playback attempt began; the first is the opening's own, whatever it carries. */
+    fun attempt(atMs: Long, seekPending: Boolean) {
         if (presented) return
-        if (openedAtMs == null) openedAtMs = atMs else if (reason == "seek") seekedBeforeFirstFrame = true
+        opened(atMs)
+        if (attempted && seekPending) seekedBeforeFirstFrame = true
+        attempted = true
     }
 
     /** A frame reached the surface. */

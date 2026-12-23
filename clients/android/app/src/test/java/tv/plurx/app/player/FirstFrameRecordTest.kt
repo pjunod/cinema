@@ -23,11 +23,11 @@ class FirstFrameRecordTest {
         assertEquals(InfoPhase.Starting, phase(record))
         assertNull(record.timeToFirstFrameMs)
 
-        record.attempt("start", 10_000)
+        record.attempt(10_000, seekPending = false)
         record.rendered(11_200) // the opening's first frame
         assertEquals(InfoPhase.Playing, phase(record))
 
-        record.attempt("seek", 20_000)
+        record.attempt(20_000, seekPending = true)
         record.rendered(20_300) // an in-place seek's first frame
         assertTrue(record.presented)
         assertEquals(InfoPhase.Playing, phase(record))
@@ -38,14 +38,14 @@ class FirstFrameRecordTest {
     fun aRepairBeforeTheFirstFrameIsStillTheSameStart() {
         // Build 2472: "Starting · 26 s" then "Started in 1.2 s", the repair's time.
         val record = FirstFrameRecord()
-        record.attempt("start", 10_000)
+        record.attempt(10_000, seekPending = false)
         assertEquals(26_000L, record.startingElapsedMs(36_000))
-        record.attempt("untunneled", 40_000)
+        record.attempt(40_000, seekPending = false)
         assertEquals("the wait is still counted from the opening", 31_000L, record.startingElapsedMs(41_000))
         record.rendered(41_200)
         assertEquals(31_200L, record.timeToFirstFrameMs)
         assertNull("once started there is no starting time", record.startingElapsedMs(50_000))
-        record.attempt("route", 50_000)
+        record.attempt(50_000, seekPending = false)
         record.rendered(51_000)
         assertEquals("a later reopen never replaces it", 31_200L, record.timeToFirstFrameMs)
     }
@@ -53,12 +53,43 @@ class FirstFrameRecordTest {
     @Test
     fun aSeekBeforeTheFirstFrameLeavesNoStartTime() {
         val record = FirstFrameRecord()
-        record.attempt("start", 10_000)
-        record.attempt("seek", 12_000)
+        record.attempt(10_000, seekPending = false)
+        record.attempt(12_000, seekPending = true)
         assertEquals(InfoPhase.Starting, phase(record))
         record.rendered(13_000)
         assertEquals(InfoPhase.Playing, phase(record))
         assertNull(record.timeToFirstFrameMs)
+    }
+
+    @Test
+    fun aPendingSeekCarriedIntoARepairLeavesNoStartTime() {
+        // The reopen's reason is "fallback", "quality" or "selection", not "seek".
+        val record = FirstFrameRecord()
+        record.attempt(10_000, seekPending = false)
+        record.attempt(12_000, seekPending = true)
+        record.rendered(13_000)
+        assertNull(record.timeToFirstFrameMs)
+    }
+
+    @Test
+    fun theFirstAttemptIsTheOpeningEvenWithASeekPending() {
+        val record = FirstFrameRecord()
+        record.opened(10_000)
+        record.attempt(12_000, seekPending = true)
+        record.rendered(13_000)
+        assertEquals(3_000L, record.timeToFirstFrameMs)
+    }
+
+    @Test
+    fun theWaitCountsFromTheStartRequestThroughADisplayModeMatch() {
+        val record = FirstFrameRecord()
+        record.opened(10_000)
+        assertEquals("counted before any attempt", 3_000L, record.startingElapsedMs(13_000))
+        record.opened(12_000)
+        record.attempt(14_000, seekPending = false)
+        assertEquals(5_000L, record.startingElapsedMs(15_000))
+        record.rendered(16_000)
+        assertEquals(6_000L, record.timeToFirstFrameMs)
     }
 
     @Test
