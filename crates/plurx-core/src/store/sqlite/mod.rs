@@ -211,6 +211,11 @@ const _: () = assert!(migration_is(
     WAITER_CONSUMER_INDEX_VERSION,
     super::background_job_waiter_indexes::CONSUMER_INDEX
 ));
+const MAINTENANCE_INDEXES_VERSION: i64 = 168;
+const _: () = assert!(migration_is(
+    MAINTENANCE_INDEXES_VERSION,
+    super::background_job_maintenance_indexes::SCHEMA
+));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
     super::source_leases::JOB_RESOURCES_MIGRATION
@@ -1548,6 +1553,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // as unconfirmed until the background re-proof of its digest, and each
     // core it publishes meanwhile names that node and boot.
     super::subtitle_translation_schema::UNCONFIRMED_MIGRATION,
+    // v168: queue maintenance and enqueue read fewer finished rows.
+    super::background_job_maintenance_indexes::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

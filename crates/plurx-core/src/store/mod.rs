@@ -111,6 +111,7 @@ pub use access_tokens::AccessTokenStore;
 pub(crate) mod analysis_history_sweep;
 pub(crate) mod apply_indexes;
 mod background_job_dispatch;
+mod background_job_maintenance_indexes;
 mod background_job_waiter_indexes;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]

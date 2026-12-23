@@ -539,6 +539,11 @@ COVERAGE_WORKFLOW_BASES = {
     '234a909788dc7657eda142a46091ac4561480b6b34589327d4bc0884c0d40686': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Only the independent VOD browser job's deadline changes from the
+    # preceding workflow. The continued preflight and Rust recipes are unchanged.
+    '4cc01c8c55ccbc61905d2bbe61b280fd35564b0111a1b3ca0b473b19402b49b8': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     # Workspace coverage uploads the failed campaign log and host receipt from
     # its separate qualification job. The continued preflight and Rust check
     # jobs have the same recipe as 234a9097 above.
@@ -554,6 +559,11 @@ COVERAGE_WORKFLOW_BASES = {
     # The same workflow with rust_compile's image re-pinned to the build that adds
     # the macOS standard library. No other line of ci.yml changes.
     'df3a63961e642410c481713585db8ed22911210e1b2a4b6279079752eac44848': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The re-pinned workflow above with the VOD browser job's longer deadline.
+    # The continued preflight and Rust recipes are unchanged.
+    '038d0eb82ba5f47335e812693be8cc6745e1970e431dafabcdc9a7d597cdf014': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }

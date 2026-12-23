@@ -11,7 +11,7 @@
         "table": "proposal \u00a74.2 lockfile runtime dependency pin",
         "scope": "item",
         "item": "[[package]] hiqlite 0.14.0",
-        "item_sha256": "7fc14182ddf2aa40e007dd4505a8b577a7d64d4026f239d9b507c4825b9b6b43"
+        "item_sha256": "2f487ee6d114d2e4cad0cd8cf222554d19f3f00c1e4370b5128b676a1596911a"
       },
       {
         "anchor": "hiqlite = { version = \"=0.14.0\"",
@@ -331,7 +331,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/hiqlite.rs:3585",
         "scope": "item",
         "item": "impl HiqliteAuthStore > fn migrate_schema",
-        "item_sha256": "c0253ae225df7fd05f3790258b38ebfcc5d3e610e607c00bfc1b0b153b1dbfd1"
+        "item_sha256": "f3a0e0b03193e6a3cb5df394d808ab02edd3becb0600acfbad55c4fb7cbe5791"
       },
       {
         "anchor": "impl QueueSql for HiqliteAuthStore {",
@@ -587,7 +587,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/sqlite/mod.rs:1267",
         "scope": "item",
         "item": "const MIGRATIONS",
-        "item_sha256": "546bc4ee042f902db803db77a0807a3f0a5d375f29477d88e11bef47659a8764"
+        "item_sha256": "68a0448a1092d86dced69109e900e9ede48f9e5c45468842e6a3ba5ed22ccff0"
       },
       {
         "anchor": "async fn insert_item_fenced(",

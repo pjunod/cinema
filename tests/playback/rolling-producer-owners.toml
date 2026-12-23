@@ -5453,6 +5453,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 2
 # The existing reconciler sleeps one second before retrying a failed native startup scan.
 "crates/plurxd-http/src/http/shared_source_superseded.rs" = 2
+"crates/plurxd-http/src/http/shared_start_qualifier/tests.rs" = 2
 "crates/plurxd-http/src/http/sharing.rs" = 1
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 2
@@ -5561,6 +5562,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/source_probe.rs" = 18
 "crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 26
 "crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 4
+"crates/plurxd-media-core/src/source_probe/m7_candidate/journal.rs" = 1
 "crates/plurxd-media-core/src/source_probe/refit_work_tests.rs" = 6
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 20
 "crates/plurxd-media-core/src/state/system_info.rs" = 1
@@ -5697,7 +5699,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/tests/retained_durable.rs" = 3
 "crates/plurxd-media-core/src/vod/tests/source_lifetime.rs" = 8
 "crates/plurxd-media-core/src/vodencode.rs" = 16
-"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 15
+"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 16
 "crates/plurxd-media-core/src/vodencode_tests.rs" = 13
 "crates/plurxd-media-core/src/vodserve.rs" = 1
 # Main 7dfcde82b merge: main's copy-memory pool and fixtures (2 -> 21); the effort's trial lane is in playback_trial.rs.
@@ -8307,7 +8309,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/remote/tests.rs" = 1
 "crates/plurxd-http/src/http/shared_artwork.rs" = 4
 "crates/plurxd-http/src/http/shared_library.rs" = 4
-"crates/plurxd-http/src/http/shared_library/tests.rs" = 32
+"crates/plurxd-http/src/http/shared_library/tests.rs" = 33
 "crates/plurxd-http/src/http/shared_playback.rs" = 2
 # S2 adds HTTP status reads; they do not launch processes.
 "crates/plurxd-http/src/http/shared_receiver_assets.rs" = 4

@@ -6,7 +6,9 @@
 
 #[cfg(all(not(test), feature = "test-support"))]
 use super::super::daemon_tests::test_tempdir;
-use super::super::dv_refit::{classify, settle_child, spawn, HelperRun, RunError, Spool};
+use super::super::dv_refit::{
+    classify, settle_child, settle_quick, spawn, Exit, HelperRun, Pass, RunError, Spool,
+};
 use super::*;
 #[cfg(test)]
 use crate::test_tempdir;
@@ -144,7 +146,7 @@ async fn run_fake(dir: &Path, script: &Path) -> Result<HelperRun, RunError> {
             &[("BUNDLE".into(), "kept".into())],
             "/dev/null",
             0,
-            None,
+            Pass::Full { resume: None },
             stdout,
             |command, stdout| {
                 crate::producer_spawn::Descriptors::default().prepare(
@@ -443,7 +445,7 @@ async fn demand(store: &Arc<dyn Store>, file: i64) -> Option<RefitDemand> {
 }
 
 fn source(demand: &RefitDemand, helper: &str) -> RefitSource {
-    source_of(demand, helper).expect("a selected video stream")
+    source_of(demand, helper, Method::Full).expect("a selected video stream")
 }
 
 /// Enqueue (or reuse the queued job) and claim the file's fit, as
@@ -633,7 +635,7 @@ pub async fn demand_runs_only_while_a_platform_switch_is_on<A>(
         fx.store.put_setting(key, "0").await.expect("off");
     }
     assert!(!enabled(state.store.as_ref()).await.expect("settings"));
-    let mut turns = RefitTurns::default();
+    let mut turns = MethodTurns::default();
     assert!(RefitTask::start(&state, "boot", &mut turns)
         .await
         .expect("start")
@@ -1298,6 +1300,8 @@ pub async fn a_preempted_fit_resumes_and_equals_an_uninterrupted_one<A>(
         admit().await,
         job.clone(),
         active,
+        None,
+        Arc::default(),
         shutdown.clone(),
     ));
     let run_file = Spool::root(state.transcode.runtime_cache_dir());
@@ -1350,6 +1354,21 @@ pub async fn a_preempted_fit_resumes_and_equals_an_uninterrupted_one<A>(
     tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
     let again = demand(&fx.store, file.id).await.expect("still demanded");
     assert_eq!(again.queued.as_ref().map(|q| &q.job_id), Some(&job.id));
+    // The title's quick fit, still queued when the full one lands.
+    let quick = quick_source(
+        &quick_demand(&fx.store, file.id)
+            .await
+            .expect("quick demand"),
+    );
+    let EnqueueOutcome::Accepted { job_id, .. } = fx
+        .store
+        .enqueue_job(enqueue_request(&quick, now_ms()))
+        .await
+        .expect("enqueue")
+    else {
+        panic!("the quick fit is queued");
+    };
+    let leftover = Some(job_id.clone());
     let (job, active) = attempt(&fx.store, &src).await;
     let published = execute(
         state.clone(),
@@ -1359,10 +1378,14 @@ pub async fn a_preempted_fit_resumes_and_equals_an_uninterrupted_one<A>(
         admit().await,
         job.clone(),
         active,
+        leftover,
+        Arc::default(),
         CancellationToken::new(),
     )
     .await;
     assert!(published, "{:?}", fx.store.background_job(&job.id).await);
+    let left = fx.store.background_job(&job_id).await.expect("job");
+    assert_eq!(left.expect("job").state, JobState::Cancelled);
     let table = table(&fx.store, file.id).await;
     assert_eq!(table.title.curve_digest, expected.curve_digest);
     assert_eq!(table.scenes.len(), 5);
@@ -1412,6 +1435,8 @@ pub async fn a_cancelled_fit_publishes_nothing_and_stays_terminal<A>(
         admission,
         job.clone(),
         active,
+        None,
+        Arc::default(),
         shutdown.clone(),
     ));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -1546,6 +1571,8 @@ fn wanted(file_id: i64, recent_at: i64) -> RefitDemand {
         stored_video_index: None,
         terminal: Vec::new(),
         queued: None,
+        queued_quick: None,
+        outranked: false,
     }
 }
 
@@ -1559,15 +1586,29 @@ struct FakeLane {
     full: bool,
     laps: usize,
     pages: usize,
+    method: Option<Method>,
+    /// Titles that still need their quick fit.
+    quick: std::collections::HashSet<i64>,
 }
 
 #[async_trait::async_trait]
 impl RefitLane for FakeLane {
     type Fit = i64;
 
+    fn methods(&self) -> Vec<Method> {
+        Method::ORDER.to_vec()
+    }
+
+    fn select(&mut self, method: Method) {
+        self.method = Some(method);
+    }
+
     async fn page(&mut self, walk: RefitWalk) -> Result<Vec<RefitDemand>, StoreError> {
         self.pages += 1;
         let mut page = self.titles.clone();
+        if self.method == Some(Method::Quick) {
+            page.retain(|d| self.quick.contains(&d.file_id));
+        }
         match walk {
             RefitWalk::Files { after_file_id } => {
                 page.retain(|d| d.file_id > after_file_id);
@@ -1595,7 +1636,9 @@ impl RefitLane for FakeLane {
         if self.failing.contains(&id) {
             return Err(StoreError::Task("start failed".into()));
         }
-        self.titles.retain(|d| d.file_id != id);
+        if self.method != Some(Method::Quick) || !self.quick.remove(&id) {
+            self.titles.retain(|d| d.file_id != id);
+        }
         Ok(Attempt::Started(id))
     }
 
@@ -1613,7 +1656,10 @@ impl FakeLane {
     }
 
     async fn next(&mut self, turns: &mut RefitTurns) -> Option<i64> {
-        start_next(self, turns).await.expect("dispatch")
+        match start_next(self, turns).await.expect("dispatch") {
+            Attempt::Started(id) => Some(id),
+            Attempt::Passed | Attempt::NoRoom => None,
+        }
     }
 }
 
@@ -1682,4 +1728,253 @@ async fn a_full_node_keeps_the_titles_place_and_a_failing_start_is_passed() {
     let laps = lane.laps;
     assert_eq!(lane.next(&mut turns).await, None);
     assert_eq!(lane.laps, laps + 1);
+}
+
+/// Every quick fit that can start comes before a full one, and a full fit's
+/// titles are the same ones again.
+#[tokio::test]
+async fn quick_fits_start_before_full_ones() {
+    let mut turns = MethodTurns::default();
+    let mut lane = FakeLane::of(1..=3);
+    lane.quick = [1, 2, 3].into();
+    let mut order = Vec::new();
+    while let Some(id) = start_methods(&mut lane, &mut turns).await.expect("start") {
+        order.push((lane.method.expect("selected"), id));
+    }
+    use Method::{Full, Quick};
+    assert_eq!(
+        order,
+        [
+            (Quick, 3),
+            (Quick, 1),
+            (Quick, 2),
+            (Full, 3),
+            (Full, 1),
+            (Full, 2)
+        ]
+    );
+    lane = FakeLane::of(1..=3);
+    lane.quick = [2].into();
+    lane.full = true;
+    assert_eq!(
+        start_methods(&mut lane, &mut turns).await.expect("start"),
+        None
+    );
+    assert_eq!(
+        lane.method,
+        Some(Quick),
+        "no room for one is none for either"
+    );
+}
+
+/// Quick fits keep nothing when interrupted, so on a node that interrupts
+/// every one the full fits, which resume, still get their turn.
+#[tokio::test]
+async fn interrupted_quick_fits_let_a_full_one_go_first() {
+    let mut turns = MethodTurns::default();
+    let mut lane = FakeLane::of(1..=9);
+    lane.quick = (1..=9).collect();
+    let mut order = Vec::new();
+    for _ in 0..8 {
+        start_methods(&mut lane, &mut turns)
+            .await
+            .expect("start")
+            .expect("a fit");
+        let method = lane.method.expect("selected");
+        if method == Method::Quick {
+            turns.interrupted.fetch_add(1, Relaxed);
+        }
+        order.push(method);
+    }
+    use Method::{Full, Quick};
+    assert_eq!(
+        order,
+        [Quick, Quick, Quick, Full, Quick, Quick, Quick, Full]
+    );
+}
+
+fn quick_source(demand: &RefitDemand) -> RefitSource {
+    source_of(demand, &helper(), Method::Quick).expect("a selected video stream")
+}
+
+async fn quick_demand(store: &Arc<dyn Store>, file: i64) -> Option<RefitDemand> {
+    store
+        .dv_refit_demands(
+            &helper(),
+            QUICK_FIT_VERSION,
+            true,
+            RefitWalk::Files { after_file_id: 0 },
+            16,
+        )
+        .await
+        .expect("quick demand")
+        .into_iter()
+        .find(|d| d.file_id == file)
+}
+
+fn quick_fitted(source: &RefitSource) -> HelperRun {
+    // The solver's own rows are covered in plurx-core; here only the version
+    // and the publication matter.
+    let fit = dv_refit_title::fit(dv_refit_title::parse(mixed().as_bytes()).expect("run"));
+    HelperRun::Quick(Box::new(fit.rows(source).expect("rows")))
+}
+
+#[tokio::test]
+async fn a_quick_table_serves_until_the_full_fit_replaces_it_and_never_after() {
+    let fx = fixture().await;
+    let file = title(&fx, "quick-then-full", 7, true).await;
+    let quick = quick_source(
+        &quick_demand(&fx.store, file.id)
+            .await
+            .expect("quick demand"),
+    );
+    let full = source(
+        &demand(&fx.store, file.id).await.expect("full demand"),
+        &helper(),
+    );
+    assert_ne!(identity(&quick), identity(&full));
+    let (job, _) = fit_with(&fx.store, &quick, Ok(quick_fitted(&quick))).await;
+    assert_eq!(state(&fx.store, &job).await, JobState::Succeeded);
+    let served = table(&fx.store, file.id).await;
+    assert_eq!(served.title.fit_version, QUICK_FIT_VERSION);
+    let progress = fx.store.dv_refit_progress().await.expect("progress");
+    assert_eq!((progress.quick, progress.fitted), (1, 0));
+    assert!(quick_demand(&fx.store, file.id).await.is_none());
+    // The title still needs its full fit, which replaces the quick table.
+    assert!(demand(&fx.store, file.id).await.is_some());
+    let run = dv_refit_title::parse(mixed().as_bytes()).expect("run");
+    let (job, _) = fit_with(&fx.store, &full, Ok(HelperRun::Stats(run))).await;
+    assert_eq!(state(&fx.store, &job).await, JobState::Succeeded);
+    assert_eq!(
+        table(&fx.store, file.id).await.title.fit_version,
+        FIT_VERSION
+    );
+    let progress = fx.store.dv_refit_progress().await.expect("progress");
+    assert_eq!((progress.quick, progress.fitted), (0, 1));
+    // A quick fit still queued then publishes nothing and stops for good.
+    let mut other = quick.clone();
+    other.helper_identity = "e".repeat(64);
+    let (late, active) = attempt(&fx.store, &other).await;
+    let fence = active.fence();
+    let settlement = settle_run(&fence, &late, &other, Ok(quick_fitted(&other))).await;
+    assert!(
+        matches!(&settlement, Some(JobSettlement::Stop { error_code }) if error_code == "refit_already_full"),
+        "{settlement:?}"
+    );
+    fence
+        .settle(settlement.expect("stop"))
+        .await
+        .expect("settle");
+    active.finish().await;
+    assert_eq!(
+        table(&fx.store, file.id).await.title.fit_version,
+        FIT_VERSION
+    );
+    // Nor is another quick fit asked for, whatever the helper.
+    assert!(fx
+        .store
+        .dv_refit_demands(
+            &"d".repeat(64),
+            QUICK_FIT_VERSION,
+            true,
+            RefitWalk::Files { after_file_id: 0 },
+            16
+        )
+        .await
+        .expect("demand")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_sparse_pass_the_helper_refuses_declines_and_leaves_the_full_fit_due() {
+    let fx = fixture().await;
+    let file = title(&fx, "quick-refused", 7, true).await;
+    let quick = quick_source(&quick_demand(&fx.store, file.id).await.expect("demand"));
+    let spool = spool_in(fx.dir.path(), "quick-refused");
+    let run = settle_quick(&spool, &quick, Exit::Refused("no EL".into())).await;
+    let (job, _) = fit_with(&fx.store, &quick, run).await;
+    assert_eq!(state(&fx.store, &job).await, JobState::Succeeded);
+    let stored = table(&fx.store, file.id).await;
+    // Never a content refusal: that would let a conversion drop the EL.
+    assert_eq!(stored.title.verdict, RefitVerdict::Identity);
+    assert!(quick_demand(&fx.store, file.id).await.is_none());
+    assert!(demand(&fx.store, file.id).await.is_some());
+    // A crashed pass retries; a broken contract does not publish.
+    assert!(matches!(
+        settle_quick(&spool, &quick, Exit::Failed("signal".into())).await,
+        Err(RunError::Transient(_))
+    ));
+    drop(spool.open_run().await.expect("run file"));
+    assert!(matches!(
+        settle_quick(&spool, &quick, Exit::Success).await,
+        Err(RunError::Malformed(_))
+    ));
+}
+
+/// A quick fit waiting out a delay holds back its own title's full fit, not
+/// one whose quick fit a busy node keeps preempting.
+#[tokio::test]
+async fn a_titles_full_fit_waits_for_its_delayed_quick_one_but_not_for_ever() {
+    let fx = fixture().await;
+    let file = title(&fx, "quick-delayed", 7, true).await;
+    let store = fx.store.as_ref();
+    let found = demand(&fx.store, file.id).await.expect("full demand");
+    assert!(!quick_first(store, &found, &helper(), "refit-node")
+        .await
+        .expect("read"));
+    let quick = quick_source(&quick_demand(&fx.store, file.id).await.expect("demand"));
+    let (job, active) = attempt(&fx.store, &quick).await;
+    let before = now_ms();
+    let settlement = interrupted(&job, 0, 0);
+    let JobSettlement::Yield { not_before_ms, .. } = &settlement else {
+        panic!("{settlement:?}");
+    };
+    assert!((5_000..7_000).contains(&(not_before_ms - before)));
+    active.fence().settle(settlement).await.expect("yield");
+    active.finish().await;
+    let found = demand(&fx.store, file.id).await.expect("full demand");
+    assert_eq!(
+        found.queued_quick.as_ref().map(|queued| &queued.job_id),
+        Some(&job.id)
+    );
+    assert!(quick_first(store, &found, &helper(), "refit-node")
+        .await
+        .expect("read"));
+    // One sent to another node may never come.
+    let mut sent = found.clone();
+    sent.queued_quick.as_mut().expect("queued").target_node_id = Some("other-node".into());
+    assert!(!quick_first(store, &sent, &helper(), "refit-node")
+        .await
+        .expect("read"));
+    assert!(quick_first(store, &sent, &helper(), "other-node")
+        .await
+        .expect("read"));
+    // Another helper's quick fit is not this node's to wait for.
+    assert!(!quick_first(store, &found, &"e".repeat(64), "refit-node")
+        .await
+        .expect("read"));
+    // However often it is preempted it yields, ever later, and never fails.
+    let mut job = fx
+        .store
+        .background_job(&job.id)
+        .await
+        .expect("job")
+        .expect("job");
+    for stalled in [MAX_STALLED_YIELDS, 500] {
+        job.checkpoint = Some(serde_json::json!({ "refit_stalled_yields": stalled }));
+        let before = now_ms();
+        let settlement = interrupted(&job, 0, 0);
+        let JobSettlement::Yield {
+            not_before_ms,
+            checkpoint,
+            ..
+        } = settlement
+        else {
+            panic!("{settlement:?}");
+        };
+        assert!((600_000..=721_000).contains(&(not_before_ms - before)));
+        job.checkpoint = checkpoint;
+        assert_eq!(stalled_yields(&job), stalled + 1);
+        assert!(stalled_yields(&job) > MAX_STALLED_YIELDS);
+    }
 }
