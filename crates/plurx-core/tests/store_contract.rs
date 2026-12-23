@@ -27604,12 +27604,32 @@ async fn fragment_prune_worst_case_keeps_three_voter_proofs_and_playback_mutatio
     )
     .await;
     let prune = async {
-        for _ in 0..8 {
+        for round in 0..8 {
+            // One removable job per round, or the pass stops at its candidate
+            // read and the scan of the retained history never replicates.
+            let key = format!("removable-{round}");
+            client
+                .execute(
+                    "INSERT INTO cluster_fragment_index_jobs
+                     (cache_key,target_node_id,file_id,source_size,source_mtime,source_sha256,
+                      pipeline_sha256,state,not_before_ms,created_at_ms,updated_at_ms)
+                     SELECT $1,target_node_id,file_id,source_size,source_mtime,source_sha256,
+                      pipeline_sha256,'ready',1,1,1
+                       FROM cluster_fragment_index_jobs WHERE cache_key='retained-1'",
+                    hiqlite::params!(key.as_str()),
+                )
+                .await
+                .expect("seed one removable job");
             assert!(store
                 .prune_cluster_fragment_indexes(100, 128)
                 .await
-                .expect("worst-case zero-row prune")
+                .expect("worst-case prune")
                 .is_empty());
+            assert!(store
+                .cluster_fragment_index_job(&key, "node")
+                .await
+                .expect("removable job")
+                .is_none());
         }
     };
     let foreground = async {
@@ -27642,6 +27662,19 @@ async fn fragment_prune_worst_case_keeps_three_voter_proofs_and_playback_mutatio
         }
     };
     tokio::join!(prune, foreground);
+    // With nothing to delete, only the bounded location sweep replicates. The
+    // terminal delete reads the whole retained history on every node.
+    let before_idle_prune = contract_applied_index(&client).await;
+    assert!(store
+        .prune_cluster_fragment_indexes(100, 128)
+        .await
+        .expect("idle prune")
+        .is_empty());
+    assert_eq!(
+        contract_applied_index(&client).await,
+        before_idle_prune + 1,
+        "a prune with no candidate must not replicate the terminal delete"
+    );
     for key in ["retained-1", "retained-4000"] {
         assert!(store
             .cluster_fragment_index_job(key, "node")
