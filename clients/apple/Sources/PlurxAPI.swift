@@ -657,6 +657,25 @@ struct PlurxAPI {
         }
     }
 
+    /// Which scrub preview tiles this server has for a file.
+    func scrubManifest(context: PlaybackFileContext) async throws -> ScrubManifest {
+        try await get(try context.apiPath("scrub-previews"))
+    }
+
+    /// One sheet of tiles, a JPEG. Its address never changes meaning.
+    func scrubSheet(context: PlaybackFileContext, generation: String, index: Int) async throws -> Data {
+        guard let url = makeURL(try context.apiPath("scrub-previews/\(generation)/\(index)"))
+        else { throw APIError.badURL }
+        var request = URLRequest(url: url)
+        Session.shared.authorize(&request)
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await session.data(for: request) }
+        catch { throw Self.transportError(from: error) }
+        try Self.check(response, data: data)
+        return data
+    }
+
     /// The Dolby Vision Level 5 active-area timeline, the caption placement
     /// hint (docs/clients/DV-LEVEL5-CAPTION-HINT.md §4, §6.4). `ifNoneMatch`
     /// is the cached generation's entity tag; a `304` keeps that copy.

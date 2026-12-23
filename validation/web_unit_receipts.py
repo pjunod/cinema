@@ -78,7 +78,8 @@ CURRENT_JOB_SHA256 = '5ad83d776316d19926dbf833b362e31d2bf733d2100b8bdda408499a47
 # tests/workspaces/ (manifest paths and comments only); no web command changes.
 # Season air dates add tests/web/season-air-dates.test.js to web-unit-check, and
 # the slow-apply stage tests join cluster-wal-check.
-MAKEFILE_SHA256 = 'b2a39b9c00dd22674df49cfb50864cdb0b5c85cb4b35ea3ce17e3c41cc096547'
+# Scrub previews add tests/web/scrub-preview.test.js to web-unit-check.
+MAKEFILE_SHA256 = '45f7e20a6dd2716c2a693ec76a3f2350e6da260b9ce48a3d557dfc57e2efbc28'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

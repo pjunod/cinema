@@ -157,7 +157,7 @@ struct PlaybackFileContext: Hashable {
         let sharedCaption = reference != nil && Self.matches(resource, "^captions(?:/[0-9a-f]{64}/(?:manifest|segments/[0-9a-f]{64}))?$")
         let localStartup = reference == nil && sessionId == nil
             && (resource == "hls/startup-decision" || (resource == "hls/prepare-startup" && query.isEmpty))
-        guard sharedCaption || localStartup || Self.matches(resource, "^(decision|hls/sessions|direct|stream\\.mp4|subs/[0-9]{1,6}(\\.vtt|/overlay\\.json|/overlay/[0-9a-f]{64}/objects/[0-9a-f]{64}\\.png)?|chapters/[0-9]{1,6}/thumb|dv/active-area\\.json)$")
+        guard sharedCaption || localStartup || Self.matches(resource, "^(decision|hls/sessions|direct|stream\\.mp4|subs/[0-9]{1,6}(\\.vtt|/overlay\\.json|/overlay/[0-9a-f]{64}/objects/[0-9a-f]{64}\\.png)?|chapters/[0-9]{1,6}/thumb|scrub-previews(/[0-9a-f]{16}/[0-9]{1,4})?|dv/active-area\\.json)$")
         else { throw APIError.badURL }
         if reference != nil, !Self.sharedAssetIndexIsCanonical(resource) { throw APIError.badURL }
         if reference != nil && (resource == "direct" || resource == "stream.mp4") && sessionId == nil {
@@ -171,13 +171,15 @@ struct PlaybackFileContext: Hashable {
         guard let result = components.string else { throw APIError.badURL }
         return result
     }
-    /// B's Shared suffix grammar names a subtitle or chapter by its canonical
+    /// B's Shared suffix grammar names a subtitle, chapter or preview sheet by its canonical
     /// index, 0 through 4095: no leading zero, nothing wider. The Local route
     /// keeps its own wider pattern. `dv/active-area.json` has no index.
     static func sharedAssetIndexIsCanonical(_ resource: String) -> Bool {
         let parts = resource.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count >= 2, parts[0] == "subs" || parts[0] == "chapters" else { return true }
-        var index = String(parts[1])
+        // A preview sheet's index follows its generation.
+        let at = parts[0] == "scrub-previews" ? 2 : 1
+        guard parts.count > at, ["subs", "chapters", "scrub-previews"].contains(parts[0]) else { return true }
+        var index = String(parts[at])
         if parts[0] == "subs", parts.count == 2, index.hasSuffix(".vtt") { index.removeLast(4) }
         guard let value = Int(index), String(value) == index else { return false }
         return (0...4095).contains(value)

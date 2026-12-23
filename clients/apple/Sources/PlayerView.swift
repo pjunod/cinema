@@ -3479,6 +3479,13 @@ private struct PlayerChrome: View {
             }
         )
         .tint(Palette.accent)
+        .overlay {
+            if isScrubbing {
+                // The system slider's thumb stops half its width from each end.
+                ScrubPreviewTip(previews: controller.scrubPreviews, positionMs: Int(scrubMs),
+                                durationMs: controller.knownDurationMs, knobInset: 14)
+            }
+        }
     }
     #endif
 
@@ -3712,6 +3719,12 @@ private struct PlayerChrome: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
             .animation(.easeOut(duration: 0.14), value: focused)
+        }
+        .overlay {
+            if let pendingMs {
+                ScrubPreviewTip(previews: controller.scrubPreviews, positionMs: pendingMs,
+                                durationMs: controller.knownDurationMs)
+            }
         }
         // Tall enough for the focused knob so focusing never moves the row.
         .frame(height: TVPlayerChromeMetrics.knobHaloSize)
