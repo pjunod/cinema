@@ -138,7 +138,11 @@ pub async fn candidate_in(
         eligible: false,
         replacement: None,
     };
-    if old.state != "queued" || !old.result_cache_key.is_empty() || old.cancel_requested {
+    // A submitted request is decided below: only a retired engine frees it.
+    let submitted = old.state == "submitted" && old.component == "fragment_index";
+    if !(submitted || (old.state == "queued" && old.result_cache_key.is_empty()))
+        || old.cancel_requested
+    {
         row.reason = "worker_owned";
         return Ok(row);
     }
@@ -187,6 +191,20 @@ pub async fn candidate_in(
         row.reason = "worker_unknown";
         return Ok(row);
     };
+    // Its build is a worker's to run while some engine still yields it.
+    // The write checks the build again; this keeps a preview from offering a
+    // row it would refuse.
+    if submitted
+        && (engines.values().any(|live| live == &old.pipeline_version)
+            || ctx
+                .store
+                .cluster_fragment_index_job(&old.result_cache_key, &old.target_node_id)
+                .await?
+                .is_none_or(|build| build.state != "queued"))
+    {
+        row.reason = "worker_owned";
+        return Ok(row);
+    }
     // The forced-successor uniqueness key deliberately spans target nodes.
     // A same-engine rebuild cannot be replaced while its old slot is active.
     if old.force_rebuild
@@ -279,7 +297,7 @@ static RETIRED_SUBTITLE_SOURCES: std::sync::atomic::AtomicU64 =
 
 pub fn prometheus() -> String {
     format!(
-        "# HELP plurx_analysis_reconciled_total Pre-worker analysis requests the fragment-index worker replaced onto a live engine, by reason.\n\
+        "# HELP plurx_analysis_reconciled_total Queued or unclaimed fragment-index requests replaced onto a live engine, by reason.\n\
          # TYPE plurx_analysis_reconciled_total counter\n\
          plurx_analysis_reconciled_total{{reason=\"{RETIRED_ENGINE_REASON}\"}} {}\n\
          plurx_analysis_reconciled_total{{reason=\"{ABSENT_TARGET_REASON}\"}} {}\n\
@@ -327,8 +345,9 @@ pub struct ReconcileReport {
 /// attempt sweep never retires it, and it counts against the active cap.
 ///
 /// Which rows: exactly the ones [`LiveAnalysisEngines`] calls stranded, the
-/// rule the queue health's `incompatible` and the enqueue caps also use, so
-/// the pass and the metric agree. A row some live worker can still claim
+/// rule the queue health's `incompatible` and the enqueue caps also use. The
+/// health counts only pre-worker rows; the pass and the caps also cover a
+/// submitted row whose build is unclaimed. A row some live worker can still claim
 /// (its own target, or another idle member through the claim's cross-node
 /// arm) is left alone. Of the stranded rows: a target that reports, fresh, a
 /// different engine gets the row replaced onto that engine; a target absent
@@ -392,13 +411,11 @@ pub async fn reconcile_retired_against(
                 subtitles.push(old);
                 continue;
             }
-            // Cheap filters first: only queued, unowned fragment-index rows
-            // can be candidates, and a row some live worker can claim is not
-            // stranded. Neither needs a Store read.
+            // Cheap filters first: a row some live worker can claim is not
+            // stranded (`remedy`), and that needs no Store read. Whether a
+            // submitted row's build is still unclaimed is the write's check.
             if (own_targets_only && old.target_node_id != ctx.node_id)
-                || old.state != "queued"
                 || old.component != "fragment_index"
-                || !old.result_cache_key.is_empty()
                 || old.cancel_requested
             {
                 continue;

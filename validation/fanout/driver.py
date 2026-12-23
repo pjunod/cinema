@@ -732,7 +732,7 @@ def main(argv=None):
     p.add_argument("--types", default=EXEC_TYPES,
                    help="spot types to try, in order; a VM runs one executor slot per 4 vCPUs")
     # Defaults use each slot's whole share of the VM (Paul, 2026-12-03: the CI shard cap does not carry over).
-    p.add_argument("--threads", type=int, default=4, help="nextest test threads per slot (CI shard: 2)")
+    p.add_argument("--threads", type=int, default=4, help="nextest test threads per slot (CI shard: 3)")
     p.add_argument("--slot-cpus", type=int, default=4, choices=(3, 4), help="CPUs per slot of 4 (CI shard: 3)")
     p.add_argument("--slot-memory", default="auto",
                    help="memory per slot, or auto: 90%% of the VM's memory shared by its slots (CI shard: 7g)")
