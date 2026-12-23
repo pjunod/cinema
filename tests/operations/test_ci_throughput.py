@@ -351,6 +351,17 @@ class RustGateTests(unittest.TestCase):
                 reported = steps(path, "rust_compile")["Report the build's memory use"]
                 self.assertEqual(run_text(reported), "python3 scripts/ci-cargo-jobs --report")
                 self.assertIn("if: always()", reported)
+        # A development compile is the same build in the same leased VM, so it
+        # gets the same jobs: with the default rule it built on one of four CPUs.
+        compile_steps = steps(ROOT / ".forgejo/workflows/compile.yml", "compile")
+        # The script is the snapshot's own: one older than the check profile
+        # must still size the build instead of failing the compile.
+        sized = compile_steps["Size Cargo parallelism from the container's limits"]
+        self.assertIn('python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV" ||\n', sized)
+        self.assertIn('  python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"\n', sized)
+        reported = compile_steps["Report the build's memory use"]
+        self.assertEqual(run_text(reported), "python3 scripts/ci-cargo-jobs --report")
+        self.assertIn("if: always()", reported)
 
     def test_the_fast_gate_type_checks_the_workspace_once(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")

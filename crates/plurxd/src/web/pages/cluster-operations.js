@@ -19,8 +19,12 @@ function toggleClusterExpansion(id){
 // drawer. The election dialog is rendered here, once, whatever opens it.
 function clusterMaintenanceCard(cluster,ops){
   const rows=PlurxClusterPanel.clusterMaintenanceRows(clenv(),cluster,ops);
-  return `<section class="clcard" id="cluster-maintenance"><div class="clcardhead"><h2>Maintenance</h2></div>${
-    rows.map(row=>`<div class="clact" data-row="${row.id}"><div><div class="t">${esc(row.title)}</div><div class="d">${row.text}</div></div><div class="row">${row.action}</div></div>`).join("")}
+  return `<section class="card system-card" id="cluster-maintenance"><div class="system-heading"><h2>Maintenance</h2></div><div class="system-resource-rows">${
+    rows.map(row=>row.state
+      ? clusterRow({id:`cluster-${row.id}`,title:row.title,line:row.line,signature:row.signature,attrs:` data-row="${row.id}"`,
+        side:`<span class="system-state ${row.tone==="warn"?"system-warn":row.tone==="good"?"system-good":"muted"}">${esc(row.state)}</span><span class="system-actions">${row.action}</span>`,
+        detail:row.text})
+      : `<div class="system-capability system-setting" data-row="${row.id}"><div class="system-rowline"><div class="system-rowbtn plain"><span class="t">${esc(row.title)}</span><span class="system-rowdesc">${row.text}</span></div><div class="system-rowside system-actions">${row.action}</div></div></div>`).join("")}</div>
     ${forceElectionDialog()}</section>`;
 }
 function forceElectionDialog(){
