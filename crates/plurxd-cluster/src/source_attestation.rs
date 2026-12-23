@@ -865,6 +865,43 @@ mod tests {
     }
 
     #[test]
+    fn the_keyframe_pps_check_rekeys_only_copies_that_keep_their_sets() {
+        let dir = tempfile::tempdir().expect("source directory");
+        let path = dir.path().join("movie.mkv");
+        std::fs::write(&path, b"source").expect("source");
+        let file = sampled_file(path);
+        let engine = "a".repeat(64);
+        for retain in [false, true] {
+            let video = plurx_core::transcode::CopyVideoOptions::new(true, false)
+                .with_parameter_set_retention(retain);
+            let mut unmarked = plurx_core::transcode::copy_index_pipe_args(&file, video);
+            unmarked.extend([
+                format!(
+                    "{{plurx-copy-landing-clock:{}}}",
+                    plurx_core::segplan::COPY_LANDING_CLOCK_REVISION
+                ),
+                format!(
+                    "{{plurx-hdr10-index:{}}}",
+                    plurx_core::fmp4::HDR10_INDEX_METADATA_REVISION
+                ),
+                format!(
+                    "{{plurx-hevc-proof:{}}}",
+                    plurx_core::hevc_configuration::REVISION
+                ),
+            ]);
+            let input = unmarked
+                .windows(2)
+                .position(|pair| pair[0] == "-i")
+                .expect("input")
+                + 1;
+            unmarked[input] = "{attested-source-fd}".into();
+            let unmarked = cluster_fragment_index_pipeline_digest(&engine, &unmarked)
+                .expect("unmarked digest");
+            assert_eq!(pipeline_digest(&file, &engine, video) != unmarked, retain);
+        }
+    }
+
+    #[test]
     fn hdr10_metadata_revision_invalidates_shared_copy_indexes() {
         let dir = tempfile::tempdir().expect("valid HDR fixture");
         let path = dir.path().join("movie.mkv");

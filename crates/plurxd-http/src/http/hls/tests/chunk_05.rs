@@ -2527,6 +2527,16 @@ fn every_vod_ineligibility_reaches_the_wire_as_a_typed_refusal() {
             other => panic!("{code} was not typed: {other:?}"),
         }
     }
+    // A code only the server tells apart reaches the client as the one it knows.
+    let error = crate::transcode::vod_refusal_error("hevc_entry_without_pps", "named reason");
+    assert!(matches!(
+        session_start_error(42, error),
+        ApiError::Typed {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "hevc_configuration_unsupported",
+            ..
+        }
+    ));
 }
 
 /// §7.3 requirement 3 is about VIEWER intent, not wire presence. Android's

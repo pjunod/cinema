@@ -10,7 +10,8 @@ fn varying_sets_refusal(index: &FragmentIndex) -> Option<String> {
         return None;
     }
     // The copy keeps the changing sets, and a seek to one of its keyframes
-    // would still decode with the wrong PPS.
+    // would still decode with the wrong PPS. A rolling copy of the same film
+    // stops at that keyframe, so this code never falls back to one.
     if index
         .promotion
         .hevc_configuration
@@ -18,8 +19,10 @@ fn varying_sets_refusal(index: &FragmentIndex) -> Option<String> {
         .is_some_and(|proof| proof.refuses_entry_without_pps())
     {
         return Some(crate::transcode::vod_refusal_error(
-            "hevc_configuration_unsupported",
-            plurx_core::hevc_configuration::ENTRY_WITHOUT_PPS,
+            "hevc_entry_without_pps",
+            "this film's HEVC picture settings change partway through and some of its \
+             keyframes do not carry them, so a copy would show wrong colours after a \
+             seek; convert it to play",
         ));
     }
     Some(crate::transcode::vod_refusal_error(

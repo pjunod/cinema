@@ -197,8 +197,10 @@ part. Each copy asks the samples it is about to serve
 
 - **VOD.** The index pass reads the whole film, so the verdict falls there,
   before any viewer. The index records `parameter_sets_constant = false` and
-  its proof the refusal `ENTRY_WITHOUT_PPS`; a start answers
-  `hevc_configuration_unsupported`. The check has its own identity marker
+  its proof the refusal `ENTRY_WITHOUT_PPS`; a copy start is refused at once
+  as `hevc_entry_without_pps` (`hevc_configuration_unsupported` to a client).
+  It does not fall back to the rolling copy, which would stop at the same
+  keyframe. The check has its own identity marker
   (`plurx-hevc-entries`), on retaining copies only, so those indexes are
   built once more and no others are.
 - **Rolling.** This copy keeps the sets of every title, and most titles never

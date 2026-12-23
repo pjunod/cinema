@@ -740,12 +740,12 @@ async fn hevc_vod_checks_proof_before_reusing_a_cached_rendition() {
         );
         assert!(!serve.owns(name).await);
     }
-    // A retaining copy asks for no proof, so the pass's verdict on its served
-    // keyframes is what refuses it, under a code of its own; any other film
-    // whose sets one init cannot describe keeps the general one.
+    // Past the proof check, the pass's verdict on the served keyframes refuses
+    // under a code of its own; any other film whose sets one init cannot
+    // describe keeps the general one.
     index.parameter_sets_constant = false;
     for (refused, expected) in [
-        (true, "hevc_configuration_unsupported"),
+        (true, "hevc_entry_without_pps"),
         (false, "vod_source_unsupported"),
     ] {
         index.promotion.hevc_configuration = Some(if refused {

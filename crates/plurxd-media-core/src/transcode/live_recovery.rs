@@ -135,6 +135,10 @@ pub(crate) const VOD_REFUSAL_CODES: &[(&str, VodRefusalClass)] = {
         // the operator also switched live recovery off, and on a VOD-only
         // (compatibility) request.
         ("vod_disabled", Live(R::VodDisabled)),
+        // The index pass saw this film's PPS change and a keyframe served
+        // without one. The rolling copy applies the same rule
+        // (`fmp4::HevcEntries`) and would stop at that keyframe mid-film.
+        ("hevc_entry_without_pps", Refuse),
         // ---- Not yet: a retryable 503 the client waits out. ----
         // The encoded engine (executable, dependency closure, font inputs)
         // could not be attested yet, typically in the first moments after a

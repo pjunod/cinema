@@ -2752,7 +2752,9 @@ fn every_vod_refusal_code_is_classified() {
     // `vod_engine_unattested` is a retryable not-yet the clients wait out
     // (and a failed font attestation must refuse the burn), never a reason
     // to serve another engine.
+    // `hevc_entry_without_pps`: a rolling copy would stop at the same keyframe.
     for code in [
+        "hevc_entry_without_pps",
         "vod_audio_track_missing",
         "vod_invalid_height",
         "vod_session_ended",

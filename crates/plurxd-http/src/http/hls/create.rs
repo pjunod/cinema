@@ -9391,6 +9391,12 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "hevc_configuration_unsupported",
             ),
+            // To a client this is the same answer as the code above; only the
+            // server needs to know that no rolling copy can play it either.
+            "hevc_entry_without_pps" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "hevc_configuration_unsupported",
+            ),
             "vod_transcode_unavailable" => {
                 (StatusCode::NOT_IMPLEMENTED, "vod_transcode_unavailable")
             }
