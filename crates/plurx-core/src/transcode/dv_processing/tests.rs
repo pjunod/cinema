@@ -2379,7 +2379,7 @@ fn a_base_copy_upgrade_is_admitted_exactly_where_the_shared_rule_admits_one() {
     let hlg = DolbyVisionFacts {
         profile: Some(8),
         bl_compat_id: Some(4),
-        ..p7.clone()
+        ..p7
     };
     let plain = DolbyVisionFacts::default();
     for (catalog, supported) in [(&p7, true), (&hlg, false), (&plain, false)] {

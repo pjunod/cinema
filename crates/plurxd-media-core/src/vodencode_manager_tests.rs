@@ -6327,7 +6327,19 @@ async fn prepared_and_rolling_copies_deliver_the_same_lossless_source_audio() {
             let probe = plurx_core::scan::probe::probe(&source)
                 .await
                 .expect("probe");
-            let file_id = seed_file_with_probe_at(&store, source_text, probe).await;
+            let file_id = seed_file_with_probe_at(&store, source_text, probe.clone()).await;
+            let seeded = store.get_file(file_id).await.expect("file").expect("row");
+            let metadata = std::fs::metadata(&source).expect("source metadata");
+            store
+                .upsert_file(
+                    seeded.item_id,
+                    source_text,
+                    metadata.len() as i64,
+                    crate::fragment_index_cluster::source_stamp(&metadata).mtime,
+                    &probe,
+                )
+                .await
+                .expect("the source's real identity");
             for (key, value) in [(keys::VOD_LIVE_RECOVERY, "true"), (keys::HLS_READRATE, "0")] {
                 store.put_setting(key, value).await.expect("setting");
             }
@@ -6361,6 +6373,10 @@ async fn prepared_and_rolling_copies_deliver_the_same_lossless_source_audio() {
                 EncoderCaps::default(),
                 Pipeline::Cpu,
             ));
+            if indexed {
+                // A prepared copy is served only once its audio evidence exists.
+                manager.vod.prepare_copied_audio_fixture(&file).await;
+            }
             let track = file.audio_streams.first();
             let claim = AudioClaim::for_muxed_copy(&caps, track, 0)
                 .expect("valid caps")
