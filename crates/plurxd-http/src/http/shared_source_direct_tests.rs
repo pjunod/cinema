@@ -354,6 +354,51 @@ async fn sharing_source_direct_range_matches_local_serve_file_range() {
     fixture.shutdown().await;
 }
 
+/// Lane run 18461 (2026-12-22): on a slow runner one range spent three
+/// seconds on its authority reads, and the peer guard answered 503 although
+/// the handler had 25 seconds for them. The guard may only end a request
+/// that has outlived the time the route itself gives its work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_range_outlasts_the_short_peer_deadline() {
+    let fixture = stable_direct_fixture().await;
+    let session = started(&fixture).await;
+    let peer = peer(&fixture.state, None).await;
+    let headers = request_headers(&["bytes=2-40"], false);
+    let demand = DirectByteRequest::from_request(&Method::GET, &headers).expect("relayable");
+    let pause = fixture
+        .state
+        .source_http_starts
+        .discovery_pause
+        .arm("source_direct_route_discovery");
+    let url = direct_url(peer.address, &fixture, &session, "direct");
+    let sent = fixture.headers.clone();
+    let body = direct_body(&session, &demand);
+    let address = peer.address;
+    let answer =
+        tokio::spawn(
+            async move { actual_resource_request(address, false, &url, sent, body).await },
+        );
+    let held = pause.reached().await;
+    // Longer than the guard gives a route it does not name.
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    held.release();
+    let response = answer.await.expect("direct caller joined");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("bounded answer");
+    assert_eq!(
+        status,
+        StatusCode::PARTIAL_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let file = std::fs::read(&session.path).expect("fixture file");
+    assert_eq!(&bytes[..], &file[2..=40]);
+    peer.stop().await;
+    fixture.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_direct_if_range_ignores_range_like_local() {
     let fixture = stable_direct_fixture().await;

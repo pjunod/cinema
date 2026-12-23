@@ -1562,12 +1562,12 @@ impl TranscodeManager {
                 return Ok(OutputGrade::Sdr);
             }
             if encoder == Encoder::Vaapi
-                && (!self.hdr10_passthrough_vaapi
+                && (!self.hdr10_passthrough_vaapi()
                     || !self.vaapi_hdr10_source_fits(file, target_height).await)
             {
                 return Ok(OutputGrade::Sdr);
             }
-            // No RPU to prove: this graph needs the boot capability proof and,
+            // No RPU to prove: this graph needs the encode capability proof and,
             // for the fixed VAAPI level, the source cadence contract. `require_dovi_renderer` below is a
             // per-source check that this file's RPU actually changes pixels,
             // which is a question this route never asks.
@@ -1582,7 +1582,7 @@ impl TranscodeManager {
             return Ok(OutputGrade::Sdr);
         }
         if encoder == Encoder::Vaapi
-            && (!self.hdr10_passthrough_vaapi
+            && (!self.hdr10_passthrough_vaapi()
                 || !self.vaapi_hdr10_source_fits(file, target_height).await)
         {
             return Ok(OutputGrade::Sdr);
@@ -1785,7 +1785,7 @@ impl TranscodeManager {
             } else if preferred == Encoder::Qsv && qsv_proved {
                 Encoder::Qsv
             } else if preferred == Encoder::Vaapi
-                && self.hdr10_passthrough_vaapi
+                && self.hdr10_passthrough_vaapi()
                 && target_height == HDR10_HEIGHT
             {
                 Encoder::Vaapi

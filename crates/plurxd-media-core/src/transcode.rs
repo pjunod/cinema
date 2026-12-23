@@ -1094,7 +1094,9 @@ pub struct TranscodeManager {
     dovi_passthrough_qsv: bool,
     hdr10_passthrough: bool,
     hdr10_passthrough_qsv: bool,
-    hdr10_passthrough_vaapi: bool,
+    /// The VA-API Main10 encode proof. Unlike its siblings it can turn true
+    /// after boot (`recheck_hdr10_passthrough_vaapi`), never back.
+    hdr10_passthrough_vaapi: AtomicBool,
     /// Per-source Profile 5 pixel proofs: remembered verdicts and the proofs
     /// in flight ([`DoviProofs`]).
     dovi_proofs: DoviProofs,

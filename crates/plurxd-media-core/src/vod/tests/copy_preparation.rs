@@ -1,3 +1,72 @@
+/// A create measures an HEVC source's parameter sets and records them on the row
+/// it already planned from. The rolling copy it falls back to must still start.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn selected_copy_planning_admits_a_probe_enriched_after_the_create_read_it() {
+    let base = crate::test_tempdir().expect("probe graft");
+    let path = base.path().join("source.mkv");
+    std::fs::copy(fixture_file().path, &path).expect("owned source");
+    let file = media_file_at(path, 12_000);
+    let source = crate::fragment_index_cluster::open_source_fence(&file, None)
+        .await
+        .expect("held source");
+    let probe_json = crate::ffmpeg::held_source_probe_json(
+        &source.handle,
+        crate::process_control::ChildWork::background("probe graft fixture"),
+    )
+    .await
+    .expect("source probe");
+    drop(source);
+    let probe = plurx_core::scan::probe::parse_probe_json(
+        &serde_json::from_str(&probe_json).expect("probe JSON"),
+    );
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let library = store
+        .create_library(&plurx_core::domain::NewLibrary {
+            name: "graft".into(),
+            kind: plurx_core::domain::LibraryKind::Movies,
+            paths: vec![base.path().to_owned()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&plurx_core::domain::NewItem {
+            library_id: library.id,
+            kind: plurx_core::domain::ItemKind::Movie,
+            parent_id: None,
+            title: "graft".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let id = store
+        .upsert_file(item, &file.path.to_string_lossy(), file.size, file.mtime, &probe)
+        .await
+        .expect("file");
+    let runtime = crate::test_runtime::RealRuntime::open().await;
+    let manager = crate::transcode::TranscodeManager::new(
+        store,
+        base.path().join("work"),
+        plurx_core::transcode::EncoderCaps::default(),
+        plurx_core::transcode::Pipeline::Cpu,
+    )
+    .with_cache_layout(
+        base.path().join("cache"),
+        base.path().join("runtime"),
+        base.path().join("subs"),
+        base.path().join("renditions"),
+        "probe-graft-test".into(),
+        "test-local".into(),
+        None,
+        None,
+        Some(runtime.handle()),
+    );
+    manager.selected_copy_probe_graft_regression(id).await;
+}
+
 
 #[tokio::test]
 async fn manual_copy_queued_metadata_and_unsupported_versions_refuse_before_publication() {
