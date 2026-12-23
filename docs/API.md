@@ -5491,9 +5491,11 @@ only.
 PlaybackInfo evaluates each direct profile independently, including bounded codec
 and container predicates, against the selected audio and coherent native probe.
 Unknown constraints refuse; missing known facts follow the pinned reference's
-required/optional rule. The stored exact probe is rechecked during admission
-and durable progress, so a rescan cannot change the negotiation's constraint
-basis while preserving size and modification time. Transcoded URLs are not
+required/optional rule. The FFprobe facts of the stored probe are rechecked
+during admission and durable progress, so a rescan cannot change the
+negotiation's constraint basis while preserving size and modification time.
+Measurements plurx adds to that document itself (its `plurx_` fields) do not
+end a play: the file has not changed. Transcoded URLs are not
 advertised by this profile slice.
 
 Mapped artwork needs no login while the switch is on (approved 2026-10-03):

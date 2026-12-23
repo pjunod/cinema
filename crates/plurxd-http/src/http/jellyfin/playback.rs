@@ -36,6 +36,23 @@ fn fingerprint(file: &MediaFile) -> Result<String, ApiError> {
         .map(|json| plurx_core::auth::hash_token(&json))
         .map_err(|_| ApiError::ServiceUnavailable("source identity unavailable".into()))
 }
+/// Whether two readings of the stored probe describe the same source. plurx
+/// grafts its own measurements onto that document at any time, without the
+/// file changing, so only what FFprobe reported may invalidate a negotiated
+/// play. No profile predicate reads a graft ([`source_facts`] reads streams
+/// only); a native plan that does is bound by its own request fingerprint. The
+/// store repeats this rule in SQL when it commits progress.
+fn same_probe(negotiated: Option<&str>, current: Option<&str>) -> bool {
+    match (negotiated, current) {
+        (Some(negotiated), Some(current)) => {
+            negotiated == current
+                || plurxd_media::ffprobe_compare::compare_probe_documents(negotiated, current)
+                    .is_ok_and(|comparison| comparison.same)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
 pub(super) async fn live_item(
     client: &ClientUser,
     state: &AppState,
@@ -63,7 +80,7 @@ pub(super) async fn current_file(
     let selection: Value = serde_json::from_str(&play.negotiation.selection_json)
         .map_err(|_| ApiError::Conflict("play selection changed; renegotiate".into()))?;
     if let Some(probe) = selection["source"].get("probe") {
-        if *probe != serde_json::to_value(&snapshot.probe_json)? {
+        if !same_probe(probe.as_str(), snapshot.probe_json.as_deref()) {
             return Err(ApiError::Conflict("play probe changed; renegotiate".into()));
         }
     }
@@ -1035,7 +1052,9 @@ async fn info(
         .playback_planning_snapshot(file_id, &crate::transcode::QUALITY_PLANNING_KEYS)
         .await?
         .ok_or(ApiError::NotFound("play source"))?;
-    if fingerprint(&fresh.file)? != fingerprint(&file)? || fresh.probe_json != snapshot.probe_json {
+    if fingerprint(&fresh.file)? != fingerprint(&file)?
+        || !same_probe(snapshot.probe_json.as_deref(), fresh.probe_json.as_deref())
+    {
         return Err(ApiError::Conflict(
             "source changed during negotiation; retry".into(),
         ));
