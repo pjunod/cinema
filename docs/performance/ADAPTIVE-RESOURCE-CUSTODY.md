@@ -225,6 +225,23 @@ stays fully charged: files outlive the proof, and no row records the control
 group of a native root. A daemon that was not PID 1 proves nothing on the same
 boot.
 
+**Amendment, 2026-12-23 — the output of an encode or a rolling copy whose
+container ended is removed at the next start.** This applies to an uncontained
+software root on the same boot, and only to cleanup: output of the ended run is
+never served or continued. The proof is one of `PreviousInstanceEnd`. The end of
+a PID namespace ends a root only if that root's own record names the namespace
+and the old daemon was its init. A daemon that adopted the output and then ended
+itself is proven in the same way. A restarted container has another mount
+namespace, so its start compares what a remount keeps: the inodes of the
+rendition root, the output directory and every file, the file lengths, and that
+all of them lie on the one filesystem and mount of the rendition root. One
+missing, foreign or different entry leaves the whole output in place and
+charged. The journal records the adoption, the removal and the settlement in the
+rows that a restart in the same namespace already writes.
+These stay held: an output with a write, sync or removal in flight at the crash,
+an encode with an open reader, anything after a reboot, finished output after a
+container restart, a native root, and a rolling copy whose daemon was not PID 1.
+
 **Amendment, 2026-12-20 — an extinct joined rolling copy stops serializing
 admission.** The rule above stands: a root wait and closed pipes alone are not
 descendant extinction. An uncontained rolling-copy root (no PID namespace) is

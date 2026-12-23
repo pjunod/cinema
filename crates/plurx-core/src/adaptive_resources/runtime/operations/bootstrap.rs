@@ -11,6 +11,8 @@ pub(super) mod native;
 pub(in crate::adaptive_resources::runtime) use native::readers::{
     digest_exact_retained_file, RetainedFileDigestError,
 };
+#[cfg(target_os = "linux")]
+pub(in crate::adaptive_resources::runtime) use native::Remount;
 
 #[cfg(unix)]
 pub(in crate::adaptive_resources::runtime) mod prefix_removal;
@@ -469,6 +471,7 @@ impl BootstrapMember {
             parent_observed,
             child_observed,
             adoption_id,
+            remount,
         } = parts;
         let native_root = native::RootCell::from_recovered(
             parent,
@@ -476,6 +479,7 @@ impl BootstrapMember {
             &parent_observed,
             &child_observed,
             adoption_id,
+            remount,
         );
         Self {
             plan,
@@ -511,6 +515,7 @@ impl BootstrapMember {
             parent_observed,
             child_observed,
             adoption_id,
+            remount,
         } = parts;
         Self::from_recovered(
             crate::adaptive_resources::runtime::recovery::RecoveredNativeParts {
@@ -521,6 +526,7 @@ impl BootstrapMember {
                 parent_observed,
                 child_observed,
                 adoption_id,
+                remount,
             },
         )
     }

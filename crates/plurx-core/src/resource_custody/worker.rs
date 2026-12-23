@@ -255,38 +255,36 @@ impl CustodyJournal {
                     record.obligation_id,
                 )?
             {
+                // The reduced charge stands until the output is removed below.
                 extinct_copy_admission_paths.insert(record.obligation_id, path);
-                // A projected ledger entry cannot also become a native
-                // adopted producer whose exact original vector will refund.
-                continue;
             }
             let previous_holder = snapshot
                 .recovered_r_holders
                 .iter()
                 .filter(|holder| holder.obligation_id == record.obligation_id)
                 .max_by_key(|holder| holder.adoption_sequence);
-            let Ok(daemon_exit) =
-                recovery::prove_previous_daemon_exit(&options, &snapshot, record.owner_id)
-            else {
+            let instance_end = |owner| {
+                recovery::prove_previous_instance_end(
+                    &options,
+                    &storage.connection,
+                    &snapshot,
+                    owner,
+                )
+            };
+            let Ok(daemon_end) = instance_end(record.owner_id) else {
                 continue;
             };
-            let previous_holder_exit = if let Some(holder) = previous_holder {
-                let Ok(exit) = recovery::prove_previous_daemon_exit(
-                    &options,
-                    &snapshot,
-                    holder.current_owner_id,
-                ) else {
-                    continue;
-                };
-                Some(exit)
-            } else {
-                None
+            let Ok(previous_holder_end) = previous_holder
+                .map(|holder| instance_end(holder.current_owner_id))
+                .transpose()
+            else {
+                continue;
             };
             let Ok(root_exit) = recovery::prove_previous_fixed_root_exit(
                 &options,
                 &snapshot,
-                &daemon_exit,
-                previous_holder_exit,
+                daemon_end,
+                previous_holder_end,
                 record.obligation_id,
             ) else {
                 continue;

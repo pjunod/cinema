@@ -127,8 +127,12 @@ impl NodeResourceRuntime {
                             adapter: planned.adapter.clone(),
                             adapter_version: planned.adapter_version,
                             domain: planned.domain.clone(),
-                            object_identity: format!("{}:{}", authority.root_pid(), authority.root_creation_marker()),
-                            evidence: "same-boot exact fixed software root and previous daemon positively extinct under installation lock".into(),
+                            object_identity: format!(
+                                "{}:{}",
+                                authority.root_pid(),
+                                authority.root_creation_marker()
+                            ),
+                            evidence: authority.root_exit_evidence().into(),
                         },
                     }
                 }
@@ -289,7 +293,7 @@ impl NodeResourceRuntime {
                 .ok_or(OperationError::State)?;
             if entry.binding != binding
                 || entry.durable != Some(id)
-                || entry.resources != claim.resources()
+                || entry.resources != self.restored_r_charge(claim)
                 || !matches!(
                     entry.state,
                     ReservationState::UnknownHeld | ReservationState::Reaping
@@ -300,7 +304,7 @@ impl NodeResourceRuntime {
             entry.resources
         };
         // This cleanup-only budget has no live response slots. Its ceiling is
-        // the original full R memory charge and grants no serving capability.
+        // the restored R memory charge and grants no serving capability.
         let budget = ResponseBudget::new(
             usize::try_from(resources.peak_memory_bytes).map_err(|_| OperationError::State)?,
         )?;

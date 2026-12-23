@@ -71,6 +71,7 @@ fn held_root(path: &Path) -> (RootCell, DirectoryObservedV1, i32) {
         }),
         failed_join: false,
         imported_retained: false,
+        remount: Remount::default(),
     };
     (root, directory, original_fd)
 }

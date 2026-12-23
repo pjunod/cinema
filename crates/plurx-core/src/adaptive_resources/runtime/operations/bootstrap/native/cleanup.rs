@@ -40,6 +40,26 @@ enum CleanupAction {
     },
 }
 
+impl CleanupAction {
+    /// The same action on the same objects, as this mount namespace sees them.
+    fn mounted(mut self, remount: Remount) -> Self {
+        match &mut self {
+            Self::RemoveFile { native, .. }
+            | Self::RemoveChild {
+                child_native: native,
+                ..
+            } => *native = remount.live(native),
+            Self::RemoveAll { files } => {
+                for file in files {
+                    file.native = remount.live(&file.native);
+                }
+            }
+            Self::SyncChild | Self::SyncParent | Self::CloseHandles { .. } => {}
+        }
+        self
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::adaptive_resources::runtime::operations::bootstrap) enum CleanupFact {
     Asset {
@@ -331,7 +351,7 @@ impl CleanupCell {
             return Err(invalid());
         }
         let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
-        let action = self.action.clone();
+        let action = self.action.clone().mounted(root.remount);
         #[cfg(all(
             test,
             feature = "fixtures",

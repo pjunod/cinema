@@ -13,6 +13,50 @@ pub(super) mod sync;
 #[cfg(test)]
 mod tests;
 
+/// How native identities that another mount namespace recorded read in this
+/// one. The mount id always differs there and the device may; the inode is the
+/// object's own. The journal keeps what it recorded, so translate only here,
+/// where a recorded identity meets a live one. The default changes nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::adaptive_resources::runtime) struct Remount(Option<[DeviceAndMount; 2]>);
+
+/// `st_dev` and mount id.
+type DeviceAndMount = (u64, u64);
+
+impl Remount {
+    /// `recorded` is what the old namespace saw at the configured root, `live`
+    /// is what this one sees there. The caller has matched the root's inode.
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::adaptive_resources::runtime) fn new(
+        recorded: &v2::NativeObject,
+        live: DeviceAndMount,
+    ) -> Option<Self> {
+        match (&recorded.device, &recorded.mount_id) {
+            (v2::NativeValue::Known { value: device }, v2::NativeValue::Known { value: mount }) => {
+                Some(Self(Some([(*device, *mount), live])))
+            }
+            _ => None,
+        }
+    }
+
+    /// The identity to expect here. An object that was recorded on any other
+    /// filesystem or mount stays as it is, and so matches nothing here.
+    pub(in crate::adaptive_resources::runtime) fn live(
+        &self,
+        native: &v2::NativeObject,
+    ) -> v2::NativeObject {
+        let mut native = native.clone();
+        if let Some([recorded, live]) = self.0 {
+            let known = |value| v2::NativeValue::Known { value };
+            if (&native.device, &native.mount_id) == (&known(recorded.0), &known(recorded.1)) {
+                native.device = known(live.0);
+                native.mount_id = known(live.1);
+            }
+        }
+        native
+    }
+}
+
 pub(super) struct RootCell {
     io_id: v2::Id,
     observe_id: v2::Id,
@@ -21,6 +65,7 @@ pub(super) struct RootCell {
     result: Option<RootResult>,
     failed_join: bool,
     imported_retained: bool,
+    remount: Remount,
 }
 struct RootResult {
     #[cfg(target_os = "linux")]
@@ -105,6 +150,7 @@ impl RootCell {
         parent_observed: &v2::scratch::DirectoryObservedV1,
         child_observed: &v2::scratch::DirectoryObservedV1,
         adoption_id: v2::Id,
+        remount: Remount,
     ) -> Self {
         // RecoveredNativeParts can be consumed only after its source owner
         // validates both native objects and exact one-copy inventory. There
@@ -133,6 +179,7 @@ impl RootCell {
             }),
             failed_join: false,
             imported_retained: true,
+            remount,
         }
     }
 
@@ -188,18 +235,19 @@ impl RootCell {
                 let Some(file) = result.files.get(copy) else {
                     return false;
                 };
+                let native = self.remount.live(&directory.native_object);
                 file.metadata().is_ok_and(|metadata| {
                     metadata.is_dir()
-                        && directory.native_object.file_type == v2::FileType::Directory
-                        && directory.native_object.device
+                        && native.file_type == v2::FileType::Directory
+                        && native.device
                             == (v2::NativeValue::Known {
                                 value: metadata.dev(),
                             })
-                        && directory.native_object.inode
+                        && native.inode
                             == (v2::NativeValue::Known {
                                 value: metadata.ino(),
                             })
-                        && directory.native_object.mount_id == steps::mount_id(file)
+                        && native.mount_id == steps::mount_id(file)
                 })
             })
         })
@@ -242,16 +290,17 @@ impl RootCell {
         }
         let actual = file.as_ref().ok_or(OperationError::State)?;
         let metadata = actual.metadata()?;
+        let native = self.remount.live(&directory.native_object);
         if !metadata.is_dir()
-            || directory.native_object.device
+            || native.device
                 != (v2::NativeValue::Known {
                     value: metadata.dev(),
                 })
-            || directory.native_object.inode
+            || native.inode
                 != (v2::NativeValue::Known {
                     value: metadata.ino(),
                 })
-            || directory.native_object.mount_id != steps::mount_id(actual)
+            || native.mount_id != steps::mount_id(actual)
         {
             return Err(OperationError::State);
         }
@@ -270,6 +319,7 @@ impl RootCell {
         if self.pending.is_some() || self.failed_join || observed.is_empty() {
             return Err(OperationError::State);
         }
+        let remount = self.remount;
         let held = self.result.as_mut().ok_or(OperationError::State)?;
         let last_known = held.audit.outcome == v2::scratch::NativeOutcomeV1::Completed
             && held.audit.acquired.as_ref() == baseline.iter().rev().flatten().copied().next();
@@ -309,18 +359,19 @@ impl RootCell {
             }
             let file = held.files.get(&copy).ok_or(OperationError::State)?;
             let metadata = file.metadata()?;
+            let native = remount.live(&directory.native_object);
             if !metadata.is_dir()
-                || directory.native_object.file_type != v2::FileType::Directory
-                || directory.native_object.device
+                || native.file_type != v2::FileType::Directory
+                || native.device
                     != (v2::NativeValue::Known {
                         value: metadata.dev(),
                     })
-                || directory.native_object.inode
+                || native.inode
                     != (v2::NativeValue::Known {
                         value: metadata.ino(),
                     })
                 || !matches!(
-                    (&directory.native_object.mount_id, steps::mount_id(file)),
+                    (&native.mount_id, steps::mount_id(file)),
                     (v2::NativeValue::Known { value }, v2::NativeValue::Known { value: actual })
                         if *value == actual
                 )
@@ -362,6 +413,7 @@ impl RootCell {
         if self.pending.is_some() || self.failed_join || observed.len() != files.len() {
             return Err(OperationError::State);
         }
+        let remount = self.remount;
         let held = self.result.as_mut().ok_or(OperationError::State)?;
         for directory in observed {
             if directory.held_copy_ids.len() != 1 {
@@ -373,16 +425,17 @@ impl RootCell {
                 return Err(OperationError::State);
             }
             let metadata = file.metadata()?;
+            let native = remount.live(&directory.native_object);
             if !metadata.is_dir()
-                || directory.native_object.device
+                || native.device
                     != (v2::NativeValue::Known {
                         value: metadata.dev(),
                     })
-                || directory.native_object.inode
+                || native.inode
                     != (v2::NativeValue::Known {
                         value: metadata.ino(),
                     })
-                || directory.native_object.mount_id != steps::mount_id(file)
+                || native.mount_id != steps::mount_id(file)
             {
                 return Err(OperationError::State);
             }
@@ -462,6 +515,7 @@ impl RootCell {
             result: None,
             failed_join: false,
             imported_retained: false,
+            remount: Remount::default(),
         };
         // The caller must register this original handle in OwnedRole before it
         // releases `enter`. If registration fails, no native call is entered.
