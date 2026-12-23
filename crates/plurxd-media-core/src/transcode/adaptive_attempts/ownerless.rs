@@ -411,6 +411,11 @@ impl crate::transcode::TranscodeManager {
             if adopted && refused && read == status {
                 // No other operation won. The ended route does not meet the
                 // Close's other conditions yet, for example its job lease.
+                tracing::warn!(
+                    attempt_id = %key.attempt_id,
+                    route = %key.route_incarnation_id,
+                    "an adopted attempt stays held although its route has ended"
+                );
                 return Ok(false);
             }
             status = read;
