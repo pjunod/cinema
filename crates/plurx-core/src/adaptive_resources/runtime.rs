@@ -444,7 +444,8 @@ impl NodeResourceRuntime {
     }
 
     /// Complete only the supported exact recovery operations before ordinary
-    /// cleanup/serving. Unknown old domains remain fully held and refuse startup.
+    /// cleanup/serving. Unknown old domains remain fully held and charged;
+    /// [`Self::finish_daemon_startup`] decides whether an error stops startup.
     pub async fn reconcile_startup_recovery(&self) -> Result<(), RuntimeOpenError> {
         #[cfg(target_os = "linux")]
         {

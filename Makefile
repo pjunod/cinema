@@ -1396,11 +1396,13 @@ cluster-transport-recovery-check: cluster-transport-recovery-contracts # Run ful
 	  fi
 
 .PHONY: cluster-daemon-check
-cluster-daemon-check: # Run real-daemon activation and activity contracts
+cluster-daemon-check: # Run real-daemon activation, activity and two-node adaptive contracts
 	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
 	  --test cluster_activation -- --nocapture
 	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
 	  --test cluster_activity -- --nocapture --test-threads=1
+	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
+	  --test adaptive_two_node -- --nocapture --test-threads=1
 
 .PHONY: live-tv-hardware-check
 live-tv-hardware-check: # Accept Live TV against a real HDHomeRun (set DEVICE=<tuner ipv4>, optional TUNERS=n)

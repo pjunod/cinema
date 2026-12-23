@@ -51,7 +51,9 @@ takeover can give the route another owner. The Close no longer requires the
 ended route's publication to be blocked, because completing the End's terminal
 projection clears that. The row still waits while a viewer keeps an ordinary
 finite route alive on the restarted node, and while any custody of that earlier
-run stays charged. The Linux tests have not run yet.
+run stays charged. The Linux tests of the Close for attempts that were never
+adopted passed on an x86-64 CI compile host. Those for adopted attempts have not
+passed there yet.
 
 ## 2026-11-29 onward — landing and remaining qualification
 
