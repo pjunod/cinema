@@ -14692,6 +14692,72 @@ async fn replicated_subtitle_indexes_install_and_reopen() {
     }
 }
 
+/// A voter adds the queue maintenance indexes (standalone v168) to a catalog
+/// that predates them or holds one with other text, and reopening leaves
+/// all of them, none with the other text.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_maintenance_indexes_install_and_reopen() {
+    const NAMES: &str = "('background_job_waiters_retry_due','background_job_waiters_receipt_due','background_job_waiters_settled_at','background_job_waiters_delivery','background_jobs_retry_due','background_jobs_settled_at')";
+    const REPLACED: &str = "CREATE INDEX background_jobs_settled_at ON background_jobs(id)";
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("maintenance index client");
+    let telemetry = cluster._root.path().join("maintenance-indexes.db");
+    let indexes = || async {
+        let rows: Vec<I64Value> = client
+            .query_consistent_map(
+                format!("SELECT COUNT(*) AS value FROM sqlite_master WHERE type='index' AND name IN {NAMES} AND sql<>$1"),
+                hiqlite::params!(REPLACED),
+            )
+            .await
+            .expect("read the maintenance indexes");
+        rows[0].value
+    };
+    drop(
+        HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+            .await
+            .expect("bootstrap with the maintenance indexes"),
+    );
+    assert_eq!(indexes().await, 6, "bootstrap installs every index");
+
+    for (older, remaining) in [
+        (&["DROP INDEX background_job_waiters_retry_due"][..], 5),
+        (&["DROP INDEX background_jobs_settled_at", REPLACED][..], 5),
+    ] {
+        client
+            .txn(older.iter().map(|sql| (*sql, hiqlite::params!())))
+            .await
+            .expect("restore an older catalog")
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("commit the older catalog");
+        drop(
+            HiqliteAuthStore::open(client.clone(), &telemetry)
+                .await
+                .expect("strict open reads a catalog without the indexes"),
+        );
+        assert_eq!(indexes().await, remaining);
+        for _ in 0..2 {
+            drop(
+                HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+                    .await
+                    .expect("voter installs the maintenance indexes"),
+            );
+            assert_eq!(indexes().await, 6);
+        }
+    }
+}
+
 /// A voter adds the waiter consumer index (standalone v165) to a catalog that
 /// predates it, replaces a same-named index with other text, and reopening
 /// leaves exactly the committed statement.

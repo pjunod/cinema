@@ -2565,6 +2565,7 @@ impl HiqliteAuthStore {
         store.install_subtitle_translation_indexes(None).await?;
         store.install_waiter_consumer_index(None).await?;
         store.install_dv_active_area_schema(None).await?;
+        store.install_maintenance_indexes(None).await?;
         // Binge first: the version-2 watch-signal triggers read its tables.
         store.install_binge_schema(None).await?;
         store.install_watch_signal_schema(None).await?;
@@ -2822,6 +2823,7 @@ impl HiqliteAuthStore {
                     self.install_subtitle_translation_indexes(admission).await?;
                     self.install_waiter_consumer_index(admission).await?;
                     self.install_dv_active_area_schema(admission).await?;
+                    self.install_maintenance_indexes(admission).await?;
                     // Binge first: the version-2 watch-signal triggers
                     // read its tables.
                     self.install_binge_schema(admission).await?;
@@ -6174,6 +6176,52 @@ impl HiqliteAuthStore {
         ))
     }
 
+    async fn has_maintenance_indexes(&self) -> Result<bool, StoreError> {
+        let expected = super::background_job_maintenance_indexes::indexes();
+        let statements =
+            serde_json::to_string(&expected.iter().map(|(_, sql)| *sql).collect::<Vec<_>>())
+                .map_err(|error| StoreError::Task(error.to_string()))?;
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the indexes must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "has_maintenance_indexes",
+                "SELECT count(*) AS count FROM sqlite_master WHERE type='index' AND sql IN (SELECT value FROM json_each($1))",
+                params!(statements),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == expected.len() as i64))
+    }
+
+    /// The queue maintenance indexes standalone SQLite adds as v168. Indexes
+    /// change no rows and no query names one, so a catalog without them
+    /// gives the same results, only more slowly.
+    async fn install_maintenance_indexes(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_maintenance_indexes().await? {
+            return Ok(());
+        }
+        // An index of the same name with other text is replaced in the same
+        // transaction.
+        let statements = super::background_job_maintenance_indexes::indexes()
+            .into_iter()
+            .flat_map(|(name, sql)| [format!("DROP INDEX IF EXISTS {name}"), sql.to_owned()])
+            .map(|sql| validate_sql(&sql).map(|()| (sql, params!())))
+            .collect::<Result<Vec<_>, _>>()?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction(statements).await;
+        if self.has_maintenance_indexes().await? {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "maintenance index install did not settle".into(),
+        ))
+    }
+
     async fn has_waiter_consumer_index(&self) -> Result<bool, StoreError> {
         let rows = self
             .client()
@@ -8252,15 +8300,37 @@ impl HiqliteAuthStore {
     /// this validation-only helper so every scenario still starts empty.
     #[doc(hidden)]
     pub async fn validation_reset_contract_state(&self) -> Result<(), StoreError> {
-        self.telemetry.clear().await?;
+        #[cfg(feature = "hiqlite-contract-tests")]
+        async fn observe_reset_stage<T>(
+            stage: &str,
+            operation: impl Future<Output = Result<T, StoreError>>,
+        ) -> Result<T, StoreError> {
+            let started = Instant::now();
+            let result = operation.await;
+            if result.is_err() {
+                // Libtest includes this diagnostic with the original test failure.
+                eprintln!(
+                    "replicated fixture reset failed: stage={stage} elapsed_ms={}",
+                    started.elapsed().as_millis(),
+                );
+            }
+            result
+        }
+
+        let clear_telemetry = self.telemetry.clear();
+        #[cfg(feature = "hiqlite-contract-tests")]
+        let clear_telemetry = observe_reset_stage("clear_local_telemetry", clear_telemetry);
+        clear_telemetry.await?;
         let mut statements = Vec::new();
         #[cfg(feature = "hiqlite-contract-tests")]
         {
             use super::adaptive_resource_attempts::{schema, transactions::Backend, validation};
             let absent = schema::absent_guard();
-            let state = self
-                .attempt_read(format!("SELECT json_quote({absent}) AS payload"))
-                .await?;
+            let state = observe_reset_stage(
+                "adaptive_schema_absence_check",
+                self.attempt_read(format!("SELECT json_quote({absent}) AS payload")),
+            )
+            .await?;
             let reset = match state.as_slice() {
                 // The membership harness can bootstrap without this optional schema.
                 // Recheck absence in the same transaction as the ordinary reset.
@@ -8268,7 +8338,7 @@ impl HiqliteAuthStore {
                     "INSERT INTO sharing_source_dispatch_guard SELECT 1,0 WHERE NOT({absent})"
                 )],
                 [value] if value == "0" => validation::reset_statements_for(
-                    self.attempt_layout().await?,
+                    observe_reset_stage("adaptive_layout_lookup", self.attempt_layout()).await?,
                     self.attempt_outage_fence(),
                 ),
                 _ => {
@@ -8496,8 +8566,12 @@ impl HiqliteAuthStore {
         for (sql, _) in &statements {
             validate_sql(sql)?;
         }
-        self.client()
-            .txn("validation_reset_contract_state", statements)
+        let transaction = self
+            .client()
+            .txn("validation_reset_contract_state", statements);
+        #[cfg(feature = "hiqlite-contract-tests")]
+        let transaction = observe_reset_stage("atomic_reset_transaction", transaction);
+        transaction
             .await?
             .into_iter()
             .collect::<Result<Vec<_>, _>>()

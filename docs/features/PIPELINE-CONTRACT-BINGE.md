@@ -104,7 +104,7 @@ nothing. `unwatched` comes only from a manual unmark.
     later. Curator answers a holder with no `holder_ref`, or a season or
     episode below 1, with a 400, since specials never enter a plan (ADR 0033
     §3), so cinema queues none for a special or an unnumbered episode
-    (watch-signal object set version 3, SQLite v173).
+    (watch-signal object set version 3, SQLite v174).
   - It is sent at `started`, then at most every 24 h while their progress
     moves, and with `finished: true` at the end (the 24 h refresh, and a
     catch-up for a `started` sent before their `holder_ref` existed, are
@@ -156,7 +156,7 @@ event sent for them until then. Holds last 21 days and the snapshot backs
 everything, so a stale list costs at worst a late `holder`, never a deletion.
 
 **Built (phase 2, store).** `crates/plurx-core/src/store/binge.rs`, the same
-SQL on SQLite (v169) and Hiqlite, versioned as one object set
+SQL on SQLite (v170) and Hiqlite, versioned as one object set
 (`binge_schema`) like the watch signals:
 
 - `binge_plan_show` mirrors `plan_shows`, replaced whole in one transaction
@@ -198,7 +198,7 @@ SQL on SQLite (v169) and Hiqlite, versioned as one object set
   Routes and the poller come in the next phase-2 steps.
 
 **Built (phase 2, triggers).** The watch-signal object set is at version 2
-(SQLite v170) and the binge set at version 2 (SQLite v171); Hiqlite installs
+(SQLite v171) and the binge set at version 2 (SQLite v172); Hiqlite installs
 the binge set first, then replaces an older watch-signal set. The `WHEN`
 clauses are unchanged, so a mid-watch beat still runs no trigger body.
 
@@ -211,14 +211,14 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
 - Anyone else on a plan's show gets a `holder` at `started` (`finished:
   false`) and `watched` (`finished: true`), whatever the setting, if a
   `holder_ref` exists and the episode is a regular one (season and episode
-  both 1 or later; object set version 3, SQLite v173, which replaces only
+  both 1 or later; object set version 3, SQLite v174, which replaces only
   the insert and update triggers; version 2 also queued specials, which
   Curator refused). Its body has no `user`, `user_id` or `seq`.
   `binge_holder_sent` records each one queued. A holder who starts and then
   unmarks the episode sends nothing more: the hold stays until Curator's
   21-day lapse.
 - A holder row's `user_ref` is `NULL`; the person is in `anon_user` (SQLite
-  v170), which only version 2 reads. The claim orders rows by
+  v171), which only version 2 reads. The claim orders rows by
   `COALESCE(user_ref, anon_user)` and show, so `finished: true` never
   overtakes `false` or the person's earlier rows, and the user-delete
   cleanup deletes by either column. After a rollback, an older drain adds a
@@ -229,7 +229,7 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
   the live wire id first: an `active` member, or a `requested` one whose
   `binge_join` settled successfully or is pending and claimed or tried.
   Successful settlement writes a membership marker (`binge_join_queued`,
-  SQLite v171) that survives outbox expiry and disappears with membership.
+  SQLite v172) that survives outbox expiry and disappears with membership.
   Expired failures and earlier users' settled rows never prove delivery. A
   join never claimed is dropped with the user and sends no leave; nor does a
   join that failed terminally (a 4xx), a request that queued no join, an
@@ -293,7 +293,7 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
   test's `"binge"` feature uses the same check (see "Capability").
 
 **Built (phase 2, routes).** `crates/plurxd-http/src/http/binge.rs`
-(docs/API.md, "binge"), on binge object set version 3 (SQLite v172):
+(docs/API.md, "binge"), on binge object set version 3 (SQLite v173):
 
 - **Start** writes a start intent, the invitations (deduplicated, never the
   starter, at most 20) and `binge_start` counting exactly the ones made, in
@@ -354,7 +354,7 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
 
 **Built (phase 2, sync).** `crates/plurx-core/src/store/binge.rs` and
 `crates/plurxd-app/src/{binge,watched}.rs`, with no schema change (binge
-object set version 3, SQLite v172):
+object set version 3, SQLite v173):
 
 - **Snapshots.** After each poll, while the last poll that read Curator
   found plans (a poll that failed leaves that as it was), the lease owner
