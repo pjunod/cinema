@@ -1614,6 +1614,7 @@ paths = [
   "crates/plurx-core/examples/dv_target_fixtures.rs",
   "crates/plurxd-media-core/src/dv_report_lifetime.rs",
   "crates/plurx-pgs/**",
+  "crates/plurx-object-render/**",
   "fuzz/**",
   "scripts/fuzz-campaign",
   "scripts/fuzz-seeds",
