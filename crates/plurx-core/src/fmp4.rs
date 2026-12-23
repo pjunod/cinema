@@ -705,6 +705,12 @@ pub struct Track {
     /// the Dolby configuration and RPUs while leaving the file-level `dby1`
     /// compatible brand behind.
     pub dolby_vision_config: bool,
+    /// Each sample holds an RPU that came from a separate metadata track
+    /// (`metadata_track`), so FFmpeg's own packet for it is that much shorter.
+    pub joined_rpus: bool,
+    /// The `hvcC` record is there and empty.
+    /// Refused everywhere but in a metadata track (`metadata_track`).
+    pub empty_hvcc: bool,
     /// Bytes of the length prefix on each NAL unit inside a sample, from
     /// `hvcC`/`avcC`. Zero when the track has no such record.
     pub nal_length_size: u8,
@@ -1250,12 +1256,15 @@ pub struct FragmentReader {
     tracks: Vec<Track>,
     saw_trailer: bool,
     reject_reinitialization: bool,
+    /// A Dolby Vision metadata track this reader folds into the picture.
+    metadata: Option<metadata_track::MetadataTrack>,
 }
 
 mod bounded_reader;
 mod child_iter;
 mod init_view;
 mod memory;
+mod metadata_track;
 pub use bounded_reader::{BoundedFragmentReader, FragmentReaderBounds};
 use child_iter::iter_children;
 pub use init_view::BorrowedInit;
@@ -1332,6 +1341,25 @@ impl FragmentReader {
     /// one segment's worth is a bug, not a busy moment.
     pub fn buffered(&self) -> usize {
         self.buf.len() - self.pos
+            + self
+                .metadata
+                .as_ref()
+                .map_or(0, metadata_track::MetadataTrack::held)
+    }
+
+    /// A fragment framed outside this reader, with the RPUs of its own
+    /// metadata track moved into the picture as [`Self::next_unit`] does;
+    /// `None` while its pictures wait for theirs.
+    pub fn join_metadata(&mut self, fragment: Fragment) -> Result<Option<Fragment>, Fmp4Error> {
+        match &mut self.metadata {
+            Some(metadata) => metadata.accept(fragment),
+            None => Ok(Some(fragment)),
+        }
+    }
+
+    /// Whether this reader's stream has a metadata track to join.
+    pub fn joins_metadata(&self) -> bool {
+        self.metadata.is_some()
     }
 
     /// The next complete unit, or `Ok(None)` when more bytes are needed.
@@ -1405,9 +1433,13 @@ impl FragmentReader {
                         self.pos = end;
                         self.init_done = true;
                         self.init_start = None;
+                        // The full table: a metadata track's own samples
+                        // still have to resolve before they are folded in.
                         self.tracks = tracks.clone();
                         self.compact();
-                        return Ok(Some(Unit::Init(Init { bytes, tracks })));
+                        let (init, metadata) = metadata_track::detach(Init { bytes, tracks })?;
+                        self.metadata = metadata;
+                        return Ok(Some(Unit::Init(init)));
                     }
                     // `free`/`skip` padding before the real boxes is legal and
                     // must not become part of `init.mp4`.
@@ -1462,10 +1494,16 @@ impl FragmentReader {
                     };
                     self.pos = end;
                     self.compact();
+                    let Some(fragment) = self.join_metadata(fragment)? else {
+                        continue;
+                    };
                     return Ok(Some(Unit::Fragment(fragment)));
                 }
                 b"mfra" => {
                     self.pos += hdr.size;
+                    if let Some(metadata) = &self.metadata {
+                        metadata.finish()?;
+                    }
                     self.saw_trailer = true;
                     self.compact();
                     return Ok(Some(Unit::Trailer));
@@ -1702,6 +1740,8 @@ fn parse_trak(payload: &[u8]) -> Result<Track, Fmp4Error> {
         has_edit_list: false,
         codec: None,
         dolby_vision_config: false,
+        joined_rpus: false,
+        empty_hvcc: false,
         nal_length_size: 0,
         default_sample_duration: 0,
         default_sample_size: 0,
@@ -1813,6 +1853,14 @@ fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<(), Fmp4Error> {
                     (b"hvcC", VideoCodec::Hevc) => {
                         // Byte 21 of the HEVCDecoderConfigurationRecord packs
                         // lengthSizeMinusOne into its low two bits.
+                        //
+                        // An empty record is how FFmpeg writes a filtered
+                        // stream whose source record has no parameter sets.
+                        // Only a metadata track may be so (`metadata_track`).
+                        if rec.is_empty() {
+                            track.empty_hvcc = true;
+                            continue;
+                        }
                         if rec.len() < 22 {
                             return malformed("hvcC too short");
                         }
@@ -6088,6 +6136,19 @@ pub fn hevc_sample_cbs_annex_b_len(sample: &[u8], length_size: u8) -> Result<usi
             .saturating_add(nal.len());
     })?;
     Ok(len)
+}
+
+/// The length of the one RPU a sample carries, or `None` for any other count.
+pub(crate) fn sole_rpu_len(sample: &[u8], length_size: u8) -> Option<u64> {
+    let (mut found, mut count) = (0, 0usize);
+    visit_length_prefixed_hevc_nals(sample, length_size, |framed, kind| {
+        if kind == Some(62) {
+            found = framed.len() - usize::from(length_size);
+            count += 1;
+        }
+    })
+    .ok()?;
+    (count == 1).then_some(found as u64)
 }
 
 /// Visit each NAL unit of a length-prefixed HEVC sample as FFmpeg's CBS
