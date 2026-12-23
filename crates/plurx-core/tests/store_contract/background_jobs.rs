@@ -1432,6 +1432,72 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                 .unwrap_or_else(|| panic!("{backend}: {id} can be retried"));
             assert_eq!(successor.state, "queued", "{backend}: {id}");
         }
+
+        // Each retry fails again. The work is still counted once, and the
+        // history sweep takes the forced row its own retry replaced; an
+        // ordinary failure stays as discovery's marker.
+        for _ in 0..4 {
+            now += 200_000;
+            let mut claimed = None;
+            for node in ["node-a", "node-absent"] {
+                claimed = store
+                    .claim_analysis_request(node, now, now + 500)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: claim a retry: {error}"));
+                if claimed.is_some() {
+                    break;
+                }
+            }
+            let claimed = claimed.unwrap_or_else(|| panic!("{backend}: a retry is claimable"));
+            assert!(
+                store
+                    .fail_analysis_request(
+                        &claimed.request_id,
+                        &claimed.owner_node_id,
+                        claimed.fence,
+                        REAL,
+                        now + 1,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: fail a retry: {error}")),
+                "{backend}: {}",
+                claimed.request_id
+            );
+        }
+        for (id, kept) in [
+            ("genuine", true),
+            ("absent", true),
+            ("markers", true),
+            ("forced", false),
+        ] {
+            assert_eq!(
+                store
+                    .analysis_request(id)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: read {id}: {error}"))
+                    .is_some(),
+                kept,
+                "{backend}: {id}"
+            );
+        }
+        let mut remaining = store
+            .analysis_request_failures(REAL, None, None, 100, Some(&live))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: page the retries: {error}"))
+            .into_iter()
+            .map(|failure| failure.request_id)
+            .collect::<Vec<_>>();
+        remaining.sort();
+        assert_eq!(
+            remaining,
+            [
+                "absent-again",
+                "forced-again",
+                "genuine-again",
+                "markers-again"
+            ],
+            "{backend}"
+        );
     })
     .await;
 }
