@@ -6016,6 +6016,10 @@ impl JobManager {
         }
         {
             let state = Arc::clone(self);
+            tokio::spawn(async move { state.backfill_audio_sample_entries().await });
+        }
+        {
+            let state = Arc::clone(self);
             tokio::spawn(async move { state.backfill_luminance_facts().await });
         }
         {
@@ -6791,6 +6795,89 @@ impl JobManager {
             fenced = page.fenced,
             cursor = page.cursor,
             "field-order backfill: considered stored probe rows"
+        );
+    }
+
+    /// Give each probed row's audio streams the ISO-BMFF sample-entry label
+    /// its stored probe document carries.
+    ///
+    /// The scanner writes the label for new and changed files. The playback
+    /// decision reads it to keep a file whose audio entry misnames its
+    /// essence off direct play, and an unchanged file is never rescanned, so
+    /// without this walk such a title would keep its broken direct play. It
+    /// never opens media or launches ffprobe; the page and its fenced write
+    /// are `plurx_core::store::audio_sample_entry_backfill_page`.
+    async fn backfill_audio_sample_entries(self: Arc<Self>) {
+        const BACKFILL_PER_TICK: i64 = 256;
+
+        match self
+            .store
+            .get_setting(keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE)
+            .await
+        {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "reading the audio sample-entry backfill stamp");
+                return;
+            }
+        }
+        let lease = match self
+            .acquire_job("catalogue:audio-sample-entry".to_owned())
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "audio sample-entry backfill lease failed");
+                return;
+            }
+        };
+        let _lease = lease;
+        let cursor_key = self.local_job_key(keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_CURSOR);
+        let cursor = self
+            .store
+            .get_setting(&cursor_key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        let page = match plurx_core::store::audio_sample_entry_backfill_page(
+            self.store.as_ref(),
+            cursor,
+            BACKFILL_PER_TICK,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(%error, "audio sample-entry backfill page failed");
+                return;
+            }
+        };
+        if page.complete {
+            tracing::info!("audio sample-entry backfill: complete");
+            return;
+        }
+        if let Some((file_id, error)) = &page.write_error {
+            tracing::warn!(file_id, %error, "writing backfilled audio sample entries");
+        }
+        if page.cursor > cursor {
+            if let Err(error) = self
+                .store
+                .put_setting(&cursor_key, &page.cursor.to_string())
+                .await
+            {
+                tracing::warn!(%error, "advancing the audio sample-entry backfill cursor");
+            }
+        }
+        tracing::info!(
+            updated = page.updated,
+            unchanged = page.unchanged,
+            fenced = page.fenced,
+            cursor = page.cursor,
+            "audio sample-entry backfill: considered stored probe rows"
         );
     }
 

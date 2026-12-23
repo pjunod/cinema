@@ -17,10 +17,10 @@ use super::{
     ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, DvPacketSampleCandidate,
     IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
     IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ProgressRails,
-    ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, WatchStore,
-    WatchSummary, IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX,
-    IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN,
-    IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
+    ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome,
+    StoredAudioStreams, WatchStore, WatchSummary, IDENTITY_REPAIR_EPISODES_MAX,
+    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
+    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
 };
 use crate::domain::DolbyVisionFacts;
 use crate::domain::{
@@ -3827,6 +3827,69 @@ impl MediaStore for HiqliteAuthStore {
                 probe_json: row.probe_json,
             })
             .collect())
+    }
+
+    async fn files_with_stored_audio_streams(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredAudioStreams>, StoreError> {
+        #[derive(Debug)]
+        struct StoredRow(StoredAudioStreams);
+        impl From<&mut Row<'_>> for StoredRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self(StoredAudioStreams {
+                    id: row.get("id"),
+                    path: row.get("path"),
+                    size: row.get("size"),
+                    mtime: row.get("mtime"),
+                    probe_json: row.get("probe_json"),
+                    audio_streams: row.get("audio_streams"),
+                })
+            }
+        }
+        Ok(self
+            .client()
+            .query_consistent_map::<StoredRow, _>(
+                "files_with_stored_audio_streams",
+                "SELECT id, path, size, mtime, probe_json, audio_streams FROM files \
+                  WHERE probe_json IS NOT NULL \
+                    AND audio_streams IS NOT NULL AND audio_streams != '[]' AND id > $1 \
+                  ORDER BY id LIMIT $2",
+                params!(after_id, limit.max(0)),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|row| row.0)
+            .collect())
+    }
+
+    async fn set_file_audio_streams(
+        &self,
+        candidate: &StoredAudioStreams,
+        audio_streams: &str,
+    ) -> Result<bool, StoreError> {
+        let changed = self
+            .client()
+            .execute(
+                "set_file_audio_streams",
+                "UPDATE files SET audio_streams = $1 \
+                  WHERE id = $2 AND path = $3 AND size = $4 AND mtime = $5 \
+                    AND probe_json = $6 AND audio_streams = $7",
+                params!(
+                    audio_streams,
+                    candidate.id,
+                    candidate.path.as_str(),
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.probe_json.as_str(),
+                    candidate.audio_streams.as_str()
+                ),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
     }
 
     async fn files_missing_luminance(

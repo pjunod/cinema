@@ -610,6 +610,8 @@ const MEDIA_METHODS: &[&str] = &[
     "set_file_video_codec_tag",
     "files_missing_field_order",
     "set_file_field_order",
+    "files_with_stored_audio_streams",
+    "set_file_audio_streams",
     "files_missing_luminance",
     "set_file_luminance",
     "files_without_luminance_facts",
@@ -23948,7 +23950,14 @@ fn contract_inventory_matches_every_store_method() {
     // in MEDIA_METHODS, covered on both backends by
     // fresh_index_files_follow_publication_and_settle_fenced. No new trait or
     // supertrait of `Store`.
-    assert_eq!(declared.len(), 705, "review the Store method count");
+    // 705 -> 707: the audio sample-entry backfill on `MediaStore`.
+    // `files_with_stored_audio_streams` pages probed rows with their stored
+    // audio document and `set_file_audio_streams` replaces that document
+    // fenced to the source, the probe snapshot and the document read. Both
+    // are named in `MEDIA_METHODS` and covered on both backends by
+    // `audio_sample_entry_backfill_writes_are_exactly_fenced`.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 707, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -25008,6 +25017,193 @@ async fn video_codec_tag_round_trips_and_backfill_updates_are_exactly_fenced() {
             .await
             .unwrap_or_else(|error| panic!("{backend}: second bounded page: {error}"));
         assert_eq!(second.len(), 1, "{backend}: row 257 remains reachable");
+    })
+    .await;
+}
+
+/// The audio sample-entry backfill's page and its write, through the
+/// production page function: a stored probe labels its row, a rescan between
+/// the read and the write wins, and the pass stamps itself complete.
+#[tokio::test]
+async fn audio_sample_entry_backfill_writes_are_exactly_fenced() {
+    use plurx_core::domain::AudioStream;
+
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Audio sample entries".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/audio-entry".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Mislabelled soundtrack".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let probe = |tag: &str| {
+            format!(
+                r#"{{"format":{{"format_name":"mov,mp4,m4a,3gp,3g2,mj2"}},"streams":[{{"codec_type":"audio","codec_name":"eac3","channels":8,"codec_tag_string":"{tag}"}}]}}"#
+            )
+        };
+        let unlabelled = || AudioStream {
+            index: 0,
+            codec: "eac3".into(),
+            channels: Some(8),
+            default: true,
+            ..AudioStream::default()
+        };
+        let legacy = |path: &'static str, tag: &'static str| {
+            let store = Arc::clone(&store);
+            let raw = probe(tag);
+            async move {
+                store
+                    .upsert_file(
+                        item,
+                        path,
+                        10,
+                        100,
+                        &ProbeResult {
+                            container: Some("mp4".into()),
+                            audio_streams: vec![unlabelled()],
+                            raw_json: Some(raw),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: {path}: {error}"))
+            }
+        };
+        let first = legacy("/audio-entry/first.mp4", "ac-3").await;
+        let replaced = legacy("/audio-entry/replaced.mp4", "ac-3").await;
+        let silent = store
+            .upsert_file(
+                item,
+                "/audio-entry/silent.mp4",
+                10,
+                100,
+                &ProbeResult {
+                    raw_json: Some(probe("ac-3")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: silent file: {error}"));
+
+        let pending = store
+            .files_with_stored_audio_streams(0, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: list: {error}"));
+        assert_eq!(
+            pending.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![first, replaced],
+            "{backend}: a row with no audio streams ({silent}) is not walked"
+        );
+        assert_eq!(
+            store
+                .files_with_stored_audio_streams(first, 16)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: second page: {error}"))
+                .len(),
+            1,
+            "{backend}: strictly after the cursor"
+        );
+
+        // A rescan lands between the read and the write of one row.
+        let stale = pending[1].clone();
+        store
+            .upsert_file(
+                item,
+                "/audio-entry/replaced.mp4",
+                11,
+                101,
+                &ProbeResult {
+                    container: Some("mp4".into()),
+                    audio_streams: vec![AudioStream {
+                        sample_entry: Some("ec-3".into()),
+                        ..unlabelled()
+                    }],
+                    raw_json: Some(probe("ec-3")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: rescan: {error}"));
+        assert!(
+            !store
+                .set_file_audio_streams(&stale, r#"[{"index":0,"codec":"stale"}]"#)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: stale write: {error}")),
+            "{backend}: a stale snapshot cannot overwrite a newer scan"
+        );
+
+        let page = plurx_core::store::audio_sample_entry_backfill_page(store.as_ref(), 0, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: page: {error}"));
+        assert_eq!(
+            (page.updated, page.unchanged, page.fenced, page.cursor),
+            (1, 1, 0, replaced),
+            "{backend}: the rescanned row already carries its label"
+        );
+        let audio = |id: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .get_file(id)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: row {id}"))
+                    .audio_streams
+            }
+        };
+        assert_eq!(
+            audio(first).await,
+            vec![AudioStream {
+                sample_entry: Some("ac-3".into()),
+                ..unlabelled()
+            }],
+            "{backend}: only the label is added"
+        );
+        assert_eq!(
+            audio(replaced).await[0].sample_entry.as_deref(),
+            Some("ec-3"),
+            "{backend}"
+        );
+
+        assert!(
+            store
+                .get_setting(plurx_core::store::keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: stamp read: {error}"))
+                .is_none(),
+            "{backend}"
+        );
+        let last = plurx_core::store::audio_sample_entry_backfill_page(
+            store.as_ref(),
+            page.cursor,
+            16,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{backend}: last page: {error}"));
+        assert!(last.complete, "{backend}");
+        assert_eq!(
+            store
+                .get_setting(plurx_core::store::keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: stamp read: {error}"))
+                .as_deref(),
+            Some("1"),
+            "{backend}"
+        );
     })
     .await;
 }

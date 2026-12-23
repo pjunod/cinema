@@ -326,3 +326,135 @@ async fn legacy_backfills_acquire_no_singleton_and_write_nothing_on_a_learner() 
         lease.release().await.expect("release check lease");
     }
 }
+
+/// The reference title as its row stood before the label was recorded: an MP4
+/// whose audio entry says `ac-3` over E-AC-3 samples, direct played because
+/// nothing in the catalogue could say so. The stored probe alone corrects it.
+#[tokio::test]
+async fn legacy_audio_sample_entry_backfill_labels_stored_rows_without_opening_media() {
+    use plurx_core::domain::AudioStream;
+    use plurx_core::playback::{self, PlaybackMethod, RenderCaps};
+
+    let fixture = Fixture::new().await;
+    let legacy_audio = |codec: &str, channels: i64| AudioStream {
+        index: 0,
+        codec: codec.into(),
+        channels: Some(channels),
+        sample_rate: Some(48_000),
+        language: Some("eng".into()),
+        default: true,
+        ..AudioStream::default()
+    };
+    let row = |name: &'static str, format: &'static str, tag: &'static str| {
+        let fixture = &fixture;
+        async move {
+            let path = fixture.root.path().join("unmounted-library").join(name);
+            let raw = json!({"format":{"format_name":format},"streams":[
+                {"index":0,"codec_type":"video","codec_name":"hevc","codec_tag_string":"hev1"},
+                {"index":1,"codec_type":"audio","codec_name":"eac3","channels":8,
+                 "sample_rate":"48000","codec_tag_string":tag,"disposition":{"default":1}}
+            ]})
+            .to_string();
+            fixture
+                .store
+                .upsert_file(
+                    fixture.item,
+                    path.to_str().expect("path"),
+                    1234,
+                    7,
+                    &ProbeResult {
+                        container: path
+                            .extension()
+                            .and_then(|extension| extension.to_str())
+                            .map(str::to_owned),
+                        video_codec: Some("hevc".into()),
+                        audio_streams: vec![legacy_audio("eac3", 8)],
+                        raw_json: Some(raw),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("legacy row")
+        }
+    };
+    let mislabelled = row("mislabelled.mp4", "mov,mp4,m4a,3gp,3g2,mj2", "ac-3").await;
+    let correct = row("correct.mp4", "mov,mp4,m4a,3gp,3g2,mj2", "ec-3").await;
+    let matroska = row("remux.mkv", "matroska,webm", "[0][0][0][0]").await;
+    let broken = fixture.scanner_file("broken.mp4", "not JSON", false).await;
+    for id in [mislabelled, correct, matroska] {
+        assert_eq!(fixture.file(id).await.audio_streams[0].sample_entry, None);
+    }
+
+    let tv = playback::DeviceProfile::from_caps_v2(
+        &serde_json::from_value(json!({"v":2,"video":[{"codec":"hevc"}],
+            "audio":["aac","ac3","eac3"],"containers":["mkv","mp4"],
+            "audio_sinks":[{"codec":"eac3","max_channels":8,"passthrough":true,
+                            "sample_rates_hz":[48000]}]}))
+        .expect("caps"),
+    );
+    let node = RenderCaps::proven(true);
+    assert_eq!(
+        playback::decide(&fixture.file(mislabelled).await, &tv, &node).method,
+        PlaybackMethod::DirectPlay,
+        "the unlabelled row is the fault as it stood"
+    );
+
+    fixture.jobs.clone().backfill_audio_sample_entries().await;
+
+    let labelled = fixture.file(mislabelled).await;
+    let [stream] = labelled.audio_streams.as_slice() else {
+        panic!("one audio stream: {:?}", labelled.audio_streams);
+    };
+    assert_eq!(stream.sample_entry.as_deref(), Some("ac-3"));
+    assert_eq!(
+        AudioStream {
+            sample_entry: None,
+            ..stream.clone()
+        },
+        legacy_audio("eac3", 8),
+        "every other stored fact survives"
+    );
+    let decision = playback::decide(&labelled, &tv, &node);
+    assert_eq!(decision.method, PlaybackMethod::Remux);
+    assert!(!decision.transcode_audio);
+    assert_eq!(
+        fixture.file(correct).await.audio_streams[0]
+            .sample_entry
+            .as_deref(),
+        Some("ec-3")
+    );
+    assert_eq!(
+        playback::decide(&fixture.file(correct).await, &tv, &node).method,
+        PlaybackMethod::DirectPlay
+    );
+    assert_eq!(
+        fixture.file(matroska).await.audio_streams[0].sample_entry,
+        None,
+        "a codec tag is a sample entry only in ISO-BMFF"
+    );
+    assert_eq!(
+        fixture
+            .setting(
+                &fixture
+                    .jobs
+                    .local_job_key(keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_CURSOR)
+            )
+            .await,
+        Some(matroska.max(broken).to_string()),
+        "rows with nothing to give must not starve the walk"
+    );
+    assert_eq!(
+        fixture
+            .setting(keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE)
+            .await,
+        None
+    );
+    fixture.jobs.clone().backfill_audio_sample_entries().await;
+    assert_eq!(
+        fixture
+            .setting(keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE)
+            .await,
+        Some("1".into()),
+        "the page after the last row completes the pass"
+    );
+}
