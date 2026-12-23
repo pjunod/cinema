@@ -16,8 +16,9 @@ give the viewer, what exists today, and what building it involves.
 peak. A display with a known peak gets the display-targeted per-shot mapping
 (#1271) instead. See
 [HDR10PLUS-SOURCE-HANDLING.md](../features/HDR10PLUS-SOURCE-HANDLING.md). The
-L2/L8 trims are tracked in
-[DISPLAY-TARGETED-DV-BUILD.md](DISPLAY-TARGETED-DV-BUILD.md).
+creative trims (L2/L8) are covered by
+[DISPLAY-TARGETED-DV-BUILD.md](DISPLAY-TARGETED-DV-BUILD.md). An `HDR10+`
+grade in playlists (`SUPPLEMENTAL-CODECS`) was proposed here and not built.
 
 ## 2. Dolby Vision → SDR using the RPU's own trims
 
