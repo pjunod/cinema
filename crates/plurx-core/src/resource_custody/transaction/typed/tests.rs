@@ -542,7 +542,7 @@ fn legacy_prepare_cannot_join_an_active_unknown_producer() {
         .unwrap();
     assert_eq!(
         execute(&mut f.storage, &legacy, f.owner).unwrap_err().kind,
-        ErrorKind::Conflict
+        ErrorKind::ProducerBusy
     );
     assert_eq!(
         f.storage
@@ -583,7 +583,7 @@ fn typed_unknown_producer_cannot_join_an_active_legacy_prepare() {
         execute(&mut f.storage, &f.command, f.owner)
             .unwrap_err()
             .kind,
-        ErrorKind::Conflict
+        ErrorKind::ProducerBusy
     );
     assert_eq!(
         f.storage
@@ -730,7 +730,26 @@ fn unknown_producer_still_excludes_a_bounded_role_with_a_process() {
         execute(&mut f.storage, &f.command, f.owner)
             .unwrap_err()
             .kind,
-        ErrorKind::Conflict
+        ErrorKind::ProducerBusy
+    );
+    assert_eq!(obligation_count(&f), 1);
+}
+
+/// The live extinction fact applies only to a rolling copy's own row. Named
+/// for any other obligation, it cannot free the producer slot.
+#[test]
+fn a_live_extinction_fact_cannot_exempt_another_kind_of_producer() {
+    let mut f = fixture(false);
+    let Command::PrepareTyped { batch, .. } = &mut f.command.command else {
+        unreachable!()
+    };
+    batch.obligations[0].memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    let held = prepare(&mut f).obligations[0].obligation_id();
+    f.storage.live_extinct_copies.record(held);
+    let (legacy, _reservation) = legacy_prepare_command(&f);
+    assert_eq!(
+        execute(&mut f.storage, &legacy, f.owner).unwrap_err().kind,
+        ErrorKind::ProducerBusy
     );
     assert_eq!(obligation_count(&f), 1);
 }

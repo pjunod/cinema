@@ -1111,10 +1111,13 @@ impl TranscodeManager {
         let application = planning
             .take_application_lease(application_bytes)
             .map_err(|error| format!("retaining rolling copy planning owner: {error}"))?;
-        planning
-            .prepare_inputs(deadline)
-            .await
-            .map_err(|error| format!("acquiring rolling copy planning inputs: {error}"))?;
+        planning.prepare_inputs(deadline).await.map_err(|error| {
+            rolling_journal_error(
+                "acquiring rolling copy planning inputs",
+                error.journal_refusal(),
+                &error,
+            )
+        })?;
         let report = planning
             .collect_and_refine(deadline)
             .await
@@ -4328,7 +4331,13 @@ impl TranscodeManager {
                     )
                     .await;
                     start_settlement.disarm();
-                    return Err(format!("selected copy root did not start: {error}"));
+                    // R's journal prepare resolves here, not at admission. The
+                    // session's ordinary close still owns its grant and charge.
+                    return Err(rolling_journal_error(
+                        "selected copy root did not start",
+                        error.journal_refusal(),
+                        &error,
+                    ));
                 }
                 if let Err(error) = spawn_core_copy_result_owner(
                     Arc::clone(&session),
@@ -4860,6 +4869,28 @@ fn rolling_admission_error(
     rolling_refusal_message(what, Some(refusal), before_reservation, error)
 }
 
+/// The custody journal admits a prepare after the ledger has. Its definite
+/// refusal for another unsettled producer committed nothing and entered
+/// nothing, so it is the same waitable busy capacity as a ledger refusal; any
+/// other failure at that step keeps its plain error.
+#[cfg(target_os = "linux")]
+fn rolling_journal_error(
+    what: &str,
+    journal_refusal: Option<plurx_core::adaptive_resources::AdmissionRefusal>,
+    error: &dyn std::fmt::Display,
+) -> String {
+    if let Some(refusal) = journal_refusal {
+        let (dimension, unknown) =
+            crate::cluster_features::classify_ledger_refusal(Some(refusal), None);
+        crate::cluster_features::record_admission_refusal(
+            crate::cluster_features::AdmissionPath::CopyVod,
+            dimension,
+            unknown,
+        );
+    }
+    rolling_refusal_message(what, journal_refusal, journal_refusal.is_some(), error)
+}
+
 /// A refused FFprobe image fails every source the same way until the operator
 /// configures a self-contained FFprobe, so it is answered as `unsupported_build`;
 /// any other collection failure (an I/O fault identifying the probe included)
@@ -4935,6 +4966,29 @@ mod rolling_admission_tests {
             let error = super::rolling_refusal_message("admitting", refusal, before, &"x");
             assert_eq!(error, "admitting: x", "{refusal:?} before={before}");
         }
+    }
+
+    /// The custody journal refusing a replacement for a producer that has not
+    /// settled is busy capacity (a retryable 503), not the internal error a
+    /// viewer restarting a stream used to get. Any other failure at the same
+    /// step is still a plain error.
+    #[test]
+    fn only_a_journal_refusal_for_another_producer_is_busy_capacity() {
+        let what = "acquiring rolling copy planning inputs";
+        let busy = super::rolling_journal_error(
+            what,
+            Some(AdmissionRefusal::InsufficientEvidence),
+            &"unknown producer peak conflicts with an active producer",
+        );
+        assert!(
+            matches!(
+                crate::transcode::capacity_refusal(&busy),
+                Some((crate::transcode::CapacityRefusal::Waitable { .. }, _))
+            ),
+            "{busy}"
+        );
+        let fault = super::rolling_journal_error(what, None, &"custody SQLite operation failed");
+        assert_eq!(fault, format!("{what}: custody SQLite operation failed"));
     }
 
     /// Only a refused FFprobe image is the terminal `unsupported_build` answer;

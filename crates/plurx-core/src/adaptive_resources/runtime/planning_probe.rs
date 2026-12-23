@@ -334,6 +334,12 @@ impl FixedPlanningProbeError {
             _ => None,
         }
     }
+    /// The custody journal's definite refusal of this reservation for another
+    /// unsettled producer. Nothing native was entered and cleanup returns the
+    /// charge, so a later request can outlive it like a ledger refusal.
+    pub fn journal_refusal(&self) -> Option<crate::adaptive_resources::AdmissionRefusal> {
+        self.0.journal_refusal()
+    }
     /// Only this exact upstream tag proves refusal before P/M reservation.
     /// A generic constructor error may already retain original obligations;
     /// absence of a returned owner is never native or never-acquired proof.

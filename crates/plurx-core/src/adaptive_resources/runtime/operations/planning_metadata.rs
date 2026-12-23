@@ -97,7 +97,10 @@ impl NodeResourceRuntime {
     ) -> Result<(), OperationError> {
         self.validate_preparation(owner)?;
         let mut bundle = owner.state.lock().await;
-        if !bundle.installed || bundle.roles.len() != 2 || !bundle.roles[0].refunded {
+        if !(bundle.installed || finite_prepare_definitely_unaccepted(&bundle))
+            || bundle.roles.len() != 2
+            || !bundle.roles[0].refunded
+        {
             return Err(OperationError::State);
         }
         let metadata = bundle.roles[1]
@@ -118,6 +121,11 @@ impl NodeResourceRuntime {
         self.validate_preparation(owner)?;
         let needs_seal = {
             let mut bundle = owner.state.lock().await;
+            if finite_prepare_definitely_unaccepted(&bundle) {
+                return self
+                    .prepare_unaccepted_planning_metadata_close(&mut bundle)
+                    .await;
+            }
             if !bundle.installed || bundle.roles.len() != 2 || !bundle.roles[0].refunded {
                 return Err(OperationError::State);
             }
@@ -226,6 +234,81 @@ impl NodeResourceRuntime {
         // conservatively locks that ledger to retain the original charge.
         // The one-shot metadata closure/command is already retained, and no
         // await or fallible step separates that transfer from this drop.
+        role.sealed = None;
+        Ok(())
+    }
+
+    /// M's half of a prepare the journal definitely refused. No durable row
+    /// exists, so the same one-shot alias fence and empty graph that would
+    /// have entered M's settlement become its receipt directly.
+    async fn prepare_unaccepted_planning_metadata_close(
+        &self,
+        bundle: &mut Bundle,
+    ) -> Result<(), OperationError> {
+        if bundle.roles.len() != 2 || !bundle.roles[0].refunded {
+            return Err(OperationError::State);
+        }
+        let role = &mut bundle.roles[1];
+        if role.receipt.is_some() {
+            return Ok(());
+        }
+        let metadata = role
+            .planning_metadata
+            .as_mut()
+            .ok_or(OperationError::State)?;
+        if !metadata.seal_after_last_payload() || !metadata.release.application.released() {
+            return Err(OperationError::State);
+        }
+        if role.refunded
+            || role.phase != Phase::Prepared
+            || role.handle.is_some()
+            || role.transition.is_some()
+            || role.pending_finite_close.is_some()
+            || !role.armed.is_empty()
+            || !role.invoked.is_empty()
+            || !role.sources.is_empty()
+            || !role.roots.is_empty()
+            || !role.drains.is_empty()
+            || !role.closed_drains.is_empty()
+            || !role.scratch.is_empty()
+            || !role.bootstrap.is_empty()
+            || role.finite_vod.is_some()
+            || role.copy_vod.is_some()
+            || role.retirement.is_some()
+            || role.response_budget.is_some()
+            || role.planning_tasks.is_some()
+        {
+            return Err(OperationError::State);
+        }
+        self.close_retained_entry(role.binding)?;
+        if let Some(graph) = role.graph.take() {
+            role.sealed = Some(graph.seal());
+        }
+        let graph = role
+            .sealed
+            .as_ref()
+            .ok_or(OperationError::State)?
+            .snapshot()
+            .await;
+        if !graph.sealed
+            || graph.acquired
+            || graph.roots != 0
+            || graph.writers != 0
+            || graph.source_files != 0
+        {
+            return Err(OperationError::State);
+        }
+        // No await or fallible step between the one-shot capability and its
+        // receipt. The rich M payload stays charged until the final close.
+        let closure = role
+            .planning_metadata
+            .as_ref()
+            .ok_or(OperationError::State)?
+            .release
+            .take_close()?;
+        role.receipt = Some(PhysicalCloseReceipt::from_planning_metadata(closure));
+        role.members = Vec::new();
+        role.typed_members = None;
         role.sealed = None;
         Ok(())
     }

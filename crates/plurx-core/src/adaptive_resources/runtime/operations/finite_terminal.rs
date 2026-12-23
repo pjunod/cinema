@@ -233,8 +233,7 @@ impl NodeResourceRuntime {
             {
                 return Err(OperationError::State);
             }
-            matches!(kind, FinalApplicationRole::Finite)
-                && finite_prepare_definitely_unaccepted(&bundle)
+            finite_prepare_definitely_unaccepted(&bundle)
         };
         if !unaccepted {
             let mut bundle = owner.state.lock().await;
@@ -346,7 +345,7 @@ impl NodeResourceRuntime {
                     }
                     let cancel_without_physical_receipt = if unaccepted {
                         if !finite_prepare_definitely_unaccepted(&bundle)
-                            || !finite_unaccepted_payload_closed(role)
+                            || !unaccepted_payload_closed(role, kind)
                         {
                             return Err(OperationError::State);
                         }
@@ -569,12 +568,19 @@ impl NodeResourceRuntime {
 
 /// The existing no-root receipt is kept, not inferred from these empty
 /// containers. Its original known-unaccepted preparation is checked separately.
-fn finite_unaccepted_payload_closed(role: &OwnedRole) -> bool {
+fn unaccepted_payload_closed(role: &OwnedRole, kind: FinalApplicationRole) -> bool {
+    // Planning metadata is M's own rich payload, dropped with the bundle
+    // behind its released application fence; no other role may still hold it.
     #[cfg(target_os = "linux")]
-    if role.copy_vod.is_some() || role.planning_tasks.is_some() || role.planning_metadata.is_some()
+    if role.copy_vod.is_some()
+        || role.planning_tasks.is_some()
+        || role.planning_metadata.is_some()
+            != matches!(kind, FinalApplicationRole::PlanningMetadata)
     {
         return false;
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = kind;
     role.phase == Phase::Prepared
         && role.handle.is_none()
         && role.transition.is_none()

@@ -42,12 +42,13 @@ fn fixed_planning_producer(obligation: &TypedNewObligation) -> bool {
 pub(super) fn prepare(
     tx: &Transaction<'_>,
     journal: Uuid,
-    owner: Uuid,
+    live: LiveOwner<'_>,
     operation: Uuid,
     batch: &TypedPrepareBatch,
     handles: &[ObligationHandle],
     trial: Option<Uuid>,
 ) -> Result<DiskResult, CustodyError> {
+    let owner = live.id;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if !(3..=7).contains(&version)
         || batch.obligations.is_empty()
@@ -193,6 +194,7 @@ pub(super) fn prepare(
     }
     check_memory_claim_combination(
         tx,
+        live,
         batch
             .obligations
             .iter()

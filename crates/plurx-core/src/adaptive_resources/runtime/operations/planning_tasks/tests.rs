@@ -75,7 +75,7 @@ fn fixture_runtime(root: &std::path::Path) -> Arc<NodeResourceRuntime> {
     runtime
 }
 
-fn fixture_request(
+pub(in crate::adaptive_resources::runtime::operations) fn fixture_request(
     root: &std::path::Path,
     probe_program: String,
     ffmpeg_program: String,
@@ -403,6 +403,135 @@ async fn expired_or_stale_planning_prepare_cannot_generically_refund_p_before_m(
         .expect("original cleanup does not grant stale launch eligibility");
     assert_only_m_survives(&runtime, &owner).await;
     Arc::try_unwrap(runtime).ok().unwrap().drain().unwrap();
+}
+
+/// Admit one planning producer the ledger allows but the journal must refuse:
+/// the first P's ledger claim alone stops counting, so only the journal still
+/// sees its unknown peak. Returns the live first owner and the refused one.
+async fn journal_refused_planning(
+    root: &std::path::Path,
+) -> (
+    Arc<NodeResourceRuntime>,
+    crate::adaptive_resources::runtime::planning_probe::FixedPlanningProbeOwner,
+    crate::adaptive_resources::runtime::planning_probe::FixedPlanningProbeOwner,
+    ResourceVector,
+) {
+    let runtime = fixture_runtime(root);
+    let request = || {
+        fixture_request(
+            root,
+            "/never-entered/ffprobe".into(),
+            "/never-entered/ffmpeg".into(),
+        )
+    };
+    let first = plan::prepare(&runtime, request(), deadline()).unwrap();
+    let first_preparation = plan::original_preparation_for_test(&first);
+    runtime
+        .resolve_preparation(&first_preparation, deadline())
+        .await
+        .expect("the journal holds the first planning producer");
+    let binding = first_preparation.state.lock().await.roles[0].binding;
+    {
+        let mut state = runtime.ledger.inner.lock().unwrap();
+        let entry = state.entries.get_mut(&binding.reservation).unwrap();
+        entry.memory_claim = crate::adaptive_resources::MemoryClaim::KnownBounded {
+            active_producer: false,
+        };
+        entry.task_claim = crate::adaptive_resources::TaskClaim::NoProducer;
+    }
+    let held = runtime.accounting().unwrap().used;
+    let mut refused = plan::prepare(&runtime, request(), deadline())
+        .expect("the ledger admits the second planning producer");
+    assert_ne!(runtime.accounting().unwrap().used, held);
+    let error = refused
+        .prepare_inputs(deadline())
+        .await
+        .expect_err("the journal still holds an unknown producer peak");
+    assert!(
+        error.to_string().contains("unknown producer peak"),
+        "{error}"
+    );
+    // The typed refusal a caller can wait out, not a server fault.
+    assert_eq!(
+        error.journal_refusal(),
+        Some(crate::adaptive_resources::AdmissionRefusal::InsufficientEvidence)
+    );
+    (runtime, first, refused, held)
+}
+
+/// A journal-refused planning producer never entered durable custody or any
+/// native work, so ordinary cleanup must return its whole charge. It used to
+/// stay in the ledger for the life of the process, where its unknown peak
+/// refused every later producer.
+#[tokio::test]
+async fn a_journal_refused_planning_prepare_returns_its_whole_charge() {
+    let root = crate::test_tempdir().unwrap();
+    let (runtime, first, refused, held) = journal_refused_planning(root.path()).await;
+    drop(refused);
+    runtime.maintain_planning_cleanup(deadline()).await;
+    let after = runtime.accounting().unwrap();
+    assert_eq!(after.used, held, "P and M are both refunded");
+    assert_eq!(after.unknown_peak_producers, 0);
+
+    // The accepted first owner still closes on its own journal settlement,
+    // and the next planning producer is then admitted by both books.
+    drop(first);
+    runtime.maintain_planning_cleanup(deadline()).await;
+    assert_eq!(
+        runtime.accounting().unwrap().used,
+        ResourceVector::default()
+    );
+    let next = plan::prepare(
+        &runtime,
+        fixture_request(
+            root.path(),
+            "/never-entered/ffprobe".into(),
+            "/never-entered/ffmpeg".into(),
+        ),
+        deadline(),
+    )
+    .expect("nothing is left to serialize the next producer");
+    let preparation = plan::original_preparation_for_test(&next);
+    runtime
+        .resolve_preparation(&preparation, deadline())
+        .await
+        .expect("the journal admits it too");
+    drop(preparation);
+    drop(next);
+    runtime.maintain_planning_cleanup(deadline()).await;
+    assert_eq!(
+        runtime.accounting().unwrap().used,
+        ResourceVector::default()
+    );
+    Arc::try_unwrap(runtime).ok().unwrap().drain().unwrap();
+}
+
+/// The refund needs the journal's definite refusal. While the commit outcome
+/// is unknown the row may exist, so both roles stay charged.
+#[tokio::test]
+async fn an_uncertain_planning_prepare_keeps_its_whole_charge() {
+    let root = crate::test_tempdir().unwrap();
+    let (runtime, _first, refused, held) = journal_refused_planning(root.path()).await;
+    let preparation = plan::original_preparation_for_test(&refused);
+    let charged = runtime.accounting().unwrap().used;
+    assert_ne!(charged, held);
+    {
+        let mut bundle = preparation.state.lock().await;
+        let Some(Err(error)) = bundle.prepare.result.as_mut() else {
+            panic!("the original refusal is retained");
+        };
+        error.certainty = CommitCertainty::Unknown;
+        assert_eq!(
+            OperationError::Custody(error.clone()).journal_refusal(),
+            None,
+            "an uncertain commit is never a waitable refusal"
+        );
+    }
+    drop(refused);
+    runtime.maintain_planning_cleanup(deadline()).await;
+    assert_eq!(runtime.accounting().unwrap().used, charged);
+    let bundle = preparation.state.lock().await;
+    assert!(bundle.roles.iter().all(|role| !role.refunded));
 }
 
 mod joined;

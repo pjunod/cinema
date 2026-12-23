@@ -55,6 +55,7 @@ pub(super) struct Witness {
 pub(super) struct Storage {
     pub connection: Connection,
     pub witness: Witness,
+    pub live_extinct_copies: super::LiveExtinctCopies,
     #[cfg(test)]
     pub fail_after_commit_once: bool,
     #[cfg(unix)]
@@ -543,6 +544,7 @@ impl Storage {
         let mut storage = Self {
             connection,
             witness,
+            live_extinct_copies: super::LiveExtinctCopies::default(),
             #[cfg(test)]
             fail_after_commit_once: false,
             guard,

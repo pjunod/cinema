@@ -71,6 +71,34 @@ pub(crate) fn extinct_rolling_copy_capacity(
     Some(resources)
 }
 
+/// Obligations of THIS process whose rolling-copy process tree was proven
+/// extinct live (`runtime::operations::copy_vod::joined_copy_extinct`).
+/// Their rows keep full R and the unknown-peak claim until settlement, but no
+/// longer own a live producer, so journal admission stops counting that peak
+/// exactly when the ledger does. Process-local evidence, never persisted: a
+/// restart derives its own exemption from `RollingCopyReadersExtinctV1`.
+#[derive(Clone, Default)]
+struct LiveExtinctCopies(Arc<std::sync::Mutex<std::collections::BTreeSet<Uuid>>>);
+impl LiveExtinctCopies {
+    /// A poisoned set records nothing: the row then keeps serializing.
+    #[cfg(any(test, target_os = "linux"))]
+    fn record(&self, obligation: Uuid) {
+        if let Ok(mut copies) = self.0.lock() {
+            copies.insert(obligation);
+        }
+    }
+    fn settled(&self, obligation: Uuid) {
+        if let Ok(mut copies) = self.0.lock() {
+            copies.remove(&obligation);
+        }
+    }
+    fn contains(&self, obligation: Uuid) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|copies| copies.contains(&obligation))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -79,6 +107,9 @@ pub enum ErrorKind {
     IdentityMismatch,
     InvalidCommand,
     Conflict,
+    /// Another unsettled producer holds the node's producer slot. A later
+    /// request can outlive this; every other conflict is a custody fault.
+    ProducerBusy,
     Exhausted,
     QueueFull,
     Deadline,

@@ -199,12 +199,15 @@ impl NodeResourceRuntime {
         if !installed {
             // A dropped owner may never have polled prepare_inputs. Resolve
             // the SAME accepted command; no fresh admission or source open.
-            tokio::time::timeout_at(
+            let accepted = tokio::time::timeout_at(
                 deadline.into(),
                 self.acknowledge_planning_preparation_for_cleanup(owner),
             )
             .await
             .map_err(lock_error)??;
+            if !accepted {
+                return self.close_unaccepted_planning_native(owner, deadline).await;
+            }
         }
         {
             let mut bundle = tokio::time::timeout_at(deadline.into(), owner.state.lock())
@@ -303,6 +306,86 @@ impl NodeResourceRuntime {
             .await
             .map_err(lock_error)?;
         self.settle_planning_role(&mut bundle, deadline).await
+    }
+
+    /// The journal definitely never accepted P, so there is no obligation to
+    /// settle and no transition to replay. Its retained inputs prove that no
+    /// collector or source open was handed work, and its own sealed graph
+    /// proves native absence; together they return P's charge. M keeps its
+    /// charge until its application aliases leave. Without this, a refused
+    /// prepare kept its unknown peak, and with it the node's one producer
+    /// slot, for the life of the process.
+    async fn close_unaccepted_planning_native(
+        &self,
+        owner: &OwnedPreparation,
+        deadline: Instant,
+    ) -> Result<(), OperationError> {
+        let mut bundle = tokio::time::timeout_at(deadline.into(), owner.state.lock())
+            .await
+            .map_err(lock_error)?;
+        if !finite_prepare_definitely_unaccepted(&bundle) || bundle.roles.len() != 2 {
+            return Err(OperationError::State);
+        }
+        let bundle_id = bundle.id;
+        {
+            let role = &mut bundle.roles[0];
+            if role.refunded {
+                return Ok(());
+            }
+            let never_entered = match role.planning_tasks.as_ref() {
+                Some(tasks) => {
+                    tasks.never_entered_members()?;
+                    matches!(tasks.native_state(), PlanningNativeState::NotEntered)
+                        && tasks.source_spec_retained()
+                }
+                // An earlier pass proved this, consumed the inputs and only
+                // its refund failed; the original witness is still held.
+                None => role.native_never_acquired.is_some(),
+            };
+            if !never_entered
+                || role.phase != Phase::Prepared
+                || role.handle.is_some()
+                || role.transition.is_some()
+                || role.pending_finite_close.is_some()
+                || role.receipt.is_some()
+                || !role.armed.is_empty()
+                || !role.invoked.is_empty()
+                || !role.sources.is_empty()
+                || !role.roots.is_empty()
+                || !role.drains.is_empty()
+                || !role.closed_drains.is_empty()
+                || !role.scratch.is_empty()
+                || !role.bootstrap.is_empty()
+                || role.finite_vod.is_some()
+                || role.copy_vod.is_some()
+                || role.retirement.is_some()
+                || role.response_budget.is_some()
+                || role.finite_app.is_some()
+                || role.planning_metadata.is_some()
+            {
+                return Err(OperationError::State);
+            }
+            self.close_retained_entry(role.binding)?;
+            if let Some(graph) = role.graph.take() {
+                role.sealed = Some(graph.seal());
+            }
+            // One-shot: keep the original witness across a later refusal.
+            if role.native_never_acquired.is_none() {
+                role.native_never_acquired = Some(
+                    role.sealed
+                        .as_ref()
+                        .ok_or(OperationError::State)?
+                        .try_never_acquired()?,
+                );
+            }
+        }
+        // The same structural bound P's ordinary settlement leaves M under.
+        check_planning_survivors(&bundle)?;
+        let role = &mut bundle.roles[0];
+        role.planning_tasks = None;
+        self.affected_owners
+            .with_runtime_mutation(|inventory| refund(&self.ledger, inventory, bundle_id, role))
+            .map_err(|_| OperationError::State)?
     }
 
     /// Phase B retains the original pure inputs until the original graph

@@ -641,7 +641,7 @@ fn conflicting_recovered_claims_keep_every_hold_and_fence_new_work() {
     let mut recovered = snapshot(&[Phase::Sealed, Phase::Prepared], false);
     recovered.obligations[0].memory_claim =
         crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
-    let (ledger, _) = restore_accounting(2, Metric::Known(vector(100)), &recovered)
+    let (ledger, bindings) = restore_accounting(2, Metric::Known(vector(100)), &recovered)
         .expect("preserve inconsistent accounting without empty authority");
     let current = ledger
         .snapshot()
@@ -649,18 +649,36 @@ fn conflicting_recovered_claims_keep_every_hold_and_fence_new_work() {
     assert_eq!(current.used, vector(4));
     assert_eq!(current.held, 2);
     assert_eq!(current.unknown_held, 2);
-    assert!(matches!(
+    let reserve = || {
         ledger.reserve(WorkloadDemand {
             resources: Metric::Known(vector(1)),
             limit_epoch: 2,
             trial: false,
-        }),
-        Err(AdmissionRefusal::Unavailable)
+        })
+    };
+    assert!(matches!(
+        reserve(),
+        Err(AdmissionRefusal::InsufficientEvidence)
     ));
     assert_eq!(
         ledger.snapshot().expect("conservative holds").used,
         vector(4)
     );
+    // Reconciliation settles the old rows one at a time. The fence lasts as
+    // long as an unknown peak is held, not for the life of the process.
+    let settle = |obligation: Uuid| {
+        let reservation = bindings[&obligation].reservation;
+        let mut state = ledger.inner.lock().unwrap();
+        state.entries.get_mut(&reservation).unwrap().durable = None;
+        state.release(reservation).expect("settled recovered row");
+    };
+    settle(recovered.obligations[1].obligation_id);
+    assert!(matches!(
+        reserve(),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+    settle(recovered.obligations[0].obligation_id);
+    drop(reserve().expect("nothing recovered is held any more"));
 }
 
 fn contained_video_reservation(

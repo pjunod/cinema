@@ -290,6 +290,23 @@ impl From<AdmissionRefusal> for OperationError {
         Self::Admission(error)
     }
 }
+impl OperationError {
+    /// The journal's own admission check definitely refused this prepare for
+    /// another unsettled producer: nothing was committed or acquired, and a
+    /// later request can outlive it. The same condition the ledger reports as
+    /// `InsufficientEvidence`; an uncertain commit is never one.
+    pub(crate) fn journal_refusal(&self) -> Option<AdmissionRefusal> {
+        match self {
+            Self::Custody(error)
+                if error.kind == crate::resource_custody::ErrorKind::ProducerBusy
+                    && error.certainty != CommitCertainty::Unknown =>
+            {
+                Some(AdmissionRefusal::InsufficientEvidence)
+            }
+            _ => None,
+        }
+    }
+}
 
 impl JournalOperation {
     fn queued(pending: PendingOperation) -> Self {
@@ -1285,13 +1302,15 @@ impl NodeResourceRuntime {
         }
     }
 
-    /// Resolve/acknowledge the original accepted prepare for cleanup only.
+    /// Resolve/acknowledge the original prepare for cleanup only. `false`
+    /// preserves a definitely rejected/rolled-back prepare for planning's own
+    /// no-entry disposal; an uncertain commit stays an error and stays held.
     /// No eligibility check, generic cancellation or native launch is granted.
     #[cfg(target_os = "linux")]
     pub(in crate::adaptive_resources::runtime) async fn acknowledge_planning_preparation_for_cleanup(
         &self,
         owner: &OwnedPreparation,
-    ) -> Result<(), OperationError> {
+    ) -> Result<bool, OperationError> {
         self.validate_preparation(owner)?;
         let mut bundle = owner.state.lock().await;
         if !bundle
@@ -1301,7 +1320,16 @@ impl NodeResourceRuntime {
         {
             return Err(OperationError::State);
         }
-        self.acknowledge_preparation_bundle(&mut bundle).await
+        match self.acknowledge_preparation_bundle(&mut bundle).await {
+            Ok(()) => Ok(true),
+            Err(OperationError::Custody(error))
+                if finite_prepare_definitely_unaccepted(&bundle)
+                    && error.certainty != CommitCertainty::Unknown =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn acknowledge_preparation_bundle(

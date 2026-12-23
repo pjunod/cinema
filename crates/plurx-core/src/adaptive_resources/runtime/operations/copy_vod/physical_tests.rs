@@ -881,6 +881,110 @@ async fn a_joined_copy_producer_stops_serializing_the_next_copy() {
     assert_next_copy_admitted(&runtime, root.path(), charge);
 }
 
+/// Restarting a rolling copy: the replacement's planning producer must pass
+/// both books. The ledger stopped counting the joined copy, but the journal
+/// still refused the replacement for the copy's unsettled unknown-peak row
+/// ("unknown producer peak conflicts with an active producer"), so every
+/// restart failed while the old presentation waited to settle.
+#[tokio::test]
+async fn a_joined_copy_admits_the_next_planning_producer_in_the_journal() {
+    use crate::adaptive_resources::runtime::operations::planning_tasks::tests::fixture_request;
+    use crate::adaptive_resources::runtime::planning_probe::plan;
+    for deleted in [true, false] {
+        let root = crate::test_tempdir().expect("fixture root");
+        let (runtime, _owner, preparation, _) = if deleted {
+            deleted_copy(root.path(), false).await
+        } else {
+            completed_copy(root.path(), false).await
+        };
+        assert_extinct_shape(&preparation, !deleted).await;
+        let bound = u64::MAX / 4;
+        runtime
+            .update_capacity(
+                2,
+                Metric::Known(ResourceVector {
+                    cpu_ns_per_second: bound,
+                    peak_memory_bytes: bound,
+                    handles: bound,
+                    processes: bound,
+                    hardware_slots: bound,
+                    tuner_slots: bound,
+                    scratch_bytes: bound,
+                }),
+            )
+            .expect("fixture capacity for the replacement");
+        let held = runtime.accounting().expect("demoted copy").used;
+        std::fs::write(root.path().join("never-opened.mp4"), b"replacement source")
+            .expect("replacement source");
+        let request = || {
+            fixture_request(
+                root.path(),
+                "/never-entered/ffprobe".into(),
+                "/never-entered/ffmpeg".into(),
+            )
+        };
+        let mut next = plan::prepare(&runtime, request(), deadline())
+            .expect("the ledger admits the replacement");
+        bounded(next.prepare_inputs(deadline()))
+            .await
+            .expect("the journal admits the replacement");
+        // The live replacement still serializes the producer after it.
+        assert!(plan::prepare(&runtime, request(), deadline()).is_err());
+        drop(next);
+        bounded(runtime.maintain_planning_cleanup(deadline())).await;
+        assert_eq!(
+            runtime.accounting().expect("replacement closed").used,
+            held,
+            "deleted={deleted}"
+        );
+    }
+}
+
+/// A copy whose descendants cannot be ruled out keeps its unknown peak in
+/// the journal as well as in the ledger.
+#[tokio::test]
+async fn an_unproven_joined_copy_still_serializes_the_journal() {
+    let root = crate::test_tempdir().expect("fixture root");
+    let (runtime, _owner, preparation, _) = deleted_copy(root.path(), true).await;
+    let binding = preparation.state.lock().await.roles[0].binding;
+    {
+        // Leave the refusal to the journal alone.
+        let mut state = runtime.ledger.inner.lock().unwrap();
+        let entry = state.entries.get_mut(&binding.reservation).unwrap();
+        entry.memory_claim = crate::adaptive_resources::MemoryClaim::KnownBounded {
+            active_producer: false,
+        };
+        entry.task_claim = crate::adaptive_resources::TaskClaim::NoProducer;
+        state.cap = Metric::Known(ResourceVector {
+            cpu_ns_per_second: u64::MAX / 4,
+            peak_memory_bytes: u64::MAX / 4,
+            handles: u64::MAX / 4,
+            processes: u64::MAX / 4,
+            hardware_slots: u64::MAX / 4,
+            tuner_slots: u64::MAX / 4,
+            scratch_bytes: u64::MAX / 4,
+        })
+        .into();
+    }
+    let mut next = crate::adaptive_resources::runtime::planning_probe::plan::prepare(
+        &runtime,
+        crate::adaptive_resources::runtime::operations::planning_tasks::tests::fixture_request(
+            root.path(),
+            "/never-entered/ffprobe".into(),
+            "/never-entered/ffmpeg".into(),
+        ),
+        deadline(),
+    )
+    .expect("the ledger alone would admit it");
+    let error = bounded(next.prepare_inputs(deadline()))
+        .await
+        .expect_err("the journal keeps the unproven copy's peak");
+    assert!(
+        error.to_string().contains("unknown producer peak"),
+        "{error}"
+    );
+}
+
 /// A root launched without the no-new-process filter (a kernel without
 /// seccomp errno filters) may have left descendants a root wait cannot see:
 /// a joined copy keeps full R, completed or killed.
