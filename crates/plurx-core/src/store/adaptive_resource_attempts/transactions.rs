@@ -811,7 +811,40 @@ pub(crate) async fn claim<B: Backend>(
     statements.push(format!("INSERT INTO media_sessions(incarnation_id,session_id,user_id,playback_id,request_fingerprint,owner_node_id,owner_epoch,lease_expires_at_ms,state,recipe_json,response_json,publication_ready_at_ms,updated_at_ms,recovery_epoch{columns}) VALUES({},{},{user},{},{},{},{},{},'starting','{{}}','{{}}',{},{},{}{values})",quote(&key.route_incarnation_id.to_string()),quote(&key.session_id.to_string()),quote(&binding.playback_id),quote(&binding.request_fingerprint),quote(&key.worker_node_id),key.owner_epoch,binding.original_deadline_ms,crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,input.context.now_ms,quote(&binding.recovery_epoch.to_string())));
     statements.push(format!("INSERT INTO job_leases(resource,owner_node_id,fence,revision,expires_at_ms,updated_at_ms) VALUES({},{},{},1,{},{})",quote(&format!("session:{}",key.route_incarnation_id)),quote(&key.worker_node_id),key.owner_epoch,binding.original_deadline_ms,input.context.now_ms));
     statements.push(schema::assertion(&format!("EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases l ON l.resource='session:'||s.incarnation_id WHERE s.incarnation_id={} AND s.session_id={} AND s.state='starting' AND s.owner_node_id={} AND s.owner_epoch={} AND s.publication_ready_at_ms={} AND s.lease_expires_at_ms={} AND l.owner_node_id=s.owner_node_id AND l.fence=s.owner_epoch AND l.expires_at_ms=s.lease_expires_at_ms)",quote(&key.route_incarnation_id.to_string()),quote(&key.session_id.to_string()),quote(&key.worker_node_id),key.owner_epoch,crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,binding.original_deadline_ms)));
-    execute(store, &operation, statements).await
+    match execute(store, &operation, statements).await {
+        Err(error) => fenced_worker_refusal(store, &operation, error).await,
+        result => result,
+    }
+}
+
+/// Name a Claim that the worker's durable outage fence refused.
+///
+/// The fence is read first and this operation's receipt second. While the
+/// fence stands no Claim for the worker can commit, so a missing receipt after
+/// a present fence means that this Claim did not commit. Any other failure
+/// keeps its original unknown outcome.
+async fn fenced_worker_refusal<B: Backend>(
+    store: &B,
+    operation: &Operation<'_>,
+    error: StoreError,
+) -> Result<AttemptMutation, StoreError> {
+    if store.attempt_outage_fence() != schema::OutageFence::Replicated {
+        return Err(error);
+    }
+    let fenced = store
+        .attempt_read(format!(
+            "SELECT json_quote(NOT({})) AS payload",
+            schema::worker_unfenced_guard(&operation.key.worker_node_id)
+        ))
+        .await;
+    if !matches!(fenced.as_deref(), Ok([value]) if value == "1") {
+        return Err(error);
+    }
+    match replay(store, operation).await {
+        Ok(None) => Ok(AttemptMutation::Refused(AttemptRefusal::WorkerFenced)),
+        Ok(Some(committed)) => Ok(committed),
+        Err(_) => Err(error),
+    }
 }
 
 pub(crate) async fn prepared<B: Backend>(

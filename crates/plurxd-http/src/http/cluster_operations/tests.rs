@@ -2602,7 +2602,7 @@ fn test_replication_status() -> plurx_core::cluster::migration::status::Replicat
 // an actual selected singleton, original opaque claims and timed local tokens.
 // No cache, fake Store/clock, native close or resource refund is manufactured.
 #[cfg(target_os = "linux")]
-mod adaptive_outage_http_regressions {
+pub(crate) mod adaptive_outage_http_regressions {
     use super::*;
     use futures_util::FutureExt as _;
     use plurx_core::cluster::migration::SelectedStore;
@@ -2622,7 +2622,7 @@ mod adaptive_outage_http_regressions {
 
     // Keep this actual Store setup/body on a finite owned stack. A failure
     // cannot drop the runtime behind an unreturned original selector.
-    fn run_owned<F>(body: F)
+    pub(crate) fn run_owned<F>(body: F)
     where
         F: for<'a> FnOnce(
                 &'a mut HttpOutageFixture,
@@ -2684,7 +2684,7 @@ mod adaptive_outage_http_regressions {
         }
     }
 
-    struct HttpOutageFixture {
+    pub(crate) struct HttpOutageFixture {
         root: Option<tempfile::TempDir>,
         selector: Option<tokio::task::JoinHandle<Selected>>,
         selected: Option<SelectedStore>,
@@ -2703,7 +2703,7 @@ mod adaptive_outage_http_regressions {
             }
         }
 
-        fn state(&self) -> &AppState {
+        pub(crate) fn state(&self) -> &AppState {
             self.state
                 .as_ref()
                 .expect("original selected HTTP AppState")
@@ -2784,7 +2784,7 @@ mod adaptive_outage_http_regressions {
             );
         }
 
-        async fn outage(
+        pub(crate) async fn outage(
             &mut self,
             duration: Duration,
         ) -> (Arc<ClusterOperationLease>, PlannedOutageFenceToken) {

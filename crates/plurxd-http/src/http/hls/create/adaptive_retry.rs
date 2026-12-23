@@ -421,6 +421,14 @@ pub(super) async fn claim_original(
                     "adaptive candidate is durably bound",
                 )));
             }
+            Ok(Ok(AttemptMutation::Refused(AttemptRefusal::WorkerFenced))) => {
+                // Its offer predates its own maintenance or restart. Nothing
+                // was claimed, so the next candidate starts clean.
+                context.attempts.pop();
+                return Err(AdaptiveOriginFailure::NextWorker(held(
+                    "adaptive worker entered maintenance or restart",
+                )));
+            }
             Ok(Ok(AttemptMutation::Refused(AttemptRefusal::StaleBinding))) if !stale_corrected => {
                 stale_corrected = true;
                 let status = current_status(state, &context.binding, deadline).await?;

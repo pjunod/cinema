@@ -70,7 +70,26 @@ async fn three_voter_outage_blocks_new_claims_but_retains_exact_replay_and_other
             );
             let mut blocked = AttemptFixture::new(&store).await;
             blocked.claim.key.worker_node_id = node.clone();
-            assert!(store.claim_adaptive_attempt(&blocked.claim).await.is_err());
+            // A typed refusal, not an unknown outcome: the origin may offer
+            // the request to another worker at once.
+            assert_eq!(
+                store
+                    .claim_adaptive_attempt(&blocked.claim)
+                    .await
+                    .expect("a durable outage is a definite refusal"),
+                AttemptMutation::Refused(AttemptRefusal::WorkerFenced)
+            );
+            assert_eq!(
+                store
+                    .adaptive_request_status(
+                        &blocked.claim.binding.key,
+                        &blocked.claim.binding.principal
+                    )
+                    .await
+                    .expect("refused request status"),
+                None,
+                "a fenced Claim leaves no request or attempt row"
+            );
             assert_eq!(
                 store
                     .adaptive_request_status(

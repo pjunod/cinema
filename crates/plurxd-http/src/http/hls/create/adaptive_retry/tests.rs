@@ -839,3 +839,45 @@ async fn a_prepare_counts_its_remote_outcome_exactly_once() {
         "an unclassified failure is left for the caller to count"
     );
 }
+
+/// A peer's offer can outlive the start of its own maintenance or restart by
+/// up to one heartbeat. The replicated Claim then refuses it, and the create
+/// has to move on rather than hold on an outcome it wrongly calls unknown.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_under_a_durable_outage_is_passed_over_and_the_next_worker_claims() {
+    crate::http::cluster_operations::tests::adaptive_outage_http_regressions::run_owned(
+        |fixture| {
+            Box::pin(async move {
+                let state = fixture.state().clone();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                let (mut context, first) = request(&state).await;
+                // The fixture's only node stands in for the fenced worker.
+                let _outage = fixture.outage(Duration::from_secs(60)).await;
+                assert!(
+                    matches!(
+                        claim_original(&state, &mut context, first.clone(), deadline).await,
+                        Err(AdaptiveOriginFailure::NextWorker(_))
+                    ),
+                    "a fenced worker is a refusal, not an unknown Claim"
+                );
+                assert!(context.attempts.is_empty(), "no attempt was claimed");
+                assert_eq!(
+                    current_status(&state, &first.binding, deadline)
+                        .await
+                        .expect("status"),
+                    None
+                );
+                let next = claim(
+                    &state,
+                    &mut context,
+                    candidate(&first, "next-worker"),
+                    deadline,
+                )
+                .await;
+                assert_eq!(next.key.ordinal, 1, "the refusal spent no ordinal");
+                assert_eq!(next.binding, first.binding);
+            })
+        },
+    );
+}

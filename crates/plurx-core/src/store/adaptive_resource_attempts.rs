@@ -312,6 +312,9 @@ pub enum AttemptRefusal {
     UnsupportedPrincipal,
     StaleBinding,
     WinnerLost,
+    /// The named worker holds a durable maintenance or restart fence. Nothing
+    /// was claimed for it; another worker may still take the request.
+    WorkerFenced,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
