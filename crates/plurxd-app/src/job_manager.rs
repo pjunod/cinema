@@ -2368,6 +2368,14 @@ impl JobManager {
     /// Revalidate one bounded node-local page every interval. This deliberately
     /// does not take cluster job authority: both SQLite and hiqlite route the
     /// index rows through this process's local database, never through Raft.
+    ///
+    /// Ends once no row is left. Finding that out reads the whole table,
+    /// packed indexes included, so repeating it for the life of the process
+    /// is not free. `put` marks each new index as it stores it. One whose
+    /// stored form does not read back identically stays unmarked, and so
+    /// shows as unverified, until the next start; playback never reads the
+    /// marker. Another revision ships in another build, which starts the pass
+    /// again.
     pub async fn fragment_index_validation_loop(self: Arc<Self>, shutdown: CancellationToken) {
         let mut ticker = tokio::time::interval(FRAGMENT_INDEX_VALIDATION_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2393,6 +2401,9 @@ impl JobManager {
                             remaining = report.remaining,
                             "validated a node-local fragment-index page"
                         );
+                    }
+                    if report.remaining == 0 {
+                        break;
                     }
                 }
                 Err(error) => {
@@ -13323,6 +13334,10 @@ mod tests;
 #[cfg(test)]
 #[path = "state/backfill_tests.rs"]
 mod backfill_tests;
+
+#[cfg(test)]
+#[path = "state/fragment_index_validation_tests.rs"]
+mod fragment_index_validation_tests;
 
 #[cfg(test)]
 #[path = "state/output_preparation_drain_tests.rs"]

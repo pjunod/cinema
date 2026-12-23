@@ -906,6 +906,12 @@ impl TranscodeManager {
         self.runtime_cache.as_path()
     }
 
+    /// Prepare the evidence copies of `file`'s audio are verified with.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn prepare_copied_audio_fixture(&self, file: &plurx_core::domain::MediaFile) {
+        self.vod.prepare_copied_audio_fixture(file).await;
+    }
+
     pub fn cache_location(&self) -> Option<(&std::path::Path, &str)> {
         self.cache
             .as_ref()

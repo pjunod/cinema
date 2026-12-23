@@ -2676,9 +2676,14 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
             .put_fragment_index(file_id, &index)
             .await
             .expect("copy index");
+        manager.vod.prepare_copied_audio_fixture(&file).await;
+        let cold = (codec == "aac" && rate == 48_000).then(|| new_manager("muxed-cold"));
+        if let Some(cold) = &cold {
+            cold.vod.prepare_copied_audio_fixture(&file).await;
+        }
         Box::pin(assert_muxed_audio_packets(
             &manager,
-            (codec == "aac" && rate == 48_000).then(|| new_manager("muxed-cold")),
+            cold,
             &req,
             &file,
             start.audio_delivery.as_ref().expect("published delivery"),
@@ -5551,6 +5556,7 @@ async fn split_copy_admission_prepares_every_soundtrack_only_for_an_eligible_cop
         .put_fragment_index(file_id, &index)
         .await
         .expect("copy index");
+    manager.vod.prepare_copied_audio_fixture(&actual_file).await;
     let mut current = SessionRequest {
         vod_copy_layout: Some(crate::transcode::VodCopyLayout::PendingV1),
         rolling_hls_layout: None,
@@ -5791,6 +5797,9 @@ async fn start_delayed_split(codec: &str, channels: u8, tracks: usize) -> Delaye
         .expect("split soundtracks prepare");
     assert_eq!(soundtracks.len(), tracks);
     assert!(soundtracks.iter().all(|(_, track)| !track.is_source_copy()));
+    // A muxed copy publishes only once its copied-audio evidence exists. Run
+    // the real pass, so a late soundtrack it could not prove fails the start.
+    manager.vod.prepare_copied_audio_fixture(&file).await;
     let started = create_local_vod(&manager, &request, "test")
         .await
         .expect("VOD start");
