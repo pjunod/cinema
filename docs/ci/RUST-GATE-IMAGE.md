@@ -132,6 +132,7 @@ Edit `docker/Dockerfile.rust-gate`, commit and push the branch, then:
 ```sh
 scripts/rust-gate-image publish          # dispatches rust-gate-image.yml on this branch, waits, prints the digest
 scripts/rust-gate-image pin sha256:<it>  # rewrites the pin in every lane
+python3 -m validation.recipe_pins        # names the recipe pins to review and --write (RECIPE-PINS.md)
 git commit -am 'ci(rust-gate): pin the image built from <change>'
 ```
 

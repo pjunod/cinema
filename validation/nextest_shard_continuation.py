@@ -24,6 +24,7 @@ import zipfile
 from validation import mirror_guard
 from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as r
+from validation import recipe_pins
 from validation import rust_units as units
 
 POLICY = 'workspace-nextest-shards-v1'
@@ -101,240 +102,34 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
  'validation/points.toml',
 }
 
-# Reviewed recipes, not a source-commit or pull-request exception. Different
-# workflow, selector, feature, image or nextest contracts need a new review.
-# main-fast-lane.yml re-reviewed for #1811's preflight `runs-on` high-cpu
-# label (67af36308): scheduling only; the compile/test recipe is unchanged.
-# main-fast-lane.yml, rust-units.yml and rust_units.py re-reviewed for the
-# requested lane (docs/ci/REQUESTED-LANE.md): job conditions now key on
-# `lane_requested` and the merge train's named-test path is gone; every
-# compile and test command, image and resource bound is unchanged.
-# rust_units.py re-reviewed: a shard now gives its tests a temp directory on
-# the checkout's filesystem instead of the container overlay, which resource
-# custody refuses; the nextest commands, filters and bounds are unchanged.
-# main-fast-lane.yml re-reviewed for the TV navigation evidence retention
-# (90 -> 14 days on its upload step); no compile or test step changes.
-# main-fast-lane.yml re-reviewed for worker_control_proof moving into the
-# pinned plurx-ci image (gcc for Kani's goto-cc): only that job's container,
-# prerequisite checks and ownership restore change; every compile and test
-# command, image and resource bound of the pinned recipes is unchanged.
-# rust-unit-inputs.toml re-reviewed for main a264d328b (#1986): one new
-# [[dynamic]] declaration for media_identity_reads_go_through_media_io's
-# source walk; no shard, recipe or existing declaration changes.
-# PR #1640 changes the Rust recipe to JUnit outcomes and requires positive
-# coverage before promotion. Both continuation sides still require the exact
-# reviewed recipe; receipts from the preceding recipe cannot cross this change.
-# Adaptive fixtures retain the bound static FFprobe and checkout-backed
-# scratch directory from the previous recipe. JUnit outcomes and positive
-# coverage still use the reviewed current-main continuation contract.
-# rust-units.yml and rust_units.py re-reviewed for shards of about 700 tests:
-# the shard cap, the gate's bound on the shard matrix and the selector's
-# request budget change; every compile and test command, filter, image and
-# resource bound is unchanged.
-# rust-units.yml and rust_units.py re-reviewed for per-test checkpoints
-# (docs/ci/RUST-UNIT-FANOUT.md §5a): nextest also writes its event stream, the
-# partition is sliced instead of hashed, and the verdict reads the log of a
-# shard that left no receipt. Isolation, test threads, stack, filters, image
-# and resource bounds are unchanged; a complete log still yields exactly its
-# report frames.
-# rust-units.yml, rust_units.py and rust-unit-inputs.toml re-reviewed for the AWS
-# fan-out (docs/ci/RUST-UNIT-FANOUT.md): with RUST_UNITS_FANOUT=aws a plan of two or more
-# shards runs as one shard job that sends its tests to spot VMs (validation/fanout/ci.py) and
-# prints one report frame per batch from the executors' checked results; validation/fanout/**
-# joins every crate's key. Without the variable every command, filter, image and bound is
-# unchanged, and a fan-out log still yields exactly its report frames.
-# The effort's archive and merge-base jobs select cluster support explicitly.
-# rust-units.yml re-reviewed: the merge-base check of failures now gives its tests a temp
-# directory on the checkout's filesystem, as the shards do (rust_units.py above), instead of
-# the container overlay that resource custody refuses; its nextest command, filters, image
-# and bounds are unchanged.
-# rust-units.yml re-reviewed for the archive VM route (docs/ci/RUST-UNIT-ARCHIVE-VM.md): with
-# the repository variable RUST_UNITS_ARCHIVE=aws the archive job builds on a scaler-launched VM
-# in a 56 GiB / 16 CPU container with 16 Cargo jobs, checking those bounds first. Without the
-# variable its runner, container and checked bounds are the compile pool's, unchanged. A new
-# second step fails the job on a runner that is not its route's. On both routes the archive
-# command, its filter and the image are unchanged; the build step also prints its time and
-# peak memory. No select, shard, verdict or merge-base step changes.
-# rust-units.yml re-reviewed for #2509: request two days for the shard archive
-# so Forgejo retains it for one full day. Test execution and verdict are unchanged.
-# main-fast-lane.yml re-reviewed for #2298: the preflight's `make history-check` step
-# and its comments leave the job (paperwork, scripts/land and main's landing check run the
-# audit now); every compile and test command, image and resource bound is unchanged.
-# rust_units.py and rust-units.yml re-reviewed for the merge-base check of failures (#2414,
-# #2417): its filter names a renamed binary by either id, keeps only failures whose binary the
-# merge-base builds (from a `cargo nextest list` of the merge-base) and runs no nextest when none
-# is left; classify labels the rest new at head. No select, shard, verdict, report or archive
-# step, command, image or bound changes. Re-reviewed again for #2417's hardening: a failing
-# filter command or an empty or unreadable merge-base listing now fails the step.
-# rust-units.yml and rust-unit-inputs.toml re-reviewed for #2418 (plurxd crate split, S1b):
-# rust-units.yml only adds the plurxd-base and plurxd-version receipt publish steps, the same
-# shape as every other crate's; rust-unit-inputs.toml adds the new crates' source to the census
-# and media_io_guard reads and keys store_result's guard to plurxd-base with crates/*/src/**.
-# No select, shard, verdict, report or archive step, command, image or bound changes.
-# rust-units.yml and rust-unit-inputs.toml re-reviewed for the plurxd-cluster crate (split C1):
-# rust-units.yml only adds the plurxd-cluster receipt publish step, the same shape as
-# plurxd-base's; rust-unit-inputs.toml adds crates/plurxd-cluster/src/** to the census and
-# media_io_guard reads. No select, shard, verdict, report or archive step, command, image or
-# bound changes.
-# Playback extraction adds one matching receipt publisher and the playback
-# source root to the existing census and media I/O guard inputs.
-# Telemetry adds a receipt publisher and source roots for the same two guards.
-# rust_units.py updates only the playback cache path in a disk floor comment.
-# HTTP failures resolve the exact test against the discovered base suite,
-# including the prior daemon library or binary, before classification.
-# The S4 and HTTP splits add media-core, app and HTTP receipts.
-# The HTTP census follows the new crate and keeps its sibling source reads.
-# Guard inputs cover the moved code and both activation-answer checks.
-# The upload uses its own crate key and path. Existing build and test steps,
-# historical binary IDs, source pairs and original run bindings stay fixed.
-# rust_units.py re-reviewed for package-scoped development checks: only a
-# workspace-scope dispatch can supply merge evidence. The lane's archive,
-# shard, verdict and merge-base commands and the continuation schema are unchanged.
-# The archive compiler uses a 16 MiB stack. Shards and merge-base tests retain
-# their existing 8 MiB test stack.
-# #2509 extends archive retention to two days to cover Forgejo rounding.
-# The archive command, selected tests, runner bounds and verdict are unchanged.
-# main-fast-lane.yml re-reviewed for the structural gate: a `structure` job
-# (scripts/ci-structure-check) replaces preflight as what the compile and test jobs wait
-# on, and the promotion gate requires it too; preflight still gates promotion. Every
-# compile and test command, filter, image and bound is unchanged.
-# rust_units.py re-reviewed for the shared evidence ledger: its evidence frames, JUnit reading,
-# nextest event stream and nextest runner move unchanged into validation/evidence.py, which
-# joins this harness and the manifest's; the frame prefixes, error class and every select,
-# shard, verdict, merge-base and archive command, filter, image and bound are unchanged.
-# rust_units.py and rust-units.yml re-reviewed for the symlinked test temp root: a shard and
-# the merge-base check now name their checkout-backed temp directory through a same-disk
-# symlink alias (rust_units.py test-tmp), so Linux runs see a symlinked TMPDIR as macOS does
-# and fixtures that skip the canonical temp root fail here instead of on a developer's Mac.
-# The nextest commands, filters, image, bounds and continuation schema are unchanged.
-# rust-units.yml re-reviewed for unit shards in one-job CI Fleet Firecracker VMs: only the shard
-# job's runs-on (ci-fleet-plurx-shards-v1), its container options (7168m, no swap, 3 CPUs,
-# cpuset 0-2) and the matching first-step cgroup bounds check change, plus comments. The image,
-# every select, shard, verdict, merge-base and archive command, filter and partition are unchanged.
-# rust-units.yml re-reviewed for measured shard VM sizing: only the shard job's container options
-# (4096m, no swap, 2 CPUs, cpuset 0-1), the matching cgroup bounds check and comments change.
-# Test threads (2), the image and every command, filter and partition are unchanged.
-# TV diagnostics upload separately. Rust compile and test steps are unchanged.
-# main-fast-lane.yml re-reviewed for scope-selected worker_control_proof: scope now decides
-# whether the proof's inputs changed (validation/worker_control_scope.py), so the job's own
-# input-selection step and its steps' `affected` conditions go, and the promotion gate takes
-# scope's `worker_control` to require success when selected and skipped otherwise. No Rust
-# compile or test command, filter, image or resource bound changes.
-# rust_units.py and rust-units.yml re-reviewed for the archive statement
-# (docs/ci/RUST-UNIT-BURST.md section 1): `plan` takes the archive it listed and
-# writes its size and SHA-256 into plan.json, and a shard (and the fan-out job)
-# refuses an archive the plan does not state before it runs anything. A shard
-# receipt names the digest it checked as `archive`, and the verdict's census
-# refuses a receipt whose digest is not the one its own plan states. The
-# workflow only passes `--archive` to the plan step (compile.yml's development
-# check does the same for `devcheck-plan`). No select, build, shard,
-# verdict or report command, image or bound changes, and the plan's other
-# fields are as before (`archive` is accepted beside `executor` below, and in
-# a shard receipt beside its other fields).
-# rust-units.yml re-reviewed for short-lived archives (validation/rust_unit_archives.py): the
-# archive job's new first-of-upload step sweeps rust-units archives older than two hours whose
-# run has finished, and the verdict's new last-but-one step drops its own run's archive when
-# every shard job succeeded and the verdict found no failure. Both are continue-on-error and
-# use the job token; no select, build, shard, verdict, report or merge-base command, filter,
-# image or bound changes, and the archive itself, its name and retention-days are unchanged.
-# rust_units.py re-reviewed for lane-featured development checks: `devcheck-features`
-# derives, from the workspace manifests, the features the lane's `plurxd/cluster` build
-# turns on for each crate a targeted compile.yml check names, and `local` passes
-# LANE_FEATURES. Workspace member dependencies must not be optional. No select, plan,
-# shard, verdict, merge-base or archive command, filter, image or bound changes.
-# rust-units.yml re-reviewed for the merge-base listing's features: the merge-base check
-# reads `plurxd/cluster` from the checked-out merge-base's plurxd manifest once and gives
-# `cargo nextest list` the same feature arguments as `cargo nextest run`, which already had
-# them; a merge-base with no `cluster` feature gets none. No select, plan, shard, verdict,
-# report or archive step, command, filter, image or bound changes.
-# rust_units.py re-reviewed for targeted dev checks naming direct member dependencies:
-# devcheck_features also gives each named crate's direct member dependencies the lane's
-# features (plurx-core/hiqlite-store for crates with no cluster feature). It feeds only
-# compile.yml's targeted units check; every lane select, shard, verdict, merge-base and
-# archive command, filter, image, bound and the continuation schema are unchanged.
-# main-fast-lane.yml re-reviewed for the Rust gate's Cargo jobs: rust_compile sizes Cargo with
-# `ci-cargo-jobs --profile check` and a new always() step prints the build's memory use. It is
-# the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
-# bound changes.
-# main-fast-lane.yml re-reviewed for reused gate passes: a new small job, rust_gate_reuse, looks
-# up an earlier pass on the same Rust inputs; rust_compile runs unless one was proved and
-# uploads a receipt after passing; the promotion gate accepts a skipped Rust gate only with that
-# proof. No unit select, build, shard, verdict or report command, filter, image or bound changes.
-# rust_units.py and rust-unit-inputs.toml re-reviewed for reuse across manifest edits
-# (#2546): an unrelated crate's key omits a feature forward its owner's unconditional
-# dev-dependency already turns on, and `adopt` may credit authenticated passes from up to
-# eight first parents to tests that read none of the changed run-time inputs. Such passes
-# appear only as a plan's `adopted` cases, or drop their crate from the plan, and
-# authenticate_observed refuses both, so a continuation never inherits one. The inputs
-# file changes only its comment; rust-units.yml only one summary line. No archive, shard, verdict
-# or merge-base command, filter, image, bound or outcome schema changes.
-# main-fast-lane.yml re-reviewed for the Rust gate's memory: rust_compile's container and its
-# bounds check go from 20 to 16 GiB. It is the Clippy gate; the unit stage's bounds, commands,
-# filters and images are unchanged.
-# rust-units.yml re-reviewed for a third CPU per shard: the shard job's container options (3 CPUs,
-# cpuset 0-2; memory unchanged), the matching cgroup bounds check, its nextest thread count (2 to 3)
-# and comments change. One process per test, the image and every filter and partition are unchanged.
-# main-fast-lane.yml re-reviewed for the macOS type-check: rust_compile gains one step,
-# `scripts/check-macos-cross`, after the Clippy gate, and its image is re-pinned to the build
-# that adds that target's rust-std. No unit select, build, shard, verdict or
-# report command, filter, image or bound changes.
-HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- # main-fast-lane.yml and rust-units.yml re-reviewed for the light class: their container
- # jobs that ran on `general` (preflight, paperwork, scope, structure, web_compile, the
- # promotion gate; rust-units select, verdict and gate) run on ci-fleet-plurx-light-v1, whose
- # VM has no swap, so --memory-swap goes and --memory/--cpus shrink. Every compile and test
- # command, filter, image, needs edge and shard step is unchanged.
- # Then for the heavy class: worker_control_proof and rust_compile, and in
- # rust-units.yml rust_units_baseline, run on ci-fleet-plurx-heavy-v1. Only
- # `runs-on` and its comments change; the archive keeps its compile-pool and
- # AWS routes.
- # Then web_compile alone went back to `general` and its earlier container
- # options: a guest cannot download its pinned tsc. No step changed.
- # Then worker_control_proof and rust_compile take 16 GiB containers, and
- # worker_control_proof ends by printing the job's memory use.
- '.github/workflows/main-fast-lane.yml': '08225b38b01f77b8f7daba790a94acef83a1d0c1308be1dd03c852c698fc69b9',
- # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
- # matrix expansion. The job condition still skips that plan and every
- # nonempty plan supplies the original shard list and runner steps.
- # The verdict job also publishes the new plurx-object-render crate's receipt, like every
- # other unit crate's. No other step changed.
- '.github/workflows/rust-units.yml': 'd38638d75fdf0b8a1a86b7edfb267fc3f27058f67c0c7743348047b937d31d39',
- 'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
- 'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
- 'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': '21db17ec90eb5de50afb48cdfcc349420228b0041b0b85f28273ff226f476826'}
-
-# The relocated manifest names the same two harness workflows at their new
-# paths. Different manifest bytes still require fresh evidence across the move.
+# Reviewed recipes, not a source-commit or pull-request exception. Each has its
+# pins under validation/recipe-pins (docs/ci/RECIPE-PINS.md): the workflows one
+# per job, the other files one each. The review of a change is its commit.
 RUST_INPUTS = 'validation/rust-unit-inputs.toml'
-# #2194 added validation/fanout/** to the relocated manifest (reviewed with the AWS
-# fan-out above); the pin follows those bytes.
-# #2379 re-reviewed both pins: rust_units.py gains the development-check receipts
-# (compile.yml, exact-input and workspace-key adoption) and the manifest's harness
-# names compile.yml, the validation import closure and the cargo-cache helpers. The
-# select, shard, verdict and merge-base recipes and every lane receipt are unchanged.
-# The plurxd-cluster crate (split C1) adds its source to the census and media_io_guard reads.
-# Declare the applied-view SQL walks and uncapped output directory.
-# S4 moves the seam census and serial VOD tests to plurxd-media-core and
-# extends SQL, media I/O and process guard reads to their new source roots.
-# The display-target test now reads the media runtime and the VOD refusal
-# census reads daemon callers. Both are dynamic inputs only.
-# The shared evidence ledger (validation/evidence.py) joins the manifest's harness.
-# #2701 (b497bd8e92) widens the daemon-wide census and inventory reads to
-# crates/plurxd*/src/** and declares their new walk sites: dynamic inputs only.
-# The root layout cleanup renames exempt globs only (docker/, formal/,
-# tests/workspaces/; brand/, swarm/ and the root example config are gone):
-# no unit input or harness file changes.
-# scripts/ci-source-times joins the manifest's harness: the Cargo cache action runs it
-# before the tests are built (docs/ci/CARGO-SOURCE-TIMES.md). No unit input changes.
-RELOCATED_RUST_INPUTS_SHA256 = '977c7880c76a264b5f2a0dbbc970447504496e72a2515f2d34cd9b0243f0068a'
+HARNESS = ('.config/nextest.toml', '.github/workflows/main-fast-lane.yml', '.github/workflows/rust-units.yml',
+           'rust-toolchain.toml', RUST_INPUTS, 'validation/evidence.py', 'validation/rust_units.py')
+# The manifest as it was before it named the harness workflows' new paths.
+# Only an origin that still has the old layout may use these bytes.
+UNRELOCATED_RUST_INPUTS_SHA256 = 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af'
+
+
+def require_reviewed_harness(path, raw, prior):
+    message = 'Unreviewed nextest compiler/workflow/runtime recipe'
+    if path == '.github/workflows/main-fast-lane.yml':
+        return  # projected_main_workflow has checked it
+    if path == RUST_INPUTS and not mirror_guard.has_forgejo_layout(prior):
+        r.require(retention.digest(raw) == UNRELOCATED_RUST_INPUTS_SHA256, message)
+    elif path.startswith('.github/workflows/'):
+        recipe_pins.require_reviewed_workflow(path.rsplit('/', 1)[-1], raw, message)
+    else:
+        recipe_pins.require_reviewed_file(path, raw, message)
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
 MANUAL_SCOPE_ENV = '        env:\n          GITHUB_TOKEN: ${{ github.token }}\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
 
 
-def projected_main_workflow(raw):
+def main_workflow_projection(raw):
     r.require(isinstance(raw, bytes), 'Missing main-lane workflow source')
     raw = mirror_guard.historical_recipe(raw)
     projected = raw.replace(MANUAL_SCOPE_ENV.encode(), MAIN_SCOPE_ENV.encode()) if raw.count(MANUAL_SCOPE_ENV.encode()) == 1 else raw
@@ -345,8 +140,14 @@ def projected_main_workflow(raw):
                   and projected[start:end].count(plumbing) == 1,
                   'Paperwork continuation plumbing escaped its original job')
         projected = projected.replace(plumbing, plumbing.splitlines(keepends=True)[0], 1)
-    r.require(retention.digest(projected) == HARNESS['.github/workflows/main-fast-lane.yml'],
-              'Main-lane compile/test recipe changed beyond exact authenticated-scope credential plumbing')
+    return projected
+
+
+def projected_main_workflow(raw):
+    projected = main_workflow_projection(raw)
+    recipe_pins.require_reviewed_workflow(
+        'main-fast-lane.yml', projected,
+        'Main-lane compile/test recipe changed beyond exact authenticated-scope credential plumbing')
     return projected
 
 
@@ -669,7 +470,7 @@ def reviewed_changes(record, candidate, universe):
     invalidated = set()
     for path, witness in changes.items():
         policy_path = mirror_guard.workflow_path(path, forgejo_layout=False)
-        r.require((path in TEST_INPUTS or path in RUNTIME_INPUTS or policy_path in retention.PROTOCOL_PATHS)
+        r.require((path in TEST_INPUTS or path in RUNTIME_INPUTS or retention.is_protocol_path(policy_path))
                   and (not path.startswith(('.github/', '.forgejo/')) or policy_path in {'.github/workflows/ci.yml', '.github/workflows/main-fast-lane.yml'}),
                   'Changed protected or unreviewed nextest input')
         r.require(isinstance(witness, dict)
@@ -723,14 +524,12 @@ def authenticate(api, record, binding, candidate, repository, *, current_run=Non
     for revision in (prior, candidate):
         workspace.check_workflow_environment(retention.git_bytes(revision, '.github/workflows/ci.yml').decode(),
                                              workspace.CURRENT_JOB)
-    for path, digest in HARNESS.items():
+    for path in HARNESS:
         old, new = retention.git_bytes(prior, path), retention.git_bytes(candidate, path)
         if path == '.github/workflows/main-fast-lane.yml':
             old, new = projected_main_workflow(old), projected_main_workflow(new)
-        if path == RUST_INPUTS and mirror_guard.has_forgejo_layout(prior):
-            digest = RELOCATED_RUST_INPUTS_SHA256
-        r.require(old is not None and retention.digest(old) == digest and old == new,
-                  'Unreviewed nextest compiler/workflow/runtime recipe')
+        r.require(old is not None and old == new, 'Unreviewed nextest compiler/workflow/runtime recipe')
+        require_reviewed_harness(path, new, prior)
     run = api.get(f'/actions/runs/{run_id}')
     r.require(run['repository']['id'] == repository and run['commit_sha'] == prior
               and run['workflow_id'] == 'main-fast-lane.yml' and run['trigger_event'] == 'pull_request'

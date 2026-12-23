@@ -35,7 +35,8 @@ class NextestShardContinuationTests(unittest.TestCase):
 
         def changed_workflow(revision, source_path):
             contents = read_source(revision, source_path)
-            return contents + b'\n# unexpected change\n' if source_path == path else contents
+            return (contents.replace(b'\n  shard:\n', b'\n  shard:\n    continue-on-error: true\n', 1)
+                    if source_path == path else contents)
 
         api.reset_mock()
         with patch.object(proof.retention, 'git_bytes', side_effect=changed_workflow):
