@@ -3047,6 +3047,43 @@ pub(crate) mod adaptive_outage_http_regressions {
         });
     }
 
+    /// A Claim that this worker never registered has no owner to wait for, so
+    /// it cannot stop a planned restart.
+    #[test]
+    fn http_outage_closes_an_attempt_that_never_registered_before_requiring_zero() {
+        run_owned(|fixture| {
+            Box::pin(async move {
+                let (_dir, runtime, _root, _client) =
+                    plurx_core::adaptive_resources::runtime::attempt_root::bookkeeping_fixture()
+                        .await;
+                let mut state = fixture.state().clone();
+                state.resource_runtime = Some(Arc::clone(&runtime));
+                let mut claim = claim_input(state.store.as_ref(), &state.node_id).await;
+                claim.worker_instance_id = runtime.owner().owner_id;
+                assert!(matches!(
+                    state
+                        .store
+                        .claim_adaptive_attempt(&claim)
+                        .await
+                        .expect("actual durable Claim"),
+                    AttemptMutation::Applied(_)
+                ));
+                let (original, token) = fixture.outage(Duration::from_secs(60)).await;
+                require_adaptive_outage_zero(&state, &original, token)
+                    .await
+                    .expect("the ownerless attempt is closed under the outage");
+                let status = state
+                    .store
+                    .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+                    .await
+                    .expect("actual status")
+                    .expect("same request");
+                assert_eq!(status.attempts[0].phase, AttemptPhase::Closed);
+                release_exact(&state, &original, token).await;
+            })
+        });
+    }
+
     #[test]
     fn http_outage_zero_rejects_released_claim_and_superseded_original_token() {
         run_owned(|fixture| {

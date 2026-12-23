@@ -22,6 +22,23 @@ Other LiveOnly roots remain unsupported for restart. Regressions:
 `transaction::typed::tests::planning::namespace_extinction`,
 `planning_exit::tests`, and the codec scope/audit tests.
 
+## 2026-12-23 — attempts that no worker registered
+
+A Claim commits before its worker registers. When the worker then refused the
+Register, restarted or never heard of it, the row stayed unclosed. It held the
+request's source domains, so the create could not use its next worker, and it
+blocked every later planned restart of that worker. The worker that the row
+names now closes it, when the registration is refused, when the origin cancels,
+at startup, and before a restart counts unclosed attempts.
+
+It closes a row only when no owner can exist. For its own process, it retires
+the attempt id in the registry first, so a late Register is refused. For an
+earlier process, it needs proof that every process of that run has ended (a
+reboot, or a container whose init was the daemon) and that none of that run's
+recorded custody is still charged. After a crash on the same boot outside a
+container there is no such proof, and the row stays held. An adopted attempt of
+an earlier run is not covered either. The Linux tests have not run yet.
+
 ## 2026-11-29 onward — landing and remaining qualification
 
 PR #1248 landed on main as `f85911a8a9f9`. The dated qualification entries

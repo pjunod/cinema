@@ -2042,6 +2042,38 @@ async fn boot(
     .await
 }
 
+/// Close what earlier runs of this node claimed and can no longer own, so the
+/// rows neither hold their requests' trial domains nor stop the next planned
+/// restart. Resource custody has already settled what those runs left behind;
+/// a run whose processes might survive keeps its rows. What this pass misses is
+/// closed when a restart is prepared.
+#[cfg(target_os = "linux")]
+pub(crate) async fn close_previous_adaptive_attempts(state: &AppState) {
+    use transcode::adaptive_attempts::{AttemptWorker, OwnerlessRows};
+    let Some(runtime) = state.resource_runtime.as_deref() else {
+        return;
+    };
+    let worker = AttemptWorker {
+        node_id: &state.node_id,
+        runtime,
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        state
+            .transcode
+            .close_ownerless_rows(worker, OwnerlessRows::PreviousInstances),
+    )
+    .await
+    {
+        Ok(Ok(0)) => {}
+        Ok(Ok(closed)) => tracing::info!(closed, "closed adaptive attempts of earlier runs"),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "an earlier run's adaptive attempt stays held");
+        }
+        Err(_) => tracing::warn!("closing earlier runs' adaptive attempts timed out"),
+    }
+}
+
 /// One startup line naming every capacity dimension this node could not
 /// measure and why. Admission refuses work that needs an Unknown dimension,
 /// so this is where a refused direct play or encode is first explained.
@@ -2209,6 +2241,8 @@ pub async fn boot_observing(
     {
         tracing::warn!(%error, "adaptive attempt root is unavailable");
     }
+    #[cfg(target_os = "linux")]
+    close_previous_adaptive_attempts(&state).await;
     state.live_tv.start_caption_probe();
     // Which artifact identity this node plans into, before anything can plan,
     // and the only time it is decided. It is part of every cache key the node

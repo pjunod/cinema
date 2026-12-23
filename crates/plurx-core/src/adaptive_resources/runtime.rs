@@ -383,6 +383,12 @@ impl NodeResourceRuntime {
         !self.recovered_bindings.is_empty()
     }
 
+    /// Only Linux can prove that every process of an earlier instance ended.
+    #[cfg(not(target_os = "linux"))]
+    pub fn previous_instance_settled(&self, _instance: uuid::Uuid) -> bool {
+        false
+    }
+
     #[cfg(not(target_os = "linux"))]
     pub fn has_unreconciled_custody(&self) -> bool {
         if self.ledger.finalization_support_present() {

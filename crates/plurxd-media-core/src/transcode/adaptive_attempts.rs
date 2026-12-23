@@ -45,6 +45,10 @@ pub(super) const PLANNING_TO_R_HANDOFF_BYTES: usize = 16 * 1024 * 1024;
 #[path = "adaptive_attempts/processed.rs"]
 mod processed;
 
+#[path = "adaptive_attempts/ownerless.rs"]
+mod ownerless;
+pub use ownerless::{AttemptWorker, OwnerlessRows};
+
 // One prepared product per attempt, moved once into adoption and never kept
 // in a collection, so the Finite variant's size costs nothing.
 #[allow(clippy::large_enum_variant)]
@@ -724,6 +728,9 @@ pub(super) fn projected_application_owner_bytes(
 
 pub(super) struct AdaptiveAttemptRegistry {
     slots: Mutex<[Option<AttemptRef>; MAX_LOCAL_ATTEMPTS]>,
+    /// Attempt ids closed without an owner, which may never register. Only
+    /// used while `slots` is locked.
+    retired: Mutex<std::collections::HashSet<Uuid>>,
     client: Mutex<Option<AttemptRootClient>>,
     /// Signalled when an attempt's coordinator or control future returns, so
     /// the manager reconciles at once instead of on its next repair tick.
@@ -935,6 +942,7 @@ impl Default for AdaptiveAttemptRegistry {
     fn default() -> Self {
         Self {
             slots: Mutex::new(std::array::from_fn(|_| None)),
+            retired: Mutex::new(std::collections::HashSet::new()),
             client: Mutex::new(None),
             task_returned: Arc::new(tokio::sync::Notify::new()),
         }
@@ -977,6 +985,14 @@ impl AdaptiveAttemptRegistry {
             } else {
                 Err("adaptive attempt identity collided with an existing owner")
             };
+        }
+        if self
+            .retired
+            .lock()
+            .map_err(|_| "retired adaptive attempts are uncertain")?
+            .contains(&attempt_id)
+        {
+            return Err("adaptive attempt was closed before it registered");
         }
         let vacant = slots
             .iter_mut()

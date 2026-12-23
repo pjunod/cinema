@@ -27,10 +27,31 @@ pub fn relay_response_with_limits_observed(
 
 #[cfg(target_os = "linux")]
 pub fn adaptive_prepare_fixture(worker_node_id: String) -> AdaptiveAttemptPrepareV1 {
+    adaptive_prepare_for(valid_start_request(), worker_node_id)
+}
+
+/// The same request for an actual user under a fresh route, so that a test can
+/// commit its Claim beside others.
+#[cfg(target_os = "linux")]
+pub fn adaptive_prepare_fixture_for_user(
+    worker_node_id: String,
+    user_id: i64,
+) -> AdaptiveAttemptPrepareV1 {
+    let mut recipe = valid_start_request();
+    recipe.principal = plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id };
+    recipe.incarnation_id = uuid::Uuid::new_v4().to_string();
+    recipe.request.request_id = Some(recipe.incarnation_id.clone());
+    adaptive_prepare_for(recipe, worker_node_id)
+}
+
+#[cfg(target_os = "linux")]
+fn adaptive_prepare_for(
+    mut recipe: RemoteStartRequest,
+    worker_node_id: String,
+) -> AdaptiveAttemptPrepareV1 {
     use plurx_core::store::adaptive_resource_attempts::{
         AttemptClaim, AttemptKey, MutationContext, RequestBinding, RequestKey,
     };
-    let mut recipe = valid_start_request();
     let request_key = RequestKey {
         request_id: uuid::Uuid::new_v4().to_string(),
         request_incarnation_id: uuid::Uuid::new_v4(),

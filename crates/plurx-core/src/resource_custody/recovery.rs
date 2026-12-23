@@ -4,6 +4,7 @@ use super::*;
 use crate::resource_custody::codec_v2::scratch::bootstrap::{rolling_copy_scratch, BootstrapFold};
 use crate::resource_custody::codec_v2::{self as v2, scratch::bootstrap::FrozenScratchV3};
 use rusqlite::Connection;
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Mutex;
@@ -319,6 +320,69 @@ impl PositivePreviousNamespaceExtinction {
     }
 }
 
+/// The earliest recorded owner after `old` whose registration proves that
+/// `old`'s PID namespace was destroyed.
+fn namespace_exit_witness<'a>(
+    options: &OpenOptions,
+    owners: &'a [(i64, OwnerIdentity)],
+    (old_rank, old): (i64, &OwnerIdentity),
+    current_rank: i64,
+) -> Option<&'a OwnerIdentity> {
+    let current = &options.owner;
+    let _held_installation_lock = &options.daemon_lock;
+    let current_is_live_init = || {
+        std::process::id() == 1
+            && current.daemon_process.pid == 1
+            && current.platform_domain.namespace.is_some()
+            && current.platform_domain.namespace == current_pid_namespace_token()
+    };
+    // `owners` is in registration order, so the first match is the earliest.
+    owners
+        .iter()
+        .filter(|(rank, _)| *rank > old_rank && *rank <= current_rank)
+        .map(|(_, candidate)| candidate)
+        .find(|candidate| {
+            super::planning_exit::previous_init_exited(old, candidate)
+                && (candidate.owner_id != current.owner_id
+                    || (same_owner(candidate, current) && current_is_live_init()))
+        })
+}
+
+/// Every recorded earlier daemon instance none of whose processes can still
+/// run: the machine has rebooted since, or that daemon was the init of a PID
+/// namespace that has been destroyed. An instance that is missing here may
+/// have left live children, so absence proves nothing about it.
+pub(crate) fn exited_previous_instances(
+    options: &OpenOptions,
+    connection: &Connection,
+) -> Result<BTreeSet<Uuid>, CustodyError> {
+    let current = &options.owner;
+    let owners = super::planning_exit::recorded_owners(connection)?;
+    let Some(current_rank) = owners
+        .iter()
+        .find(|(_, owner)| same_owner(owner, current))
+        .map(|(rank, _)| *rank)
+    else {
+        return Ok(BTreeSet::new());
+    };
+    Ok(owners
+        .iter()
+        .filter(|(_, old)| {
+            old.owner_id != current.owner_id
+                && old.node_id == current.node_id
+                && old.cluster_id == current.cluster_id
+        })
+        .filter(|(rank, old)| {
+            super::planning_exit::earlier_boot_of_same_node(old, current)
+                // Only an init's exit ends its children on the same boot.
+                || (old.daemon_process.pid == 1
+                    && namespace_exit_witness(options, &owners, (*rank, old), current_rank)
+                        .is_some())
+        })
+        .map(|(_, old)| old.owner_id)
+        .collect())
+}
+
 /// Select a witness for the old owner's PID namespace destruction from the
 /// complete validated journal, under the held installation lock. A recorded
 /// later same-boot init that either recycled the old nsfs token or is init of
@@ -356,30 +420,8 @@ pub(crate) fn prove_previous_namespace_extinction(
     {
         return Err(unavailable());
     }
-    let _held_installation_lock = &options.daemon_lock;
-    let current_is_live_init = || {
-        std::process::id() == 1
-            && current.daemon_process.pid == 1
-            && current.platform_domain.namespace.is_some()
-            && current.platform_domain.namespace == current_pid_namespace_token()
-    };
-    let mut witness: Option<(i64, &OwnerIdentity)> = None;
-    for (rank, candidate) in &owners {
-        let rank = *rank;
-        if !super::planning_exit::previous_init_exited(old, candidate) {
-            continue;
-        }
-        if rank <= old_rank
-            || rank > current_rank
-            || (candidate.owner_id == current.owner_id
-                && !(same_owner(candidate, current) && current_is_live_init()))
-            || witness.is_some_and(|(earliest, _)| earliest <= rank)
-        {
-            continue;
-        }
-        witness = Some((rank, candidate));
-    }
-    let (_, witness) = witness.ok_or_else(unavailable)?;
+    let witness = namespace_exit_witness(options, &owners, (old_rank, old), current_rank)
+        .ok_or_else(unavailable)?;
     let proof = PositivePreviousNamespaceExtinction {
         journal_id: recovered.journal_id,
         installation_id: recovered.installation_id,

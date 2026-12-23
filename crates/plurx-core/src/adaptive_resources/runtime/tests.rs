@@ -751,3 +751,98 @@ fn restored_bounded_active_root_has_an_unknown_task_peak_and_serializes_containe
     );
     assert_eq!(ledger.snapshot().expect("unchanged").used, vector(2));
 }
+
+/// An earlier instance is settled only when a reboot ended its processes and
+/// nothing it recorded is still charged. A same-boot crash outside a container
+/// proves neither.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_earlier_instance_settles_only_after_its_processes_and_charges_are_gone() {
+    let root = tempfile::tempdir().expect("durable TMPDIR fixture");
+    let earlier = |rebooted: bool| {
+        let mut owner = daemon_owner("fixture-node".into(), "fixture-cluster".into());
+        owner.owner_id = Uuid::new_v4();
+        // Not the init of a PID namespace, even when the tests run as one.
+        owner.daemon_process.pid = 4_242;
+        if rebooted {
+            owner.os_boot = BootIdentity::Known {
+                value: Uuid::new_v4(),
+                provider: "linux_kernel_boot_id".into(),
+                version: 1,
+            };
+        }
+        owner
+    };
+    let (charged, clean, crashed) = (earlier(true), earlier(true), earlier(false));
+    let (journal, _) = CustodyJournal::open(options(
+        root.path(),
+        charged.clone(),
+        InstallationContext::FirstInstallation,
+    ))
+    .expect("first instance");
+    let ledger = ResourceLedger::new(1, Metric::Known(vector(100))).expect("fixture ledger");
+    let (reservation, _) = ledger
+        .reserve(WorkloadDemand {
+            resources: Metric::Known(vector(2)),
+            limit_epoch: 1,
+            trial: false,
+        })
+        .expect("fixture binding");
+    let operation = Uuid::new_v4();
+    journal
+        .prepare(
+            operation,
+            PrepareBatch {
+                obligations: vec![NewObligation {
+                    runtime_binding: reservation.custody_binding(),
+                    allocation_epoch: 1,
+                    resources: vector(2),
+                    manifest: manifest(charged.owner_id),
+                }],
+                families: vec![FamilyRequest {
+                    family: journal.new_family(),
+                    roles: vec![(Role::Video, RoleTarget::New(0))],
+                }],
+                trial: false,
+            },
+            Instant::now() + Duration::from_secs(30),
+        )
+        .expect("prepare enqueued")
+        .wait()
+        .await
+        .expect("prepare committed");
+    journal.acknowledge(operation).expect("ack");
+    journal.drain().expect("first instance closed");
+    for owner in [&clean, &crashed] {
+        CustodyJournal::open(options(
+            root.path(),
+            owner.clone(),
+            InstallationContext::Existing,
+        ))
+        .expect("later instance")
+        .0
+        .drain()
+        .expect("later instance closed");
+    }
+    let runtime = NodeResourceRuntime::open(options(
+        root.path(),
+        daemon_owner("fixture-node".into(), "fixture-cluster".into()),
+        InstallationContext::Existing,
+    ))
+    .expect("this instance");
+    assert_eq!(runtime.accounting().expect("restored").used, vector(2));
+    assert!(runtime.previous_instance_settled(clean.owner_id));
+    assert!(
+        !runtime.previous_instance_settled(charged.owner_id),
+        "its restored custody is still charged"
+    );
+    assert!(
+        !runtime.previous_instance_settled(crashed.owner_id),
+        "its children may still run"
+    );
+    assert!(!runtime.previous_instance_settled(runtime.owner().owner_id));
+    assert!(
+        !runtime.previous_instance_settled(Uuid::new_v4()),
+        "never recorded here"
+    );
+}

@@ -1164,17 +1164,64 @@ impl NodeResourceRuntime {
         if state.invalid || state.native_overage_fenced || state.any_support() {
             return true;
         }
-        let active: Vec<_> = self
-            .recovered_bindings
-            .iter()
-            .filter_map(|(id, binding)| {
-                state
-                    .entries
-                    .contains_key(&binding.reservation)
-                    .then_some(*id)
-            })
-            .collect();
+        let active = self.active_recovered(&state, |_| true);
         drop(state);
+        self.any_unadopted(&active, quarantine_root)
+    }
+
+    /// Whether nothing of an earlier daemon instance can still run or hold
+    /// capacity: all its processes are proven to have ended, and no custody it
+    /// recorded is still charged here, unless this instance has adopted it.
+    /// `false` also covers an instance this node never recorded and one whose
+    /// processes might survive, as after a crash outside a container.
+    pub fn previous_instance_settled(&self, instance: Uuid) -> bool {
+        if instance == self.owner.owner_id || !self.journal.previous_instance_exited(instance) {
+            return false;
+        }
+        let recovered = &self.recovered;
+        let recorded = recovered
+            .obligations
+            .iter()
+            .map(|record| (record.owner_id, record.obligation_id));
+        let r_holders = recovered
+            .recovered_r_holders
+            .iter()
+            .map(|holder| (holder.current_owner_id, holder.obligation_id));
+        let s_holders = recovered
+            .recovered_s_holders
+            .iter()
+            .map(|holder| (holder.current_owner_id, holder.obligation_id));
+        let named: BTreeSet<Uuid> = recorded
+            .chain(r_holders)
+            .chain(s_holders)
+            .filter(|(owner, _)| *owner == instance)
+            .map(|(_, obligation)| obligation)
+            .collect();
+        let Ok(state) = self.ledger.inner.lock() else {
+            return false;
+        };
+        if state.invalid {
+            return false;
+        }
+        let active = self.active_recovered(&state, |id| named.contains(&id));
+        drop(state);
+        !self.any_unadopted(&active, None)
+    }
+
+    /// The selected restored obligations that the ledger still charges.
+    fn active_recovered(&self, state: &State, select: impl Fn(Uuid) -> bool) -> Vec<Uuid> {
+        self.recovered_bindings
+            .iter()
+            .filter(|(id, binding)| {
+                select(**id) && state.entries.contains_key(&binding.reservation)
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Whether any of these charged obligations has no committed adoption by
+    /// this instance, outside the optional canonical quarantine.
+    fn any_unadopted(&self, active: &[Uuid], quarantine_root: Option<&Path>) -> bool {
         let Ok(adoptions) = self.recovered_adoptions.lock() else {
             return true;
         };

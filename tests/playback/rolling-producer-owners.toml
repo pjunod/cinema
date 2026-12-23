@@ -5020,6 +5020,8 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 1
 "crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 1
 "crates/plurxd-media-core/src/test_files.rs" = 1
+# One scoped test thread races a Register against the ownerless Close; the scope joins it.
+"crates/plurxd-media-core/src/transcode/adaptive_attempts/ownerless.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/construct.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 1
@@ -5324,7 +5326,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/channel_subjects.rs" = 2
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 12
 "crates/plurxd-http/src/http/cluster_features.rs" = 1
-"crates/plurxd-http/src/http/cluster_operations.rs" = 15
+# The outage's ownerless-attempt sweep has the inventory read's 2 s bound. It owns no worker.
+"crates/plurxd-http/src/http/cluster_operations.rs" = 16
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 17
 # Native SQLite adds one bounded inventory wait.
 "crates/plurxd-http/src/http/desktop_control.rs" = 8
@@ -5343,7 +5346,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/context.rs" = 1
 "crates/plurxd-http/src/http/hls/control.rs" = 16
 "crates/plurxd-http/src/http/hls/create.rs" = 45
-"crates/plurxd-http/src/http/hls/create/adaptive_retry.rs" = 5
+# An ownerless local Close waits only until the create's original deadline.
+"crates/plurxd-http/src/http/hls/create/adaptive_retry.rs" = 6
 "crates/plurxd-http/src/http/hls/create/adaptive_retry/tests.rs" = 3
 "crates/plurxd-http/src/http/hls/link_receipts.rs" = 11
 "crates/plurxd-http/src/http/hls/media_session_restart_tests.rs" = 1
@@ -5444,7 +5448,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/transcode_copies.rs" = 4
 "crates/plurxd-http/src/https/admin.rs" = 3
 "crates/plurxd-http/src/https/transport.rs" = 7
-"crates/plurxd-http/src/lib.rs" = 8
+# One 5 s bound on the startup sweep of earlier runs' ownerless attempts. It owns no worker.
+"crates/plurxd-http/src/lib.rs" = 9
 "crates/plurxd-http/src/sharing.rs" = 26
 "crates/plurxd-http/src/sharing_connection_custody/daemon_tests.rs" = 1
 "crates/plurxd-http/src/sharing_diagnosis.rs" = 1
@@ -8244,7 +8249,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/internal_live_tv.rs" = 2
 "crates/plurxd-http/src/http/internal_media.rs" = 1
 # Adaptive placement drain test: +1 status() read of an in-process HTTP response.
-"crates/plurxd-http/src/http/internal_media_sessions.rs" = 9
+# One is the response status read by a Register refusal test.
+"crates/plurxd-http/src/http/internal_media_sessions.rs" = 10
 # The typed child adaptation uses the one existing Jellyfin media-session
 # owner.
 "crates/plurxd-http/src/http/items.rs" = 1
@@ -8382,6 +8388,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/subtitles/tests.rs" = 1
 "crates/plurxd-media-core/src/test_files.rs" = 1
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 2
+# The same scoped test thread, not a process.
+"crates/plurxd-media-core/src/transcode/adaptive_attempts/ownerless.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/construct.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 5
@@ -9621,6 +9629,8 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 3
 "crates/plurxd-media-core/src/subtitle_translation/read_attestation.rs" = 1
 "crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 5
+# The same test's start barrier, not a process wait.
+"crates/plurxd-media-core/src/transcode/adaptive_attempts/ownerless.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/cache.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/control.rs" = 6
 "crates/plurxd-media-core/src/transcode/manager/produce.rs" = 8

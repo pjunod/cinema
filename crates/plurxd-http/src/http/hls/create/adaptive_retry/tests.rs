@@ -1,6 +1,7 @@
 //! Real SQLite request/attempt transactions through the production coordinator.
-//! No worker or native graph is registered: the absent-owner cancellation path
-//! may Fence, but these tests never invent a worker Close or native receipt.
+//! No worker or native graph is registered. Without resource custody the
+//! absent-owner cancellation path may only Fence; with it, the worker's own
+//! ownerless Close runs. No test invents a worker Close or native receipt.
 use super::*;
 use plurx_core::{
     domain::MediaSessionRequestClaim,
@@ -1024,4 +1025,87 @@ fn a_draining_or_restarted_worker_refuses_register_without_ending_the_create() {
         ));
         assert!(remote_placement_count(RemotePlacementOutcome::Failed) > failed);
     }
+}
+
+/// Two attempts of a source-scoped create name the same source domains, so the
+/// next worker can claim only after the first attempt is Closed. A worker that
+/// refused before registering has to close it within the create's own cutoff.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_source_scoped_create_reaches_the_next_worker_after_an_unregistered_attempt() {
+    use plurx_core::adaptive_resources::runtime::attempt_root;
+    use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary};
+    let (_dir, runtime, _root, _client) = attempt_root::bookkeeping_fixture().await;
+    let mut state = crate::http::internal_media_sessions::output_capture_test_state();
+    state.resource_runtime = Some(std::sync::Arc::clone(&runtime));
+    let library = state
+        .store
+        .create_library(&NewLibrary {
+            name: "scoped".into(),
+            paths: vec!["/media/scoped".into()],
+            kind: LibraryKind::Movies,
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = state
+        .store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "scoped".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let file = state
+        .store
+        .upsert_file(
+            item,
+            "/media/scoped/source.mkv",
+            10,
+            100,
+            &Default::default(),
+        )
+        .await
+        .expect("file");
+    let generation = state
+        .store
+        .playback_planning_snapshot(file, &[])
+        .await
+        .expect("planning row")
+        .expect("planning snapshot")
+        .generation;
+    let scope = state
+        .store
+        .adaptive_source_scope(file, 10, 100, generation)
+        .await
+        .expect("source scope")
+        .expect("scanned source");
+    assert!(!scope.resource_keys.is_empty());
+
+    let (_, mut first) = request(&state).await;
+    first.worker_instance_id = runtime.owner().owner_id;
+    first.domains = scope.attempt_domains(&state.node_id);
+    first.binding.planning_generation = generation;
+    first.binding.source_scope = Some(scope.clone());
+    let mut context = AdaptiveOriginContext::new(first.binding.clone());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let first = claim(&state, &mut context, first, deadline).await;
+    let mut next = candidate(&first, "next-worker");
+    next.domains = scope.attempt_domains("next-worker");
+
+    fence_original(&state, &mut context, &first, deadline)
+        .await
+        .expect("the refused attempt is fenced");
+    assert!(
+        policy_refusal_retry_ready(&state, &first, deadline).await,
+        "the worker closed what it never registered"
+    );
+    let next = claim(&state, &mut context, next, deadline).await;
+    assert_eq!(next.key.ordinal, 2);
+    assert!(tokio::time::Instant::now() < deadline);
 }

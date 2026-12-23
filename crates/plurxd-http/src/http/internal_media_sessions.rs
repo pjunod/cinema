@@ -509,6 +509,37 @@ pub(crate) async fn adaptive_attempt_prepare(
     }
 }
 
+/// A refused Register leaves its committed Claim without an owner. Close it
+/// before the refusal is sent, so the origin finds the row closed and can use
+/// its next worker. The Store calls carry their own bound, and an origin
+/// without a quorum could not fence the row either.
+#[cfg(target_os = "linux")]
+async fn close_refused_registration(
+    state: &AppState,
+    claim: &plurx_core::store::adaptive_resource_attempts::AttemptClaim,
+) {
+    let Some(runtime) = state.resource_runtime.as_deref() else {
+        return;
+    };
+    let worker = crate::transcode::adaptive_attempts::AttemptWorker {
+        node_id: &state.node_id,
+        runtime,
+    };
+    match state
+        .transcode
+        .close_refused_registration(worker, claim)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(target: "plurxd::http::internal_media_sessions",
+            attempt_id = %claim.key.attempt_id,
+            "a refused adaptive registration stays held: its owner may still exist"),
+        Err(error) => tracing::warn!(target: "plurxd::http::internal_media_sessions",
+            attempt_id = %claim.key.attempt_id, %error,
+            "a refused adaptive registration stays held"),
+    }
+}
+
 /// Authentication and bounded body decoding are performed once by the SAME
 /// existing Prepare route before this private versioned dispatch.
 #[cfg(target_os = "linux")]
@@ -535,6 +566,7 @@ async fn adaptive_attempt_causal_prepare(
                     runtime.owner().owner_id != prepare.claim.worker_instance_id
                 })
             {
+                close_refused_registration(state, &prepare.claim).await;
                 return StatusCode::CONFLICT.into_response();
             }
             // Original registered replay does not acquire fresh restart or
@@ -548,9 +580,11 @@ async fn adaptive_attempt_causal_prepare(
                 Err(error) => Err(error),
                 Ok(None) => {
                     if state.cluster.authority().admit() != Some(prepare.claim.serving_generation) {
+                        close_refused_registration(state, &prepare.claim).await;
                         return StatusCode::CONFLICT.into_response();
                     }
                     let Some(admission) = state.cluster.try_restart_admission().await else {
+                        close_refused_registration(state, &prepare.claim).await;
                         return RemoteStartError::RestartDrain.into_response();
                     };
                     state
@@ -821,6 +855,32 @@ async fn adaptive_attempt_staged_adopt(
     }
 }
 
+/// Close a cancelled attempt that this worker never registered. `Ok(false)`
+/// changed nothing: an owner exists, or its absence is not proven. After an
+/// error the row may already be fenced, and a later trigger closes it.
+#[cfg(target_os = "linux")]
+pub(crate) async fn close_cancelled_ownerless(
+    state: &AppState,
+    fence: &plurx_core::store::adaptive_resource_attempts::AttemptFence,
+) -> Result<bool, String> {
+    let Some(runtime) = state.resource_runtime.as_deref() else {
+        return Ok(false);
+    };
+    let worker = crate::transcode::adaptive_attempts::AttemptWorker {
+        node_id: &state.node_id,
+        runtime,
+    };
+    state
+        .transcode
+        .close_cancelled_ownerless(worker, fence)
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(target: "plurxd::http::internal_media_sessions",
+                attempt_id = %fence.key.attempt_id, %error,
+                "a cancelled adaptive attempt without an owner stays held");
+        })
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) async fn adaptive_attempt_cancel(
     State(state): State<AppState>,
@@ -843,9 +903,15 @@ pub(crate) async fn adaptive_attempt_cancel(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let receiver = match state.transcode.begin_adaptive_cancel(fence) {
+    let receiver = match state.transcode.begin_adaptive_cancel(fence.clone()) {
         Ok(receiver) => receiver,
-        Err(_) => return StatusCode::CONFLICT.into_response(),
+        Err(_) => {
+            return match close_cancelled_ownerless(&state, &fence).await {
+                Ok(true) => StatusCode::ACCEPTED.into_response(),
+                Ok(false) => StatusCode::CONFLICT.into_response(),
+                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            }
+        }
     };
     match tokio::time::timeout(Duration::from_secs(5), receiver).await {
         Ok(Ok(Ok(()))) => StatusCode::ACCEPTED.into_response(),
@@ -2267,6 +2333,243 @@ mod tests {
         root.shutdown(Instant::now() + Duration::from_secs(1))
             .await
             .expect("no attempt retains the root");
+    }
+
+    /// A create's committed Claim on this node for the given instance.
+    #[cfg(target_os = "linux")]
+    async fn claimed_prepare(
+        state: &AppState,
+        worker: uuid::Uuid,
+        generation: u64,
+    ) -> crate::media_sessions::AdaptiveAttemptPrepareV1 {
+        use plurx_core::store::adaptive_resource_attempts::AttemptMutation;
+        let user = state
+            .store
+            .create_user(
+                &format!("ownerless-{}", uuid::Uuid::new_v4()),
+                "unused-fixture-hash",
+                false,
+            )
+            .await
+            .expect("local user");
+        let mut prepare = crate::media_sessions::test_support::adaptive_prepare_fixture_for_user(
+            state.node_id.clone(),
+            user.id,
+        );
+        prepare.claim.worker_instance_id = worker;
+        prepare.claim.serving_generation = generation;
+        assert!(prepare.is_valid());
+        let claim = &prepare.claim;
+        assert!(matches!(
+            state
+                .store
+                .claim_media_session_request(
+                    &claim.binding.principal,
+                    &claim.binding.key.request_id,
+                    &claim.binding.request_fingerprint,
+                    &claim.binding.playback_id,
+                    &claim.binding.key.request_incarnation_id.to_string(),
+                    claim.context.now_ms,
+                    claim.binding.original_deadline_ms,
+                )
+                .await
+                .expect("root request"),
+            plurx_core::domain::MediaSessionRequestClaim::Acquired { .. }
+        ));
+        assert!(matches!(
+            state
+                .store
+                .claim_adaptive_attempt(claim)
+                .await
+                .expect("durable Claim"),
+            AttemptMutation::Applied(_)
+        ));
+        prepare
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn attempt_phase(
+        state: &AppState,
+        claim: &plurx_core::store::adaptive_resource_attempts::AttemptClaim,
+    ) -> plurx_core::store::adaptive_resource_attempts::AttemptPhase {
+        state
+            .store
+            .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+            .await
+            .expect("attempt status")
+            .expect("durable request")
+            .attempts[0]
+            .phase
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn register_status(
+        state: &AppState,
+        client: &plurx_core::adaptive_resources::runtime::attempt_root::AttemptRootClient,
+        prepare: crate::media_sessions::AdaptiveAttemptPrepareV1,
+    ) -> StatusCode {
+        let funding = AdaptiveRpcReply::admit(|| {
+            client.reserve_reply().map_err(|error| format!("{error:?}"))
+        })
+        .unwrap_or_else(|_| panic!("reply custody"));
+        adaptive_attempt_causal_prepare(
+            state,
+            crate::media_sessions::AdaptiveAttemptPrepareControlV2::Register {
+                version: crate::media_sessions::ADAPTIVE_CAUSAL_PREPARE_VERSION,
+                prepare,
+            },
+            funding,
+        )
+        .await
+        .status()
+    }
+
+    /// The refusal closes the Claim that no owner will ever hold, and the same
+    /// Register stays refused once the worker serves again.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_register_refused_by_a_drain_is_closed_and_its_replay_stays_refused() {
+        use plurx_core::adaptive_resources::runtime::attempt_root;
+        use plurx_core::store::adaptive_resource_attempts::AttemptPhase;
+        let (_dir, runtime, _root, client) = attempt_root::bookkeeping_fixture().await;
+        let mut state = output_capture_test_state();
+        state.resource_runtime = Some(std::sync::Arc::clone(&runtime));
+        let generation = state.cluster.authority().admit().expect("serving worker");
+        let prepare = claimed_prepare(&state, runtime.owner().owner_id, generation).await;
+        let token = state
+            .cluster
+            .operations()
+            .prepare_restart_fence(u64::try_from(unix_ms()).expect("clock") + 60_000)
+            .await
+            .expect("restart drain");
+        assert_eq!(
+            register_status(&state, &client, prepare.clone()).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            attempt_phase(&state, &prepare.claim).await,
+            AttemptPhase::Closed
+        );
+        state
+            .cluster
+            .operations()
+            .cancel_outage_fence(token, 0)
+            .await;
+        assert_eq!(
+            register_status(&state, &client, prepare.clone()).await,
+            StatusCode::PRECONDITION_REQUIRED
+        );
+        assert_eq!(
+            state
+                .transcode
+                .adaptive_attempt_local_status(prepare.claim.key.attempt_id)
+                .await,
+            "not_registered"
+        );
+    }
+
+    /// A Register quoted by an earlier instance or an earlier serving
+    /// generation is closed too, unless that instance's children may survive.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_register_for_an_earlier_instance_or_generation_is_closed_when_proven() {
+        use plurx_core::adaptive_resources::runtime::attempt_root;
+        use plurx_core::store::adaptive_resource_attempts::AttemptPhase;
+        let (_dir, runtime, _root, client, earlier) =
+            attempt_root::restarted_bookkeeping_fixture().await;
+        let mut state = output_capture_test_state();
+        state.resource_runtime = Some(std::sync::Arc::clone(&runtime));
+        let generation = state.cluster.authority().admit().expect("serving worker");
+        for (instance, generation, expected) in [
+            (earlier.rebooted, generation, AttemptPhase::Closed),
+            (
+                runtime.owner().owner_id,
+                generation + 1,
+                AttemptPhase::Closed,
+            ),
+            (earlier.crashed, generation, AttemptPhase::Provisional),
+            (uuid::Uuid::new_v4(), generation, AttemptPhase::Provisional),
+        ] {
+            let prepare = claimed_prepare(&state, instance, generation).await;
+            assert_eq!(
+                register_status(&state, &client, prepare.clone()).await,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(attempt_phase(&state, &prepare.claim).await, expected);
+        }
+    }
+
+    /// The origin's own Fence is the one applied, so its later replay of that
+    /// Fence is recognised.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cancel_without_an_owner_closes_the_attempt() {
+        use plurx_core::adaptive_resources::runtime::attempt_root;
+        use plurx_core::store::adaptive_resource_attempts::{
+            AttemptFence, AttemptMutation, AttemptPhase, MutationContext,
+        };
+        let (_dir, runtime, _root, _client) = attempt_root::bookkeeping_fixture().await;
+        let mut state = output_capture_test_state();
+        state.resource_runtime = Some(std::sync::Arc::clone(&runtime));
+        let claim = claimed_prepare(&state, runtime.owner().owner_id, 1)
+            .await
+            .claim;
+        let fence = AttemptFence {
+            context: MutationContext {
+                operation_id: uuid::Uuid::new_v4(),
+                expected_request_sequence: 1,
+                expected_attempt_sequence: 1,
+                now_ms: unix_ms(),
+            },
+            binding: claim.binding.clone(),
+            key: claim.key.clone(),
+            cancel_request: false,
+        };
+        assert!(state
+            .transcode
+            .begin_adaptive_cancel(fence.clone())
+            .is_err());
+        assert_eq!(close_cancelled_ownerless(&state, &fence).await, Ok(true));
+        assert_eq!(attempt_phase(&state, &claim).await, AttemptPhase::Closed);
+        assert!(matches!(
+            state
+                .store
+                .fence_adaptive_attempt(&fence)
+                .await
+                .expect("origin replay"),
+            AttemptMutation::Replay(_)
+        ));
+        assert_eq!(
+            close_cancelled_ownerless(&state, &fence).await,
+            Ok(true),
+            "a repeated Cancel is settled already"
+        );
+    }
+
+    /// A row of this process may still be about to register, and a crashed
+    /// instance's children may still run. Only proven rows close at startup.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn startup_closes_only_the_rows_of_proven_earlier_instances() {
+        use plurx_core::adaptive_resources::runtime::attempt_root;
+        use plurx_core::store::adaptive_resource_attempts::AttemptPhase;
+        let (_dir, runtime, _root, _client, earlier) =
+            attempt_root::restarted_bookkeeping_fixture().await;
+        let mut state = output_capture_test_state();
+        state.resource_runtime = Some(std::sync::Arc::clone(&runtime));
+        let rebooted = claimed_prepare(&state, earlier.rebooted, 1).await.claim;
+        let crashed = claimed_prepare(&state, earlier.crashed, 1).await.claim;
+        let live = claimed_prepare(&state, runtime.owner().owner_id, 1)
+            .await
+            .claim;
+        crate::close_previous_adaptive_attempts(&state).await;
+        for (claim, expected) in [
+            (&rebooted, AttemptPhase::Closed),
+            (&crashed, AttemptPhase::Provisional),
+            (&live, AttemptPhase::Provisional),
+        ] {
+            assert_eq!(attempt_phase(&state, claim).await, expected);
+        }
     }
 
     /// A durable route this node does not own, already outside its lease.
