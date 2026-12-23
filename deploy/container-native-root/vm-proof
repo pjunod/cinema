@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""Prove the container native root kit in a fresh, disposable x86-64 Linux VM.
+
+    cp /etc/machine-id /etc/plurx-disposable-vm      # "this machine may be wrecked"
+    sudo ./vm-proof run --image IMAGE --tests BINARY --build-root PATH
+    sudo reboot                                       # when `run` asks for it
+    sudo ./vm-proof resume
+
+NEVER run this on a machine anyone uses. It installs and removes the kit,
+kills a daemon, causes an out-of-memory kill and re-executes systemd. It
+refuses unless systemd reports a virtual machine, the marker file above holds
+this machine's own id, and Docker has no containers. A production VM also
+reports a virtual machine, which is why the marker is always required.
+
+It downloads nothing. It needs, already in the VM:
+  IMAGE        the plurxd image for linux/amd64, loaded into Docker
+  BINARY       plurx-core's unit-test binary, built from the same commit against
+               a glibc no newer than the image's:
+               cargo test -p plurx-core --lib --features fixtures --no-run
+  PATH         the absolute path of the checkout BINARY was compiled in; its
+               fixtures write below that path, which is mounted in the container
+and this checkout's deploy/ directory around this script.
+
+Results go to /srv/plurx-proof: result.json, and one log per phase. Exit
+status: 0 all proven, 1 a phase failed, 2 refused to run, 3 reboot and resume.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+KIT = Path(__file__).resolve().parent
+DEPLOY = KIT.parent
+WORK = "/srv/plurx-proof"
+MARKER = "/etc/plurx-disposable-vm"
+KIT_STATE = "/etc/plurx-native-root"
+
+SLICE = "plurx-cinema.slice"
+SERVICE = "plurx-native-root.service"
+SLICE_CGROUP = f"/sys/fs/cgroup/plurx.slice/{SLICE}"
+NATIVE = f"{SLICE_CGROUP}/{SERVICE}/native"
+REFUSAL = "no delegated native root"
+URL = "http://127.0.0.1:32400/readyz"
+
+# Sized for this proof only; they are not a recommendation.
+UID = 1500
+MEMORY_MAX = 1024**3
+PIDS_MAX = 256
+MEMORY_LOW = 512 * 1024**2
+LEAF_LIMITS = "134217728,16"
+LEAF_TOO_LARGE = f"{2 * MEMORY_MAX},16"
+
+BORN_INSIDE = "strict_atomic_launch_is_born_inside_original_domain"
+# The existing ignored kernel tests, run inside the container's boundary.
+KERNEL_TESTS = (
+    BORN_INSIDE,
+    "strict_native_memory_limit_kills_original_allocating_root",
+    "strict_native_pids_limit_refuses_descendant_threads",
+    "strict_native_pids_limit_refuses_descendant_forks",
+    "strict_root_exit_does_not_prove_descendant_extinction",
+    "strict_drop_retains_original_domain_until_descendants_close",
+    "strict_exec_failure_retains_original_root_and_domain_custody",
+    "strict_preclone_refusal_preserves_original_unentered_domain",
+    "strict_sandbox_denies_controller_namespace_and_descriptor_escape",
+    "strict_restricted_ffmpeg_uses_original_fd_three_four_and_nine",
+    "delegated_root_outlives_the_thread_that_launched_it",
+    "strict_native_empty_domain_configures_limits_and_proves_extinction",
+    "repeated_unused_domain_drop_removes_original_names_and_reuses_fixed_slots",
+)
+# The daemon's own admission, factory and FFmpeg path, output checked.
+COPY_TEST = "bounded_native_copy_publishes_valid_media_and_refunds_after_leaf_close"
+INDEXED_TEST = "bounded_native_indexed_avc_publishes_and_refunds_same_output_role"
+
+
+class Failed(Exception):
+    """The proof does not hold."""
+
+
+def require(condition: object, message: str) -> None:
+    if not condition:
+        raise Failed(message)
+
+
+def guard(root: Path, virtual: bool, containers: str, euid: int, fresh: bool) -> list[str]:
+    """Why this machine must not be used; empty when it may be."""
+    problems = []
+    if euid != 0:
+        problems.append("run it as root")
+    if not virtual:
+        problems.append("systemd-detect-virt does not report a virtual machine")
+    try:
+        identity = (root / "etc/machine-id").read_text().strip()
+        marker = (root / MARKER.lstrip("/")).read_text().strip()
+    except OSError:
+        identity, marker = "", "missing"
+    if not identity or marker != identity:
+        problems.append(f"{MARKER} does not hold this machine's id; only create it in a VM you will delete")
+    if fresh:
+        if containers.strip():
+            problems.append("Docker already has containers")
+        for used in (WORK, KIT_STATE, "/srv/plurx", "/var/lib/plurx", "/etc/systemd/system/plurx.slice",
+                     "/etc/systemd/system/plurxd.service", f"/etc/systemd/system/{SERVICE}"):
+            if (root / used.lstrip("/")).exists():
+                problems.append(f"{used} exists: not a fresh machine")
+    return problems
+
+
+class Proof:
+    def __init__(self, state: dict):
+        self.state = state
+        self.log = None
+
+    # -- plumbing ---------------------------------------------------------
+
+    def run(self, *argv: str, code: int | None = 0, env: dict | None = None, timeout: int = 180) -> str:
+        """Run and log a command; `code` None accepts any exit status."""
+        done = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                              errors="replace", env={**os.environ, **(env or {})}, timeout=timeout)
+        self.note(f"$ {' '.join(argv)}\n{done.stdout}[exit {done.returncode}]")
+        if code is not None and done.returncode != code:
+            raise Failed(f"{' '.join(argv[:4])} exited {done.returncode}, expected {code}: {done.stdout.strip()[-600:]}")
+        return done.stdout
+
+    def note(self, text: str) -> None:
+        print(text, file=self.log, flush=True)
+
+    def compose(self, mode: str, *command: str, restart: str = "unless-stopped") -> str:
+        """`mode`: base (the default install), kit, or kit plus leaf limits."""
+        files = [DEPLOY / "docker-compose.yml"]
+        if mode != "base":
+            files.append(KIT / "docker-compose.native-root.example.yml")
+        if mode not in ("base", "kit"):
+            extra = Path(WORK, "leaf-limits.yml")
+            extra.write_text(f'services:\n  plurxd:\n    environment:\n      PLURX_NATIVE_CGROUP_LEAF_LIMITS: "{mode}"\n')
+            files.append(extra)
+        selected = [part for name in files for part in ("-f", str(name))]
+        return self.run("docker", "compose", "--project-directory", str(DEPLOY), *selected, *command, env={
+            "PLURX_IMAGE": self.state["image"], "PLURX_DATA": f"{WORK}/data", "PUID": str(UID), "PGID": str(UID),
+            "PLURX_CONTAINER_RESTART_POLICY": restart,
+        })
+
+    def up(self, mode: str, *more: str, restart: str = "unless-stopped") -> None:
+        self.compose(mode, "up", "-d", "--no-build", "--pull", "never", "--no-deps", *more, "plurxd", restart=restart)
+
+    def container(self) -> dict:
+        shown = json.loads(self.run("docker", "inspect", "--type", "container", "plurxd"))[0]
+        return {"id": shown["Id"], "restarts": shown["RestartCount"], **shown["State"]}
+
+    def ready(self, not_pid: int = 0) -> dict:
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(URL, timeout=2) as answer:
+                    now = self.container()
+                    if answer.status == 200 and now["Running"] and now["Pid"] != not_pid:
+                        return now
+            except (OSError, urllib.error.URLError):
+                pass
+            time.sleep(1)
+        self.run("docker", "logs", "--tail", "80", "plurxd", code=None)
+        raise Failed("plurxd was not ready within 90 seconds")
+
+    def refusals(self, since: str) -> list[str]:
+        """The daemon's startup verdicts, once it has had to give one."""
+        logs = self.run("docker", "logs", "--since", since, "plurxd")
+        return [line for line in logs.splitlines() if REFUSAL in line]
+
+    def setup(self, *command: str, code: int = 0) -> str:
+        return self.run(str(KIT / "setup"), *command, code=code)
+
+    def install(self) -> str:
+        return self.setup("install", "--uid", str(UID), "--memory-max", str(MEMORY_MAX),
+                          "--pids-max", str(PIDS_MAX), "--daemon-memory-low", str(MEMORY_LOW))
+
+    def accepted(self, **wait: int) -> dict:
+        now = self.ready(**wait)
+        require(not self.refusals(now["StartedAt"]), "the daemon refused the root")
+        self.run(str(KIT / "check"))
+        return now
+
+    def tests(self, *names: str, code: int | None = 0) -> str:
+        """Run unit tests by name inside the same boundary as the daemon."""
+        libraries = "/usr/lib/jellyfin-ffmpeg"
+        inside = [
+            "docker", "run", "--rm", "--pull", "never", "--network", "none", "--user", f"{UID}:{UID}",
+            "--cgroupns", "host", "--cgroup-parent", SLICE, "--cap-drop", "ALL",
+            "--security-opt", f"seccomp={KIT / 'seccomp.json'}", "--security-opt", "no-new-privileges:true",
+            "-v", "/sys/fs/cgroup:/sys/fs/cgroup:rw", "-v", f"{self.state['tests']}:/proof/tests:ro",
+            "-v", f"{WORK}/build:{self.state['build_root']}",
+            "-e", f"PLURX_TEST_CGROUP_ROOT={NATIVE}", "-e", f"PLURX_TEST_FINITE_NATIVE_ROOT={NATIVE}",
+            "-e", f"PLURX_TEST_FFMPEG={libraries}/ffmpeg", "-e", f"PLURX_TEST_FFMPEG_LIBDIR={libraries}/lib",
+            "--entrypoint", "/proof/tests", self.state["image"],
+        ]
+        listed = [line.removesuffix(": test") for line in self.run(*inside, "--list", "--ignored").splitlines()]
+        paths = []
+        for name in names:
+            found = [path for path in listed if path.endswith("::" + name)]
+            require(len(found) == 1, f"the test binary has {len(found)} ignored tests named {name}")
+            paths += found
+        output = self.run(*inside, "--exact", "--ignored", "--nocapture", "--test-threads=1", *paths, code=code)
+        if code == 0:
+            require(f"test result: ok. {len(names)} passed; 0 failed" in output, f"not all of {len(names)} tests ran")
+        return output
+
+    def leaves(self) -> list[str]:
+        return sorted(entry.name for entry in Path(NATIVE).iterdir() if entry.is_dir())
+
+    def residue(self) -> dict:
+        stat = dict(line.split() for line in Path(NATIVE, "cgroup.stat").read_text().splitlines())
+        return {"leaves": stat["nr_descendants"], "dying": stat["nr_dying_descendants"],
+                "charged_bytes": Path(NATIVE, "memory.current").read_text().strip()}
+
+    @staticmethod
+    def units() -> list[str]:
+        base = Path("/etc/systemd/system")
+        return sorted(str(path) for path in base.rglob("*"))
+
+    # -- phases -----------------------------------------------------------
+
+    def default_refuses(self) -> dict:
+        """The shipped Compose file alone: healthy, uncontained, and says why."""
+        self.up("base")
+        refusals = self.refusals(self.ready()["StartedAt"])
+        require(len(refusals) == 1 and "clone3" in refusals[0], f"expected one clone3 refusal, got {refusals}")
+        self.compose("base", "down")
+        return {"daemon": refusals[0]}
+
+    def installs(self) -> dict:
+        """Unsafe input changes nothing; installing twice changes nothing."""
+        before = self.units()
+        for bad in (("0", str(MEMORY_MAX)), (str(UID), str(MEMORY_MAX + 1)), (str(UID), str(2**60))):
+            self.setup("install", "--uid", bad[0], "--memory-max", bad[1], "--pids-max", str(PIDS_MAX),
+                       "--daemon-memory-low", "0", code=1)
+        self.setup("install", "--uid", str(UID), code=2)
+        require(self.units() == before and not Path(KIT_STATE).exists(), "a refused install left something behind")
+        self.state["units"] = before
+        self.install()
+        inode = Path(NATIVE).stat().st_ino
+        self.install()
+        require(Path(NATIVE).stat().st_ino == inode, "a repeated install replaced the root")
+        self.run(str(KIT / "check"), "--host-only")
+        return {"root_inode": inode}
+
+    def startup_accepts(self) -> dict:
+        """With leaf limits a refused root is fatal, so readiness is the proof."""
+        self.up(LEAF_LIMITS)
+        now = self.ready()
+        require(not self.refusals(now["StartedAt"]), "the daemon refused the root")
+        # The control: the same start with a leaf larger than the root.
+        self.up(LEAF_TOO_LARGE, "--force-recreate", restart="no")
+        deadline = time.monotonic() + 60
+        while self.container()["Running"]:
+            require(time.monotonic() < deadline, "the daemon accepted a leaf larger than its root")
+            time.sleep(1)
+        logs = self.run("docker", "logs", "plurxd")
+        require("exceed the delegated parent" in logs, "the control failed for another reason")
+        self.up("kit", "--force-recreate")
+        return {"accepted_by_pid": self.accepted()["Pid"]}
+
+    def contained_producers(self) -> dict:
+        """Leaves are entered and enforced; the daemon and a sibling survive."""
+        before = self.container()
+        sibling = Path(NATIVE, "proof-sibling")
+        sibling.mkdir()
+        (sibling / "memory.max").write_text(str(64 * 1024**2))
+        sleeper = subprocess.Popen(["/bin/sh", "-c", f"echo $$ > {sibling}/cgroup.procs && exec sleep 900"])
+        try:
+            time.sleep(1)
+            require(str(sleeper.pid) in (sibling / "cgroup.procs").read_text().split(), "the sibling did not enter its leaf")
+            kills = self.oom_kills()
+            self.tests(*KERNEL_TESTS)
+            killed = self.oom_kills() - kills
+            require(killed > 0, "the kernel counted no out-of-memory kill under the root")
+            require(sleeper.poll() is None, "the sibling did not survive")
+            after = self.ready()
+            same = all(before[key] == after[key] for key in ("id", "Pid", "StartedAt", "restarts"))
+            require(same, "the daemon did not survive")
+        finally:
+            sleeper.kill()
+            sleeper.wait()
+            time.sleep(1)
+            sibling.rmdir()
+        require(self.leaves() == [], f"leaves remain: {self.leaves()}")
+        return {"tests": len(KERNEL_TESTS), "oom_kills": killed, "residue": self.residue()}
+
+    @staticmethod
+    def oom_kills() -> int:
+        events = dict(line.split() for line in Path(NATIVE, "memory.events").read_text().splitlines())
+        return int(events["oom_kill"])
+
+    def production_path(self) -> dict:
+        """The daemon's own factory runs real copies; what a used root is like."""
+        self.compose("kit", "stop")
+        found = {}
+        for name in (COPY_TEST, INDEXED_TEST):
+            self.setup("reset")
+            self.tests(name)
+            require(self.leaves() == [], f"{name} left {self.leaves()}")
+            found[name] = self.residue()
+        # An observation, not a requirement: COPY_TEST sets leaf limits, which
+        # demand a root nothing has used. Rerun it on the used root.
+        output = self.tests(COPY_TEST, code=None)
+        found["leaf limits on a used root"] = "accepted" if "test result: ok. 1 passed" in output else "refused"
+        self.setup("reset")
+        self.compose("kit", "start")
+        self.accepted()
+        return found
+
+    def recreate(self) -> dict:
+        """A new container, a systemd reload and an unclean death keep the root."""
+        old, inode = self.container(), Path(NATIVE).stat().st_ino
+        self.up("kit", "--force-recreate")
+        new = self.accepted()
+        require(new["id"] != old["id"], "the container was not recreated")
+        self.run("systemctl", "daemon-reload")
+        self.run("systemctl", "daemon-reexec")
+        self.accepted()
+        self.tests(BORN_INSIDE)
+        # What a daemon killed in the middle of a build leaves behind.
+        leftover = Path(NATIVE, "plurx-proof-leftover")
+        leftover.mkdir()
+        os.chown(leftover, UID, UID)
+        os.kill(new["Pid"], signal.SIGKILL)
+        self.accepted(not_pid=new["Pid"])
+        self.tests(BORN_INSIDE)
+        require(Path(NATIVE).stat().st_ino == inode, "the root was replaced")
+        swept = not leftover.exists()
+        self.setup("reset", code=1)  # refused: the container is running
+        self.compose("kit", "stop")
+        self.setup("reset")
+        require(self.leaves() == [], "reset left a leaf")
+        self.compose("kit", "start")
+        self.accepted()
+        return {"daemon_swept_the_leftover": swept}
+
+    def before_reboot(self) -> dict:
+        self.accepted()
+        self.state["boot_id"] = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return {"boot_id": self.state["boot_id"]}
+
+    def after_reboot(self) -> dict:
+        """Nothing was run by hand: systemd and Docker brought both back."""
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        require(boot != self.state["boot_id"], "this machine has not been rebooted")
+        self.accepted()
+        self.tests(BORN_INSIDE)
+        require(self.leaves() == [], f"leaves remain: {self.leaves()}")
+        return {"boot_id": boot}
+
+    def undo(self) -> dict:
+        """Refused while in use; then exact, repeatable, and back to default."""
+        self.setup("undo", code=1)
+        self.accepted()
+        self.compose("kit", "down")
+        self.setup("undo")
+        require(self.units() == self.state["units"], "the systemd units differ from before the install")
+        for gone in (KIT_STATE, "/usr/local/lib/plurx-native-root", SLICE_CGROUP):
+            require(not Path(gone).exists(), f"{gone} remains")
+        self.setup("undo")
+        self.run("systemctl", "is-active", "docker.service")
+        self.run(str(KIT / "check"), "--host-only", code=1)
+        return self.default_refuses()
+
+
+BEFORE = ("default_refuses", "installs", "startup_accepts", "contained_producers", "production_path", "recreate", "before_reboot")
+AFTER = ("after_reboot", "undo")
+
+
+def execute(proof: Proof, phases: tuple[str, ...]) -> int:
+    results = proof.state.setdefault("results", {})
+    for name in phases:
+        started = time.monotonic()
+        with open(Path(WORK, f"{name}.log"), "a", encoding="utf-8") as proof.log:
+            try:
+                outcome = {"proven": True, "found": getattr(proof, name)()}
+            except Exception as error:  # every failure is a result to record
+                outcome = {"proven": False, "error": f"{type(error).__name__}: {error}"}
+        outcome["seconds"] = round(time.monotonic() - started, 1)
+        results[name] = outcome
+        Path(WORK, "result.json").write_text(json.dumps(proof.state, indent=2) + "\n")
+        print(f"{'PROVEN' if outcome['proven'] else 'FAILED'}  {name} ({outcome['seconds']}s)  "
+              f"{outcome.get('error') or json.dumps(outcome['found'])}", flush=True)
+        if not outcome["proven"]:
+            print(f"stopped; see {WORK}/{name}.log", file=sys.stderr)
+            return 1
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    first = commands.add_parser("run", help="everything up to the reboot")
+    first.add_argument("--image", required=True)
+    first.add_argument("--tests", required=True, type=Path)
+    first.add_argument("--build-root", required=True)
+    commands.add_parser("resume", help="everything after the reboot")
+    args = parser.parse_args(argv)
+
+    def ask(*command: str) -> subprocess.CompletedProcess:
+        try:
+            return subprocess.run(command, capture_output=True, text=True, timeout=30)
+        except OSError as error:
+            return subprocess.CompletedProcess(command, 127, "", str(error))
+
+    listed = ask("docker", "ps", "--all", "--quiet")
+    problems = guard(Path("/"), ask("systemd-detect-virt", "--vm").returncode == 0, listed.stdout,
+                     os.geteuid(), args.command == "run")
+    if listed.returncode:
+        problems.append(f"Docker does not answer: {listed.stderr.strip()}")
+    if args.command == "run":
+        if platform.machine() != "x86_64":
+            problems.append("x86-64 only")
+        if not args.build_root.startswith("/") or args.build_root.count("/") < 2 or ".." in args.build_root:
+            problems.append("--build-root must be the absolute path of a checkout")
+        if not os.access(args.tests, os.X_OK):
+            problems.append(f"{args.tests} is not an executable file")
+        if ask("docker", "image", "inspect", args.image).returncode:
+            problems.append(f"{args.image} is not loaded; this script downloads nothing")
+        if ask("docker", "compose", "version").returncode:
+            problems.append("the Docker Compose plugin is missing")
+    elif not Path(WORK, "result.json").exists():
+        problems.append("nothing to resume")
+    if problems:
+        for problem in problems:
+            print(f"refused: {problem}", file=sys.stderr)
+        return 2
+
+    if args.command == "resume":
+        state = json.loads(Path(WORK, "result.json").read_text())
+        if not state.get("results", {}).get("before_reboot", {}).get("proven"):
+            print("refused: `run` did not reach the reboot", file=sys.stderr)
+            return 2
+        failed = execute(Proof(state), AFTER)
+        print(f"results: {WORK}/result.json")
+        return failed
+
+    Path(WORK).mkdir(parents=True)
+    Path(WORK, "build/crates/plurx-core").mkdir(parents=True)
+    Path(WORK, "build/target").mkdir()
+    Path(WORK, "data").mkdir(mode=0o700)
+    for owned in ("data", "build", "build/crates", "build/crates/plurx-core", "build/target"):
+        os.chown(Path(WORK, owned), UID, UID)
+    machine = {
+        "kernel": platform.release(),
+        "systemd": ask("systemctl", "--version").stdout.split("\n")[0],
+        "docker": ask("docker", "version", "--format", "{{.Server.Version}}").stdout.strip(),
+        "compose": ask("docker", "compose", "version", "--short").stdout.strip(),
+        "image_id": ask("docker", "image", "inspect", "--format", "{{.Id}}", args.image).stdout.strip(),
+    }
+    state = {"machine": machine, "image": args.image, "tests": str(args.tests.resolve()), "build_root": args.build_root}
+    if execute(Proof(state), BEFORE):
+        return 1
+    print("REBOOT this VM now, then run `vm-proof resume`")
+    return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

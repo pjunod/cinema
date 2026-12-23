@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Report, read-only, whether a containerized plurxd can contain its producers.
+
+    ./check [--container plurxd]    # the host, the installed root and the container
+    ./check --host-only             # before the container uses the kit
+
+One line per precondition: PASS or FAIL, what was found, and what to do about
+a FAIL. Exits 0 when every line passes, 1 otherwise. Each line mirrors a rule
+the daemon enforces at startup (crates/plurx-core/src/process/) or one this
+kit depends on; the last one is the daemon's own verdict from its log.
+
+It changes nothing: it reads files under /etc, /proc and /sys/fs/cgroup, asks
+the kernel for its Landlock version, and runs `systemctl show`, `docker info`,
+`docker inspect` and `docker logs`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+from dataclasses import dataclass
+import importlib.machinery
+import importlib.util
+import json
+from pathlib import Path
+import platform
+import subprocess
+import sys
+
+# Loading the sibling script must not leave a bytecode file behind.
+sys.dont_write_bytecode = True
+_loader = importlib.machinery.SourceFileLoader("plurx_native_root_setup", str(Path(__file__).resolve().with_name("setup")))
+setup = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+_loader.exec_module(setup)
+
+ROOT_VARIABLE = "PLURX_NATIVE_CGROUP_ROOT"
+LEAF_VARIABLE = "PLURX_NATIVE_CGROUP_LEAF_LIMITS"
+# sandbox.rs MIN_ABI. Linux 6.12 is the first kernel that offers it.
+LANDLOCK_ABI = 6
+# finite_native.rs, logged once at startup with the reason.
+REFUSAL = "no delegated native root"
+PROFILE = Path(__file__).resolve().with_name("seccomp.json")
+
+
+class Host(setup.Host):
+    def output(self, *argv: str) -> str:
+        done = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        if done.returncode:
+            raise OSError(f"{' '.join(argv[:3])} failed: {done.stdout.strip()[:300]}")
+        return done.stdout
+
+    def machine(self) -> str:
+        return platform.machine()
+
+    def landlock_abi(self) -> int:
+        # landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)
+        # only reports a version. 444 on every Linux architecture but alpha.
+        if platform.system() != "Linux":
+            return -1
+        return ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1)
+
+
+@dataclass
+class Row:
+    name: str
+    ok: bool
+    found: str
+    remedy: str
+
+
+def _row(rows: list[Row], name: str, remedy: str, probe) -> None:
+    """`probe` returns (ok, found); anything it cannot read is a FAIL."""
+    try:
+        ok, found = probe()
+    except (OSError, ValueError, KeyError, IndexError, TypeError, setup.Refused, subprocess.SubprocessError) as error:
+        ok, found = False, str(error) or repr(error)
+    rows.append(Row(name, bool(ok), str(found), remedy))
+
+
+def host_rows(host: Host) -> list[Row]:
+    rows: list[Row] = []
+    reinstall = "run `setup install` again, or read `journalctl -u plurx-native-root.service`"
+
+    _row(rows, "x86-64", "contained producers support x86-64 only",
+         lambda: (host.machine() in ("x86_64", "AMD64"), host.machine()))
+
+    def landlock():
+        abi = host.landlock_abi()
+        return abi >= LANDLOCK_ABI, f"Landlock ABI {abi}, {LANDLOCK_ABI} needed"
+
+    _row(rows, "Landlock", "use Linux 6.12 or newer with `landlock` in /sys/kernel/security/lsm", landlock)
+    _row(rows, "unified cgroup v2", "boot with the unified hierarchy (systemd.unified_cgroup_hierarchy=1)",
+         lambda: (set(setup.CONTROLLERS) <= set(host.read(f"{setup.MOUNT}/cgroup.controllers").split()),
+                  host.read(f"{setup.MOUNT}/cgroup.controllers").strip()))
+
+    def docker():
+        info = json.loads(host.output("docker", "info", "--format", "{{json .}}"))
+        options = " ".join(info.get("SecurityOptions") or [])
+        found = f"{info['CgroupDriver']} driver, cgroup v{info['CgroupVersion']}, {options}"
+        good = info["CgroupDriver"] == "systemd" and str(info["CgroupVersion"]) == "2"
+        return good and "rootless" not in options and "userns" not in options, found
+
+    _row(rows, "Docker engine", "the kit needs rootful Docker with the systemd cgroup driver and no userns-remap", docker)
+
+    def files():
+        config = setup.installed(host)
+        missing = [name for name in setup.FILES if not host.path(name).exists()]
+        return config is not None and not missing, "missing: " + ", ".join(missing) if missing else config or "not installed"
+
+    _row(rows, "kit files", "run `setup install`", files)
+
+    def service():
+        shown = host.output("systemctl", "show", setup.SERVICE, "--property=ActiveState,SubState,UnitFileState")
+        state = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+        found = f"{state['ActiveState']}/{state['SubState']}, {state['UnitFileState']}"
+        return found == "active/running, enabled", found
+
+    _row(rows, "root service", reinstall, service)
+
+    def limits():
+        config = setup.installed(host)
+        setup.verify(host, config)
+        return True, f"memory.max {config['memory_max']}, pids.max {config['pids_max']}"
+
+    _row(rows, "root limits", reinstall, limits)
+
+    def controllers():
+        read = lambda name: host.read(f"{setup.NATIVE_ROOT}/{name}").split()
+        kind = " ".join(read("cgroup.type"))
+        good = all(set(setup.CONTROLLERS) <= set(read(name)) for name in ("cgroup.controllers", "cgroup.subtree_control"))
+        return kind == "domain" and good, f"type {kind}, enabled for children: {' '.join(read('cgroup.subtree_control')) or 'none'}"
+
+    _row(rows, "root controllers", reinstall, controllers)
+    _row(rows, "swap accounting", "use a kernel with memory cgroup swap accounting; each leaf sets memory.swap.max",
+         lambda: (True, "memory.swap.max " + host.read(f"{setup.NATIVE_ROOT}/memory.swap.max").strip()))
+
+    def ownership():
+        uid = setup.installed(host)["uid"]
+        ancestor = host.owner(f"{setup.SLICE_CGROUP}/cgroup.procs")
+        limit = host.owner(f"{setup.NATIVE_ROOT}/memory.max")
+        root = host.owner(setup.NATIVE_ROOT)
+        return root == ancestor == uid and limit == 0, f"root {root}, common ancestor {ancestor}, root limits {limit}; daemon {uid}"
+
+    _row(rows, "ownership", reinstall, ownership)
+    return rows
+
+
+def container_rows(host: Host, name: str) -> list[Row]:
+    rows: list[Row] = []
+    merge = "merge docker-compose.native-root.example.yml into docker-compose.override.yml and recreate the container"
+    seen: dict = {}
+
+    def running():
+        seen.update(json.loads(host.output("docker", "inspect", "--type", "container", name))[0])
+        return seen["State"]["Running"], seen["State"]["Status"]
+
+    _row(rows, "container", f"start the {name} container", running)
+    if not rows[0].ok:
+        return rows
+    pid = seen["State"]["Pid"]
+    settings = seen["HostConfig"]
+
+    def status(field: str) -> list[str]:
+        for line in host.read(f"/proc/{pid}/status").splitlines():
+            if line.startswith(field + ":"):
+                return line.split()[1:]
+        raise KeyError(field)
+
+    def environment(variable: str) -> str | None:
+        return next((entry.split("=", 1)[1] for entry in seen["Config"]["Env"] if entry.startswith(variable + "=")), None)
+
+    _row(rows, "daemon uid", "install with --uid set to the container's PUID",
+         lambda: (int(status("Uid")[1]) == setup.installed(host)["uid"], f"effective uid {status('Uid')[1]}"))
+
+    def membership():
+        found = host.read(f"/proc/{pid}/cgroup").strip()
+        return found.startswith("0::" + setup.SLICE_CGROUP.removeprefix(setup.MOUNT) + "/"), found
+
+    _row(rows, "daemon cgroup", merge, membership)
+    _row(rows, "cgroup namespace", merge, lambda: (settings["CgroupnsMode"] == "host", settings["CgroupnsMode"] or "engine default"))
+
+    def mount():
+        at = [m for m in seen["Mounts"] if m["Destination"] == setup.MOUNT]
+        return at and at[0]["Source"] == setup.MOUNT and at[0]["RW"], at or "not mounted"
+
+    _row(rows, "cgroup mount", merge, mount)
+    _row(rows, "root variable", merge,
+         lambda: (environment(ROOT_VARIABLE) == setup.NATIVE_ROOT, environment(ROOT_VARIABLE) or f"{ROOT_VARIABLE} is unset"))
+
+    def seccomp():
+        profiles = [option.split("=", 1)[1] for option in settings["SecurityOpt"] or [] if option.startswith("seccomp=")]
+        if not profiles or profiles[0] == "unconfined":
+            return False, profiles[0] if profiles else "Docker's default profile, which blocks clone3"
+        same = json.loads(profiles[0]) == json.loads(PROFILE.read_text(encoding="utf-8"))
+        return same and status("Seccomp") == ["2"], "the kit's profile" if same else "another profile"
+
+    _row(rows, "seccomp profile", merge, seccomp)
+
+    def privileges():
+        bounding, fixed = status("CapBnd")[0], status("NoNewPrivs")[0]
+        return int(bounding, 16) == 0 and fixed == "1", f"capability bound {bounding}, no-new-privileges {fixed}"
+
+    _row(rows, "privileges", merge, privileges)
+
+    # With leaf limits the daemon's first producer needs a root nothing has
+    # ever used, and nothing cleans it between two runs of a container.
+    _row(rows, "leaf limits", f"unset {LEAF_VARIABLE}: after any restart the daemon would refuse its used root until `setup reset`",
+         lambda: (not environment(LEAF_VARIABLE), environment(LEAF_VARIABLE) or "unset"))
+
+    def verdict():
+        lines = host.output("docker", "logs", "--since", seen["State"]["StartedAt"], name).splitlines()
+        refusal = next((line for line in lines if REFUSAL in line), None)
+        return refusal is None, refusal or "no refusal logged since this start"
+
+    _row(rows, "daemon verdict", "fix what the message names, then recreate the container", verdict)
+    return rows
+
+
+def main(argv: list[str], host: Host) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--container", default="plurxd")
+    parser.add_argument("--host-only", action="store_true")
+    args = parser.parse_args(argv)
+    rows = host_rows(host)
+    if not args.host_only:
+        rows += container_rows(host, args.container)
+    for row in rows:
+        print(f"{'PASS' if row.ok else 'FAIL'}  {row.name}: {row.found}")
+        if not row.ok:
+            print(f"      fix: {row.remedy}")
+    failed = sum(not row.ok for row in rows)
+    print(f"{failed} of {len(rows)} preconditions failed" if failed else f"all {len(rows)} preconditions pass")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], Host()))

@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Install, reset or undo the cgroup a containerized plurxd contains producers in.
+
+    sudo ./setup install --uid UID --memory-max BYTES --pids-max COUNT --daemon-memory-low BYTES
+    sudo ./setup reset      # recreate the root empty; the plurxd container must be stopped
+    sudo ./setup undo       # remove exactly what install added
+
+`install` adds one slice, one service, this script and one config file, then
+starts the service. The service (`setup serve`, run by systemd, not by hand)
+owns a delegated cgroup and creates `native` in it with the given limits.
+Every limit is required: nothing here guesses a size for this machine.
+
+It is a small running service, not a oneshot. systemd removes the empty
+cgroups of a service that has exited, so a oneshot's root would be deleted as
+soon as it finished; and cgroups made by hand in a slice, outside a unit with
+Delegate=, belong to systemd. The service's one process sleeps.
+
+Outside its own unit it changes the owner of a single file: `cgroup.procs` of
+plurx-cinema.slice, a slice only this kit defines. The kernel requires write
+access there, because that slice is the common ancestor of the daemon's cgroup
+and the producers'. No other cgroup, slice or service is written.
+
+Guide: docs/performance/ADAPTIVE-PLAYBACK-CONTAINER-ROOT.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+
+SLICE = "plurx-cinema.slice"
+SERVICE = "plurx-native-root.service"
+MOUNT = "/sys/fs/cgroup"
+SLICE_CGROUP = f"{MOUNT}/plurx.slice/{SLICE}"
+SERVICE_CGROUP = f"{SLICE_CGROUP}/{SERVICE}"
+# What PLURX_NATIVE_CGROUP_ROOT must name.
+NATIVE_ROOT = f"{SERVICE_CGROUP}/native"
+CONTROLLERS = ("memory", "pids")
+
+CONFIG = "/etc/plurx-native-root/config.json"
+PROGRAM = "/usr/local/lib/plurx-native-root/setup"
+SLICE_UNIT = f"/etc/systemd/system/{SLICE}"
+SERVICE_UNIT = f"/etc/systemd/system/{SERVICE}"
+FILES = (PROGRAM, SLICE_UNIT, SERVICE_UNIT)
+
+# The largest fixed leaf the daemon creates for its own planning probes
+# (finite_native.rs, adaptive_planning_document_limits). A smaller root could
+# never hold one.
+MIN_MEMORY = 96 * 1024 * 1024
+MIN_PIDS = 16
+
+KEYS = ("uid", "memory_max", "pids_max", "daemon_memory_low")
+
+
+class Refused(Exception):
+    """An input or a host state this script will not act on."""
+
+
+class Host:
+    """The machine, so tests can stand a fixture directory in for it."""
+
+    def __init__(self, prefix: str = "/"):
+        self.prefix = Path(prefix)
+
+    def path(self, name: str) -> Path:
+        return self.prefix / name.lstrip("/")
+
+    def read(self, name: str) -> str:
+        return self.path(name).read_text(encoding="utf-8")
+
+    def write_control(self, name: str, value: str) -> None:
+        # Cgroup control files take one write per setting.
+        with open(self.path(name), "w", encoding="ascii") as control:
+            control.write(value)
+
+    def owner(self, name: str) -> int:
+        return self.path(name).stat().st_uid
+
+    def chown(self, name: str, uid: int) -> None:
+        # -1 leaves the group as root: only the daemon's uid gains anything.
+        os.chown(self.path(name), uid, -1, follow_symlinks=False)
+
+    def run(self, *argv: str) -> None:
+        done = subprocess.run(argv, capture_output=True, text=True)
+        if done.returncode:
+            raise Refused(f"{' '.join(argv)} failed: {done.stderr.strip() or done.stdout.strip()}")
+
+    def euid(self) -> int:
+        return os.geteuid()
+
+    def page_size(self) -> int:
+        return os.sysconf("SC_PAGE_SIZE")
+
+
+def memory_total(host: Host) -> int:
+    found = re.search(r"^MemTotal:\s+(\d+) kB$", host.read("/proc/meminfo"), re.MULTILINE)
+    if not found:
+        raise Refused("/proc/meminfo does not report MemTotal")
+    return int(found[1]) * 1024
+
+
+def number(text: str) -> int:
+    """Decimal digits only: no sign, suffix, `max` or underscore."""
+    if not re.fullmatch(r"0|[1-9][0-9]{0,18}", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a plain whole number")
+    return int(text)
+
+
+def validate(host: Host, config: dict) -> dict:
+    if any(type(config.get(key)) is not int for key in KEYS):
+        raise Refused(f"the configuration must hold whole numbers for {', '.join(KEYS)}")
+    uid, memory, pids, low = (config[key] for key in KEYS)
+    page = host.page_size()
+    if not 0 < uid < 2**32 - 1:
+        raise Refused("--uid must be the non-root uid the container runs as (PUID)")
+    for name, value in (("--memory-max", memory), ("--daemon-memory-low", low)):
+        if value % page:
+            raise Refused(f"{name} must be a multiple of the {page}-byte page size")
+    if memory < MIN_MEMORY:
+        raise Refused(f"--memory-max must be at least {MIN_MEMORY}, the daemon's largest planning leaf")
+    if pids < MIN_PIDS:
+        raise Refused(f"--pids-max must be at least {MIN_PIDS}, the daemon's largest planning leaf")
+    pid_max = int(host.read("/proc/sys/kernel/pid_max"))
+    if pids >= pid_max:
+        raise Refused(f"--pids-max must be below this kernel's pid_max ({pid_max}), or it limits nothing")
+    total = memory_total(host)
+    if low < 0 or memory + low >= total:
+        raise Refused(f"--memory-max plus --daemon-memory-low must stay below this host's {total} bytes of memory")
+    return {key: config[key] for key in KEYS}
+
+
+def slice_unit(config: dict) -> str:
+    return f"""\
+# Written by deploy/container-native-root/setup; `setup undo` removes it.
+# The plurxd container and its contained producers, inside plurx.slice.
+# MemoryLow must be repeated here: a container's own memory.low is capped by
+# every slice above it.
+[Unit]
+Description=plurxd container and its contained producers
+Before=slices.target
+
+[Slice]
+MemoryLow={config["daemon_memory_low"]}
+"""
+
+
+def service_unit() -> str:
+    return f"""\
+# Written by deploy/container-native-root/setup; `setup undo` removes it.
+[Unit]
+Description=Delegated cgroup root for plurxd's contained producers
+Before=docker.service
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/python3 -I {PROGRAM} serve
+Slice={SLICE}
+Delegate={" ".join(CONTROLLERS)}
+# The limits are on the `native` child; the default task limit would cap it.
+TasksMax=infinity
+# A producer killed at its own limit must not stop the root of the others.
+OOMPolicy=continue
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def contents(config: dict) -> dict[str, str]:
+    return {
+        PROGRAM: Path(__file__).read_text(encoding="utf-8"),
+        SLICE_UNIT: slice_unit(config),
+        SERVICE_UNIT: service_unit(),
+    }
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def installed(host: Host) -> dict | None:
+    """The recorded installation, or None. Refuse files this kit did not write."""
+    for name in (CONFIG, *FILES):
+        if host.path(name).is_symlink() or host.path(name).parent.is_symlink():
+            raise Refused(f"{name} goes through a symlink; this script did not create that")
+    if not host.path(CONFIG).exists():
+        foreign = [name for name in FILES if host.path(name).exists()]
+        if foreign:
+            raise Refused(f"{', '.join(foreign)} exists but {CONFIG} does not; move it away by hand")
+        return None
+    try:
+        record = json.loads(host.read(CONFIG))
+        recorded = record["sha256"]
+        config = {key: record[key] for key in KEYS}
+    except (ValueError, KeyError, TypeError) as error:
+        raise Refused(f"{CONFIG} is not one this script wrote: {error!r}") from error
+    for name in FILES:
+        if host.path(name).exists() and digest(host.read(name)) != recorded.get(name):
+            raise Refused(f"{name} was changed after installation; restore it or move it away by hand")
+    return config
+
+
+def populated(host: Host, cgroup: str) -> bool:
+    try:
+        return "populated 1" in host.read(f"{cgroup}/cgroup.events").splitlines()
+    except FileNotFoundError:
+        return False
+
+
+def require_unused(host: Host) -> None:
+    """Nothing may be using the root, or be in the slice, while it changes."""
+    base = host.path(SLICE_CGROUP)
+    if not base.is_dir():
+        return
+    for child in sorted(base.iterdir()):
+        if child.is_dir() and child.name != SERVICE and populated(host, f"{SLICE_CGROUP}/{child.name}"):
+            raise Refused(f"{child.name} is running in {SLICE}; stop the plurxd container first")
+    if populated(host, NATIVE_ROOT):
+        raise Refused(f"producers are running in {NATIVE_ROOT}; stop the plurxd container first")
+
+
+def write_file(host: Host, name: str, text: str, mode: int) -> None:
+    path = host.path(name)
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    fresh = path.with_name(path.name + ".new")
+    fresh.write_text(text, encoding="utf-8")
+    fresh.chmod(mode)
+    fresh.replace(path)
+
+
+def verify(host: Host, config: dict) -> None:
+    for name, key in (("memory.max", "memory_max"), ("pids.max", "pids_max")):
+        try:
+            actual = host.read(f"{NATIVE_ROOT}/{name}").strip()
+        except FileNotFoundError as error:
+            raise Refused(f"{NATIVE_ROOT} is missing; see `journalctl -u {SERVICE}`") from error
+        if actual != str(config[key]):
+            raise Refused(f"{NATIVE_ROOT}/{name} is {actual}, not {config[key]}")
+
+
+def install(host: Host, config: dict) -> str:
+    config = validate(host, config)
+    if not host.path(f"{MOUNT}/cgroup.controllers").is_file():
+        raise Refused(f"{MOUNT} is not a unified cgroup v2 mount")
+    if not host.path("/run/systemd/system").is_dir():
+        raise Refused("this host was not booted with systemd")
+    if not host.path("/usr/bin/python3").exists():
+        raise Refused("/usr/bin/python3 is needed to run the service at boot")
+    current = installed(host)
+    files = contents(config)
+    if current is not None and (
+        current != config
+        or any(host.path(name).exists() and host.read(name) != text for name, text in files.items())
+    ):
+        # New limits or a newer kit: the old installation goes away entirely.
+        undo(host)
+        current = None
+    if current is None:
+        require_unused(host)
+    # The record comes first, so an interrupted install can be rerun or undone.
+    record = {**config, "sha256": {name: digest(text) for name, text in files.items()}}
+    write_file(host, CONFIG, json.dumps(record, indent=2) + "\n", 0o644)
+    for name, text in files.items():
+        write_file(host, name, text, 0o755 if name == PROGRAM else 0o644)
+    host.run("systemctl", "daemon-reload")
+    host.run("systemctl", "enable", "--now", SERVICE)
+    verify(host, config)
+    return f"ready: PLURX_NATIVE_CGROUP_ROOT={NATIVE_ROOT}"
+
+
+def reset(host: Host) -> str:
+    config = installed(host)
+    if config is None:
+        raise Refused("nothing is installed")
+    require_unused(host)
+    host.run("systemctl", "restart", SERVICE)
+    verify(host, config)
+    return f"{NATIVE_ROOT} was recreated empty; start the plurxd container again"
+
+
+def undo(host: Host) -> str:
+    config = installed(host)
+    if config is None:
+        return "nothing is installed"
+    require_unused(host)
+    if host.path(SERVICE_UNIT).exists():
+        host.run("systemctl", "disable", "--now", SERVICE)
+    procs = f"{SLICE_CGROUP}/cgroup.procs"
+    if host.path(procs).exists():
+        if host.owner(procs) == config["uid"]:
+            host.chown(procs, 0)
+        # Stopping a slice stops what runs in it: look again first.
+        require_unused(host)
+        host.run("systemctl", "stop", SLICE)
+    for name in (SERVICE_UNIT, SLICE_UNIT, PROGRAM):
+        host.path(name).unlink(missing_ok=True)
+    host.path(CONFIG).unlink()
+    for name in (PROGRAM, CONFIG):
+        try:
+            host.path(name).parent.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            print(f"kept {host.path(name).parent}: it holds files this script did not write")
+    host.run("systemctl", "daemon-reload")
+    if host.path(SLICE_CGROUP).exists():
+        raise Refused(f"the files are gone, but {SLICE_CGROUP} still exists")
+    return "removed; also take the kit's keys out of docker-compose.override.yml"
+
+
+def create_root(host: Host, config: dict) -> None:
+    """Build the delegated tree inside this service's own cgroup."""
+    config = validate(host, config)
+    membership = host.read("/proc/self/cgroup").strip()
+    if membership != "0::" + SERVICE_CGROUP.removeprefix(MOUNT):
+        raise Refused(f"`serve` is run by {SERVICE}, not by hand (this process is in {membership})")
+    # A cgroup with processes cannot enable controllers for its children.
+    holder = f"{SERVICE_CGROUP}/holder"
+    host.path(holder).mkdir()
+    host.write_control(f"{holder}/cgroup.procs", str(os.getpid()))
+    enable = " ".join(f"+{name}" for name in CONTROLLERS)
+    host.write_control(f"{SERVICE_CGROUP}/cgroup.subtree_control", enable)
+    host.path(NATIVE_ROOT).mkdir()
+    host.write_control(f"{NATIVE_ROOT}/memory.max", str(config["memory_max"]))
+    host.write_control(f"{NATIVE_ROOT}/pids.max", str(config["pids_max"]))
+    host.write_control(f"{NATIVE_ROOT}/cgroup.subtree_control", enable)
+    verify(host, config)
+    # The directory alone: the daemon may create and remove leaves, but the
+    # root's own limits stay root's.
+    host.chown(NATIVE_ROOT, config["uid"])
+    host.chown(f"{SLICE_CGROUP}/cgroup.procs", config["uid"])
+
+
+def serve(host: Host) -> None:
+    config = installed(host)
+    if config is None:
+        raise Refused("nothing is installed")
+    create_root(host, config)
+    address = os.environ["NOTIFY_SOCKET"]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.connect("\0" + address[1:] if address.startswith("@") else address)
+        notify.send(b"READY=1")
+    os.execv("/usr/bin/sleep", ["sleep", "infinity"])
+
+
+def main(argv: list[str], host: Host) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    add = commands.add_parser("install", help="create the root now and at every boot")
+    add.add_argument("--uid", type=number, required=True, help="the container's uid (PUID)")
+    add.add_argument("--memory-max", type=number, required=True, metavar="BYTES", help="ceiling for all producers together")
+    add.add_argument("--pids-max", type=number, required=True, metavar="COUNT", help="task ceiling for all producers together")
+    add.add_argument(
+        "--daemon-memory-low", type=number, required=True, metavar="BYTES",
+        help="memory protected for the plurxd container: its mem_reservation in bytes, or 0 for none",
+    )
+    commands.add_parser("reset", help="recreate the root empty; the container must be stopped")
+    commands.add_parser("undo", help="remove exactly what install added")
+    commands.add_parser("serve", help="run by systemd only")
+    args = parser.parse_args(argv)
+    try:
+        if host.euid() != 0:
+            raise Refused("run this as root")
+        if args.command == "install":
+            print(install(host, {key: getattr(args, key) for key in KEYS}))
+        elif args.command == "reset":
+            print(reset(host))
+        elif args.command == "undo":
+            print(undo(host))
+        else:
+            serve(host)
+    except (Refused, OSError) as error:
+        print(f"refused: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], Host()))

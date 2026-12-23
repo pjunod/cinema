@@ -1,0 +1,40 @@
+# OPT-IN: let a containerized plurxd run its finite producers in their own
+# cgroups. Not part of any default install, and unproven on real hardware.
+#
+# Read docs/performance/ADAPTIVE-PLAYBACK-CONTAINER-ROOT.md first. It loosens
+# two container boundaries, turns indexed routing on, and from then on the host
+# must not run a build below the rollback floor in docs/RELEASING.md.
+#
+# Run `setup install` on the host, then merge these keys into the `plurxd`
+# service of deploy/docker-compose.override.yml and recreate the container.
+# Append to an existing `volumes`, `environment` or `security_opt` there;
+# a second key of the same name replaces the first.
+services:
+  plurxd:
+    # The kit's slice, inside plurx.slice. The daemon and the producers' root
+    # must share a parent whose cgroup.procs the daemon may write.
+    cgroup_parent: plurx-cinema.slice
+    # The daemon must see its own cgroup and the root under one mount. In a
+    # private cgroup namespace the root is out of sight and the kernel refuses.
+    cgroup: host
+    security_opt:
+      # Docker's default profile with one change: clone3 is allowed. The path
+      # is relative to deploy/, where docker-compose.yml is.
+      - seccomp:./container-native-root/seccomp.json
+      - no-new-privileges:true
+    # The daemon runs as PUID, so it holds no capability to begin with. This
+    # also takes them away from anything that could regain one.
+    cap_drop:
+      - ALL
+    environment:
+      PLURX_NATIVE_CGROUP_ROOT: /sys/fs/cgroup/plurx.slice/plurx-cinema.slice/plurx-native-root.service/native
+      # PLURX_NATIVE_CGROUP_LEAF_LIMITS is left unset on purpose; the guide's
+      # "Leaf limits" section says what it costs a container.
+    volumes:
+      # The whole host tree, writable. Binding only the root is refused by the
+      # daemon and by the kernel. File ownership is what protects the rest.
+      - type: bind
+        source: /sys/fs/cgroup
+        target: /sys/fs/cgroup
+        bind:
+          create_host_path: false
