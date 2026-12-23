@@ -1212,8 +1212,11 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("paths", code)
         # Forgejo ignores a job-level group, and cancelling would let steady
         # merging starve every build.
-        self.assertIn("\nconcurrency:\n  group: publish-main-image-on-merge\n"
+        self.assertIn("\nconcurrency:\n  group: publish-main-image\n"
                       "  cancel-in-progress: false\n", code)
+        # Both move `:main`, so they take turns.
+        self.assertIn("\nconcurrency:\n  group: publish-main-image\n  cancel-in-progress: false\n",
+                      read(".forgejo/workflows/publish-qualified-main.yml"))
         self.assertEqual(code.count("concurrency:"), 1)
         jobs = workflow_job_blocks(path)
         self.assertEqual(set(jobs), {"publish"})

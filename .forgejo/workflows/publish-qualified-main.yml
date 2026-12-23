@@ -15,15 +15,17 @@ on:
         required: true
         type: string
 
+# Shared with publish-main-image.yml. Forgejo 17 ignores a job-level group.
+concurrency:
+  group: publish-main-image
+  cancel-in-progress: false
+
 jobs:
   publish_main:
     name: publish merged image (Forgejo registry)
     if: github.server_url != 'https://github.com' && (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
     timeout-minutes: 90
-    concurrency:
-      group: publish-main-image
-      cancel-in-progress: false
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

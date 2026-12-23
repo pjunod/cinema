@@ -77,7 +77,7 @@ class PublishedImageCheckCase(unittest.TestCase):
         self.commit("crates/plurxd/src/main.rs")
         self.commit("deploy/README.md")
         self.commit("deploy/notes/more.md")
-        for running in (None, self.old, self.base):
+        for running in (self.old, self.base):
             with self.subTest(running=running):
                 self.assertIn("3 merge(s) ahead", self.accepts(self.base, running))
 
@@ -86,6 +86,9 @@ class PublishedImageCheckCase(unittest.TestCase):
         self.refuses("nothing newer is published yet", self.base, running=head)
         self.refuses("cannot tell which commit", self.base, running="")
         self.refuses("nothing newer is published yet", self.base, running="f" * 40)
+        # After `docker compose down` nothing shows what the database last ran.
+        self.refuses("no plurxd container", self.base)
+        self.accepts(head)
 
     def test_a_changed_deploy_input_waits_for_its_own_build(self):
         for path in ("crates/plurx-core/src/config.rs",
@@ -95,7 +98,7 @@ class PublishedImageCheckCase(unittest.TestCase):
             with self.subTest(path=path):
                 before = self.git("rev-parse", "HEAD")
                 after = self.commit(path)
-                self.refuses("older than a change", before)
+                self.refuses("older than a change", before, running=before)
                 self.accepts(after)
 
     def test_the_inputs_are_the_files_the_budget_check_reads(self):

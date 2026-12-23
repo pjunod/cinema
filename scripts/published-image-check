@@ -9,7 +9,7 @@ for the same commit would refuse most deploys. The image is accepted when
 - it was built from HEAD (this includes a deliberate rollback, where the
   operator checks out the old commit and names its `sha-` image), or
 - it was built from an ancestor of HEAD, nothing the deploy reads from the
-  checkout changed in between, and the running container is not newer. A
+  checkout changed in between, and this host's container is not newer. A
   database that has run newer code may not open in older code.
 
 Prints one line and exits 0, or says why not and exits 1. Run from deploy/
@@ -73,6 +73,11 @@ def check(image_id: str, image_ref: str) -> str:
                       f"this checkout ({head[:12]}); run git pull and try again")
 
     containers = output("docker", "compose", "ps", "--all", "--quiet", "plurxd").split()
+    if not containers:
+        # `docker compose down` leaves the database but not what last ran it.
+        raise Refused(f"the published image ({built[:12]}) is older than this checkout "
+                      f"({head[:12]}), and there is no plurxd container to show that this host "
+                      "has not run newer code; make docker-up deploys the checkout itself")
     for container in containers:
         running = revision("inspect", container)
         if not running:

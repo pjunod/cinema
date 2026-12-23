@@ -13,14 +13,14 @@ name: publish main image
 # exits at once if `:main` already carries that commit. A burst of merges then
 # costs one build in progress and one for the newest commit. Cancelling instead
 # would let steady merging starve every build. Forgejo 17 ignores a job-level
-# group, so this one is on the workflow.
+# group, so this one is on the workflow, and publish-qualified-main.yml shares it.
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: publish-main-image-on-merge
+  group: publish-main-image
   cancel-in-progress: false
 
 jobs:
@@ -132,5 +132,6 @@ jobs:
           set -euo pipefail
           docker image ls --format '{{.Repository}}:{{.Tag}}' "$REPOSITORY" \
             | { grep -E ':(sha|build)-[0-9a-f]+' || true; } \
-            | xargs -r docker image rm
+            | xargs -r docker image rm \
+            || echo '::warning::some local image copies are still in use; a later run removes them'
           docker image prune --force --filter label=tv.plurx.plurxd-variant=cluster

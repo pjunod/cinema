@@ -447,16 +447,16 @@ what to do.
 
 **Rollback by digest-bearing tag, not by rebuilding an old tree on every
 node.** Replace `main` in `deploy/.env` with the known-good
-`sha-<12hex>` tag and check out that same full 40-character commit. Then run the
-same serial `make docker-image-up` and readiness gate. The Forgejo cleanup rule
-keeps the ten newest `sha-` tags, which bounds disk use and rollback depth
-together.
+`build-<40hex>-amd64-cluster` tag and check out that same commit. Then run the
+same serial `make docker-image-up` and readiness gate. Cleanup keeps the five
+newest `build-` tags and all under 48 hours old, but only the three newest `sha-`
+tags. Name one such tag on every node to roll out one exact build.
 
 ```bash
 git fetch origin
 git switch --detach <old-40-character-sha>
 sed -i.bak \
-  's|^PLURX_IMAGE=.*|PLURX_IMAGE=forge.lan:3000/noirr/plurxd:sha-<first-12-characters>|' \
+  's|^PLURX_IMAGE=.*|PLURX_IMAGE=forge.lan:3000/noirr/plurxd:build-<old-40-character-sha>-amd64-cluster|' \
   deploy/.env
 make docker-image-up
 curl -fsS http://127.0.0.1:32400/readyz

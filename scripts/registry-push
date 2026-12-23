@@ -145,7 +145,11 @@ docker push "$SHARED_REF"
 # in older code, and a slow or repeated run can finish after a newer one.
 published="$(published_revision)"
 if [[ -n "$published" && "$published" != "$FULL_SHA" ]]; then
-  if git merge-base --is-ancestor "$FULL_SHA" "$published" 2>/dev/null; then
+  git cat-file -e "$published^{commit}" 2>/dev/null || {
+    echo "$FLEET_REF carries $published, which this checkout does not have (probably a newer merge); not moving it" >&2
+    exit 1
+  }
+  if git merge-base --is-ancestor "$FULL_SHA" "$published"; then
     echo "published $IMMUTABLE_REF; $FLEET_REF already carries the newer $published"
     exit 0
   fi
