@@ -5,8 +5,8 @@
     sudo ./setup reset      # recreate the root empty; the plurxd container must be stopped
     sudo ./setup undo       # remove exactly what install added
 
-`install` adds one slice, one service, this script and one config file, then
-starts the service. The service (`setup serve`, run by systemd, not by hand)
+`install` adds one slice, one service, one needrestart rule, this script and
+one config file, then starts the service. The service (`setup serve`, run by systemd, not by hand)
 owns a delegated cgroup and creates `native` in it with the given limits.
 Every limit is required: nothing here guesses a size for this machine.
 
@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import socket
 import subprocess
@@ -48,15 +49,22 @@ CONFIG = "/etc/plurx-native-root/config.json"
 PROGRAM = "/usr/local/lib/plurx-native-root/setup"
 SLICE_UNIT = f"/etc/systemd/system/{SLICE}"
 SERVICE_UNIT = f"/etc/systemd/system/{SERVICE}"
-FILES = (PROGRAM, SLICE_UNIT, SERVICE_UNIT)
+NEEDRESTART = "/etc/needrestart/conf.d/plurx-native-root.conf"
+FILES = (PROGRAM, SLICE_UNIT, SERVICE_UNIT, NEEDRESTART)
 
 # The largest fixed leaf the daemon creates for its own planning probes
 # (finite_native.rs, adaptive_planning_document_limits). A smaller root could
 # never hold one.
 MIN_MEMORY = 96 * 1024 * 1024
 MIN_PIDS = 16
+# The daemon holds at most 16 leaves at once (containment/linux.rs,
+# MAX_NATIVE_DOMAINS) and never removes what an unclean death leaves behind.
+# Room for 16 such sets, so that only a runaway creator meets the limit.
+DAEMON_LEAVES = 16
+MAX_LEAVES = 16 * DAEMON_LEAVES
 
 KEYS = ("uid", "memory_max", "pids_max", "daemon_memory_low")
+ACCEPT_LOGIN = "accept_login_uid"
 
 
 class Refused(Exception):
@@ -91,6 +99,19 @@ class Host:
         done = subprocess.run(argv, capture_output=True, text=True)
         if done.returncode:
             raise Refused(f"{' '.join(argv)} failed: {done.stderr.strip() or done.stdout.strip()}")
+
+    def remove_cgroup(self, name: str) -> None:
+        # Cgroups go away by rmdir alone, children first; a populated one stays.
+        for parent, _, _ in os.walk(self.path(name), topdown=False):
+            os.rmdir(parent)
+
+    def account(self, uid: int) -> tuple[str, str] | None:
+        """The name and shell of a uid, from whatever source this host uses."""
+        try:
+            found = pwd.getpwuid(uid)
+        except KeyError:
+            return None
+        return found.pw_name, found.pw_shell
 
     def euid(self) -> int:
         return os.geteuid()
@@ -136,6 +157,18 @@ def validate(host: Host, config: dict) -> dict:
     return {key: config[key] for key in KEYS}
 
 
+def login_user(host: Host, uid: int) -> str | None:
+    """Why this uid belongs to a person who logs in, or None."""
+    session = f"user.slice/user-{uid}.slice"
+    if host.path(f"{MOUNT}/{session}").exists():
+        return f"uid {uid} has a login session ({session})"
+    account = host.account(uid)
+    # An empty shell field means /bin/sh.
+    if account and Path(account[1] or "/bin/sh").name not in ("nologin", "false"):
+        return f"uid {uid} is {account[0]}, whose shell is {account[1] or '/bin/sh'}"
+    return None
+
+
 def slice_unit(config: dict) -> str:
     return f"""\
 # Written by deploy/container-native-root/setup; `setup undo` removes it.
@@ -173,11 +206,35 @@ WantedBy=multi-user.target
 """
 
 
+def needrestart_rule() -> str:
+    return f"""\
+# Written by deploy/container-native-root/setup; `setup undo` removes it.
+# Restarting this service replaces the cgroup a running plurxd holds, and
+# plurxd then refuses every contained build until it is restarted. needrestart
+# does that after a libc update; the service only sleeps, so it can wait.
+$nrconf{{override_rc}}->{{q(^{SERVICE.removesuffix(".service")}(?:\\.service)?$)}} = 0;
+"""
+
+
+def limits(config: dict) -> dict[str, str]:
+    """Every limit of the root. All of these files stay root's."""
+    return {
+        "memory.max": str(config["memory_max"]),
+        # As in each leaf. Without it the daemon could swap from here.
+        "memory.swap.max": "0",
+        "pids.max": str(config["pids_max"]),
+        # Leaves, and nothing below them.
+        "cgroup.max.depth": "1",
+        "cgroup.max.descendants": str(MAX_LEAVES),
+    }
+
+
 def contents(config: dict) -> dict[str, str]:
     return {
         PROGRAM: Path(__file__).read_text(encoding="utf-8"),
         SLICE_UNIT: slice_unit(config),
         SERVICE_UNIT: service_unit(),
+        NEEDRESTART: needrestart_rule(),
     }
 
 
@@ -198,7 +255,7 @@ def installed(host: Host) -> dict | None:
     try:
         record = json.loads(host.read(CONFIG))
         recorded = record["sha256"]
-        config = {key: record[key] for key in KEYS}
+        config = {key: record[key] for key in (*KEYS, ACCEPT_LOGIN)}
     except (ValueError, KeyError, TypeError) as error:
         raise Refused(f"{CONFIG} is not one this script wrote: {error!r}") from error
     for name in FILES:
@@ -236,23 +293,37 @@ def write_file(host: Host, name: str, text: str, mode: int) -> None:
 
 
 def verify(host: Host, config: dict) -> None:
-    for name, key in (("memory.max", "memory_max"), ("pids.max", "pids_max")):
+    for name, wanted in limits(config).items():
         try:
             actual = host.read(f"{NATIVE_ROOT}/{name}").strip()
         except FileNotFoundError as error:
-            raise Refused(f"{NATIVE_ROOT} is missing; see `journalctl -u {SERVICE}`") from error
-        if actual != str(config[key]):
-            raise Refused(f"{NATIVE_ROOT}/{name} is {actual}, not {config[key]}")
+            raise Refused(f"{NATIVE_ROOT}/{name} is missing; see `journalctl -u {SERVICE}`") from error
+        if actual != wanted:
+            raise Refused(f"{NATIVE_ROOT}/{name} is {actual}, not {wanted}")
+
+
+def missing_directories(host: Host) -> list[str]:
+    """The directories an install would create, outermost first."""
+    found = {str(parent) for name in (CONFIG, *FILES) for parent in Path(name).parents if not host.path(str(parent)).exists()}
+    return sorted(found)
 
 
 def install(host: Host, config: dict) -> str:
-    config = validate(host, config)
+    accepted = bool(config.get(ACCEPT_LOGIN))
+    config = {**validate(host, config), ACCEPT_LOGIN: accepted}
+    login = login_user(host, config["uid"])
+    if login and not accepted:
+        raise Refused(
+            f"{login}. A compromised plurxd could kill or freeze that person's processes through the host "
+            "cgroup tree. Run plurxd as a dedicated account, or repeat this with --accept-login-uid"
+        )
     if not host.path(f"{MOUNT}/cgroup.controllers").is_file():
         raise Refused(f"{MOUNT} is not a unified cgroup v2 mount")
     if not host.path("/run/systemd/system").is_dir():
         raise Refused("this host was not booted with systemd")
-    if not host.path("/usr/bin/python3").exists():
-        raise Refused("/usr/bin/python3 is needed to run the service at boot")
+    for program in ("/usr/bin/python3", "/usr/bin/sleep"):
+        if not os.access(host.path(program), os.X_OK):
+            raise Refused(f"{program} is needed to run the service at boot")
     current = installed(host)
     files = contents(config)
     if current is not None and (
@@ -265,7 +336,10 @@ def install(host: Host, config: dict) -> str:
     if current is None:
         require_unused(host)
     # The record comes first, so an interrupted install can be rerun or undone.
-    record = {**config, "sha256": {name: digest(text) for name, text in files.items()}}
+    created = missing_directories(host)
+    if current is not None:
+        created = sorted({*json.loads(host.read(CONFIG)).get("created", []), *created})
+    record = {**config, "created": created, "sha256": {name: digest(text) for name, text in files.items()}}
     write_file(host, CONFIG, json.dumps(record, indent=2) + "\n", 0o644)
     for name, text in files.items():
         write_file(host, name, text, 0o755 if name == PROGRAM else 0o644)
@@ -299,16 +373,17 @@ def undo(host: Host) -> str:
         # Stopping a slice stops what runs in it: look again first.
         require_unused(host)
         host.run("systemctl", "stop", SLICE)
-    for name in (SERVICE_UNIT, SLICE_UNIT, PROGRAM):
+    created = json.loads(host.read(CONFIG)).get("created", [])
+    for name in FILES:
         host.path(name).unlink(missing_ok=True)
     host.path(CONFIG).unlink()
-    for name in (PROGRAM, CONFIG):
+    for name in sorted(created, reverse=True):
         try:
-            host.path(name).parent.rmdir()
+            host.path(name).rmdir()
         except FileNotFoundError:
             pass
         except OSError:
-            print(f"kept {host.path(name).parent}: it holds files this script did not write")
+            print(f"kept {name}: it holds files this script did not write")
     host.run("systemctl", "daemon-reload")
     if host.path(SLICE_CGROUP).exists():
         raise Refused(f"the files are gone, but {SLICE_CGROUP} still exists")
@@ -317,19 +392,25 @@ def undo(host: Host) -> str:
 
 def create_root(host: Host, config: dict) -> None:
     """Build the delegated tree inside this service's own cgroup."""
-    config = validate(host, config)
+    validate(host, config)
     membership = host.read("/proc/self/cgroup").strip()
     if membership != "0::" + SERVICE_CGROUP.removeprefix(MOUNT):
         raise Refused(f"`serve` is run by {SERVICE}, not by hand (this process is in {membership})")
     # A cgroup with processes cannot enable controllers for its children.
     holder = f"{SERVICE_CGROUP}/holder"
-    host.path(holder).mkdir()
+    host.path(holder).mkdir(exist_ok=True)
     host.write_control(f"{holder}/cgroup.procs", str(os.getpid()))
     enable = " ".join(f"+{name}" for name in CONTROLLERS)
     host.write_control(f"{SERVICE_CGROUP}/cgroup.subtree_control", enable)
+    # systemd removes this unit's cgroups when it stops, but not always all of
+    # them. An old root is replaced, never adopted with its leaves and owner.
+    if host.path(NATIVE_ROOT).exists():
+        if populated(host, NATIVE_ROOT):
+            raise Refused(f"processes from before still run in {NATIVE_ROOT}")
+        host.remove_cgroup(NATIVE_ROOT)
     host.path(NATIVE_ROOT).mkdir()
-    host.write_control(f"{NATIVE_ROOT}/memory.max", str(config["memory_max"]))
-    host.write_control(f"{NATIVE_ROOT}/pids.max", str(config["pids_max"]))
+    for name, value in limits(config).items():
+        host.write_control(f"{NATIVE_ROOT}/{name}", value)
     host.write_control(f"{NATIVE_ROOT}/cgroup.subtree_control", enable)
     verify(host, config)
     # The directory alone: the daemon may create and remove leaves, but the
@@ -361,6 +442,10 @@ def main(argv: list[str], host: Host) -> int:
         "--daemon-memory-low", type=number, required=True, metavar="BYTES",
         help="memory protected for the plurxd container: its mem_reservation in bytes, or 0 for none",
     )
+    add.add_argument(
+        "--accept-login-uid", action="store_true",
+        help="install although --uid belongs to a person who logs in; read the guide's section on PUID first",
+    )
     commands.add_parser("reset", help="recreate the root empty; the container must be stopped")
     commands.add_parser("undo", help="remove exactly what install added")
     commands.add_parser("serve", help="run by systemd only")
@@ -369,7 +454,7 @@ def main(argv: list[str], host: Host) -> int:
         if host.euid() != 0:
             raise Refused("run this as root")
         if args.command == "install":
-            print(install(host, {key: getattr(args, key) for key in KEYS}))
+            print(install(host, {key: getattr(args, key) for key in (*KEYS, ACCEPT_LOGIN)}))
         elif args.command == "reset":
             print(reset(host))
         elif args.command == "undo":

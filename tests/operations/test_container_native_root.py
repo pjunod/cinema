@@ -15,9 +15,12 @@ import io
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 KIT = ROOT / "deploy/container-native-root"
@@ -54,7 +57,10 @@ class Machine(check.Host):
         self.put("/proc/meminfo", "MemTotal:       16777216 kB\n")
         self.put("/proc/sys/kernel/pid_max", "4194304\n")
         self.put(f"{setup.MOUNT}/cgroup.controllers", "cpuset cpu io memory pids\n")
-        self.put("/usr/bin/python3", "")
+        for program in ("/usr/bin/python3", "/usr/bin/sleep"):
+            self.put(program, "")
+            self.path(program).chmod(0o755)
+        self.accounts: dict[int, tuple[str, str]] = {}
         self.path("/run/systemd/system").mkdir(parents=True)
 
     def put(self, name: str, text: str) -> None:
@@ -72,6 +78,12 @@ class Machine(check.Host):
 
     def chown(self, name: str, uid: int) -> None:
         self.owners[name] = uid
+
+    def account(self, uid: int) -> tuple[str, str] | None:
+        return self.accounts.get(uid)
+
+    def remove_cgroup(self, name: str) -> None:
+        self.remove(name)
 
     def owner(self, name: str) -> int:
         return self.owners.get(name, 0)
@@ -100,7 +112,7 @@ class Machine(check.Host):
             "cgroup.type": "domain\n",
             "cgroup.controllers": "memory pids\n",
             "cgroup.events": "populated 0\nfrozen 0\n",
-            "memory.swap.max": "max\n",
+            "cgroup.stat": "nr_descendants 0\nnr_dying_descendants 0\n",
         }.items():
             self.put(f"{setup.NATIVE_ROOT}/{name}", text)
         # The kernel reads back names; the script writes `+name`.
@@ -141,6 +153,87 @@ class SetupTests(KitCase):
         self.assertEqual(self.host.read(f"{setup.NATIVE_ROOT}/pids.max"), "512")
         self.assertIn(f"MemoryLow={3 * GIB}", self.host.read(setup.SLICE_UNIT))
         self.assertTrue(self.host.enabled)
+
+    def test_the_root_holds_leaves_only_and_never_swaps(self):
+        self.install()
+        limits = {name: self.host.read(f"{setup.NATIVE_ROOT}/{name}")
+                  for name in ("memory.swap.max", "cgroup.max.depth", "cgroup.max.descendants")}
+        self.assertEqual(limits, {"memory.swap.max": "0", "cgroup.max.depth": "1", "cgroup.max.descendants": "256"})
+
+    def test_a_person_who_logs_in_is_refused_unless_accepted(self):
+        session = f"{setup.MOUNT}/user.slice/user-1000.slice"
+        cases = {
+            "a session": lambda: self.host.path(session).mkdir(parents=True),
+            "a login shell": lambda: self.host.accounts.update({1000: ("alex", "/bin/bash")}),
+            "the default shell": lambda: self.host.accounts.update({1000: ("alex", "")}),
+        }
+        for name, arrange in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                arrange()
+                before = self.host.files()
+                status, output = self.call(*ARGUMENTS)
+                self.assertEqual(status, 1, output)
+                self.assertIn("kill or freeze", output)
+                self.assertEqual((self.host.files(), self.host.commands), (before, []))
+                status, output = self.call(*ARGUMENTS, "--accept-login-uid")
+                self.assertEqual(status, 0, output)
+                self.assertEqual(self.call(*ARGUMENTS)[0], 1, "acceptance is given each time")
+
+    def test_a_service_account_needs_no_acceptance(self):
+        for shell in ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false"):
+            with self.subTest(shell):
+                self.setUp()
+                self.host.accounts[1000] = ("plurx", shell)
+                self.install()
+
+    def test_both_programs_the_service_runs_are_checked_first(self):
+        for program in ("/usr/bin/python3", "/usr/bin/sleep"):
+            with self.subTest(program):
+                self.setUp()
+                self.host.path(program).chmod(0o644)
+                status, output = self.call(*ARGUMENTS)
+                self.assertEqual(status, 1)
+                self.assertIn(program, output)
+                self.assertEqual(self.host.commands, [])
+
+    def test_an_old_tree_is_replaced_and_never_adopted(self):
+        self.install()
+        native = self.host.path(setup.NATIVE_ROOT)
+        self.host.put("/proc/self/cgroup", "0::" + setup.SERVICE_CGROUP.removeprefix(setup.MOUNT) + "\n")
+        (native / "plurx-leftover").mkdir()
+        (native / "memory.max").write_text("1")
+        self.host.path(f"{setup.SERVICE_CGROUP}/holder").mkdir(exist_ok=True)
+        setup.create_root(self.host, setup.installed(self.host))
+        self.assertFalse((native / "plurx-leftover").exists())
+        self.assertEqual((native / "memory.max").read_text(), str(2 * GIB))
+        self.host.occupy(setup.NATIVE_ROOT)
+        with self.assertRaisesRegex(setup.Refused, "still run"):
+            setup.create_root(self.host, setup.installed(self.host))
+
+    def test_removing_a_cgroup_is_rmdir_alone_children_first(self):
+        directory = self.host.path("/tree")
+        (directory / "leaf/below").mkdir(parents=True)
+        setup.Host(str(self.host.prefix)).remove_cgroup("/tree")
+        self.assertFalse(directory.exists())
+        self.host.put("/tree/leaf/file", "kept")
+        with self.assertRaises(OSError):
+            setup.Host(str(self.host.prefix)).remove_cgroup("/tree")
+        self.assertEqual(self.host.read("/tree/leaf/file"), "kept")
+
+    def test_needrestart_leaves_the_service_alone(self):
+        self.install()
+        rule = self.host.path(setup.NEEDRESTART)
+        self.assertIn("plurx-native-root", rule.read_text())
+        if not shutil.which("perl"):
+            self.skipTest("needrestart's configuration is Perl")
+        # As needrestart applies it: skip a service whose name matches a 0.
+        program = """our %nrconf; do $ARGV[0]; die $@ if $@; my @kept;
+            for my $rc (@ARGV[1..$#ARGV]) { for (keys %{$nrconf{override_rc}}) {
+                push @kept, $rc if $rc =~ /$_/ && !$nrconf{override_rc}{$_} } } print "@kept";"""
+        kept = subprocess.run(["perl", "-e", program, str(rule), setup.SERVICE, "docker.service", "plurx-native-root-2.service"],
+                              capture_output=True, text=True, check=True).stdout
+        self.assertEqual(kept, setup.SERVICE)
 
     def test_the_daemon_gains_two_files_and_never_its_own_limits(self):
         self.install()
@@ -241,16 +334,27 @@ class SetupTests(KitCase):
         self.assertEqual(victim.read_text(), "keep")
 
     def test_undo_restores_the_machine_exactly(self):
+        for present in ("", "/etc/needrestart", "/etc/needrestart/conf.d", "/usr/local/lib"):
+            with self.subTest(present):
+                self.setUp()
+                if present:
+                    self.host.path(present).mkdir(parents=True)
+                self.assert_undo_is_exact()
+
+    def directories(self) -> set[str]:
+        return {str(path) for top in ("etc", "usr") for path in self.host.path(top).rglob("*") if path.is_dir()}
+
+    def assert_undo_is_exact(self):
         self.host.put("/etc/systemd/system/other.service", "untouched\n")
-        before = self.host.files()
+        before, directories = self.host.files(), self.directories()
         self.install()
+        self.install()  # a rerun must not forget what the first one created
         status, output = self.call("undo")
         self.assertEqual(status, 0, output)
         after = self.host.files()
         after.pop("proc/self/cgroup")  # the fixture's own service membership
         self.assertEqual(after, before)
-        self.assertFalse(self.host.path(setup.CONFIG).parent.exists())
-        self.assertFalse(self.host.path(setup.PROGRAM).parent.exists())
+        self.assertEqual(self.directories(), directories)
         self.assertEqual(self.host.owners[f"{setup.SLICE_CGROUP}/cgroup.procs"], 0)
         self.assertEqual(self.call("undo"), (0, "nothing is installed\n"))
 
@@ -303,9 +407,10 @@ class CheckTests(KitCase):
         super().setUp()
         self.install()
         self.logs = "INFO plurxd: listening\n"
+        self.root_started = 1767225590  # ten seconds before the container
         self.info = {"CgroupDriver": "systemd", "CgroupVersion": "2", "SecurityOptions": ["name=seccomp,profile=builtin"]}
         self.container = {
-            "State": {"Running": True, "Status": "running", "Pid": 77, "StartedAt": "2026-01-01T00:00:00Z"},
+            "State": {"Running": True, "Status": "running", "Pid": 77, "StartedAt": "2026-01-01T00:00:00.123456789Z"},
             "Config": {"Env": [f"PLURX_NATIVE_CGROUP_ROOT={setup.NATIVE_ROOT}"]},
             "HostConfig": {
                 "CgroupnsMode": "host",
@@ -326,6 +431,8 @@ class CheckTests(KitCase):
             return json.dumps([self.container])
         if argv[:2] == ("docker", "logs"):
             return self.logs
+        if "--timestamp=unix" in argv:
+            return f"ActiveEnterTimestamp=@{self.root_started}\n"
         if argv[:2] == ("systemctl", "show"):
             return "ActiveState=active\nSubState=running\nUnitFileState=enabled\n"
         raise AssertionError(argv)
@@ -351,7 +458,8 @@ class CheckTests(KitCase):
             "Docker engine": lambda: self.info.update(CgroupDriver="cgroupfs"),
             "root limits": lambda: self.host.put(f"{native}/memory.max", "max\n"),
             "root controllers": lambda: self.host.put(f"{native}/cgroup.subtree_control", "memory\n"),
-            "swap accounting": lambda: self.host.path(f"{native}/memory.swap.max").unlink(),
+            "login uid": lambda: self.host.accounts.update({1000: ("alex", "/bin/bash")}),
+            "room for leaves": lambda: self.host.put(f"{native}/cgroup.stat", "nr_descendants 241\n"),
             "ownership": lambda: self.host.owners.update({f"{setup.SLICE_CGROUP}/cgroup.procs": 0}),
         }
         self.assert_each_alone(cases)
@@ -366,6 +474,7 @@ class CheckTests(KitCase):
             "seccomp profile": lambda: self.container["HostConfig"].update(SecurityOpt=["no-new-privileges:true"]),
             "privileges": lambda: self.host.put("/proc/77/status", self.host.read("/proc/77/status").replace("NoNewPrivs:\t1", "NoNewPrivs:\t0")),
             "leaf limits": lambda: self.container["Config"]["Env"].append("PLURX_NATIVE_CGROUP_LEAF_LIMITS=134217728,16"),
+            "same root": lambda: setattr(self, "root_started", 1767225601),
             "daemon verdict": lambda: setattr(self, "logs", "INFO no delegated native root; finite producers run uncontained\n"),
         }
         self.assert_each_alone(cases)
@@ -376,6 +485,23 @@ class CheckTests(KitCase):
                 self.setUp()
                 spoil()
                 self.assertEqual(self.failures(), {name})
+
+    def test_each_limit_and_a_kernel_without_swap_accounting_are_noticed(self):
+        for name in ("memory.max", "pids.max", "cgroup.max.depth", "cgroup.max.descendants"):
+            with self.subTest(name):
+                self.setUp()
+                self.host.put(f"{setup.NATIVE_ROOT}/{name}", "max\n")
+                self.assertEqual(self.failures(), {"root limits"})
+        self.setUp()
+        self.host.path(f"{setup.NATIVE_ROOT}/memory.swap.max").unlink()
+        self.assertEqual(self.failures(), {"root limits", "swap accounting"})
+
+    def test_an_accepted_login_uid_passes_and_is_named(self):
+        self.call("undo")
+        self.host.accounts[1000] = ("alex", "/bin/bash")
+        self.assertEqual(self.call(*ARGUMENTS, "--accept-login-uid")[0], 0)
+        self.assertEqual(self.failures(), set())
+        self.assertIn("alex", self.call(script=check)[1])
 
     def test_a_profile_that_only_resembles_the_kits_fails(self):
         for profile in ("unconfined", (KIT / "seccomp-upstream-v0.3.0.json").read_text()):
@@ -420,6 +546,11 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(tuple(json.loads(f"[{needed[1]}]")), setup.CONTROLLERS)
         self.assertIn('read_limit(c"memory.max")', self.linux)
         self.assertIn('read_limit(c"pids.max")', self.linux)
+        # The daemon reads no other limit of its root, so the kit may set them;
+        # and it makes leaves directly below the root, which depth 1 allows.
+        self.assertNotIn("cgroup.max", self.linux)
+        self.assertIn("mkdirat(created.parent.as_raw_fd()", self.linux)
+        self.assertIn(f"const MAX_NATIVE_DOMAINS: usize = {setup.DAEMON_LEAVES};", self.linux)
         document = re.search(r"fn adaptive_planning_document_limits.*?NativeDomainLimits::new\((\d+) \* 1024 \* 1024, (\d+)\)", self.runtime, re.DOTALL)
         self.assertEqual((int(document[1]) * 1024**2, int(document[2])), (setup.MIN_MEMORY, setup.MIN_PIDS))
 
@@ -437,6 +568,15 @@ class ContractTests(unittest.TestCase):
         production = self.linux[: self.linux.index("\nmod tests {")]
         self.assertNotIn("read_dir", production)
         self.assertNotIn("getdents", production)
+
+    def test_a_replaced_root_is_refused_and_never_bypassed(self):
+        """The rule behind the check's same-root line and the needrestart rule."""
+        for reason in proof.ROOT_REPLACED:
+            self.assertIn(reason, self.linux)
+        operations = (CORE / "adaptive_resources/runtime/operations/finite_vod.rs").read_text()
+        self.assertIn("original.verify_finite_limits()?;", operations)
+        # What runs contained is decided from what startup found, not again.
+        self.assertIn("pub fn has_finite_native_root(&self) -> bool {\n        self.native_root.is_some()", self.runtime)
 
     def test_the_seccomp_profile_is_upstreams_with_clone3_allowed(self):
         upstream = json.loads((KIT / "seccomp-upstream-v0.3.0.json").read_text())
@@ -467,6 +607,12 @@ class ContractTests(unittest.TestCase):
             text = (ROOT / "deploy" / name).read_text()
             self.assertNotIn("NATIVE_CGROUP", text)
             self.assertNotIn("container-native-root", text)
+
+    def test_the_guides_install_example_uses_a_dedicated_account(self):
+        guide = (ROOT / "docs/performance/ADAPTIVE-PLAYBACK-CONTAINER-ROOT.md").read_text()
+        self.assertIn('setup install --uid "$(id -u plurx)"', guide)
+        self.assertNotIn("--uid 1000", guide)
+        self.assertIn("kill or freeze", guide)
 
 
 class ProofTests(unittest.TestCase):
@@ -518,8 +664,183 @@ class ProofTests(unittest.TestCase):
         for name in proof.BEFORE + proof.AFTER:
             self.assertTrue(callable(getattr(proof.Proof, name)))
         source = (KIT / "vm-proof").read_text()
-        for word in ("apt-get", "curl", "docker\", \"pull", "docker\", \"build", "docker\", \"load"):
+        for word in ("apt-get", "curl", 'docker", "pull', 'docker", "build', 'docker", "load'):
             self.assertNotIn(word, source)
+
+    INSPECTED = {
+        "Config": {"User": "1500:1500"},
+        "HostConfig": {
+            "CgroupnsMode": "host", "CgroupParent": "plurx-cinema.slice", "CapDrop": ["ALL"], "CapAdd": None,
+            "GroupAdd": None, "Privileged": False,
+            "SecurityOpt": ["no-new-privileges:true", 'seccomp={"defaultAction":"x"}'],
+        },
+        "Mounts": [{"Source": "/srv/data", "Destination": "/var/lib/plurx", "RW": True},
+                   {"Source": "/sys/fs/cgroup", "Destination": "/sys/fs/cgroup", "RW": True}],
+    }
+
+    def test_the_tests_get_the_boundary_docker_reports(self):
+        profile = self.machine(None) / "profile.json"
+        flags = proof.boundary(self.INSPECTED, profile)
+        self.assertEqual(flags, [
+            "--user", "1500:1500", "--cgroupns", "host", "--cgroup-parent", "plurx-cinema.slice", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={profile}",
+            "-v", "/sys/fs/cgroup:/sys/fs/cgroup:rw",
+        ])
+        self.assertEqual(profile.read_text(), '{"defaultAction":"x"}')
+        # A setting plurxd did not get, or got beyond the kit's, shows.
+        weaker = json.loads(json.dumps(self.INSPECTED))
+        weaker["HostConfig"].update(CapDrop=None, CapAdd=["SYS_ADMIN"], SecurityOpt=["seccomp=unconfined"], Privileged=True)
+        weaker["Mounts"][1]["RW"] = False
+        flags = proof.boundary(weaker, profile)
+        self.assertNotIn("--cap-drop", flags)
+        self.assertLessEqual({"SYS_ADMIN", "seccomp=unconfined", "--privileged", "/sys/fs/cgroup:/sys/fs/cgroup:ro"}, set(flags))
+
+    def process(self, proc: Path, pid: int, command: str, cgroup: str, parent: int) -> None:
+        (proc / str(pid)).mkdir(parents=True)
+        (proc / str(pid) / "cmdline").write_text(command.replace(" ", "\0"))
+        (proc / str(pid) / "cgroup").write_text(f"0::{cgroup}\n")
+        (proc / str(pid) / "stat").write_text(f"{pid} (a) b) S {parent} 1 1\n")
+
+    def test_only_the_daemons_own_encode_in_a_leaf_counts(self):
+        proc = self.machine(None) / "proc"
+        native = proof.NATIVE.removeprefix("/sys/fs/cgroup")
+        encode = "/proc/self/fd/9 -i /dev/fd/3 -c:v libx264"
+        self.process(proc, 10, encode, f"{native}/plurx-a", 77)
+        self.process(proc, 11, encode, "/plurx.slice/plurx-cinema.slice/docker-a.scope", 77)
+        self.process(proc, 12, encode, f"{native}/plurx-b", 5)
+        self.process(proc, 13, "ffmpeg -f lavfi -i color -c:v libx264", "/plurx.slice/docker-a.scope", 77)
+        self.process(proc, 14, "ffprobe /dev/fd/3", f"{native}/plurx-c", 77)
+        (proc / "15").mkdir()  # it ended while being read
+        (proc / "self").mkdir()
+        seen = proof.encoders(proc)
+        self.assertEqual(set(seen), {10, 11, 12})
+        self.assertEqual([pid for pid in sorted(seen) if proof.contained(seen[pid], 77)], [10])
+        # The recognized names are the ones the daemon really passes.
+        self.assertIn('Encoder::Software => "libx264"', (CORE / "transcode/encoder.rs").read_text())
+        self.assertIn('PathBuf::from("/dev/fd/3")', (CORE / "adaptive_resources/runtime/finite_vod/command.rs").read_text())
+
+    def fake_build(self, seen: dict, peaks: list[int]) -> dict:
+        """`build` with the daemon, /proc and the kernel's peak replaced."""
+        root = self.machine(None) / "native"
+        root.mkdir()
+        (root / "memory.peak").write_text("")
+        (root / "pids.peak").write_text("9\n")
+        run = proof.Proof({"files": [1]})
+        run.ready = run.container = lambda: {"Pid": 77}
+        run.play = lambda file, wait, height: ("session", b"moof mdat")
+        run.ask = lambda *_: (204, b"")
+        with mock.patch.object(proof, "NATIVE", str(root)), mock.patch.object(proof, "encoders", lambda _: seen), \
+                mock.patch.object(proof, "contained", lambda process, daemon: process["inside"] and daemon == 77), \
+                mock.patch.object(proof.os, "pread", lambda *_: str(peaks.pop(0)).encode()):
+            return run.build(0)
+
+    def test_a_served_build_alone_is_not_proof(self):
+        inside, outside = {"inside": True, "cgroup": "a"}, {"inside": False, "cgroup": "b"}
+        self.assertEqual(self.fake_build({1: inside}, [10, 20])["memory_peak"], [10, 20])
+        for name, seen, peaks in (("no encode seen", {}, [10, 20]), ("an encode outside", {1: inside, 2: outside}, [10, 20]),
+                                  ("only outside", {2: outside}, [10, 20]), ("no memory used", {1: inside}, [10, 10])):
+            with self.subTest(name), self.assertRaises(proof.Failed):
+                self.fake_build(seen, peaks)
+
+    def test_one_failed_phase_is_never_a_proven_run(self):
+        results = {name: {"proven": True} for name in proof.BEFORE + proof.AFTER}
+        self.assertEqual(proof.verdict(results), "proven")
+        self.assertIn("daemon_builds", results)
+        for name in results:
+            for spoiled in ({**results, name: {"proven": False}}, {key: results[key] for key in results if key != name}):
+                self.assertEqual(proof.verdict(spoiled), f"not proven: {name}")
+
+    def proof_with_commands(self, answer) -> tuple[object, list]:
+        """A proof whose commands go to `answer`, and the calls made."""
+        calls = []
+
+        def run(argv, **options):
+            calls.append((argv, options))
+            return answer(argv, options)
+
+        patched = mock.patch.object(proof.subprocess, "run", run)
+        patched.start()
+        self.addCleanup(patched.stop)
+        subject = proof.Proof({"tests": "/t", "build_root": "/w/r", "image": "i"})
+        subject.log = io.StringIO()
+        return subject, calls
+
+    def test_a_timed_out_container_is_removed_by_name(self):
+        def answer(argv, options):
+            if argv[1] == "run":
+                raise subprocess.TimeoutExpired(argv, options["timeout"], b"partial")
+            return subprocess.CompletedProcess(argv, 0, "", None)
+
+        subject, calls = self.proof_with_commands(answer)
+        with self.assertRaisesRegex(proof.Failed, "did not finish within 900 seconds"):
+            subject.test_container(arguments=("--list",), timeout=900)
+        started, removed = (argv for argv, _ in calls)
+        self.assertEqual(started[started.index("--name") + 1], proof.CONTAINER)
+        self.assertEqual(removed, ("docker", "rm", "--force", proof.CONTAINER))
+        self.assertIn("partial", subject.log.getvalue())
+
+    def test_the_kernel_tests_get_fifteen_minutes(self):
+        listing = "".join(f"m::{name}: test\n" for name in proof.ALL_TESTS)
+
+        def answer(argv, options):
+            text = json.dumps([self.INSPECTED]) if argv[1] == "inspect" else "test result: ok. 13 passed; 0 failed"
+            return subprocess.CompletedProcess(argv, 0, text, None)
+
+        subject, calls = self.proof_with_commands(answer)
+        subject.state["listing"] = listing
+        with mock.patch.object(proof, "WORK", str(self.machine(None))):
+            subject.tests(*proof.KERNEL_TESTS)
+        ran = next((argv, options) for argv, options in calls if argv[1] == "run")
+        self.assertEqual(ran[1]["timeout"], 900)
+        self.assertIn(f"m::{proof.BORN_INSIDE}", ran[0])
+
+    def test_compose_runs_where_the_profiles_path_resolves(self):
+        subject, calls = self.proof_with_commands(lambda argv, _: subprocess.CompletedProcess(argv, 0, "", None))
+        with mock.patch.object(proof, "WORK", str(self.machine(None))):
+            subject.up("kit")
+        argv, options = calls[0]
+        self.assertEqual(Path(options["cwd"]), ROOT / "deploy")
+        self.assertEqual(argv[argv.index("--project-directory") + 1], str(ROOT / "deploy"))
+        profile = re.search(r"seccomp:(\S+)", ContractTests.compose)[1]
+        self.assertTrue((options["cwd"] / profile).is_file())
+
+    def test_one_or_more_clone3_refusals_are_accepted_and_nothing_else(self):
+        reason = f"{proof.REFUSAL}; clone3 is blocked"
+        for lines, good in (([reason], True), ([reason, reason], True), ([], False), ([f"{proof.REFUSAL}; no Landlock"], False)):
+            with self.subTest(lines):
+                subject = proof.Proof({})
+                subject.up = subject.compose = lambda *_: None
+                subject.ready = lambda: {"StartedAt": ""}
+                subject.refusals = lambda _: lines
+                if good:
+                    subject.default_refuses()
+                else:
+                    self.assertRaises(proof.Failed, subject.default_refuses)
+
+    def test_the_control_matches_what_the_daemon_prints(self):
+        self.assertIn(f'refuse("{proof.LEAF_REFUSAL}")', ContractTests.linux)
+        # The whole chain goes to stderr, which `docker logs` shows.
+        self.assertIn('eprintln!("{error:#}");\n            std::process::exit(code);', (ROOT / "crates/plurxd/src/lib.rs").read_text())
+        self.assertGreater(int(proof.LEAF_TOO_LARGE.split(",")[0]), proof.MEMORY_MAX)
+
+    def preflight(self, compiled: str, listing: str):
+        binary = self.machine(None) / "tests"
+        binary.write_bytes(b"\0" + compiled.encode() + b"\0")
+        subject, calls = self.proof_with_commands(lambda argv, _: subprocess.CompletedProcess(argv, 0, listing, None))
+        subject.state["tests"] = str(binary)
+        rows = [check.Row(name, True, "", "") for name in ("x86-64", "Landlock", "unified cgroup v2", "Docker engine")]
+        with mock.patch.object(proof.check, "host_rows", lambda _: rows):
+            subject.preflight()
+        return calls
+
+    def test_preflight_lists_the_tests_inside_the_image(self):
+        listing = "".join(f"m::{name}: test\n" for name in proof.ALL_TESTS)
+        calls = self.preflight("/w/r/crates/plurx-core", listing)
+        self.assertEqual((calls[0][0][:2], calls[0][0][-2:]), (("docker", "run"), ("--list", "--ignored")))
+        with self.assertRaisesRegex(proof.Failed, "not compiled in /w/r"):
+            self.preflight("/other/crates/plurx-core", listing)
+        with self.assertRaisesRegex(proof.Failed, "0 ignored tests named"):
+            self.preflight("/w/r/crates/plurx-core", "")
 
 
 if __name__ == "__main__":

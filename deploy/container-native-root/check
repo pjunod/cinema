@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 from dataclasses import dataclass
+from datetime import datetime
 import importlib.machinery
 import importlib.util
 import json
@@ -119,8 +120,10 @@ def host_rows(host: Host) -> list[Row]:
 
     def limits():
         config = setup.installed(host)
+        if config is None:
+            return False, "not installed"
         setup.verify(host, config)
-        return True, f"memory.max {config['memory_max']}, pids.max {config['pids_max']}"
+        return True, ", ".join(f"{name} {value}" for name, value in setup.limits(config).items())
 
     _row(rows, "root limits", reinstall, limits)
 
@@ -142,6 +145,22 @@ def host_rows(host: Host) -> list[Row]:
         return root == ancestor == uid and limit == 0, f"root {root}, common ancestor {ancestor}, root limits {limit}; daemon {uid}"
 
     _row(rows, "ownership", reinstall, ownership)
+
+    def login():
+        config = setup.installed(host)
+        found = setup.login_user(host, config["uid"])
+        if found and config[setup.ACCEPT_LOGIN]:
+            return True, f"{found}; accepted with --accept-login-uid"
+        return found is None, found or f"uid {config['uid']} belongs to nobody who logs in"
+
+    _row(rows, "login uid", "run plurxd as a dedicated account and install again with its uid, or accept it with --accept-login-uid", login)
+
+    def room():
+        census = dict(line.split() for line in host.read(f"{setup.NATIVE_ROOT}/cgroup.stat").splitlines())
+        left = setup.MAX_LEAVES - int(census["nr_descendants"])
+        return left >= setup.DAEMON_LEAVES, f"{census['nr_descendants']} leaves of at most {setup.MAX_LEAVES}"
+
+    _row(rows, "room for leaves", "stop the container, run `setup reset`, and start it again: crashes left these behind", room)
     return rows
 
 
@@ -206,6 +225,15 @@ def container_rows(host: Host, name: str) -> list[Row]:
     # ever used, and nothing cleans it between two runs of a container.
     _row(rows, "leaf limits", f"unset {LEAF_VARIABLE}: after any restart the daemon would refuse its used root until `setup reset`",
          lambda: (not environment(LEAF_VARIABLE), environment(LEAF_VARIABLE) or "unset"))
+
+    def unchanged():
+        shown = host.output("systemctl", "show", setup.SERVICE, "--property=ActiveEnterTimestamp", "--timestamp=unix")
+        root = int(shown.strip().partition("=@")[2])
+        # Docker prints nanoseconds, which fromisoformat may not read.
+        daemon = int(datetime.fromisoformat(seen["State"]["StartedAt"][:19] + "+00:00").timestamp())
+        return root <= daemon, "the root is older than the daemon" if root <= daemon else f"{setup.SERVICE} was restarted under the running daemon"
+
+    _row(rows, "same root", "restart the container: the daemon refuses every contained build on a root that was replaced", unchanged)
 
     def verdict():
         lines = host.output("docker", "logs", "--since", seen["State"]["StartedAt"], name).splitlines()

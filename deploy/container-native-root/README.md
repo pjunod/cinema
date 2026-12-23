@@ -11,7 +11,7 @@ before installing: requirements, sizing, security, install, verify and undo.
 
 | File | What it is |
 |---|---|
-| [`setup`](setup) | `install`, `reset` and `undo` on the host. Adds one slice and one service. |
+| [`setup`](setup) | `install`, `reset` and `undo` on the host. Adds one slice, one service and one needrestart rule. Refuses the uid of a person who logs in. |
 | [`check`](check) | Read-only: each precondition as PASS or FAIL, with the fix. |
 | [`docker-compose.native-root.example.yml`](docker-compose.native-root.example.yml) | The keys to merge into `docker-compose.override.yml`. |
 | [`seccomp.json`](seccomp.json) | Docker's default profile with `clone3` allowed. |

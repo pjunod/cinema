@@ -15,8 +15,9 @@ operator installs them.
 - **What you gain.** A producer that runs away is killed at its own ceiling,
   and the daemon keeps running.
 - **What you give up.** The container sees and can partly write the host's
-  cgroup tree, and its syscall filter allows `clone3`. See
-  [Security](#security-what-is-loosened).
+  cgroup tree, and its syscall filter allows `clone3`. If `PUID` is a person's
+  own uid, a compromised daemon could kill or freeze that person's processes.
+  See [Security](#security-what-is-loosened).
 - **It turns indexed routing on.** Eligible copy builds use the
   [indexed producer](ADAPTIVE-PLAYBACK-INDEXED-ROUTING.md) as soon as the
   daemon accepts the root. From then on this host must not run a build below
@@ -36,9 +37,39 @@ operator installs them.
 | Rootful Docker with the `systemd` cgroup driver and no `userns-remap` | Slices as cgroup parents, and a uid that means the same inside and outside. |
 | Memory cgroup swap accounting | Each leaf sets `memory.swap.max` to 0. |
 | A container that runs as a non-root `PUID` | The daemon refuses to contain producers as root. |
+| A `PUID` that belongs to nobody who logs in | See the next section. |
 
-Use a dedicated uid for `PUID`. If it is a person's login uid, a compromised
-daemon could also rearrange the cgroups that person's own session owns.
+## Choose the uid first
+
+Many installs run with `PUID=1000`, which on most hosts is the first person's
+login. systemd gives that uid the cgroups of everything the person's service
+manager runs (`user@1000.service`): background services, and on a desktop the
+applications too. The kit mounts the host's cgroup tree writable, so a
+compromised daemon with the same uid could **kill or freeze** all of that with
+one write, or starve it of memory, from inside its container. Without the kit
+the container cannot reach those files.
+
+`setup` therefore refuses a uid that has a login session or a login shell. You
+have two choices:
+
+1. **Run plurxd as a dedicated account (recommended).** Create one, stop the
+   container, give it the data directory, make sure it can read your media, and
+   set `PUID` and `PGID` to it:
+
+   ```sh
+   sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin plurx
+   docker compose stop plurxd
+   sudo chown -R plurx:plurx /path/to/your/PLURX_DATA
+   id plurx    # the numbers for PUID and PGID
+   ```
+
+   Changing it back means changing the owner back too.
+2. **Keep the uid and accept the risk** by adding `--accept-login-uid` to
+   `setup install`. That is reasonable only where losing that person's
+   processes would cost little. `check` keeps naming the uid afterwards.
+
+`setup` cannot see every use of a uid. A service account that also runs
+another service as a systemd user manager is exposed the same way.
 
 ## Sizing
 
@@ -60,6 +91,12 @@ Every value is yours to give; the scripts guess nothing.
 total above the host's memory, and a root too small for the daemon's own 96 MiB,
 16-task planning leaf.
 
+Three more limits are fixed. Producers cannot swap (`memory.swap.max` 0, as in
+each leaf). Nothing can be nested below a leaf (`cgroup.max.depth` 1). And the
+root holds at most 256 leaves (`cgroup.max.descendants`): the daemon runs at
+most 16 at once, and the rest is room for what crashes leave behind, at worst
+15 of them before `setup reset` is due. `check` fails before that point.
+
 Producers sit beside the container, not in it. `docker stats` and the
 container's limits do not count them. They share the CPU weight of
 `plurx.slice`, so on a host with [voter isolation](../../deploy/voter-isolation/README.md)
@@ -72,7 +109,7 @@ tasks; choose your own.
 
 ```sh
 cd deploy/container-native-root
-sudo ./setup install --uid 1000 --memory-max 4294967296 --pids-max 1024 --daemon-memory-low 3221225472
+sudo ./setup install --uid "$(id -u plurx)" --memory-max 4294967296 --pids-max 1024 --daemon-memory-low 3221225472
 ./check --host-only
 ```
 
@@ -102,8 +139,9 @@ uncontained` with the reason, and carries on without containment.
 sudo ./setup undo
 ```
 
-`undo` removes the two units, the installed script and its config, and gives
-the one file it had chowned back to root. It refuses while the container still
+`undo` removes the two units, the needrestart rule, the installed script and its
+config, with each directory `install` had to create, and gives the one file it
+had chowned back to root. It leaves the `plurx` account and `PUID` to you. It refuses while the container still
 runs in the kit's slice, and refuses to delete a file somebody has edited. The
 rollback floor stays in force.
 
@@ -163,8 +201,28 @@ sudo ./setup reset
 docker compose start plurxd
 ```
 
-Never restart `plurx-native-root.service` under a running container. The
-daemon pins the original directory and refuses a replacement until it restarts.
+### If the service is restarted under a running container
+
+Do not restart `plurx-native-root.service` while plurxd runs. The restart kills
+the producers in it and puts a new directory in place of the one the daemon
+holds. From then on, by reading the daemon's code:
+
+- Builds that need encoding **fail** until the container is restarted. They do
+  not run uncontained: the daemon decided at startup that it has a root, and
+  each build checks that the root is still the original.
+- An indexed copy build fails once; that title then uses the ordinary copy
+  path, which is uncontained, as it is without the kit.
+
+The daemon stays healthy meanwhile, so nothing but playback shows it. `check`
+does, in its `same root` line. Restart the container to repair it.
+
+Two things could cause this without you. `needrestart`, which Debian and Ubuntu
+run after a package upgrade, restarts services that use a replaced library, and
+this one's `sleep` uses libc. `install` therefore writes
+`/etc/needrestart/conf.d/plurx-native-root.conf`, which excludes the service,
+whether or not needrestart is present. The rule is tested as Perl, not yet with
+a real needrestart. Any other tool that restarts services needs the same
+exclusion. Upgrading systemd or Docker does not restart the service.
 
 ### Leaf limits
 
@@ -185,7 +243,7 @@ Lifting this needs a change in the daemon, not in the kit.
 
 | Change | Consequence |
 |---|---|
-| Host cgroup tree mounted writable, host cgroup namespace | The container can read the name and usage of every cgroup on the host. File ownership alone protects the rest: `PUID` can write only what it owns, which is `native` and the slice's `cgroup.procs`. A process that is root in the container could write all of it, so never run one with these mounts. |
+| Host cgroup tree mounted writable, host cgroup namespace | The container can read the name and usage of every cgroup on the host. File ownership alone protects the rest: `PUID` can write only what it owns: `native`, the slice's `cgroup.procs`, and, if somebody logs in with that uid, the cgroups of that person's service manager, which it could then kill or freeze ([Choose the uid first](#choose-the-uid-first)). A process that is root in the container could write all of it, so never run one with these mounts. |
 | `clone3` allowed | Docker blocks it because seccomp cannot read its flags. Any process in the container can now create a user namespace, and with it reach kernel code that Docker's default keeps out of reach. `mount`, `setns` and `unshare` stay blocked. The producers cannot use it: the daemon's own filter denies them `clone3`. |
 | The daemon can move its own processes into `native` | It could step out of the container's own limits, into the producers' ceiling. It cannot raise that ceiling: the root's limits stay owned by root. |
 
@@ -212,18 +270,24 @@ fresh x86-64 VM that will be deleted afterwards. **It has not been run yet.**
 It refuses to run outside a virtual machine, without the marker file
 `/etc/plurx-disposable-vm` holding that machine's id, or on a machine that
 already has containers. Its header lists what the VM must hold; it downloads
-nothing.
+nothing. Before the first phase it lists the test binary's tests inside the
+image, so a binary that does not fit stops the run at once.
 
 | Phase | What it proves |
 |---|---|
 | `default_refuses` | The shipped Compose file starts healthy, uncontained, and logs why. |
 | `installs` | Unsafe input changes nothing; a second install keeps the same root. |
 | `startup_accepts` | The daemon accepts the root, and refuses a leaf larger than it. |
-| `contained_producers` | The existing ignored kernel tests pass inside the container's boundary, FFmpeg included. A leaf over its memory limit is killed while the daemon and a sibling survive, and no leaf is left. |
-| `production_path` | The daemon's own copy and indexed producers build valid output in a leaf. Records whether a used root is refused with leaf limits. |
-| `recreate` | The root survives a recreated container, a systemd reload and re-execution, and a killed daemon. |
-| `after_reboot` | Both come back after a reboot with nothing run by hand. |
+| `daemon_builds` | **The running daemon itself** transcodes a title: its FFmpeg is seen inside a leaf and nowhere else, the root's `memory.peak` rises, and the segment is served. |
+| `contained_producers` | The existing ignored kernel tests pass behind the boundary `docker inspect` reports for the real container. A leaf over its memory limit is killed while the daemon and a sibling survive, and no leaf is left. |
+| `production_path` | The copy and indexed producers build valid output in a leaf. These are tests, not the daemon. Records whether a used root is refused with leaf limits. |
+| `recreate` | The root survives a recreated container, a systemd reload and re-execution, and a killed daemon, which then builds again. |
+| `replaced_root` | With the service restarted under the daemon, `check` fails, a transcode is not served and none runs uncontained; a container restart repairs it. |
+| `before_reboot`, `after_reboot` | Both come back after a reboot with nothing run by hand, and the daemon builds in a leaf. |
 | `undo` | Refused while in use, then exact and repeatable, and the default behaves as before. |
+
+A daemon that cannot be made to build is a failed phase with the reason, and
+the result then reads `not proven`.
 
 It cannot prove your hardware: your kernel's security modules, GPU access
 under the dropped capabilities, `make docker-up` with your override, or a
