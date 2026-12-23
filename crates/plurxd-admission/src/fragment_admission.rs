@@ -47,6 +47,9 @@ pub trait SubtitleCapacity: FragmentWorker {
         &self,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<FragmentAdmission>;
+    /// A text translation a viewer watches is asking for its next slice, so
+    /// whole-file soundtrack preparation leaves it the turns.
+    fn note_viewer_text(&self);
     /// Queue a requested finish (no viewer) for the next safe heavy turn.
     async fn admit_background_progressive_speech_queued(
         &self,

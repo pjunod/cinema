@@ -10512,7 +10512,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
     for (id, evidence) in [
         (
             "refit_coverage",
-            "0 of 0 Profile 7 FEL titles fitted for their current source (0 keep identity curves, 0 refused by the helper). Fits run in the background while a switch is on.".to_owned(),
+            "0 of 0 Profile 7 FEL titles fitted for their current source (0 keep identity curves, 0 refused by the helper). 0 more serve quick curves until their full fit. Fits run in the background while a switch is on.".to_owned(),
         ),
         (
             "refit_spool",

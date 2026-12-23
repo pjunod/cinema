@@ -72,10 +72,10 @@ replacement = "the sole actor-owned rolling producer progress budget before and 
 # PR1341 (quorum gaps): +1 test-only, chunk_06.rs, where an M5 init-wait
 # test names the stall budget it must finish well inside; no new stall owner.
 [symbols.occurrences]
-"crates/plurxd-media-core/src/transcode.rs" = 1
-"crates/plurxd-media-core/src/transcode/manager/start.rs" = 4
+"crates/plurxd-media-core/src/transcode.rs" = 3
+"crates/plurxd-media-core/src/transcode/manager/start.rs" = 6
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 2
-"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 1
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 4
 "crates/plurxd-media-core/src/transcode/tests/chunk_03.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/chunk_05.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 5
@@ -595,7 +595,7 @@ replacement = "every detached task requires ownership-catalog review; published 
 "crates/plurxd-media-core/src/transcode/source_status.rs" = 1
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/attempt_settlement.rs" = 2
-"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 6
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 7
 "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs" = 4
 "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs" = 6
 "crates/plurxd-media-core/src/transcode/tests/chunk_05.rs" = 14
@@ -783,7 +783,7 @@ replacement = "every new sleep requires classification; actor-managed producer v
 "crates/plurxd-media-core/src/transcode/manager/start.rs" = 4
 "crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/retirement.rs" = 10
-"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 1
+"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 2
 "crates/plurxd-media-core/src/transcode/session_request.rs" = 1
 "crates/plurxd-media-core/src/transcode/source_actor.rs" = 1
 "crates/plurxd-media-core/src/transcode/source_direct.rs" = 2
@@ -791,7 +791,7 @@ replacement = "every new sleep requires classification; actor-managed producer v
 "crates/plurxd-media-core/src/transcode/source_preparation/fixed_tests.rs" = 4
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 4
 "crates/plurxd-media-core/src/transcode/tests/attempt_settlement.rs" = 1
-"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 7
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 9
 "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/chunk_03.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs" = 6
@@ -950,10 +950,10 @@ pattern = "PROGRESS_STALL"
 # `advancing-progress-stall`; the production timer ownership is unchanged.
 # PR1341: +1 test-only (chunk_06.rs), same as advancing-progress-stall.
 [module_symbols.occurrences]
-"crates/plurxd-media-core/src/transcode.rs" = 1
-"crates/plurxd-media-core/src/transcode/manager/start.rs" = 4
+"crates/plurxd-media-core/src/transcode.rs" = 3
+"crates/plurxd-media-core/src/transcode/manager/start.rs" = 6
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 2
-"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 1
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 4
 "crates/plurxd-media-core/src/transcode/tests/chunk_03.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/chunk_05.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 5
@@ -1509,6 +1509,7 @@ pattern = "RollingProducerCompletionDisposition"
 "crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs" = 6
 "crates/plurxd-media-core/src/transcode/rolling/retirement.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/attempt_settlement.rs" = 2
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 1
 "crates/plurxd-playback/src/playback_control.rs" = 10
 "crates/plurxd-playback/src/playback_control/tests.rs" = 4
@@ -3509,7 +3510,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # The staged ordinary writer regression joins its spawned continuation.
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 4
 "crates/plurxd-media-core/src/transcode/tests/attempt_settlement.rs" = 3
-"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 7
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 8
 "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs" = 14
 "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs" = 6
 "crates/plurxd-media-core/src/transcode/tests/chunk_05.rs" = 15
@@ -5455,6 +5456,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 2
 # The existing reconciler sleeps one second before retrying a failed native startup scan.
 "crates/plurxd-http/src/http/shared_source_superseded.rs" = 2
+"crates/plurxd-http/src/http/shared_start_qualifier/tests.rs" = 2
 "crates/plurxd-http/src/http/sharing.rs" = 1
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 2
@@ -5565,6 +5567,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/source_probe.rs" = 18
 "crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 26
 "crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 4
+"crates/plurxd-media-core/src/source_probe/m7_candidate/journal.rs" = 1
 "crates/plurxd-media-core/src/source_probe/refit_work_tests.rs" = 6
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 20
 "crates/plurxd-media-core/src/state/system_info.rs" = 1
@@ -5609,7 +5612,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 4
 "crates/plurxd-media-core/src/transcode/manager/produce.rs" = 7
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 40
-"crates/plurxd-media-core/src/transcode/manager/start.rs" = 12
+# The probe-graft regression bounds its wait for the refused planning owner to be refunded. Test only.
+"crates/plurxd-media-core/src/transcode/manager/start.rs" = 13
 "crates/plurxd-media-core/src/transcode/media_origin.rs" = 1
 "crates/plurxd-media-core/src/transcode/producer/attempt_child/settlement_tests.rs" = 1
 "crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs" = 5
@@ -5617,7 +5621,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/rolling/http_wait.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/prepublication.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/retirement.rs" = 16
-"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 5
+"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 6
 "crates/plurxd-media-core/src/transcode/session_request.rs" = 4
 "crates/plurxd-media-core/src/transcode/source_actor.rs" = 5
 "crates/plurxd-media-core/src/transcode/source_actor/growing.rs" = 1
@@ -5633,7 +5637,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/source_subtitles.rs" = 2
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 9
 "crates/plurxd-media-core/src/transcode/tests/attempt_settlement.rs" = 9
-"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 16
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 21
 "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs" = 9
 "crates/plurxd-media-core/src/transcode/tests/chunk_03.rs" = 3
 "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs" = 18
@@ -5700,7 +5704,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/tests/retained_durable.rs" = 3
 "crates/plurxd-media-core/src/vod/tests/source_lifetime.rs" = 8
 "crates/plurxd-media-core/src/vodencode.rs" = 16
-"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 15
+"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 16
 "crates/plurxd-media-core/src/vodencode_tests.rs" = 13
 "crates/plurxd-media-core/src/vodserve.rs" = 1
 # Main 7dfcde82b merge: main's copy-memory pool and fixtures (2 -> 21); the effort's trial lane is in playback_trial.rs.
@@ -8124,8 +8128,10 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_fel.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 4
-# Source-clock fixtures synchronously reap three FFmpeg or FFprobe children.
-"crates/plurxd-media-core/src/transcode/media_origin.rs" = 5
+# One bounded production probe. Source-clock fixtures synchronously reap the
+# other seven FFmpeg or FFprobe children; three of them encode, cut and read
+# back the copy whose first picture the reported origin must match.
+"crates/plurxd-media-core/src/transcode/media_origin.rs" = 8
 "crates/plurxd-media-core/src/transcode/source_actor/test_api.rs" = 2
 "crates/plurxd-media-core/src/transcode/source_preparation.rs" = 2
 "crates/plurxd-media-core/src/transcode/source_subtitles.rs" = 1
@@ -8439,7 +8445,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/transcode/rolling/flow.rs" = 2
 "crates/plurxd-media-core/src/transcode/rolling/prepublication.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/retention.rs" = 1
-"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 6
+"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 7
 "crates/plurxd-media-core/src/transcode/source_actor/test_api.rs" = 2
 "crates/plurxd-media-core/src/transcode/source_preparation.rs" = 1
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 2

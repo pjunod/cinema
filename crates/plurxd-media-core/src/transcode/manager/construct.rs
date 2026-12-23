@@ -66,6 +66,11 @@ impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
         TranscodeManager::admit_viewer_text(self, cancel).await
     }
 
+    fn note_viewer_text(&self) {
+        self.viewer_text_asked
+            .send_replace(Some(std::time::Instant::now()));
+    }
+
     async fn admit_background_progressive_speech_queued(
         &self,
         cancel: &tokio_util::sync::CancellationToken,
@@ -308,7 +313,7 @@ impl TranscodeManager {
             candidate_production_proofs: Arc::new(
                 crate::vodencode::CandidateProductionProofs::default(),
             ),
-            #[cfg(any(target_os = "linux", test))]
+            #[cfg(any(target_os = "linux", test, feature = "test-support"))]
             processed_candidate_hints: super::manager_candidates::ProcessedCandidateHints::default(
             ),
             #[cfg(target_os = "linux")]
@@ -371,6 +376,7 @@ impl TranscodeManager {
             interactive_library_waiters: tokio::sync::watch::Sender::new(0),
             playback_qualification_waiters: tokio::sync::watch::Sender::new(0),
             progressive_speech_waiters: tokio::sync::watch::Sender::new(0),
+            viewer_text_asked: tokio::sync::watch::Sender::new(None),
             offline_waiting: AtomicBool::new(false),
             dv_strippable: false,
             dv_convertible: false,
@@ -1872,14 +1878,49 @@ impl TranscodeManager {
         self.admit_source_work(1).await
     }
 
+    /// Soundtrack preparation waits for the next heavy turn. A single try at
+    /// the slot keeps losing to a producer that re-takes it after each yield.
+    /// It leaves the turns to a text translation a viewer is watching: one
+    /// preparation can read a whole file, and the next cues wait on the slot.
+    #[cfg(unix)]
+    pub(crate) async fn admit_split_truehd(&self) -> Option<FragmentAdmission> {
+        if self.viewer_text_recent() {
+            return None;
+        }
+        let heavy = self.queued_maintenance_turn().await?;
+        if self.viewer_text_recent() {
+            return None;
+        }
+        self.admit_source_work_with_heavy(1, heavy).await
+    }
+
+    /// A watched text translation asked for a slice within the last minute.
+    #[cfg(unix)]
+    fn viewer_text_recent(&self) -> bool {
+        self.viewer_text_asked
+            .borrow()
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60))
+    }
+
+    /// Whether soundtrack preparation running since `started` must give its
+    /// turn back: to a viewer, or to a watched text translation that has
+    /// asked for a slice while this preparation held the slot.
+    #[cfg(unix)]
+    pub(crate) fn soundtrack_must_yield(
+        &self,
+        admission: &FragmentAdmission,
+        started: std::time::Instant,
+    ) -> bool {
+        self.fragment_must_yield(admission)
+            || self
+                .viewer_text_asked
+                .borrow()
+                .is_some_and(|at| at > started)
+    }
+
     /// The standalone subtitle pass probes and decodes with one configured
     /// codec thread. The same heavy lane and idle policy still cover its
     /// wider source, parser, and native costs.
-    #[cfg(unix)]
-    pub(crate) async fn admit_split_truehd(&self) -> Option<FragmentAdmission> {
-        self.admit_source_work(1).await
-    }
-
     pub async fn admit_subtitle_source(&self) -> Option<FragmentAdmission> {
         self.admit_source_work(1).await
     }

@@ -2188,8 +2188,8 @@ fn dolby_vision_refit_items(
                 RequirementStatus::Unmet
             },
             evidence: format!(
-                "{} of {} Profile 7 FEL titles fitted for their current source ({} keep identity curves, {} refused by the helper). Fits run in the background while a switch is on.",
-                p.fitted, p.fel_titles, p.identity, p.refused
+                "{} of {} Profile 7 FEL titles fitted for their current source ({} keep identity curves, {} refused by the helper). {} more serve quick curves until their full fit. Fits run in the background while a switch is on.",
+                p.fitted, p.fel_titles, p.identity, p.refused, p.quick
             ),
         },
         Err(error) => DeveloperRequirement {

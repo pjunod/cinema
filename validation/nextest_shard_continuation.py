@@ -287,7 +287,9 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '6c8b906056ac6d1e766035f7d2944cf434c8eec1e7c549c8115453bee74855ba',
+ # The verdict job also publishes the new plurx-object-render crate's receipt, like every
+ # other unit crate's. No other step changed.
+ '.github/workflows/rust-units.yml': '037ec1bd1872e0fa62a9a51275bbbd510349d16bc7dcf2a505a2915e33e9233c',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',

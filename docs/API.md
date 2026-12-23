@@ -2447,9 +2447,16 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   same name, derived with the `hdr10plus` Playback info row so the two agree.
   Shared Start omits it, as it omits that row.
 
-- `media_origin_ms` is the source-timeline timestamp represented by
-  player-local zero. A copy session can start on the keyframe *before*
-  `start_seconds`; an accurate transcode starts at the request.
+- `media_origin_ms` is the source-timeline timestamp of the first picture,
+  which AVPlayer and Media3 call player-local zero. A copy session can start
+  on the keyframe *before* `start_seconds`; an accurate transcode starts at
+  the request.
+- hls.js instead calls the earliest packet zero. That is usually sound kept
+  from just before the first picture. The media playlist then carries the
+  difference as a comment, `#PLURX-PICTURE-LEAD-MS:<ms>`, and a client built
+  on hls.js subtracts it from `media_origin_ms`. The comment is absent when
+  there is no difference, and on a session from 0:00, where it is not
+  measured. Other players ignore the line.
 - `vod` means the whole stream already exists on disk (a pre-transcode cache
   hit), so the player treats it like direct play and does not arm the stall
   watchdog's restart.
