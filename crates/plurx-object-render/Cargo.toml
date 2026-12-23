@@ -1,0 +1,20 @@
+[package]
+name = "plurx-object-render"
+description = "Renders Dolby TrueHD object audio to 7.1.4 PCM for Plurx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The decoder and the OAMD parser were audited at these exact releases (see
+# NOTICE). Upstream is experimental: keep both pins exact, and repeat the
+# render golden check (and bump RENDERER_VERSION if output bytes change)
+# whenever either is upgraded.
+truehd = "=0.8.1"
+oamd = "=0.1.3"
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

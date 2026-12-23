@@ -108,7 +108,7 @@ test deliberately_skipped ... ignored
                         current.replace('RUST_TEST_THREADS: "2"','RUST_TEST_THREADS: "4"'),
                         current.replace('      RUST_MIN_STACK: "8388608"\n', ''),
                         current.replace('RUST_MIN_STACK: "8388608"', 'RUST_MIN_STACK: "16777216"'),
-                        current.replace('--memory 20g', '--memory 21g'),
+                        current.replace('--memory 16g', '--memory 17g'),
                         current.replace('--cpus 4', '--cpus 5')):
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(changed,proof.CURRENT_JOB)
@@ -276,6 +276,21 @@ test deliberately_skipped ... ignored
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
             proof.selected_preflight_projection(
                 current.replace(web, web.replace(deadline, b'    timeout-minutes: 76\n'), 1),
+            )
+
+    def test_vod_browser_deadline_preserves_reviewed_preflight(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        previous = proof.retention.git_bytes(
+            'a111ad64e8513f86e3dcd4c8bde674526e4d7724', '.forgejo/workflows/ci.yml',
+        )
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        vod = proof.job_body(current, 'vod_web', 'android_jvm')
+        deadline = b'    timeout-minutes: 60\n'
+        self.assertIn(deadline, vod)
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(
+                current.replace(vod, vod.replace(deadline, b'    timeout-minutes: 61\n'), 1),
             )
 
     def test_official_daemon_fixture_preserves_reviewed_preflight(self):
@@ -449,7 +464,8 @@ test deliberately_skipped ... ignored
         for old, new in (
             (b'TMPDIR="$scratch" make cluster-daemon-check\n', b'make cluster-daemon-check\n'),
             (b'export TMPDIR="$scratch"\n', b'export TMPDIR="$RUNNER_TEMP"\n'),
-            (b"matrix.partition == 'store'", b"matrix.partition == 'daemon'"),
+            (b'      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "2"\n',
+             b'      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "4"\n'),
         ):
             self.assertEqual(raw.count(old), 1)
             with self.subTest(old=old), self.assertRaises(receipts.ReceiptError):

@@ -268,6 +268,9 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # authenticate_observed refuses both, so a continuation never inherits one. The inputs
 # file changes only its comment; rust-units.yml only one summary line. No archive, shard, verdict
 # or merge-base command, filter, image, bound or outcome schema changes.
+# main-fast-lane.yml re-reviewed for the Rust gate's memory: rust_compile's container and its
+# bounds check go from 20 to 16 GiB. It is the Clippy gate; the unit stage's bounds, commands,
+# filters and images are unchanged.
 # rust-units.yml re-reviewed for a third CPU per shard: the shard job's container options (3 CPUs,
 # cpuset 0-2; memory unchanged), the matching cgroup bounds check, its nextest thread count (2 to 3)
 # and comments change. One process per test, the image and every filter and partition are unchanged.
@@ -281,13 +284,21 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # promotion gate; rust-units select, verdict and gate) run on ci-fleet-plurx-light-v1, whose
  # VM has no swap, so --memory-swap goes and --memory/--cpus shrink. Every compile and test
  # command, filter, image, needs edge and shard step is unchanged.
+ # Then for the heavy class: worker_control_proof and rust_compile, and in
+ # rust-units.yml rust_units_baseline, run on ci-fleet-plurx-heavy-v1. Only
+ # `runs-on` and its comments change; the archive keeps its compile-pool and
+ # AWS routes.
  # Then web_compile alone went back to `general` and its earlier container
  # options: a guest cannot download its pinned tsc. No step changed.
- '.github/workflows/main-fast-lane.yml': 'c1ac8bc8dda215b8cd5e205c803d4aec38fab1648b879c9dadf01a67676dd7e4',
+ # Then worker_control_proof and rust_compile take 16 GiB containers, and
+ # worker_control_proof ends by printing the job's memory use.
+ '.github/workflows/main-fast-lane.yml': '08225b38b01f77b8f7daba790a94acef83a1d0c1308be1dd03c852c698fc69b9',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '6c8b906056ac6d1e766035f7d2944cf434c8eec1e7c549c8115453bee74855ba',
+ # The verdict job also publishes the new plurx-object-render crate's receipt, like every
+ # other unit crate's. No other step changed.
+ '.github/workflows/rust-units.yml': 'd38638d75fdf0b8a1a86b7edfb267fc3f27058f67c0c7743348047b937d31d39',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
