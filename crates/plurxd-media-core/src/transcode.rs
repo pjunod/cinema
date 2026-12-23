@@ -606,7 +606,8 @@ pub(crate) enum FelGate {
 }
 
 /// How often one node runs its stale-FEL pass (retire pre-v4 rows, then
-/// list the stale titles its title loop dispatches) from title maintenance.
+/// list the stale titles its title loop dispatches), before the loop picks a
+/// maintenance-class title.
 /// The pass runs whatever the title-scan backlog, so it is time-bounded
 /// instead of waiting for an empty maintenance page that a rebuilt backlog
 /// never yields.

@@ -126,8 +126,11 @@ jobs:
       # left three CPUs idle (run 19260: a workspace build took 1371 s). `check`
       # gives the split workspace's measured four jobs only where the container
       # has the machine to itself, as in a leased VM, and one job anywhere else.
-      # Four jobs were measured on test builds; a `command` that builds an
-      # optimised or release profile can pass its own `-j`.
+      # Four jobs fit a check, Clippy or the tests of crates above plurx-core;
+      # the units build below sizes itself again when plurx-core's own tests
+      # are in it. A `command` that builds the whole workspace's tests should
+      # pass `-j 2`, as the unit archive does (scripts/ci-cargo-jobs), and one
+      # that builds an optimised or release profile can pass its own `-j`.
       # The script is the submitted snapshot's, and one from before the `check`
       # profile refuses the argument without printing a value: it then sizes
       # itself the way it always has.
@@ -292,7 +295,15 @@ jobs:
             # The lane archive's own selector and features (rust-units.yml; a test keeps them equal).
             workspace) packages=(--workspace --exclude plurx-cluster-check --features plurxd/cluster) ;;
           esac
-          echo "archive build scope: $UNITS_SCOPE (${packages[*]})"
+          # plurx-core's test build is the largest compiler (9.8 GiB). With four
+          # jobs it can run beside both plurxd-media-core targets and fill the
+          # container, so a build that includes it takes the unit archive's job
+          # count (scripts/ci-cargo-jobs). Other crates' tests keep the job's.
+          case " $UNITS_SCOPE $UNITS " in
+            *" workspace "*|*" plurx-core "*)
+              sized="$(python3 scripts/ci-cargo-jobs --profile archive)" && export "$sized" ;;
+          esac
+          echo "archive build scope: $UNITS_SCOPE (${packages[*]}), CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-unset}"
           echo "archive filterset: $filter"
           RUST_MIN_STACK=16777216 cargo nextest archive --locked "${packages[@]}" \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst

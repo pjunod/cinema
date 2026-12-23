@@ -11,6 +11,7 @@ from validation import mirror_guard
 from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as receipts
 from validation import qualification_unit_continuation as commands
+from validation import recipe_pins
 from validation import workspace_rust_outcomes as native
 from validation.native_makefile_compatibility import reviewed_native_makefile_transition
 
@@ -362,6 +363,8 @@ PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256 = '934b96097613e522ac6b5b73ed057866cc6416
 # restores that reviewed workflow byte for byte.
 PLAYBACK_INFO_ON_STRUCTURE_GATE_WORKFLOW_SHA256 = '606a49bfefe3de8a5dcd8c9df82cf3d1776a0f47bd72fdab9171a6a3cf307e91'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
+# Closed: these whole-file identities are for commits made before per-job pins.
+# Never add one. A current ci.yml is reviewed through validation/recipe-pins/ci.yml.
 COVERAGE_WORKFLOW_BASES = {
     # The fresh cluster daemon job uses the pinned static parser. These
     # variants cover the separate and combined reviewed ARM and debug jobs.
@@ -566,6 +569,16 @@ COVERAGE_WORKFLOW_BASES = {
     '038d0eb82ba5f47335e812693be8cc6745e1970e431dafabcdc9a7d597cdf014': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # First, only scheduling changes: container jobs move to the CI Fleet label classes
+    # (ci-fleet-plurx-light-v1, ci-fleet-plurx-heavy-v1). The check job's
+    # partitions all select the heavy class; web_layout and vod_web stay, and
+    # preflight returns to a high-cpu general runner. That move keeps every
+    # compile and test step and image.
+    # Then `check` and `cluster_daemon` take a 16 GiB container and end by
+    # printing the job's memory use. Every compile and test step is unchanged.
+    '19c58f0b1781da8b64aa7ecfa1df1d363be887466ab8ff722a9d857a794c4d6c': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 
@@ -606,8 +619,23 @@ def without_full_rust_fixture_storage(raw):
     return raw.replace(added, original, 1)
 
 
+def pinned_workflow(raw):
+    try:
+        recipe_pins.require_reviewed_workflow('ci.yml', raw, baseline=DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE)
+    except receipts.ReceiptError:
+        return False
+    return True
+
+
 def continuation_preflight_recipe(raw):
-    raw = without_full_rust_fixture_storage(mirror_guard.historical_recipe(raw))
+    raw = mirror_guard.historical_recipe(raw)
+    if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' in raw and pinned_workflow(raw):
+        # Each pin says its recipe still does what this baseline does. A recipe
+        # reviewed without that statement is refused here and cuts old passes.
+        raw = retention.git_bytes(DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, '.github/workflows/ci.yml')
+        receipts.require(raw is not None and hashlib.sha256(raw).hexdigest() == DAEMON_RECOVERY_WORKFLOW_SHA256,
+                         'Reviewed uninstrumented coverage baseline is missing')
+    raw = without_full_rust_fixture_storage(raw)
     if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' not in raw:
         return raw
     from validation import source_gate_repair as continuation

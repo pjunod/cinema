@@ -680,7 +680,7 @@ jobs:
     name: "Rust units: merge-base check of failures"
     needs: verdict
     if: github.server_url != 'https://github.com' && (always() && needs.verdict.outputs.failures == 'true')
-    runs-on: [ci-nonvoter-compile-amd64]
+    runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
       options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
