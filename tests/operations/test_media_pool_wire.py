@@ -404,7 +404,12 @@ class DictTree(Tree):
 class GitTree(Tree):
     """The working tree (`rev=None`) or a commit, through git."""
 
-    _DEFINITION_PREFIX = r"^\s*(pub(\([^)]*\))?\s+)?(struct|enum)\s+"
+    # POSIX classes only: Apple Git reads the GNU escapes \s and \b as the
+    # letters s and b, and then finds no declaration at all.
+    _DEFINITION_PREFIX = (
+        r"^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(struct|enum)[[:space:]]+"
+    )
+    _NAME_END = r"([^[:alnum:]_]|$)"
     _RUST_PATHSPEC = "crates/*.rs"
 
     def __init__(self, rev: str | None):
@@ -432,7 +437,7 @@ class GitTree(Tree):
             else:
                 # Keep the exact search on matching files so Git still controls
                 # pathname quoting and other file-list output behavior.
-                pattern = rf"{self._DEFINITION_PREFIX}{name}\b"
+                pattern = f"{self._DEFINITION_PREFIX}{name}{self._NAME_END}"
                 try:
                     out = _git("grep", "-l", "-E", pattern, *self._refs, "--", *pathspec)
                 except subprocess.CalledProcessError:
@@ -444,8 +449,9 @@ class GitTree(Tree):
     @cached_property
     def _declaration_paths(self) -> dict[str, set[bytes]] | None:
         # Scan all tracked Rust files once. Git prints raw path bytes through
-        # NUL and the matching declaration through LF, in that order.
-        pattern = rf"{self._DEFINITION_PREFIX}[A-Z][A-Za-z0-9_]*\b"
+        # NUL and the matching declaration through LF, in that order. POSIX
+        # takes the longest match, so each one ends with the whole name.
+        pattern = f"{self._DEFINITION_PREFIX}[A-Z][A-Za-z0-9_]*"
         result = subprocess.run(
             ["git", "grep", "--no-color", "--no-line-number", "--no-column",
              "--text", "-z", "-o", "-E", pattern, *self._refs, "--", self._RUST_PATHSPEC],
@@ -466,12 +472,10 @@ class GitTree(Tree):
             if not path.startswith(prefix):
                 return None
             declaration = result.stdout[end_path + 1:end_declaration]
-            # Some Git ERE implementations read \s and \b as literal letters.
-            # Use the exact search if a hit lacks a real identifier separator.
-            name = re.search(rb"\s([A-Z][A-Za-z0-9_]*)$", declaration)
+            name = re.search(rb"[A-Z][A-Za-z0-9_]*$", declaration)
             if name is None:
                 return None
-            definitions.setdefault(name[1].decode("ascii"), set()).add(path[len(prefix):])
+            definitions.setdefault(name[0].decode("ascii"), set()).add(path[len(prefix):])
             start = end_declaration + 1
         return definitions
 
@@ -867,11 +871,6 @@ class BaseResolutionTests(unittest.TestCase):
 
         def record_search(args, **kwargs):
             searches.append(args)
-            if sys.platform == "darwin":
-                # Exercise positive matches on Darwin's ERE implementation too.
-                args = list(args)
-                index = args.index("-E") + 1
-                args[index] = args[index].replace(r"\s", "[[:space:]]").replace(r"\b", "[[:>:]]")
             return run(args, **kwargs)
 
         with mock.patch.object(subprocess, "run", side_effect=record_search):
@@ -879,7 +878,7 @@ class BaseResolutionTests(unittest.TestCase):
                 tree = GitTree(rev)
                 for name in ("Tagged", "TaggedExtra", "WorktreeOnly", "OddPath", "Missing"):
                     with self.subTest(revision=rev, name=name):
-                        pattern = rf"^\s*(pub(\([^)]*\))?\s+)?(struct|enum)\s+{name}\b"
+                        pattern = f"{GitTree._DEFINITION_PREFIX}{name}{GitTree._NAME_END}"
                         refs = [rev] if rev else []
                         try:
                             expected = _git("grep", "-l", "-E", pattern, *refs, "--", "crates/*.rs")
@@ -900,7 +899,7 @@ class BaseResolutionTests(unittest.TestCase):
     def test_failed_index_reuses_the_original_search(self):
         failures = (
             subprocess.CompletedProcess([], 2),
-            subprocess.CompletedProcess([], 0, b"crates/example/src/lib.rs\0structsExampleb\n"),
+            subprocess.CompletedProcess([], 0, b"crates/example/src/lib.rs\0struct \n"),
         )
         for result in failures:
             with (
@@ -915,18 +914,40 @@ class BaseResolutionTests(unittest.TestCase):
                 self.assertEqual(search.call_args.args[-2:], ("--", "crates/*.rs"))
                 search.assert_called_once()
 
-    def test_index_preserves_native_git_ere_behavior(self):
-        path = "crates/example/src/native_ere.rs"
-        (self.repo / path).parent.mkdir(parents=True)
-        (self.repo / path).write_text('const TEXT: &str = r#"\nstructsFoob\n"#;\n')
-        self.git("add", path)
-        pattern = r"^\s*(pub(\([^)]*\))?\s+)?(struct|enum)\s+Foo\b"
-        try:
-            expected = _git("grep", "-l", "-E", pattern, "--", "crates/*.rs").splitlines()
-        except subprocess.CalledProcessError as err:
-            self.assertEqual(err.returncode, 1)
-            expected = []
-        self.assertEqual(GitTree(None).find("Foo"), expected)
+    def test_type_searches_use_portable_patterns(self):
+        source = self.repo / "crates/example/src"
+        source.mkdir(parents=True)
+        fixtures = {
+            "plain.rs": "struct Foo;\n",
+            "end_of_line.rs": "pub struct Foo\nwhere\n    u8: Copy,\n{\n}\n",
+            "generic.rs": "\tpub(in crate::a)\tenum  Foo<T> { A(T) }\n",
+            "longer.rs": "struct FooBar;\nstruct Foo_;\nstruct Foo2;\n",
+            "use.rs": "// struct Foo\nfn f(_: Foo) {}\n",
+            # What the GNU escapes match when they are read as letters.
+            "letters.rs": "structsFoob\n",
+        }
+        for name, text in fixtures.items():
+            (source / name).write_text(text)
+        self.git("add", ".")
+
+        run = subprocess.run
+        patterns = []
+
+        def record_pattern(args, **kwargs):
+            patterns.append(args[args.index("-E") + 1])
+            return run(args, **kwargs)
+
+        declared = [f"crates/example/src/{name}" for name in ("end_of_line.rs", "generic.rs", "plain.rs")]
+        with mock.patch.object(subprocess, "run", side_effect=record_pattern):
+            self.assertEqual(GitTree(None).find("Foo"), declared)
+            # The search that runs when the index is unavailable finds the same.
+            unindexed = GitTree(None)
+            unindexed._declaration_paths = None
+            self.assertEqual(unindexed.find("Foo"), declared)
+        # GNU Git accepts the escapes, so on Linux only this check refuses them.
+        self.assertEqual(len(patterns), 3)
+        for pattern in patterns:
+            self.assertNotRegex(pattern, r"\\[A-Za-z<>]")
 
     def test_index_round_trips_raw_git_path_bytes(self):
         path = b"crates/example/bad\npath\r\xff[glob].rs"

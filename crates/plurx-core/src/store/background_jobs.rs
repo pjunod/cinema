@@ -4186,13 +4186,13 @@ pub trait BackgroundJobStore: Send + Sync {
         output: super::dv_title_jobs::AnalysisTitleOutput,
     ) -> Result<super::dv_title_jobs::AnalysisTitleOutcome, StoreError>;
     /// Profile 7 FEL titles whose F+ fit is missing or stale for `helper`
-    /// and `fit_version`, after `after_file_id`.
+    /// and `fit_version`, one page in `walk`'s order.
     async fn dv_refit_demands(
         &self,
         helper: &str,
         fit_version: &str,
         include_all: bool,
-        after_file_id: i64,
+        walk: super::dv_refit_jobs::RefitWalk,
         limit: u32,
     ) -> Result<Vec<super::dv_refit_jobs::RefitDemand>, StoreError>;
     /// Publish a running F+ attempt's whole curve table in one replicated
@@ -5878,11 +5878,10 @@ LIMIT 1
         helper: &str,
         fit_version: &str,
         include_all: bool,
-        after_file_id: i64,
+        walk: super::dv_refit_jobs::RefitWalk,
         limit: u32,
     ) -> Result<Vec<super::dv_refit_jobs::RefitDemand>, StoreError> {
-        super::dv_refit_jobs::demands(self, helper, fit_version, include_all, after_file_id, limit)
-            .await
+        super::dv_refit_jobs::demands(self, helper, fit_version, include_all, walk, limit).await
     }
     async fn publish_dv_refit_job(
         &self,

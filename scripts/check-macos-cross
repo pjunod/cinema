@@ -1,0 +1,71 @@
+#!/bin/sh
+# Type-check the Rust binaries the macOS release ships, from any host.
+#
+# Linux CI never compiles code behind `cfg(target_os = "macos")` or
+# `cfg(not(target_os = "linux"))`, so a misplaced Linux `cfg` breaks the macOS
+# archive without failing a pull request (389616d9c, found by hand while
+# cutting v0.12.0). `cargo check` needs no linker and no Apple SDK. Its only
+# need for an Apple C compiler is the build scripts of vendored C libraries
+# (SQLite, ring, LZ4, ...), whose objects a check never reads. This script
+# answers those with a stub, so the check needs only the target's rust-std.
+#
+# It proves that the Rust compiles for macOS. It does not compile C, link, or
+# run anything there: docs/ci/MACOS-CROSS-CHECK.md.
+#
+# The packages and features are those of the `macos_build` job in
+# .github/workflows/github-release.yml.
+set -eu
+target=aarch64-apple-darwin
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+
+libdir=$(rustc --print target-libdir --target "$target")
+if ! ls "$libdir"/libstd-*.rlib >/dev/null 2>&1; then
+    echo "check-macos-cross: rust-std for $target is missing; run: rustup target add $target" >&2
+    exit 2
+fi
+
+# The path stays the same from run to run: the cc crate tells Cargo to rerun a
+# build script whenever one of these variables changes, so a fresh directory
+# would rebuild every C-backed crate and its dependents on a warm cache.
+work=${CARGO_TARGET_DIR:-target}/macos-cross-stub
+mkdir -p "$work"
+work=$(CDPATH= cd -- "$work" && pwd)
+
+# Written beside and renamed, so a concurrent run never sees half a stub.
+install_stub() {
+    cat > "$work/$1.$$"
+    chmod 0755 "$work/$1.$$"
+    mv -f "$work/$1.$$" "$work/$1"
+}
+
+# Stands in for the C and C++ compilers and for ar: creates the named output.
+install_stub cc <<'STUB'
+#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = -o ] && [ "$#" -gt 1 ]; then : > "$2"; exit 0; fi
+    shift
+done
+STUB
+install_stub ar <<'STUB'
+#!/bin/sh
+for argument in "$@"; do
+    case "$argument" in *.a) : >> "$argument"; exit 0 ;; esac
+done
+STUB
+
+# The cc crate asks xcrun for the SDK unless SDKROOT names one. Only a Mac has
+# xcrun, and there the host's build scripts link against the real SDK.
+if [ "$(uname -s)" != Darwin ]; then
+    mkdir -p "$work/sdk"
+    export SDKROOT="$work/sdk"
+fi
+
+# The target-suffixed names leave the host's own build scripts and proc macros
+# on the real compiler.
+CC_aarch64_apple_darwin="$work/cc" \
+CXX_aarch64_apple_darwin="$work/cc" \
+AR_aarch64_apple_darwin="$work/ar" \
+    "${CARGO:-cargo}" check --locked --target "$target" \
+    -p plurxd -p plurx-desktop-control --bins --features plurxd/cluster
+echo "macOS cross-check: plurxd and plurx-desktop-control type-check for $target."

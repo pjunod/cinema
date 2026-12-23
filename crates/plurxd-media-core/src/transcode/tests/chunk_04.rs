@@ -1434,8 +1434,7 @@ async fn install_seeded_served_playlist_snapshot(
         raw,
         Some(first_segment),
         Some(last_segment),
-        session.takeover.as_ref(),
-    )
+        session.takeover.as_ref(), 0)
     .expect("seeded served playlist");
     session.publication.lock().await.served = Some(ServedPlaylistSnapshot {
         raw: Arc::from(raw),

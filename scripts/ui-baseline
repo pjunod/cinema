@@ -133,6 +133,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import signal
 import socket
@@ -146,6 +147,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+PLAYWRIGHT_NODE = runpy.run_path(str(ROOT / "scripts/playwright-node"), run_name="playwright_node")
 
 # The committed half of the golden. Lives under tests/ rather than target/
 # precisely because it is portable: nothing in it is a pixel, a path or a
@@ -2278,6 +2280,10 @@ def run_capture(base_url, token, routes, args, out_dir):
     dom_dump = {}
     pixels = {}
     failures = []
+    # The server is already running and keeps its own view of the interfaces.
+    # From here only Playwright and Chromium start, and an interface that some
+    # other job's container adds to this host is not theirs to react to.
+    PLAYWRIGHT_NODE["deny_netlink"]()
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             executable_path=executable,

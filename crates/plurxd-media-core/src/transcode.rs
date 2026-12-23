@@ -274,6 +274,14 @@ const ACTOR_SOFTWARE_STARTUP_BUDGET: Duration = Duration::from_secs(30);
 const FLOW_INTENTION_BUDGET: Duration = Duration::from_secs(5);
 
 const PROGRESS_STALL: Duration = Duration::from_secs(10);
+/// The progress budget of a core copy, whose only progress is media arriving
+/// one keyframe interval at a time. The segment contract bounds an interval,
+/// and a source slower than real time cannot sustain playback, so a healthy
+/// copy is never silent for longer than that before the ordinary budget runs.
+#[cfg(target_os = "linux")]
+const CORE_COPY_PROGRESS_STALL: Duration = Duration::from_secs(
+    PROGRESS_STALL.as_secs() + plurx_core::transcode::ROLLING_PRESENTATION_TARGET_SECS as u64,
+);
 /// One typed copy-reader fact is a bounded actor ingress operation. This is
 /// separate from the actor's own five-second two-fact rendezvous, which starts
 /// only after the first exact-attempt completion/exit fact is accepted.
@@ -871,7 +879,7 @@ pub struct TranscodeManager {
     /// Descriptor-bound per-source decode facts, scoped to the configured
     /// FFprobe build rather than to a mutable pathname.
     decode_facts: Arc<crate::decode_facts::DecodeFactCache>,
-    decode_probe_identity: Option<crate::decode_facts::DecodeProbeIdentity>,
+    decode_probe_identity: crate::system_info::DecodeProbeBinding,
     candidate_production_proofs: Arc<crate::vodencode::CandidateProductionProofs>,
     /// Whole-track packet censuses this process has already proved.
     #[cfg(unix)]
@@ -1094,7 +1102,9 @@ pub struct TranscodeManager {
     dovi_passthrough_qsv: bool,
     hdr10_passthrough: bool,
     hdr10_passthrough_qsv: bool,
-    hdr10_passthrough_vaapi: bool,
+    /// The VA-API Main10 encode proof. Unlike its siblings it can turn true
+    /// after boot (`recheck_hdr10_passthrough_vaapi`), never back.
+    hdr10_passthrough_vaapi: AtomicBool,
     /// Per-source Profile 5 pixel proofs: remembered verdicts and the proofs
     /// in flight ([`DoviProofs`]).
     dovi_proofs: DoviProofs,
