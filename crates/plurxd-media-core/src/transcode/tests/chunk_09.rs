@@ -3674,10 +3674,10 @@ fn a_later_vaapi_proof_makes_the_node_fel_capable() {
     )
     .with_hdr10_passthrough_vaapi(false);
     assert!(!manager.fel_qualification_capable());
-    manager
-        .hdr10_passthrough_vaapi
-        .store(true, std::sync::atomic::Ordering::Release);
+    manager.fel_stale_pass_started();
+    manager.hdr10_passthrough_vaapi_proved();
     assert!(manager.fel_qualification_capable());
+    assert!(manager.fel_stale_pass_due(), "its stale titles are listed at once");
 }
 
 /// An F+ fit never takes CPU from a playing session: it does not start while

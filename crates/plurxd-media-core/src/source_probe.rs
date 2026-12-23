@@ -405,6 +405,11 @@ impl BackgroundTurn {
     }
 }
 
+/// Listed stale-FEL titles one `Requalify` turn tries before the maintenance
+/// walk gets the lane: the refused ones wait their backoff.
+#[cfg(target_os = "linux")]
+const REQUALIFY_TRIES_PER_TURN: usize = 8;
+
 pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     #[cfg(target_os = "linux")]
     title_work::initialize_native_fel_backend(&state).await;
@@ -771,28 +776,44 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 box_background_work(|| title_work::refresh_stale_fel_titles(&state)).await;
                 if !prefer_requalify {
                     prefer_requalify = true;
-                } else if let Some(file_id) = state.transcode.next_fel_requalification() {
-                    match box_background_work(|| {
-                        title_work::TitleTask::start(
-                            &state,
-                            &boot,
-                            &mut title_cursor,
-                            &mut live_title_after,
-                            title_work::TitleDispatch::Requalify(file_id),
-                        )
-                    })
-                    .await
-                    {
-                        Ok(work) => {
-                            state
-                                .transcode
-                                .fel_requalification_turn(file_id, work.is_some());
-                            prefer_requalify = work.is_none();
-                            title = work;
+                } else {
+                    // A listed title whose disk has no free reader is refused
+                    // and backs off; the next may be on a free disk, which
+                    // the maintenance walk would otherwise take. Bounded, so
+                    // a long listing on one busy disk cannot hold the loop.
+                    for _ in 0..REQUALIFY_TRIES_PER_TURN {
+                        let Some(file_id) = state.transcode.next_fel_requalification() else {
+                            break;
+                        };
+                        match box_background_work(|| {
+                            title_work::TitleTask::start(
+                                &state,
+                                &boot,
+                                &mut title_cursor,
+                                &mut live_title_after,
+                                title_work::TitleDispatch::Requalify(file_id),
+                            )
+                        })
+                        .await
+                        {
+                            Ok(work) => {
+                                state
+                                    .transcode
+                                    .fel_requalification_turn(file_id, work.is_some());
+                                prefer_requalify = work.is_none();
+                                title = work;
+                            }
+                            Err(error) => {
+                                state.transcode.fel_requalification_turn(file_id, false);
+                                tracing::warn!(%error, file_id, "stale FEL title demand unavailable");
+                                break;
+                            }
                         }
-                        Err(error) => {
-                            state.transcode.fel_requalification_turn(file_id, false);
-                            tracing::warn!(%error, file_id, "stale FEL title demand unavailable");
+                        // Started, or refused for the whole lane (a viewer
+                        // took the node): another title would fare the same.
+                        if title.is_some() || state.transcode.admit_dv_title(false).await.is_none()
+                        {
+                            break;
                         }
                     }
                 }

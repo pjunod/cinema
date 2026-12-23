@@ -460,13 +460,24 @@ impl TranscodeManager {
     #[cfg(target_os = "linux")]
     pub(crate) async fn recheck_hdr10_passthrough_vaapi(&self) {
         if crate::ffmpeg::has_hdr10_passthrough_vaapi(self.caps.vaapi_hdr_policy).await {
-            self.hdr10_passthrough_vaapi
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.hdr10_passthrough_vaapi_proved();
             tracing::info!(
                 target: "plurxd::transcode",
                 "ffmpeg proved the VA-API Main10 encode after an earlier failure"
             );
         }
+    }
+
+    /// This node can now measure FEL: its last stale-FEL pass, if it ran while
+    /// it could not, listed nothing, so the next is due at once.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hdr10_passthrough_vaapi_proved(&self) {
+        self.hdr10_passthrough_vaapi
+            .store(true, std::sync::atomic::Ordering::Release);
+        *self
+            .fel_stale_pass_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// The tallest frame this node can actually encode HDR10 at, or 0.

@@ -1144,6 +1144,8 @@ fn requalify_turns_wait_for_the_probe_boundary_and_resume_after_a_yield() {
         .find("state.transcode.next_fel_requalification()")
         .expect("requalify listing read");
     assert!(boundary < refresh && refresh < next && next < requalify);
+    // A refused title gives way to the next listed one before maintenance.
+    assert!(source[refresh..next].contains("for _ in 0..REQUALIFY_TRIES_PER_TURN"));
     let work = include_str!("title_work.rs");
     assert_eq!(work.matches("stale_fel_pass(state, &tools").count(), 1);
     let pass = work
@@ -1166,6 +1168,30 @@ fn requalify_turns_wait_for_the_probe_boundary_and_resume_after_a_yield() {
         .find("work.should_yield(&state)")
         .expect("title yield");
     assert!(should_yield < yielded && yielded < probes);
+}
+
+/// Titles refused in one turn do not end it: each backs off and the next
+/// listed one is offered, until one can start.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_requalify_turn_passes_over_titles_whose_disk_is_busy() {
+    use crate::transcode::fel_requalification::FelRequalification;
+    let now = std::time::Instant::now();
+    let mut listed = FelRequalification::default();
+    listed.replace(vec![6781, 8018, 9], now);
+    let mut offered = Vec::new();
+    for _ in 0..super::super::REQUALIFY_TRIES_PER_TURN {
+        let Some(file_id) = listed.next(now) else {
+            break;
+        };
+        offered.push(file_id);
+        if file_id == 9 {
+            listed.attempted(file_id, now);
+            break;
+        }
+        listed.defer(file_id, now);
+    }
+    assert_eq!(offered, [6781, 8018, 9]);
 }
 
 /// The dispatcher's read finds a standing request and backs off a title this
