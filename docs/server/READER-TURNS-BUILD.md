@@ -72,7 +72,7 @@ below. The reader limits do not change.
 | Turn bound | a wanting group gets the next free reader for which it is the least-served; the wait is the longest running hold (a 20-minute slice plus one scene, or one unsliced job) per group ahead of it, plus one poll of at most 30 s |
 | Idle bound | a free reader is withheld from a ready worker for at most 60 s, when the group it was kept for has stopped asking or cannot use it. That includes a job that needs a second key which stays full, possible only where a root allows fewer readers than its domain |
 | Banked service | no group's charge stays more than 30 minutes above that of the least-served other group that waits. It is enforced for every group at each charge, so a long hold, or a group that starts waiting late, is not repaid with hours of exclusion |
-| Failed start | a start that fails is charged only for the time it held the reader; it renews its want only if a capacity refusal is again its only obstacle |
+| Failed start | a start that fails is charged 10 s and any renewals it reached; it renews its want only if a capacity refusal is again its only obstacle |
 | Writes | at most one small write per group, key and 20 s, and only while a reader is contended |
 
 A kind that is paused, not due, has no demand, or has no worker able to run it
