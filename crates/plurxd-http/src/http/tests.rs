@@ -17518,11 +17518,12 @@ async fn an_ac3_labelled_eac3_file_is_scanned_decided_and_remuxed_under_its_own_
     );
 }
 
-/// The same fault on a track that is not the container's default: playing the
-/// default is untouched, and choosing the mislabelled track is a copy remux
-/// for the label's reason, with the choice carried in the plan.
+/// The same fault on a track that is not the container's default. A direct
+/// play would hand that track over too, so the file is copy-remuxed whichever
+/// track is asked for; the reason names the other track when the judged one
+/// is sound, and the relabel when the mislabelled track is the one chosen.
 #[tokio::test]
-async fn a_selected_ac3_labelled_eac3_track_is_remuxed_for_its_label() {
+async fn a_file_with_an_ac3_labelled_eac3_track_is_remuxed_whichever_track_is_selected() {
     use plurx_core::domain::{AudioStream, ProbeResult};
 
     let (app, state) = test_state();
@@ -17581,7 +17582,16 @@ async fn a_selected_ac3_labelled_eac3_track_is_remuxed_for_its_label() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["method"], "direct_play", "{query}: {body}");
+        assert_eq!(body["method"], "remux", "{query}: {body}");
+        assert_eq!(body["delivery"]["aac"], false, "{query}: {body}");
+        assert_eq!(
+            body["reasons"],
+            json!([
+                "another audio track is labelled AC-3 in this MP4 but carries E-AC-3, so the \
+                 file is not sent as it is"
+            ]),
+            "{query}: {body}"
+        );
     }
 
     let (status, selected) = call(

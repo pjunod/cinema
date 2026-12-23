@@ -506,6 +506,18 @@ impl AudioStream {
     }
 }
 
+impl MediaFile {
+    /// The first audio track whose sample entry contradicts its essence
+    /// ([`AudioStream::sample_entry_contradiction`]). A direct play hands
+    /// over every track, so one such track anywhere in the file is enough to
+    /// refuse it, whichever track is selected.
+    pub fn audio_sample_entry_contradiction(&self) -> Option<AudioSampleEntryContradiction> {
+        self.audio_streams
+            .iter()
+            .find_map(AudioStream::sample_entry_contradiction)
+    }
+}
+
 /// Object audio carried by a source stream, as its probed profile states it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

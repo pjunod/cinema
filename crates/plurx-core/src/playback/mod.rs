@@ -903,12 +903,20 @@ struct Checks {
     container_ok: bool,
     packaging_normalization: bool,
     audio_ok: bool,
-    /// The judged audio track's sample entry names a codec its samples do
-    /// not carry, so the file is not playable as it sits
+    /// An audio track's sample entry names a codec its samples do not
+    /// carry, so the file is not playable as it sits
     /// ([`AudioStream::sample_entry_contradiction`]). Folded into
     /// `container_ok`; kept apart so the reason can say what the delivery
     /// did about it once the method and the audio action are known.
-    audio_label: Option<AudioSampleEntryContradiction>,
+    audio_label: Option<MislabelledAudio>,
+}
+
+/// A sample-entry contradiction found in a file, and whether it is on the
+/// track the decision judges or on another track of the same file.
+#[derive(Debug, Clone, Copy)]
+struct MislabelledAudio {
+    label: AudioSampleEntryContradiction,
+    judged: bool,
 }
 
 impl Checks {
@@ -1015,7 +1023,27 @@ fn evaluate(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> (Ch
     // mislabelled entry, so this is not a capability and applies to all of
     // them. Any delivery the server writes carries the entry its packager
     // writes for the essence, so the cheapest one, a copy, is enough.
-    let audio_label = audio_stream.and_then(AudioStream::sample_entry_contradiction);
+    //
+    // Every track is checked, not only the judged one: a direct play hands
+    // over all of them, and the player may start on another than the server
+    // judged (its own language rule) or be switched to it mid-play. The
+    // judged track's own contradiction is named first because the reason
+    // then says what the delivery did with the track being played.
+    let audio_label = audio_stream
+        .and_then(AudioStream::sample_entry_contradiction)
+        .map(|label| MislabelledAudio {
+            label,
+            judged: true,
+        })
+        .or_else(|| {
+            file.audio_streams
+                .iter()
+                .find_map(AudioStream::sample_entry_contradiction)
+                .map(|label| MislabelledAudio {
+                    label,
+                    judged: false,
+                })
+        });
 
     let dolby_vision_needs_remux = profile.remux_dolby_vision && dolby_vision_claimed;
     let packaging_normalization = progressive_hevc_requires_normalization(file, profile);
@@ -1074,21 +1102,27 @@ fn evaluate(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> (Ch
 }
 
 /// Why a file whose audio sample entry misnames its essence was not sent as
-/// it is, in terms of what the chosen delivery did with the track. A copy
-/// keeps every audio byte and is written under the entry the packager emits
-/// for the essence; a conversion replaces the track, so only the cause is
-/// stated.
+/// it is, in terms of what the chosen delivery did with the track. A copy of
+/// the judged track keeps every audio byte and is written under the entry
+/// the packager emits for the essence; a conversion replaces the track, so
+/// only the cause is stated. A contradiction on another track is named as
+/// such: the delivery is of the judged track and claims nothing about it.
 fn audio_label_reason(
     file: &MediaFile,
-    label: AudioSampleEntryContradiction,
+    mislabelled: MislabelledAudio,
     delivered: &AudioDelivery,
 ) -> String {
     let container = file
         .container
         .as_deref()
         .map_or_else(|| "file".to_owned(), str::to_ascii_uppercase);
-    let AudioSampleEntryContradiction { labelled, carried } = label;
-    if matches!(delivered.action, AudioAction::Copy { .. }) {
+    let AudioSampleEntryContradiction { labelled, carried } = mislabelled.label;
+    if !mislabelled.judged {
+        format!(
+            "another audio track is labelled {labelled} in this {container} but carries \
+             {carried}, so the file is not sent as it is"
+        )
+    } else if matches!(delivered.action, AudioAction::Copy { .. }) {
         format!(
             "audio track is labelled {labelled} in this {container} but carries {carried}; \
              relabelled through copy delivery"

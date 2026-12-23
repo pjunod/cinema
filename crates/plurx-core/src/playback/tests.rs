@@ -522,22 +522,22 @@ fn forced_decisions_do_not_direct_play_a_mislabelled_audio_entry() {
 
     let transcode = decide_forced(&source, &passthrough_tv(), Force::Transcode, &node);
     assert_eq!(transcode.method, PlaybackMethod::Transcode);
-    let label = transcode
-        .reasons
-        .iter()
-        .find(|reason| reason.starts_with("audio track is labelled AC-3 in this MP4"))
-        .expect("the label is stated");
-    let copied = matches!(
+    // The television takes E-AC-3 as it is, so the forced transcode still
+    // copies the soundtrack and the copy is what relabels it.
+    assert_eq!(
         transcode.delivered_audio.action,
-        audio::AudioAction::Copy { .. }
+        audio::AudioAction::Copy {
+            codec: "eac3".into(),
+            channels: 8
+        }
     );
     assert_eq!(
-        label,
-        if copied {
-            AC3_LABEL_COPIED
-        } else {
-            AC3_LABEL_REPLACED
-        }
+        transcode.reasons,
+        [
+            "forced transcode (manual quality)",
+            "audio track is labelled AC-3 in this MP4 but carries E-AC-3; relabelled through \
+             copy delivery"
+        ]
     );
 
     // An unlabelled row is as it was under every force.
@@ -548,12 +548,12 @@ fn forced_decisions_do_not_direct_play_a_mislabelled_audio_entry() {
     );
 }
 
-/// The verdict follows the judged track. `/decision` marks the caller's
-/// `audio=` choice as the default before it asks, so a mislabelled track that
-/// is not the container's default is caught when it is the one selected, and
-/// costs nothing while another track plays.
+/// The verdict covers the whole file. A direct play hands over every track,
+/// and the player may start on, or be switched to, another than the server
+/// judged, so one mislabelled track anywhere refuses it. The reason speaks
+/// of the judged track only when that is the mislabelled one.
 #[test]
-fn the_mislabelled_entry_is_judged_on_the_selected_track() {
+fn one_mislabelled_track_refuses_direct_play_whichever_track_is_judged() {
     let mut source = with_audio(file("mp4", "hevc", "aac"), 2, Some(48_000));
     source.audio_streams[0].sample_entry = Some("mp4a".into());
     source.audio_streams.push(AudioStream {
@@ -566,13 +566,35 @@ fn the_mislabelled_entry_is_judged_on_the_selected_track() {
     });
     let node = RenderCaps::proven(true);
     let container_default = decide(&source, &passthrough_tv(), &node);
-    assert_eq!(container_default.method, PlaybackMethod::DirectPlay);
+    assert_eq!(container_default.method, PlaybackMethod::Remux);
+    assert_eq!(
+        container_default.reasons,
+        [
+            "another audio track is labelled AC-3 in this MP4 but carries E-AC-3, so the file is \
+          not sent as it is"
+        ]
+    );
+    assert!(!container_default.transcode_audio);
+    let original = decide_forced(&source, &passthrough_tv(), Force::Original, &node);
+    assert_eq!(original.method, PlaybackMethod::Remux);
 
     source.audio_streams[0].default = false;
     source.audio_streams[1].default = true;
     let selected = decide(&source, &passthrough_tv(), &node);
     assert_eq!(selected.method, PlaybackMethod::Remux);
     assert_eq!(selected.reasons, [AC3_LABEL_COPIED]);
+
+    // With every label right, or unknown, the file is sent as it is.
+    source.audio_streams[1].sample_entry = Some("ec-3".into());
+    assert_eq!(
+        decide(&source, &passthrough_tv(), &node).method,
+        PlaybackMethod::DirectPlay
+    );
+    source.audio_streams[1].sample_entry = None;
+    assert_eq!(
+        decide(&source, &passthrough_tv(), &node).method,
+        PlaybackMethod::DirectPlay
+    );
 }
 
 fn constrained_hevc_profile(entries: &[&str]) -> DeviceProfile {
