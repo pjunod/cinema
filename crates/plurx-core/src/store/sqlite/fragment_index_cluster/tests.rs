@@ -26,7 +26,8 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::store::fragment_index_cluster::{
-    analysis_backoff_ms, cluster_fragment_index_generation_key, ANALYSIS_SUMMARY_CTE,
+    analysis_backoff_ms, analysis_canonical_cte, analysis_summary_cte,
+    cluster_fragment_index_generation_key,
 };
 use crate::store::SettingsStore;
 
@@ -91,8 +92,12 @@ async fn explain(store: &SqliteStore, sql: String) -> Vec<String> {
 async fn analysis_projections_use_the_result_key_history_index() {
     let store = SqliteStore::open_in_memory().expect("store");
     for (name, cte, relation) in [
-        ("history", ANALYSIS_CANONICAL_CTE, "classified"),
-        ("summary", ANALYSIS_SUMMARY_CTE, "summary_classified"),
+        ("history", analysis_canonical_cte("NULL"), "classified"),
+        (
+            "summary",
+            analysis_summary_cte("NULL"),
+            "summary_classified",
+        ),
     ] {
         let details = explain(
             &store,
@@ -131,10 +136,11 @@ async fn analysis_projections_use_the_result_key_history_index() {
 #[tokio::test]
 async fn analysis_history_reads_attempts_only_for_the_returned_page() {
     let store = SqliteStore::open_in_memory().expect("store");
+    let canonical = analysis_canonical_cte("NULL");
     let relation = explain(
         &store,
         format!(
-            "EXPLAIN QUERY PLAN {ANALYSIS_CANONICAL_CTE}
+            "EXPLAIN QUERY PLAN {canonical}
              SELECT {ANALYSIS_HISTORY_COLS} FROM classified"
         ),
     )
@@ -150,7 +156,7 @@ async fn analysis_history_reads_attempts_only_for_the_returned_page() {
     let page = explain(
         &store,
         format!(
-            "EXPLAIN QUERY PLAN {ANALYSIS_CANONICAL_CTE}, page AS (
+            "EXPLAIN QUERY PLAN {canonical}, page AS (
                SELECT {ANALYSIS_HISTORY_COLS} FROM classified LIMIT 10)
              SELECT {ANALYSIS_HISTORY_PAGE_COLS} FROM page"
         ),
@@ -212,8 +218,9 @@ async fn analysis_summary_preserves_request_ranking_and_attention_ties() {
 
     store
         .with_read(|conn| {
+            let summary = analysis_summary_cte("NULL");
             let sql = format!(
-                "{ANALYSIS_SUMMARY_CTE}
+                "{summary}
                  SELECT state, updated_at_ms FROM summary_canonical WHERE row_key = ?1"
             );
             let mut statement = conn.prepare(&sql)?;
@@ -233,7 +240,7 @@ async fn analysis_summary_preserves_request_ranking_and_attention_ties() {
         .await
         .expect("summary request rows");
 
-    let summary = store.analysis_status_summary().await.expect("summary");
+    let summary = store.analysis_status_summary(None).await.expect("summary");
     assert_eq!(summary.total, 6);
     assert_eq!(summary.working, 3);
     assert_eq!(summary.attention, 3);
@@ -554,14 +561,17 @@ async fn analysis_history_shows_request_attempts_when_no_job_exists() {
         .expect("seed jobless requests");
 
     let page = store
-        .analysis_history(&AnalysisHistoryQuery {
-            limit: 10,
-            cursor: None,
-            filter: AnalysisHistoryFilter::All,
-            search: String::new(),
-            states: Vec::new(),
-            now_ms: 0,
-        })
+        .analysis_history(
+            &AnalysisHistoryQuery {
+                limit: 10,
+                cursor: None,
+                filter: AnalysisHistoryFilter::All,
+                search: String::new(),
+                states: Vec::new(),
+                now_ms: 0,
+            },
+            None,
+        )
         .await
         .expect("history page");
     let codes = |request: &str| {
@@ -663,14 +673,17 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
     let mut rows = Vec::new();
     loop {
         let page = store
-            .analysis_history(&AnalysisHistoryQuery {
-                limit: 10,
-                cursor,
-                filter: AnalysisHistoryFilter::All,
-                search: String::new(),
-                states: Vec::new(),
-                now_ms: 0,
-            })
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: 0,
+                },
+                None,
+            )
             .await
             .expect("history page");
         assert_eq!(page.filtered_total, 31);
@@ -713,14 +726,17 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
     );
 
     let expected = store
-        .analysis_history(&AnalysisHistoryQuery {
-            limit: 10,
-            cursor: None,
-            filter: AnalysisHistoryFilter::Expected,
-            search: String::new(),
-            states: Vec::new(),
-            now_ms: 0,
-        })
+        .analysis_history(
+            &AnalysisHistoryQuery {
+                limit: 10,
+                cursor: None,
+                filter: AnalysisHistoryFilter::Expected,
+                search: String::new(),
+                states: Vec::new(),
+                now_ms: 0,
+            },
+            None,
+        )
         .await
         .expect("expected outcomes");
     assert_eq!(expected.filtered_total, 3);
@@ -730,20 +746,23 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
         .all(|row| matches!(row.disposition.as_str(), "expected" | "unsupported")));
 
     let stale = store
-        .analysis_history(&AnalysisHistoryQuery {
-            limit: 10,
-            cursor: None,
-            filter: AnalysisHistoryFilter::All,
-            search: String::new(),
-            states: vec!["stale".to_owned()],
-            now_ms: 1_000,
-        })
+        .analysis_history(
+            &AnalysisHistoryQuery {
+                limit: 10,
+                cursor: None,
+                filter: AnalysisHistoryFilter::All,
+                search: String::new(),
+                states: vec!["stale".to_owned()],
+                now_ms: 1_000,
+            },
+            None,
+        )
         .await
         .expect("stale durable state");
     assert_eq!(stale.filtered_total, 1);
     assert_eq!(stale.rows[0].request_id, "superseded");
 
-    let summary = store.analysis_status_summary().await.expect("summary");
+    let summary = store.analysis_status_summary(None).await.expect("summary");
     assert_eq!(summary.total, 31);
     assert_eq!(summary.attention, 1);
     assert_eq!(summary.expected, 3);
@@ -751,18 +770,21 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
     assert_eq!(summary.latest_error_code, "source_unavailable");
 
     let past_end = store
-        .analysis_history(&AnalysisHistoryQuery {
-            limit: 10,
-            cursor: Some(AnalysisHistoryCursor {
-                sort_rank: 6,
-                updated_at_ms: 0,
-                row_key: "past-the-retained-tail".to_owned(),
-            }),
-            filter: AnalysisHistoryFilter::All,
-            search: String::new(),
-            states: Vec::new(),
-            now_ms: 0,
-        })
+        .analysis_history(
+            &AnalysisHistoryQuery {
+                limit: 10,
+                cursor: Some(AnalysisHistoryCursor {
+                    sort_rank: 6,
+                    updated_at_ms: 0,
+                    row_key: "past-the-retained-tail".to_owned(),
+                }),
+                filter: AnalysisHistoryFilter::All,
+                search: String::new(),
+                states: Vec::new(),
+                now_ms: 0,
+            },
+            None,
+        )
         .await
         .expect("valid cursor past retained tail");
     assert!(past_end.rows.is_empty());
@@ -2999,12 +3021,12 @@ async fn reopen_selects_by_last_error_code() {
         .await
         .expect("seed failed rows");
     let all = store
-        .reopenable_analysis_requests(None, None, 10)
+        .reopenable_analysis_requests(None, None, 10, None)
         .await
         .expect("all");
     assert_eq!(all.len(), 2);
     let one = store
-        .reopenable_analysis_requests(Some("fragment_index"), Some("attempt_limit"), 10)
+        .reopenable_analysis_requests(Some("fragment_index"), Some("attempt_limit"), 10, None)
         .await
         .expect("by code");
     assert_eq!(

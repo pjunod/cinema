@@ -9502,6 +9502,119 @@ async fn retry_cause_reopens_request_only_analysis_failures() {
     assert_eq!(body["retried"], 0, "a second call acts on none: {body}");
 }
 
+/// Failures a retry could only repeat are not in the causes, and pressing
+/// "Retry all" on their codes, twice, neither creates a request nor moves the
+/// count. The third row is a real failure, so the overview is not just empty.
+#[tokio::test]
+async fn retry_cause_never_recreates_a_dead_analysis_failure() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let engine = crate::ffmpeg::fragment_index_engine_digest().await;
+    let retired = "f".repeat(64);
+    let start_ms = crate::state::clock_ms() - 600_000;
+    for (step, (id, pipeline, code)) in [
+        ("superseded", engine.as_str(), "pipeline_superseded"),
+        ("retired", retired.as_str(), "index_source_io"),
+        ("genuine", engine.as_str(), "source_unavailable"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Each past the reader slot the row before it held, all before now.
+        let now_ms = start_ms + 200_000 * i64::try_from(step).expect("step");
+        state
+            .store
+            .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+                request_id: id.into(),
+                file_id: file.id,
+                source_size: file.size,
+                source_mtime: file.mtime,
+                component: "fragment_index".into(),
+                pipeline_version: pipeline.into(),
+                video_identity: format!("video-{id}"),
+                requested_generation: format!("generation-{id}"),
+                priority: "normal".into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: state.node_id.clone(),
+                not_before_ms: now_ms,
+                created_at_ms: now_ms,
+            })
+            .await
+            .expect("request");
+        let claimed = state
+            .store
+            .claim_analysis_request(&state.node_id, now_ms + 1, now_ms + 30_000)
+            .await
+            .expect("claim")
+            .expect("claimed");
+        assert_eq!(claimed.request_id, id);
+        assert!(state
+            .store
+            .fail_analysis_request(id, &state.node_id, claimed.fence, code, now_ms + 2)
+            .await
+            .expect("fail"));
+    }
+    state
+        .store
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
+        .await
+        .expect("hold the lane");
+    // The upkeep pass reads the inventory; the overview only uses its result.
+    let engines = crate::background_jobs::analysis_reconcile::engines_in(state.reconcile_context())
+        .await
+        .expect("inventory");
+    assert_eq!(engines.get(&state.node_id), Some(&engine));
+
+    for press in 1..=2 {
+        for code in ["pipeline_superseded", "index_source_io"] {
+            let (status, body) = call(
+                &app,
+                post(
+                    "/api/v1/cluster/jobs/retry-cause",
+                    Some(&admin),
+                    json!({"group": "analysis", "code": code}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                (&body["retried"], &body["skipped"]),
+                (&json!(0), &json!(0)),
+                "press {press} on {code}: {body}"
+            );
+        }
+        let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+        let causes = overview["causes"].as_array().expect("causes");
+        assert_eq!(causes.len(), 1, "press {press}: {overview}");
+        assert_eq!(
+            (&causes[0]["code"], &causes[0]["count"]),
+            (&json!("source_unavailable"), &json!(1)),
+            "press {press}"
+        );
+        assert_eq!(
+            state
+                .store
+                .analysis_requests(10)
+                .await
+                .expect("requests")
+                .len(),
+            3,
+            "press {press} created nothing"
+        );
+    }
+}
+
 /// A cause retry stopped by its cap hands back a cursor, and the next call
 /// goes on past the failures already acted on, so failures that can never
 /// be retried (their source changed) do not hold back the one behind them.

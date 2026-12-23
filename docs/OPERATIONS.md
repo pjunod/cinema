@@ -6099,6 +6099,18 @@ row in place as history, so without that rule the repaired file would still be
 offered tomorrow and every later press would re-force a library that is already
 indexed. "Nothing left to reopen" is the healthy answer, not an error.
 
+**Failures that cannot run again are left out.** Needs attention, *Failed, by
+cause*, **Retry all** and this action skip a failed analysis request when no
+live worker runs the index engine it names, its target node was removed from
+the cluster, its source revision is no longer in the catalog, or it ended as
+`pipeline_superseded`, `source_superseded`, `source_changed` or
+`source_deleted`. A retry copies the request, so it would only fail the same
+way. The rows stay in the analysis history as expected, and
+`plurx_analysis_queue_failed_by_code` still counts them, so that metric can
+exceed Needs attention. While the worker inventory is unknown (no successful
+read in the last 90 seconds) no engine is treated as retired, so the count can
+rise until the next read.
+
 The generic bulk action excludes **forced generations** on purpose:
 a forced request is somebody's deliberate one-off, not a queue fault to repair.
 The revisioned selected-video repair described below has a separate candidate
@@ -6106,8 +6118,8 @@ model and can report standalone cluster jobs without folding them into this
 generic request-history action.
 
 The response says what stopped it. `skipped_unavailable` counts rows whose
-successor could not be created: the file changed underneath the request, so its
-identity is no longer reachable and discovery owns it now, or another actor
+successor could not be created: the request stopped being runnable since the
+read (for example its file changed, so discovery owns it now), or another actor
 inserted a successor between this call's read and its write.
 `stopped_at_headroom` means the active-request table was close enough to its
 4,096-row ceiling that continuing would have started refusing *every other*

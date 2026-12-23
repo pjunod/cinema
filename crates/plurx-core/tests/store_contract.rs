@@ -26577,14 +26577,17 @@ async fn fragment_index_attempt_history_survives_every_charged_attempt() {
         // The history reaches the operator through the same page the Analysis
         // view reads.
         let page = store
-            .analysis_history(&AnalysisHistoryQuery {
-                limit: 50,
-                cursor: None,
-                filter: AnalysisHistoryFilter::All,
-                search: String::new(),
-                states: Vec::new(),
-                now_ms: now,
-            })
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 50,
+                    cursor: None,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: now,
+                },
+                None,
+            )
             .await
             .unwrap_or_else(|error| panic!("{backend}: history page: {error}"));
         let row = page
@@ -27389,14 +27392,17 @@ async fn analysis_history_contract_runs_through_dyn_store() {
         );
 
         let history = store
-            .analysis_history(&AnalysisHistoryQuery {
-                limit: 10,
-                cursor: None,
-                filter: AnalysisHistoryFilter::All,
-                search: String::new(),
-                states: Vec::new(),
-                now_ms: 0,
-            })
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor: None,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: 0,
+                },
+                None,
+            )
             .await
             .unwrap_or_else(|error| panic!("{backend}: read canonical history: {error}"));
         assert_eq!(history.filtered_total, 2, "backend {backend}");
@@ -27418,39 +27424,45 @@ async fn analysis_history_contract_runs_through_dyn_store() {
         assert_eq!(new.action, "none", "backend {backend}");
 
         let published = store
-            .analysis_history(&AnalysisHistoryQuery {
-                limit: 10,
-                cursor: None,
-                filter: AnalysisHistoryFilter::All,
-                search: String::new(),
-                states: vec!["published".to_owned()],
-                now_ms: 22,
-            })
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor: None,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: vec!["published".to_owned()],
+                    now_ms: 22,
+                },
+                None,
+            )
             .await
             .unwrap_or_else(|error| panic!("{backend}: filter published history: {error}"));
         assert_eq!(published.filtered_total, 1, "backend {backend}");
         assert_eq!(published.rows[0].request_id, "analysis-history-old");
 
         let past_end = store
-            .analysis_history(&AnalysisHistoryQuery {
-                limit: 10,
-                cursor: Some(AnalysisHistoryCursor {
-                    sort_rank: 6,
-                    updated_at_ms: 0,
-                    row_key: "past-the-retained-tail".to_owned(),
-                }),
-                filter: AnalysisHistoryFilter::All,
-                search: String::new(),
-                states: Vec::new(),
-                now_ms: 0,
-            })
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor: Some(AnalysisHistoryCursor {
+                        sort_rank: 6,
+                        updated_at_ms: 0,
+                        row_key: "past-the-retained-tail".to_owned(),
+                    }),
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: 0,
+                },
+                None,
+            )
             .await
             .unwrap_or_else(|error| panic!("{backend}: read valid empty tail page: {error}"));
         assert!(past_end.rows.is_empty(), "backend {backend}");
         assert_eq!(past_end.filtered_total, 2, "backend {backend}");
 
         let summary = store
-            .analysis_status_summary()
+            .analysis_status_summary(None)
             .await
             .unwrap_or_else(|error| panic!("{backend}: compact summary: {error}"));
         assert_eq!(summary.total, 2, "backend {backend}");
@@ -28466,7 +28478,7 @@ async fn analysis_admin_control_and_publish_fence_run_through_dyn_store() {
         );
 
         let retried = store
-            .retry_analysis_request_admin(&request_id, "admin-retry-generation", 12)
+            .retry_analysis_request_admin(&request_id, "admin-retry-generation", 12, None)
             .await
             .unwrap_or_else(|error| panic!("{backend}: retry canceled analysis: {error}"))
             .unwrap_or_else(|| panic!("{backend}: retried request remains visible"));
@@ -30495,14 +30507,17 @@ async fn foreground_demand_promotes_an_existing_structural_job_through_dyn_store
         assert_eq!(promoted.not_before_ms, 400, "backend {backend}");
         assert_eq!(promoted.created_at_ms, 400, "backend {backend}");
         let history = store
-            .analysis_history(&AnalysisHistoryQuery {
-                limit: 10,
-                cursor: None,
-                filter: AnalysisHistoryFilter::All,
-                search: String::new(),
-                states: Vec::new(),
-                now_ms: 500,
-            })
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor: None,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: 500,
+                },
+                None,
+            )
             .await
             .unwrap_or_else(|error| panic!("{backend}: read promoted history: {error}"));
         let promoted_history = history
@@ -31548,6 +31563,7 @@ async fn exact_terminal_analysis_is_not_automatically_reopened_through_dyn_store
                 &request.request_id,
                 "admin-retry-terminal-generation",
                 1_011,
+                None,
             )
             .await
             .unwrap_or_else(|error| panic!("{backend}: retry terminal identity: {error}"))
@@ -32053,7 +32069,7 @@ async fn analysis_admin_retry_resets_attempt_budget_through_dyn_store() {
         assert_eq!(failed.last_error_code, "attempt_limit", "backend {backend}");
 
         let retried = store
-            .retry_analysis_request_admin(&request_id, "attempt-budget-v2", now + 1)
+            .retry_analysis_request_admin(&request_id, "attempt-budget-v2", now + 1, None)
             .await
             .unwrap_or_else(|error| panic!("{backend}: admin retry: {error}"))
             .unwrap_or_else(|| panic!("{backend}: retried request retained"));
@@ -32154,6 +32170,7 @@ async fn analysis_admin_retry_queues_only_its_forced_generation_through_dyn_stor
                 &request.request_id,
                 "analysis-retry-forced-generation",
                 20,
+                None,
             )
             .await
             .unwrap_or_else(|error| panic!("{backend}: create forced retry: {error}"))
