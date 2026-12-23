@@ -752,6 +752,56 @@ fn restored_bounded_active_root_has_an_unknown_task_peak_and_serializes_containe
     assert_eq!(ledger.snapshot().expect("unchanged").used, vector(2));
 }
 
+/// In a container the daemon is the init of its PID namespace. On the same
+/// boot, a later init in another namespace proves that an earlier one ended.
+/// It proves nothing about a daemon that was not an init.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_earlier_container_init_has_exited_once_a_later_one_registered() {
+    let root = tempfile::tempdir().expect("durable TMPDIR fixture");
+    let earlier = |pid: u32, namespace: &str, marker: u64| {
+        let mut owner = daemon_owner("fixture-node".into(), "fixture-cluster".into());
+        owner.owner_id = Uuid::new_v4();
+        owner.daemon_process.pid = pid;
+        owner.daemon_process.creation_marker = Some(marker);
+        owner.platform_domain.namespace = Some(namespace.into());
+        owner.platform_domain.continuity_provider =
+            Some(crate::resource_custody::recovery::PID_NAMESPACE_PROVIDER.into());
+        owner
+    };
+    let first = earlier(1, "7:4026532757", 1);
+    let shimmed = earlier(7, "7:4026532774", 2);
+    let second = earlier(1, "7:4026532811", 3);
+    let mut installation = InstallationContext::FirstInstallation;
+    for owner in [&first, &shimmed, &second] {
+        CustodyJournal::open(options(root.path(), owner.clone(), installation))
+            .expect("earlier instance")
+            .0
+            .drain()
+            .expect("earlier instance closed");
+        installation = InstallationContext::Existing;
+    }
+    let runtime = NodeResourceRuntime::open(options(
+        root.path(),
+        daemon_owner("fixture-node".into(), "fixture-cluster".into()),
+        InstallationContext::Existing,
+    ))
+    .expect("this instance");
+    assert!(
+        runtime.previous_instance_settled(first.owner_id),
+        "the second init registered after the first one ended"
+    );
+    assert!(
+        !runtime.previous_instance_settled(shimmed.owner_id),
+        "a daemon under an init shim may leave children behind"
+    );
+    assert_eq!(
+        runtime.previous_instance_settled(second.owner_id),
+        std::process::id() == 1,
+        "only this instance came later, and it proves this only as an init"
+    );
+}
+
 /// An earlier instance is settled only when a reboot ended its processes and
 /// nothing it recorded is still charged. A same-boot crash outside a container
 /// proves neither.
@@ -824,7 +874,7 @@ async fn an_earlier_instance_settles_only_after_its_processes_and_charges_are_go
         .drain()
         .expect("later instance closed");
     }
-    let runtime = NodeResourceRuntime::open(options(
+    let mut runtime = NodeResourceRuntime::open(options(
         root.path(),
         daemon_owner("fixture-node".into(), "fixture-cluster".into()),
         InstallationContext::Existing,
@@ -844,5 +894,32 @@ async fn an_earlier_instance_settles_only_after_its_processes_and_charges_are_go
     assert!(
         !runtime.previous_instance_settled(Uuid::new_v4()),
         "never recorded here"
+    );
+
+    // The restart check exempts a quarantined extinct copy under the canonical
+    // rendition root, and only there. This proof has to agree with it.
+    let renditions = std::fs::canonicalize(root.path())
+        .expect("canonical fixture")
+        .join("renditions");
+    let obligation = runtime.recovery().obligations[0].obligation_id;
+    runtime
+        .journal
+        .quarantine_extinct_copy_for_test(obligation, renditions.join("copy"));
+    runtime.rendition_root = Some(renditions);
+    for canonical in [false, true] {
+        runtime.rendition_root_is_canonical = canonical;
+        assert_eq!(
+            runtime.previous_instance_settled(charged.owner_id),
+            canonical
+        );
+        assert_eq!(
+            runtime.has_unreconciled_custody_outside_rolling_copy_quarantine(),
+            !canonical
+        );
+    }
+    assert_eq!(
+        runtime.accounting().expect("restored").used,
+        vector(2),
+        "the exemption refunds nothing"
     );
 }

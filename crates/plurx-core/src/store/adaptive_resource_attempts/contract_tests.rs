@@ -1046,6 +1046,77 @@ async fn ready_adoption_recipe(
     adoption_from_won(prepared, won, recipe)
 }
 
+/// The steps by which a node closes what an earlier run of it had won but not
+/// adopted. Once adopted, only the route's own End leads to a Close.
+#[tokio::test]
+async fn an_unadopted_winner_can_be_fenced_and_closed_but_an_adopted_one_cannot() {
+    for_each_adaptive_backend(|store, _| async move {
+        for adopted in [false, true] {
+            let fixture = AttemptFixture::new(store.as_ref()).await;
+            let adoption = ready_adoption(store.as_ref(), &fixture).await;
+            if adopted {
+                assert!(matches!(
+                    store
+                        .adopt_adaptive_winner(&adoption)
+                        .await
+                        .expect("adoption"),
+                    AttemptAdoption::Applied(_)
+                ));
+            }
+            let status = || async {
+                store
+                    .adaptive_request_status(
+                        &fixture.claim.binding.key,
+                        &fixture.claim.binding.principal,
+                    )
+                    .await
+                    .expect("status")
+                    .expect("request")
+            };
+            let context = |status: &RequestStatus| MutationContext {
+                operation_id: Uuid::new_v4(),
+                expected_request_sequence: status.sequence,
+                expected_attempt_sequence: status.attempts[0].sequence,
+                now_ms: 10_005,
+            };
+            let before = status().await;
+            assert_eq!(before.attempts[0].phase, AttemptPhase::Winner);
+            let fenced = store
+                .fence_adaptive_attempt(&AttemptFence {
+                    context: context(&before),
+                    binding: fixture.claim.binding.clone(),
+                    key: fixture.claim.key.clone(),
+                    cancel_request: false,
+                })
+                .await
+                .expect("definite answer");
+            if adopted {
+                assert_eq!(fenced, AttemptMutation::Refused(AttemptRefusal::WinnerLost));
+                assert_eq!(status().await, before);
+                continue;
+            }
+            let fenced = applied(fenced);
+            assert_eq!(fenced.disposition, RequestDisposition::Open);
+            assert_eq!(fenced.attempts[0].phase, AttemptPhase::Cleanup);
+            let closed = applied(
+                store
+                    .close_adaptive_attempt(&AttemptClose {
+                        context: context(&fenced),
+                        binding: fixture.claim.binding.clone(),
+                        key: fixture.claim.key.clone(),
+                        worker_instance_id: fixture.claim.worker_instance_id,
+                        serving_generation: fixture.claim.serving_generation,
+                        cleanup_operation_id: fenced.attempts[0].last_operation_id,
+                    })
+                    .await
+                    .expect("close"),
+            );
+            assert_eq!(closed.attempts[0].phase, AttemptPhase::Closed);
+        }
+    })
+    .await;
+}
+
 /// A retried request carries every earlier attempt; select by exact key.
 fn attempt_sequence(status: &RequestStatus, key: &AttemptKey) -> i64 {
     status

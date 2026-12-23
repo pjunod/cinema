@@ -133,6 +133,82 @@ async fn three_voter_outage_blocks_new_claims_but_retains_exact_replay_and_other
     .await;
 }
 
+/// A Fence that passes its reads and then loses to another one is answered by
+/// its own failed assertion. The caller can read again and go on; a transport
+/// error gives it no such answer.
+#[tokio::test]
+async fn three_voter_fence_that_loses_inside_its_transaction_is_a_definite_refusal() {
+    with_adaptive_cluster(|cluster| {
+        Box::pin(async move {
+            use plurx_core::store::adaptive_resource_attempts::validation::{
+                self, TransactionFault,
+            };
+            let store = cluster.open_store().await;
+            let fixture = AttemptFixture::new(&store).await;
+            let claimed = applied(
+                store
+                    .claim_adaptive_attempt(&fixture.claim)
+                    .await
+                    .expect("provisional"),
+            );
+            let fence = |status: &RequestStatus| AttemptFence {
+                context: MutationContext {
+                    operation_id: Uuid::new_v4(),
+                    expected_request_sequence: status.sequence,
+                    expected_attempt_sequence: status.attempts[0].sequence,
+                    now_ms: 10_002,
+                },
+                binding: fixture.claim.binding.clone(),
+                key: fixture.claim.key.clone(),
+                cancel_request: false,
+            };
+            let (loser, winner) = (fence(&claimed), fence(&claimed));
+            let submitted = std::sync::Arc::new(tokio::sync::Notify::new());
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            let stalled = validation::fence_hiqlite(
+                &store,
+                &loser,
+                TransactionFault::BeforeCommit {
+                    submitted: submitted.clone(),
+                    release: release.clone(),
+                },
+            );
+            let overtake = async {
+                submitted.notified().await;
+                let fenced = applied(
+                    store
+                        .fence_adaptive_attempt(&winner)
+                        .await
+                        .expect("the other Fence commits first"),
+                );
+                release.notify_one();
+                fenced
+            };
+            let (stalled, fenced) = tokio::join!(stalled, overtake);
+            assert!(assertion_failed(
+                &stalled.expect_err("the overtaken transaction rolls back")
+            ));
+            let lost =
+                validation::fence_hiqlite(&store, &fence(&fenced), TransactionFault::Transport)
+                    .await
+                    .expect_err("an unknown outcome");
+            assert!(!assertion_failed(&lost));
+            assert_eq!(
+                store
+                    .adaptive_request_status(
+                        &fixture.claim.binding.key,
+                        &fixture.claim.binding.principal
+                    )
+                    .await
+                    .expect("status"),
+                Some(fenced),
+                "only the other Fence changed the row"
+            );
+        })
+    })
+    .await;
+}
+
 /// Only this Claim's own failed assertion under a standing fence is a definite
 /// refusal. Everything else stays an unknown outcome or the committed Claim.
 #[tokio::test]

@@ -912,7 +912,10 @@ pub enum RemotePlacementOutcome {
     /// The peer's resource admission refused the attempt (a known ceiling
     /// was full, or a ceiling it could not measure).
     AdmissionRefused,
-    /// Any other refused or uncertain remote attempt ("Worker failed").
+    /// Any other refused or uncertain remote attempt ("Worker failed"). That
+    /// includes a worker that is draining for a planned restart or
+    /// maintenance, whether it says so before Claim or at Register; the
+    /// recorded detail tells them apart.
     Failed,
 }
 
@@ -992,7 +995,7 @@ pub fn remote_placement_count(outcome: RemotePlacementOutcome) -> u64 {
 
 pub fn prometheus_remote_placements() -> String {
     let mut out = String::from(
-        "# HELP plurx_adaptive_remote_placements_total Adaptive creates this coordinator offered to a peer worker, by outcome.\n\
+        "# HELP plurx_adaptive_remote_placements_total Adaptive creates this coordinator offered to a peer worker, by outcome; failed includes a worker in planned maintenance or restart.\n\
          # TYPE plurx_adaptive_remote_placements_total counter\n",
     );
     for outcome in RemotePlacementOutcome::ALL {

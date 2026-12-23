@@ -818,8 +818,10 @@ pub(crate) async fn claim<B: Backend>(
 }
 
 /// Whether SQLite answered that one of this transaction's own assertions
-/// failed. SQLite versions differ in how they print the constraint.
-fn assertion_failed(error: &StoreError) -> bool {
+/// failed, so this copy of it changed nothing. An earlier copy of the same
+/// operation may still have committed. SQLite versions differ in how they
+/// print the constraint.
+pub fn assertion_failed(error: &StoreError) -> bool {
     matches!(error, StoreError::Database(message)
         if message.contains("CHECK constraint failed: passed=1")
             || message.contains("CHECK constraint failed: passed = 1"))

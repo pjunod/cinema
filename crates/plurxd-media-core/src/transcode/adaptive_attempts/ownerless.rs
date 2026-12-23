@@ -5,9 +5,12 @@
 //! it holds the request's trial domains and stops every later planned restart.
 //! The worker that the row names closes it, under one of two proofs:
 //!
-//! * The row names this process. Every owner enters the one registry through
-//!   [`AdaptiveAttemptRegistry::reserve`]. Finding no entry and retiring the
-//!   attempt id in the same critical section means none can enter later.
+//! * The row names this process. A registration announces itself, reads the
+//!   row as Provisional and then enters the registry. While a row is being
+//!   closed, the registry holds no owner for it, every registration announced
+//!   before is revoked, and every new one is refused. One that starts after
+//!   the Close reads the Closed row and is refused by that. So nothing has to
+//!   be remembered about an attempt once its Close has returned.
 //! * The row names an earlier process of this node. Instance ids are minted
 //!   per process, so it can never register again. The row still waits for the
 //!   proof that no process or charged scratch of that instance survives.
@@ -17,15 +20,11 @@
 
 use super::*;
 use plurx_core::adaptive_resources::runtime::NodeResourceRuntime;
+use plurx_core::error::StoreError;
 use plurx_core::store::adaptive_resource_attempts::{
-    AttemptFence, AttemptInventoryQuery, AttemptRecord, RequestStatus,
+    assertion_failed, AttemptFence, AttemptInventoryQuery, AttemptRecord, RequestStatus,
 };
-
-/// Retired ids live as long as the process, because a Register that has
-/// already read its Provisional row can still arrive after the Close. Each one
-/// costs a committed Claim that never registered. A full set closes nothing
-/// more, which leaves such rows held until the next start.
-const MAX_RETIRED_ATTEMPTS: usize = 16_384;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Fence and Close each take one round. The rest allow for lost races with the
 /// origin's own Fence.
@@ -52,11 +51,106 @@ pub enum OwnerlessRows {
     All,
 }
 
+/// What is between a Store read and its consequence for one attempt. Every
+/// entry belongs to a guard on a running request's stack.
+#[derive(Default)]
+pub(super) struct InFlight {
+    registering: Vec<(Uuid, Arc<AtomicBool>)>,
+    closing: Vec<Uuid>,
+}
+
+/// A registration, from before it reads its durable row until it has entered
+/// the registry or given up.
+pub(super) struct Registration<'a> {
+    registry: &'a AdaptiveAttemptRegistry,
+    attempt_id: Uuid,
+    revoked: Arc<AtomicBool>,
+}
+
+impl Registration<'_> {
+    pub(super) fn attempt_id(&self) -> Uuid {
+        self.attempt_id
+    }
+
+    /// Call with `slots` locked, so that no ownerless Close can begin between
+    /// this check and the new entry.
+    pub(super) fn admit(&self) -> Result<(), &'static str> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Err("adaptive attempt was closed before it registered");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.registry
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .registering
+            .retain(|(_, revoked)| !Arc::ptr_eq(revoked, &self.revoked));
+    }
+}
+
+/// Keeps an attempt without an owner while its row is fenced and closed.
+///
+/// If the Close gives up, dropping this is still safe. A Close is sent only
+/// for a row already read as fenced, which no Register accepts. A Fence with
+/// an unknown outcome may yet meet a new owner, which settles it as it settles
+/// any Fence that an origin commits.
+struct OwnerlessClose<'a> {
+    registry: &'a AdaptiveAttemptRegistry,
+    attempt_id: Uuid,
+}
+
+impl Drop for OwnerlessClose<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .registry
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(index) = in_flight
+            .closing
+            .iter()
+            .position(|closing| *closing == self.attempt_id)
+        {
+            in_flight.closing.swap_remove(index);
+        }
+    }
+}
+
 impl AdaptiveAttemptRegistry {
-    /// Make every future registration of this attempt id fail, unless an
-    /// original owner already holds it (`Ok(false)`).
-    fn retire_unregistered(&self, attempt_id: Uuid) -> Result<bool, &'static str> {
-        // `reserve` checks both under the same slots lock.
+    /// Announce a registration before it reads its durable row.
+    pub(super) fn begin_registration(
+        &self,
+        attempt_id: Uuid,
+    ) -> Result<Registration<'_>, &'static str> {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .map_err(|_| "adaptive registrations are uncertain")?;
+        if in_flight.closing.contains(&attempt_id) {
+            return Err("adaptive attempt is being closed without an owner");
+        }
+        let revoked = Arc::new(AtomicBool::new(false));
+        in_flight
+            .registering
+            .push((attempt_id, Arc::clone(&revoked)));
+        Ok(Registration {
+            registry: self,
+            attempt_id,
+            revoked,
+        })
+    }
+
+    /// Keep this attempt without an owner until the guard is dropped, or
+    /// `None` if an original owner already holds it.
+    fn begin_ownerless_close(
+        &self,
+        attempt_id: Uuid,
+    ) -> Result<Option<OwnerlessClose<'_>>, &'static str> {
         let slots = self
             .slots
             .lock()
@@ -66,20 +160,33 @@ impl AdaptiveAttemptRegistry {
             .flatten()
             .any(|entry| entry.attempt_id == attempt_id)
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let mut retired = self
-            .retired
+        let mut in_flight = self
+            .in_flight
             .lock()
-            .map_err(|_| "retired adaptive attempts are uncertain")?;
-        if retired.contains(&attempt_id) {
-            return Ok(true);
+            .map_err(|_| "adaptive registrations are uncertain")?;
+        for (registering, revoked) in &in_flight.registering {
+            if *registering == attempt_id {
+                revoked.store(true, Ordering::Release);
+            }
         }
-        if retired.len() >= MAX_RETIRED_ATTEMPTS {
-            return Err("retired adaptive attempt bound reached; the row stays held");
-        }
-        retired.insert(attempt_id);
-        Ok(true)
+        in_flight.closing.push(attempt_id);
+        Ok(Some(OwnerlessClose {
+            registry: self,
+            attempt_id,
+        }))
+    }
+}
+
+/// Whether the closing loop may read the row again and go on. A failed
+/// assertion is as definite as a refusal: another operation came first and
+/// this one changed nothing. After any other error the outcome is unknown.
+fn definite(answer: Result<AttemptMutation, StoreError>) -> Result<(), String> {
+    match answer {
+        Ok(_) => Ok(()),
+        Err(error) if assertion_failed(&error) => Ok(()),
+        Err(error) => Err(format!("closing an ownerless adaptive attempt: {error}")),
     }
 }
 
@@ -184,7 +291,8 @@ impl crate::transcode::TranscodeManager {
         }
         let mut status = self.ownerless_status(binding).await?;
         let mut offered = offered;
-        let mut unowned = false;
+        let mut proven = false;
+        let mut _closing = None;
         for _ in 0..MAX_ROUNDS {
             let row = status
                 .attempts
@@ -204,15 +312,18 @@ impl crate::transcode::TranscodeManager {
             }
             // The phase was read first: an owner that has come and gone since
             // left a Closed row, which the next Store answer reports.
-            if !unowned {
-                unowned = if live {
-                    self.adaptive_attempts.retire_unregistered(key.attempt_id)?
+            if !proven {
+                if live {
+                    _closing = self
+                        .adaptive_attempts
+                        .begin_ownerless_close(key.attempt_id)?;
+                    proven = _closing.is_some();
                 } else {
-                    worker
+                    proven = worker
                         .runtime
-                        .previous_instance_settled(row.worker_instance_id)
-                };
-                if !unowned {
+                        .previous_instance_settled(row.worker_instance_id);
+                }
+                if !proven {
                     return Ok(false);
                 }
             }
@@ -248,10 +359,10 @@ impl crate::transcode::TranscodeManager {
             };
             // Read again after every answer. A refusal means that another
             // operation won, and only the durable phase says which.
-            answer.map_err(|error| format!("closing an ownerless adaptive attempt: {error}"))?;
+            definite(answer)?;
             status = self.ownerless_status(binding).await?;
         }
-        Err("ownerless adaptive attempt kept changing; the row stays held".into())
+        Err("ownerless adaptive attempt did not settle; the row stays held".into())
     }
 
     async fn ownerless_status(&self, binding: &RequestBinding) -> Result<RequestStatus, String> {
@@ -292,19 +403,39 @@ mod tests {
     /// A Register has read its Provisional row and is about to enter the
     /// registry while the row is closed. Exactly one of them wins.
     #[tokio::test]
-    async fn a_register_that_races_the_close_loses_to_the_retired_id() {
+    async fn a_register_that_races_the_close_loses_its_reservation() {
         let (registry, _root) = registry().await;
         let worker = Uuid::new_v4();
-        let reserve = |attempt| registry.reserve(attempt, Uuid::new_v4(), worker, 7, None, None);
+        let reserve = |registration: &Registration<'_>| {
+            registry.reserve_registered(registration, Uuid::new_v4(), worker, 7, None, None)
+        };
+        let begin = |attempt| registry.begin_registration(attempt);
+
         let closed = Uuid::new_v4();
-        assert!(registry.retire_unregistered(closed).expect("no owner"));
-        assert!(reserve(closed).is_err(), "a late Register finds no slot");
-        assert!(registry.retire_unregistered(closed).expect("retry"));
+        let early = begin(closed).expect("announced before its Store read");
+        let closing = registry
+            .begin_ownerless_close(closed)
+            .expect("registry")
+            .expect("no owner");
+        assert!(begin(closed).is_err(), "none starts during the Close");
+        drop(closing);
+        assert!(
+            reserve(&early).is_err(),
+            "its Store read may predate the Close"
+        );
+        drop(early);
+        assert!(
+            begin(closed).is_ok(),
+            "from here on the Closed row itself refuses it"
+        );
 
         let owned = Uuid::new_v4();
-        let entry = reserve(owned).expect("registered first");
+        let entry = reserve(&begin(owned).expect("announced")).expect("registered first");
         assert!(
-            !registry.retire_unregistered(owned).expect("registry"),
+            registry
+                .begin_ownerless_close(owned)
+                .expect("registry")
+                .is_none(),
             "an original owner keeps its row"
         );
         drop(entry);
@@ -312,34 +443,55 @@ mod tests {
         for _ in 0..32 {
             let attempt = Uuid::new_v4();
             let start = std::sync::Barrier::new(2);
-            let (registered, retired) = std::thread::scope(|scope| {
+            let (registered, closing) = std::thread::scope(|scope| {
                 let register = scope.spawn(|| {
                     start.wait();
-                    reserve(attempt).is_ok()
+                    begin(attempt).and_then(|registration| reserve(&registration).map(drop))
                 });
                 start.wait();
-                let retired = registry.retire_unregistered(attempt).expect("registry");
-                (register.join().expect("register"), retired)
+                let closing = registry.begin_ownerless_close(attempt).expect("registry");
+                (register.join().expect("register"), closing)
             });
-            assert_ne!(registered, retired);
-            assert_eq!(registry.get(attempt).is_some(), registered);
+            assert_ne!(registered.is_ok(), closing.is_some());
+            assert_eq!(registry.get(attempt).is_some(), registered.is_ok());
         }
     }
 
+    /// Every refused Register and every Close leaves the registry as it was,
+    /// so no number of them can stop the Close of a later row.
     #[tokio::test]
-    async fn a_full_retired_set_closes_no_further_row() {
+    async fn refused_registers_and_closes_leave_nothing_behind() {
         let (registry, _root) = registry().await;
-        let first = Uuid::new_v4();
-        assert!(registry.retire_unregistered(first).expect("no owner"));
-        while registry.retired.lock().expect("retired").len() < MAX_RETIRED_ATTEMPTS {
-            registry
-                .retire_unregistered(Uuid::new_v4())
-                .expect("within the bound");
+        for _ in 0..20_000 {
+            let attempt = Uuid::new_v4();
+            let registration = registry.begin_registration(attempt).expect("announced");
+            let replay = registry.begin_registration(attempt).expect("announced");
+            let closings = [(); 2].map(|()| {
+                registry
+                    .begin_ownerless_close(attempt)
+                    .expect("registry")
+                    .expect("no owner")
+            });
+            drop((registration, closings, replay));
         }
-        assert!(registry.retire_unregistered(Uuid::new_v4()).is_err());
-        assert!(
-            registry.retire_unregistered(first).expect("known"),
-            "an id already retired can still finish its Close"
-        );
+        let in_flight = registry.in_flight.lock().expect("registrations");
+        assert!(in_flight.registering.is_empty());
+        assert!(in_flight.closing.is_empty());
+    }
+
+    /// The message is SQLite's own, as the replicated contract test
+    /// `three_voter_fence_that_loses_inside_its_transaction_is_a_definite_refusal`
+    /// receives it.
+    #[test]
+    fn a_lost_race_is_read_again_but_an_unknown_outcome_is_held() {
+        assert!(definite(Err(StoreError::Database(
+            "CHECK constraint failed: passed=1".into()
+        )))
+        .is_ok());
+        assert!(definite(Ok(AttemptMutation::Refused(AttemptRefusal::StaleBinding))).is_ok());
+        assert!(definite(Err(StoreError::Database(
+            "replicated store operation timed out".into()
+        )))
+        .is_err());
     }
 }
