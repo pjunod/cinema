@@ -3038,6 +3038,8 @@ assert.equal(context.ACT_TIMER, null);
                 "Install the pinned FFmpeg",
                 "Restore the main fast Rust cache",
                 "Run the Rust gate",
+                "Record the pass for reuse",
+                "Publish the pass for reuse",
                 "Report the build's memory use",
                 "Enforce persistent Cargo bounds",
                 "Restore persistent runner workspace ownership",
