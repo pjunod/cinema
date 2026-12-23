@@ -352,6 +352,42 @@ runs:
         echo "budget_gb=$CACHE_BUDGET_GB" >> "$GITHUB_OUTPUT"
         echo "last_used=$last_used" >> "$GITHUB_OUTPUT"
 
+    # Cargo judges a workspace or vendored crate by file times alone, and a
+    # fresh checkout makes every file new, so a populated target used to save
+    # only the registry crates: every plurx crate was rebuilt in every job.
+    # scripts/ci-source-times gives a file whose content this target has
+    # already seen the time it had then. It never fails the job; the finalizer
+    # seals what it recorded.
+    - name: Give unchanged sources the times this target last saw
+      if: steps.configure.outputs.local == 'true'
+      shell: bash
+      env:
+        TARGET_DIR: ${{ steps.configure.outputs.target_dir }}
+      run: |
+        "$GITHUB_WORKSPACE/scripts/ci-source-times" restore \
+          --root "$GITHUB_WORKSPACE" --target "$TARGET_DIR" || true
+
+    # plurxd-version stamps the commit into the daemon and watches `.git` to
+    # stay current, so its build script re-ran in every job, and Cargo then
+    # rebuilt plurxd-app, plurxd-http and plurxd whatever the commit changed.
+    # The lanes below only lint or run unit tests: they ship nothing, and no
+    # test needs the commit it was built from. They build unstamped (see
+    # `unstamped` in crates/plurxd-version/build.rs). A lane named here must
+    # not set PLURX_BUILD_REF, PLURX_BUILD_SHA or SOURCE_DATE_EPOCH: the build
+    # script refuses the combination. Lanes that package, publish or run the
+    # daemon as a product are deliberately absent and keep the real stamp.
+    - name: Leave lint and unit-test builds unstamped
+      shell: bash
+      env:
+        CACHE_LANE: ${{ inputs.lane }}
+      run: |
+        case "$CACHE_LANE" in
+          main-fast-rust|rust-gate|rust-compile|rust-units|effort-rust)
+            echo "PLURX_BUILD_UNSTAMPED=1" >> "$GITHUB_ENV"
+            echo "Build stamp: none (lint and unit-test lane)"
+            ;;
+        esac
+
     - name: Restore the hosted Cargo cache
       if: steps.configure.outputs.local != 'true'
       uses: https://github.com/Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
