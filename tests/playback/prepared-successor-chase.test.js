@@ -412,6 +412,36 @@ test("a prepared successor moves its hls.js zero once and commits the offered or
   assert.equal(state.offeredOriginMs,4500);
 });
 
+test("opening a stream moves its offset once and aims at the same film time",()=>{
+  const player=leadSource("player.js"),handlers={},loads=[];
+  const open=(startAt,lead,state="active")=>{
+    for(const name in handlers) delete handlers[name];
+    loads.length=0;
+    const hls={on:(name,fn)=>(handlers[name]??=[]).push(fn),startLoad:at=>loads.push(at)};
+    const startup={state,hls,mediaAttachment:{}};
+    const ctx=vm.createContext({PLAYER:{offset:4.5},window:{},
+      beginHlsAttachment:()=>({current:()=>true}),preferNativeHls:()=>false,
+      hlsStartupEpisode:p=>{p.hls=hls;return {tgt:{},startup};},constructHls:()=>hls,
+      playbackOwnsAttachedMedia:()=>true,playbackAttemptTerminallyStopped:()=>false,
+      wireHlsObservers(){},onHlsError:()=>()=>{}});
+    ctx.Hls=ctx.window.Hls={Events:{LEVEL_LOADED:"level",ERROR:"error"},isSupported:()=>true};
+    vm.runInContext(leadSource("prepared-replacement.js"),ctx);
+    const from=player.indexOf("function attachHls(");
+    vm.runInContext(player.slice(from,player.indexOf("\n}\n",from)+2),ctx);
+    ctx.attachHls({},"next.m3u8",startAt);
+    const loaded={details:{m3u8:leadPlaylist(lead?`#PLURX-PICTURE-LEAD-MS:${lead}\n`:"")}};
+    for(const reload of [1,2]) for(const fn of handlers.level) fn(reload,loaded);
+    return ctx.PLAYER.offset;
+  };
+  // Film 5.000 s, aimed as 4.500 + 0.500 and then as 4.250 + 0.750.
+  assert.equal(open(0.5,250),4.25);
+  assert.deepEqual(loads,[0.75]);
+  // Nothing to correct, an open at the stream's own start, a paused startup.
+  assert.equal(open(0.5,0),4.5); assert.deepEqual(loads,[]);
+  assert.equal(open(0,250),4.25); assert.deepEqual(loads,[]);
+  open(0.5,250,"paused"); assert.deepEqual(loads,[]);
+});
+
 test("only the attach that opens a stream moves the player's offset",()=>{
   // Adoption wires the observers onto a stream whose lead is already in the
   // origin it committed, while the playlist still reloads.

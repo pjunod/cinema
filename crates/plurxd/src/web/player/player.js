@@ -1298,7 +1298,12 @@ function attachHls(video, playlistUrl, startAt){
     const hls=constructHls(startup,tgt,video,startAt,observesCurrent);
     // Not one of the observers: a prepared successor adopts those after it has
     // already applied its own lead.
-    onHlsPictureLead(hls,observesCurrent,ms=>{PLAYER.offset=(PLAYER.offset||0)-ms/1000;});
+    onHlsPictureLead(hls,observesCurrent,ms=>{
+      PLAYER.offset=(PLAYER.offset||0)-ms/1000;
+      // `startAt` was aimed before the lead was known. Aim again before the
+      // first fragment, or the viewer lands that much early.
+      if(ms>0&&startAt>0&&startup.state==='active') hls.startLoad(startAt+ms/1000);
+    });
     wireHlsObservers(hls,startup,video,observesCurrent);
     hls.on(Hls.Events.ERROR,onHlsError(hls,startup,video,observesCurrent));
   }else{

@@ -18,9 +18,6 @@ pub struct CopyOriginRequest<'a> {
 /// edit lists plays from the output's own zero, its earliest packet. Every
 /// failure answers `start_seconds`.
 pub async fn probe_media_zero(request: CopyOriginRequest<'_>) -> f64 {
-    if request.start_seconds <= 0.0 {
-        return 0.0;
-    }
     probe_media_origin(request).await.media_zero.max(0.0)
 }
 
@@ -34,8 +31,7 @@ pub async fn probe_media_zero(request: CopyOriginRequest<'_>) -> f64 {
 pub(crate) struct MediaOrigin {
     /// The source time a native HLS player shows at its local zero.
     pub(crate) seconds: f64,
-    /// The source time of the output's own zero. Negative at the start of a
-    /// film whose first picture is decoded before it is shown.
+    /// The source time of the output's own zero.
     pub(crate) media_zero: f64,
     /// How long after the output's earliest packet that picture is shown.
     /// hls.js calls that packet zero wherever the output puts it.
@@ -78,11 +74,7 @@ impl MediaOrigin {
         keeps_track_starts: bool,
     ) -> Self {
         let Some(origin) = plurx_core::transcode::parse_copy_origin(stdout, start_seconds) else {
-            return if start_seconds <= 0.0 {
-                Self::exact(0.0)
-            } else {
-                Self::fallback(start_seconds)
-            };
+            return Self::fallback(start_seconds);
         };
         let (media_zero, lead_seconds) = if keeps_track_starts {
             // Only a track that starts before the seek moves the clock back.
@@ -95,15 +87,6 @@ impl MediaOrigin {
             (origin.earliest, origin.first_picture - origin.first_decode)
         };
         let lead_seconds = lead_seconds.max(0.0);
-        // A session from the start is the whole title, whose zero is zero.
-        if start_seconds <= 0.0 {
-            return Self {
-                seconds: 0.0,
-                media_zero,
-                lead_seconds,
-                exact: true,
-            };
-        }
         Self {
             seconds: if keeps_track_starts {
                 origin.first_picture
@@ -127,11 +110,11 @@ impl MediaOrigin {
 /// answer whenever the requested offset happens to land on a keyframe.
 pub(crate) async fn probe_media_origin(request: CopyOriginRequest<'_>) -> MediaOrigin {
     let start_seconds = request.start_seconds.max(0.0);
-    let unmeasured = if start_seconds <= 0.0 {
-        MediaOrigin::exact(0.0)
-    } else {
-        MediaOrigin::fallback(start_seconds)
-    };
+    // A copy from the start is the whole title, whose zero is zero.
+    if start_seconds <= 0.0 {
+        return MediaOrigin::exact(0.0);
+    }
+    let unmeasured = MediaOrigin::fallback(start_seconds);
     #[cfg(windows)]
     let source_path = request.file.path.as_path();
     #[cfg(windows)]
@@ -461,11 +444,16 @@ async fn the_probed_origin_is_where_the_session_puts_its_first_picture() {
     };
     require_ffmpeg();
     let directory = crate::test_tempdir().expect("media-origin fixture");
-    for extension in ["mkv", "ts"] {
-        let source = directory.path().join(format!("lead.{extension}"));
+    // The last file's picture starts 3 s after its sound, as in a recording
+    // that begins between keyframes.
+    for (extension, picture_delay) in [("mkv", "0"), ("ts", "0"), ("mkv", "3")] {
+        let source = directory
+            .path()
+            .join(format!("lead-{picture_delay}.{extension}"));
         // 24 fps, 1.5 s GOPs with B-frames; the container clock starts at 10 s.
         run(std::process::Command::new(ffmpeg())
-            .args(["-hide_banner", "-v", "error", "-y", "-f", "lavfi"])
+            .args(["-hide_banner", "-v", "error", "-y"])
+            .args(["-itsoffset", picture_delay, "-f", "lavfi"])
             .args(["-i", "testsrc2=size=192x108:rate=24:duration=12"])
             .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=12"])
             .args(["-c:v", "libx264", "-preset", "ultrafast", "-bf", "2"])
@@ -491,13 +479,13 @@ async fn the_probed_origin_is_where_the_session_puts_its_first_picture() {
         ] {
             let mut file = file.clone();
             file.audio_offset_ms = offset_ms;
-            for start in [0.0, 5.0] {
+            for start in [1.0, 5.0] {
                 for keeps_track_starts in [false, true] {
                     if keeps_track_starts && file.audio_streams.is_empty() {
                         continue;
                     }
                     let case = format!(
-                        "{extension} at {start}, {} soundtracks, encoded {transcode_audio}, \
+                        "{extension}, picture {picture_delay} s late, at {start}, {} soundtracks, encoded {transcode_audio}, \
                          offset {offset_ms}, real starts {keeps_track_starts}",
                         file.audio_streams.len()
                     );
@@ -547,27 +535,20 @@ async fn the_probed_origin_is_where_the_session_puts_its_first_picture() {
                     let shown_at = first("pts_time")[0];
                     let earliest = first("dts_time").into_iter().fold(f64::MAX, f64::min);
                     let near = |a: f64, b: f64| (a - b).abs() < 0.002;
-                    // From the start the origin is the title's own zero. The
-                    // first picture can be a few milliseconds after it, because
-                    // FFmpeg counts an MPEG-TS from the first track it reads.
-                    let within = if start > 0.0 { 0.002 } else { 0.01 };
                     assert!(
-                        (shown_at - (origin.seconds - origin.media_zero)).abs() < within,
+                        near(shown_at, origin.seconds - origin.media_zero),
                         "{case}: the first picture is {shown_at} s into the output: {origin:?}"
                     );
                     assert!(
                         near(shown_at - earliest, origin.lead_seconds),
                         "{case}: the output starts at {earliest} s: {origin:?}"
                     );
-                    if keeps_track_starts && start > 0.0 {
+                    if keeps_track_starts {
                         let picture = first_emitted_source_time(&source, start, format_start);
                         assert!(
                             (origin.seconds - picture).abs() < 0.002,
                             "{case}: the first picture is source {picture} s: {origin:?}"
                         );
-                    }
-                    if start == 0.0 {
-                        assert_eq!(origin.seconds, 0.0, "{case}");
                     }
                 }
             }
@@ -611,17 +592,4 @@ fn media_origin_is_exact_only_when_measured() {
     near(read("0, -583, -500, 42, 9000, 0x0\n", false).seconds, 4.5);
     // A picture that is not a keyframe serves playback, not a measurement.
     assert!(!read("0, -583, -500, 42, 9000, 0x0, F=0x0\n", true).exact);
-
-    // A film's start is zero even though its first picture decodes before it.
-    let start = MediaOrigin::from_probe_stdout(
-        &probe("0, -83, 0, 42, 9000, 0x0\n1, -240, -240, 1536, 768, 0x0\n"),
-        0.0,
-        true,
-    );
-    assert_eq!((start.seconds, start.exact), (0.0, true));
-    near(start.lead_seconds, 0.083);
-    assert_eq!(
-        MediaOrigin::from_probe_stdout("", 0.0, true),
-        MediaOrigin::exact(0.0)
-    );
 }

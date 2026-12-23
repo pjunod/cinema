@@ -3464,6 +3464,10 @@ fn copy_pipe_args_with_timeline(
 ///
 /// Fragment indexes, VOD generations, split renditions and `-copyts` picture
 /// clocks are cut or placed against the rebased timeline and must not use it.
+///
+/// A copy from the start of the film keeps the rebased mux too. Its position is
+/// zero without a probe, which the selected Linux path may not run, and retained
+/// output is always produced and replayed from there.
 #[allow(clippy::too_many_arguments)]
 pub fn rolling_copy_pipe_args(
     source: &MediaFile,
@@ -3474,12 +3478,7 @@ pub fn rolling_copy_pipe_args(
     video: CopyVideoOptions,
     audio: Option<&crate::playback::audio::AudioDelivery>,
 ) -> Vec<String> {
-    let muxed = source.video_codec.is_some()
-        && !source.audio_streams.is_empty()
-        && audio.is_none_or(|delivery| {
-            !matches!(delivery.action, crate::playback::audio::AudioAction::None)
-        });
-    let timeline = if muxed {
+    let timeline = if rolling_copy_keeps_track_starts(source, start_seconds, audio) {
         CopyMp4Timeline::SourceClock
     } else {
         CopyMp4Timeline::Rebased
@@ -3494,6 +3493,21 @@ pub fn rolling_copy_pipe_args(
         audio,
         timeline,
     )
+}
+
+/// Whether [`rolling_copy_pipe_args`] keeps each track's real start for these
+/// inputs. Whoever reports the session's position asks the same question.
+pub fn rolling_copy_keeps_track_starts(
+    source: &MediaFile,
+    start_seconds: f64,
+    audio: Option<&crate::playback::audio::AudioDelivery>,
+) -> bool {
+    start_seconds > 0.0
+        && source.video_codec.is_some()
+        && !source.audio_streams.is_empty()
+        && audio.is_none_or(|delivery| {
+            !matches!(delivery.action, crate::playback::audio::AudioAction::None)
+        })
 }
 
 /// The shared video of a split copy presentation: the ordinary copy input,

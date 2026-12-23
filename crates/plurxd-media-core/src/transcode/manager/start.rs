@@ -3503,7 +3503,7 @@ impl TranscodeManager {
             // Completed retained output is always produced at zero. Reconstruct
             // that recipe for lookup even when the new viewer will seek into it.
             let canonical_args = if segmenting {
-                transcode::rolling_copy_pipe_args(
+                transcode::copy_pipe_args_with_audio_delivery(
                     &file,
                     0.0,
                     audio_index,
@@ -3735,7 +3735,10 @@ impl TranscodeManager {
         let picture_clocked = hdr10plus_video_index.is_some();
         #[cfg(not(target_os = "linux"))]
         let picture_clocked = false;
-        let keeps_track_starts = segmenting && !native_split && !picture_clocked;
+        let keeps_track_starts = segmenting
+            && !native_split
+            && !picture_clocked
+            && transcode::rolling_copy_keeps_track_starts(&file, start_seconds, audio_delivery);
         // Freeze the achieved media origin before actor admission. The actor,
         // retry recipe, and response contract must describe one immutable
         // presentation even if the start future is later cancelled.

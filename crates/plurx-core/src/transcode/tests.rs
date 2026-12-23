@@ -2207,10 +2207,10 @@ fn served_packet_times(bytes: &[u8], track: &str) -> Vec<f64> {
     times
 }
 
-/// A copy seek keeps the audio ahead of the keyframe, and a film with
-/// B-frames decodes its first picture ahead of its first sound. Neither track
-/// may be stretched back to the other's start: the picture would be held for
-/// the audio lead, or the first sound would be followed by a hole.
+/// A copy seek keeps the audio ahead of the keyframe, or, in a file that
+/// starts its picture late, the picture far behind it. Neither track may be
+/// stretched back to the other's start: the picture would be held for the
+/// audio lead, or the first sound would be followed by a hole.
 #[test]
 fn a_rolling_copy_stretches_neither_the_first_picture_nor_the_first_sound() {
     let dir = tempfile::tempdir().expect("work dir");
@@ -2263,7 +2263,7 @@ fn a_rolling_copy_stretches_neither_the_first_picture_nor_the_first_sound() {
         default: true,
         ..Default::default()
     }];
-    for start in [0.0, 5.0] {
+    for start in [1.6, 5.0] {
         for transcode_audio in [false, true] {
             let bytes = crate::testfixtures::run(std::process::Command::new(ffmpeg()).args(
                 rolling_copy_pipe_args(
@@ -2292,8 +2292,9 @@ fn a_rolling_copy_stretches_neither_the_first_picture_nor_the_first_sound() {
 }
 
 /// Only a rolling session with both tracks takes the unstretched mux. Indexes
-/// and VOD generations are placed on the rebased one, and a single track has
-/// nothing to stretch but would keep a leading gap.
+/// and VOD generations are placed on the rebased one, a single track has
+/// nothing to stretch but would keep a leading gap, and a start at zero is
+/// reported as zero without a probe.
 #[test]
 fn only_muxed_rolling_playback_leaves_the_rebased_timeline() {
     let video = CopyVideoOptions::new(false, false);
@@ -2304,8 +2305,15 @@ fn only_muxed_rolling_playback_leaves_the_rebased_timeline() {
             .expect("negative timestamp policy");
         args[at + 1].clone()
     };
-    let rolling = |media: &MediaFile| {
-        rolling_copy_pipe_args(media, 30.0, None, false, Pacing::unpaced(), video, None)
+    let rolling = |media: &MediaFile, start| {
+        let args =
+            rolling_copy_pipe_args(media, start, None, false, Pacing::unpaced(), video, None);
+        assert_eq!(
+            rolling_copy_keeps_track_starts(media, start, None),
+            negative_ts(&args) != "make_zero",
+            "the reported position and the mux must agree"
+        );
+        args
     };
     let mut media = file(None);
     media.audio_streams = vec![crate::domain::AudioStream {
@@ -2325,12 +2333,13 @@ fn only_muxed_rolling_playback_leaves_the_rebased_timeline() {
         None,
     );
     assert_eq!(negative_ts(&shared), "make_zero");
-    let muxed = rolling(&media);
+    assert_eq!(negative_ts(&rolling(&media, 0.0)), "make_zero");
+    let muxed = rolling(&media, 30.0);
     assert_eq!(negative_ts(&muxed), "make_non_negative");
     assert!(muxed.iter().any(|arg| arg.ends_with("+frag_discont")));
 
     media.audio_streams.clear();
-    assert_eq!(negative_ts(&rolling(&media)), "make_zero");
+    assert_eq!(negative_ts(&rolling(&media, 30.0)), "make_zero");
 }
 
 /// Pacing flags are *input* options: they must land before their own `-i`,
