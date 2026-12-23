@@ -433,6 +433,137 @@ fn selected_copy_request(
     Ok(request)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl TranscodeManager {
+    /// A create plans from the row it read first, and grafts land on that row
+    /// before the selected copy is admitted: the create's own HEVC census, or
+    /// an index pass publishing what it measured. Neither is a new source.
+    pub(crate) async fn selected_copy_probe_graft_regression(&self, file_id: i64) {
+        use plurx_core::transcode::hevc_census::{Census, Verdict, REVISION};
+        let runtime = self.resource_runtime.as_ref().expect("actual runtime");
+        let inputs = self
+            .rolling_start_inputs(file_id, None, None)
+            .await
+            .expect("the create's one planning read");
+        let options = CopySessionOptions {
+            transcode_audio: false,
+            preserve_dolby_vision: false,
+            convert_dolby_vision: false,
+            dual_layer_as_copied: false,
+            hdr10plus_generated: false,
+        };
+        let (size, mtime) = (inputs.file.size, inputs.file.mtime);
+        let census = Census {
+            revision: REVISION,
+            verdict: Verdict::Constant,
+            size,
+            mtime,
+            samples: 7,
+            differing: 0,
+            index_attempts: 0,
+        };
+        assert!(self
+            .store
+            .merge_file_probe_hevc_parameter_sets(file_id, size, mtime, &census.to_json())
+            .await
+            .expect("census graft"));
+        assert!(self
+            .store
+            .merge_file_probe_hevc_scan(file_id, size, mtime, r#"{"probed":true}"#)
+            .await
+            .expect("second graft"));
+        let enriched = self
+            .store
+            .get_file_probe_json(file_id)
+            .await
+            .expect("enriched probe");
+        assert_ne!(enriched, inputs.probe_json, "the row was enriched");
+
+        let mut planning = self
+            .collect_selected_copy_planning(
+                &inputs.file,
+                inputs.probe_json.as_deref(),
+                None,
+                &options,
+            )
+            .await
+            .expect("an enriched probe is still the planned source");
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        planning
+            .owner
+            .finish_native(deadline)
+            .await
+            .expect("same original P native close");
+        let mut cleanup = planning.owner.into_cleanup();
+        drop(planning.report);
+        drop(planning.application);
+        cleanup
+            .finish_retirement(deadline)
+            .await
+            .expect("same original P retirement");
+
+        // The row moving to another revision is a change of source, and the
+        // refusal is one a client's create ladder retries from the new row.
+        let used = runtime.accounting().expect("settled accounting").used;
+        let mut resized = inputs.file.clone();
+        resized.size += 1;
+        let mut touched = inputs.file.clone();
+        touched.mtime += 1;
+        let mut moved = inputs.file.clone();
+        moved.path.push("moved");
+        for (field, planned) in [("size", resized), ("mtime", touched), ("path", moved)] {
+            let error = self
+                .collect_selected_copy_planning(
+                    &planned,
+                    inputs.probe_json.as_deref(),
+                    None,
+                    &options,
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("a changed {field} is refused"));
+            assert!(
+                crate::transcode::is_catalog_input_error(&error),
+                "{field}: {error}"
+            );
+        }
+        assert_eq!(
+            runtime.accounting().expect("refusals charge nothing").used,
+            used
+        );
+
+        // A media fact that moved at the same revision is not a graft: the
+        // held source refuses it, whichever document the row carries now.
+        let mut rescanned: serde_json::Value =
+            serde_json::from_str(inputs.probe_json.as_deref().expect("stored probe"))
+                .expect("probe JSON");
+        rescanned["streams"][0]["width"] = serde_json::json!(2);
+        let error = self
+            .collect_selected_copy_planning(
+                &inputs.file,
+                Some(&rescanned.to_string()),
+                None,
+                &options,
+            )
+            .await
+            .err()
+            .expect("a changed media fact is refused");
+        assert!(
+            crate::transcode::is_catalog_input_error(&error) && error.contains("width"),
+            "{error}"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        tokio::time::timeout_at(deadline.into(), async {
+            while runtime.accounting().expect("refused P cleanup").used != used {
+                runtime.maintain_planning_cleanup(deadline).await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the refused planning owner is refunded");
+    }
+}
+
 #[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
 impl TranscodeManager {
     async fn selected_copy_quota_request_fixture(
@@ -735,134 +866,6 @@ impl TranscodeManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty());
         assert!(self.sessions.lock().await.is_empty());
-    }
-
-    /// A create plans from the row it read first, and grafts land on that row
-    /// before the selected copy is admitted: the create's own HEVC census, or
-    /// an index pass publishing what it measured. Neither is a new source.
-    pub(crate) async fn selected_copy_probe_graft_regression(&self, file_id: i64) {
-        use plurx_core::transcode::hevc_census::{Census, Verdict, REVISION};
-        let runtime = self.resource_runtime.as_ref().expect("actual runtime");
-        let inputs = self
-            .rolling_start_inputs(file_id, None, None)
-            .await
-            .expect("the create's one planning read");
-        let options = CopySessionOptions {
-            transcode_audio: false,
-            preserve_dolby_vision: false,
-            convert_dolby_vision: false,
-            dual_layer_as_copied: false,
-            hdr10plus_generated: false,
-        };
-        let (size, mtime) = (inputs.file.size, inputs.file.mtime);
-        let census = Census {
-            revision: REVISION,
-            verdict: Verdict::Constant,
-            size,
-            mtime,
-            samples: 7,
-            differing: 0,
-            index_attempts: 0,
-        };
-        assert!(self
-            .store
-            .merge_file_probe_hevc_parameter_sets(file_id, size, mtime, &census.to_json())
-            .await
-            .expect("census graft"));
-        assert!(self
-            .store
-            .merge_file_probe_hevc_scan(file_id, size, mtime, r#"{"probed":true}"#)
-            .await
-            .expect("second graft"));
-        let enriched = self
-            .store
-            .get_file_probe_json(file_id)
-            .await
-            .expect("enriched probe");
-        assert_ne!(enriched, inputs.probe_json, "the row was enriched");
-
-        let mut planning = self
-            .collect_selected_copy_planning(
-                &inputs.file,
-                inputs.probe_json.as_deref(),
-                None,
-                &options,
-            )
-            .await
-            .expect("an enriched probe is still the planned source");
-        let deadline = std::time::Instant::now() + Duration::from_secs(90);
-        planning
-            .owner
-            .finish_native(deadline)
-            .await
-            .expect("same original P native close");
-        let mut cleanup = planning.owner.into_cleanup();
-        drop(planning.report);
-        drop(planning.application);
-        cleanup
-            .finish_retirement(deadline)
-            .await
-            .expect("same original P retirement");
-
-        // The row moving to another revision is a change of source, and the
-        // refusal is one a client's create ladder retries from the new row.
-        let used = runtime.accounting().expect("settled accounting").used;
-        let mut resized = inputs.file.clone();
-        resized.size += 1;
-        let mut touched = inputs.file.clone();
-        touched.mtime += 1;
-        let mut moved = inputs.file.clone();
-        moved.path.push("moved");
-        for (field, planned) in [("size", resized), ("mtime", touched), ("path", moved)] {
-            let error = self
-                .collect_selected_copy_planning(
-                    &planned,
-                    inputs.probe_json.as_deref(),
-                    None,
-                    &options,
-                )
-                .await
-                .err()
-                .unwrap_or_else(|| panic!("a changed {field} is refused"));
-            assert!(
-                crate::transcode::is_catalog_input_error(&error),
-                "{field}: {error}"
-            );
-        }
-        assert_eq!(
-            runtime.accounting().expect("refusals charge nothing").used,
-            used
-        );
-
-        // A media fact that moved at the same revision is not a graft: the
-        // held source refuses it, whichever document the row carries now.
-        let mut rescanned: serde_json::Value =
-            serde_json::from_str(inputs.probe_json.as_deref().expect("stored probe"))
-                .expect("probe JSON");
-        rescanned["streams"][0]["width"] = serde_json::json!(2);
-        let error = self
-            .collect_selected_copy_planning(
-                &inputs.file,
-                Some(&rescanned.to_string()),
-                None,
-                &options,
-            )
-            .await
-            .err()
-            .expect("a changed media fact is refused");
-        assert!(
-            crate::transcode::is_catalog_input_error(&error) && error.contains("width"),
-            "{error}"
-        );
-        let deadline = std::time::Instant::now() + Duration::from_secs(90);
-        tokio::time::timeout_at(deadline.into(), async {
-            while runtime.accounting().expect("refused P cleanup").used != used {
-                runtime.maintain_planning_cleanup(deadline).await;
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the refused planning owner is refunded");
     }
 
     pub(crate) async fn selected_copy_profile_admission_regression(&self, file_id: i64) {
