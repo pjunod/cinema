@@ -276,6 +276,9 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # adopted passes, a ci.yml run counts only when it ran the head's ci.yml, run state files may be
 # up to 64 MiB, and scope/adopt arguments are case-insensitive. No command, filter, image or bound
 # changes.
+# rust-units.yml and rust_units.py re-reviewed for that branch merged with main: a workspace-scope
+# run reuses passes under the head's exact keys only, never main's earlier-commit passes. The
+# selected scope keeps main's reuse, and no command, filter, image or bound changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  # main-fast-lane.yml and rust-units.yml re-reviewed for the light class: their container
  # jobs that ran on `general` (preflight, paperwork, scope, structure, web_compile, the
@@ -288,11 +291,11 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': 'c37d8813b64cf8599aa1ea47d9bab8f2ab727c51331c548e062379588caa0c4c',
+ '.github/workflows/rust-units.yml': '2fc11cdbe519a3d4a911c9e2fef772ba2edc1146e1878ca0a913a9de6b00ea0d',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': '21db17ec90eb5de50afb48cdfcc349420228b0041b0b85f28273ff226f476826'}
+ 'validation/rust_units.py': '657dd86bc20149a1cd8dc3e478e8fed803e742b820abafed91fc7e3136e31004'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
