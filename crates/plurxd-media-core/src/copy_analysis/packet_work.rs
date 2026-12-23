@@ -54,8 +54,8 @@ fn invalid() -> io::Error {
 /// The source object without its device number. That number belongs to a
 /// mount, not to the file: a remount or a reboot renumbers it, and a proof
 /// keyed by it is lost although the file never changed. The inode, size and
-/// both nanosecond timestamps still name the object. The job and its worker
-/// keep comparing the full version around the read.
+/// both nanosecond timestamps still name the object. The worker compares the
+/// full version around its read.
 fn object(version: &str) -> String {
     plurx_core::source_identity::SourceIdentity::parse_s1(version).map_or_else(
         || version.to_owned(),
@@ -379,11 +379,7 @@ async fn lookup(
             JobState::Succeeded => {
                 let result = job.result_ref.as_deref().ok_or_else(invalid)?;
                 match read(manager.runtime_cache_dir(), &demand, result).await {
-                    Ok(found) => {
-                        soundtrack_receipt::record(manager.runtime_cache_dir(), &demand, result)
-                            .await;
-                        return Ok(Status::Verified(found));
-                    }
+                    Ok(found) => return Ok(Status::Verified(found)),
                     Err(e)
                         if matches!(
                             e.kind(),
@@ -601,7 +597,15 @@ pub(super) async fn prepare(
     if stop.is_cancelled() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let source = crate::fragment_index_cluster::open_source_fence(&file, Some(&version))
+    // The job may have been queued before a remount renumbered the device. The
+    // key names the same object, so read it under the number it has now.
+    let current = crate::fragment_index_cluster::inspect_source(&file)
+        .await
+        .map_err(io::Error::other)?;
+    if object(&current) != object(&version) {
+        return Err(io::Error::other("packet census source changed"));
+    }
+    let source = crate::fragment_index_cluster::open_source_fence(&file, Some(&current))
         .await
         .map_err(io::Error::other)?;
     let input = SourceInput::open_background_held(
@@ -611,17 +615,22 @@ pub(super) async fn prepare(
     )
     .await
     .map_err(io::Error::other)?;
-    let bytes = collect(input, req, &reporter, &version, stop).await?;
+    let bytes = collect(input, req, &reporter, &current, stop).await?;
     if !reporter.is_current().await {
         return Err(invalid());
     }
     let digest = witness(&demand, &bytes);
-    if crate::fragment_index_cluster::inspect_source(&file)
+    let after = crate::fragment_index_cluster::inspect_source(&file)
         .await
-        .map_err(io::Error::other)?
-        != version
-    {
-        return Err(invalid());
+        .map_err(io::Error::other)?;
+    if after != current {
+        // A remount during the read is worth another attempt; a changed
+        // source is not.
+        return Err(if object(&after) == object(&current) {
+            io::Error::other("packet census source was remounted")
+        } else {
+            invalid()
+        });
     }
     if stop.is_cancelled() {
         return Err(io::ErrorKind::Interrupted.into());

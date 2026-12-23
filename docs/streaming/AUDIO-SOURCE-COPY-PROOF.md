@@ -44,12 +44,14 @@ and a later start finds the result through it. The job's row is not enough:
 the queue keeps settled rows for at most seven days, and drops the oldest
 within hours once the table is full. The receipt authorizes nothing by
 itself. The result it names is verified like one named by the row, and only
-a completed job writes one. TrueHD preparations keep receipts too.
+a completed job writes one. A receipt is removed once its result has left
+the cache. TrueHD preparations keep receipts too.
 
 The packet proof's key leaves out the source's device number, which belongs
 to the mount: a remount or reboot changes it while the file stays the same.
 The inode, size and nanosecond timestamps still have to match, and the
-worker compares the full identity before and after it reads.
+worker compares the full identity before and after it reads. A job queued
+before a remount reads the same file under its new number.
 
 A proof still serves only the node that made it.
 

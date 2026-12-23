@@ -1956,6 +1956,11 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         scanner: String::new(),
     };
     let window = std::time::Duration::from_secs(2);
+    // The job is queued under another device number than its worker will see,
+    // as after a reboot between the two.
+    let fields: Vec<_> = version.split(':').collect();
+    let remounted = format!("s1:{}:{}", u64::MAX, fields[2..].join(":"));
+    assert_ne!(remounted, version);
     // The caller's deadline expires before the two-second foreground probe.
     // Its durable request must survive.
     let slow = |_| std::future::pending();
@@ -1965,7 +1970,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
             &manager,
             store.as_ref(),
             &file,
-            &version,
+            &remounted,
             contract.clone(),
             window,
             slow
@@ -2028,9 +2033,6 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         .expect("open fixture")
         .execute("DELETE FROM background_jobs", [])
         .expect("settled history is evicted");
-    let fields: Vec<_> = version.split(':').collect();
-    let remounted = format!("s1:{}:{}", u64::MAX, fields[2..].join(":"));
-    assert_ne!(remounted, version);
     for source in [&version, &remounted] {
         let restarted = TranscodeManager::new(
             Arc::clone(&store),

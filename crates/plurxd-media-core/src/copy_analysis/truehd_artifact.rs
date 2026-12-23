@@ -99,13 +99,12 @@ fn stage_name(name: &str) -> bool {
 #[async_trait::async_trait]
 impl crate::playback_cache::CacheOwner for TrueHdCacheOwner {
     async fn candidates(&self) -> io::Result<Vec<crate::playback_cache::CacheCandidate>> {
+        // A receipt is a few hundred bytes that are worth nothing without the
+        // result they name, so it leaves with that result instead of taking a
+        // turn of its own under cache pressure.
+        soundtrack_receipt::sweep(&self.root).await;
         let mut candidates = Vec::new();
-        for (directory, seed) in [
-            ("results", false),
-            ("requests", true),
-            ("packets", false),
-            (soundtrack_receipt::DIRECTORY, false),
-        ] {
+        for (directory, seed) in [("results", false), ("requests", true), ("packets", false)] {
             let mut entries = match tokio::fs::read_dir(self.root.join(directory)).await {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -122,7 +121,7 @@ impl crate::playback_cache::CacheOwner for TrueHdCacheOwner {
                 let stale_stage = stage_name(name)
                     && metadata.modified()?.elapsed().unwrap_or_default()
                         >= std::time::Duration::from_secs(3600);
-                let used = if (seed || directory != "results")
+                let used = if (seed || directory == "packets")
                     && metadata.is_file()
                     && (digest(name) || stale_stage)
                 {
@@ -153,9 +152,7 @@ impl crate::playback_cache::CacheOwner for TrueHdCacheOwner {
         ) else {
             return Ok(false);
         };
-        let flat = parent == self.root.join("packets")
-            || parent == self.root.join(soundtrack_receipt::DIRECTORY);
-        let result = if flat && (digest(name) || stage_name(name)) {
+        let result = if parent == self.root.join("packets") && (digest(name) || stage_name(name)) {
             SecureDirectory::open(parent)
                 .await?
                 .unlink_child(name)
@@ -578,31 +575,5 @@ impl ReadyTrueHdReader {
             *self.state.lock().expect("TrueHD reader state") = ReadyTrueHdReaderState::Invalidated;
         }
         result
-    }
-}
-
-#[cfg(test)]
-mod receipt_tests {
-    use super::*;
-    use crate::playback_cache::CacheOwner;
-
-    #[tokio::test]
-    async fn the_playback_cache_can_reclaim_receipts() {
-        let base = crate::test_tempdir().expect("receipt cache fixture");
-        let key = "c".repeat(64);
-        soundtrack_receipt::record(base.path(), &key, "thd1:result").await;
-        let owner = TrueHdCacheOwner {
-            root: root(base.path()),
-            store: Arc::new(
-                plurx_core::store::SqliteStore::open(&base.path().join("receipts.db"))
-                    .expect("store"),
-            ),
-            node: "node".into(),
-        };
-        let found = owner.candidates().await.expect("cache candidates");
-        assert_eq!(found.len(), 1);
-        assert!(owner.evict(&found[0]).await.expect("evict receipt"));
-        assert_eq!(soundtrack_receipt::read(base.path(), &key).await, None);
-        assert!(owner.candidates().await.expect("candidates").is_empty());
     }
 }
