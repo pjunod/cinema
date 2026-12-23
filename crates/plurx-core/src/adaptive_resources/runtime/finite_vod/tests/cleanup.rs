@@ -381,7 +381,6 @@ fn fixture_request(
             producer,
         ),
         None => {
-            assert!(native);
             let input = indexed_fixture_plan(&file, identity, executable.path());
             let (command, producer, binding) = SoftwareAvcCommand::compile_indexed_one_entry(
                 file.clone(),
@@ -536,6 +535,39 @@ pub(in crate::adaptive_resources::runtime) fn original_indexed_native_request(
         Vec::new(),
         Some(delegated),
     )
+}
+
+/// The indexed copy of the production constructor, admitted. Without a
+/// `native_root` its journal differs from a contained one in the recovery
+/// method of its root and in the charge of its cgroup.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(in crate::adaptive_resources::runtime) fn original_indexed_fixture_selected(
+    root: &Path,
+    native_root: Option<&Path>,
+) -> (
+    Arc<NodeResourceRuntime>,
+    SoftwareVodOwner,
+    OwnedPreparation,
+    Uuid,
+) {
+    let (runtime, request) = original_request_with_producer(
+        root,
+        false,
+        SoftwareVodRequest::INITIAL_GENERATION_EPOCH,
+        None,
+        None,
+        Vec::new(),
+        native_root,
+    );
+    let prepare = || runtime.prepare_software_vod(request, deadline());
+    let owner = match native_root {
+        Some(_) => prepare(),
+        None => super::UNCONTAINED_INDEXED.sync_scope((), prepare),
+    }
+    .expect("the original indexed command");
+    let preparation = owner.preparation.clone();
+    let member = owner.scratch_member;
+    (runtime, owner, preparation, member)
 }
 
 fn probe_fixture_media_source(

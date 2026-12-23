@@ -12,6 +12,8 @@ pub(super) enum Kind {
     BootstrapRoot,
     BootstrapTraversal,
     BootstrapChild,
+    /// Its temporary file exists and has no byte yet.
+    PublicationAcquired,
     Publication,
     Sync,
     ReaderRead,

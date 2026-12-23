@@ -108,8 +108,10 @@ pub(in crate::resource_custody) fn close_proven(
     };
     #[cfg(test)]
     let proven = |tx: &Connection, witness: &storage::Witness| {
-        crate::resource_custody::container_exit::tests::process::break_commit(tx);
-        proven(tx, witness)
+        // After the proof, which reads the row that this changes.
+        proven(tx, witness).inspect(|_| {
+            crate::resource_custody::container_exit::tests::process::break_commit(tx);
+        })
     };
     close(storage, current.owner_id, closure, proven, remove)
 }

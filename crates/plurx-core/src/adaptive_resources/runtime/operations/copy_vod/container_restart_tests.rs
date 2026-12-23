@@ -1,6 +1,7 @@
-//! A software encode or a rolling copy whose container is killed while its
-//! output is on disk. Each daemon here is a separate process in a real PID and
-//! mount namespace, so every proof compares facts that the kernel supplied.
+//! A software encode, a rolling copy or an indexed copy whose container is
+//! killed while its output is on disk. Each daemon here is a separate process
+//! in a real PID and mount namespace, so every proof compares facts that the
+//! kernel supplied.
 //!
 //! Those tests are ignored, because the hosts of the ordinary lane refuse
 //! namespaces. `make container-restart-check` runs them. The contained jobs run
@@ -12,7 +13,8 @@
 //! into the journal.
 use super::*;
 use crate::adaptive_resources::runtime::finite_vod::{
-    cleanup_tests::original_software_fixture_selected, SoftwareVodEvent,
+    cleanup_tests::{original_indexed_fixture_selected, original_software_fixture_selected},
+    SoftwareVodEvent, SoftwareVodOwner, INDEXED_OUTPUT_SUFFIX,
 };
 use crate::adaptive_resources::runtime::operations::{
     finite_retirement_reader_tests::complete_output_plan,
@@ -93,7 +95,18 @@ fn container_restart_process_entry() {
         .expect("daemon runtime")
         .block_on(async {
             match name.as_str() {
-                writer if writer.starts_with("encode") => encode(&root, moment(writer)).await,
+                writer if writer.starts_with("encode") => {
+                    let job = original_software_fixture_selected(
+                        &root,
+                        complete_output_plan(),
+                        contained().as_deref(),
+                    );
+                    finite(&root, moment(writer), job, false).await;
+                }
+                writer if writer.starts_with("indexed") => {
+                    let job = original_indexed_fixture_selected(&root, contained().as_deref());
+                    finite(&root, moment(writer), job, true).await;
+                }
                 writer if writer.starts_with("copy") => copy(&root, moment(writer)).await,
                 "settle" => settle(&root).await,
                 "replay" => replay(&root),
@@ -109,9 +122,19 @@ fn moment(writer: &str) -> &str {
     writer.split_once('+').map_or("quiet", |(_, moment)| moment)
 }
 
-async fn encode(root: &Path, moment: &str) {
-    let (runtime, mut owner, preparation, member) =
-        original_software_fixture_selected(root, complete_output_plan(), contained().as_deref());
+/// An encode or an indexed copy. An indexed copy has only one segment, so it is
+/// killed once that is on disk.
+async fn finite(
+    root: &Path,
+    moment: &str,
+    (runtime, mut owner, preparation, member): (
+        Arc<NodeResourceRuntime>,
+        SoftwareVodOwner,
+        OwnedPreparation,
+        Uuid,
+    ),
+    indexed: bool,
+) {
     // Every other file is on disk before the encoder's own first segment.
     let segment = v2::scratch::OutputKey::Segment { index: 0 };
     let write = matches!(moment, "write" | "unfinished-write")
@@ -135,8 +158,8 @@ async fn encode(root: &Path, moment: &str) {
             .await
             .expect("first output of the encode")
         {
-            Some(SoftwareVodEvent::Initialized(_)) => break,
-            Some(_) => {}
+            Some(SoftwareVodEvent::Initialized(_)) if indexed && write.is_none() => {}
+            Some(_) => break,
             None => panic!("the encode ended without output"),
         }
     }
@@ -214,7 +237,7 @@ async fn copy(root: &Path, moment: &str) {
     }
     if matches!(moment, "write" | "unfinished-write") {
         // The daemon writes the playlist of a copy, not its producer. The
-        // second one replaces it, which puts two files under one name.
+        // second one replaces it: the name is the old file's or the new one's.
         let output = v2::scratch::OutputKey::Playlist;
         let mut playlist = b"#EXTM3U\n".to_vec();
         let id = runtime
@@ -265,15 +288,17 @@ async fn replace_playlist(
     member: Uuid,
 ) {
     let output = v2::scratch::OutputKey::Playlist;
-    let current = output_directory(root).join(output.file_name());
-    let old = root.join("old-output");
-    std::fs::hard_link(&current, &old).expect("the replaced file");
     let mut payload = b"written at the kill".to_vec();
     let id = runtime
         .queue_scratch_publication_wait(preparation, 0, member, output, &mut payload, deadline())
         .await
         .expect("a write");
-    let gate = Gate::install(Kind::Publication, id);
+    let kind = if moment == "unfinished-write" {
+        Kind::PublicationAcquired
+    } else {
+        Kind::Publication
+    };
+    let gate = Gate::install(kind, id);
     let mut write =
         Box::pin(runtime.publish_scratch_output(preparation, 0, member, id, deadline()));
     tokio::select! {
@@ -281,8 +306,9 @@ async fn replace_playlist(
         _ = gate.reached() => {}
     }
     if moment == "unfinished-write" {
-        unfinish(root, output, id);
-        std::fs::rename(&old, current).expect("the replaced file");
+        let child = output_directory(root);
+        let temporary = child.join(format!(".{}.{id}.tmp", output.file_name()));
+        assert!(temporary.exists() && child.join(output.file_name()).exists());
     }
     wait_for_the_kill(root).await;
 }
@@ -604,7 +630,11 @@ async fn failed_removal(root: &Path) {
     let accounting = runtime.accounting().expect("restored");
     assert_eq!(accounting.unknown_held, 1);
     assert_ne!(accounting.used, ResourceVector::default());
-    assert!(!runtime.previous_instance_settled(old));
+    // As in `hold`: a copy does not hold up a restart.
+    assert_eq!(
+        runtime.previous_instance_settled(old),
+        child.ends_with("original-copy")
+    );
     assert!(runtime.has_unreconciled_custody());
     assert!(runtime.protects_output_path(&child));
     let (phase, holders) = row(root);
@@ -717,7 +747,13 @@ async fn hold(root: &Path, kind: &str) {
         assert_eq!(accounting.used.processes, 0);
         assert_eq!(accounting.used.cpu_ns_per_second, 0);
     }
-    assert!(!runtime.previous_instance_settled(old), "{kind}");
+    // An ended copy whose output stays is charged for it, but no attempt waits
+    // for it, so it does not count against the daemon that ended.
+    assert_eq!(
+        runtime.previous_instance_settled(old),
+        kind == "foreign-file-in-a-copy",
+        "{kind}"
+    );
     assert!(runtime.has_unreconciled_custody(), "{kind}");
     assert!(runtime.protects_output_path(&child), "{kind}");
     assert_eq!(listing(&renditions), before, "{kind}: nothing is removed");
@@ -979,6 +1015,8 @@ fn output_of_a_killed_contained_job_is_removed_and_its_charge_returned() {
         "encode+write",
         "encode+reader",
         "encode+hidden-namespace",
+        "indexed",
+        "indexed+write",
         "copy",
         "copy+write",
         "copy+read",
@@ -1078,6 +1116,8 @@ enum Recorded {
     NotInit,
     /// It was the init, but no later container has started.
     NoWitness,
+    /// It ended in a namespace that goes on, as it did here.
+    DaemonAlone,
 }
 
 /// Run `writer` until its output is on disk, kill it, and record its end.
@@ -1086,7 +1126,9 @@ fn killed_daemon(writer: &str, end: Recorded) -> tempfile::TempDir {
     let daemon = Daemon::start(&mut step(root.path(), writer));
     daemon.kill_when(&root.path().join("ready"));
     add_bystander(root.path());
-    record(root.path(), end);
+    if end != Recorded::DaemonAlone {
+        record(root.path(), end);
+    }
     root
 }
 
@@ -1186,6 +1228,29 @@ fn recorded_container_end_removes_the_output_of_a_rolling_copy() {
     ] {
         let root = killed_daemon(writer, Recorded::ContainerEnded);
         settles_here(root.path(), writer);
+    }
+}
+
+/// The journal binds an indexed copy to the digest of its command and not to
+/// its rendition. Without the end of a whole namespace it stays held.
+#[test]
+fn recorded_container_end_removes_the_output_of_an_indexed_copy() {
+    for writer in ["indexed", "indexed+write"] {
+        let root = killed_daemon(writer, Recorded::ContainerEnded);
+        let child = output_directory(root.path());
+        assert!(child.to_string_lossy().ends_with(INDEXED_OUTPUT_SUFFIX));
+        let on_disk: Vec<_> = listing(&child).into_iter().map(|(path, ..)| path).collect();
+        let all = ["identity.json", "init.mp4", "seg00000.m4s"].map(|name| child.join(name));
+        assert_eq!(on_disk, all, "{writer}: its init and its segment");
+        settles_here(root.path(), writer);
+    }
+    for (end, kind) in [
+        (Recorded::NotInit, "owner-not-init"),
+        (Recorded::NoWitness, "no-witness"),
+        (Recorded::DaemonAlone, "same-namespace"),
+    ] {
+        let root = killed_daemon("indexed", end);
+        restart_here(&mut step(root.path(), &format!("hold:{kind}")));
     }
 }
 

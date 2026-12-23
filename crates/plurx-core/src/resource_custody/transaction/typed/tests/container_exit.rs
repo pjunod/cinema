@@ -4,7 +4,7 @@ use super::*;
 use crate::resource_custody::codec_v2::scratch::bootstrap::*;
 use crate::resource_custody::codec_v2::scratch::*;
 use crate::resource_custody::container_exit::{
-    closure, restored, tests::break_commit, Closure, EndedRoot, Expected,
+    closure, finite_output_is_bound, restored, tests::break_commit, Closure, EndedRoot, Expected,
 };
 use crate::resource_custody::planning_exit::tests::init_owner;
 
@@ -43,6 +43,51 @@ impl Job {
     }
 
     fn launched(copy: bool, reason: &str, observed: bool) -> Self {
+        Self::planned(copy, reason, observed, |_| {})
+    }
+
+    /// An indexed copy, with the values that `finite_indexed` of the daemon
+    /// gives it: one segment, no encoder, and a source that is bound by the
+    /// digest of the command.
+    fn indexed(reason: &str) -> Self {
+        Self::planned(false, reason, true, |manifest| {
+            let binding = hex::encode([0x7a; 32]);
+            for member in &mut manifest.members {
+                match member {
+                    v2::MemberPlan::SourceV1 { source, .. } => {
+                        source.source_association.recipe_source_binding = binding.clone();
+                    }
+                    v2::MemberPlan::VodOutputTaskV1 { task, .. } => {
+                        task.source_association.recipe_source_binding = binding.clone();
+                    }
+                    v2::MemberPlan::ScratchAssetsV3 { slot, plan } => {
+                        plan.outputs = OutputNamesV1 {
+                            init: true,
+                            first_segment: 0,
+                            segment_end_exclusive: 1,
+                            naming: OutputNamingV1::FiniteVodMetadataV2 {
+                                encoded_process: false,
+                            },
+                        };
+                        let DirectoryOriginV1::ConfiguredRootBootstrapV1 { bootstrap } =
+                            &mut plan.directory;
+                        bootstrap.child_component = format!("{}.ix1", plan.rendition_id);
+                        bootstrap.protected_child_path =
+                            format!("/cache/{}", bootstrap.child_component);
+                        slot.protected_paths = vec![bootstrap.protected_child_path.clone()];
+                    }
+                    _ => {}
+                }
+            }
+        })
+    }
+
+    fn planned(
+        copy: bool,
+        reason: &str,
+        observed: bool,
+        edit: impl FnOnce(&mut v2::Manifest),
+    ) -> Self {
         let owner = init_owner("7:4026532757", 89_914_803);
         let mut fixture = fixture_for(false, owner.clone(), &[]);
         let (manifest, _, _) = v2::tests::never_acquired_v3_fixture();
@@ -59,6 +104,7 @@ impl Job {
                 ),
         )
         .unwrap();
+        edit(&mut manifest);
         let v2::MemberPlan::LegacyV1 { planned } = &mut manifest.members[0] else {
             unreachable!()
         };
@@ -298,12 +344,26 @@ impl Job {
     }
 
     fn arm_publish(&mut self, output: OutputKey) -> v2::Id {
-        self.arm(|io| AssetIoV1::PublishNew {
-            slot_id: FileSlotId(io),
-            output,
-            logical_end: 900,
-            payload_capacity: 900,
-            copy_id: id(),
+        let (logical_end, payload_capacity) = (900, 900);
+        self.arm(|io| {
+            let (slot_id, copy_id) = (FileSlotId(io), id());
+            if output.is_fixed_metadata() {
+                AssetIoV1::PublishMetadata {
+                    slot_id,
+                    output,
+                    logical_end,
+                    payload_capacity,
+                    copy_id,
+                }
+            } else {
+                AssetIoV1::PublishNew {
+                    slot_id,
+                    output,
+                    logical_end,
+                    payload_capacity,
+                    copy_id,
+                }
+            }
         })
     }
 
@@ -542,6 +602,44 @@ fn the_output_of_a_contained_job_is_retired_and_settled() {
         job.publish(OutputKey::Init);
         job.arm_publish(OutputKey::Segment { index: 0 });
         job.assert_settles("a write in flight");
+    }
+}
+
+#[test]
+fn the_output_of_an_indexed_copy_is_retired_and_settled() {
+    for reason in [
+        "not a hostile-descendant proof",
+        v2::FINITE_NATIVE_LIVE_ONLY_REASON,
+    ] {
+        Job::indexed(reason).assert_settles("no output yet");
+        for complete in [false, true] {
+            let mut job = Job::indexed(reason);
+            job.publish(OutputKey::IdentityMetadata);
+            job.publish(OutputKey::Init);
+            let segment = OutputKey::Segment { index: 0 };
+            if complete {
+                job.publish(segment);
+            } else {
+                job.arm_publish(segment);
+            }
+            let snapshot = job.snapshot();
+            let ObligationInventory::TypedV2 { manifest, .. } = &snapshot.obligations[0].inventory
+            else {
+                unreachable!()
+            };
+            let task = manifest.members.iter().find_map(|member| match member {
+                v2::MemberPlan::VodOutputTaskV1 { task, .. } => Some(task),
+                _ => None,
+            });
+            // The proof refuses this journal unless a whole namespace ended.
+            for namespace_ended in [false, true] {
+                assert_eq!(
+                    finite_output_is_bound(task.unwrap(), &job.plan, namespace_ended),
+                    namespace_ended
+                );
+            }
+            job.assert_settles("init and segment");
+        }
     }
 }
 
