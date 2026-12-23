@@ -3193,6 +3193,41 @@ fn a_generation_that_would_start_before_the_film_is_refused_not_clamped() {
 }
 
 #[test]
+fn a_track_that_first_appears_behind_the_anchor_is_refused_not_clamped() {
+    // The anchor need not carry audio: a landing GOP separated from the GOP
+    // it was written with is video alone, and its audio follows in the next
+    // fragment. That audio is held to the anchor's rule.
+    let init = muxed_init();
+    let policy = CutPolicy::new(1, 1, 64 * 1024 * 1024, 15, 24_000);
+    let mut segmenter = Segmenter::resuming_at(init, policy, 0, 0).expect("video-bearing init");
+    assert!(segmenter
+        .push(synthetic(1, 12_000, 1_000, 1, 4_000))
+        .expect("the video-only anchor")
+        .is_none());
+    let error = segmenter
+        .push(synthetic_muxed(13_000, 0))
+        .expect_err("audio cannot start before the film");
+    let message = error.to_string();
+    assert!(message.contains("track 2"), "{message}");
+    assert!(message.contains("negative"), "{message}");
+}
+
+#[test]
+fn a_track_that_arrived_ahead_of_the_anchor_is_refused_not_clamped() {
+    let init = muxed_init();
+    let policy = CutPolicy::new(1, 1, 64 * 1024 * 1024, 15, 24_000);
+    let mut segmenter = Segmenter::resuming_at(init, policy, 0, 0).expect("video-bearing init");
+    assert!(segmenter
+        .push(synthetic(2, 0, 1_024, 40, 300))
+        .expect("audio waits for the anchor")
+        .is_none());
+    let error = segmenter
+        .push(synthetic(1, 12_000, 1_000, 24, 4_000))
+        .expect_err("audio cannot start before the film");
+    assert!(error.to_string().contains("track 2"), "{error}");
+}
+
+#[test]
 fn a_repositioned_generation_needs_a_video_track_to_anchor_against() {
     let mut init = muxed_init();
     init.tracks.retain(|track| track.kind != TrackKind::Video);

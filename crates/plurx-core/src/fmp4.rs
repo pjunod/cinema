@@ -8009,7 +8009,12 @@ impl Segmenter {
             return Ok(());
         };
         let learned = match media.delta {
-            Some(delta) => delta,
+            Some(delta) => {
+                // The anchor need not carry every track: a track whose first
+                // samples arrive in a later fragment is held to the same rule.
+                self.refuse_if_any_track_lands_before_zero(fragment, delta)?;
+                delta
+            }
             None => {
                 let video = self
                     .init
@@ -8037,7 +8042,11 @@ impl Segmenter {
                     media.delta = Some(delta);
                     media.check_start = anchor.is_some();
                 }
-                // Everything that arrived before the anchor moves with it.
+                // Everything that arrived before the anchor moves with it,
+                // and is refused on the same terms.
+                for earlier in &self.pending {
+                    self.refuse_if_any_track_lands_before_zero(earlier, delta)?;
+                }
                 let mut pending = std::mem::take(&mut self.pending);
                 for earlier in &mut pending {
                     self.shift(earlier, delta);
