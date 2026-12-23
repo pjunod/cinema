@@ -154,6 +154,7 @@ struct LibraryView: View {
                 updateRemoteOrder()
                 remoteNavigation.setSearch(scope: remoteScope, nonce: searchNonce) { query = $0 }
             }
+            .onTitleChange { state.apply($0) }
             .onChange(of: visibleItems.map(\.id)) { previous, current in
                 updateRemoteOrder()
                 guard let key = contentBookmark, let id = Int(key.dropFirst(5)),
@@ -361,6 +362,7 @@ struct LibraryView: View {
                                         }
                                     }
                                     .posterButtonStyle()
+                                    .titleQuickActions(item)
                                     .id(item.id)
                                     .accessibilityIdentifier("item:\(item.id)")
                                     .remoteControl("item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: .item(item.id)) }
@@ -413,6 +415,7 @@ struct LibraryView: View {
                         )
                     }
                     .posterButtonStyle()
+                    .titleQuickActions(item)
                     .id(item.id)
                     .accessibilityIdentifier("item:\(item.id)")
                     .remoteControl("item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: .item(item.id)) }
@@ -652,6 +655,7 @@ private struct LibraryGroupView: View {
                                     PosterCard(item: item, width: model.posterSize.posterWidth)
                                 }
                             }.posterButtonStyle()
+                                .titleQuickActions(item)
                                 .id(item.id)
                                 .accessibilityIdentifier("item:\(item.id)")
                                 .remoteControl("item:\(item.id)", label: item.title) { navigation.navigate(to: .item(item.id)) }

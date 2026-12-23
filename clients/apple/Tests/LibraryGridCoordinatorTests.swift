@@ -190,6 +190,32 @@ final class LibraryGridCoordinatorTests: XCTestCase {
         XCTAssertEqual(state.groups.flatMap(\.items).count, 421)
     }
 
+    func testChangedTitleUpdatesInPlaceAndSurvivesTheNextPage() async throws {
+        let rows = try items(421)
+        let gate = LibraryWorkerGate()
+        let state = LibraryGridCoordinator(fetch: { _, _, offset in
+            if offset == 200 { await gate.block("next") }
+            return Page(items: Array(rows.dropFirst(offset).prefix(200)), total: rows.count)
+        }, delay: { _ in })
+        defer { state.stop() }
+        await state.load(libraryIds: [1], sort: .title)
+        await waitUntil { !state.visibleItems.isEmpty }
+        var watched = rows[0]
+        watched.watch = Watch(watched: true)
+        state.apply(watched)
+        await waitUntil { state.visibleItems.first?.watch?.watched == true }
+        XCTAssertEqual(state.visibleItems.first?.id, rows[0].id)
+        let more = Task { await state.fetchUntil(Int.max) }
+        await gate.waitFor("next")
+        await gate.release("next")
+        await more.value
+        await waitUntil { state.visibleItems.count == 421 }
+        XCTAssertEqual(state.visibleItems.first?.watch?.watched, true, "The pager's older copy must not come back")
+        state.filterChanged(.unwatched)
+        await waitUntil { state.visibleItems.count == 420 }
+        XCTAssertFalse(state.visibleItems.contains { $0.id == rows[0].id })
+    }
+
     func testGridSkipsGroupingUntilRowsAreSelected() async throws {
         let rows = try items(20)
         let state = LibraryGridCoordinator(fetch: { _, _, _ in Page(items: rows, total: rows.count) }, delay: { _ in })
