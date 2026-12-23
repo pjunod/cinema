@@ -83,7 +83,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // The waiter consumer index checks its committed statement.
     // Authored HDR10+ (E-A5CB6B03B7) checks its shape and marker: two more.
     // The DV active-area table checks its committed shape: one more.
-    ("hiqlite.rs", 119),
+    // Fresh index files (E-D92D1C5E0C) check their shape and marker: two more.
+    ("hiqlite.rs", 121),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -101,7 +102,10 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     ("hiqlite_dv_conversion.rs", 13),
     // One capture census for local finite trial admission.
     ("hiqlite_dvr.rs", 20),
-    ("hiqlite_fragment_index_cluster.rs", 35),
+    // Each settle pass asks whether a finished job or a removed node's request
+    // is owed before it replicates either update. A lagging replica could
+    // answer no and leave committed work unsettled: two reads.
+    ("hiqlite_fragment_index_cluster.rs", 37),
     ("hiqlite_import.rs", 4),
     ("hiqlite_remote.rs", 4),
     ("hiqlite_invitations.rs", 22),
@@ -117,7 +121,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // cursors, and the scan a session pins: three more.
     // DV packet sample (E-5738724726): that walk's cursor page, one more.
     // Authored HDR10+ (E-A5CB6B03B7): the check's candidate page: one more.
-    ("hiqlite_media.rs", 81),
+    // Fresh index files (E-D92D1C5E0C): discovery's committed fresh list: one more.
+    ("hiqlite_media.rs", 82),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
@@ -597,6 +602,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("fragment_publication_installed", STARTUP),
     ("hdr10plus_generated_shape", STARTUP),
     ("hdr10plus_authored_shape", STARTUP),
+    ("fragment_index_fresh_shape", STARTUP),
     ("dispatch_turns_installed", STARTUP),
     ("committed_schema_version_unchecked", STARTUP),
     ("custody_migration_settled", STARTUP),

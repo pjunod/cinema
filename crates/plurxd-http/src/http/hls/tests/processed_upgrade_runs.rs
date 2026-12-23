@@ -1663,3 +1663,187 @@ async fn a_processed_candidate_without_verified_root_does_not_claim_profile81_or
 async fn a_processed_hdr10_candidate_without_verified_root_accepts_its_current_owner_receipt() {
     staged_processing_delivery_round_trip(false, false).await;
 }
+
+/// A session whose processed upgrade registered a staged successor and has
+/// not finished its run yet.
+async fn staged_upgrade_successor(
+    fixture: &HlsDeliveryFixture,
+    session: &str,
+    route: &MediaSessionRoute,
+) -> (
+    Box<super::processed_upgrade::UpgradeIntent>,
+    super::processed_upgrade::UpgradeRun,
+    String,
+) {
+    let (intent, run, _) = upgrade_after_playing_to(fixture, session, route, 40_000).await;
+    let (preparation, _, _) = registered_preparation(fixture, session, route).await;
+    super::preparation::mark_test_preparation_processed_upgrade(&preparation.incarnation_id);
+    (intent, run, preparation.incarnation_id)
+}
+
+/// The client may never have been offered a successor the server takes back,
+/// so only the server can end the "preparing" stage it reported.
+#[tokio::test]
+async fn a_staged_upgrade_the_server_takes_back_is_reported_as_declined() {
+    use super::processed_upgrade::{cancel_for_session, enhancement_status, finish_upgrade_run};
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("staged-upgrade-withdrawn");
+    let (fixture, session, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, _) = staged_upgrade_successor(&fixture, &session, &route).await;
+    assert_eq!(finish_upgrade_run(intent, run, "staged"), "staged");
+    assert!(
+        enhancement_status(&session, &route.incarnation_id).is_none(),
+        "a staged successor is the prepare action's to report"
+    );
+    super::preparation::cancel_preparations_for_incumbent_wait(&playback, None);
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = enhancement_status(&session, &route.incarnation_id) {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the withdrawn upgrade is reported");
+    assert_eq!(status.stage, "declined");
+    assert_eq!(status.reason_code.as_deref(), Some("declined"));
+    assert!(status
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("current stream was waiting for video")));
+    assert!(enhancement_status(&session, "another-generation").is_none());
+    cancel_for_session(&session);
+}
+
+/// The same withdrawal landing before the run records that it staged.
+#[tokio::test]
+async fn a_successor_taken_back_before_its_run_finishes_is_still_declined() {
+    use super::processed_upgrade::{cancel_for_session, enhancement_status, finish_upgrade_run};
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("staged-upgrade-withdrawn-early");
+    let (fixture, session, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, staged) = staged_upgrade_successor(&fixture, &session, &route).await;
+    let active = super::preparation::take_active_preparation(&staged).expect("staged successor");
+    super::preparation::settle_cancelled_preparation(active, "prepared successor expired").await;
+    finish_upgrade_run(intent, run, "staged");
+    let status = enhancement_status(&session, &route.incarnation_id).expect("declined");
+    assert_eq!(status.stage, "declined");
+    assert!(status
+        .reason
+        .is_some_and(|reason| reason.contains("withdrawn")));
+    cancel_for_session(&session);
+}
+
+/// Neither an earlier attempt's late settlement nor the session's own release
+/// declines the upgrade.
+#[tokio::test]
+async fn only_the_upgrades_current_successor_can_decline_it() {
+    use super::processed_upgrade::{cancel_for_session, enhancement_status, finish_upgrade_run};
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("staged-upgrade-unrelated");
+    let (fixture, session, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, staged) = staged_upgrade_successor(&fixture, &session, &route).await;
+    finish_upgrade_run(intent, run, "staged");
+    super::processed_upgrade::report_withdrawn_successor(
+        &route.incarnation_id,
+        "prepared successor expired",
+    );
+    assert!(
+        enhancement_status(&session, &route.incarnation_id).is_none(),
+        "the successor registered now is still staged"
+    );
+    cancel_for_session(&session);
+    let active = super::preparation::take_active_preparation(&staged).expect("staged successor");
+    super::preparation::settle_cancelled_preparation(active, "incumbent released before commit")
+        .await;
+    assert!(enhancement_status(&session, &route.incarnation_id).is_none());
+}
+
+/// The control exchange itself aborts a staged successor whose durable row no
+/// longer passes its checks, before any client was offered it.
+#[tokio::test]
+async fn a_staged_upgrade_that_fails_its_own_checks_is_reported_as_declined() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("staged-upgrade-invalid");
+    let (fixture, session, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, mut control) =
+        upgrade_after_playing_to(&fixture, &session, &route, 40_000).await;
+    let executor = preparation_executor(&fixture, &session, &route).await;
+    let mut preparation = preparation_row(&fixture, &route, &uuid::Uuid::new_v4().to_string());
+    preparation.response_json = "{}".into();
+    assert!(executor.stage(&preparation).await.expect("stage the row"));
+    register_test_preparation(
+        fixture.state.clone(),
+        executor,
+        preparation.clone(),
+        PreparationPurpose::SelectionChange,
+    );
+    super::preparation::mark_test_preparation_processed_upgrade(&preparation.incarnation_id);
+    super::processed_upgrade::finish_upgrade_run(intent, run, "staged");
+    pace_control_exchanges().await;
+    control.sequence += 1;
+    control.supported_actions = Some(vec![
+        crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned(),
+    ]);
+    accepted_exchange(&fixture, &route, &control).await;
+    assert!(active_preparation(&preparation.incarnation_id).is_none());
+    let status =
+        super::processed_upgrade::enhancement_status(&session, &route.incarnation_id)
+            .expect("the aborted upgrade is reported");
+    assert_eq!(status.stage, "declined");
+    super::processed_upgrade::cancel_for_session(&session);
+}
+
+/// Staging with a processing delivery registers the successor as an upgrade's;
+/// without that mark every staged upgrade would read as withdrawn.
+#[tokio::test]
+async fn staging_a_processing_delivery_registers_an_upgrade_successor() {
+    use super::preparation::{AcceptedAsk, StagedProcessingDelivery, StagedSuccessorIds};
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("staged-upgrade-mark");
+    let (fixture, session, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, _) = upgrade_after_playing_to(&fixture, &session, &route, 30_000).await;
+    let source = staging_source(&fixture).await;
+    let predecessor: RemoteStartRequest =
+        serde_json::from_str(&route.recipe_json).expect("predecessor recipe");
+    let staging = super::preparation::stage_prepared_successor_with_delivery_as(
+        &fixture.state,
+        &session,
+        &route,
+        &predecessor,
+        &intent.request,
+        Some(&source),
+        &fixture.state.node_id,
+        PreparationPurpose::SelectionChange,
+        AcceptedAsk {
+            platform: None,
+            prepared_proof: None,
+            film_time_ms: 30_000,
+            desired_digest: None,
+            planning_cancellation: None,
+            planning_registration: None,
+            quality_intent: None,
+        },
+        true,
+        StagedSuccessorIds::mint(),
+        Some(StagedProcessingDelivery {
+            dolby_vision_profile: None,
+            fel: None,
+            may_wait_for_private_runway: false,
+        }),
+        None,
+    );
+    let registered = async {
+        while !super::preparation::upgrade_successor_registered(&route.incarnation_id) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = registered => {}
+        outcome = staging => panic!("staging ended unregistered: {outcome:?}"),
+    }
+    super::processed_upgrade::cancel_for_session(&session);
+    drop(run);
+}

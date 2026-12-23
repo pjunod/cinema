@@ -491,6 +491,7 @@ fn stale_observed_headroom_refuses_without_erasing_existing_hold() {
 fn older_concurrent_sample_cannot_replace_newer_lower_headroom() {
     let ledger = ledger(Metric::Known(100), Metric::Known(100));
     let now = std::time::Instant::now();
+    ledger.pin_evidence_clock(now);
     let old = now
         .checked_sub(std::time::Duration::from_millis(10))
         .unwrap();

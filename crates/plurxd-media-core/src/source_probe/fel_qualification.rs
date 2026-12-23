@@ -3602,6 +3602,87 @@ mod tests {
         ));
     }
 
+    /// File 5420, 2026-12-20: its reopen was queued under one reconstruction
+    /// and claimed after a deploy to the next. Held to the queued recipe the
+    /// turn ended with nothing stored or pending, and the title settled with
+    /// no verdict. The reopen names no recipe, so its node measures its own.
+    #[tokio::test]
+    async fn a_reopen_queued_before_a_recipe_change_measures_the_current_recipe() {
+        let dir = crate::test_tempdir().expect("scratch");
+        let (state, file, document) = qualification_fixture(dir.path()).await;
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("ordinary slot"),
+        );
+        let path = dir.path().join("renderer");
+        let renderer = Renderer {
+            scanner: "a".repeat(64),
+            path: &path,
+            tools: None,
+            env: Vec::new(),
+            decode: RendererDecode::Gpu,
+        };
+        let native = |backend: String| {
+            let parsed = serde_json::from_str(&document).expect("probe");
+            let clock = Clock::from_document(&parsed).expect("clock");
+            default_native_request(&file, &parsed, clock, backend).expect("native recipe")
+        };
+        let queued = native("e".repeat(64));
+        let current = native(
+            state
+                .transcode
+                .fel_identity(&renderer.scanner)
+                .await
+                .expect("backend"),
+        );
+        assert_ne!(queued.identity, current.identity);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let turn = |recipe| {
+            qualify_with_mode(
+                state.deps(),
+                &file,
+                &document,
+                &renderer,
+                &admission,
+                &cancel,
+                slow_measurement,
+                (None, recipe),
+                None,
+            )
+        };
+        let stored = || async {
+            state
+                .store
+                .get_file_probe_json(file.id)
+                .await
+                .expect("probe")
+                .expect("probe")
+        };
+        // A viewer's head is for one exact recipe and still refuses another.
+        assert!(
+            turn(MaintenanceRecipe::Native(Some(queued.identity.as_str())))
+                .await
+                .is_err()
+        );
+        assert!(q::pending_recipes(&stored().await, file.size, file.mtime).is_empty());
+        assert!(matches!(
+            turn(MaintenanceRecipe::Native(None)).await,
+            Ok(Qualification::Stored(_))
+        ));
+        assert!(matches!(
+            q::verdict_state(
+                Some(&stored().await),
+                file.size,
+                file.mtime,
+                &current.identity
+            ),
+            q::VerdictState::Current(_)
+        ));
+    }
+
     #[tokio::test]
     async fn foreign_pending_recipe_does_not_block_current_background_qualification() {
         fn native_measurement<'a>(

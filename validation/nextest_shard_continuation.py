@@ -242,6 +242,11 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # turns on for each crate a targeted compile.yml check names, and `local` passes
 # LANE_FEATURES. Workspace member dependencies must not be optional. No select, plan,
 # shard, verdict, merge-base or archive command, filter, image or bound changes.
+# rust-units.yml re-reviewed for the merge-base listing's features: the merge-base check
+# reads `plurxd/cluster` from the checked-out merge-base's plurxd manifest once and gives
+# `cargo nextest list` the same feature arguments as `cargo nextest run`, which already had
+# them; a merge-base with no `cluster` feature gets none. No select, plan, shard, verdict,
+# report or archive step, command, filter, image or bound changes.
 # rust_units.py re-reviewed for targeted dev checks naming direct member dependencies:
 # devcheck_features also gives each named crate's direct member dependencies the lane's
 # features (plurx-core/hiqlite-store for crates with no cluster feature). It feeds only
@@ -251,16 +256,42 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # `ci-cargo-jobs --profile check` and a new always() step prints the build's memory use. It is
 # the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
 # bound changes.
+# main-fast-lane.yml re-reviewed for reused gate passes: a new small job, rust_gate_reuse, looks
+# up an earlier pass on the same Rust inputs; rust_compile runs unless one was proved and
+# uploads a receipt after passing; the promotion gate accepts a skipped Rust gate only with that
+# proof. No unit select, build, shard, verdict or report command, filter, image or bound changes.
+# rust_units.py and rust-unit-inputs.toml re-reviewed for reuse across manifest edits
+# (#2546): an unrelated crate's key omits a feature forward its owner's unconditional
+# dev-dependency already turns on, and `adopt` may credit authenticated passes from up to
+# eight first parents to tests that read none of the changed run-time inputs. Such passes
+# appear only as a plan's `adopted` cases, or drop their crate from the plan, and
+# authenticate_observed refuses both, so a continuation never inherits one. The inputs
+# file changes only its comment; rust-units.yml only one summary line. No archive, shard, verdict
+# or merge-base command, filter, image, bound or outcome schema changes.
+# rust-units.yml re-reviewed for a third CPU per shard: the shard job's container options (3 CPUs,
+# cpuset 0-2; memory unchanged), the matching cgroup bounds check, its nextest thread count (2 to 3)
+# and comments change. One process per test, the image and every filter and partition are unchanged.
+# main-fast-lane.yml re-reviewed for the macOS type-check: rust_compile gains one step,
+# `scripts/check-macos-cross`, after the Clippy gate, and its image is re-pinned to the build
+# that adds that target's rust-std. No unit select, build, shard, verdict or
+# report command, filter, image or bound changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': '8d153bbc8c8121eebacb1ca64bc254e69c04ea058619f873aa4fa4cfa01a4d4e',
+ # main-fast-lane.yml and rust-units.yml re-reviewed for the light class: their container
+ # jobs that ran on `general` (preflight, paperwork, scope, structure, web_compile, the
+ # promotion gate; rust-units select, verdict and gate) run on ci-fleet-plurx-light-v1, whose
+ # VM has no swap, so --memory-swap goes and --memory/--cpus shrink. Every compile and test
+ # command, filter, image, needs edge and shard step is unchanged.
+ # Then web_compile alone went back to `general` and its earlier container
+ # options: a guest cannot download its pinned tsc. No step changed.
+ '.github/workflows/main-fast-lane.yml': 'c1ac8bc8dda215b8cd5e205c803d4aec38fab1648b879c9dadf01a67676dd7e4',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '15d7c7e0bec51b0a2bd46416814f5fc613c46cad8140704bc1e9a35c4f80cc16',
+ '.github/workflows/rust-units.yml': '6c8b906056ac6d1e766035f7d2944cf434c8eec1e7c549c8115453bee74855ba',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': 'f335495c825af9b50978baec0267d7f48915513eac48002e76ec3d4c61c9ca30'}
+ 'validation/rust_units.py': '21db17ec90eb5de50afb48cdfcc349420228b0041b0b85f28273ff226f476826'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
@@ -283,7 +314,9 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # The root layout cleanup renames exempt globs only (docker/, formal/,
 # tests/workspaces/; brand/, swarm/ and the root example config are gone):
 # no unit input or harness file changes.
-RELOCATED_RUST_INPUTS_SHA256 = 'd8032edf7f1f8973026b1ec23b828f7be775dc341a5424ca5d6bac016a9c8a47'
+# scripts/ci-source-times joins the manifest's harness: the Cargo cache action runs it
+# before the tests are built (docs/ci/CARGO-SOURCE-TIMES.md). No unit input changes.
+RELOCATED_RUST_INPUTS_SHA256 = '977c7880c76a264b5f2a0dbbc970447504496e72a2515f2d34cd9b0243f0068a'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

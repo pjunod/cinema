@@ -546,12 +546,5 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
         assertFocus(fullscreen, in: app, context: "Fullscreen setup")
         remote.press(.select)
     }
-
-    private func waitUntil(_ context: String, app: XCUIApplication, timeout: TimeInterval,
-                           condition: @escaping () -> Bool) {
-        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in condition() }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: timeout), .completed,
-                       "\(context): \(app.debugDescription)")
-    }
 }
 #endif
