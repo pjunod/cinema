@@ -230,6 +230,7 @@ async fn real_fel_fit_is_written_and_read_back() {
         source_mtime: file.mtime,
         video_index: i64::from(video_index),
         probe_revision: 1,
+        fit_version: plurx_core::transcode::dv_refit::FIT_VERSION.into(),
         helper_identity: hex::encode(Sha256::digest(
             tokio::fs::read(&helper).await.expect("helper bytes"),
         )),

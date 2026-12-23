@@ -18,9 +18,9 @@ use std::sync::Arc;
 use plurx_core::domain::MediaFile;
 use plurx_core::store::dv_refit_jobs::{RefitCurveTable, RefitVerdict};
 use plurx_core::store::Store;
-use plurx_core::transcode::dv_refit::FIT_VERSION;
 use plurx_core::transcode::dv_refit_serve::ServedCurveTable;
 use plurx_core::transcode::CopyVideoOptions;
+use plurx_core::transcode::{dv_refit::FIT_VERSION, dv_refit_quick::QUICK_FIT_VERSION};
 
 use crate::playback_control::ClientPlatform;
 
@@ -156,7 +156,8 @@ async fn current_selection(
     };
     // A method change queues replacement fits, but its old table can remain
     // current until publication. Only existing digest pins may keep using it.
-    if table.title.fit_version != FIT_VERSION {
+    // A quick fit serves until its title's full fit replaces it.
+    if ![FIT_VERSION, QUICK_FIT_VERSION].contains(&table.title.fit_version.as_str()) {
         return Ok(None);
     }
     fitted_selection(&table)
