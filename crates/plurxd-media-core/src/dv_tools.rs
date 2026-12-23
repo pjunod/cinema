@@ -133,7 +133,7 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// instead of `pq-bilinear-*`, and those admit a `vdr_in_max` that binds. Both
 /// the measured picture and what is refused changed, so every title is
 /// measured again. Re-pinned within v4 for a faster MMR chroma shader: its
-/// integers are the same (`run_fel_compose_parity.py`, 200 vectors on a GPU).
+/// integers are the same (`run_fel_compose_parity.py` on a GPU: 188 pictures equal, 12 refused by both).
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
     "84464e249430717bb3d44dc2c876e67fb81bad3262059ec7646c2ace96ea4984";
