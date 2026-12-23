@@ -95,6 +95,24 @@ class PlaybackInfoModelTest {
     }
 
     @Test
+    fun aPlayWithNoSwitchHasNoPreparedSwitchRowsOrAvailability() {
+        val info = buildPlaybackInfo(rich.copy(kind = SessionKind.DirectPlay, preparedSwitch = null))
+        assertNull(info.diagnosticsGroup("Prepared switch"))
+        val switchLabels = setOf("Frames at the switch", "Audio at the switch", "Tap to new quality")
+        assertTrue(info.dataAvailability.none { it.first in switchLabels })
+    }
+
+    @Test
+    fun aSwitchDrawsWhatItMeasuredAndListsTheRest() {
+        val info = buildPlaybackInfo(rich.copy(preparedSwitch = PreparedSwitchReading(frames = null, audio = "0 audio underruns · ±2.0 s", visibleIn = null)))
+        assertEquals(listOf("Audio at the switch"), info.diagnosticsGroup("Prepared switch")?.map { it.label })
+        assertTrue(info.dataAvailability.contains("Frames at the switch" to "Not measured at this switch"))
+        assertTrue(info.dataAvailability.contains("Tap to new quality" to "Not measured at this switch"))
+        val none = buildPlaybackInfo(rich.copy(preparedSwitch = PreparedSwitchReading(null, null, null)))
+        assertNull(none.diagnosticsGroup("Prepared switch"))
+    }
+
+    @Test
     fun missingProducerStateDoesNotImplyCompletionOrRunning() {
         val sample = PlaybackSessionStatus(id = "s-1", recent_speed = 3.2)
         for (kind in listOf(SessionKind.Transcode, SessionKind.CachedTranscode)) {

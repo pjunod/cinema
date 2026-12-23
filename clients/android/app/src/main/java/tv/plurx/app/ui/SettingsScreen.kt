@@ -355,9 +355,9 @@ private fun PreparedReplacementEnable(
         // no switch here, nothing reads these back, and a condition that is not
         // met never blocks a quality change or the handoff above.
         advice.switch?.let { measured ->
-            LabeledValueRow("Frames at the switch", measured.frames)
-            LabeledValueRow("Audio at the switch", measured.audio)
-            LabeledValueRow("Tap to new quality", measured.visibleIn)
+            LabeledValueRow("Frames at the switch", measured.frames ?: "Not measured")
+            LabeledValueRow("Audio at the switch", measured.audio ?: "Not measured")
+            LabeledValueRow("Tap to new quality", measured.visibleIn ?: "Not measured")
         }
         Text(
             "Measuring the switch — what it needs, and what it cannot have:",

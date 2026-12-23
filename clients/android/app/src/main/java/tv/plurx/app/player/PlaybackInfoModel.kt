@@ -853,6 +853,13 @@ internal fun dataAvailability(details: PlaybackInfoDetails): List<kotlin.Pair<St
         add("Sent stream" to "Not reported by the server for this session")
     }
     if (details.statusFailed) add("Server status" to "The last request failed")
+    // Only after a switch: without one these readings do not exist at all.
+    details.preparedSwitch?.let { switch ->
+        listOf("switch_frames" to switch.frames, "switch_audio" to switch.audio, "switch_visible_in" to switch.visibleIn)
+            .map { (id, value) -> PlaybackInfoFieldsById.getValue(id) to value }
+            .filter { (field, value) -> value == null && kind in field.appliesTo }
+            .forEach { (field, _) -> add(field.label to "Not measured at this switch") }
+    }
     if (kind == SessionKind.Transcode && methodReason(details) == null) add("Reason" to "The server gave none")
     if (kind == SessionKind.LiveTv) {
         val live = details.live
