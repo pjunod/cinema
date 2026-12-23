@@ -4,6 +4,7 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 
 | First recorded | Effort | Now in |
 |---|---|---|
+| 2026-10-19 | Desktop Compose host controls | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md#2026-10-19--desktop-compose-host-controls) |
 | 2026-11-03 | Playback publication and Resume overlay | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md#2026-11-03--playback-publication-and-resume-overlay) |
 | Undated | Native server tray, startup policy and release upgrades | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | Undated | macOS source installation and the missing tray | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
