@@ -146,7 +146,7 @@ docker image prune -f
 
 # 3. The cache server, only while that runner is idle. Index and blobs go
 #    together or the next job is promised an entry that cannot be downloaded.
-systemctl stop forgejo-runner-<name>.service   # graceful: finishes a live job
+systemctl stop forgejo-runner-<name>.service   # a live job may be cancelled: check idle first
 rm -rf /opt/forgejo-runner/cache
 systemctl start forgejo-runner-<name>.service
 ```

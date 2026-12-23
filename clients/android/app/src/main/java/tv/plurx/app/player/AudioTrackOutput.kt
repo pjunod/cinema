@@ -10,6 +10,7 @@ internal data class AudioTrackOutput(
     val sampleRate: Int,
     val channelMask: Int,
     val offload: Boolean,
+    val tunneled: Boolean = false,
 ) {
     fun summary(): String {
         val pcm = when (encoding) {
@@ -36,6 +37,7 @@ internal data class AudioTrackOutput(
             if (pcm != null && channelMask > AudioFormat.CHANNEL_OUT_DEFAULT) "${channelMask.countOneBits()} ch" else null,
             if (sampleRate > 0) "$sampleRate Hz" else null,
             if (offload) "offloaded" else null,
+            if (tunneled) "tunnelled" else null,
         ).joinToString(" · ")
     }
 }

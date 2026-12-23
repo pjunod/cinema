@@ -2757,6 +2757,38 @@ impl MediaStore for SqliteStore {
         .await
     }
 
+    async fn fragment_index_fresh(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<crate::store::fragment_index_fresh::FreshIndexFile>, StoreError> {
+        self.with_conn(move |conn| {
+            let rows = conn
+                .prepare(crate::store::fragment_index_fresh::OLDEST)?
+                .query_map(params![limit.max(0)], |row| {
+                    Ok(crate::store::fragment_index_fresh::FreshIndexFile {
+                        file_id: row.get(0)?,
+                        revision: row.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn settle_fragment_index_fresh(
+        &self,
+        fresh: crate::store::fragment_index_fresh::FreshIndexFile,
+    ) -> Result<bool, StoreError> {
+        self.with_conn(move |conn| {
+            Ok(conn.execute(
+                crate::store::fragment_index_fresh::SETTLE,
+                params![fresh.file_id, fresh.revision],
+            )? == 1)
+        })
+        .await
+    }
+
     async fn set_file_frame_luminance(
         &self,
         candidate: &MissingVideoCodecTag,

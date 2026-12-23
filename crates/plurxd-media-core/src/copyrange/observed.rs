@@ -62,9 +62,18 @@ fn segment_window(file_size: i64, duration_ms: Option<i64>, audio_bits_per_secon
         _ => segment_max,
     }
 }
-/// The pairs one child may have in flight on one pipe beyond the other: a
-/// protocol bound on skew, not a memory bound.
+/// The fragments that may wait for their pair whatever their size. The pipes
+/// are scheduled independently and buffer bytes, not fragments, so a title
+/// with several keyframes a second puts one of them many small fragments
+/// ahead: past this many, only [`SKEW_BYTES`] of them is a protocol fault.
 const MAX_FRAGMENTS: usize = 8;
+/// The bytes more than [`MAX_FRAGMENTS`] may hold: one longest segment. Far
+/// more than the pipes buffer, far less than the node's memory.
+const SKEW_BYTES: usize = plurx_core::transcode::COPY_SEGMENT_MAX_BYTES;
+/// What one fragment waiting for its pair costs beside its bytes, so tiny
+/// ones reach the bound too.
+const FRAGMENT_BYTES: usize =
+    std::mem::size_of::<Fragment>() + std::mem::size_of::<(TrimmedFragment, SourceFragmentClock)>();
 /// What one held packet inspection costs: the record and its digest string.
 const INSPECTION_BYTES: usize = std::mem::size_of::<PacketInspection>() + 64;
 /// What one row inspection costs: the record, its configuration digest and
@@ -606,12 +615,12 @@ impl ObservedCopyMux {
         Ok(())
     }
     fn hold_fragment(&mut self, bytes: usize) -> Result<(), String> {
-        self.hold_bytes(bytes)?;
-        self.queued_fragments += 1;
         self.largest_fragment = self.largest_fragment.max(bytes);
+        self.hold_bytes(bytes.saturating_add(FRAGMENT_BYTES))?;
+        self.queued_fragments += 1;
         // One pipe this far ahead of the other is a protocol fault of the
         // child's outputs, not a fact about the source's size.
-        if self.queued_fragments > MAX_FRAGMENTS {
+        if self.queued_fragments > MAX_FRAGMENTS && self.queued_bytes > SKEW_BYTES {
             return Err("copy_observation_skew".into());
         }
         Ok(())
@@ -832,7 +841,7 @@ impl ObservedCopyMux {
             let (mut canonical, clock) = self.canonical.pop_front().ok_or("copy_pair_missing")?;
             let mut av = self.av.pop_front().ok_or("copy_pair_missing")?;
             self.queued_fragments -= 2;
-            self.queued_bytes -= canonical.held_len() + av.len();
+            self.queued_bytes -= canonical.held_len() + av.len() + 2 * FRAGMENT_BYTES;
             if self.inspect_hevc {
                 self.inspected.drain(..packets);
             }
@@ -1090,6 +1099,7 @@ fn write_generated_pair(
 #[cfg(test)]
 mod hold_tests {
     use super::{admission_charge, CopyMuxEvent, ObservedCopyMux};
+    use super::{PacketInspection, FRAGMENT_BYTES, MAX_FRAGMENTS, SKEW_BYTES};
     use crate::copyrange::meter::HoldMirror;
     /// A copy's audio track rate, as the recipe reserves for AAC.
     const AUDIO: u32 = 256_000;
@@ -1207,12 +1217,13 @@ mod hold_tests {
             .expect("AV init");
         mux.feed(CopyPipeEvent::Data(CopyPipeKind::Av, fragment.clone()))
             .expect("AV fragment");
-        assert_eq!(mux.held(), framed.len() as u64, "the unpaired AV fragment");
+        let unpaired = framed.len() + FRAGMENT_BYTES;
+        assert_eq!(mux.held(), unpaired as u64, "the unpaired AV fragment");
         let half = fragment[..fragment.len() / 2].to_vec();
         let next = CopyPipeEvent::Data(CopyPipeKind::Canonical, half.clone());
         assert_eq!(
             mux.need_for(&next),
-            framed.len() as u64 + half.len() as u64 + 2 * framed.len() as u64
+            (unpaired + half.len() + 2 * framed.len()) as u64
         );
         let events = mux
             .feed(CopyPipeEvent::Data(CopyPipeKind::Canonical, init))
@@ -1222,7 +1233,7 @@ mod hold_tests {
             .all(|event| !matches!(event, CopyMuxEvent::Segment(_))));
         mux.feed(next).expect("half a canonical fragment");
         assert!(
-            mux.held() > framed.len() as u64 && mux.held() <= (framed.len() + half.len()) as u64,
+            mux.held() > unpaired as u64 && mux.held() <= (unpaired + half.len()) as u64,
             "what is kept of the canonical fragment being framed is held too"
         );
     }
@@ -1448,7 +1459,11 @@ mod hold_tests {
         mux.feed(CopyPipeEvent::Data(CopyPipeKind::Clock, clock.into_bytes()))
             .expect("its clock");
         assert_eq!(mux.canonical.len(), 1, "released to wait for its AV pair");
-        assert_eq!(mux.held(), kept, "waiting for its AV pair");
+        assert_eq!(
+            mux.held(),
+            kept + FRAGMENT_BYTES as u64,
+            "waiting for its AV pair"
+        );
         assert_eq!(mux.largest_fragment as u64, kept);
     }
 
@@ -1653,22 +1668,97 @@ mod hold_tests {
         assert_eq!(admission_charge(rate, Some(100_000), 640_000), full);
     }
 
-    /// One pipe far ahead of the other is the child's protocol fault, named
-    /// as such, never "too large".
+    /// Shared-library file 5054 (2026-12-22), a title of short keyframe
+    /// groups: whole pairs waited for the source tap and were refused as
+    /// skew at the ninth fragment, a few hundred kilobytes in. However far
+    /// one pipe is ahead, the copy pairs once the others catch up.
+    #[tokio::test]
+    async fn many_small_fragments_wait_for_a_late_pipe() {
+        let stream = plurx_core::testfixtures::video_only_pipe("closed-gop");
+        let mut reader = FragmentReader::new();
+        reader.push(&stream);
+        let (mut init, mut fragments) = (None, Vec::new());
+        while let Some(unit) = reader.next_unit().expect("the fixture parses") {
+            match unit {
+                Unit::Init(value) => init = Some(value),
+                Unit::Fragment(fragment) => fragments.push(fragment),
+                Unit::Trailer => {}
+            }
+        }
+        let init = init.expect("init");
+        assert!(2 * fragments.len() > MAX_FRAGMENTS);
+        let video = init.video().expect("video").clone();
+        let mut clock = format!("#tb 0: 1/{}\n#media_type 0: video\n", video.timescale);
+        let mut packets = 0;
+        for fragment in &fragments {
+            let track = fragment.track(video.id).expect("video");
+            let mut dts = track.base_decode_time as i64;
+            for sample in track.samples() {
+                clock.push_str(&format!(
+                    "0, {}, {}, {}, {}, 0x00000000\n",
+                    dts,
+                    dts + sample.cto,
+                    sample.duration,
+                    sample.size
+                ));
+                dts += i64::from(sample.duration);
+                packets += 1;
+            }
+        }
+        let pool = CopyMemoryPool::new(1 << 30);
+        let memory = pool
+            .acquire(1 << 29, CopyPriority::Live, tokio::time::Instant::now())
+            .await
+            .expect("memory");
+        let mut mux = mux_of(&init, &fragments[0], Arc::new(memory));
+        mux.inspect_hevc = true;
+        for (kind, bytes) in [
+            (CopyPipeKind::Av, stream.clone()),
+            (CopyPipeKind::Canonical, stream.clone()),
+            (CopyPipeKind::Clock, clock.into_bytes()),
+        ] {
+            mux.feed(CopyPipeEvent::Data(kind, bytes)).expect("held");
+        }
+        assert_eq!(mux.av.len(), fragments.len());
+        assert_eq!(mux.canonical.len(), fragments.len());
+
+        // The tap's packets, as its reader queues them.
+        for sequence in 0..packets {
+            mux.inspected.push_back(PacketInspection {
+                sequence,
+                slices: 1,
+                configuration_sha256: "configuration".into(),
+            });
+        }
+        mux.feed(CopyPipeEvent::Eof(CopyPipeKind::Diagnostic))
+            .expect("every pair");
+        assert!(mux.av.is_empty() && mux.canonical.is_empty());
+        assert_eq!(mux.queued_bytes, 0);
+    }
+
+    /// One pipe a whole segment ahead of the other is the child's protocol
+    /// fault, named as such through the step a copy takes, long before the
+    /// node's memory; a few large fragments are not.
     #[tokio::test]
     async fn skew_between_pipes_has_its_own_code() {
         let (init, fragment, _, _) = authored();
         let mut mux = mux().await;
-        mux.feed(CopyPipeEvent::Data(CopyPipeKind::Av, init))
+        let stop = tokio_util::sync::CancellationToken::new();
+        let waiting = HoldMirror::default();
+        mux.step(CopyPipeEvent::Data(CopyPipeKind::Av, init), &stop, &waiting)
+            .await
             .expect("AV init");
-        let mut refused = None;
-        for _ in 0..16 {
-            if let Err(error) = mux.feed(CopyPipeEvent::Data(CopyPipeKind::Av, fragment.clone())) {
-                refused = Some(error);
-                break;
+        // Stands for all but the last bytes of a segment's worth.
+        mux.queued_bytes = SKEW_BYTES;
+        for held in 1..=MAX_FRAGMENTS + 1 {
+            let event = CopyPipeEvent::Data(CopyPipeKind::Av, fragment.clone());
+            let fed = mux.step(event, &stop, &waiting).await;
+            if held <= MAX_FRAGMENTS {
+                fed.expect("few enough to wait whatever their size");
+            } else {
+                assert_eq!(fed.err().as_deref(), Some("copy_observation_skew"));
             }
         }
-        assert_eq!(refused.as_deref(), Some("copy_observation_skew"));
     }
 
     /// A real x265 stream whose SPS changes mid-stream, as the range child's
