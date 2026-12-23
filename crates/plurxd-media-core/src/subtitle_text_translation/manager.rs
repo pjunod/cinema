@@ -750,18 +750,23 @@ pub async fn worker_pass(
             }
             Err(error) => {
                 let reason = safe_reason(&error.to_string());
-                let settlement =
-                    if cancel.is_cancelled() || reason == "waiting_for_playback_capacity" {
-                        JobSettlement::Yield {
-                            error_code: Some(reason.into()),
-                            checkpoint: None,
-                            not_before_ms: crate::clock::clock_ms() + 1000,
-                        }
-                    } else {
-                        JobSettlement::Fail {
-                            error_code: reason.into(),
-                        }
-                    };
+                let yields = cancel.is_cancelled() || reason == "waiting_for_playback_capacity";
+                if !yields {
+                    // The settled code is one of a fixed, coarse set; this is
+                    // the only record of which check refused.
+                    tracing::warn!(job_id = %candidate.id, reason, error = %error, "subtitle text work failed");
+                }
+                let settlement = if yields {
+                    JobSettlement::Yield {
+                        error_code: Some(reason.into()),
+                        checkpoint: None,
+                        not_before_ms: crate::clock::clock_ms() + 1000,
+                    }
+                } else {
+                    JobSettlement::Fail {
+                        error_code: reason.into(),
+                    }
+                };
                 let _ = fence.settle(settlement).await;
             }
         }

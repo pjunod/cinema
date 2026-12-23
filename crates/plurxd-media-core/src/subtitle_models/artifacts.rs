@@ -904,14 +904,44 @@ mod local {
         Ok(())
     }
 
+    /// Another process installing here, or a copy of our own descriptor.
+    const STORE_BUSY: &str = "model_install_store_busy";
+    const STORE_LOCK_WAIT: Duration = Duration::from_secs(5);
+
     fn lock_directory(directory: &SecureDirectory) -> Result<(), String> {
         // SAFETY: a held directory descriptor. The lock belongs to this open
         // file description and remains live in cloned SecureDirectory handles
         // until every installer/allocator owner has actually retired.
         if unsafe { libc::flock(directory.raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("model_install_store_busy_or_unavailable".into());
+            let error = std::io::Error::last_os_error();
+            return Err(if error.kind() == std::io::ErrorKind::WouldBlock {
+                STORE_BUSY.into()
+            } else {
+                "model_install_store_unavailable".into()
+            });
         }
         Ok(())
+    }
+
+    /// Take the store lock, waiting out a holder that is about to let go. A
+    /// child process started while the lock was held carries a copy of the
+    /// descriptor until it execs, so the lock can outlive its release by a
+    /// moment. Failing on that cost a node its model for a whole retry delay.
+    async fn lock_directory_waiting(
+        directory: &SecureDirectory,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + STORE_LOCK_WAIT;
+        loop {
+            match lock_directory(directory) {
+                Err(error) if error == STORE_BUSY && tokio::time::Instant::now() < deadline => {}
+                settled => return settled,
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("model_install_cancelled".into()),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
     }
 
     async fn existing_or_retire_corrupt(
@@ -1051,7 +1081,7 @@ mod local {
         let _guard = tokio::select! { _ = cancel.cancelled() => return Err("model_install_cancelled".into()), guard = INSTALL.lock() => guard };
         cancelled(cancel)?;
         let directory = model_directory(root).await?;
-        lock_directory(&directory)?;
+        lock_directory_waiting(&directory, cancel).await?;
         retire_interrupted(&directory).await?;
         if let Some(model) = existing_or_retire_corrupt(root, &directory, spec, cancel).await? {
             cancelled(cancel)?;
@@ -1691,6 +1721,37 @@ mod local {
             );
             drop(first);
             lock_directory(&other).expect("prior owner gone");
+        }
+
+        /// A child process started while an installer holds the store lock
+        /// carries a copy of the descriptor until it execs, so the lock can
+        /// outlive its release. The next check waits that out.
+        #[tokio::test]
+        async fn a_check_waits_out_a_store_lock_a_starting_child_still_carries() {
+            let temporary_root = tempfile::tempdir().expect("root");
+            let root = temporary_root
+                .path()
+                .canonicalize()
+                .expect("canonical")
+                .join("models");
+            let bytes = b"installed model";
+            let model = spec(bytes);
+            let directory = model_directory(&root).await.expect("directory");
+            std::fs::write(root.join(format!("{}.bin", model.sha256)), bytes).expect("model");
+            lock_directory(&directory).expect("installer lock");
+            // SAFETY: a live descriptor; the duplicate shares its lock, as a
+            // forked child's copy does, and is owned by the new File.
+            let inherited = unsafe { File::from_raw_fd(libc::dup(directory.raw_fd())) };
+            drop(directory);
+            let child = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(inherited);
+            });
+            let installed = install_model(&root, &model, &CancellationToken::new())
+                .await
+                .expect("the lock is free once the child has started");
+            assert_eq!(installed.sha256, model.sha256);
+            child.join().expect("child");
         }
 
         #[test]
