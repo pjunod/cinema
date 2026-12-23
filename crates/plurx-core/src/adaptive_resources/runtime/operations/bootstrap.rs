@@ -373,7 +373,7 @@ impl BootstrapMember {
         let has_playlist = fold
             .files()
             .iter()
-            .any(|file| file.published == Some(OutputKey::Playlist));
+            .any(|file| file.published == Some(v2::scratch::OutputKey::Playlist));
         let playlist_files: u32 = if has_playlist { 1 } else { 2 };
         let playlist_bytes = limits
             .one_file_logical_bytes
