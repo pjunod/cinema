@@ -884,7 +884,7 @@ pub struct TranscodeManager {
     /// Whole-track packet censuses this process has already proved.
     #[cfg(unix)]
     pub(crate) proven_packets: crate::copy_analysis::packet_work::ProvenPackets,
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
     processed_candidate_hints: manager_candidates::ProcessedCandidateHints,
     #[cfg(target_os = "linux")]
     processed_preparation_slot: Arc<tokio::sync::Semaphore>,
