@@ -2766,6 +2766,7 @@ catalog|player@1280x860|req|GET /api/v1/activity|2
 catalog|player@1280x860|req|GET /api/v1/features|1
 catalog|player@1280x860|req|GET /api/v1/files/<id>/direct|1
 catalog|player@1280x860|req|GET /api/v1/files/<id>/preparation|1
+catalog|player@1280x860|req|GET /api/v1/files/<id>/scrub-previews|1
 catalog|player@1280x860|req|GET /api/v1/items/<id>/annotations|1
 catalog|player@1280x860|req|GET /api/v1/items/<id>/tags|1
 catalog|player@1280x860|req|GET /api/v1/items/<id>|1
@@ -2955,6 +2956,7 @@ catalog|player@390x780|req|GET /api/v1/activity|2
 catalog|player@390x780|req|GET /api/v1/features|1
 catalog|player@390x780|req|GET /api/v1/files/<id>/direct|1
 catalog|player@390x780|req|GET /api/v1/files/<id>/preparation|1
+catalog|player@390x780|req|GET /api/v1/files/<id>/scrub-previews|1
 catalog|player@390x780|req|GET /api/v1/items/<id>/annotations|1
 catalog|player@390x780|req|GET /api/v1/items/<id>/tags|1
 catalog|player@390x780|req|GET /api/v1/items/<id>|1
@@ -6112,6 +6114,7 @@ classic|player@1280x860|req|GET /api/v1/activity|2
 classic|player@1280x860|req|GET /api/v1/features|1
 classic|player@1280x860|req|GET /api/v1/files/<id>/direct|1
 classic|player@1280x860|req|GET /api/v1/files/<id>/preparation|1
+classic|player@1280x860|req|GET /api/v1/files/<id>/scrub-previews|1
 classic|player@1280x860|req|GET /api/v1/items/<id>/annotations|1
 classic|player@1280x860|req|GET /api/v1/items/<id>/tags|1
 classic|player@1280x860|req|GET /api/v1/items/<id>|1
@@ -6279,6 +6282,7 @@ classic|player@390x780|req|GET /api/v1/activity|2
 classic|player@390x780|req|GET /api/v1/features|1
 classic|player@390x780|req|GET /api/v1/files/<id>/direct|1
 classic|player@390x780|req|GET /api/v1/files/<id>/preparation|1
+classic|player@390x780|req|GET /api/v1/files/<id>/scrub-previews|1
 classic|player@390x780|req|GET /api/v1/items/<id>/annotations|1
 classic|player@390x780|req|GET /api/v1/items/<id>/tags|1
 classic|player@390x780|req|GET /api/v1/items/<id>|1
@@ -10035,6 +10039,7 @@ marquee|player@1280x860|req|GET /api/v1/activity|2
 marquee|player@1280x860|req|GET /api/v1/features|1
 marquee|player@1280x860|req|GET /api/v1/files/<id>/direct|1
 marquee|player@1280x860|req|GET /api/v1/files/<id>/preparation|1
+marquee|player@1280x860|req|GET /api/v1/files/<id>/scrub-previews|1
 marquee|player@1280x860|req|GET /api/v1/items/<id>/annotations|1
 marquee|player@1280x860|req|GET /api/v1/items/<id>/tags|1
 marquee|player@1280x860|req|GET /api/v1/items/<id>|1
@@ -10255,6 +10260,7 @@ marquee|player@390x780|req|GET /api/v1/activity|2
 marquee|player@390x780|req|GET /api/v1/features|1
 marquee|player@390x780|req|GET /api/v1/files/<id>/direct|1
 marquee|player@390x780|req|GET /api/v1/files/<id>/preparation|1
+marquee|player@390x780|req|GET /api/v1/files/<id>/scrub-previews|1
 marquee|player@390x780|req|GET /api/v1/items/<id>/annotations|1
 marquee|player@390x780|req|GET /api/v1/items/<id>/tags|1
 marquee|player@390x780|req|GET /api/v1/items/<id>|1
@@ -13810,6 +13816,7 @@ meridian|player@1280x860|req|GET /api/v1/activity|2
 meridian|player@1280x860|req|GET /api/v1/features|1
 meridian|player@1280x860|req|GET /api/v1/files/<id>/direct|1
 meridian|player@1280x860|req|GET /api/v1/files/<id>/preparation|1
+meridian|player@1280x860|req|GET /api/v1/files/<id>/scrub-previews|1
 meridian|player@1280x860|req|GET /api/v1/items/<id>/annotations|1
 meridian|player@1280x860|req|GET /api/v1/items/<id>/tags|1
 meridian|player@1280x860|req|GET /api/v1/items/<id>|1
@@ -13995,6 +14002,7 @@ meridian|player@390x780|req|GET /api/v1/activity|2
 meridian|player@390x780|req|GET /api/v1/features|1
 meridian|player@390x780|req|GET /api/v1/files/<id>/direct|1
 meridian|player@390x780|req|GET /api/v1/files/<id>/preparation|1
+meridian|player@390x780|req|GET /api/v1/files/<id>/scrub-previews|1
 meridian|player@390x780|req|GET /api/v1/items/<id>/annotations|1
 meridian|player@390x780|req|GET /api/v1/items/<id>/tags|1
 meridian|player@390x780|req|GET /api/v1/items/<id>|1
@@ -17159,6 +17167,7 @@ theater|player@1280x860|req|GET /api/v1/activity|2
 theater|player@1280x860|req|GET /api/v1/features|1
 theater|player@1280x860|req|GET /api/v1/files/<id>/direct|1
 theater|player@1280x860|req|GET /api/v1/files/<id>/preparation|1
+theater|player@1280x860|req|GET /api/v1/files/<id>/scrub-previews|1
 theater|player@1280x860|req|GET /api/v1/items/<id>/annotations|1
 theater|player@1280x860|req|GET /api/v1/items/<id>/tags|1
 theater|player@1280x860|req|GET /api/v1/items/<id>|1
@@ -17326,6 +17335,7 @@ theater|player@390x780|req|GET /api/v1/activity|2
 theater|player@390x780|req|GET /api/v1/features|1
 theater|player@390x780|req|GET /api/v1/files/<id>/direct|1
 theater|player@390x780|req|GET /api/v1/files/<id>/preparation|1
+theater|player@390x780|req|GET /api/v1/files/<id>/scrub-previews|1
 theater|player@390x780|req|GET /api/v1/items/<id>/annotations|1
 theater|player@390x780|req|GET /api/v1/items/<id>/tags|1
 theater|player@390x780|req|GET /api/v1/items/<id>|1
