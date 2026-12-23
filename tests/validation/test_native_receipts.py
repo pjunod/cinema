@@ -209,7 +209,9 @@ class NativeReceiptTests(unittest.TestCase):
         digest = hashlib.sha256(original).hexdigest()
         for family in native.FAMILY_SPECS:
             with self.subTest(family=family), patch.dict(native.BUILD_SPECS,
-                    {path: digest for path in native.FAMILY_SPECS[family]}):
+                    {path: digest for path in native.FAMILY_SPECS[family] if path != 'Makefile'}), \
+                    patch.object(native, 'FAMILY_SPECS', {
+                        family: [path for path in native.FAMILY_SPECS[family] if path != 'Makefile']}):
                 with patch.object(native.subprocess, 'check_output', return_value=original):
                     native.build_specs('origin', family)
                 for extension in [b'  - path: "../../extra/F.swift"\n',
@@ -510,7 +512,7 @@ class NativeCaseReceiptTests(unittest.TestCase):
         with patch.object(native, 'regular_inputs'), \
                 patch.object(native, 'FAMILY_SPECS', {'tv_navigation': ['Makefile']}), \
                 patch.object(native, 'CASE_MAKEFILE_TRANSITION', pair), \
-                patch.dict(native.BUILD_SPECS, {'Makefile': pair[1]}), \
+                patch.object(native, 'reviewed_build_spec', side_effect=lambda path, data: data == after), \
                 patch.object(native.subprocess, 'check_output', side_effect=show):
             versions = {'old': before, 'new': after}
             with patch.object(native, 'git', side_effect=trees):

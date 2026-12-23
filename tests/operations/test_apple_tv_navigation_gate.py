@@ -118,6 +118,17 @@ class AppleTVNavigationGateTests(unittest.TestCase):
         self.assertNotEqual(before, block)
         self.assertEqual(hashlib.sha256(before.encode()).hexdigest(), native_receipts.RETENTION90_JOB_SHA256)
 
+    def test_a_comment_above_the_next_job_is_not_the_apple_jobs(self):
+        from validation import native_receipts
+
+        workflow = mirror_guard.read_file(ROOT / ".forgejo/workflows/main-fast-lane.yml")
+        block = native_receipts.native_block(workflow)
+        raw = native_receipts.native_block(workflow, raw=True)
+        for note, same in (("  # About the next job.\n", True), ("    continue-on-error: true\n", False)):
+            changed = workflow.replace(raw, raw.rstrip("\n") + "\n\n" + note)
+            self.assertNotEqual(changed, workflow)
+            self.assertEqual(native_receipts.native_block(changed) == block, same)
+
     def test_apple_jobs_keep_derived_data_local_and_preserve_build_contracts(self):
         for path, apple, command, budget in (
             (".forgejo/workflows/main-fast-lane.yml", "apple_compile", "apple-build", 120),

@@ -3635,7 +3635,7 @@ async fn release_with_unavailable_actor_settles_the_projected_release() {
 }
 
 /// The stale-FEL pass runs at most once per interval on a node, whatever the
-/// title backlog: the first maintenance turn claims it, the next one waits.
+/// title backlog. Asking does not spend it: a pass that cannot start stays due.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_stale_fel_pass_is_due_once_per_interval() {
@@ -3649,6 +3649,8 @@ fn the_stale_fel_pass_is_due_once_per_interval() {
         Pipeline::Cpu,
     );
     assert!(manager.fel_stale_pass_due());
+    assert!(manager.fel_stale_pass_due());
+    manager.fel_stale_pass_started();
     assert!(!manager.fel_stale_pass_due());
     assert!(crate::transcode::FEL_STALE_PASS_INTERVAL < crate::transcode::fel_requalification::REQUALIFY_RETRY);
 }
@@ -3672,10 +3674,10 @@ fn a_later_vaapi_proof_makes_the_node_fel_capable() {
     )
     .with_hdr10_passthrough_vaapi(false);
     assert!(!manager.fel_qualification_capable());
-    manager
-        .hdr10_passthrough_vaapi
-        .store(true, std::sync::atomic::Ordering::Release);
+    manager.fel_stale_pass_started();
+    manager.hdr10_passthrough_vaapi_proved();
     assert!(manager.fel_qualification_capable());
+    assert!(manager.fel_stale_pass_due(), "its stale titles are listed at once");
 }
 
 /// An F+ fit never takes CPU from a playing session: it does not start while

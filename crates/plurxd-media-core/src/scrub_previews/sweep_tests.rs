@@ -1,0 +1,603 @@
+use super::*;
+use crate::scrub_previews::{eviction_order, SetUse};
+use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
+use plurx_core::store::SqliteStore;
+
+fn manifest(generation: &str, ready: u32, count: u32) -> Manifest {
+    Manifest {
+        generation: generation.into(),
+        interval_ms: 10_000,
+        tile_width: 320,
+        tile_height: 180,
+        columns: COLUMNS,
+        rows: ROWS,
+        tile_count: count,
+        ready_tiles: ready,
+    }
+}
+
+const GENERATION: &str = "00112233445566aa";
+
+#[test]
+fn tiles_are_ten_seconds_apart_closer_in_short_files_and_bounded_in_long_ones() {
+    let planned = |ms| Manifest::planned(GENERATION.into(), ms);
+    let film = planned(2 * 60 * 60 * 1000);
+    assert_eq!((film.interval_ms, film.tile_count), (10_000, 720));
+    let short = planned(4 * 60 * 1000);
+    assert_eq!((short.interval_ms, short.tile_count), (2_000, 120));
+    let marathon = planned(40 * 60 * 60 * 1000);
+    assert!(marathon.tile_count <= 3_000, "{marathon:?}");
+    assert!(i64::from(marathon.tile_count) * marathon.interval_ms >= 40 * 60 * 60 * 1000);
+    // A partial last step still has a tile, taken inside the file.
+    let odd = planned(1_205_000);
+    assert_eq!(odd.tile_count, 121);
+    assert_eq!(tile_mark_ms(&odd, 120, 1_205_000), 1_202_500);
+    assert_eq!(tile_mark_ms(&odd, 0, 1_205_000), 5_000);
+}
+
+#[test]
+fn a_manifest_from_a_peer_is_checked_before_it_is_served() {
+    assert!(manifest(GENERATION, 25, 720).plausible());
+    assert!(!manifest(GENERATION, 0, 720).plausible(), "nothing ready");
+    assert!(!manifest(GENERATION, 721, 720).plausible());
+    assert!(!manifest("../../../etc/pas", 25, 720).plausible());
+    let mut zero = manifest(GENERATION, 25, 720);
+    zero.interval_ms = 0;
+    assert!(!zero.plausible(), "a client divides by it");
+    let partial = manifest(GENERATION, 50, 720);
+    assert!(partial.has_sheet(1));
+    assert!(!partial.has_sheet(2));
+    assert!(!partial.has_sheet(u32::MAX));
+}
+
+#[test]
+fn one_node_finishes_a_set_that_two_started() {
+    let held = |ready, idle_ms| HeldSet {
+        manifest: manifest(GENERATION, ready, 100),
+        idle_ms,
+    };
+    let peer = |node: &str, set| vec![(node.to_owned(), set)];
+    let done = peer("node-b", held(100, i64::MAX));
+    assert!(left_to_a_peer(&done, GENERATION, "node-a", false));
+    assert!(left_to_a_peer(&done, GENERATION, "node-a", true));
+    let working = peer("node-b", held(25, 1_000));
+    assert!(left_to_a_peer(&working, GENERATION, "node-a", false));
+    assert!(!left_to_a_peer(&working, GENERATION, "node-a", true));
+    assert!(left_to_a_peer(&working, GENERATION, "node-c", true));
+    let abandoned = peer("node-b", held(25, ABANDONED_MS));
+    assert!(!left_to_a_peer(&abandoned, GENERATION, "node-c", false));
+    let other = peer(
+        "node-b",
+        HeldSet {
+            manifest: manifest("ffffffffffffffff", 100, 100),
+            idle_ms: 0,
+        },
+    );
+    assert!(!left_to_a_peer(&other, GENERATION, "node-c", false));
+}
+
+fn used(name: &str, bytes: u64, at: u64) -> SetUse {
+    SetUse {
+        path: PathBuf::from("/cache/scrub-previews").join(name),
+        file_id: 1,
+        bytes,
+        last_used: SystemTime::UNIX_EPOCH + Duration::from_secs(at),
+        complete: true,
+        is_set: true,
+    }
+}
+
+#[test]
+fn a_full_allotment_gives_way_only_to_a_better_claim() {
+    let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    let held = || vec![used("1-new", 40, 300), used("2-old", 40, 100)];
+    let new = Path::new("/cache/scrub-previews/3-x");
+    assert_eq!(victims(held(), new, 20, 100, at(0)), Some(vec![]), "fits");
+    assert_eq!(
+        victims(held(), new, 40, 100, at(200)),
+        Some(vec![PathBuf::from("/cache/scrub-previews/2-old")])
+    );
+    assert_eq!(
+        victims(held(), new, 40, 100, at(50)),
+        None,
+        "an older file does not push out a set used since"
+    );
+    assert_eq!(victims(held(), new, 200, 100, at(500)), None, "never fits");
+    let own = Path::new("/cache/scrub-previews/2-old");
+    assert_eq!(
+        victims(held(), own, 60, 100, at(0)),
+        Some(vec![]),
+        "a resumed set is not counted twice"
+    );
+}
+
+#[test]
+fn sets_inside_the_allotment_are_the_last_thing_evicted() {
+    let now = SystemTime::now();
+    let order = eviction_order(
+        vec![used("1-old", 60, 100), used("2-new", 60, 200)],
+        100,
+        now,
+    );
+    let last_used = |name: &str| {
+        order
+            .iter()
+            .find(|entry| entry.path.ends_with(name))
+            .expect("listed")
+            .last_used
+    };
+    assert_eq!(last_used("2-new"), now);
+    assert_eq!(
+        last_used("1-old"),
+        SystemTime::UNIX_EPOCH + Duration::from_secs(100)
+    );
+}
+
+#[test]
+fn a_ppm_is_read_only_when_its_size_is_the_one_it_states() {
+    let mut frame = b"P6\n2 1\n255\n".to_vec();
+    frame.extend_from_slice(&[1, 2, 3, 10, 32, 9]);
+    assert_eq!(parse_ppm(&frame), Some((2, 1, vec![1, 2, 3, 10, 32, 9])));
+    assert_eq!(parse_ppm(&frame[..frame.len() - 1]), None);
+    assert_eq!(parse_ppm(b""), None);
+    assert_eq!(parse_ppm(b"P6\n9000 9000\n255\n"), None);
+}
+
+/// Peers that hold whatever a test says they do.
+#[derive(Default)]
+struct Host(std::sync::Mutex<Vec<(String, HeldSet)>>);
+#[async_trait::async_trait]
+impl SweepHost for Host {
+    async fn enabled(&self) -> bool {
+        true
+    }
+    async fn elsewhere(&self, _file_id: i64, _generation: &str) -> Vec<(String, HeldSet)> {
+        self.0.lock().expect("peers").clone()
+    }
+}
+
+struct Fixture {
+    _base: tempfile::TempDir,
+    sweep: Sweep,
+    host: Arc<Host>,
+    file: MediaFile,
+    source: PathBuf,
+}
+
+/// A library of one file `length` seconds long whose picture brightens with
+/// time, so a tile says where it came from. `None` without ffmpeg.
+async fn fixture(length: u32, codec: &[&str]) -> Option<Fixture> {
+    fixture_at(2, length, codec).await
+}
+
+async fn fixture_at(rate: u32, length: u32, codec: &[&str]) -> Option<Fixture> {
+    let base = crate::test_tempdir().expect("base");
+    let root = std::fs::canonicalize(base.path()).expect("canonical");
+    let source = root.join("film.mkv");
+    let made = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg(format!(
+            "color=c=black:s=40x17:r={rate}:d={length},geq=lum='16+219*T/{length}':cb=128:cr=128,scale=640:272:flags=neighbor"
+        ))
+        .args(codec)
+        .arg(&source)
+        .status();
+    if !made.is_ok_and(|status| status.success()) {
+        eprintln!("skipping: ffmpeg not installed");
+        return None;
+    }
+    // Old enough not to be a recording.
+    std::fs::File::options()
+        .write(true)
+        .open(&source)
+        .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(3600)))
+        .expect("age the source");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let library = store
+        .create_library(&NewLibrary {
+            name: "films".into(),
+            kind: LibraryKind::Movies,
+            paths: vec![root.clone()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "film".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let metadata = std::fs::metadata(&source).expect("metadata");
+    let mtime = metadata
+        .modified()
+        .expect("mtime")
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_secs();
+    let id = store
+        .upsert_file(
+            item,
+            source.to_str().expect("path"),
+            i64::try_from(metadata.len()).expect("size"),
+            i64::try_from(mtime).expect("mtime"),
+            &ProbeResult {
+                duration_ms: Some(i64::from(length) * 1000),
+                video_codec: Some("h264".into()),
+                width: Some(640),
+                height: Some(272),
+                raw_json: Some("{}".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("file");
+    let file = store.get_file(id).await.expect("read").expect("row");
+    let transcode = Arc::new(crate::transcode::TranscodeManager::new(
+        Arc::clone(&store),
+        root.join("runtime"),
+        Default::default(),
+        plurx_core::transcode::Pipeline::Cpu,
+    ));
+    let previews = ScrubPreviews::new(&root.join("runtime"));
+    let host = Arc::new(Host::default());
+    Some(Fixture {
+        _base: base,
+        sweep: Sweep::new(SweepDeps {
+            store,
+            node_id: "node-a".into(),
+            transcode,
+            runtime_cache: root.join("runtime"),
+            previews,
+            host: host.clone(),
+        }),
+        host,
+        file,
+        source,
+    })
+}
+
+const CLOSED_GOPS: &[&str] = &["-c:v", "libx264", "-preset", "ultrafast", "-g", "4"];
+
+/// The brightness of the first `count` tiles, 0 to 255, in tile order.
+async fn tile_levels(fixture: &Fixture, count: u32) -> Vec<u8> {
+    let previews = &fixture.sweep.deps.previews;
+    let generation = generation(&fixture.file);
+    let mut levels = Vec::new();
+    for index in 0..count.div_ceil(TILES_PER_SHEET) {
+        let (jpeg, _pin) = previews
+            .sheet(&fixture.file, &generation, index)
+            .await
+            .expect("read")
+            .expect("sheet");
+        let path = fixture.source.with_extension(format!("{index}.jpg"));
+        std::fs::write(&path, jpeg).expect("copy");
+        let output = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+            .args(["-nostdin", "-loglevel", "error", "-i"])
+            .arg(&path)
+            .args(["-vf", "format=gray", "-f", "rawvideo", "-"])
+            .output()
+            .expect("decode the sheet");
+        // The mean of every pixel of a cell. A scaler would do it in one step,
+        // but some builds blend in lines of the cell below.
+        let (width, height) = (320, 136);
+        let stride = width * COLUMNS as usize;
+        assert_eq!(output.stdout.len(), stride * height * ROWS as usize);
+        for cell in 0..TILES_PER_SHEET as usize {
+            let (row, column) = (cell / COLUMNS as usize, cell % COLUMNS as usize);
+            let sum: usize = (row * height..(row + 1) * height)
+                .flat_map(|line| &output.stdout[line * stride + column * width..][..width])
+                .map(|level| usize::from(*level))
+                .sum();
+            levels.push(u8::try_from(sum / (width * height)).expect("a level"));
+        }
+    }
+    levels.truncate(count as usize);
+    levels
+}
+
+/// Ten seconds and 140 frames between keyframes: more than an HEVC picture
+/// order count can span when nothing in between is decoded.
+#[tokio::test]
+async fn a_tile_between_distant_hevc_keyframes_shows_the_earlier_one() {
+    let codec = [
+        "-c:v",
+        "libx265",
+        "-preset",
+        "ultrafast",
+        "-x265-params",
+        "keyint=140:min-keyint=140:scenecut=0:open-gop=1:log-level=none:pools=1:frame-threads=1",
+    ];
+    let Some(mut fixture) = fixture_at(14, 70, &codec).await else {
+        return;
+    };
+    fixture.sweep.turn(&CancellationToken::new()).await;
+    let held = fixture.sweep.deps.previews.held(&fixture.file).await;
+    assert!(held.is_some_and(|held| held.manifest.complete()));
+    let levels = tile_levels(&fixture, 35).await;
+    for (tile, level) in levels.iter().enumerate() {
+        // Its middle is 2n+1 seconds in, and the keyframe a multiple of ten.
+        let expected = 255.0 * ((2 * tile + 1) / 10 * 10) as f64 / 70.0;
+        assert!(
+            (f64::from(*level) - expected).abs() < 5.0,
+            "tile {tile} is {level}, expected about {expected}: {levels:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_idle_node_makes_a_set_whose_tiles_show_their_own_time() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let shutdown = CancellationToken::new();
+    fixture.sweep.turn(&shutdown).await;
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    assert_eq!(
+        previews.snapshot().sets_built,
+        1,
+        "{:?}",
+        previews.snapshot()
+    );
+    let held = previews.held(&fixture.file).await.expect("a set").manifest;
+    assert!(held.complete(), "{held:?}");
+    assert_eq!((held.tile_width, held.tile_height), (320, 136));
+    assert_eq!((held.interval_ms, held.tile_count), (2_000, 35));
+    let generation = held.generation.clone();
+    let levels = tile_levels(&fixture, 35).await;
+    for (tile, level) in levels.iter().enumerate() {
+        // Tile n is the keyframe at or before its middle, 2n+1 seconds in.
+        let expected = 255.0 * (2 * tile) as f64 / 70.0;
+        assert!(
+            (f64::from(*level) - expected).abs() < 5.0,
+            "tile {tile} is {level}, expected about {expected}: {levels:?}"
+        );
+    }
+    assert!(
+        previews
+            .sheet(&fixture.file, &generation, 2)
+            .await
+            .expect("read")
+            .is_none(),
+        "there is no third sheet"
+    );
+    // A replaced file has no set, and its old sheets are not served for it.
+    let mut replaced = fixture.file.clone();
+    replaced.size += 1;
+    assert!(previews.held(&replaced).await.is_none());
+    assert!(previews
+        .sheet(&replaced, &generation, 0)
+        .await
+        .expect("read")
+        .is_none());
+    // Nothing is left to do, and the source lease is gone.
+    let (_, wakeable) = fixture.sweep.turn(&shutdown).await;
+    assert!(wakeable, "the sweep rests until a file is wanted or added");
+    assert_eq!(previews.snapshot().sets_built, 1);
+}
+
+#[tokio::test]
+async fn a_node_in_use_starts_nothing() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let admissions = fixture.sweep.deps.transcode.admissions();
+    let viewer = admissions.wait_for_slot();
+    fixture.sweep.turn(&CancellationToken::new()).await;
+    assert!(fixture
+        .sweep
+        .deps
+        .previews
+        .held(&fixture.file)
+        .await
+        .is_none());
+    assert!(fixture.sweep.build.is_none());
+    drop(viewer);
+}
+
+#[tokio::test]
+async fn a_run_told_to_stop_keeps_its_place_and_blames_nobody() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    fixture.sweep.turn(&stopped).await;
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    assert!(fixture.sweep.build.is_some(), "kept for the next run");
+    assert_eq!(previews.snapshot().sets_failed, 0);
+    fixture.sweep.turn(&CancellationToken::new()).await;
+    assert_eq!(previews.snapshot().sets_built, 1);
+}
+
+#[tokio::test]
+async fn an_undecodable_file_is_noted_once_and_not_tried_again() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    // The same size and time, so only decoding can tell.
+    let modified = std::fs::metadata(&fixture.source)
+        .and_then(|metadata| metadata.modified())
+        .expect("mtime");
+    let size = usize::try_from(fixture.file.size).expect("size");
+    std::fs::write(&fixture.source, vec![0x5a; size]).expect("damage");
+    std::fs::File::options()
+        .write(true)
+        .open(&fixture.source)
+        .and_then(|file| file.set_modified(modified))
+        .expect("restore the time");
+    let shutdown = CancellationToken::new();
+    fixture.sweep.turn(&shutdown).await;
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    assert_eq!(previews.snapshot().sets_failed, 1);
+    assert!(previews.held(&fixture.file).await.is_none());
+    previews.want(fixture.file.id);
+    fixture.sweep.turn(&shutdown).await;
+    assert_eq!(previews.snapshot().sets_failed, 1, "remembered");
+}
+
+#[tokio::test]
+async fn a_file_a_viewer_opened_is_made_even_after_the_walk_passed_it() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    fixture.sweep.end_walk();
+    fixture.sweep.covered = fixture.file.id;
+    let shutdown = CancellationToken::new();
+    fixture.sweep.turn(&shutdown).await;
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    assert_eq!(previews.snapshot().sets_built, 0);
+    previews.want(fixture.file.id);
+    fixture.sweep.turn(&shutdown).await;
+    assert_eq!(previews.snapshot().sets_built, 1);
+}
+
+/// Turns until the first sheet is written, then holds the build there.
+async fn stopped_after_a_sheet(fixture: &mut Fixture) -> PathBuf {
+    let stop = CancellationToken::new();
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    let sheet_written = async {
+        while previews
+            .snapshot()
+            .building
+            .is_none_or(|(_, ready, _)| ready == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+    };
+    tokio::join!(fixture.sweep.turn(&stop), sheet_written);
+    let build = fixture.sweep.build.as_ref().expect("kept for the next run");
+    assert!(build.stored.manifest.ready_tiles > 0);
+    build.dir.clone()
+}
+
+#[tokio::test]
+async fn a_viewer_who_arrives_during_a_run_gets_the_lane_at_once() {
+    let Some(mut fixture) = fixture(3000, CLOSED_GOPS).await else {
+        return;
+    };
+    let transcode = Arc::clone(&fixture.sweep.deps.transcode);
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    let shutdown = CancellationToken::new();
+    let viewer = async {
+        while previews
+            .snapshot()
+            .building
+            .is_none_or(|(_, ready, _)| ready == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(transcode.admissions().background_is_active());
+        let waiting = transcode.admissions().wait_for_slot();
+        let since = Instant::now();
+        while transcode.admissions().background_is_active() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        (since.elapsed(), waiting)
+    };
+    let ((pause, _), (waited, _waiting)) = tokio::join!(fixture.sweep.turn(&shutdown), viewer);
+    // The local check, the kill, and at worst the grace for a hung child.
+    assert!(waited < Duration::from_secs(3), "{waited:?}");
+    assert_eq!(pause, BUSY);
+    let build = fixture.sweep.build.as_ref().expect("kept for later");
+    assert!(!build.stored.manifest.complete());
+    assert_eq!(build.failed, 0, "a killed frame is not the file's fault");
+}
+
+#[tokio::test]
+async fn the_lane_is_given_back_even_when_a_child_will_not_die() {
+    let Some(fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let transcode = &fixture.sweep.deps.transcode;
+    let admission = transcode.admit_scrub_previews().await.expect("idle");
+    let shutdown = CancellationToken::new();
+    // The store never answers: the viewer is noticed all the same.
+    let yielded = fixture
+        .sweep
+        .wait_to_yield(&admission, std::future::pending::<()>(), &shutdown);
+    let _viewer = transcode.admissions().wait_for_slot();
+    tokio::time::timeout(Duration::from_secs(2), yielded)
+        .await
+        .expect("noticed without the store");
+}
+
+#[tokio::test]
+async fn sheets_removed_between_runs_are_never_counted_again() {
+    let Some(mut fixture) = fixture(600, CLOSED_GOPS).await else {
+        return;
+    };
+    let dir = stopped_after_a_sheet(&mut fixture).await;
+    remove(&dir).await.expect("evict");
+    let shutdown = CancellationToken::new();
+    fixture.sweep.turn(&shutdown).await;
+    assert!(fixture.sweep.build.is_none(), "put aside");
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    assert!(previews.held(&fixture.file).await.is_none());
+    // Made again from the start when it comes up next.
+    previews.want(fixture.file.id);
+    fixture.sweep.turn(&shutdown).await;
+    let held = previews.held(&fixture.file).await.expect("set").manifest;
+    assert!(held.complete());
+    let sheets = held.tile_count.div_ceil(TILES_PER_SHEET);
+    for index in 0..sheets {
+        let sheet = previews.sheet(&fixture.file, &held.generation, index).await;
+        assert!(sheet.expect("read").is_some(), "sheet {index} of {sheets}");
+    }
+}
+
+#[tokio::test]
+async fn a_build_is_left_to_the_peer_that_goes_first_when_both_started() {
+    let Some(mut fixture) = fixture(600, CLOSED_GOPS).await else {
+        return;
+    };
+    let dir = stopped_after_a_sheet(&mut fixture).await;
+    let generation = generation(&fixture.file);
+    let theirs = |node: &str| {
+        let manifest = manifest(&generation, 25, 60);
+        vec![(
+            node.to_owned(),
+            HeldSet {
+                idle_ms: 0,
+                manifest,
+            },
+        )]
+    };
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    *fixture.host.0.lock().expect("peers") = theirs("node-b");
+    fixture.sweep.turn(&stopped).await;
+    assert!(fixture.sweep.build.is_some(), "node-a goes before node-b");
+    *fixture.host.0.lock().expect("peers") = theirs("node-0");
+    fixture.sweep.turn(&stopped).await;
+    assert!(fixture.sweep.build.is_none());
+    assert!(!dir.exists(), "one copy in the cluster");
+}
+
+#[tokio::test]
+async fn a_child_that_cannot_start_is_not_a_fault_of_the_file() {
+    let mut missing = tokio::process::Command::new("/nonexistent/ffmpeg");
+    let stop = CancellationToken::new();
+    let child = run_child(&mut missing, "test", 64, &stop).await;
+    assert!(matches!(child, Child::Unstarted));
+}
+
+#[tokio::test]
+async fn bytes_later_known_to_be_dolby_vision_get_a_new_set() {
+    let Some(fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let mut promoted = fixture.file.clone();
+    promoted.hdr = Some("dolby_vision".into());
+    assert_ne!(generation(&fixture.file), generation(&promoted));
+    let mut layered = promoted.clone();
+    layered.dolby_vision.bl_compat_id = Some(1);
+    assert_ne!(generation(&promoted), generation(&layered));
+}
