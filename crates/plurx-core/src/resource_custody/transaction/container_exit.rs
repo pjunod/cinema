@@ -7,13 +7,16 @@ use super::*;
 use crate::resource_custody::codec_v2 as v2;
 use crate::resource_custody::container_exit::Closure;
 
-/// Write all of `closure` in one transaction, or nothing.
+/// Write all of `closure` in one transaction, or nothing. `remove` removes the
+/// output. It runs once every row is written and accepted, and before the
+/// commit, so that a refused row costs no file. False if it left the output.
 pub(in crate::resource_custody) fn close(
     storage: &mut storage::Storage,
     owner: Uuid,
     closure: &Closure,
     proven: impl FnOnce(&Connection, &storage::Witness) -> Result<bool, CustodyError>,
-) -> Result<(), CustodyError> {
+    remove: impl FnOnce() -> bool,
+) -> Result<bool, CustodyError> {
     scratch::bootstrap::discard_staged_fold();
     storage.verify()?;
     let tx = storage
@@ -76,8 +79,12 @@ pub(in crate::resource_custody) fn close(
     )?;
     #[cfg(all(test, target_os = "linux"))]
     crate::resource_custody::container_exit::tests::process::reached("written");
+    if !remove() {
+        return Ok(false);
+    }
     tx.commit()?;
-    storage.verify()
+    storage.verify()?;
+    Ok(true)
 }
 
 #[cfg(target_os = "linux")]
@@ -86,8 +93,9 @@ pub(in crate::resource_custody) fn close_proven(
     current: &OwnerIdentity,
     exit: &crate::resource_custody::recovery::PositivePreviousRootExit,
     closure: &Closure,
-) -> Result<(), CustodyError> {
-    close(storage, current.owner_id, closure, |tx, witness| {
+    remove: impl FnOnce() -> bool,
+) -> Result<bool, CustodyError> {
+    let proven = |tx: &Connection, witness: &storage::Witness| {
         let recovered = snapshot(tx, witness)?;
         let current = load_owner(tx, current.owner_id, witness)?;
         Ok(exit.matches(
@@ -97,7 +105,8 @@ pub(in crate::resource_custody) fn close_proven(
             closure.graph,
             exit.root_member_id(),
         ) && exit.daemon_end().registered_in_order(tx))
-    })
+    };
+    close(storage, current.owner_id, closure, proven, remove)
 }
 
 fn record(

@@ -242,17 +242,21 @@ charged. A missing file or output directory counts as removed. A missing
 directory does not if the rendition root is itself the top of a mount without a
 block device, because its inode then does not say which filesystem it is.
 
-The start checks everything, removes the files and only then writes to the
-journal, in one transaction: the retirement events that a live daemon writes and
-the settlement. Before that the rows are those of the ended daemon, so a second
+The start writes to the journal in one transaction: the retirement events that a
+live daemon writes and the settlement. It checks and removes the files once the
+journal has accepted every row, and commits after that. Until then the rows are those of the ended daemon, so a second
 crash at any moment leaves work that the next start repeats. It records no
 holder. The format admits no further holder once the first one has written a
 cleanup event, so a holder that crashed there would keep the output for good.
 An older release replays all of these rows.
-These stay held: an output with a write, sync or removal in flight at the crash,
-an encode with an open reader, an output that was being handed over for reuse, a
-job whose process was not recorded yet, anything after a reboot, finished output
-after a container restart, a native root, and a job whose daemon was not PID 1.
+Work in flight at the crash is written down as ended: a write as never entered, a
+sync or read as failed, a removal as complete, a reader as closed. An unrecorded
+file is accepted only under the two names of the one write in flight and up to
+its planned length. These stay held: a job with a write that had already failed
+or a removal whose result was unknown before the crash, an output that was being
+handed over for reuse, a job whose process was not recorded yet, anything after a
+reboot, finished output after a container restart, a native root, and a job whose
+daemon was not PID 1.
 
 **Amendment, 2026-12-20 — an extinct joined rolling copy stops serializing
 admission.** The rule above stands: a root wait and closed pipes alone are not

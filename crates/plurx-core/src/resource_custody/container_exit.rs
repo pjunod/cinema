@@ -7,10 +7,10 @@
 //! container has another mount namespace, so [`Expected`] identifies the output
 //! by what a remount keeps.
 //!
-//! The journal stays untouched until the output is gone. One transaction then
-//! writes the whole retirement and the settlement, so a second crash at any
-//! moment leaves the original rows and at most some of the files, and the next
-//! start does the same work again. No holder is recorded: the journal format
+//! One transaction writes the whole retirement and the settlement, and commits
+//! only once the output is gone. A second crash at any moment leaves the
+//! original rows and at most some of the files, and the next start does the
+//! same work again. No holder is recorded: the journal format
 //! admits no second holder after the first one's cleanup has begun.
 //!
 //! The rows are the ones a live daemon writes when it cancels a job, plus the
@@ -101,6 +101,62 @@ impl Retirement<'_> {
             .observe_directory(io_id, operation)
     }
 
+    /// What became of the operation that the daemon never saw finish. Its
+    /// output is gone and its descriptors are closed, so a removal is complete
+    /// and everything else holds nothing.
+    ///
+    /// A write is recorded as never entered, although its file may have been on
+    /// disk until this start removed it. The fold accepts no other outcome that
+    /// leaves no object, and a failed playlist replacement would hold the job
+    /// for good.
+    fn resolve_pending(self) -> Option<Self> {
+        let (io_id, operation) = match self.fold.pending_io() {
+            None => return Some(self),
+            Some(PendingIo::Directory(io_id, operation)) => {
+                return self.observe_directory(io_id, operation);
+            }
+            Some(PendingIo::Output(io_id, operation)) => (io_id, operation),
+        };
+        let failed = NativeOutcomeV1::Failed {
+            error_class: "daemon ended".into(),
+        };
+        let (outcome, observation) = match operation {
+            AssetIoV1::RemoveOwned { file_id, .. } => (
+                NativeOutcomeV1::Completed,
+                AssetObservationV1::Removed { file_id },
+            ),
+            AssetIoV1::RemoveAllOwned { file_count } => (
+                NativeOutcomeV1::Completed,
+                AssetObservationV1::RemovedAll {
+                    file_count,
+                    synced: true,
+                },
+            ),
+            AssetIoV1::CloseReader { lease_id } => (
+                NativeOutcomeV1::Completed,
+                AssetObservationV1::ReaderClosed { lease_id },
+            ),
+            AssetIoV1::ReadRange { lease_id, .. } => (
+                failed,
+                AssetObservationV1::ReaderRead {
+                    lease_id,
+                    bytes_read: 0,
+                },
+            ),
+            AssetIoV1::SyncFiles { .. } => (failed, AssetObservationV1::Synced),
+            AssetIoV1::PublishNew { .. }
+            | AssetIoV1::PublishMetadata { .. }
+            | AssetIoV1::ReplacePlaylist { .. }
+            | AssetIoV1::OpenReader { .. } => (
+                NativeOutcomeV1::NeverEntered,
+                AssetObservationV1::NoAcquisition,
+            ),
+            // Only a plan of an older format has this.
+            AssetIoV1::CreateDirectory { .. } => return None,
+        };
+        self.observe_output(io_id, outcome, observation)
+    }
+
     /// Only the steps of a retirement. An acquisition cannot be completed for
     /// a daemon that has ended.
     fn observe_directory(self, io_id: Id, operation: BootstrapIoV1) -> Option<Self> {
@@ -125,6 +181,45 @@ impl Retirement<'_> {
             },
         };
         self.write(fresh()?, event)
+    }
+
+    fn close_readers(mut self) -> Option<Self> {
+        let leases: Vec<_> = self.fold.readers().iter().map(|r| r.lease_id).collect();
+        for lease_id in leases {
+            self = self.output(
+                AssetIoV1::CloseReader { lease_id },
+                AssetObservationV1::ReaderClosed { lease_id },
+            )?;
+        }
+        Some(self)
+    }
+
+    fn remove_files(self) -> Option<Self> {
+        let file_count = u32::try_from(self.fold.files().len()).ok()?;
+        if file_count != 0 {
+            return self.output(
+                AssetIoV1::RemoveAllOwned { file_count },
+                AssetObservationV1::RemovedAll {
+                    file_count,
+                    synced: true,
+                },
+            );
+        }
+        if self.fold.state().asset.directory_synced {
+            return Some(self);
+        }
+        self.output(
+            AssetIoV1::SyncFiles { file_ids: vec![] },
+            AssetObservationV1::Synced,
+        )
+    }
+
+    fn parent(&self) -> Option<OwnedDirectoryRefV1> {
+        Some(OwnedDirectoryRefV1 {
+            owning_obligation: self.fold.obligation_id(),
+            member_id: self.fold.member_id(),
+            directory_id: self.fold.state().bootstrap.parent?.observed.directory_id,
+        })
     }
 
     /// The daemon's own descriptors ended with it.
@@ -153,49 +248,41 @@ fn retire(plan: &ScratchPlanV3, fold: BootstrapFold) -> Option<Vec<(Id, AssetCha
         fold,
         changes: Vec::new(),
     };
-    let state = job.fold.state();
-    if state.asset.lifecycle != ScratchLifecycleV1::Open
-        || state.bootstrap.phase != BootstrapPhase::SinkReady
-        || state.asset.totals.pending_jobs != 0
-        || state.asset.totals.readers != 0
-    {
-        return None;
+    // `Freezing`, `Frozen` and `RetirementUncertain` have no way back from
+    // here. A directory step that acquires is refused by `observe_directory`.
+    if matches!(
+        job.fold.state().asset.lifecycle,
+        ScratchLifecycleV1::Open | ScratchLifecycleV1::Retiring
+    ) {
+        job = job.resolve_pending()?.close_readers()?;
     }
-    job = job.write(
-        fresh()?,
-        AssetEventV3::OutputV2 {
-            event: AssetEventV1::BeginProducerCancellation {
-                exact_head_before_cancellation: state.asset.head?,
-            },
-        },
-    )?;
-    if !job.fold.files().is_empty() {
-        let file_count = u32::try_from(job.fold.files().len()).ok()?;
-        job = job.output(
-            AssetIoV1::RemoveAllOwned { file_count },
-            AssetObservationV1::RemovedAll {
-                file_count,
-                synced: true,
+    if job.fold.state().asset.lifecycle == ScratchLifecycleV1::Open {
+        let exact_head_before_cancellation = job.fold.state().asset.head?;
+        job = job.write(
+            fresh()?,
+            AssetEventV3::OutputV2 {
+                event: AssetEventV1::BeginProducerCancellation {
+                    exact_head_before_cancellation,
+                },
             },
         )?;
-    } else {
-        job = job.output(
-            AssetIoV1::SyncFiles { file_ids: vec![] },
-            AssetObservationV1::Synced,
-        )?;
     }
-    let parent = OwnedDirectoryRefV1 {
-        owning_obligation: job.fold.obligation_id(),
-        member_id: job.fold.member_id(),
-        directory_id: state.bootstrap.parent?.observed.directory_id,
-    };
-    job = job
-        .directory(BootstrapIoV1::RemoveRenditionChild {
-            parent,
-            child_directory_id: state.asset.directory?.directory_id,
+    if job.fold.state().bootstrap.phase == BootstrapPhase::SinkReady {
+        job = job.remove_files()?;
+        let operation = BootstrapIoV1::RemoveRenditionChild {
+            parent: job.parent()?,
+            child_directory_id: job.fold.state().asset.directory?.directory_id,
             child_component: plan.bootstrap().child_component.clone(),
-        })?
-        .close_descriptors()?;
+        };
+        job = job.directory(operation)?;
+    }
+    if job.fold.state().bootstrap.phase == BootstrapPhase::RetainedChildRemoved {
+        if !job.fold.state().bootstrap.retained_parent_synced {
+            let parent = job.parent()?;
+            job = job.directory(BootstrapIoV1::SyncRetainedParent { parent })?;
+        }
+        job = job.close_descriptors()?;
+    }
     (job.fold.state().asset.lifecycle == ScratchLifecycleV1::RetiredClosed).then_some(job.changes)
 }
 
@@ -316,11 +403,14 @@ struct Root {
 }
 
 /// The recorded identity of the output, compared by what a remount keeps.
-struct Expected {
+pub(super) struct Expected {
     root: (u64, u64),
-    child_inode: u64,
+    /// `None` once the journal says that the directory is removed.
+    child_inode: Option<u64>,
     /// Inode and length of every published file.
     files: BTreeMap<String, (u64, u64)>,
+    /// The names that the write in flight can have on disk, and its length.
+    unfinished: Option<([String; 2], u64)>,
 }
 
 /// Linux `major()`. The kernel gives major 0 to a filesystem without a block
@@ -330,14 +420,42 @@ fn anonymous(device: u64) -> bool {
 }
 
 impl Expected {
-    #[cfg(target_os = "linux")]
-    fn new(plan: &ScratchPlanV3, fold: &BootstrapFold) -> Option<Self> {
+    pub(super) fn new(plan: &ScratchPlanV3, fold: &BootstrapFold) -> Option<Self> {
         let known = |value: &v2::NativeValue<u64>| match value {
             v2::NativeValue::Known { value } => Some(*value),
             v2::NativeValue::Unknown { .. } => None,
         };
         let state = fold.state();
         let root = &state.bootstrap.parent.as_ref()?.observed.native_object;
+        let removed = match state.bootstrap.phase {
+            BootstrapPhase::SinkReady | BootstrapPhase::RemovingRetainedChild => false,
+            BootstrapPhase::RetainedChildRemoved | BootstrapPhase::Closing => true,
+            _ => return None,
+        };
+        let unfinished = match fold.pending_io() {
+            Some(PendingIo::Output(
+                io_id,
+                AssetIoV1::PublishNew {
+                    output,
+                    logical_end,
+                    ..
+                }
+                | AssetIoV1::PublishMetadata {
+                    output,
+                    logical_end,
+                    ..
+                },
+            )) => Some((io_id, output, logical_end)),
+            Some(PendingIo::Output(io_id, AssetIoV1::ReplacePlaylist { logical_end, .. })) => {
+                Some((io_id, OutputKey::Playlist, logical_end))
+            }
+            _ => None,
+        }
+        .map(|(io_id, output, length)| {
+            let name = output.file_name();
+            let temporary = crate::fs_secure::publication::temporary_file_name(&name, io_id.uuid());
+            ([name, temporary], length)
+        });
         let mut files = BTreeMap::new();
         for file in fold.files() {
             let output = file.published?;
@@ -351,8 +469,13 @@ impl Expected {
         }
         Some(Self {
             root: (known(&root.device)?, known(&root.inode)?),
-            child_inode: known(&state.asset.directory.as_ref()?.native_object.inode)?,
+            child_inode: if removed {
+                None
+            } else {
+                Some(known(&state.asset.directory.as_ref()?.native_object.inode)?)
+            },
             files,
+            unfinished,
         })
     }
 
@@ -368,20 +491,24 @@ impl Expected {
 
     /// Whether a missing output directory proves that this output is gone.
     fn missing_is_removed(&self, root: &Root) -> bool {
-        self.is_root(&root.object) && (!anonymous(root.object.device) || !root.mount_point)
+        self.is_root(&root.object)
+            && (self.child_inode.is_none() || !anonymous(root.object.device) || !root.mount_point)
     }
 
     fn is_child(&self, root: &Object, child: &Object) -> bool {
         self.is_root(root)
             && child.directory
-            && child.inode == self.child_inode
+            && Some(child.inode) == self.child_inode
             && (child.device, child.mount) == (root.device, root.mount)
     }
 
     fn is_file(&self, child: &Object, name: &str, file: &Object) -> bool {
         file.regular
             && (file.device, file.mount) == (child.device, child.mount)
-            && self.files.get(name) == Some(&(file.inode, file.length))
+            && (self.files.get(name) == Some(&(file.inode, file.length))
+                || self.unfinished.as_ref().is_some_and(|(names, length)| {
+                    names.iter().any(|unfinished| unfinished == name) && file.length <= *length
+                }))
     }
 }
 

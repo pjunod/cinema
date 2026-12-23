@@ -36,8 +36,18 @@ fn directory(device: u64, inode: u64) -> Object {
 fn expected(device: u64) -> Expected {
     Expected {
         root: (device, 2),
-        child_inode: 40,
+        child_inode: Some(40),
         files: BTreeMap::from([("init.mp4".into(), (41, 900))]),
+        unfinished: None,
+    }
+}
+
+impl Expected {
+    /// The names on disk of a write in flight, and whether the journal still
+    /// has the output directory.
+    pub(in crate::resource_custody) fn parts(&self) -> (Option<&[String; 2]>, bool) {
+        let names = self.unfinished.as_ref().map(|(names, _)| names);
+        (names, self.child_inode.is_some())
     }
 }
 
@@ -73,6 +83,60 @@ fn a_missing_output_is_removed_only_below_the_recorded_root() {
     assert!(!gone(DISK, DISK, 3, false));
     // Another overlay or tmpfs may be mounted here, with the same root inode.
     assert!(!gone(OVERLAY, OVERLAY, 2, true));
+}
+
+#[test]
+fn a_recorded_removal_needs_no_look_at_the_mount() {
+    let removed = Expected {
+        child_inode: None,
+        ..expected(OVERLAY)
+    };
+    let root = directory(OVERLAY, 2);
+    assert!(removed.missing_is_removed(&Root {
+        object: root,
+        mount_point: true,
+    }));
+    // The name exists again, so it is not this output.
+    assert!(!removed.is_child(&root, &directory(OVERLAY, 40)));
+}
+
+#[test]
+fn a_write_in_flight_adds_its_two_names_only() {
+    let expected = Expected {
+        unfinished: Some((["index.m3u8".into(), ".index.m3u8.io.tmp".into()], 300)),
+        ..expected(DISK)
+    };
+    let child = directory(DISK, 40);
+    let file = Object {
+        directory: false,
+        regular: true,
+        inode: 77,
+        length: 300,
+        ..child
+    };
+    for name in ["index.m3u8", ".index.m3u8.io.tmp"] {
+        assert!(expected.is_file(&child, name, &file));
+        assert!(expected.is_file(&child, name, &Object { length: 0, ..file }));
+        for wrong in [
+            Object {
+                length: 301,
+                ..file
+            },
+            Object { mount: 8, ..file },
+            Object {
+                device: 0x802,
+                ..file
+            },
+            Object {
+                regular: false,
+                ..file
+            },
+        ] {
+            assert!(!expected.is_file(&child, name, &wrong), "{name} {wrong:?}");
+        }
+    }
+    assert!(!expected.is_file(&child, ".index.m3u8.other.tmp", &file));
+    assert!(!expected.is_file(&child, "init.mp4", &file), "recorded");
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use super::*;
 use crate::resource_custody::codec_v2::scratch::bootstrap::*;
 use crate::resource_custody::codec_v2::scratch::*;
-use crate::resource_custody::container_exit::{closure, Closure, EndedRoot};
+use crate::resource_custody::container_exit::{closure, Closure, EndedRoot, Expected};
 use crate::resource_custody::planning_exit::tests::init_owner;
 
 const PID: u32 = 23;
@@ -285,6 +285,57 @@ impl Job {
         observed
     }
 
+    fn lease(&self, io_id: v2::Id, file: &FileObservedV1) -> ReaderLeaseV1 {
+        ReaderLeaseV1 {
+            lease_id: io_id,
+            asset_id: self.plan.asset_id,
+            file_id: file.file_id,
+            copy_id: id(),
+            owner_id: id(),
+            memory_cap: 100,
+            read_range: ByteRangeV1 {
+                start: 0,
+                end_exclusive: 900,
+            },
+            cursor: 0,
+            acquisition_io_id: io_id,
+        }
+    }
+
+    fn open_reader(&mut self, file: &FileObservedV1) -> v2::Id {
+        let mut lease = self.lease(id(), file);
+        let io_id = self.arm(|io_id| {
+            (lease.lease_id, lease.acquisition_io_id) = (io_id, io_id);
+            AssetIoV1::OpenReader {
+                lease: lease.clone(),
+            }
+        });
+        self.observe(
+            io_id,
+            AssetObservationV1::ReaderOpened {
+                lease,
+                native_object: file.native_object.clone(),
+            },
+        );
+        io_id
+    }
+
+    fn arm_replacement(&mut self, playlist: &FileObservedV1) -> v2::Id {
+        self.arm(|io| AssetIoV1::ReplacePlaylist {
+            prior_file_id: playlist.file_id,
+            expected_native_object: playlist.native_object.clone(),
+            slot_id: FileSlotId(io),
+            logical_end: 900,
+            payload_capacity: 900,
+            copy_id: id(),
+        })
+    }
+
+    /// What the start has to find on disk, or `None` for a job it holds.
+    fn expected(&self) -> Option<Expected> {
+        Expected::new(&self.plan, self.fold.as_ref().unwrap())
+    }
+
     /// The daemon ends here. Its container starts again.
     fn restarted(&mut self) -> OwnerIdentity {
         let owner = init_owner("7:4026532811", 89_920_990);
@@ -323,9 +374,15 @@ impl Job {
     }
 
     fn close(&mut self, owner: Uuid, closure: &Closure) -> Result<(), CustodyError> {
-        super::super::container_exit::close(&mut self.fixture.storage, owner, closure, |_, _| {
-            Ok(true)
-        })
+        let removed = super::super::container_exit::close(
+            &mut self.fixture.storage,
+            owner,
+            closure,
+            |_, _| Ok(true),
+            || true,
+        )?;
+        assert!(removed);
+        Ok(())
     }
 
     fn rows(&self) -> i64 {
@@ -381,15 +438,31 @@ fn a_failed_commit_leaves_the_rows_of_the_ended_daemon() {
     let mut foreign = refused.settlement.clone();
     foreign.graph_id = id();
     let settlement = std::mem::replace(&mut refused.settlement, foreign);
-    // Refused at its last row, after every event of the retirement.
-    assert!(job.close(owner.owner_id, &refused).is_err());
+    // Refused at its last row, after every event of the retirement. The files
+    // are not touched before the journal has accepted all rows.
+    let close = |job: &mut Job, closure: &Closure, remove: fn() -> bool| {
+        super::super::container_exit::close(
+            &mut job.fixture.storage,
+            owner.owner_id,
+            closure,
+            |_, _| Ok(true),
+            remove,
+        )
+    };
+    assert!(close(&mut job, &refused, || panic!("a file was removed")).is_err());
     assert_eq!(
         (job.rows(), sequence(&job.fixture)),
         (rows, sequence_before)
     );
     assert_eq!(job.snapshot().obligations.len(), 1);
-    // The next start does all of it.
     refused.settlement = settlement;
+    // Output that is not the recorded one stays, and so do the rows.
+    assert!(!close(&mut job, &refused, || false).unwrap());
+    assert_eq!(
+        (job.rows(), sequence(&job.fixture)),
+        (rows, sequence_before)
+    );
+    // The next start does all of it.
     job.close(owner.owner_id, &refused).unwrap();
     assert!(job.snapshot().obligations.is_empty());
 }
@@ -401,11 +474,13 @@ fn only_the_current_daemon_with_a_proof_writes_the_rows() {
     let owner = job.restarted();
     let closure = job.closure().unwrap();
     assert!(job.close(ended, &closure).is_err());
+    assert!(job.close(Uuid::new_v4(), &closure).is_err());
     let unproven = super::super::container_exit::close(
         &mut job.fixture.storage,
         owner.owner_id,
         &closure,
         |_, _| Ok(false),
+        || panic!("a file was removed"),
     );
     assert!(unproven.is_err());
     assert_eq!(job.snapshot().obligations.len(), 1);
@@ -436,4 +511,172 @@ fn an_output_that_was_being_handed_over_stays_held() {
         }
         job.assert_held("handed over");
     }
+}
+
+/// Every operation that a daemon can have in flight while a job runs.
+#[test]
+fn a_job_with_an_operation_in_flight_is_retired_and_settled() {
+    type InFlight = fn(&mut Job, &FileObservedV1);
+    let cases: [(&str, InFlight); 9] = [
+        ("write", |job, _| {
+            job.arm_publish(OutputKey::Segment { index: 0 });
+        }),
+        ("sync", |job, init| {
+            let file_ids = vec![init.file_id];
+            job.arm(|_| AssetIoV1::SyncFiles { file_ids });
+        }),
+        ("removal", |job, init| {
+            let (file_id, object) = (init.file_id, init.native_object.clone());
+            job.arm(|_| AssetIoV1::RemoveOwned {
+                file_id,
+                expected_native_object: Some(object),
+            });
+        }),
+        ("open", |job, init| {
+            let mut lease = job.lease(id(), init);
+            job.arm(|io_id| {
+                (lease.lease_id, lease.acquisition_io_id) = (io_id, io_id);
+                AssetIoV1::OpenReader { lease }
+            });
+        }),
+        ("readers", |job, init| {
+            job.open_reader(init);
+            job.open_reader(init);
+        }),
+        ("read", |job, init| {
+            job.open_reader(init);
+            let lease_id = job.open_reader(init);
+            job.arm(|_| AssetIoV1::ReadRange {
+                lease_id,
+                range: ByteRangeV1 {
+                    start: 0,
+                    end_exclusive: 100,
+                },
+            });
+        }),
+        ("close", |job, init| {
+            let lease_id = job.open_reader(init);
+            job.arm(|_| AssetIoV1::CloseReader { lease_id });
+        }),
+        ("reader and write", |job, init| {
+            job.open_reader(init);
+            job.arm_publish(OutputKey::Segment { index: 0 });
+        }),
+        ("reader and sync", |job, init| {
+            job.open_reader(init);
+            let file_ids = vec![init.file_id];
+            job.arm(|_| AssetIoV1::SyncFiles { file_ids });
+        }),
+    ];
+    for copy in [false, true] {
+        for (name, in_flight) in cases {
+            let mut job = Job::started(copy);
+            let init = job.publish(OutputKey::Init);
+            in_flight(&mut job, &init);
+            assert!(job.expected().is_some(), "{name}");
+            job.assert_settles(name);
+        }
+    }
+}
+
+#[test]
+fn a_playlist_replacement_in_flight_is_retired_and_settled() {
+    let mut job = Job::started(true);
+    let playlist = job.publish(OutputKey::Playlist);
+    let io_id = job.arm_replacement(&playlist);
+    // The file at the playlist's name is the old one or the new one.
+    assert_eq!(
+        job.expected().unwrap().parts().0.cloned(),
+        Some([
+            "index.m3u8".to_owned(),
+            format!(".index.m3u8.{}.tmp", io_id.uuid())
+        ])
+    );
+    job.assert_settles("replacement");
+}
+
+#[test]
+fn a_write_in_flight_is_expected_under_its_two_names() {
+    let names = |job: &Job| job.expected().unwrap().parts().0.cloned();
+    let mut job = Job::started(false);
+    job.publish(OutputKey::Init);
+    assert_eq!(names(&job), None);
+    let io_id = job.arm_publish(OutputKey::Segment { index: 0 });
+    assert_eq!(
+        names(&job),
+        Some([
+            "seg00000.m4s".to_owned(),
+            format!(".seg00000.m4s.{}.tmp", io_id.uuid())
+        ])
+    );
+}
+
+/// The events of a retirement are the ones that a live daemon writes. It can
+/// end after any of them, and then so can the next daemon's work begin.
+#[test]
+fn a_retirement_that_was_interrupted_anywhere_is_finished() {
+    for copy in [false, true] {
+        for files in [false, true] {
+            let start = || {
+                let mut job = Job::started(copy);
+                if files {
+                    job.publish(OutputKey::Init);
+                    job.publish(OutputKey::Segment { index: 0 });
+                }
+                job
+            };
+            let steps = start().closure().unwrap().changes.len();
+            assert_eq!(steps, 7);
+            for done in 1..=steps {
+                let mut job = start();
+                for (operation, change) in job.closure().unwrap().changes.drain(..done) {
+                    job.event(operation, change.event);
+                }
+                let name = format!("{done} of {steps} events, files: {files}");
+                // The directory's removal is recorded by the fifth event.
+                assert_eq!(
+                    job.expected().map(|expected| expected.parts().1),
+                    (done < steps).then_some(done < 5),
+                    "{name}"
+                );
+                job.assert_settles(&name);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_write_that_had_already_failed_stays_held() {
+    let mut job = Job::started(false);
+    let io_id = job.arm_publish(OutputKey::Init);
+    let observed = FileObservedV1 {
+        file_id: id(),
+        slot_id: FileSlotId(io_id),
+        creation_io_id: io_id,
+        native_object: job.native(v2::FileType::Regular),
+        temporary: true,
+        published: None,
+        logical_len: 10,
+        reported_allocated_bytes: known(4096),
+        charged_bytes: 8192,
+        held_copy_ids: vec![],
+    };
+    job.event(
+        observed.file_id,
+        AssetEventV3::OutputV2 {
+            event: AssetEventV1::ObserveIo {
+                io_id,
+                native_join_operation_id: id(),
+                outcome: NativeOutcomeV1::Failed {
+                    error_class: "io".into(),
+                },
+                observation: AssetObservationV1::File {
+                    observed,
+                    content_binding: None,
+                },
+            },
+        },
+    );
+    // Its file has the temporary name, which the record does not keep.
+    assert!(job.expected().is_none());
 }

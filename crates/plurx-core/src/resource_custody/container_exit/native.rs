@@ -44,13 +44,9 @@ fn unlinked(directory: &OwnedFd, name: &CStr, flags: libc::c_int) -> bool {
     unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), flags) == 0 }
 }
 
-/// Remove the output, or return false and leave everything that is not
+/// Remove the output, or return `None` and leave everything that is not
 /// recorded in place. Every object is checked before the first is removed.
-fn remove(plan: &RootBootstrapPlanV1, expected: &Expected) -> bool {
-    remove_from(plan, expected).is_some()
-}
-
-fn remove_from(plan: &RootBootstrapPlanV1, expected: &Expected) -> Option<()> {
+fn remove(plan: &RootBootstrapPlanV1, expected: &Expected) -> Option<()> {
     let mut directory = std::fs::File::open("/").map(OwnedFd::from).ok()?;
     for name in &plan.components {
         directory = open_directory_at(directory.as_raw_fd(), &component(name)?).ok()?;
@@ -75,7 +71,8 @@ fn remove_from(plan: &RootBootstrapPlanV1, expected: &Expected) -> Option<()> {
     if !expected.is_child(&root.object, &child_object) {
         return None;
     }
-    let names = entries(&child, expected.files.len())?
+    // One write can be in flight. A replaced playlist has two files.
+    let names = entries(&child, expected.files.len() + 2)?
         .into_iter()
         .map(|name| {
             let entry = CString::new(name.as_str()).ok()?;
@@ -127,14 +124,31 @@ pub(in crate::resource_custody) fn close_previous(
         else {
             continue;
         };
-        if !remove(plan.bootstrap(), &expected) {
-            continue;
+        let mut touched = false;
+        let remove = || {
+            touched = true;
+            let removed =
+                expected.is_none_or(|expected| remove(plan.bootstrap(), &expected).is_some());
+            #[cfg(test)]
+            tests::process::reached("removed");
+            removed
+        };
+        match transaction::container_exit::close_proven(
+            storage,
+            &options.owner,
+            &exit,
+            &closure,
+            remove,
+        ) {
+            Ok(_) => {}
+            // The output may be gone. This start ends, and the next one finds
+            // the original rows and at most some of the files.
+            Err(error) if touched => return Err(error),
+            // A job that cannot be closed is held. It must not stop the daemon.
+            Err(error) => {
+                tracing::warn!(%obligation, %error, "output of an ended container stays held");
+            }
         }
-        #[cfg(test)]
-        tests::process::reached("removed");
-        // The output is gone. A failed commit ends this start, and the next one
-        // finds the original rows and a missing directory.
-        transaction::container_exit::close_proven(storage, &options.owner, &exit, &closure)?;
         snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
     }
     Ok(snapshot)
@@ -143,7 +157,8 @@ pub(in crate::resource_custody) fn close_previous(
 type Prepared = (
     recovery::PositivePreviousRootExit,
     ScratchPlanV3,
-    Expected,
+    // `None` when the journal records that no output is left.
+    Option<Expected>,
     Closure,
 );
 
@@ -205,8 +220,9 @@ fn prepare(
         pid: exit.pid(),
         creation_marker: exit.creation_marker(),
     };
-    let Some(expected) = Expected::new(plan, &fold) else {
+    let expected = Expected::new(plan, &fold);
+    if expected.is_none() && !transaction::scratch_retired_closed(&fold.state()) {
         return Ok(None);
-    };
+    }
     Ok(closure(record, &root, plan, fold).map(|closure| (exit, plan.clone(), expected, closure)))
 }

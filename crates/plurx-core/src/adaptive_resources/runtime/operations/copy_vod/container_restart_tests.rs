@@ -59,8 +59,8 @@ fn container_restart_process_entry() {
         .expect("daemon runtime")
         .block_on(async {
             match name.as_str() {
-                "encode" => encode(&root).await,
-                "copy" => copy(&root).await,
+                writer if writer.starts_with("encode") => encode(&root, moment(writer)).await,
+                writer if writer.starts_with("copy") => copy(&root, moment(writer)).await,
                 "settle" => settle(&root).await,
                 "replay" => replay(&root),
                 held => hold(&root, held.strip_prefix("hold:").expect("a known step")).await,
@@ -68,8 +68,13 @@ fn container_restart_process_entry() {
         });
 }
 
-async fn encode(root: &Path) {
-    let (_runtime, mut owner, preparation, member) =
+/// What the daemon is doing at its kill: `encode+write` is in a write.
+fn moment(writer: &str) -> &str {
+    writer.split_once('+').map_or("quiet", |(_, moment)| moment)
+}
+
+async fn encode(root: &Path, moment: &str) {
+    let (runtime, mut owner, preparation, member) =
         original_software_fixture_with_producer(root, complete_output_plan());
     let mut events = owner.take_events().expect("producer events");
     owner.start(deadline()).await.expect("software encode");
@@ -83,12 +88,22 @@ async fn encode(root: &Path) {
             None => panic!("the encode ended without output"),
         }
     }
-    quiet_with_output(&preparation, member).await;
-    wait_for_the_kill(root).await;
+    let init = quiet_with_output(&preparation, member).await;
+    if let Some(gate) = retirement_gate(moment, member) {
+        signal_other_processes(libc::SIGCONT);
+        let mut close = Box::pin(owner.prepare_cancel(deadline()));
+        tokio::select! {
+            result = &mut close => panic!("{moment} was not held: {}", result.is_ok()),
+            _ = gate.reached() => {}
+        }
+        wait_for_the_kill(root).await;
+    }
+    // Nothing of the encoder itself has this name.
+    let output = v2::scratch::OutputKey::IdentityMetadata;
+    wait_in(moment, root, &runtime, &preparation, member, init, output).await;
 }
 
-/// Killed inside a client's read, which leaves an open reader.
-async fn copy(root: &Path) {
+async fn copy(root: &Path, moment: &str) {
     let (runtime, request) = super::physical_tests::positive_publication_request(root).await;
     let mut owner = runtime
         .prepare_copy_vod(request, deadline())
@@ -101,26 +116,158 @@ async fn copy(root: &Path) {
         *bundle.roles[0].bootstrap.keys().next().expect("one output")
     };
     let init = quiet_with_output(&preparation, member).await;
-    let reader = runtime
-        .prepare_finite_reader(
-            &preparation,
-            0,
-            member,
-            v2::scratch::OutputKey::Init,
-            0,
-            init,
-            init,
-            deadline(),
-        )
-        .await
-        .expect("client reader");
-    let gate = Gate::install_next(Kind::ReaderRead, reader.fixture_lease_id());
-    let mut read = Box::pin(reader.next_chunk(deadline()));
-    tokio::select! {
-        result = &mut read => panic!("the read was not held: {}", result.is_ok()),
-        _ = gate.reached() => {}
+    if let Some(gate) = retirement_gate(moment, member) {
+        signal_other_processes(libc::SIGCONT);
+        let mut close = Box::pin(owner.prepare_retirement(true, deadline()));
+        tokio::select! {
+            result = &mut close => panic!("{moment} was not held: {}", result.is_ok()),
+            _ = gate.reached() => {}
+        }
+        wait_for_the_kill(root).await;
     }
-    wait_for_the_kill(root).await;
+    let output = v2::scratch::OutputKey::Playlist;
+    if matches!(moment, "write" | "unfinished-write") {
+        // The second one replaces it, which puts two files under one name.
+        let mut playlist = b"#EXTM3U\n".to_vec();
+        let id = runtime
+            .queue_scratch_publication_wait(
+                &preparation,
+                0,
+                member,
+                output,
+                &mut playlist,
+                deadline(),
+            )
+            .await
+            .expect("first playlist");
+        runtime
+            .publish_scratch_output(&preparation, 0, member, id, deadline())
+            .await
+            .expect("first playlist on disk");
+    }
+    wait_in(moment, root, &runtime, &preparation, member, init, output).await;
+}
+
+/// A step of the daemon's own cleanup of the job.
+fn retirement_gate(moment: &str, member: Uuid) -> Option<Gate> {
+    let kind = match moment {
+        "remove-files" => Kind::CleanupRemoveFile,
+        "remove-directory" => Kind::CleanupRemoveChild,
+        "close-handles" => Kind::CleanupCloseHandles,
+        _ => return None,
+    };
+    Some(Gate::install_next(kind, member))
+}
+
+/// Start the named operation and wait for the kill before the journal has its
+/// result. Its native work is done, because that is where the gate is.
+async fn wait_in(
+    moment: &str,
+    root: &Path,
+    runtime: &Arc<NodeResourceRuntime>,
+    preparation: &OwnedPreparation,
+    member: Uuid,
+    init: u64,
+    output: v2::scratch::OutputKey,
+) {
+    match moment {
+        "quiet" => wait_for_the_kill(root).await,
+        "write" | "unfinished-write" => {
+            let child = output_directory(root);
+            let name = output.file_name();
+            let old = root.join("old-output");
+            let replaces = child.join(&name).exists();
+            if replaces {
+                std::fs::hard_link(child.join(&name), &old).expect("the replaced file");
+            }
+            let mut payload = b"written at the kill".to_vec();
+            let id = runtime
+                .queue_scratch_publication_wait(
+                    preparation,
+                    0,
+                    member,
+                    output,
+                    &mut payload,
+                    deadline(),
+                )
+                .await
+                .expect("a write");
+            let gate = Gate::install(Kind::Publication, id);
+            let mut write =
+                Box::pin(runtime.publish_scratch_output(preparation, 0, member, id, deadline()));
+            tokio::select! {
+                result = &mut write => panic!("the write was not held: {result:?}"),
+                _ = gate.reached() => {}
+            }
+            if moment == "unfinished-write" {
+                // Back to where the disk was just before the rename.
+                let unfinished = format!(".{name}.{id}.tmp");
+                std::fs::rename(child.join(&name), child.join(unfinished)).expect("its file");
+                if replaces {
+                    std::fs::rename(&old, child.join(&name)).expect("the replaced file");
+                }
+            }
+            wait_for_the_kill(root).await;
+        }
+        "sync" => {
+            let id = runtime
+                .queue_scratch_sync_wait(
+                    preparation,
+                    0,
+                    member,
+                    &[v2::scratch::OutputKey::Init],
+                    deadline(),
+                )
+                .await
+                .expect("a sync");
+            let gate = Gate::install(Kind::Sync, id);
+            let mut sync =
+                Box::pin(runtime.sync_scratch_outputs(preparation, 0, member, id, deadline()));
+            tokio::select! {
+                result = &mut sync => panic!("the sync was not held: {result:?}"),
+                _ = gate.reached() => {}
+            }
+            wait_for_the_kill(root).await;
+        }
+        "reader" | "read" => {
+            // One byte at a time, so that the reader stays open after a read.
+            let reader = runtime
+                .prepare_finite_reader(
+                    preparation,
+                    0,
+                    member,
+                    v2::scratch::OutputKey::Init,
+                    0,
+                    init,
+                    1,
+                    deadline(),
+                )
+                .await
+                .expect("client reader");
+            let first = reader.next_chunk(deadline()).await.expect("first byte");
+            assert!(first.is_some());
+            drop(first);
+            if moment == "reader" {
+                wait_for_the_kill(root).await;
+            }
+            let gate = Gate::install_next(Kind::ReaderRead, reader.fixture_lease_id());
+            let mut read = Box::pin(reader.next_chunk(deadline()));
+            tokio::select! {
+                result = &mut read => panic!("the read was not held: {}", result.is_ok()),
+                _ = gate.reached() => {}
+            }
+            wait_for_the_kill(root).await;
+        }
+        other => panic!("unknown moment {other}"),
+    }
+}
+
+fn output_directory(root: &Path) -> PathBuf {
+    std::fs::read_dir(root.join("renditions"))
+        .expect("rendition root")
+        .map(|entry| entry.expect("rendition").path())
+        .find(|path| !path.ends_with("bystander"))
+        .expect("the output directory")
 }
 
 /// Wait for the first file and stop the encoder, so that it is alive at the
@@ -148,7 +295,7 @@ async fn quiet_with_output(preparation: &OwnedPreparation, member: Uuid) -> u64 
         let Some(init) = init else {
             continue;
         };
-        stop_other_processes();
+        signal_other_processes(libc::SIGSTOP);
         if asset.totals.pending_jobs != 0 || asset.revision != quiet.0 {
             quiet = (asset.revision, 0);
             continue;
@@ -161,7 +308,7 @@ async fn quiet_with_output(preparation: &OwnedPreparation, member: Uuid) -> u64 
 }
 
 /// Everything in this container but the daemon and its init is the encoder.
-fn stop_other_processes() {
+fn signal_other_processes(signal: libc::c_int) {
     for process in std::fs::read_dir("/proc").expect("this container's processes") {
         let name = process.expect("process entry").file_name();
         let Some(pid) = name
@@ -172,7 +319,7 @@ fn stop_other_processes() {
         };
         if pid != 1 && pid.unsigned_abs() != std::process::id() {
             // SAFETY: a process of this container, which the test started.
-            unsafe { libc::kill(pid, libc::SIGSTOP) };
+            unsafe { libc::kill(pid, signal) };
         }
     }
 }
@@ -306,11 +453,7 @@ fn copy_directory(from: &Path, to: &Path) {
 /// `kind` says why this start may not touch the output.
 async fn hold(root: &Path, kind: &str) {
     let renditions = root.join("renditions");
-    let child = std::fs::read_dir(&renditions)
-        .expect("rendition root")
-        .map(|entry| entry.expect("rendition").path())
-        .find(|path| !path.ends_with("bystander"))
-        .expect("the output directory");
+    let child = output_directory(root);
     match kind {
         "owner-not-init" => {}
         "restarted-daemon-not-init" => assert_ne!(std::process::id(), 1),
@@ -415,7 +558,7 @@ fn restart(root: &Path, name: &str) {
 
 #[test]
 fn output_of_a_killed_container_is_removed_and_its_charge_returned() {
-    for writer in ["encode", "copy"] {
+    for writer in ["encode", "copy+read"] {
         let (root, _first) = killed_container(writer);
         let renditions = root.path().join("renditions");
         let bystander = listing(&renditions.join("bystander"));
@@ -434,13 +577,61 @@ fn output_of_a_killed_container_is_removed_and_its_charge_returned() {
     }
 }
 
-/// `unlinked` is after the first file, `removed` before the journal's
-/// transaction and `written` before its commit.
+/// The daemon was in the named operation, whose result the journal lacks.
+#[test]
+fn output_that_was_in_use_at_the_kill_is_removed_too() {
+    for writer in [
+        "encode+write",
+        "encode+unfinished-write",
+        "encode+sync",
+        "encode+reader",
+        "encode+read",
+        "copy+quiet",
+        "copy+write",
+        "copy+unfinished-write",
+        "copy+sync",
+        "copy+reader",
+    ] {
+        let (root, _first) = killed_container(writer);
+        restart(root.path(), "settle");
+        only_the_bystander_is_left(root.path(), writer);
+        restart(root.path(), "replay");
+    }
+}
+
+/// The daemon was already removing the output when it was killed.
+#[test]
+fn a_removal_that_was_in_flight_at_the_kill_is_finished() {
+    for writer in ["encode", "copy"] {
+        for moment in ["remove-files", "remove-directory", "close-handles"] {
+            let (root, _first) = killed_container(&format!("{writer}+{moment}"));
+            restart(root.path(), "settle");
+            only_the_bystander_is_left(root.path(), moment);
+            restart(root.path(), "replay");
+        }
+    }
+}
+
+fn only_the_bystander_is_left(root: &Path, case: &str) {
+    let left = listing(&root.join("renditions"));
+    assert_eq!(left.len(), 2, "{case}: {left:?}");
+    assert!(left
+        .iter()
+        .all(|(path, ..)| path.strip_prefix(root.join("renditions/bystander")).is_ok()));
+}
+
+/// `written` is before the first file, when the transaction has all its rows,
+/// `unlinked` after that file and `removed` before the commit.
 #[test]
 fn a_second_kill_during_the_removal_is_finished_by_the_next_start() {
-    for writer in ["encode", "copy"] {
+    for writer in [
+        "encode",
+        "encode+unfinished-write",
+        "copy+read",
+        "copy+unfinished-write",
+    ] {
         let (root, _first) = killed_container(writer);
-        for moment in ["unlinked", "removed", "written"] {
+        for moment in ["written", "unlinked", "removed"] {
             restart_and_kill(root.path(), moment);
         }
         restart(root.path(), "settle");
@@ -452,7 +643,7 @@ fn a_second_kill_during_the_removal_is_finished_by_the_next_start() {
 /// the removal does not charge them again.
 #[test]
 fn a_copy_that_stays_held_keeps_its_reduced_charge_after_a_second_kill() {
-    let (root, _first) = killed_container("copy");
+    let (root, _first) = killed_container("copy+read");
     restart_and_kill(root.path(), "unlinked");
     restart(root.path(), "hold:foreign-file-in-a-copy");
 }
@@ -466,6 +657,7 @@ fn an_unproven_end_or_another_identity_keeps_the_output_and_its_charge() {
         ("encode", "hold:replaced-root"),
         ("encode", "hold:replaced-file"),
         ("encode", "hold:foreign-file"),
+        ("encode+write", "hold:foreign-file"),
         ("encode", "hold:other-disk"),
         ("encode", "hold:mounted-directory"),
     ] {
