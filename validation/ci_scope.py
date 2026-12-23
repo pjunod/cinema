@@ -239,6 +239,8 @@ HELPER_TREES = (
 )
 
 RUST_GATE_ONLY_TOOLING = (
+    # The gate's macOS type-check step.
+    "scripts/check-macos-cross",
     # `make standalone-graph-check`, a prerequisite of fast-rust-gate.
     "scripts/check-standalone-graph",
     # Wraps cargo in unit-core and cluster-wal-check (`override CARGO := ...`).

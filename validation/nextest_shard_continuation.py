@@ -242,6 +242,11 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # turns on for each crate a targeted compile.yml check names, and `local` passes
 # LANE_FEATURES. Workspace member dependencies must not be optional. No select, plan,
 # shard, verdict, merge-base or archive command, filter, image or bound changes.
+# rust-units.yml re-reviewed for the merge-base listing's features: the merge-base check
+# reads `plurxd/cluster` from the checked-out merge-base's plurxd manifest once and gives
+# `cargo nextest list` the same feature arguments as `cargo nextest run`, which already had
+# them; a merge-base with no `cluster` feature gets none. No select, plan, shard, verdict,
+# report or archive step, command, filter, image or bound changes.
 # rust_units.py re-reviewed for targeted dev checks naming direct member dependencies:
 # devcheck_features also gives each named crate's direct member dependencies the lane's
 # features (plurx-core/hiqlite-store for crates with no cluster feature). It feeds only
@@ -266,6 +271,13 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # main-fast-lane.yml re-reviewed for the Rust gate's memory: rust_compile's container and its
 # bounds check go from 20 to 16 GiB. It is the Clippy gate; the unit stage's bounds, commands,
 # filters and images are unchanged.
+# rust-units.yml re-reviewed for a third CPU per shard: the shard job's container options (3 CPUs,
+# cpuset 0-2; memory unchanged), the matching cgroup bounds check, its nextest thread count (2 to 3)
+# and comments change. One process per test, the image and every filter and partition are unchanged.
+# main-fast-lane.yml re-reviewed for the macOS type-check: rust_compile gains one step,
+# `scripts/check-macos-cross`, after the Clippy gate, and its image is re-pinned to the build
+# that adds that target's rust-std. No unit select, build, shard, verdict or
+# report command, filter, image or bound changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  # main-fast-lane.yml and rust-units.yml re-reviewed for the light class: their container
  # jobs that ran on `general` (preflight, paperwork, scope, structure, web_compile, the
@@ -280,11 +292,11 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # options: a guest cannot download its pinned tsc. No step changed.
  # Then worker_control_proof and rust_compile take 16 GiB containers, and
  # worker_control_proof ends by printing the job's memory use.
- '.github/workflows/main-fast-lane.yml': '8f82b8316993c9aedc155eb466fa10c093d85dac01708d7225d87f9fc4f2c4b0',
+ '.github/workflows/main-fast-lane.yml': '08225b38b01f77b8f7daba790a94acef83a1d0c1308be1dd03c852c698fc69b9',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '3ab4c2b2652fe91d36ba49950d9db343c17e72b67b3b54b3aa9dcf6441e2a525',
+ '.github/workflows/rust-units.yml': '491b2f80e85f68a5c6e6cab9f38035619aaf2ef2c86e3bb6a0136d6c2eb83ffc',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',

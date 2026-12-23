@@ -40,8 +40,11 @@ prints ``CARGO_BUILD_JOBS=<n>`` on stdout and how it was derived on stderr. With
 
 ``scripts/ci-cargo-jobs --report SECONDS`` prints one line after a build: how
 long it took, with how many jobs, the container's peak memory (the kernel's
-``memory.peak``, page cache included), its OOM kills, and how long all its tasks
-stood still waiting for memory (``memory.pressure``). Without SECONDS, as in a later
+``memory.peak``, page cache included), its OOM kills, how long all its tasks
+stood still waiting for memory (``memory.pressure``), how often the kernel had to
+reclaim at the limit (``memory.events`` ``max``) and how long any task waited.
+Page cache fills a container to its limit, so the last two, not the peak, say
+whether a smaller container would do. Without SECONDS, as in a later
 step that also runs after a failed build, it leaves out the time. Every build so re-measures the
 rule that sized it. It is the last command of a finished build, so it prints
 ``unknown`` for what it cannot read and always exits 0.
@@ -174,11 +177,19 @@ def report(root: Path | None, seconds: int | None) -> str:
     peak, limit = gib("memory.peak"), gib("memory.max")
     kills = field("memory.events", r"^oom_kill (\d+)$")
     stalled = field("memory.pressure", r"^full .*\btotal=(\d+)$")
+    # The peak includes page cache, which fills any container to its limit, so
+    # a peak at the limit says nothing by itself. These two say whether the
+    # limit cost anything: how often the kernel had to reclaim at it, and how
+    # long any task (not all of them) waited for memory.
+    reclaims = field("memory.events", r"^max (\d+)$")
+    waited = field("memory.pressure", r"^some .*\btotal=(\d+)$")
     took = "build ran" if seconds is None else f"build took {seconds} s"
     return (f"ci-cargo-jobs: {took} with CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', 'unset')}; "
             f"container memory peak {peak} of {limit}, "
             f"OOM kills {'unknown' if kills is None else kills}, "
-            f"stalled on memory {'unknown' if stalled is None else f'{stalled / 1e6:.0f} s'}")
+            f"stalled on memory {'unknown' if stalled is None else f'{stalled / 1e6:.0f} s'}, "
+            f"reclaimed at the limit {'unknown' if reclaims is None else reclaims} times, "
+            f"some task waited {'unknown' if waited is None else f'{waited / 1e6:.0f} s'}")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -589,6 +589,7 @@ struct MarqueeTVShelf: View {
                                 }
                                 .buttonStyle(MarqueeTVCardButtonStyle())
                                 .focusEffectDisabled()
+                                .titleQuickActions(item)
                                 .focused(focus, equals: MarqueeCardFocus(shelf: shelf, item: item.id))
                                 .environment(\.marqueeProbeName, item.id == items.first?.id ? "copy:" + shelf : nil)
                                 .id(item.id)

@@ -551,13 +551,18 @@ COVERAGE_WORKFLOW_BASES = {
     'fa94008112857a9b7269658d449cfbb8eb075b916d6f185bfcd6e55af32f0f63': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # The same workflow with rust_compile's image re-pinned to the build that adds
+    # the macOS standard library. No other line of ci.yml changes.
+    'df3a63961e642410c481713585db8ed22911210e1b2a4b6279079752eac44848': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     # First, only scheduling changes: container jobs move to the CI Fleet label classes
     # (ci-fleet-plurx-light-v1, ci-fleet-plurx-heavy-v1). The check job's
     # partitions all select the heavy class; web_layout, vod_web and preflight stay. That move
     # keeps every compile and test step, image and bound.
     # Then `check` and `cluster_daemon` take a 16 GiB container and end by
     # printing the job's memory use. Every compile and test step is unchanged.
-    '323d1e5e1bf38e7f916245d0515bea62a6c27e733666ce3aab03086e4758fa48': (
+    '1851d7d8146a1489e434accd2ec8ef5863325af94e2985f132f4ef93d83bda4b': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }

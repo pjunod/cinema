@@ -501,7 +501,7 @@ jobs:
     # unbounded, swapping build. docs/ci/RUST-GATE-IMAGE.md.
     runs-on: [ci-fleet-plurx-heavy-v1]
     container:
-      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:9bb5c1d51f8b0269a1b58c7d8d2bfa8cab9610707453ff21cd6a2d54324ecac3
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:6c84c1b2165eeefc84dd3b69414db6f04a0f3c59ab578943c26dc64364471bbb
       options: --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
@@ -572,6 +572,10 @@ jobs:
         # (`cfg(not(feature = ..))`); the workspace pass turns those features on
         # for every crate and never sees that code.
         run: make fast-rust-gate
+      # Clippy above never sees non-Linux code. This is the only thing on a
+      # pull request that compiles plurxd for macOS (docs/ci/MACOS-CROSS-CHECK.md).
+      - name: Type-check the macOS release binaries
+        run: scripts/check-macos-cross
       # A pass is a function of the gate's inputs, so a later run on the same
       # inputs reuses it (docs/ci/RUST-GATE-IMAGE.md, "Reusing a pass").
       # Losing a receipt costs one repeated gate, never this verdict.

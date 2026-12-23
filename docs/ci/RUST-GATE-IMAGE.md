@@ -36,6 +36,8 @@ registry.
    and then Clippy over the same targets; Clippy's driver is rustc plus lints,
    so the check pass compiled the workspace a second time for nothing. The
    effort and full CI lanes keep `make effort-rust-check` for their compile stage.
+6. **Type-checks the macOS binaries** with `scripts/check-macos-cross`
+   ([MACOS-CROSS-CHECK.md](MACOS-CROSS-CHECK.md)), main fast lane only.
 
 ## Reusing a pass
 
@@ -50,7 +52,8 @@ unit stage's keys and receipt checks
   crate, every file Rust names outside its crate, `Cargo.toml`, `Cargo.lock`,
   `clippy.toml`, `rust-toolchain.toml`, `.cargo/config.toml`, the Cargo cache
   action, and `main-fast-lane.yml` with the image digest) plus `GATE_INPUTS`:
-  `Makefile`, `scripts/check-standalone-graph`, `docker/Dockerfile.rust-gate`,
+  `Makefile`, `scripts/check-standalone-graph`, `scripts/check-macos-cross`,
+  `docker/Dockerfile.rust-gate`,
   `tests/workspaces/**`, `tests/support/**`, `vendor/**` and the module itself.
 - **Lookup.** `fast Rust gate: reuse` runs on a `general` runner before a compile
   VM is asked for. On a proved pass it checks formatting, names the earlier run in
