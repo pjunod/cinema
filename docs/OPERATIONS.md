@@ -6099,21 +6099,8 @@ row in place as history, so without that rule the repaired file would still be
 offered tomorrow and every later press would re-force a library that is already
 indexed. "Nothing left to reopen" is the healthy answer, not an error.
 
-**Failures that cannot run again are left out.** Needs attention, *Failed, by
-cause*, **Retry all** and this action skip a failed analysis request when its
-target node currently reports a different index engine than the one it names
-and no reporting node runs that one, its target node was removed from the
-cluster, its source revision is no longer in the catalog, or it ended as
-`pipeline_superseded`, `source_superseded`, `source_changed` or
-`source_deleted`. A retry copies the request, so it would only fail the same
-way. The rows stay in the analysis history as expected, and
-`plurx_analysis_queue_failed_by_code` still counts them, so that metric can
-exceed Needs attention. An idle node running the named engine may take the
-request, so any such node keeps the failure here. A target that is offline or
-restarting keeps its failures here, whatever other nodes run, and so does a
-request that names no target. While the worker inventory is unknown (no
-successful read in the last 90 seconds) no engine is treated as retired, so the
-count can rise until the next read.
+**Failures that cannot run again are left out**
+([which ones](features/JOB-SERVICE.md#failures-that-cannot-run-again)).
 
 The generic bulk action excludes **forced generations** on purpose:
 a forced request is somebody's deliberate one-off, not a queue fault to repair.
