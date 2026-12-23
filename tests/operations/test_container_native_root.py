@@ -428,10 +428,11 @@ class CheckTests(KitCase):
         self.logs = "INFO plurxd: listening\n"
         self.info = {"CgroupDriver": "systemd", "CgroupVersion": "2", "SecurityOptions": ["name=seccomp,profile=builtin"]}
         self.container = {
-            "State": {"Running": True, "Status": "running", "Pid": 77, "StartedAt": "2026-01-01T00:00:00.123456789Z"},
+            "State": {"Running": True, "Status": "running", "Pid": 70, "StartedAt": "2026-01-01T00:00:00.123456789Z"},
             "Config": {"Env": [f"PLURX_NATIVE_CGROUP_ROOT={setup.NATIVE_ROOT}"]},
             "HostConfig": {
                 "CgroupnsMode": "host",
+                "Init": True,
                 "SecurityOpt": ["no-new-privileges:true", "seccomp=" + json.dumps(json.loads(check.PROFILE.read_text()))],
             },
             "Mounts": [{"Source": setup.MOUNT, "Destination": setup.MOUNT, "RW": True}],
@@ -439,6 +440,8 @@ class CheckTests(KitCase):
         self.host.put("/proc/77/status", "Uid:\t1000\t1000\t1000\t1000\nCapBnd:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\n")
         self.host.put("/proc/77/cgroup", "0::/plurx.slice/plurx-cinema.slice/docker-abc.scope\n")
         self.holder = 88
+        self.host.put("/proc/70/task/70/children", "77 \n")
+        self.host.put("/proc/77/comm", "plurxd\n")
         self.start_time(77, 5000)
         self.start_time(88, 4000)
         self.host.machine = lambda: "x86_64"
@@ -494,6 +497,7 @@ class CheckTests(KitCase):
             "daemon uid": lambda: self.host.put("/proc/77/status", self.host.read("/proc/77/status").replace("1000", "1001")),
             "daemon cgroup": lambda: self.host.put("/proc/77/cgroup", "0::/plurx.slice/docker-abc.scope\n"),
             "cgroup namespace": lambda: self.container["HostConfig"].update(CgroupnsMode="private"),
+            "init": lambda: (self.container["HostConfig"].pop("Init"), self.container["State"].update(Pid=77)),
             "cgroup mount": lambda: self.container["Mounts"][0].update(RW=False),
             "root variable": lambda: self.container["Config"].update(Env=[]),
             "seccomp profile": lambda: self.container["HostConfig"].update(SecurityOpt=["no-new-privileges:true"]),
@@ -516,12 +520,9 @@ class CheckTests(KitCase):
 
     def test_with_dockers_init_the_daemon_is_its_child(self):
         """Docker names the init; every row must look at plurxd itself."""
-        self.container["HostConfig"]["Init"] = True
-        self.container["State"]["Pid"] = 70
         self.host.put("/proc/70/task/70/children", "71 72 77 \n")  # 71 has ended
         self.host.put("/proc/70/status", "Uid:\t0\t0\t0\t0\nCapBnd:\tff\nNoNewPrivs:\t0\nSeccomp:\t0\n")
         self.host.put("/proc/72/comm", "ffmpeg\n")
-        self.host.put("/proc/77/comm", "plurxd\n")
         self.assertEqual(self.failures(), set())
         self.start_time(77, 3000)
         self.assertEqual(self.failures(), {"same root"})
@@ -582,7 +583,7 @@ class ContractTests(unittest.TestCase):
         # Same mount, rooted at `/`, holding both the root and the daemon.
         self.assertIn('mount_root != Some("/")', self.linux)
         self.assertIn("path.starts_with(mount_point)", self.linux)
-        for line in ("cgroup_parent: plurx-cinema.slice", "cgroup: host", "source: /sys/fs/cgroup", "target: /sys/fs/cgroup",
+        for line in ("cgroup_parent: plurx-cinema.slice", "cgroup: host", "init: true", "source: /sys/fs/cgroup", "target: /sys/fs/cgroup",
                      "- seccomp:./container-native-root/seccomp.json", "- no-new-privileges:true", "- ALL"):
             self.assertRegex(self.compose, rf"(?m)^ +(- )?{re.escape(line)}$")
         self.assertNotRegex(self.compose, r"(?m)^ +read_only: true")

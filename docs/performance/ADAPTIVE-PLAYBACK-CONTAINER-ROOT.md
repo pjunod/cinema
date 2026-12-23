@@ -231,6 +231,21 @@ whether or not needrestart is present. The rule is tested as Perl, not yet with
 a real needrestart. Any other tool that restarts services needs the same
 exclusion. Upgrading systemd or Docker does not restart the service.
 
+### Docker's init
+
+The kit sets `init: true`, so PID 1 in the container is Docker's small init and
+plurxd is its child. A process whose parent ended is then collected. Without
+it, it would stay a zombie and hold its leaf, and the memory the daemon charges
+for it, until the container ends. FFmpeg itself is not known to leave one.
+
+**The cost:** after a crash, the daemon releases what the crashed one had
+charged only if both ran as PID 1
+([why](ADAPTIVE-RESOURCE-CUSTODY.md#restart-closure-of-fixed-planning-graphs--pid-namespace-extinction)).
+With an init it cannot prove that the old processes ended. Work that was
+interrupted stays charged through every container restart until the host
+reboots, some of it for good, and enough of it makes the daemon refuse new
+builds. This is read in the code, not observed.
+
 ### Leaf limits
 
 By default each producer gets the whole ceiling, so producers run one at a
@@ -320,7 +335,8 @@ Docker 29.10): **10 of 11 phases proven, so the verdict was `not proven`.**
 Each kills a process that outlived its parent. In a container it is handed to
 PID 1, and the test binary, like plurxd, does not collect such a process. It
 stays a zombie, and its leaf stays populated. With `docker run --init` both
-tests passed.
+tests passed. The kit now sets `init: true` for that reason; **it has not been
+run with it yet.**
 
 It cannot prove your hardware: your kernel's security modules, GPU access
 under the dropped capabilities, `make docker-up` with your override, or a
