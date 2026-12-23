@@ -23,29 +23,59 @@ class FirstFrameRecordTest {
         assertEquals(InfoPhase.Starting, phase(record))
         assertNull(record.timeToFirstFrameMs)
 
-        record.rendered(1_200) // the opening's first frame, measured
+        record.attempt("start", 10_000)
+        record.rendered(11_200) // the opening's first frame
         assertEquals(InfoPhase.Playing, phase(record))
 
-        record.rendered(null) // an in-place seek's first frame: no measurement
+        record.attempt("seek", 20_000)
+        record.rendered(20_300) // an in-place seek's first frame
         assertTrue(record.presented)
         assertEquals(InfoPhase.Playing, phase(record))
         assertEquals("Started in keeps the opening's time", 1_200L, record.timeToFirstFrameMs)
     }
 
     @Test
-    fun aFirstFrameWithNoMeasurementStillEndsStarting() {
-        // A first frame the telemetry declines to measure (an attempt already
-        // completed, a surface re-attach) is still a presented frame.
+    fun aRepairBeforeTheFirstFrameIsStillTheSameStart() {
+        // Build 2472: "Starting · 26 s" then "Started in 1.2 s", the repair's time.
         val record = FirstFrameRecord()
-        record.rendered(null)
+        record.attempt("start", 10_000)
+        assertEquals(26_000L, record.startingElapsedMs(36_000))
+        record.attempt("untunneled", 40_000)
+        assertEquals("the wait is still counted from the opening", 31_000L, record.startingElapsedMs(41_000))
+        record.rendered(41_200)
+        assertEquals(31_200L, record.timeToFirstFrameMs)
+        assertNull("once started there is no starting time", record.startingElapsedMs(50_000))
+        record.attempt("route", 50_000)
+        record.rendered(51_000)
+        assertEquals("a later reopen never replaces it", 31_200L, record.timeToFirstFrameMs)
+    }
+
+    @Test
+    fun aSeekBeforeTheFirstFrameLeavesNoStartTime() {
+        val record = FirstFrameRecord()
+        record.attempt("start", 10_000)
+        record.attempt("seek", 12_000)
+        assertEquals(InfoPhase.Starting, phase(record))
+        record.rendered(13_000)
+        assertEquals(InfoPhase.Playing, phase(record))
+        assertNull(record.timeToFirstFrameMs)
+    }
+
+    @Test
+    fun aFirstFrameWithNoRecordedOpeningStillEndsStarting() {
+        val record = FirstFrameRecord()
+        record.rendered(1_000)
         assertTrue(record.presented)
         assertEquals(InfoPhase.Playing, phase(record))
         assertNull(record.timeToFirstFrameMs)
     }
 
     @Test
-    fun nothingPresentedIsStarting() {
-        assertFalse(FirstFrameRecord().presented)
+    fun nothingPresentedIsStartingWithNoStartTime() {
+        val record = FirstFrameRecord()
+        assertFalse(record.presented)
+        assertNull(record.timeToFirstFrameMs)
+        assertNull(record.startingElapsedMs(5_000))
     }
 
     @Test

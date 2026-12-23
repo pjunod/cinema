@@ -935,7 +935,6 @@ private fun PlayerContent(
     var stripPinned by remember { mutableStateOf(false) }
     // A fresh navigator each time Info opens; see [infoOpening].
     var infoNavigator by remember { mutableStateOf(PlaybackInfoNavigator()) }
-    val playbackOpenedAtMs = remember(controller) { android.os.SystemClock.elapsedRealtime() }
     var lastFocusedControl by rememberSaveable { mutableStateOf(PlayerControlId.PlayPause) }
     var panelOpener by rememberSaveable { mutableStateOf(PlayerControlId.PlayPause) }
     var focusAfterComposition by remember { mutableStateOf<PlayerControlId?>(null) }
@@ -1717,8 +1716,7 @@ private fun PlayerContent(
         }
     }
     val playbackInfo = if (infoOpen || stripPinned) {
-        val startingMs = (android.os.SystemClock.elapsedRealtime() - playbackOpenedAtMs)
-            .takeIf { !controller.presentedFirstFrame }
+        val startingMs = controller.startingElapsedMs
         playerPlaybackInfo(
             plan = plan,
             controller = controller,
