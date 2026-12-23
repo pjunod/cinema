@@ -11,7 +11,7 @@
         "table": "proposal \u00a74.2 lockfile runtime dependency pin",
         "scope": "item",
         "item": "[[package]] hiqlite 0.14.0",
-        "item_sha256": "7fc14182ddf2aa40e007dd4505a8b577a7d64d4026f239d9b507c4825b9b6b43"
+        "item_sha256": "2f487ee6d114d2e4cad0cd8cf222554d19f3f00c1e4370b5128b676a1596911a"
       },
       {
         "anchor": "hiqlite = { version = \"=0.14.0\"",
