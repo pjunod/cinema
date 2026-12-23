@@ -514,6 +514,20 @@ class CheckTests(KitCase):
         self.assertIn(f"ExecStart=/usr/bin/python3 -I {setup.PROGRAM} serve\n", setup.service_unit())
         self.assertIn('os.execv("/usr/bin/sleep"', (KIT / "setup").read_text())
 
+    def test_with_dockers_init_the_daemon_is_its_child(self):
+        """Docker names the init; every row must look at plurxd itself."""
+        self.container["HostConfig"]["Init"] = True
+        self.container["State"]["Pid"] = 70
+        self.host.put("/proc/70/task/70/children", "71 72 77 \n")  # 71 has ended
+        self.host.put("/proc/70/status", "Uid:\t0\t0\t0\t0\nCapBnd:\tff\nNoNewPrivs:\t0\nSeccomp:\t0\n")
+        self.host.put("/proc/72/comm", "ffmpeg\n")
+        self.host.put("/proc/77/comm", "plurxd\n")
+        self.assertEqual(self.failures(), set())
+        self.start_time(77, 3000)
+        self.assertEqual(self.failures(), {"same root"})
+        self.host.put("/proc/77/comm", "sh\n")
+        self.assertEqual(self.failures(), {"container"})
+
     def assert_each_alone(self, cases):
         for name, spoil in cases.items():
             with self.subTest(name):
@@ -733,6 +747,9 @@ class ProofTests(unittest.TestCase):
         weaker["Mounts"][1]["RW"] = False
         flags = proof.boundary(weaker, profile)
         self.assertNotIn("--cap-drop", flags)
+        self.assertNotIn("--init", flags)
+        weaker["HostConfig"]["Init"] = True
+        self.assertIn("--init", proof.boundary(weaker, profile))
         self.assertLessEqual({"SYS_ADMIN", "seccomp=unconfined", "--privileged", "/sys/fs/cgroup:/sys/fs/cgroup:ro"}, set(flags))
 
     def process(self, proc: Path, pid: int, command: str, cgroup: str, parent: int) -> None:
@@ -899,6 +916,23 @@ class ProofTests(unittest.TestCase):
         native = (CORE / "process/contained_launch/finite_profile.rs").read_text()
         self.assertIn(f"const MAX_OBJECTS: usize = {proof.MAX_LIBRARIES + 2};", native)
         self.assertIn("libraries.len() > MAX_OBJECTS - 2", native)
+
+    def test_the_proof_watches_and_kills_the_daemon_not_dockers_init(self):
+        shown = {"Id": "a", "RestartCount": 0, "State": {"Pid": 70, "Running": True}, "HostConfig": {"Init": True}}
+        run = proof.Proof({})
+        run.inspected = lambda: shown
+        with mock.patch.object(proof.check, "daemon_pid", lambda _, inspected: 77 if inspected is shown else 0):
+            self.assertEqual(run.container()["Pid"], 77)
+
+    def test_a_container_without_its_daemon_is_not_ready(self):
+        run, now = proof.Proof({}), [0.0]
+        run.container = lambda: {"Running": True, "Pid": 0}
+        answer = mock.MagicMock()
+        answer.__enter__.return_value.status = 200
+        with mock.patch.object(proof.urllib.request, "urlopen", lambda *_, **__: answer), \
+                mock.patch.object(proof.time, "monotonic", lambda: now[0]), \
+                mock.patch.object(proof.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)):
+            self.assertRaises(proof.Failed, run.ready, not_pid=5)
 
     def test_one_failed_phase_is_never_a_proven_run(self):
         results = {name: {"proven": True} for name in proof.BEFORE + proof.AFTER}

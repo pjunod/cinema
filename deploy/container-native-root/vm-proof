@@ -210,6 +210,8 @@ def boundary(shown: dict, profile: Path) -> list[str]:
         flags += ["--security-opt", option]
     if host["Privileged"]:
         flags.append("--privileged")
+    if host.get("Init"):
+        flags.append("--init")
     for mount in shown["Mounts"]:
         if mount["Destination"] == "/sys/fs/cgroup":
             flags += ["-v", f"{mount['Source']}:{mount['Destination']}:{'rw' if mount['RW'] else 'ro'}"]
@@ -346,7 +348,8 @@ class Proof:
 
     def container(self) -> dict:
         shown = self.inspected()
-        return {"id": shown["Id"], "restarts": shown["RestartCount"], **shown["State"]}
+        return {"id": shown["Id"], "restarts": shown["RestartCount"], **shown["State"],
+                "Pid": check.daemon_pid(check.Host(), shown)}
 
     def ready(self, not_pid: int = 0) -> dict:
         deadline = time.monotonic() + 180
@@ -354,7 +357,7 @@ class Proof:
             try:
                 with urllib.request.urlopen(f"{BASE}/readyz", timeout=2) as answer:
                     now = self.container()
-                    if answer.status == 200 and now["Running"] and now["Pid"] != not_pid:
+                    if answer.status == 200 and now["Running"] and now["Pid"] not in (0, not_pid):
                         return now
             except (OSError, urllib.error.URLError):
                 pass

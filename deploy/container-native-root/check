@@ -163,6 +163,23 @@ def host_rows(host: Host) -> list[Row]:
     return rows
 
 
+def daemon_pid(host: Host, shown: dict) -> int:
+    """The host pid of plurxd in an inspected container; 0 when there is none.
+
+    With Docker's init, `State.Pid` is that init and plurxd is its child. The
+    init also adopts orphans, so the child is chosen by name, the oldest first."""
+    top = shown["State"]["Pid"]
+    if not top or not shown["HostConfig"].get("Init"):
+        return top
+    for child in host.read(f"/proc/{top}/task/{top}/children").split():
+        try:
+            if host.read(f"/proc/{child}/comm").strip() == "plurxd":
+                return int(child)
+        except OSError:
+            continue  # it ended while being read
+    return 0
+
+
 def container_rows(host: Host, name: str) -> list[Row]:
     rows: list[Row] = []
     merge = "merge docker-compose.native-root.example.yml into docker-compose.override.yml and recreate the container"
@@ -175,7 +192,13 @@ def container_rows(host: Host, name: str) -> list[Row]:
     _row(rows, "container", f"start the {name} container", running)
     if not rows[0].ok:
         return rows
-    pid = seen["State"]["Pid"]
+    try:
+        pid = daemon_pid(host, seen)
+    except OSError:
+        pid = 0
+    if not pid:
+        rows[0] = Row("container", False, "no plurxd process in it", f"see `docker logs {name}`")
+        return rows
     settings = seen["HostConfig"]
 
     def status(field: str) -> list[str]:

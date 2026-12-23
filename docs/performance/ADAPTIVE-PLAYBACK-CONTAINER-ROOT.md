@@ -1,6 +1,6 @@
 # The container native root kit
 
-**Status:** built · opt-in, and part of no default install · unit-tested only: not yet run in a VM, and unproven on real hardware · **Written:** 2026-12-22.
+**Status:** built · opt-in, and part of no default install · run once in a VM: 10 of 11 phases proven · unproven on real hardware · **Written:** 2026-12-22.
 
 plurxd can start each finite producer (an FFmpeg that builds one rendition) in
 its own cgroup, with a memory and task ceiling the kernel enforces. It needs a
@@ -205,13 +205,19 @@ docker compose start plurxd
 
 Do not restart `plurx-native-root.service` while plurxd runs. The restart kills
 the producers in it and puts a new directory in place of the one the daemon
-holds. From then on, by reading the daemon's code:
+holds.
+
+**Restart the plurxd container whenever this root has been recreated**, by a
+restart of the service or in any other way (`setup reset` stops it first).
+Nothing else repairs it. Until then:
 
 - Builds that need encoding **fail** until the container is restarted. They do
-  not run uncontained: the daemon decided at startup that it has a root, and
+  not run uncontained. In the VM the player got `502 producer_failed`, with
+  only "physical operation failed" as the reason: the daemon decided at startup that it has a root, and
   each build checks that the root is still the original.
 - An indexed copy build fails once; that title then uses the ordinary copy
-  path, which is uncontained, as it is without the kit.
+  path, which is uncontained, as it is without the kit. (Read in the code, not
+  yet observed.)
 
 The daemon stays healthy meanwhile, so nothing but playback shows it. `check`
 does, in its `same root` line: the process that made the root must be older
@@ -267,8 +273,8 @@ SELinux in enforcing mode has not been considered.
 ## Proof
 
 [`vm-proof`](../../deploy/container-native-root/vm-proof) proves the kit in a
-fresh x86-64 VM that will be deleted afterwards. **It has not been run yet.**
-It refuses to run outside a virtual machine, without the marker file
+fresh x86-64 VM that will be deleted afterwards. The
+[first run](#the-first-run) proved all but one phase. It refuses to run outside a virtual machine, without the marker file
 `/etc/plurx-disposable-vm` holding that machine's id, or on a machine that
 already has containers. Its header lists what the VM must hold; it downloads
 nothing. Before the first phase it lists the test binary's tests inside the
@@ -283,9 +289,8 @@ VM is refused at the start, and a build the daemon will not admit fails after
 45 seconds with the daemon's reason.
 
 **The FFmpeg must have at most 248 libraries.** The daemon encodes outside the
-root, silently, with one that has more. The shipping FFmpeg had
-[188](ADAPTIVE-PLAYBACK-RESOURCE-STATUS_LOG.md) when last measured. The proof
-counts them in the image it is given and refuses above the limit.
+root, silently, with one that has more. The image of the first
+run had 69. The proof counts them in the image it is given and refuses above the limit.
 
 | Phase | What it proves |
 |---|---|
@@ -302,6 +307,20 @@ counts them in the image it is given and refuses above the limit.
 
 A daemon that cannot be made to build is a failed phase with the reason, and
 the result then reads `not proven`.
+
+### The first run
+
+2026-12-23, in a VM with 4 CPUs and 6 GiB (Debian 13, Linux 6.12, systemd 257,
+Docker 29.10): **10 of 11 phases proven, so the verdict was `not proven`.**
+`contained_producers` failed. 11 of its 13 kernel tests passed; two timed out:
+
+- `strict_drop_retains_original_domain_until_descendants_close`
+- `strict_root_exit_does_not_prove_descendant_extinction`
+
+Each kills a process that outlived its parent. In a container it is handed to
+PID 1, and the test binary, like plurxd, does not collect such a process. It
+stays a zombie, and its leaf stays populated. With `docker run --init` both
+tests passed.
 
 It cannot prove your hardware: your kernel's security modules, GPU access
 under the dropped capabilities, `make docker-up` with your override, or a

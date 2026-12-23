@@ -9,6 +9,10 @@ indexed routing on, after which the host must not run a build below the
 Read [the guide](../../docs/performance/ADAPTIVE-PLAYBACK-CONTAINER-ROOT.md)
 before installing: requirements, sizing, security, install, verify and undo.
 
+**Restart the plurxd container whenever the root has been recreated**, for
+example after `systemctl restart plurx-native-root.service`. Until then every
+new conversion fails with a 502. `check` shows it as `FAIL  same root`.
+
 | File | What it is |
 |---|---|
 | [`setup`](setup) | `install`, `reset` and `undo` on the host. Adds one slice, one service and one needrestart rule. Refuses the uid of a person who logs in. |
