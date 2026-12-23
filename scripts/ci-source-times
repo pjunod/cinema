@@ -19,13 +19,14 @@ the time follows the content. The target directory keeps a manifest of
     back. Any other file gets one new time, later than everything the target
     holds, and is recorded with it. The manifest is left *open*.
 
-    Directories follow the same rule by their tracked entries' names: a build
-    script that watches a directory (`cargo:rerun-if-changed=src/probe`) makes
-    Cargo read the directory's own time too, and a checkout makes every
-    directory new. Before this, `plurxd-media-core` and every crate above it
-    were rebuilt in each job for that reason alone (run 19300). A directory
-    that gains, loses or renames an entry gets the new time, which is also
-    the only sign Cargo has of a deleted file.
+    Directories follow the same rule by what they hold on disk, entry names
+    and kinds: a build script that watches a directory
+    (`cargo:rerun-if-changed=src/probe`) makes Cargo read the directory's own
+    time too, and a checkout makes every directory new. Before this,
+    `plurxd-media-core` and every crate above it were rebuilt in each job for
+    that reason alone (run 19300). A directory that gains, loses or renames
+    an entry, tracked or not, gets the new time; when only the directory is
+    watched, that is the one sign Cargo has of a deleted file.
 
 ``seal``  (the job's cache finalizer, which runs after failures too)
     Drops every entry whose file is no longer exactly as ``restore`` left it,
@@ -113,25 +114,35 @@ class Tree:
             if stage != "0" or name in dirty or name not in vouched:
                 continue
             if mode.startswith("100"):
-                self.blobs[name] = blob
+                # The mode too: a build script may read the executable bit.
+                self.blobs[name] = f"{mode} {blob}"
             elif mode == "120000":
                 self.links[name] = blob
-        # Every directory's tracked entries by name, whatever their state:
-        # a directory's own time moves when an entry appears or goes.
-        entries: dict[str, set[str]] = {}
+        # Every directory that holds something tracked, whatever its state.
+        # The checkout root is left out: it keeps its checkout time.
+        self.dirs: set[str] = set()
         for name in [*self.blobs, *self.links, *dirty, *vouched]:
             while "/" in name:
-                parent, _, leaf = name.rpartition("/")
-                seen = entries.setdefault(parent, set())
-                if leaf in seen:
+                name = name.rpartition("/")[0]
+                if name in self.dirs:
                     break
-                seen.add(leaf)
-                name = parent
-        self.dirs = {
-            name: hashlib.sha256("\0".join(sorted(leaves)).encode("utf-8", "surrogateescape")).hexdigest()
-            for name, leaves in entries.items()
-        }
+                self.dirs.add(name)
         self.presence = sorted(name for name in self.blobs if name.rsplit("/", 1)[-1] in PRESENCE_CONFIG)
+
+
+def listing(path: Path) -> str:
+    """What a directory holds on disk: every entry's name and kind.
+
+    From the disk, not the index: a step before `restore` may have removed a
+    tracked file or left an untracked one, and a directory's time must not
+    hide either.
+    """
+    with os.scandir(path) as entries:
+        held = sorted(
+            f"{entry.name}/{'l' if entry.is_symlink() else 'd' if entry.is_dir(follow_symlinks=False) else 'f'}"
+            for entry in entries
+        )
+    return hashlib.sha256("\0".join(held).encode("utf-8", "surrogateescape")).hexdigest()
 
 
 def environment() -> str:
@@ -201,7 +212,13 @@ def load(target: Path) -> dict | None:
     if not isinstance(dirs, dict):
         return None
     for entry in dirs.values():
-        if not isinstance(entry, list) or len(entry) != 2 or not isinstance(entry[0], str) or not isinstance(entry[1], int):
+        if (
+            not isinstance(entry, list)
+            or len(entry) != 3
+            or not isinstance(entry[0], str)
+            or not isinstance(entry[1], int)
+            or not isinstance(entry[2], int)
+        ):
             return None
     return data
 
@@ -266,7 +283,7 @@ def restore(root: Path, target: Path) -> None:
     floor = max(built[1], 0 if previous is None else previous["clock_floor_ns"])
     for _, recorded, _ in known.values():
         floor = max(floor, recorded)
-    for _, recorded in known_dirs.values():
+    for _, recorded, _ in known_dirs.values():
         floor = max(floor, recorded)
     new_time = max(filesystem_now_ns(target), floor + SECOND_NS)
 
@@ -304,14 +321,19 @@ def restore(root: Path, target: Path) -> None:
         kept += when != new_time
     # After the files: nothing above moves a directory's time, and nothing
     # below may create or remove an entry.
-    for name, names in tree.dirs.items():
-        entry = known_dirs.get(name)
-        when = entry[1] if entry is not None and entry[0] == names else new_time
+    for name in tree.dirs:
+        path = root / name
         try:
-            os.utime(root / name, ns=(when, when), follow_symlinks=False)
+            if path.is_symlink() or not path.is_dir():
+                continue
+            held = listing(path)
+            entry = known_dirs.get(name)
+            when = entry[1] if entry is not None and entry[0] == held else new_time
+            os.utime(path, ns=(when, when), follow_symlinks=False)
+            changed = path.stat(follow_symlinks=False).st_ctime_ns
         except OSError:
             continue
-        dirs[name] = [names, when]
+        dirs[name] = [held, when, changed]
     store(target, data)
     if reason:
         say(f"every source is new to this target ({reason}); {len(files)} files recorded")
@@ -345,9 +367,19 @@ def seal(root: Path, target: Path) -> None:
             dropped += 1
     dirs = data["dirs"]
     for name in list(dirs):
-        names, when = dirs[name]
+        held, when, changed = dirs[name]
+        path = root / name
         try:
-            same = tree.dirs.get(name) == names and (root / name).stat(follow_symlinks=False).st_mtime_ns == when
+            # The change time moves when the directory is renamed away and
+            # back, which leaves its modification time alone.
+            status = path.stat(follow_symlinks=False)
+            same = (
+                name in tree.dirs
+                and not path.is_symlink()
+                and listing(path) == held
+                and status.st_mtime_ns == when
+                and status.st_ctime_ns == changed
+            )
         except OSError:
             same = False
         if not same:

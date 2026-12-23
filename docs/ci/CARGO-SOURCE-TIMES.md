@@ -46,10 +46,16 @@ Three causes, each reproduced with Cargo 1.97.1:
   records what the target's Cargo fingerprints look like, and marks the
   manifest sealed.
 
-Directories follow the same rule, keyed by the names of their tracked entries.
-A directory that gains, loses or renames an entry gets the new time; for a
-deleted file that is the only sign Cargo has. `seal` drops a directory whose
-time moved during the job.
+Directories follow the same rule, keyed by what they hold on disk (entry names
+and kinds, tracked or not). A directory that gains, loses or renames an entry
+gets the new time; when only the directory is watched, that is the one sign
+Cargo has of a deleted file. `seal` drops a directory whose listing,
+modification time or change time moved during the job. A file's recorded
+identity is its mode and blob, so a mode change alone is a change.
+
+Known limit, for files and directories alike: moving an *ancestor* directory
+away and back during a job changes nothing this script records. No workflow
+step does that.
 
 A fixed old time for every file would be unsafe: a changed file would look
 untouched and Cargo would keep the stale crate. That is why the time follows

@@ -236,6 +236,67 @@ class SourceTimes(unittest.TestCase):
         self.assertIn("src", self.manifest()["dirs"])
         self.assertGreater(job()["src/probe"], third["src/probe"])
 
+    def test_a_directory_is_judged_by_what_is_on_disk(self) -> None:
+        probe = self.repo / "src/probe"
+        (probe / "deep").mkdir(parents=True)
+        (probe / "m1.rs").write_text("m1\n")
+        (probe / "deep/d1.rs").write_text("d1\n")
+        (self.repo / "tool.sh").write_text("#!/bin/sh\n")
+        self.commit("probe")
+        watched = ("src", "src/probe", "src/probe/deep")
+
+        def job(before=None, during=None) -> dict[str, int]:
+            for name in watched:
+                if (self.repo / name).is_dir():
+                    os.utime(self.repo / name, ns=(OLD, OLD))
+            if before:
+                before()
+            self.job += 1
+            self.run_script("restore", self.job)
+            times = {name: (self.repo / name).stat().st_mtime_ns for name in watched if (self.repo / name).is_dir()}
+            if during:
+                during()
+            self.run_script("seal", self.job)
+            return times
+
+        first = job()
+        self.assertEqual(job(), first)
+        # A tracked file removed before restore, with the index none the wiser.
+        gone = job(before=lambda: (probe / "m1.rs").unlink())
+        self.assertGreater(gone["src/probe"], first["src/probe"])
+        self.git("checkout", "--", "src/probe/m1.rs")
+        back = job()
+        self.assertGreater(back["src/probe"], gone["src/probe"])
+        # An untracked file that one job had and the next does not.
+        extra = job(before=lambda: (probe / "generated").write_text("x\n"))
+        self.assertGreater(extra["src/probe"], back["src/probe"])
+        (probe / "generated").unlink()
+        cleared = job()
+        self.assertGreater(cleared["src/probe"], extra["src/probe"])
+        self.assertEqual(job(), cleared)
+        # Renamed away and back during a job: the modification time never moved.
+        def away_and_back() -> None:
+            (probe / "deep").rename(self.repo / "elsewhere")
+            (self.repo / "elsewhere").rename(probe / "deep")
+            os.utime(probe, ns=(cleared["src/probe"], cleared["src/probe"]))
+
+        job(during=away_and_back)
+        self.assertNotIn("src/probe/deep", self.manifest()["dirs"])
+        after = job()
+        self.assertGreater(after["src/probe/deep"], cleared["src/probe/deep"])
+        # A whole directory removed shows in its parent alone.
+        self.git("rm", "-q", "-r", "src/probe/deep")
+        self.commit("drop deep")
+        pruned = job()
+        self.assertGreater(pruned["src/probe"], after["src/probe"])
+        self.assertEqual(pruned["src"], first["src"])
+        # A mode change alone is a change: a build script may read it.
+        before_mode = (self.repo / "tool.sh").stat().st_mtime_ns
+        (self.repo / "tool.sh").chmod(0o755)
+        self.commit("mode")
+        job()
+        self.assertGreater((self.repo / "tool.sh").stat().st_mtime_ns, before_mode)
+
     def test_it_never_fails_the_job(self) -> None:
         missing = Path(self._dir.name) / "absent"
         for action in ("restore", "seal"):
