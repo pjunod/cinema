@@ -2,8 +2,14 @@
 //! output is on disk. Each daemon here is a separate process in a real PID and
 //! mount namespace, so every proof compares facts that the kernel supplied.
 //!
-//! The contained jobs run in a cgroup of their own. They need a delegated
-//! cgroup that no other test uses at the same time, and a user other than root.
+//! Those tests are ignored, because the hosts of the ordinary lane refuse
+//! namespaces. `make container-restart-check` runs them. The contained jobs run
+//! in a cgroup of their own. They need a delegated cgroup that no other test
+//! uses at the same time, and a user other than root.
+//!
+//! The `recorded_` tests at the end run everywhere. They kill a real daemon
+//! too, but in the test's own namespaces, and then write the end of a container
+//! into the journal.
 use super::*;
 use crate::adaptive_resources::runtime::finite_vod::{
     cleanup_tests::original_software_fixture_selected, SoftwareVodEvent,
@@ -28,6 +34,10 @@ const STOP: &str = "PLURX_CONTAINER_RESTART_STOP";
 const FAIL: &str = "PLURX_CONTAINER_RESTART_FAIL";
 /// The delegated cgroup of a daemon that contains its jobs.
 const CONTAINED: &str = "PLURX_CONTAINER_RESTART_CONTAINED";
+
+/// This daemon is no container's init, although the journal says that the one
+/// before it was.
+const RECORDED: &str = "PLURX_CONTAINER_RESTART_RECORDED";
 
 fn contained() -> Option<PathBuf> {
     std::env::var_os(CONTAINED).map(PathBuf::from)
@@ -128,7 +138,7 @@ async fn encode(root: &Path, moment: &str) {
     }
     let init = quiet_with_output(&preparation, member).await;
     if let Some(gate) = retirement_gate(moment, member) {
-        signal_other_processes(libc::SIGCONT);
+        signal_encoder(libc::SIGCONT);
         let mut close = Box::pin(owner.prepare_cancel(deadline()));
         tokio::select! {
             result = &mut close => panic!("{moment} was not held: {}", result.is_ok()),
@@ -183,7 +193,7 @@ async fn copy(root: &Path, moment: &str) {
     };
     let init = quiet_with_output(&preparation, member).await;
     if let Some(gate) = retirement_gate(moment, member) {
-        signal_other_processes(libc::SIGCONT);
+        signal_encoder(libc::SIGCONT);
         let mut close = Box::pin(owner.prepare_retirement(true, deadline()));
         tokio::select! {
             result = &mut close => panic!("{moment} was not held: {}", result.is_ok()),
@@ -361,7 +371,7 @@ async fn quiet_with_output(preparation: &OwnedPreparation, member: Uuid) -> u64 
         let Some(init) = init else {
             continue;
         };
-        signal_other_processes(libc::SIGSTOP);
+        signal_encoder(libc::SIGSTOP);
         if asset.totals.pending_jobs != 0 || asset.revision != quiet.0 {
             quiet = (asset.revision, 0);
             continue;
@@ -373,20 +383,26 @@ async fn quiet_with_output(preparation: &OwnedPreparation, member: Uuid) -> u64 
     }
 }
 
-/// Everything in this container but the daemon and its init is the encoder.
-fn signal_other_processes(signal: libc::c_int) {
-    for process in std::fs::read_dir("/proc").expect("this container's processes") {
-        let name = process.expect("process entry").file_name();
-        let Some(pid) = name
-            .to_str()
-            .and_then(|pid| pid.parse::<libc::pid_t>().ok())
-        else {
-            continue;
-        };
-        if pid != 1 && pid.unsigned_abs() != std::process::id() {
-            // SAFETY: a process of this container, which the test started.
-            unsafe { libc::kill(pid, signal) };
-        }
+/// The encoder is the only child of a daemon.
+fn children(parent: u32) -> Vec<libc::pid_t> {
+    let parent = parent.to_string();
+    std::fs::read_dir("/proc")
+        .expect("this namespace's processes")
+        .filter_map(|process| {
+            let name = process.expect("process entry").file_name();
+            let pid = name.to_str()?.parse().ok()?;
+            // The process can end while this looks at it.
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (_, fields) = stat.rsplit_once(')')?;
+            (fields.split_whitespace().nth(1)? == parent).then_some(pid)
+        })
+        .collect()
+}
+
+fn signal_encoder(signal: libc::c_int) {
+    for pid in children(std::process::id()) {
+        // SAFETY: a child of this process, which has not reaped it.
+        unsafe { libc::kill(pid, signal) };
     }
 }
 
@@ -526,7 +542,10 @@ fn first_owner(root: &Path) -> Uuid {
 }
 
 async fn settle(root: &Path) {
-    assert_eq!(std::process::id(), 1);
+    assert_eq!(
+        std::process::id() == 1,
+        std::env::var_os(RECORDED).is_none()
+    );
     assert_ne!(row(root).0, "settled");
     let old = first_owner(root);
     let runtime = reopen(root);
@@ -621,7 +640,7 @@ async fn hold(root: &Path, kind: &str) {
     let renditions = root.join("renditions");
     let child = output_directory(root);
     match kind {
-        "owner-not-init" | "unobserved" | "same-namespace" => {}
+        "owner-not-init" | "no-witness" | "unobserved" | "same-namespace" => {}
         "restarted-daemon-not-init" => assert_ne!(std::process::id(), 1),
         "replaced-directory" => {
             let original = root.join("original");
@@ -708,10 +727,14 @@ fn installation() -> tempfile::TempDir {
 
 fn kill_with_output(root: &Path, mut container: Container) -> Container {
     container.kill_when(&root.join("ready"));
+    add_bystander(root);
+    container
+}
+
+fn add_bystander(root: &Path) {
     let bystander = root.join("renditions/bystander");
     std::fs::create_dir(&bystander).expect("another job's directory");
     std::fs::write(bystander.join("init.mp4"), b"not ours").expect("another job's file");
-    container
 }
 
 /// Start the daemon again and kill it at `moment` of its removal.
@@ -730,6 +753,7 @@ fn restart(root: &Path, name: &str) {
 }
 
 #[test]
+#[ignore = "needs a PID and mount namespace; run by make container-restart-check"]
 fn output_of_a_killed_container_is_removed_and_its_charge_returned() {
     for writer in ["encode", "copy+read"] {
         let (root, _first) = killed_container(writer);
@@ -752,6 +776,7 @@ fn output_of_a_killed_container_is_removed_and_its_charge_returned() {
 
 /// The daemon was in the named operation, whose result the journal lacks.
 #[test]
+#[ignore = "needs a PID and mount namespace; run by make container-restart-check"]
 fn output_that_was_in_use_at_the_kill_is_removed_too() {
     for writer in [
         "encode+write",
@@ -774,6 +799,7 @@ fn output_that_was_in_use_at_the_kill_is_removed_too() {
 
 /// The daemon was already removing the output when it was killed.
 #[test]
+#[ignore = "needs a PID and mount namespace; run by make container-restart-check"]
 fn a_removal_that_was_in_flight_at_the_kill_is_finished() {
     for writer in ["encode", "copy"] {
         for moment in ["remove-files", "remove-directory", "close-handles"] {
@@ -796,6 +822,7 @@ fn only_the_bystander_is_left(root: &Path, case: &str) {
 /// `written` is before the first file, when the transaction has all its rows,
 /// `unlinked` after that file and `removed` before the commit.
 #[test]
+#[ignore = "needs a PID and mount namespace; run by make container-restart-check"]
 fn a_second_kill_during_the_removal_is_finished_by_the_next_start() {
     for writer in [
         "encode",
@@ -815,6 +842,7 @@ fn a_second_kill_during_the_removal_is_finished_by_the_next_start() {
 /// A copy counts without its processes from the first start on. A kill during
 /// the removal does not charge them again.
 #[test]
+#[ignore = "needs a PID and mount namespace; run by make container-restart-check"]
 fn a_copy_that_stays_held_keeps_its_reduced_charge_after_a_second_kill() {
     let (root, _first) = killed_container("copy+read");
     restart_and_kill(root.path(), "unlinked");
@@ -822,6 +850,7 @@ fn a_copy_that_stays_held_keeps_its_reduced_charge_after_a_second_kill() {
 }
 
 #[test]
+#[ignore = "needs a PID and mount namespace; run by make container-restart-check"]
 fn a_removal_or_commit_that_fails_holds_the_job_until_the_next_start() {
     for (writer, failure) in [
         ("encode+write", "removal"),
@@ -839,6 +868,7 @@ fn a_removal_or_commit_that_fails_holds_the_job_until_the_next_start() {
 }
 
 #[test]
+#[ignore = "needs a PID and mount namespace; run by make container-restart-check"]
 fn an_unproven_end_or_another_identity_keeps_the_output_and_its_charge() {
     for (writer, restarted) in [
         ("shim:encode", "hold:owner-not-init"),
@@ -887,7 +917,7 @@ fn killed_contained(writer: &str, delegated: &Path) -> (tempfile::TempDir, Conta
 
 #[cfg(target_arch = "x86_64")]
 #[test]
-#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+#[ignore = "needs a PID and mount namespace and a delegated cgroup; run by make container-restart-check"]
 fn output_of_a_killed_contained_job_is_removed_and_its_charge_returned() {
     let delegated = delegated();
     for writer in [
@@ -909,7 +939,7 @@ fn output_of_a_killed_contained_job_is_removed_and_its_charge_returned() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
-#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+#[ignore = "needs a PID and mount namespace and a delegated cgroup; run by make container-restart-check"]
 fn a_contained_job_without_a_proof_of_its_end_stays_held() {
     let delegated = delegated();
     for (writer, restarted) in [
@@ -926,11 +956,198 @@ fn a_contained_job_without_a_proof_of_its_end_stays_held() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
-#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+#[ignore = "needs a PID and mount namespace and a delegated cgroup; run by make container-restart-check"]
 fn a_contained_process_in_another_pid_namespace_is_never_recorded() {
     let delegated = delegated();
     let root = installation();
     let mut daemon = step(root.path(), "launch-elsewhere");
     let status = spawn_unprivileged(daemon.env(CONTAINED, &delegated), true).wait();
     assert!(status.success());
+}
+
+/// A daemon in the namespaces of the test.
+struct Daemon(std::process::Child);
+
+impl Daemon {
+    fn start(command: &mut Command) -> Self {
+        Self(command.env(RECORDED, "1").spawn().expect("a daemon"))
+    }
+
+    /// Kill the daemon and its encoder once it has written `ready`.
+    fn kill_when(mut self, ready: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while !ready.exists() {
+            let status = self.0.try_wait().expect("daemon status");
+            assert!(status.is_none(), "it ended before it was ready: {status:?}");
+            assert!(Instant::now() < deadline, "it never became ready");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.end();
+    }
+
+    /// The daemon must not see the end of its encoder, so it is stopped first.
+    fn end(&mut self) {
+        let pid = libc::pid_t::try_from(self.0.id()).expect("a PID");
+        let mut status = 0;
+        // SAFETY: an own child that has not been reaped. WUNTRACED does not
+        // reap a stopped one.
+        unsafe {
+            libc::kill(pid, libc::SIGSTOP);
+            libc::waitpid(pid, &mut status, libc::WUNTRACED);
+        }
+        if libc::WIFSTOPPED(status) {
+            for encoder in children(self.0.id()) {
+                // SAFETY: its parent is stopped and cannot reap it, so the PID
+                // is not reused.
+                unsafe { libc::kill(encoder, libc::SIGKILL) };
+            }
+            self.0.kill().expect("kill the daemon");
+            self.0.wait().expect("the daemon's end");
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            self.end();
+        }
+    }
+}
+
+/// What the journal says about the end of the first daemon.
+#[derive(Clone, Copy, PartialEq)]
+enum Recorded {
+    /// It was the init of a container, and a later container has started.
+    ContainerEnded,
+    /// The same, but it was not the init.
+    NotInit,
+    /// It was the init, but no later container has started.
+    NoWitness,
+}
+
+/// Run `writer` until its output is on disk, kill it, and record its end.
+fn killed_daemon(writer: &str, end: Recorded) -> tempfile::TempDir {
+    let root = installation();
+    let daemon = Daemon::start(&mut step(root.path(), writer));
+    daemon.kill_when(&root.path().join("ready"));
+    add_bystander(root.path());
+    record(root.path(), end);
+    root
+}
+
+/// Replace the facts that only a real container has: the daemon's PID and the
+/// token of its namespace. Everything else is as the daemon wrote it.
+fn record(root: &Path, end: Recorded) {
+    let mut witness = {
+        let journal = rusqlite::Connection::open(root.join("resource-custody/obligations.sqlite3"))
+            .expect("custody journal");
+        let (node, cluster): (String, String) = journal
+            .query_row("SELECT node_id,cluster_id FROM owners", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("one daemon");
+        // It has this test's boot and namespace, like the killed daemon.
+        let witness = daemon_owner(node, cluster);
+        let token = witness.platform_domain.namespace.clone();
+        let token = format!("\"{}\"", token.expect("a namespace token"));
+        for (table, column) in [
+            ("obligations", "manifest_json"),
+            ("members", "identity_json"),
+            ("owners", "platform_domain_json"),
+        ] {
+            let changed = journal
+                .execute(
+                    &format!(
+                        "UPDATE {table} SET {column}=replace({column},?1,'\"7:1\"')
+                         WHERE instr({column},?1)"
+                    ),
+                    [&token],
+                )
+                .expect("the namespace of the ended container");
+            assert_ne!(changed, 0, "{table} names the namespace");
+        }
+        if end != Recorded::NotInit {
+            let changed = journal
+                .execute(
+                    "UPDATE owners SET daemon_process_json=
+                     json_set(daemon_process_json,'$.pid',1)",
+                    [],
+                )
+                .expect("the PID of the init");
+            assert_eq!(changed, 1);
+        }
+        witness
+    };
+    if end == Recorded::NoWitness {
+        return;
+    }
+    // This test started before the daemon that it killed.
+    witness.owner_id = Uuid::new_v4();
+    witness.daemon_process.pid = 1;
+    witness.daemon_process.creation_marker = Some(u64::MAX >> 1);
+    witness.platform_domain.namespace = Some("7:2".into());
+    let options = options(root, witness, InstallationContext::Existing);
+    let (journal, _) =
+        crate::resource_custody::CustodyJournal::open(options).expect("the later container");
+    journal.drain().expect("journal closed");
+    assert_ne!(row(root).0, "settled", "it is no proof for itself");
+}
+
+fn restart_here(command: &mut Command) {
+    let status = command.env(RECORDED, "1").status().expect("next daemon");
+    assert!(status.success(), "{command:?}: the restarted daemon failed");
+}
+
+fn settles_here(root: &Path, case: &str) {
+    restart_here(&mut step(root, "settle"));
+    only_the_bystander_is_left(root, case);
+    restart_here(&mut step(root, "replay"));
+}
+
+#[test]
+fn recorded_container_end_removes_the_output_and_returns_its_charge() {
+    for writer in ["encode", "encode+unfinished-write", "copy+read"] {
+        let root = killed_daemon(writer, Recorded::ContainerEnded);
+        settles_here(root.path(), writer);
+    }
+}
+
+#[test]
+fn recorded_container_end_survives_a_failed_commit_and_a_second_kill() {
+    let root = killed_daemon("encode+write", Recorded::ContainerEnded);
+    restart_here(step(root.path(), "failed-removal").env(FAIL, "commit"));
+    settles_here(root.path(), "failed commit");
+
+    let root = killed_daemon("copy+read", Recorded::ContainerEnded);
+    let ready = root.path().join("ready");
+    std::fs::remove_file(&ready).expect("the first kill");
+    Daemon::start(step(root.path(), "settle").env(STOP, "unlinked")).kill_when(&ready);
+    assert_ne!(row(root.path()).0, "settled");
+    settles_here(root.path(), "second kill");
+}
+
+#[test]
+fn recorded_container_end_keeps_output_that_is_not_the_recorded_one() {
+    for (writer, kind) in [
+        ("encode", "replaced-directory"),
+        ("encode", "replaced-root"),
+        ("encode", "replaced-file"),
+        ("encode+write", "foreign-file"),
+        ("copy+read", "foreign-file-in-a-copy"),
+    ] {
+        let root = killed_daemon(writer, Recorded::ContainerEnded);
+        restart_here(&mut step(root.path(), &format!("hold:{kind}")));
+    }
+}
+
+#[test]
+fn recorded_end_that_proves_nothing_keeps_the_output() {
+    for (end, kind) in [
+        (Recorded::NotInit, "owner-not-init"),
+        (Recorded::NoWitness, "no-witness"),
+    ] {
+        let root = killed_daemon("encode", end);
+        restart_here(&mut step(root.path(), &format!("hold:{kind}")));
+    }
 }

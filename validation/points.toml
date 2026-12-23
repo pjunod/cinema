@@ -570,6 +570,8 @@ paths = [
   "crates/plurx-core/src/adaptive_resources/runtime/operations/finite_vod.rs",
   "crates/plurx-core/src/adaptive_resources/runtime/**",
   "crates/plurx-core/src/pid_namespace_fixture.rs",
+  "scripts/container-restart-check",
+  "tests/operations/test_container_restart_check.py",
   "crates/plurx-core/src/resource_custody.rs",
   "crates/plurx-core/src/resource_custody/**",
   "crates/plurx-core/src/store/mod.rs",

@@ -2249,7 +2249,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires explicit writable delegated cgroup2 root; run with PLURX_TEST_CGROUP_ROOT and --ignored"]
+    #[ignore = "needs a delegated cgroup; run by make container-restart-check"]
     fn a_start_removes_only_the_empty_leaves_of_earlier_daemons() {
         let _serial = FACTORY_TEST_LOCK.lock().unwrap();
         let path =

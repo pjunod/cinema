@@ -180,6 +180,13 @@ bind-mount-check: # Privileged Linux: run the opt-in mount-namespace scratch tes
 	PLURX_RUN_BIND_MOUNT_TEST=1 $(CARGO) test --locked -p plurx-core \
 	  fs_secure::tests:: -- --nocapture
 
+# The restart tests that kill a daemon in a PID and mount namespace of its own.
+# No CI job runs them: its containers refuse namespaces, and here that is a
+# failure, not a skip. BINARY names a prebuilt plurx-core test binary.
+.PHONY: container-restart-check
+container-restart-check: # Linux with namespaces: run the ignored container restart tests
+	CARGO="$(CARGO)" scripts/container-restart-check $(BINARY)
+
 .PHONY: storage-pressure-check
 storage-pressure-check: # Root Linux: prove a real ENOSPC cache/scratch device preserves authority
 	@test "$$(uname -s)" = Linux || { echo >&2 "storage-pressure-check requires Linux"; exit 1; }

@@ -484,6 +484,32 @@ fn restart_closes_only_positive_old_direct_domains_and_validates_close_history()
     }
 }
 
+const ENDED_DIRECT_ROOT: &str = "PLURX_ENDED_DIRECT_FIXTURE_ROOT";
+const ENDED_DIRECT_STEP: &str = "PLURX_ENDED_DIRECT_FIXTURE_STEP";
+
+/// Run the step of a daemon, if this process is one.
+fn ran_as_ended_direct_daemon() -> bool {
+    let Some(root) = std::env::var_os(ENDED_DIRECT_ROOT).map(PathBuf::from) else {
+        return false;
+    };
+    let step = std::env::var(ENDED_DIRECT_STEP).expect("a step");
+    if let Some(kind) = step.strip_prefix("reopen-") {
+        reopen_after_a_direct_play(&root, kind);
+        return true;
+    }
+    leave_a_direct_play_open(&root, &step)
+}
+
+fn ended_direct_daemon(test: &str, root: &std::path::Path, step: &str) -> std::process::Command {
+    let test = format!("adaptive_resources::runtime::direct_source::tests::{test}");
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", &test, "--include-ignored", "--nocapture"])
+        .env(ENDED_DIRECT_ROOT, root)
+        .env(ENDED_DIRECT_STEP, step);
+    command
+}
+
 /// A direct play that was open when its daemon ended holds nothing once that
 /// daemon's container or boot is gone: nothing is charged, and nothing keeps
 /// this node from draining for a planned restart. A daemon that was not its
@@ -492,31 +518,16 @@ fn restart_closes_only_positive_old_direct_domains_and_validates_close_history()
 /// Every restarted daemon here is PID 1 of a real container and is its own
 /// witness, as in production. Only the reboot and the shim are made up.
 #[test]
+#[ignore = "needs a PID and mount namespace; run by make container-restart-check"]
 fn a_direct_play_of_an_ended_container_or_boot_is_no_longer_charged() {
-    const TEST: &str = "adaptive_resources::runtime::direct_source::tests::a_direct_play_of_an_ended_container_or_boot_is_no_longer_charged";
-    const CHILD_ROOT: &str = "PLURX_ENDED_DIRECT_FIXTURE_ROOT";
-    const CHILD_STEP: &str = "PLURX_ENDED_DIRECT_FIXTURE_STEP";
-    let root_and_step = std::env::var_os(CHILD_ROOT)
-        .map(|root| (PathBuf::from(root), std::env::var(CHILD_STEP).unwrap()));
-    match root_and_step {
-        Some((root, step)) if step.starts_with("reopen-") => {
-            reopen_after_a_direct_play(&root, step.trim_start_matches("reopen-"));
-            return;
-        }
-        Some((root, kind)) => leave_a_direct_play_open(&root, &kind),
-        None => {}
+    const TEST: &str = "a_direct_play_of_an_ended_container_or_boot_is_no_longer_charged";
+    if ran_as_ended_direct_daemon() {
+        return;
     }
     for kind in ["container", "boot", "shim"] {
         let root = crate::test_tempdir().unwrap();
         std::fs::write(root.path().join("source.bin"), b"one film").unwrap();
-        let command = |step: &str| {
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD_ROOT, root.path())
-                .env(CHILD_STEP, step);
-            command
-        };
+        let command = |step: &str| ended_direct_daemon(TEST, root.path(), step);
         // Held to the end: it keeps its namespace token from being reused.
         let _old_container = if kind == "container" {
             let mut container = crate::pid_namespace_fixture::spawn(&mut command(kind));
@@ -530,6 +541,40 @@ fn a_direct_play_of_an_ended_container_or_boot_is_no_longer_charged() {
         let status =
             crate::pid_namespace_fixture::spawn(&mut command(&format!("reopen-{kind}"))).wait();
         assert!(status.success(), "{kind}: the restarted daemon failed");
+    }
+}
+
+/// The same without a container, so that every Linux host can run it. The
+/// journal names the container of the old daemon and of a later one.
+#[test]
+fn a_direct_play_of_a_recorded_container_or_boot_is_no_longer_charged() {
+    const TEST: &str = "a_direct_play_of_a_recorded_container_or_boot_is_no_longer_charged";
+    if ran_as_ended_direct_daemon() {
+        return;
+    }
+    for kind in ["recorded", "boot", "shim"] {
+        let root = crate::test_tempdir().unwrap();
+        std::fs::write(root.path().join("source.bin"), b"one film").unwrap();
+        let run = |step: &str| {
+            let status = ended_direct_daemon(TEST, root.path(), step).status();
+            status.expect("daemon subprocess").code()
+        };
+        assert_eq!(run(kind), Some(99), "{kind}");
+        if kind != "boot" {
+            let mut later =
+                super::super::daemon_owner("fixture-node".into(), "fixture-cluster".into());
+            later.owner_id = Uuid::new_v4();
+            later.daemon_process.pid = 1;
+            later.daemon_process.creation_marker = Some(2);
+            later.platform_domain.namespace = Some("7:2".into());
+            let (journal, _) = crate::resource_custody::CustodyJournal::open(
+                super::super::tests::options(root.path(), later, InstallationContext::Existing),
+            )
+            .expect("a later container");
+            journal.drain().expect("journal closed");
+        }
+        let step = format!("reopen-{kind}");
+        assert_eq!(run(&step), Some(0), "{kind}: the restarted daemon failed");
     }
 }
 
@@ -589,7 +634,9 @@ fn one_direct_play_capacity() -> Metric<ResourceVector> {
 }
 
 fn reopen_after_a_direct_play(root: &std::path::Path, kind: &str) {
-    assert_eq!(std::process::id(), 1, "a real container init");
+    if kind == "container" {
+        assert_eq!(std::process::id(), 1, "a real container init");
+    }
     let ended = kind != "shim";
     let film = root.join("source.bin");
     let rows = || {
