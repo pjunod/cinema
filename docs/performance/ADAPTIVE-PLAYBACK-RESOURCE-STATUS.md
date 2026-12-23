@@ -41,7 +41,7 @@ none of that run's recorded custody is still charged, apart from extinct
 rolling copies in quarantine, which never belong to an attempt. After a crash
 on the same boot outside a container there is no such proof, and the row stays
 held. An adopted attempt of an earlier run is not covered either. The Linux
-tests have not run yet.
+tests of this Close passed on an x86-64 CI compile host.
 
 ## 2026-11-29 onward — landing and remaining qualification
 
