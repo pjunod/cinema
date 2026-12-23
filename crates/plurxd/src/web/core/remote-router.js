@@ -80,21 +80,45 @@ function cinemaRemoteVisible(el){
   const style=window.getComputedStyle(el);
   return style.display!=="none"&&style.visibility!=="hidden"&&el.getClientRects().length>0;
 }
+// The open Playback info panel, docked or a sheet. It is a reading page of the
+// player, not a settings or account surface, so it is the one panel a remote
+// may use: directions read it and Back closes it (TV-REMOTE-PROTOCOL.md §1).
+// An owned choice or presentation above it keeps the remote, not the panel.
+function cinemaRemoteInfoPanel(){
+  if(CINEMA_REMOTE_CHOICE||CINEMA_REMOTE_PRESENTATION)return null;
+  const panel=document.getElementById(cinemaRemoteVod()?"statsov":"live-tv-stats");
+  return panel?.classList.contains("on")&&(cinemaRemoteVod()||cinemaRemoteLive())&&cinemaRemoteVisible(panel)?panel:null;
+}
+function cinemaRemoteBindInfo(panel,signature){
+  const vod=cinemaRemoteVod();
+  // The scope registers no actions: nothing in the panel can be activated and
+  // none of its text is published. A new signature retires older commands.
+  CinemaRemote.registerScope({id:"info:"+(panel.getAttribute("aria-modal")==="true")+":"+signature,root:panel,category:"info",info:direction=>{
+    if(!piMoveFocus(panel,direction))return "unsupported";
+    if(vod)playerActivity();
+    return "applied";
+  },back:()=>{
+    CinemaRemote.invalidate("info_closed");
+    if(vod)applyPlayerOutcome("close_info",{});else playbackInfoClose(PI_LIVE);
+    return "applied";
+  }});
+}
 function cinemaRemoteRestrictedOverlay(){
+  const info=cinemaRemoteInfoPanel();
   // Check overlays synchronously at admission, including physically opened ones.
   for(const el of document.querySelectorAll('dialog[open],[aria-modal="true"],[role="dialog"],.amenu.on,.amenu.open,.lookmenu.on,.profilemenu.on,#editwrap,#live-tv-pop:not([hidden]),#live-tv-sheet:not([hidden]),#dvr-reminder')){
     if(CINEMA_REMOTE_PRESENTATION?.root===el&&cinemaRemotePresentationCurrent())continue;
     if(CINEMA_REMOTE_CHOICE?.dialog===el&&cinemaRemoteChoiceCurrent())continue;
-    if(el.id==="modal"&&el.classList.contains("open")) continue;
+    if(el===info||el.id==="modal"&&el.classList.contains("open")) continue;
     if(cinemaRemoteVisible(el)) return true;
   }
   for(const id of ["lookmenu","profilemenu","statsov","live-tv-stats"]){
     const el=document.getElementById(id);
-    if(cinemaRemoteVisible(el)&&(el.classList.contains("on")||el.classList.contains("open")||id==="live-tv-stats")) return true;
+    if(el!==info&&cinemaRemoteVisible(el)&&(el.classList.contains("on")||el.classList.contains("open")||id==="live-tv-stats")) return true;
   }
   if(document.activeElement?.tagName==="SELECT")return true;
   const menu=document.getElementById("pmenu");
-  return !!(menu?.classList.contains("on")&&!["audio","subs","quality"].includes(menu.dataset.kind));
+  return !!(menu?.classList.contains("on")&&(info||!["audio","subs","quality"].includes(menu.dataset.kind)));
 }
 function cinemaRemoteVod(){ return !!document.getElementById("modal")?.classList.contains("open"); }
 function cinemaRemoteLive(){ return !!(LIVE_TV_LEASE.current&&cinemaRemoteVisible(liveTvHost())); }
@@ -133,6 +157,8 @@ function cinemaRemoteBind(){
   const kind=vod?(root===menu?`tracks:${menu.dataset.kind}`:"player"):live?"live-tv":route.split("/")[1]||"home";
   const signature=[route,kind,vod?String(PLAYER?.fileId)+":"+String(PLAYER?.sessionId):live?String(LIVE_TV.serial)+":"+cinemaRemoteOwnerId(LIVE_TV_LEASE.current):"",cinemaRemoteRestrictedOverlay(),watch?cinemaRemoteOwnerId(WATCH):0,route.startsWith("#/item/")?cinemaRemoteOwnerId(WATCH_ITEM_PAGE):0,route==="#/live-tv"?cinemaRemoteOwnerId(LIVE_TV.guide)+":"+cinemaRemoteOwnerId(LIVE_TV.channels):""].join("|");
   if(signature!==CINEMA_REMOTE_SIGNATURE){ CinemaRemote.invalidate("surface"); CINEMA_REMOTE_SIGNATURE=signature; }
+  const info=cinemaRemoteInfoPanel();
+  if(info){ cinemaRemoteBindInfo(info,signature); return; }
   if(route!==CINEMA_REMOTE_ROUTE){ CINEMA_REMOTE_TEXT=null; CINEMA_REMOTE_ROUTE=route; }
   const q=document.getElementById("q");
   if(q&&(!CINEMA_REMOTE_TEXT||CINEMA_REMOTE_TEXT.element!==q)){
@@ -332,6 +358,11 @@ function CinemaRemoteRouteAction(action,context,nav){
     if(action.type==="select")return nav.activate();
     if(action.type==="back"||action.type==="home")return nav.scope.back();
     return "unsupported";
+  }
+  if(nav.scope.info){
+    if(action.type==="back")return nav.scope.back();
+    if(action.type!=="navigate")return "restricted_surface";
+    return ["left","right","up","down"].includes(action.direction)?nav.scope.info(action.direction):"invalid";
   }
   const vod=cinemaRemoteVod(),live=cinemaRemoteLive();
   if(action.type==="text_replace"){
