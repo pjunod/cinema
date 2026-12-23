@@ -478,6 +478,8 @@ pub enum CatalogOmissionStage {
     UnnormalizedUncached,
     /// An unnormalized variant, when the source's legacy geometry is unknown.
     LegacyGeometryUnknown,
+    /// The Constrained Baseline fallback, which this device cannot decode either.
+    BaselineNotDecodable,
 }
 
 impl CatalogOmissionStage {
@@ -500,6 +502,7 @@ impl CatalogOmissionStage {
             Self::Collapsed1440 => "collapsed_1440",
             Self::UnnormalizedUncached => "unnormalized_uncached",
             Self::LegacyGeometryUnknown => "legacy_geometry_unknown",
+            Self::BaselineNotDecodable => "baseline_not_decodable",
         }
     }
 

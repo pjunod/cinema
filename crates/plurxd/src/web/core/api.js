@@ -13,7 +13,7 @@ function diagnosticRouteFor(path){
   if(p.startsWith("/diagnostics")) return "diagnostics";
   if(p.startsWith("/live-tv/")||p==="/live-tv") return "live_tv";
   if(p.startsWith("/sessions")||p.startsWith("/stream")||p.startsWith("/hls/")||p.startsWith("/playback-handoffs")
-    ||/^\/library-channels\/[^/]+\/sessions(?:\/|$)/.test(p)
+    ||/^\/library-channels\/[^/]+\/(?:resolve|sessions)(?:\/|$)/.test(p)
     ||/\/files\/[^/]+\/(?:decision|direct|stream\.mp4|hls)(?:\/|$)/.test(p)) return "playback";
   if(p.startsWith("/settings")) return "settings";
   return "browse";
@@ -142,7 +142,8 @@ async function api(path, {method="GET", body=null, raw=false, signal=null, keepa
       refusal=reason&&reason.code;
       if(reason&&reason.code==="session_expired"&&typeof reason.message==="string"&&reason.message) expired=reason.message;
     }catch(e){ void e; }
-    observeDiagnosticResponse(diagnosticRoute,method,res.status,diagnosticStarted,refusal);
+    // The body can settle after a sign-out: never into another user's record.
+    if(authGeneration===AUTH_GENERATION) observeDiagnosticResponse(diagnosticRoute,method,res.status,diagnosticStarted,refusal);
     // Parallel requests from an expired credential may finish after the user
     // has already signed in again. Only the credential generation that sent
     // this request may clear the current session.
@@ -166,7 +167,7 @@ async function api(path, {method="GET", body=null, raw=false, signal=null, keepa
       m=b.error||b.message||m;
       code=b.code||null;
     }catch(e){}
-    observeDiagnosticResponse(diagnosticRoute,method,res.status,diagnosticStarted,code);
+    if(authGeneration===AUTH_GENERATION) observeDiagnosticResponse(diagnosticRoute,method,res.status,diagnosticStarted,code);
     const error=new Error(m);
     error.status=res.status;
     // The stable refusal code, when the route sent one. A caller that has a

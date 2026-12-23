@@ -439,6 +439,7 @@
     "sharing_start_capacity",
     "sharing_start_conflict",
     "sharing_start_deadline",
+    "sharing_start_dolby_vision_unsupported",
     "sharing_start_relocate_unassigned",
     "sharing_start_unavailable",
     "sharing_start_unresolved",

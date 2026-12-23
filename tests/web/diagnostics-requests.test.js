@@ -55,6 +55,7 @@ test('every movie-start request is classed as playback and Live TV as live_tv',(
     '/library-channels/abc/sessions':'playback',
     '/playback-handoffs':'playback',
     '/files/7/directory':'browse',
+    '/library-channels/abc/resolve':'playback',
     '/library-channels/abc':'browse',
     '/live-tv/channels/7.1/sessions':'live_tv',
     '/live-tv/sessions/abc/keepalive':'live_tv',
@@ -124,6 +125,30 @@ test('a Live TV answer that settles after a sign-out is not recorded',async()=>{
   f.replies.push(async()=>{f.run('AUTH_GENERATION=3');throw new TypeError('Failed to fetch');});
   await assert.rejects(f.run('liveTvRequest("/live-tv/sessions/abc/keepalive","PUT",15000)'));
   assert.equal(f.requests().length,0);
+});
+
+test('a refusal whose body settles after a sign-out is not recorded',async()=>{
+  for(const status of [401,503]){
+    const f=environment();
+    f.replies.push(async()=>({ok:false,status,headers:{get:()=>null},
+      text:async()=>{f.run('AUTH_GENERATION=2');return JSON.stringify({code:'startup_timeout',message:'x'});}}));
+    await assert.rejects(f.run('api("/files/7/hls/sessions",{method:"POST",body:{}})'));
+    assert.equal(f.requests().length,0,String(status));
+  }
+  // The `/me` probe of a kept session ends it before the outer refusal is read.
+  const f=environment();
+  f.run('logout=async()=>{AUTH_GENERATION++;}');
+  f.refuse(401,{code:'cluster_unavailable',message:'x'});f.refuse(401,{code:'session_expired',message:'x'});
+  await assert.rejects(f.run('api("/cluster/status",{keepSessionOn401:true})'));
+  assert.deepEqual([...f.requests()].map(e=>e.facts.route),['auth'],'only the probe, sent and answered under its own sign-in');
+});
+
+test('a change refused while the old stream is attached leaves no stale owner',()=>{
+  const f=environment();
+  f.run('PLAYER={method:"transcode",fileId:7,sessionId:null,mediaAttachment:{id:1}};CinemaDiagnostics.attach(PLAYER.mediaAttachment,AUTH_GENERATION);newAttempt("quality");');
+  // Opening another title fences the attachment (decode-tiers.js).
+  f.run('PLAYER.mediaAttachment=null;clientLog({level:"error",event:"stream_refused",attempt:PLAYER.attemptId,session:null})');
+  assert.equal(f.events().filter(e=>e.domain==='playback').length,0);
 });
 
 test('a start that fails before media attaches still records a failed playback event',()=>{

@@ -190,8 +190,9 @@ impl ApiErrorCode {
             plurx_core::diagnostics::api_error_code(code),
             "typed code `{code}` is missing from crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json"
         );
-        // A debug daemon (integration tests, a developer's server) says so
-        // without turning the refusal into a dropped connection.
+        // A developer's debug daemon says so without turning the refusal into a
+        // dropped connection. An integration-test daemon is built with
+        // `test-support`, so there the assert above fails the test instead.
         #[cfg(all(debug_assertions, not(any(test, feature = "test-support"))))]
         if !plurx_core::diagnostics::api_error_code(code) {
             tracing::error!(

@@ -1607,6 +1607,10 @@ impl TranscodeManager {
                             && candidate.decoder_compatible
                     }))
             {
+                // A rung ordinary H.264 already covers is not an omission.
+                if !decoder_compatible {
+                    omissions.note(height, hdr_requested, Omit::BaselineNotDecodable, None);
+                }
                 continue;
             }
             let reorder_frames = reorder_frames && !constrained_baseline;
@@ -1865,7 +1869,12 @@ impl TranscodeManager {
                 result.splice(0..0, hints);
             }
         }
-        Self::log_catalog_omissions(file.id, result.len(), &omissions);
+        Self::log_catalog_omissions(
+            file.id,
+            result.len(),
+            &omissions,
+            selected_unavailable.as_deref(),
+        );
         ResolvedQualityCatalog {
             selected_unavailable,
             candidates: result,
@@ -1891,7 +1900,7 @@ impl TranscodeManager {
         file_id: i64,
         omissions: crate::media_pool::CatalogOmissions,
     ) -> ResolvedQualityCatalog {
-        Self::log_catalog_omissions(file_id, 0, &omissions);
+        Self::log_catalog_omissions(file_id, 0, &omissions, None);
         ResolvedQualityCatalog {
             selected_unavailable: None,
             candidates: Vec::new(),
@@ -1908,11 +1917,13 @@ impl TranscodeManager {
         file_id: i64,
         candidates: usize,
         omissions: &crate::media_pool::CatalogOmissions,
+        selected_unavailable: Option<&str>,
     ) {
         let summary = crate::media_pool::catalog_omission_summary(&omissions.omissions);
         if candidates == 0 {
             tracing::warn!(target: "plurxd::transcode", file_id, omissions = %summary,
-                details = ?omissions.details, "quality catalog resolved no candidates");
+                details = ?omissions.details, selected_unavailable,
+                "quality catalog resolved no candidates");
         } else {
             tracing::debug!(target: "plurxd::transcode", file_id, candidates, omissions = %summary,
                 details = ?omissions.details, "quality catalog omitted rungs");
