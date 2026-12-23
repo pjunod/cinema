@@ -1008,7 +1008,7 @@ catalog|category@390x780|dom|select > option[text]|4
 catalog|category@390x780|dom|select#library-scope > option[text]|3
 catalog|category@390x780|dom|select[aria-label=*] > option[text]|17
 catalog|category@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-catalog|category@390x780|dom|span#activity.activity.on > span.spin|1
+catalog|category@390x780|dom|span#activity.activity.on > span.idledot|1
 catalog|category@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 catalog|category@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 catalog|category@390x780|dom|span.off.px-ltab[aria-disabled=true text] > span.px-soon[aria-hidden=true text]|2
@@ -1303,7 +1303,7 @@ catalog|home@390x780|dom|nav.px-tabs[aria-label=*] > button.px-tab[aria-expanded
 catalog|home@390x780|dom|nav.px-tabs[aria-label=*] > button.px-tab[type=button]|1
 catalog|home@390x780|dom|select > option[text]|2
 catalog|home@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-catalog|home@390x780|dom|span#activity.activity.on > span.spin|1
+catalog|home@390x780|dom|span#activity.activity.on > span.idledot|1
 catalog|home@390x780|dom|svg.px-ico[aria-hidden=true] > circle|3
 catalog|home@390x780|dom|svg.px-ico[aria-hidden=true] > path|14
 catalog|home@390x780|dom|svg.px-ico[aria-hidden=true] > rect|17
@@ -1696,7 +1696,7 @@ catalog|item@390x780|dom|section.media-preparation-main[aria-label=*] > div.anal
 catalog|item@390x780|dom|section.media-preparation-main[aria-label=*] > div.prep-heading|1
 catalog|item@390x780|dom|section.media-preparation-main[aria-label=*] > p.muted.prep-intro[text]|1
 catalog|item@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-catalog|item@390x780|dom|span#activity.activity.on > span.spin|1
+catalog|item@390x780|dom|span#activity.activity.on > span.idledot|1
 catalog|item@390x780|dom|span.ai-caption-item > button.ghost.sm[type=button text]|1
 catalog|item@390x780|dom|span.ai-caption-item > span[role=status]|1
 catalog|item@390x780|dom|span.ai-caption-item > span|1
@@ -2054,7 +2054,7 @@ catalog|library@390x780|dom|select > option[text]|4
 catalog|library@390x780|dom|select#library-scope > option[text]|2
 catalog|library@390x780|dom|select[aria-label=*] > option[text]|17
 catalog|library@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-catalog|library@390x780|dom|span#activity.activity.on > span.spin|1
+catalog|library@390x780|dom|span#activity.activity.on > span.idledot|1
 catalog|library@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 catalog|library@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 catalog|library@390x780|dom|span.off.px-ltab[aria-disabled=true text] > span.px-soon[aria-hidden=true text]|2
@@ -3186,7 +3186,7 @@ catalog|search@390x780|dom|section.search-group > div.grid|2
 catalog|search@390x780|dom|section.search-group > h2[text]|2
 catalog|search@390x780|dom|select#search-kind > option[text]|3
 catalog|search@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-catalog|search@390x780|dom|span#activity.activity.on > span.spin|1
+catalog|search@390x780|dom|span#activity.activity.on > span.idledot|1
 catalog|search@390x780|dom|svg.px-ico[aria-hidden=true] > circle|3
 catalog|search@390x780|dom|svg.px-ico[aria-hidden=true] > path|12
 catalog|search@390x780|dom|svg.px-ico[aria-hidden=true] > rect|15
@@ -4548,7 +4548,7 @@ classic|category@1280x860|dom|select > option[text]|9
 classic|category@1280x860|dom|select#library-scope > option[text]|3
 classic|category@1280x860|dom|select[aria-label=*] > option[text]|12
 classic|category@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-classic|category@1280x860|dom|span#activity.activity.on > span.spin|1
+classic|category@1280x860|dom|span#activity.activity.on > span.idledot|1
 classic|category@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 classic|category@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 classic|category@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|1
@@ -4698,7 +4698,7 @@ classic|category@390x780|dom|select > option[text]|9
 classic|category@390x780|dom|select#library-scope > option[text]|3
 classic|category@390x780|dom|select[aria-label=*] > option[text]|12
 classic|category@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-classic|category@390x780|dom|span#activity.activity.on > span.spin|1
+classic|category@390x780|dom|span#activity.activity.on > span.idledot|1
 classic|category@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 classic|category@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 classic|category@390x780|dom|svg.px-ico[aria-hidden=true] > circle|1
@@ -4816,7 +4816,7 @@ classic|home@1280x860|dom|nav > a.active[text]|1
 classic|home@1280x860|dom|nav > a[text]|6
 classic|home@1280x860|dom|select > option[text]|2
 classic|home@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-classic|home@1280x860|dom|span#activity.activity.on > span.spin|1
+classic|home@1280x860|dom|span#activity.activity.on > span.idledot|1
 classic|home@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|1
 classic|home@1280x860|dom|svg.px-ico[aria-hidden=true] > path|1
 classic|home@1280x860|focus|000|a.logo "cinema"
@@ -4935,7 +4935,7 @@ classic|home@390x780|dom|nav > a.active[text]|1
 classic|home@390x780|dom|nav > a[text]|6
 classic|home@390x780|dom|select > option[text]|2
 classic|home@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-classic|home@390x780|dom|span#activity.activity.on > span.spin|1
+classic|home@390x780|dom|span#activity.activity.on > span.idledot|1
 classic|home@390x780|dom|svg.px-ico[aria-hidden=true] > circle|1
 classic|home@390x780|dom|svg.px-ico[aria-hidden=true] > path|1
 classic|home@390x780|focus|000|a.logo "cinema"
@@ -5094,7 +5094,7 @@ classic|item@1280x860|dom|section.media-preparation-main[aria-label=*] > div.ana
 classic|item@1280x860|dom|section.media-preparation-main[aria-label=*] > div.prep-heading|1
 classic|item@1280x860|dom|section.media-preparation-main[aria-label=*] > p.muted.prep-intro[text]|1
 classic|item@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-classic|item@1280x860|dom|span#activity.activity.on > span.spin|1
+classic|item@1280x860|dom|span#activity.activity.on > span.idledot|1
 classic|item@1280x860|dom|span.ai-caption-item > button.ghost.sm[type=button text]|1
 classic|item@1280x860|dom|span.ai-caption-item > span[role=status]|1
 classic|item@1280x860|dom|span.ai-caption-item > span|1
@@ -5275,7 +5275,7 @@ classic|item@390x780|dom|section.media-preparation-main[aria-label=*] > div.anal
 classic|item@390x780|dom|section.media-preparation-main[aria-label=*] > div.prep-heading|1
 classic|item@390x780|dom|section.media-preparation-main[aria-label=*] > p.muted.prep-intro[text]|1
 classic|item@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-classic|item@390x780|dom|span#activity.activity.on > span.spin|1
+classic|item@390x780|dom|span#activity.activity.on > span.idledot|1
 classic|item@390x780|dom|span.ai-caption-item > button.ghost.sm[type=button text]|1
 classic|item@390x780|dom|span.ai-caption-item > span[role=status]|1
 classic|item@390x780|dom|span.ai-caption-item > span|1
@@ -5431,7 +5431,7 @@ classic|library@1280x860|dom|select > option[text]|9
 classic|library@1280x860|dom|select#library-scope > option[text]|2
 classic|library@1280x860|dom|select[aria-label=*] > option[text]|12
 classic|library@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-classic|library@1280x860|dom|span#activity.activity.on > span.spin|1
+classic|library@1280x860|dom|span#activity.activity.on > span.idledot|1
 classic|library@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 classic|library@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 classic|library@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|1
@@ -5571,7 +5571,7 @@ classic|library@390x780|dom|select > option[text]|9
 classic|library@390x780|dom|select#library-scope > option[text]|2
 classic|library@390x780|dom|select[aria-label=*] > option[text]|12
 classic|library@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-classic|library@390x780|dom|span#activity.activity.on > span.spin|1
+classic|library@390x780|dom|span#activity.activity.on > span.idledot|1
 classic|library@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 classic|library@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 classic|library@390x780|dom|svg.px-ico[aria-hidden=true] > circle|1
@@ -6445,7 +6445,7 @@ classic|search@1280x860|dom|section.search-group > div.grid|2
 classic|search@1280x860|dom|section.search-group > h2[text]|2
 classic|search@1280x860|dom|select#search-kind > option[text]|3
 classic|search@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-classic|search@1280x860|dom|span#activity.activity.on > span.spin|1
+classic|search@1280x860|dom|span#activity.activity.on > span.idledot|1
 classic|search@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|1
 classic|search@1280x860|dom|svg.px-ico[aria-hidden=true] > path|1
 classic|search@1280x860|focus|000|a.logo "cinema"
@@ -6531,7 +6531,7 @@ classic|search@390x780|dom|section.search-group > div.grid|2
 classic|search@390x780|dom|section.search-group > h2[text]|2
 classic|search@390x780|dom|select#search-kind > option[text]|3
 classic|search@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-classic|search@390x780|dom|span#activity.activity.on > span.spin|1
+classic|search@390x780|dom|span#activity.activity.on > span.idledot|1
 classic|search@390x780|dom|svg.px-ico[aria-hidden=true] > circle|1
 classic|search@390x780|dom|svg.px-ico[aria-hidden=true] > path|1
 classic|search@390x780|focus|000|a.logo "cinema"
@@ -7992,7 +7992,7 @@ marquee|category@1280x860|dom|select > option[text]|9
 marquee|category@1280x860|dom|select#library-scope > option[text]|3
 marquee|category@1280x860|dom|select[aria-label=*] > option[text]|12
 marquee|category@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-marquee|category@1280x860|dom|span#activity.activity.on > span.spin|1
+marquee|category@1280x860|dom|span#activity.activity.on > span.idledot|1
 marquee|category@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 marquee|category@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 marquee|category@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|6
@@ -8185,7 +8185,7 @@ marquee|category@390x780|dom|select > option[text]|9
 marquee|category@390x780|dom|select#library-scope > option[text]|3
 marquee|category@390x780|dom|select[aria-label=*] > option[text]|12
 marquee|category@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-marquee|category@390x780|dom|span#activity.activity.on > span.spin|1
+marquee|category@390x780|dom|span#activity.activity.on > span.idledot|1
 marquee|category@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 marquee|category@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 marquee|category@390x780|dom|svg.px-ico[aria-hidden=true] > circle|6
@@ -8345,7 +8345,7 @@ marquee|home@1280x860|dom|nav#marquee-tabs.mq-tabs[aria-label=*] > button.mq-lin
 marquee|home@1280x860|dom|nav.mq-nav[aria-labelledby=*] > a.mq-link|1
 marquee|home@1280x860|dom|select > option[text]|2
 marquee|home@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-marquee|home@1280x860|dom|span#activity.activity.on > span.spin|1
+marquee|home@1280x860|dom|span#activity.activity.on > span.idledot|1
 marquee|home@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|6
 marquee|home@1280x860|dom|svg.px-ico[aria-hidden=true] > path|23
 marquee|home@1280x860|dom|svg.px-ico[aria-hidden=true] > rect|25
@@ -8514,7 +8514,7 @@ marquee|home@390x780|dom|nav#marquee-tabs.mq-tabs[aria-label=*] > button.mq-link
 marquee|home@390x780|dom|nav.mq-nav[aria-labelledby=*] > a.mq-link|1
 marquee|home@390x780|dom|select > option[text]|2
 marquee|home@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-marquee|home@390x780|dom|span#activity.activity.on > span.spin|1
+marquee|home@390x780|dom|span#activity.activity.on > span.idledot|1
 marquee|home@390x780|dom|svg.px-ico[aria-hidden=true] > circle|6
 marquee|home@390x780|dom|svg.px-ico[aria-hidden=true] > path|23
 marquee|home@390x780|dom|svg.px-ico[aria-hidden=true] > rect|25
@@ -8723,7 +8723,7 @@ marquee|item@1280x860|dom|section.media-preparation-main[aria-label=*] > div.ana
 marquee|item@1280x860|dom|section.media-preparation-main[aria-label=*] > div.prep-heading|1
 marquee|item@1280x860|dom|section.media-preparation-main[aria-label=*] > p.muted.prep-intro[text]|1
 marquee|item@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-marquee|item@1280x860|dom|span#activity.activity.on > span.spin|1
+marquee|item@1280x860|dom|span#activity.activity.on > span.idledot|1
 marquee|item@1280x860|dom|span.ai-caption-item > button.ghost.sm[type=button text]|1
 marquee|item@1280x860|dom|span.ai-caption-item > span[role=status]|1
 marquee|item@1280x860|dom|span.ai-caption-item > span|1
@@ -8957,7 +8957,7 @@ marquee|item@390x780|dom|section.media-preparation-main[aria-label=*] > div.anal
 marquee|item@390x780|dom|section.media-preparation-main[aria-label=*] > div.prep-heading|1
 marquee|item@390x780|dom|section.media-preparation-main[aria-label=*] > p.muted.prep-intro[text]|1
 marquee|item@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-marquee|item@390x780|dom|span#activity.activity.on > span.spin|1
+marquee|item@390x780|dom|span#activity.activity.on > span.idledot|1
 marquee|item@390x780|dom|span.ai-caption-item > button.ghost.sm[type=button text]|1
 marquee|item@390x780|dom|span.ai-caption-item > span[role=status]|1
 marquee|item@390x780|dom|span.ai-caption-item > span|1
@@ -9148,7 +9148,7 @@ marquee|library@1280x860|dom|select > option[text]|9
 marquee|library@1280x860|dom|select#library-scope > option[text]|2
 marquee|library@1280x860|dom|select[aria-label=*] > option[text]|12
 marquee|library@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-marquee|library@1280x860|dom|span#activity.activity.on > span.spin|1
+marquee|library@1280x860|dom|span#activity.activity.on > span.idledot|1
 marquee|library@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 marquee|library@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 marquee|library@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|6
@@ -9336,7 +9336,7 @@ marquee|library@390x780|dom|select > option[text]|9
 marquee|library@390x780|dom|select#library-scope > option[text]|2
 marquee|library@390x780|dom|select[aria-label=*] > option[text]|12
 marquee|library@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-marquee|library@390x780|dom|span#activity.activity.on > span.spin|1
+marquee|library@390x780|dom|span#activity.activity.on > span.idledot|1
 marquee|library@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 marquee|library@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 marquee|library@390x780|dom|svg.px-ico[aria-hidden=true] > circle|6
@@ -10513,7 +10513,7 @@ marquee|search@1280x860|dom|section.search-group > div.grid|2
 marquee|search@1280x860|dom|section.search-group > h2[text]|2
 marquee|search@1280x860|dom|select#search-kind > option[text]|3
 marquee|search@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-marquee|search@1280x860|dom|span#activity.activity.on > span.spin|1
+marquee|search@1280x860|dom|span#activity.activity.on > span.idledot|1
 marquee|search@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|6
 marquee|search@1280x860|dom|svg.px-ico[aria-hidden=true] > path|17
 marquee|search@1280x860|dom|svg.px-ico[aria-hidden=true] > rect|19
@@ -10635,7 +10635,7 @@ marquee|search@390x780|dom|section.search-group > div.grid|2
 marquee|search@390x780|dom|section.search-group > h2[text]|2
 marquee|search@390x780|dom|select#search-kind > option[text]|3
 marquee|search@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-marquee|search@390x780|dom|span#activity.activity.on > span.spin|1
+marquee|search@390x780|dom|span#activity.activity.on > span.idledot|1
 marquee|search@390x780|dom|svg.px-ico[aria-hidden=true] > circle|6
 marquee|search@390x780|dom|svg.px-ico[aria-hidden=true] > path|17
 marquee|search@390x780|dom|svg.px-ico[aria-hidden=true] > rect|19
@@ -12118,7 +12118,7 @@ meridian|category@1280x860|dom|select > option[text]|9
 meridian|category@1280x860|dom|select#library-scope > option[text]|3
 meridian|category@1280x860|dom|select[aria-label=*] > option[text]|12
 meridian|category@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-meridian|category@1280x860|dom|span#activity.activity.on > span.spin|1
+meridian|category@1280x860|dom|span#activity.activity.on > span.idledot|1
 meridian|category@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 meridian|category@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 meridian|category@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|3
@@ -12291,7 +12291,7 @@ meridian|category@390x780|dom|select > option[text]|9
 meridian|category@390x780|dom|select#library-scope > option[text]|3
 meridian|category@390x780|dom|select[aria-label=*] > option[text]|12
 meridian|category@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-meridian|category@390x780|dom|span#activity.activity.on > span.spin|1
+meridian|category@390x780|dom|span#activity.activity.on > span.idledot|1
 meridian|category@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 meridian|category@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 meridian|category@390x780|dom|svg.px-ico[aria-hidden=true] > circle|3
@@ -12436,7 +12436,7 @@ meridian|home@1280x860|dom|section.th-hero.th-noart[aria-label=*] > div.th-fg|1
 meridian|home@1280x860|dom|section.th-hero.th-noart[aria-label=*] > div.th-scrim[aria-hidden=true]|1
 meridian|home@1280x860|dom|select > option[text]|2
 meridian|home@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-meridian|home@1280x860|dom|span#activity.activity.on > span.spin|1
+meridian|home@1280x860|dom|span#activity.activity.on > span.idledot|1
 meridian|home@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|3
 meridian|home@1280x860|dom|svg.px-ico[aria-hidden=true] > path|12
 meridian|home@1280x860|dom|svg.px-ico[aria-hidden=true] > rect|13
@@ -12592,7 +12592,7 @@ meridian|home@390x780|dom|section.th-hero.th-noart[aria-label=*] > div.th-fg|1
 meridian|home@390x780|dom|section.th-hero.th-noart[aria-label=*] > div.th-scrim[aria-hidden=true]|1
 meridian|home@390x780|dom|select > option[text]|2
 meridian|home@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-meridian|home@390x780|dom|span#activity.activity.on > span.spin|1
+meridian|home@390x780|dom|span#activity.activity.on > span.idledot|1
 meridian|home@390x780|dom|svg.px-ico[aria-hidden=true] > circle|3
 meridian|home@390x780|dom|svg.px-ico[aria-hidden=true] > path|12
 meridian|home@390x780|dom|svg.px-ico[aria-hidden=true] > rect|13
@@ -12768,7 +12768,7 @@ meridian|item@1280x860|dom|section.media-preparation-main[aria-label=*] > div.an
 meridian|item@1280x860|dom|section.media-preparation-main[aria-label=*] > div.prep-heading|1
 meridian|item@1280x860|dom|section.media-preparation-main[aria-label=*] > p.muted.prep-intro[text]|1
 meridian|item@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-meridian|item@1280x860|dom|span#activity.activity.on > span.spin|1
+meridian|item@1280x860|dom|span#activity.activity.on > span.idledot|1
 meridian|item@1280x860|dom|span.ai-caption-item > button.ghost.sm[type=button text]|1
 meridian|item@1280x860|dom|span.ai-caption-item > span[role=status]|1
 meridian|item@1280x860|dom|span.ai-caption-item > span|1
@@ -12972,7 +12972,7 @@ meridian|item@390x780|dom|section.media-preparation-main[aria-label=*] > div.ana
 meridian|item@390x780|dom|section.media-preparation-main[aria-label=*] > div.prep-heading|1
 meridian|item@390x780|dom|section.media-preparation-main[aria-label=*] > p.muted.prep-intro[text]|1
 meridian|item@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-meridian|item@390x780|dom|span#activity.activity.on > span.spin|1
+meridian|item@390x780|dom|span#activity.activity.on > span.idledot|1
 meridian|item@390x780|dom|span.ai-caption-item > button.ghost.sm[type=button text]|1
 meridian|item@390x780|dom|span.ai-caption-item > span[role=status]|1
 meridian|item@390x780|dom|span.ai-caption-item > span|1
@@ -13146,7 +13146,7 @@ meridian|library@1280x860|dom|select > option[text]|9
 meridian|library@1280x860|dom|select#library-scope > option[text]|2
 meridian|library@1280x860|dom|select[aria-label=*] > option[text]|12
 meridian|library@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-meridian|library@1280x860|dom|span#activity.activity.on > span.spin|1
+meridian|library@1280x860|dom|span#activity.activity.on > span.idledot|1
 meridian|library@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 meridian|library@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 meridian|library@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|3
@@ -13312,7 +13312,7 @@ meridian|library@390x780|dom|select > option[text]|9
 meridian|library@390x780|dom|select#library-scope > option[text]|2
 meridian|library@390x780|dom|select[aria-label=*] > option[text]|12
 meridian|library@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-meridian|library@390x780|dom|span#activity.activity.on > span.spin|1
+meridian|library@390x780|dom|span#activity.activity.on > span.idledot|1
 meridian|library@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 meridian|library@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 meridian|library@390x780|dom|svg.px-ico[aria-hidden=true] > circle|3
@@ -14293,7 +14293,7 @@ meridian|search@1280x860|dom|section.search-group > div.grid|2
 meridian|search@1280x860|dom|section.search-group > h2[text]|2
 meridian|search@1280x860|dom|select#search-kind > option[text]|3
 meridian|search@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-meridian|search@1280x860|dom|span#activity.activity.on > span.spin|1
+meridian|search@1280x860|dom|span#activity.activity.on > span.idledot|1
 meridian|search@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|3
 meridian|search@1280x860|dom|svg.px-ico[aria-hidden=true] > path|9
 meridian|search@1280x860|dom|svg.px-ico[aria-hidden=true] > rect|10
@@ -14397,7 +14397,7 @@ meridian|search@390x780|dom|section.search-group > div.grid|2
 meridian|search@390x780|dom|section.search-group > h2[text]|2
 meridian|search@390x780|dom|select#search-kind > option[text]|3
 meridian|search@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-meridian|search@390x780|dom|span#activity.activity.on > span.spin|1
+meridian|search@390x780|dom|span#activity.activity.on > span.idledot|1
 meridian|search@390x780|dom|svg.px-ico[aria-hidden=true] > circle|3
 meridian|search@390x780|dom|svg.px-ico[aria-hidden=true] > path|9
 meridian|search@390x780|dom|svg.px-ico[aria-hidden=true] > rect|10
@@ -15720,7 +15720,7 @@ theater|category@1280x860|dom|select > option[text]|4
 theater|category@1280x860|dom|select#library-scope > option[text]|3
 theater|category@1280x860|dom|select[aria-label=*] > option[text]|17
 theater|category@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-theater|category@1280x860|dom|span#activity.activity.on > span.spin|1
+theater|category@1280x860|dom|span#activity.activity.on > span.idledot|1
 theater|category@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 theater|category@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 theater|category@1280x860|dom|span.th-cpair > select[aria-label=*]|2
@@ -15871,7 +15871,7 @@ theater|category@390x780|dom|select > option[text]|4
 theater|category@390x780|dom|select#library-scope > option[text]|3
 theater|category@390x780|dom|select[aria-label=*] > option[text]|17
 theater|category@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-theater|category@390x780|dom|span#activity.activity.on > span.spin|1
+theater|category@390x780|dom|span#activity.activity.on > span.idledot|1
 theater|category@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 theater|category@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 theater|category@390x780|dom|span.th-cpair > select[aria-label=*]|2
@@ -16005,7 +16005,7 @@ theater|home@1280x860|dom|section.th-hero.th-noart[aria-label=*] > div.th-fg|1
 theater|home@1280x860|dom|section.th-hero.th-noart[aria-label=*] > div.th-scrim[aria-hidden=true]|1
 theater|home@1280x860|dom|select > option[text]|2
 theater|home@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-theater|home@1280x860|dom|span#activity.activity.on > span.spin|1
+theater|home@1280x860|dom|span#activity.activity.on > span.idledot|1
 theater|home@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|1
 theater|home@1280x860|dom|svg.px-ico[aria-hidden=true] > path|1
 theater|home@1280x860|focus|000|a.logo "cinema"
@@ -16139,7 +16139,7 @@ theater|home@390x780|dom|section.th-hero.th-noart[aria-label=*] > div.th-fg|1
 theater|home@390x780|dom|section.th-hero.th-noart[aria-label=*] > div.th-scrim[aria-hidden=true]|1
 theater|home@390x780|dom|select > option[text]|2
 theater|home@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-theater|home@390x780|dom|span#activity.activity.on > span.spin|1
+theater|home@390x780|dom|span#activity.activity.on > span.idledot|1
 theater|home@390x780|dom|svg.px-ico[aria-hidden=true] > circle|1
 theater|home@390x780|dom|svg.px-ico[aria-hidden=true] > path|1
 theater|home@390x780|focus|000|a.logo "cinema"
@@ -16304,7 +16304,7 @@ theater|item@1280x860|dom|section.media-preparation-main[aria-label=*] > div.ana
 theater|item@1280x860|dom|section.media-preparation-main[aria-label=*] > div.prep-heading|1
 theater|item@1280x860|dom|section.media-preparation-main[aria-label=*] > p.muted.prep-intro[text]|1
 theater|item@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-theater|item@1280x860|dom|span#activity.activity.on > span.spin|1
+theater|item@1280x860|dom|span#activity.activity.on > span.idledot|1
 theater|item@1280x860|dom|span.ai-caption-item > button.ghost.sm[type=button text]|1
 theater|item@1280x860|dom|span.ai-caption-item > span[role=status]|1
 theater|item@1280x860|dom|span.ai-caption-item > span|1
@@ -16487,7 +16487,7 @@ theater|item@390x780|dom|section.media-preparation-main[aria-label=*] > div.anal
 theater|item@390x780|dom|section.media-preparation-main[aria-label=*] > div.prep-heading|1
 theater|item@390x780|dom|section.media-preparation-main[aria-label=*] > p.muted.prep-intro[text]|1
 theater|item@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-theater|item@390x780|dom|span#activity.activity.on > span.spin|1
+theater|item@390x780|dom|span#activity.activity.on > span.idledot|1
 theater|item@390x780|dom|span.ai-caption-item > button.ghost.sm[type=button text]|1
 theater|item@390x780|dom|span.ai-caption-item > span[role=status]|1
 theater|item@390x780|dom|span.ai-caption-item > span|1
@@ -16642,7 +16642,7 @@ theater|library@1280x860|dom|select > option[text]|4
 theater|library@1280x860|dom|select#library-scope > option[text]|2
 theater|library@1280x860|dom|select[aria-label=*] > option[text]|17
 theater|library@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-theater|library@1280x860|dom|span#activity.activity.on > span.spin|1
+theater|library@1280x860|dom|span#activity.activity.on > span.idledot|1
 theater|library@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 theater|library@1280x860|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 theater|library@1280x860|dom|span.th-cpair > select[aria-label=*]|2
@@ -16783,7 +16783,7 @@ theater|library@390x780|dom|select > option[text]|4
 theater|library@390x780|dom|select#library-scope > option[text]|2
 theater|library@390x780|dom|select[aria-label=*] > option[text]|17
 theater|library@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-theater|library@390x780|dom|span#activity.activity.on > span.spin|1
+theater|library@390x780|dom|span#activity.activity.on > span.idledot|1
 theater|library@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=false text]|1
 theater|library@390x780|dom|span.library-view-toggle[role=group aria-label=*] > button.ghost.sm[aria-pressed=true text]|1
 theater|library@390x780|dom|span.th-cpair > select[aria-label=*]|2
@@ -17666,7 +17666,7 @@ theater|search@1280x860|dom|section.search-group > div.grid|2
 theater|search@1280x860|dom|section.search-group > h2[text]|2
 theater|search@1280x860|dom|select#search-kind > option[text]|3
 theater|search@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
-theater|search@1280x860|dom|span#activity.activity.on > span.spin|1
+theater|search@1280x860|dom|span#activity.activity.on > span.idledot|1
 theater|search@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|1
 theater|search@1280x860|dom|svg.px-ico[aria-hidden=true] > path|1
 theater|search@1280x860|focus|000|a.logo "cinema"
@@ -17752,7 +17752,7 @@ theater|search@390x780|dom|section.search-group > div.grid|2
 theater|search@390x780|dom|section.search-group > h2[text]|2
 theater|search@390x780|dom|select#search-kind > option[text]|3
 theater|search@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
-theater|search@390x780|dom|span#activity.activity.on > span.spin|1
+theater|search@390x780|dom|span#activity.activity.on > span.idledot|1
 theater|search@390x780|dom|svg.px-ico[aria-hidden=true] > circle|1
 theater|search@390x780|dom|svg.px-ico[aria-hidden=true] > path|1
 theater|search@390x780|focus|000|a.logo "cinema"
