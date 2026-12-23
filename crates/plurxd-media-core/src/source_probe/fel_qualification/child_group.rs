@@ -400,11 +400,18 @@ mod tests {
         let group = runtime.block_on(bounded::with_original_work_keeper(keeper, start(&probe)));
         // Dropped on a thread with no runtime entered, as at shutdown.
         drop(group);
+        assert!(held.upgrade().is_none(), "nothing is left to hold it");
+        // The killed leader may exit before the drop's one look at it. It is
+        // then reaped there and nothing is uncertain; otherwise the keeper is
+        // told, once, that the work outlived the group.
+        let uncertainty = probe.uncertainty.lock().expect("probe").clone();
+        if probe.released_after_reap.load(Ordering::SeqCst) && uncertainty.is_empty() {
+            return;
+        }
         assert_eq!(
-            *probe.uncertainty.lock().expect("probe"),
+            uncertainty,
             vec![OriginalWorkUncertainty::RuntimeUnavailable]
         );
-        assert!(held.upgrade().is_none(), "nothing is left to hold it");
         drop(runtime);
     }
 }
