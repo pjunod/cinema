@@ -10138,7 +10138,7 @@ mod funded_origin_response_tests {
             future: Some(Box::pin(CompletedActivation {
                 output: Some(ApiError::typed_detail(
                     StatusCode::CONFLICT,
-                    "sharing_start_conflict",
+                    "startup_timeout",
                     "same rich output",
                     serde_json::json!({"reason": "x".repeat(4096)}),
                 )),
