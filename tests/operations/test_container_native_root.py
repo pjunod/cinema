@@ -439,6 +439,7 @@ class CheckTests(KitCase):
         }
         self.host.put("/proc/77/status", "Uid:\t1000\t1000\t1000\t1000\nCapBnd:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\n")
         self.host.put("/proc/77/cgroup", "0::/plurx.slice/plurx-cinema.slice/docker-abc.scope\n")
+        self.host.put("/proc/77/comm", "plurxd\n")
         self.holder = 88
         self.start_time(77, 5000)
         self.start_time(88, 4000)
@@ -518,16 +519,22 @@ class CheckTests(KitCase):
 
     def test_with_dockers_init_the_daemon_is_its_child(self):
         """Docker names the init; every row must look at plurxd itself."""
-        self.container["HostConfig"]["Init"] = True
+        # Even when Docker reports no init, PID 1 must be plurxd.
         self.container["State"]["Pid"] = 70
+        self.host.put("/proc/70/comm", "docker-init\n")
         self.host.put("/proc/70/task/70/children", "71 72 77 \n")  # 71 has ended
         self.host.put("/proc/70/status", "Uid:\t0\t0\t0\t0\nCapBnd:\tff\nNoNewPrivs:\t0\nSeccomp:\t0\n")
         self.host.put("/proc/72/comm", "ffmpeg\n")
-        self.host.put("/proc/77/comm", "plurxd\n")
         self.assertEqual(self.failures(), {"no init"})
         self.start_time(77, 3000)
         self.assertEqual(self.failures(), {"no init", "same root"})
         self.host.put("/proc/77/comm", "sh\n")
+        self.assertEqual(self.failures(), {"container"})
+
+    def test_a_container_that_runs_something_else_is_not_the_daemon(self):
+        self.host.put("/proc/77/comm", "sleep\n")
+        self.assertEqual(self.failures(), {"container"})
+        self.host.path("/proc/77/comm").unlink()
         self.assertEqual(self.failures(), {"container"})
 
     def assert_each_alone(self, cases):
@@ -980,7 +987,7 @@ class ProofTests(unittest.TestCase):
         listing = "".join(f"m::{name}: test\n" for name in proof.ALL_TESTS)
 
         def answer(argv, options):
-            text = json.dumps([self.INSPECTED]) if argv[1] == "inspect" else "test result: ok. 13 passed; 0 failed"
+            text = json.dumps([self.INSPECTED]) if argv[1] == "inspect" else f"test result: ok. {len(proof.KERNEL_TESTS)} passed; 0 failed"
             return subprocess.CompletedProcess(argv, 0, text, None)
 
         subject, calls = self.proof_with_commands(answer)

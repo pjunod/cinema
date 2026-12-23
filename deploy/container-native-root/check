@@ -166,18 +166,18 @@ def host_rows(host: Host) -> list[Row]:
 def daemon_pid(host: Host, shown: dict) -> int:
     """The host pid of plurxd in an inspected container; 0 when there is none.
 
-    With Docker's init, `State.Pid` is that init and plurxd is its child. The
-    init also adopts orphans, so the child is chosen by name, the oldest first."""
-    top = shown["State"]["Pid"]
-    if not top or not shown["HostConfig"].get("Init"):
-        return top
-    for child in host.read(f"/proc/{top}/task/{top}/children").split():
+    `State.Pid` is PID 1 of the container, normally plurxd itself. Behind an
+    init it is that init, and plurxd is its child. An init also adopts orphans,
+    so the child is chosen by name, the oldest first."""
+    def read(path: str) -> str:
         try:
-            if host.read(f"/proc/{child}/comm").strip() == "plurxd":
-                return int(child)
+            return host.read(path).strip()
         except OSError:
-            continue  # it ended while being read
-    return 0
+            return ""  # it ended, or there is no container process at all
+
+    top = shown["State"]["Pid"]
+    return next((int(pid) for pid in (str(top), *read(f"/proc/{top}/task/{top}/children").split())
+                 if read(f"/proc/{pid}/comm") == "plurxd"), 0)
 
 
 def container_rows(host: Host, name: str) -> list[Row]:
@@ -192,10 +192,7 @@ def container_rows(host: Host, name: str) -> list[Row]:
     _row(rows, "container", f"start the {name} container", running)
     if not rows[0].ok:
         return rows
-    try:
-        pid = daemon_pid(host, seen)
-    except OSError:
-        pid = 0
+    pid = daemon_pid(host, seen)
     if not pid:
         rows[0] = Row("container", False, "no plurxd process in it", f"see `docker logs {name}`")
         return rows
@@ -222,8 +219,12 @@ def container_rows(host: Host, name: str) -> list[Row]:
 
     # plurxd must be PID 1. Unset is not enough: the engine's own default may
     # be an init, and `docker inspect` does not show that.
-    _row(rows, "no init", "set `init: false` and recreate the container: behind an init, a restarted daemon cannot prove that a crashed one's processes ended",
-         lambda: (settings.get("Init") is False, {False: "plurxd is PID 1", True: "an init is PID 1"}.get(settings.get("Init"), "init is unset, so the engine decides")))
+    def first():
+        if pid != seen["State"]["Pid"]:
+            return False, "PID 1 of the container is not plurxd"
+        return settings.get("Init") is False, f"plurxd is PID 1, init is {json.dumps(settings.get('Init'))}"
+
+    _row(rows, "no init", "set `init: false` and recreate the container: behind an init, a restarted daemon cannot prove that a crashed one's processes ended", first)
 
     def mount():
         at = [m for m in seen["Mounts"] if m["Destination"] == setup.MOUNT]

@@ -5252,7 +5252,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
 # Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
 # the delegated linger test adds one launching thread, two timers and a try_wait.
-"crates/plurx-core/src/process/contained_launch.rs" = 9
+# +2 test-only 5 ms polls in the kernel test for an uncollected root's status.
+"crates/plurx-core/src/process/contained_launch.rs" = 11
 # Test-only 5 ms poll until a killed child is a zombie; collection itself has no timer.
 "crates/plurx-core/src/process/containment/orphans.rs" = 1
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 8
@@ -9262,7 +9263,8 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
 # Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
 # the delegated linger test adds one launching thread, two timers and a try_wait.
-"crates/plurx-core/src/process/contained_launch.rs" = 8
+# +1 test-only try_wait: the owner still gets an uncollected root's status.
+"crates/plurx-core/src/process/contained_launch.rs" = 9
 # Test-only: owners kill and wait their own children after orphans were collected.
 "crates/plurx-core/src/process/containment/orphans.rs" = 3
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 3
@@ -9758,7 +9760,8 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 5
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
-"crates/plurx-core/src/process/contained_launch.rs" = 4
+# +1 test-only waitid with WNOWAIT, which looks at an exited root without collecting it.
+"crates/plurx-core/src/process/contained_launch.rs" = 5
 # One production waitid, which collects a leaf's proven orphans as PID 1; one test-only kill of an orphan.
 "crates/plurx-core/src/process/containment/orphans.rs" = 2
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 2

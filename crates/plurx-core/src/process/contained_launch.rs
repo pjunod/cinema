@@ -240,6 +240,8 @@ struct Custody {
 struct Root {
     pid: libc::pid_t,
     pidfd: Option<OwnedFd>,
+    /// This owner's wait returned the root. Its status can still be unknown.
+    reaped: bool,
     wait_status: Option<i32>,
 }
 
@@ -250,9 +252,18 @@ impl Root {
             .ok_or_else(|| io::Error::other("original pidfd unavailable"))
     }
 
+    /// An unrecognized status is an error on every call: the wait that returned
+    /// it cannot be repeated.
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
-        if self.wait_status.is_some() {
-            return Ok(self.wait_status);
+        if !self.try_reap()? {
+            return Ok(None);
+        }
+        self.wait_status.map(Some).ok_or_else(unrecognized_status)
+    }
+
+    fn try_reap(&mut self) -> io::Result<bool> {
+        if self.reaped {
+            return Ok(true);
         }
         loop {
             let mut information = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
@@ -267,7 +278,7 @@ impl Root {
             if result == 0 {
                 let observed_pid = unsafe { information.si_pid() };
                 if observed_pid == 0 {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 if observed_pid != self.pid {
                     return Err(io::Error::new(
@@ -275,10 +286,10 @@ impl Root {
                         "original pidfd returned inconsistent root identity",
                     ));
                 }
-                self.wait_status = Some(unix_wait_status(information.si_code, unsafe {
-                    information.si_status()
-                })?);
-                return Ok(self.wait_status);
+                self.reaped = true;
+                self.wait_status =
+                    unix_wait_status(information.si_code, unsafe { information.si_status() });
+                return Ok(true);
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::Interrupted {
@@ -288,7 +299,7 @@ impl Root {
     }
 
     fn request_kill(&self) -> io::Result<()> {
-        if self.wait_status.is_some() {
+        if self.reaped {
             return Ok(());
         }
         let result = unsafe {
@@ -312,16 +323,20 @@ impl Root {
     }
 }
 
-fn unix_wait_status(code: i32, status: i32) -> io::Result<i32> {
+fn unix_wait_status(code: i32, status: i32) -> Option<i32> {
     match code {
-        libc::CLD_EXITED if (0..=255).contains(&status) => Ok(status << 8),
-        libc::CLD_KILLED if (1..=64).contains(&status) => Ok(status),
-        libc::CLD_DUMPED if (1..=64).contains(&status) => Ok(status | 0x80),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "original pidfd returned no recognized terminal root status",
-        )),
+        libc::CLD_EXITED if (0..=255).contains(&status) => Some(status << 8),
+        libc::CLD_KILLED if (1..=64).contains(&status) => Some(status),
+        libc::CLD_DUMPED if (1..=64).contains(&status) => Some(status | 0x80),
+        _ => None,
     }
+}
+
+fn unrecognized_status() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "original pidfd returned no recognized terminal root status",
+    )
 }
 
 impl Custody {
@@ -331,7 +346,8 @@ impl Custody {
                 "original native control close is uncertain",
             ));
         }
-        if self.root.try_wait()?.is_none() {
+        // Closing needs the root gone, not its status, which try_wait reports.
+        if !self.root.try_reap()? {
             return Ok(false);
         }
         self.domain.root_collected();
@@ -592,7 +608,7 @@ impl OwnedContainedChild {
     #[cfg(test)]
     pub(super) fn try_native_extinction(&mut self) -> io::Result<Option<NativeDomainExtinction>> {
         self.custody.as_mut().map_or(Ok(None), |custody| {
-            if custody.root.wait_status.is_some() {
+            if custody.root.reaped {
                 custody.domain.root_collected();
             }
             custody.domain.try_extinction()
@@ -947,6 +963,7 @@ fn launch_prepared(
                     root: Root {
                         pid,
                         pidfd: Some(pidfd),
+                        reaped: false,
                         wait_status: None,
                     },
                     _slot: slot,
@@ -1093,7 +1110,23 @@ mod tests {
         assert_eq!(libc::WTERMSIG(killed), libc::SIGKILL);
         let dumped = unix_wait_status(libc::CLD_DUMPED, libc::SIGSEGV).unwrap();
         assert!(libc::WCOREDUMP(dumped));
-        assert!(unix_wait_status(libc::CLD_STOPPED, libc::SIGSTOP).is_err());
+        assert!(unix_wait_status(libc::CLD_STOPPED, libc::SIGSTOP).is_none());
+    }
+
+    #[test]
+    fn a_reaped_root_with_an_unrecognized_status_is_gone_but_never_reported_as_ended_well() {
+        let mut root = Root {
+            pid: 1,
+            pidfd: None,
+            reaped: true,
+            wait_status: None,
+        };
+        assert!(root.try_reap().unwrap());
+        for _ in 0..2 {
+            let error = root.try_wait().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+        root.request_kill().unwrap();
     }
 
     #[test]
@@ -1938,6 +1971,44 @@ mod tests {
             inode
         );
         assert!(child.try_native_extinction().unwrap().is_some());
+    }
+
+    #[test]
+    #[ignore = "requires explicit delegated cgroup2 root and clone3 as PID 1; an uncollected root keeps its status for its owner"]
+    fn strict_extinction_never_takes_the_status_of_an_uncollected_root() {
+        assert_eq!(std::process::id(), 1, "only PID 1 collects orphans");
+        let mut child = delegated_child("orphan", 64 * 1024 * 1024, 16);
+        let root = child.original_pidfd_copy().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Look at the exited root without collecting it.
+        loop {
+            let mut information = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PIDFD,
+                    root.as_raw_fd() as libc::id_t,
+                    &mut information,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            assert_eq!(result, 0, "{}", io::Error::last_os_error());
+            if unsafe { information.si_pid() } != 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "private root deadline");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(child.try_native_extinction().unwrap().is_none());
+        assert_eq!(
+            child.try_wait().unwrap(),
+            Some(0),
+            "the owner still gets the status of its own root"
+        );
+        child.request_kill().unwrap();
+        while child.try_native_extinction().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "adopted descendant deadline");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

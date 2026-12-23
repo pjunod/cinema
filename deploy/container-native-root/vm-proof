@@ -125,6 +125,7 @@ KERNEL_TESTS = (
     "strict_native_pids_limit_refuses_descendant_forks",
     "strict_root_exit_does_not_prove_descendant_extinction",
     "strict_drop_retains_original_domain_until_descendants_close",
+    "strict_extinction_never_takes_the_status_of_an_uncollected_root",
     "strict_exec_failure_retains_original_root_and_domain_custody",
     "strict_preclone_refusal_preserves_original_unentered_domain",
     "strict_sandbox_denies_controller_namespace_and_descriptor_escape",

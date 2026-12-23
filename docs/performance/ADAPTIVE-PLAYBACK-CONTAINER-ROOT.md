@@ -126,7 +126,8 @@ PID 1 of their container
 Behind an init, interrupted work would stay charged at least until the host
 reboots, and enough of it makes the daemon refuse new builds. An init is not
 needed either: as PID 1, plurxd collects the orphans of its contained producers
-itself. The example sets `init: false`, and `check` fails on anything else.
+itself. The example sets `init: false`, and `check`
+fails on anything else, or when PID 1 is not plurxd.
 
 Running `setup install` again with the same values changes nothing. With other
 values it replaces the installation, once the container is stopped.
@@ -322,7 +323,7 @@ the result then reads `not proven`.
 
 2026-12-23, in a VM with 4 CPUs and 6 GiB (Debian 13, Linux 6.12, systemd 257,
 Docker 29.10): **10 of 11 phases proven, so the verdict was `not proven`.**
-`contained_producers` failed. 11 of its 13 kernel tests passed; two timed out:
+`contained_producers` failed. 11 of its then 13 kernel tests passed; two timed out:
 
 - `strict_drop_retains_original_domain_until_descendants_close`
 - `strict_root_exit_does_not_prove_descendant_extinction`

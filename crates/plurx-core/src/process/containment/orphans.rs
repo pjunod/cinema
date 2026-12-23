@@ -17,9 +17,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 /// init of its PID namespace. A child subreaper adopts orphans as well, but
 /// only init has nobody above it who might collect them, and the daemon never
 /// makes itself a subreaper. Any other process returns without looking.
-pub(super) fn collect_as_init(
-    is_member: impl Fn(libc::pid_t) -> io::Result<bool>,
-) -> io::Result<usize> {
+pub(super) fn collect_as_init(is_member: impl Fn(libc::pid_t) -> bool) -> io::Result<usize> {
     if std::process::id() != 1 {
         return Ok(0);
     }
@@ -30,7 +28,7 @@ pub(super) fn collect_as_init(
 /// child repeats the first waiting one, which may be another owner's. So that
 /// look only decides whether to go on, and each process is then asked by pid.
 /// One that is not an exited child of this process answers without effect.
-fn collect(is_member: impl Fn(libc::pid_t) -> io::Result<bool>) -> io::Result<usize> {
+fn collect(is_member: impl Fn(libc::pid_t) -> bool) -> io::Result<usize> {
     if exited_child(libc::P_ALL, 0, libc::WNOWAIT)?.is_none() {
         return Ok(0);
     }
@@ -56,35 +54,27 @@ fn collect(is_member: impl Fn(libc::pid_t) -> io::Result<bool>) -> io::Result<us
 /// The pidfd holds one process, whatever its number comes to mean. If that
 /// process still waits to be collected after its membership was read by number,
 /// the number was its own throughout, and the read was of this process.
-fn collect_member(
-    pid: libc::id_t,
-    is_member: &impl Fn(libc::pid_t) -> io::Result<bool>,
-) -> io::Result<bool> {
+fn collect_member(pid: libc::id_t, is_member: &impl Fn(libc::pid_t) -> bool) -> io::Result<bool> {
     let number = pid as libc::pid_t;
     let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, number, 0) };
     if descriptor < 0 {
-        return gone(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        // Its owner collected it meanwhile, so it is no orphan of ours.
+        return match error.raw_os_error() {
+            Some(libc::ESRCH) => Ok(false),
+            _ => Err(error),
+        };
     }
     // SAFETY: a successful pidfd_open returns a new descriptor owned here.
     let original = unsafe { OwnedFd::from_raw_fd(descriptor as libc::c_int) };
-    match is_member(number) {
-        Ok(true) => {}
-        Ok(false) => return Ok(false),
-        Err(error) => return gone(error),
+    if !is_member(number) {
+        return Ok(false);
     }
     let descriptor = original.as_raw_fd() as libc::id_t;
     if exited_child(libc::P_PIDFD, descriptor, libc::WNOWAIT)? != Some(number) {
         return Ok(false);
     }
     Ok(exited_child(libc::P_PIDFD, descriptor, 0)? == Some(number))
-}
-
-/// A process its owner collected meanwhile is no orphan of ours.
-fn gone(error: io::Error) -> io::Result<bool> {
-    match error.raw_os_error() {
-        Some(libc::ESRCH | libc::ENOENT) => Ok(false),
-        _ => Err(error),
-    }
 }
 
 /// The exited child a wait selects, if any. `WNOWAIT` in `flags` leaves it.
@@ -120,20 +110,6 @@ fn exited_child(
 /// exited.
 pub(super) fn membership(pid: libc::pid_t) -> io::Result<File> {
     File::open(format!("/proc/{pid}/cgroup"))
-}
-
-/// Whether `membership` names the leaf called `name` whose directory is at
-/// `directory`. Both paths must agree up to the mount point. A removed leaf is
-/// marked "(deleted)" and never matches.
-pub(super) fn names_leaf(membership: &[u8], directory: &[u8], name: &[u8]) -> bool {
-    membership
-        .split(|byte| *byte == b'\n')
-        .find_map(|line| line.strip_prefix(b"0::"))
-        .is_some_and(|path| {
-            path.strip_suffix(name)
-                .is_some_and(|parent| parent.ends_with(b"/"))
-                && directory.ends_with(path)
-        })
 }
 
 #[cfg(test)]
@@ -228,10 +204,10 @@ mod tests {
                     Some(owned.id() as libc::pid_t),
                     "the owned zombie must be the one a look at any child finds"
                 );
-                assert_eq!(collect(|pid| Ok(orphans.contains(&pid))).unwrap(), 2);
+                assert_eq!(collect(|pid| orphans.contains(&pid)).unwrap(), 2);
                 assert!(orphans.iter().all(|pid| !waits(*pid)));
                 assert_eq!(owned.wait().unwrap().code(), Some(7));
-                assert_eq!(collect(|_| Ok(true)).unwrap(), 0);
+                assert_eq!(collect(|_| true).unwrap(), 0);
             },
         );
     }
@@ -246,7 +222,7 @@ mod tests {
                 let asked = std::cell::RefCell::new(Vec::new());
                 let every = |pid: libc::pid_t| {
                     asked.borrow_mut().push(pid);
-                    Ok(true)
+                    true
                 };
                 assert_eq!(collect(every).unwrap(), 1);
                 assert_eq!(asked.into_inner(), [orphan]);
@@ -263,14 +239,12 @@ mod tests {
             || {
                 let orphan = orphan_zombie();
                 let taken = |pid: libc::pid_t| {
-                    exited_child(libc::P_PID, pid as libc::id_t, 0).map(|pid| pid.is_some())
+                    exited_child(libc::P_PID, pid as libc::id_t, 0)
+                        .unwrap()
+                        .is_some()
                 };
                 assert_eq!(collect(taken).unwrap(), 0);
                 assert!(!waits(orphan));
-
-                orphan_zombie();
-                let vanished = |_| Err(io::Error::from_raw_os_error(libc::ESRCH));
-                assert_eq!(collect(vanished).unwrap(), 0);
             },
         );
     }
@@ -280,7 +254,7 @@ mod tests {
         as_adopter("a_subreaper_that_is_not_init_collects_nothing", || {
             let orphan = orphan_zombie();
             assert_ne!(std::process::id(), 1);
-            assert_eq!(collect_as_init(|_| Ok(true)).unwrap(), 0);
+            assert_eq!(collect_as_init(|_| true).unwrap(), 0);
             assert!(waits(orphan));
         });
     }
@@ -299,30 +273,5 @@ mod tests {
                 assert_eq!(unified(read(orphan_zombie())), Some(own));
             }
         });
-    }
-
-    #[test]
-    fn only_the_exact_live_leaf_is_named() {
-        let directory = b"/sys/fs/cgroup/a/native/plurx-1".as_slice();
-        for (membership, named) in [
-            ("0::/a/native/plurx-1\n", true),
-            ("4:memory:/x\n0::/a/native/plurx-1\n", true),
-            ("0::/plurx-1\n", false),
-            ("0::/b/native/plurx-1\n", false),
-            ("0::/a/native/plurx-12\n", false),
-            ("0::/a/native/other-plurx-1\n", false),
-            ("0::/a/native/plurx-1/below\n", false),
-            ("0::/a/native/plurx-1 (deleted)\n", false),
-            ("0::/a/native\n", false),
-            ("0::/\n", false),
-            ("4:memory:/a/native/plurx-1\n", false),
-            ("", false),
-        ] {
-            assert_eq!(
-                names_leaf(membership.as_bytes(), directory, b"plurx-1"),
-                named,
-                "{membership:?}"
-            );
-        }
     }
 }
