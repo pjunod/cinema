@@ -1716,7 +1716,7 @@ const DV_PACKET_SAMPLE_CANDIDATES: &str =
 /// (`$3`..`$12`) and `scanned_at` (`$13`), fenced to the source identity and
 /// probe publication (`$14`..`$18`), to a document with neither graft and to a
 /// row with no Dolby Vision.
-const DV_PACKET_SAMPLE_PROMOTION: &str = "UPDATE files SET probe_json = json_set(probe_json, '$.' || $1, json($2)), hdr = 'dolby_vision', hdr_format = $3, dv_profile = $4, dv_level = $5, dv_bl_compat_id = $6, dv_el_present = $7, dv_rpu_present = $8, max_cll = $9, max_fall = $10, mastering_max_luminance = $11, luminance_source = $12, scanned_at = $13 WHERE id = $14 AND path = $15 AND size = $16 AND mtime = $17 AND scanned_at = $18 AND json_valid(probe_json) AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 AND instr(probe_json, 'plurx_dv_layers_v1') = 0 AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision')";
+const DV_PACKET_SAMPLE_PROMOTION: &str = "UPDATE files SET probe_json = CASE $1 WHEN 'plurx_dv_layers_v1' THEN json_set(probe_json, '$.plurx_dv_layers_v1', json($2)) ELSE json_set(probe_json, '$.plurx_dv_packet_sample_v1', json($2)) END, hdr = 'dolby_vision', hdr_format = $3, dv_profile = $4, dv_level = $5, dv_bl_compat_id = $6, dv_el_present = $7, dv_rpu_present = $8, max_cll = $9, max_fall = $10, mastering_max_luminance = $11, luminance_source = $12, scanned_at = $13 WHERE id = $14 AND path = $15 AND size = $16 AND mtime = $17 AND scanned_at = $18 AND json_valid(probe_json) AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 AND instr(probe_json, 'plurx_dv_layers_v1') = 0 AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision')";
 
 #[async_trait]
 impl MediaStore for HiqliteAuthStore {
