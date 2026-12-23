@@ -529,14 +529,11 @@ review and recovery work.
 
 `Main promotion gate` tests the Forgejo candidate tree at the base current when
 the run starts and records that exact tree. Immediately before it writes a
-qualification receipt, it fetches the live head and base refs. The head must
-still be the one it tested, and live `main` must still contain the base it
-tested against; otherwise the finished run remains useful diagnostic evidence
-but cannot issue a success receipt. Live `main` must equal the dispatched base
-when the run's scope job binds it. After that, a `main` that only moves forward
-does not void the qualification, so the operator does not merge it or qualify
-again
-([DEVELOPMENT_PIPELINE.md §5](DEVELOPMENT_PIPELINE.md#5-qualify-once--freeze-sync-fan-out-record)).
+qualification receipt, it fetches the live refs. The head must be unmoved and
+live `main` must still contain the tested base; otherwise the run is only
+diagnostic evidence. Once the scope job has bound the run, a `main` that only
+moves forward voids nothing and needs no merge or new run
+([DEVELOPMENT_PIPELINE.md §5](DEVELOPMENT_PIPELINE.md)).
 This is presently the "pretty please" rule: Paul controls every merge and does not
 merge a pending, red, or stale candidate. If strict branch protection becomes
 available, the same aggregate becomes the one required status check without
