@@ -2260,7 +2260,7 @@ fn fragment_request_unclaimable_sql(row: &str, engine_gone: &str) -> String {
     format!(
         "({row}.component = 'fragment_index' \
           AND {row}.pipeline_version NOT GLOB '{coordinator}*' \
-          AND ({engine_gone} \
+          AND (({engine_gone}) \
             OR EXISTS (SELECT 1 FROM settings \
               WHERE key = '{REMOVED_TARGET_FENCE_PREFIX}' || {row}.target_node_id)))"
     )
@@ -2279,8 +2279,10 @@ const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
 /// retry or reopen offers and creates, and what the history calls `expected`.
 ///
 /// Absence of evidence retires nothing: an engine is retired only when the
-/// request's own target reports, fresh, a different digest. Digests are per
-/// host, so what other nodes report says nothing about a silent target. A
+/// request's own target reports, fresh, a different digest and no reporting
+/// node runs the one it names. An idle node with that exact digest may claim
+/// another node's row ([`analysis_cross_node_clause`]), so a retry could still
+/// run there. Digests are per host, so nobody else speaks for a silent target. A
 /// request naming no target is never retired this way: the inventory does not
 /// say whether it covers every member. `live` is the placeholder (or
 /// expression) for the JSON object of node id to digest
@@ -2291,7 +2293,9 @@ pub(crate) fn analysis_failure_actionable_sql(row: &str, live: &str) -> String {
         &format!(
             "EXISTS (SELECT 1 FROM json_each({live}) reported \
               WHERE reported.key = {row}.target_node_id \
-                AND reported.value <> {row}.pipeline_version)"
+                AND reported.value <> {row}.pipeline_version) \
+              AND NOT EXISTS (SELECT 1 FROM json_each({live}) runner \
+                WHERE runner.value = {row}.pipeline_version)"
         ),
     );
     format!(

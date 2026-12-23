@@ -2762,7 +2762,7 @@ async fn stranded_backlog_does_not_hold_the_ceiling_against_runnable_work() {
 /// enqueue refuses one) is never retired by an inventory, which does not say
 /// whether it covers every member. Nor is one whose target is missing from it.
 #[tokio::test]
-async fn a_failure_is_retired_only_by_its_own_targets_report() {
+async fn a_failure_is_retired_only_when_its_target_moved_on_and_nobody_runs_its_engine() {
     let store = SqliteStore::open_in_memory().expect("store");
     seed_files(&store).await;
     store
@@ -2782,6 +2782,13 @@ async fn a_failure_is_retired_only_by_its_own_targets_report() {
     for (step, (target, engines, actionable)) in [
         ("node-a", vec![("node-a", own)], true),
         ("node-a", vec![("node-a", "another")], false),
+        (
+            "node-a",
+            vec![("node-a", "another"), ("node-b", "another")],
+            false,
+        ),
+        // node-b may claim it across nodes.
+        ("node-a", vec![("node-a", "another"), ("node-b", own)], true),
         ("node-a", vec![("node-b", "another")], true),
         ("", vec![("node-b", "another")], true),
         ("", vec![("node-a", "another"), ("node-b", "another")], true),

@@ -1160,11 +1160,10 @@ async fn background_retry_pins_to_one_node_in_its_enqueue() {
 }
 
 /// Needs attention holds only failures a retry could help. A failed analysis
-/// request whose own target reports another engine, whose target was removed,
-/// whose source revision is gone or whose demand moved on is neither counted,
+/// request whose own target reports another engine and whose engine no node
+/// reports, whose target was removed, whose source revision is gone or whose demand moved on is neither counted,
 /// paged, reopened nor retried, and history calls it expected. An unknown
-/// inventory retires no engine, nor does a target missing from a known one,
-/// whatever the other nodes run.
+/// inventory retires no engine, nor does a target missing from a known one.
 #[tokio::test]
 async fn dead_analysis_failures_leave_needs_attention_everywhere() {
     use plurx_core::store::{
@@ -1225,6 +1224,8 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                 REAL,
             ),
             (request("retired", "node-a", "retired-engine"), REAL),
+            // Its target moved on, but node-b runs that digest and may claim it.
+            (request("elsewhere", "node-a", "node-b-engine"), REAL),
             (request("fenced", "node-removed", "live-engine"), REAL),
             (
                 NewAnalysisRequest {
@@ -1308,14 +1309,31 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             "source_deleted",
         ];
         for (inventory, actionable) in [
-            (Some(&live), vec!["absent", "forced", "genuine", "markers"]),
+            (
+                Some(&live),
+                vec!["absent", "elsewhere", "forced", "genuine", "markers"],
+            ),
             (
                 Some(&partial),
-                vec!["absent", "forced", "genuine", "markers", "retired"],
+                vec![
+                    "absent",
+                    "elsewhere",
+                    "forced",
+                    "genuine",
+                    "markers",
+                    "retired",
+                ],
             ),
             (
                 None,
-                vec!["absent", "forced", "genuine", "markers", "retired"],
+                vec![
+                    "absent",
+                    "elsewhere",
+                    "forced",
+                    "genuine",
+                    "markers",
+                    "retired",
+                ],
             ),
         ] {
             let known = inventory.map(|live| live.engines.len());
@@ -1439,7 +1457,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             rows.len(),
             "{backend}: nothing was created"
         );
-        for id in ["genuine", "absent", "forced", "markers"] {
+        for id in ["genuine", "absent", "elsewhere", "forced", "markers"] {
             let successor = store
                 .retry_analysis_request_admin(id, &format!("{id}-again"), now + 40, Some(&live))
                 .await
@@ -1451,7 +1469,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
         // Each retry fails again. The work is still counted once, and the
         // history sweep takes the forced row its own retry replaced; an
         // ordinary failure stays as discovery's marker.
-        for _ in 0..4 {
+        for _ in 0..5 {
             now += 200_000;
             let mut claimed = None;
             for node in ["node-a", "node-absent"] {
@@ -1482,6 +1500,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
         for (id, kept) in [
             ("genuine", true),
             ("absent", true),
+            ("elsewhere", true),
             ("markers", true),
             ("forced", false),
         ] {
@@ -1507,6 +1526,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             remaining,
             [
                 "absent-again",
+                "elsewhere-again",
                 "forced-again",
                 "genuine-again",
                 "markers-again"
