@@ -2842,19 +2842,23 @@ impl TranscodeManager {
     }
 
     /// Whether this node's stale-FEL pass is due: at most once per
-    /// [`crate::transcode::FEL_STALE_PASS_INTERVAL`]. Claims the pass when due.
+    /// [`crate::transcode::FEL_STALE_PASS_INTERVAL`], counted from the last
+    /// pass that started ([`Self::fel_stale_pass_started`]).
     #[cfg(target_os = "linux")]
     pub(crate) fn fel_stale_pass_due(&self) -> bool {
-        let mut at = self
+        self.fel_stale_pass_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none_or(|at| at.elapsed() >= crate::transcode::FEL_STALE_PASS_INTERVAL)
+    }
+
+    /// The stale-FEL pass starts now: the next is due an interval later.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fel_stale_pass_started(&self) {
+        *self
             .fel_stale_pass_at
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = std::time::Instant::now();
-        if at.is_some_and(|at| now.duration_since(at) < crate::transcode::FEL_STALE_PASS_INTERVAL) {
-            return false;
-        }
-        *at = Some(now);
-        true
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
     }
 
     /// The node's reconstruction slot, preemptibly, and the GPU and CPU a
