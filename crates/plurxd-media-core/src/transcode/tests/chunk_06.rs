@@ -716,6 +716,16 @@
         assert_eq!(session.measure_scratch_bytes().await, ScratchMeasurement::NotScratch);
         gc_expired_segments(&session).await;
         assert!(path.exists(), "an absent typed selector grants no raw unlink authority");
+        tokio::fs::write(dir.path().join("index.m3u8"), b"#EXTM3U\n#EXT-X-ENDLIST\n")
+            .await
+            .expect("stray raw playlist");
+        assert_eq!(
+            session
+                .produced_playlist(Instant::now() + Duration::from_secs(1))
+                .await,
+            None,
+            "a raw path never proves a selected copy's completion"
+        );
     }
 
     fn reserve_test_admissions(session: &Session, admissions: &Admissions) {

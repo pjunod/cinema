@@ -174,7 +174,50 @@ pub struct JellyfinProgressWrite {
     pub final_commit: bool,
 }
 
-pub(crate) const PROGRESS: &str = r#"
+/// The play's negotiated probe and the file's stored probe report the same
+/// FFprobe facts. plurx grafts its own measurements onto the stored document
+/// at any time (`crate::scan::probe::is_application_graft`), so root keys in
+/// that namespace never count, and chapters count only once both documents
+/// measured them. The Jellyfin surface applies this same rule (`same_probe`)
+/// before it gets here; a play without a saved probe has nothing to compare.
+macro_rules! negotiated_probe_sql {
+    () => {
+        "json_extract(json_extract(p.payload,'$.selection_json'),'$.source.probe')"
+    };
+}
+macro_rules! reported_facts_sql {
+    ($probe:expr) => {
+        concat!(
+            "SELECT key,type,value FROM json_each(",
+            $probe,
+            ") WHERE (substr(key,1,6)<>'plurx_' OR key='plurx_probe_reporter') AND (key<>'chapters' OR (json_type(native_file.probe_json,'$.chapters') IS NOT NULL AND json_type(",
+            negotiated_probe_sql!(),
+            ",'$.chapters') IS NOT NULL))"
+        )
+    };
+}
+macro_rules! same_probe_sql {
+    () => {
+        concat!(
+            " AND (json_type(json_extract(p.payload,'$.selection_json'),'$.source.probe') IS NULL OR native_file.probe_json IS ",
+            negotiated_probe_sql!(),
+            " OR CASE WHEN json_valid(native_file.probe_json) AND json_valid(",
+            negotiated_probe_sql!(),
+            ") THEN NOT EXISTS(",
+            reported_facts_sql!("native_file.probe_json"),
+            " EXCEPT ",
+            reported_facts_sql!(negotiated_probe_sql!()),
+            ") AND NOT EXISTS(",
+            reported_facts_sql!(negotiated_probe_sql!()),
+            " EXCEPT ",
+            reported_facts_sql!("native_file.probe_json"),
+            ") ELSE 0 END)"
+        )
+    };
+}
+
+pub(crate) const PROGRESS: &str = concat!(
+    r#"
 WITH args AS (SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12), eligible AS (
  SELECT p.item_id FROM jellyfin_plays p
  JOIN tokens t ON t.token_hash=p.token_digest AND t.user_id=p.user_id
@@ -184,7 +227,9 @@ WITH args AS (SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12), eligible AS (
  JOIN items supported_item ON supported_item.id=p.item_id AND supported_item.kind IN ('movie','episode')
  JOIN libraries supported_library ON supported_library.id=supported_item.library_id AND supported_library.kind IN ('movies','shows')
  JOIN files native_file ON native_file.id=p.file_id AND native_file.item_id=p.item_id AND (json_extract(json_extract(p.payload,'$.selection_json'),'$.source.size') IS NULL OR (native_file.size=json_extract(json_extract(p.payload,'$.selection_json'),'$.source.size') AND native_file.mtime=json_extract(json_extract(p.payload,'$.selection_json'),'$.source.mtime')))
- AND (json_type(json_extract(p.payload,'$.selection_json'),'$.source.probe') IS NULL OR native_file.probe_json IS json_extract(json_extract(p.payload,'$.selection_json'),'$.source.probe'))
+"#,
+    same_probe_sql!(),
+    r#"
  LEFT JOIN watch_state w ON w.user_id=p.user_id AND w.item_id=p.item_id
  WHERE p.play_id=$6 AND p.user_id=$4 AND p.token_digest=$7 AND p.device_digest=$8 AND p.client_family=$9
  AND p.item_id=$1 AND p.state='active' AND ((p.direct_grant_id IS NOT NULL AND ($12 IS NOT NULL OR EXISTS(SELECT 1 FROM file_grants g WHERE g.id=p.direct_grant_id AND g.user_id=p.user_id AND g.file_id=p.file_id AND g.source_token_hash=p.token_digest AND g.revoked_at IS NULL AND g.expires_at>$5)))
@@ -202,7 +247,8 @@ SELECT $4,$1,position_ms,duration_ms,CASE WHEN duration_ms IS NOT NULL AND posit
 FROM normalized WHERE EXISTS(SELECT 1 FROM eligible)
 ON CONFLICT(user_id,item_id) DO UPDATE SET position_ms=excluded.position_ms,duration_ms=COALESCE(excluded.duration_ms,watch_state.duration_ms),watched=watch_state.watched OR excluded.watched,updated_at=excluded.updated_at,manual_origin=$12
 RETURNING position_ms,duration_ms,watched,updated_at
-"#;
+"#
+);
 
 pub(crate) fn progress_context(
     write: &JellyfinProgressWrite,
@@ -233,7 +279,8 @@ pub(crate) fn progress_context(
 
 /// Read admission uses the same durable scope/revision authorities as the write.
 /// Eventual commits still repeat these predicates atomically.
-pub(crate) const CURRENT: &str = r#"
+pub(crate) const CURRENT: &str = concat!(
+    r#"
 WITH args AS (SELECT $1,$2,$3,$4,$5,$6,$7,$8)
 SELECT EXISTS(SELECT 1 FROM jellyfin_plays p
  JOIN tokens t ON t.token_hash=p.token_digest AND t.user_id=p.user_id
@@ -243,12 +290,15 @@ SELECT EXISTS(SELECT 1 FROM jellyfin_plays p
  JOIN items supported_item ON supported_item.id=p.item_id AND supported_item.kind IN ('movie','episode')
  JOIN libraries supported_library ON supported_library.id=supported_item.library_id AND supported_library.kind IN ('movies','shows')
  JOIN files native_file ON native_file.id=p.file_id AND native_file.item_id=p.item_id AND (json_extract(json_extract(p.payload,'$.selection_json'),'$.source.size') IS NULL OR (native_file.size=json_extract(json_extract(p.payload,'$.selection_json'),'$.source.size') AND native_file.mtime=json_extract(json_extract(p.payload,'$.selection_json'),'$.source.mtime')))
- AND (json_type(json_extract(p.payload,'$.selection_json'),'$.source.probe') IS NULL OR native_file.probe_json IS json_extract(json_extract(p.payload,'$.selection_json'),'$.source.probe'))
+"#,
+    same_probe_sql!(),
+    r#"
  LEFT JOIN watch_state w ON w.user_id=p.user_id AND w.item_id=p.item_id
  WHERE p.play_id=$1 AND p.user_id=$2 AND p.token_digest=$3 AND p.device_digest=$4 AND p.client_family=$5
  AND p.item_id=$7 AND p.state='active' AND (EXISTS(SELECT 1 FROM file_grants g WHERE g.id=p.direct_grant_id AND g.user_id=p.user_id AND g.file_id=p.file_id AND g.source_token_hash=p.token_digest AND g.revoked_at IS NULL AND g.expires_at>$8)
  OR EXISTS(SELECT 1 FROM media_sessions m JOIN media_playback_pointers ptr ON ptr.user_id=m.user_id AND ptr.playback_id=m.playback_id AND ptr.current_incarnation_id=m.incarnation_id WHERE m.incarnation_id=p.native_incarnation_id AND m.user_id=p.user_id AND m.playback_id=p.playback_id AND m.state='active' AND m.publication_ready_at_ms=0 AND m.lease_expires_at_ms>$8*1000 AND m.request_fingerprint=json_extract(p.payload,'$.native_request_fingerprint') AND m.media_origin_ms=json_extract(p.payload,'$.source_origin_ms'))) AND p.manual_revision=$6 AND COALESCE(w.manual_revision,0)=$6) AS current
-"#;
+"#
+);
 #[cfg(feature = "hiqlite-store")]
 pub(crate) struct CurrentRow {
     pub current: bool,
@@ -258,6 +308,22 @@ impl From<&mut hiqlite::Row<'_>> for CurrentRow {
     fn from(row: &mut hiqlite::Row<'_>) -> Self {
         Self {
             current: row.get("current"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod namespace_tests {
+    /// The SQL spells the graft namespace out; hold it to the constants.
+    #[test]
+    fn jellyfin_probe_fence_uses_the_application_graft_namespace() {
+        use crate::scan::probe::{APPLICATION_FIELD_PREFIX, REPORTER_FIELD};
+        let rule = format!(
+            "(substr(key,1,{})<>'{APPLICATION_FIELD_PREFIX}' OR key='{REPORTER_FIELD}')",
+            APPLICATION_FIELD_PREFIX.len()
+        );
+        for sql in [super::PROGRESS, super::CURRENT] {
+            assert_eq!(sql.matches(&rule).count(), 4);
         }
     }
 }

@@ -2478,7 +2478,7 @@ impl TranscodeManager {
             .unwrap_or("");
         let encoder = crate::vodencode::dv_runtime::completed_window_encoder(
             self.encoder_for_preference(preference),
-            self.hdr10_passthrough_vaapi,
+            self.hdr10_passthrough_vaapi(),
             &plan,
             grid,
         );
@@ -2490,7 +2490,7 @@ impl TranscodeManager {
     /// every actual encoder/driver/device still needs its own quality verdict.
     #[cfg(target_os = "linux")]
     pub fn fel_qualification_capable(&self) -> bool {
-        self.caps.nvenc || (self.caps.vaapi && self.hdr10_passthrough_vaapi)
+        self.caps.nvenc || (self.caps.vaapi && self.hdr10_passthrough_vaapi())
     }
 
     /// Use the same hardware family as completed_window_encoder. A QSV
@@ -2500,7 +2500,7 @@ impl TranscodeManager {
         let preferred = self.encoder().await;
         match preferred {
             Encoder::Nvenc if self.caps.nvenc => Ok(Encoder::Nvenc),
-            Encoder::Qsv | Encoder::Vaapi if self.caps.vaapi && self.hdr10_passthrough_vaapi => {
+            Encoder::Qsv | Encoder::Vaapi if self.caps.vaapi && self.hdr10_passthrough_vaapi() => {
                 Ok(Encoder::Vaapi)
             }
             _ => Err(format!(

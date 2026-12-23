@@ -38,6 +38,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [FEL reference composition](FEL-REFERENCE-COMPOSITION-PLAN.md) | FEL reference composer and measured deviation. | open |
 | [Two-track DV reader](DV-TWO-TRACK-READER-PLAN.md) | Dual-track association, pairing and seeks. | open |
 | [F+ build](FEL-RPU-REFIT-BUILD.md) | F+ curves: build plan. | built |
+| [F+ sooner](FEL-RPU-REFIT-QUICK.md) | Order. | open |
 | [F+ acceptance](FEL-RPU-REFIT-GRADUATION-AND-M7.md) | Physical playback and NP1 trials. | open |
 | [M7 Model B](M7-MODEL-B-GENERAL-COMPOSITION.md) | FEL composition and calibration. | built |
 | [M7 trial](FEL-RPU-REFIT-M7-2026-11-19.json) | Frozen NP1 rejection against served F+. | done |

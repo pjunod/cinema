@@ -36,3 +36,9 @@ runs:
         chromium="$(python3 -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
         test -x "$chromium"
         echo "PLURX_PLAYBACK_CHROME=$chromium" >> "$GITHUB_ENV"
+
+        # Lab job containers share the runner's network namespace, where every
+        # container another job starts or stops changes the interface list and
+        # Chromium aborts its page loads (net::ERR_NETWORK_CHANGED). The make
+        # targets run their browser tests with this Node, which prevents that.
+        echo "PLAYWRIGHT_NODE=$GITHUB_WORKSPACE/scripts/playwright-node" >> "$GITHUB_ENV"
