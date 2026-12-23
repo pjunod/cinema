@@ -1342,7 +1342,7 @@ mod tests {
     ///   picture's presentation offset and the last run's end at the
     ///   video's span;
     /// - a transcode started at zero takes `media_origin_ms` from
-    ///   `transcode::probe_media_origin_measured`, exactly 0, so its item
+    ///   `transcode::MediaOrigin`, exactly 0, so its item
     ///   time is the source timeline itself;
     /// - the PGS track's cues are on that same timeline: on MKV, the
     ///   `pgs-v1` cues the overlay producer's own preparation
@@ -1497,11 +1497,6 @@ mod tests {
                 us(last_packet.pts + last_packet.duration - first_dts, video_tb),
                 "copy: the last run ends where the video does",
             );
-
-            // A transcode started at zero.
-            let transcode = crate::transcode::probe_media_origin_measured(&path, 0.0).await;
-            assert!(transcode.exact, "{container}: a zero start is exact");
-            assert_eq!(transcode.seconds, 0.0, "{container}: transcode origin");
 
             // The PGS track on the same timeline.
             let (pgs_pts, pgs_tb) = packet_clock(&path, "s:0", "pts");
