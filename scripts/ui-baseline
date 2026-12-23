@@ -1622,7 +1622,8 @@ def counted_api_calls(name, route, api_calls):
 # Keep the real response and its schema, including new cards/requirements. The
 # two physical delivery-qualification rows are deliberately NOT in this list.
 # Sources: http/developer.rs macos_video_processing, macos_hevc_output,
-# subtitle_cluster_sources, subtitle_stored_sources and chapter_thumbnails.
+# subtitle_cluster_sources, subtitle_stored_sources, chapter_thumbnails and
+# scrub_previews.
 READINESS_HOST_FACTS = {
     "macos_video_processing": frozenset({
         "effective_encoder", "sdr_scale", "hdr10_metal", "hlg_metal",
@@ -1636,6 +1637,7 @@ READINESS_HOST_FACTS = {
         "stored_source_local_cache", "stored_source_free_space",
     }),
     "chapter_thumbnails": frozenset({"chapter_thumbs_cache_space"}),
+    "scrub_previews": frozenset({"scrub_previews_colour"}),
 }
 READINESS_FIXTURE_EVIDENCE = (
     "UI layout fixture: this capture does not observe the host's runtime "

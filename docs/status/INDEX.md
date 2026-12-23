@@ -84,3 +84,4 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 | 2026-09-01 | Exact-count cluster assertions (the `v0.3.0` release blocker) | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
 | 2026-10-19 | Desktop Compose host controls | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md#2026-10-19--desktop-compose-host-controls) |
 | 2026-10-19 | Native server tray, startup policy and release upgrades | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
+| 2026-10-19 | Desktop Compose host controls | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |

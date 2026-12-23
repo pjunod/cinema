@@ -1614,6 +1614,18 @@ private fun PlayerContent(
         }
     }
 
+    // The seek bar's pictures. Asked for after the first frame, so the asking
+    // never competes with the start.
+    val previews = remember(controller) {
+        if (plan.isAudioOnly) null else ScrubPreviews(ServerScrubSource(plan.fileContext), scope)
+    }
+    LaunchedEffect(previews) {
+        if (previews == null) return@LaunchedEffect
+        while (!controller.presentedFirstFrame) delay(500)
+        previews.refresh()
+    }
+    ConsiderScrub(previews, pendingMs)
+
     // The wait's runway, sampled on the same half-second as the position. The
     // player's buffered position is not Compose state, so reading it inside
     // the wait block below only ever showed whatever it was when something
@@ -1965,6 +1977,7 @@ private fun PlayerContent(
                 positionMs = positionMs,
                 durationMs = plan.durationMs,
                 pendingMs = pendingMs,
+                previews = previews,
                 isPlaying = isPlaying,
                 requestInitialFocus = panel == null,
                 initialFocus = focusAfterComposition ?: PlayerControlId.PlayPause,
@@ -2306,6 +2319,8 @@ internal fun Controls(
     positionMs: Long,
     durationMs: Long,
     pendingMs: Long? = null,
+    /** The file's seek bar pictures (ScrubPreviews.kt). */
+    previews: ScrubPreviews? = null,
     isPlaying: Boolean,
     requestInitialFocus: Boolean,
     initialFocus: PlayerControlId = PlayerControlId.PlayPause,
@@ -2436,6 +2451,8 @@ internal fun Controls(
                 onTouchPreview = onScrub,
                 onTouchCommit = onScrubEnd,
                 touchHeight = touchHeight,
+                previews = previews,
+                tip = stage !is PlayerStage.Tabletop,
                 modifier = modifier.remoteAction("player:Timeline", "Playback timeline") { RemoteOutcome.Unsupported },
             )
         }
@@ -2512,7 +2529,7 @@ internal fun Controls(
             },
             thinTimeline = { ThinTimeline(positionMs, durationMs, pendingMs, it) },
             preview = pendingMs?.takeIf { stage is PlayerStage.Tabletop }?.let { target ->
-                { modifier -> ScrubPreviewCard(target, positionMs, pad?.chapterAt?.invoke(target), modifier) }
+                { modifier -> ScrubPreviewCard(target, positionMs, pad?.chapterAt?.invoke(target), modifier, previews) }
             },
         )
         return

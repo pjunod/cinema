@@ -169,7 +169,9 @@ BUILD_SPECS = {
     # recipe changes.
     # Season air dates add their Node test to web-unit-check, and the slow-apply
     # stage tests join cluster-wal-check; no native recipe changes.
-    'Makefile': 'dba58f4b90985e6e0b7103d1f905b1f638898bec996eba598ed1f9d1cea4d120',
+    # Scrub previews add their Node test to web-unit-check; no native recipe
+    # changes.
+    'Makefile': '40452fa642f4fecdfd5a9140b07c275c4e57158a81a7f0e670c8f1c54e977897',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

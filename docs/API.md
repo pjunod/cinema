@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-20, Cinema has 508 routes declared by the ordinary listener's
+As of 2026-12-20, Cinema has 514 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 508 routes across the registered routers.
+plurx has 514 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -1276,6 +1276,8 @@ position through their session instead.
 | GET, PUT | `/api/v1/items/{id}/classification` | bearer for GET; admin for PUT | GET returns the classification record and `pending`. PUT accepts `expected_revision`, `include` and `exclude` label arrays; returns the new revision or 409 on concurrent metadata/correction changes |
 | GET | `/api/v1/images/{filename}` | bearer | Cached artwork, materialized from a peer on miss |
 | GET | `/api/v1/files/{id}/chapters/{index}/thumb` | bearer | One 320 px JPEG for the chapter at `index` (zero-based, the item detail's `chapters` order), made by one bounded ffmpeg seek on first request and kept under the runtime cache; `ETag` + `If-None-Match`; 404 when the `chapter_thumbnails` setting is off or the frame could not be made, 503 + `Retry-After` when no extraction slot or CPU thread is free or a viewer needs the thread |
+| GET | `/api/v1/files/{id}/scrub-previews` | bearer or file-scoped handoff | How a position maps to a preview tile, and how many tiles exist (below). Always 200 for a known file; `ready_tiles: 0` when there are none or the setting is off |
+| GET | `/api/v1/files/{id}/scrub-previews/{generation}/{sheet}` | bearer or file-scoped handoff | One JPEG sheet of tiles. 404 for another generation or a sheet that has not been made |
 
 ### 6.1 Listing a library
 
@@ -1721,6 +1723,27 @@ no rotation or resize step: browsers honour EXIF orientation on `<img>`
 natively.
 
 ---
+
+**Scrub previews.** `GET /api/v1/files/{id}/scrub-previews` answers
+
+```json
+{"generation": "3f0c…16 hex", "interval_ms": 10000, "tile_width": 320,
+ "tile_height": 180, "columns": 5, "rows": 5, "tile_count": 720,
+ "ready_tiles": 720}
+```
+
+The tile of a position is `min(position_ms / interval_ms, tile_count - 1)`,
+rounded down. It is on sheet `tile / (columns * rows)`, at column
+`tile % columns` and row `(tile % (columns * rows)) / columns`. A tile at or
+past `ready_tiles` has not been made: show the time alone. `generation` names
+the file revision and the recipe, so a sheet's address never changes meaning;
+sheets are `private, max-age=604800, immutable` with an `ETag`, the manifest is
+`no-store`. Every sheet is a full
+grid; places in the last one past `tile_count` are black. Neither route decodes video
+or waits for it. The manifest may take up to 1.5 s when this node has no
+complete set and asks the others, a sheet up to 4 s, so load both apart from
+the seek. Design, colour and cluster behaviour:
+[SCRUB-PREVIEWS.md](server/SCRUB-PREVIEWS.md).
 
 **Chapter thumbnails.** `GET /api/v1/files/{id}/chapters/{index}/thumb` is the
 watch view's chapter rail. `index` is the zero-based position in the item
@@ -3680,6 +3703,7 @@ It is accepted only here, and only for its currently authorized file:
 | `POST /api/v1/files/{id}/hls/sessions` | `id` is the handed-off file |
 | `GET /api/v1/files/{id}/direct` | `id` is the handed-off file |
 | `GET /api/v1/files/{id}/subs/{subtitle}` | `id` is the handed-off file |
+| `GET /api/v1/files/{id}/scrub-previews`, `…/{generation}/{sheet}` | `id` is the handed-off file |
 | `POST /api/v1/items/{id}/progress` | `id` is the handed-off file's item |
 | `POST /api/v1/client-log` | none: reports are attributed to the user |
 | `DELETE /api/v1/playback-handoffs/self` | itself |
@@ -4969,6 +4993,8 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | POST | `/internal/v2/media/quality-candidates` | 64 KiB | Exact-request cluster authentication precedes source access. Accepts the catalog request, remaining `budget_ms` and optional expected planning binding. Returns validated candidates, `complete` and typed `causes`; deadline expiry retains validated partial rows with incomplete status. Four read permits are shared with v1; the request bounds inspection to the shorter remaining allowance or 1.5 s. Invalid bodies return 400 and exhausted permits 429. No encoder starts. Protocol 8 workers carry dispatch bindings; v1 fallback is incomplete discovery evidence and cannot dispatch a canonical recipe. |
 | POST | `/api/v1/internal/media/shared-cache-canary` | 1 KiB | Proves shared-cache identity and generation |
 | GET | `/internal/media/cache-copy/{recipe}/{digest}/{object}` | — | A signed committed member may fetch the authenticated manifest (`object=manifest`) or one zero-based manifest object from a published local transcode. Full digest checks, bounded response permits and cache reader pins apply; this never starts an encoder. |
+| GET | `/internal/media/scrub-previews/{file_id}` | — | This node's scrub preview manifest for a file, plus `idle_ms` since its last sheet was written; 404 when it holds none. Signed cluster read request; it never asks a third node |
+| GET | `/internal/media/scrub-previews/{file_id}/{generation}/{sheet}` | — | One of this node's sheets as JPEG. Signed cluster read request; at most four at a time per peer and eight in all, else 429 |
 | GET | `/internal/media/fragment-index/{cache_key}` | — | Streams the verified local fragment index |
 | GET | `/internal/media/copy-index-v3/{source_key}/{blob_sha256}` | — | Streams the variant a readable v3 copy-index head points at, when this node holds it, verified against its variant row by size and SHA-256. Signed cluster read request, the fragment-index read permits (four per node, two per peer) and the 32 MiB blob bound apply. A quarantined, superseded or unknown variant is a plain 404; only a 404 whose body is `copy-index-v3-variant-absent` says this node lacks the bytes, and only that lets the caller retire this node as a holder. The source video is never opened. |
 | GET | `/internal/media/subtitle-source/{file_id}/{ordinal}/{format}` | — | Streams a verified local subtitle-source representation (`sup`, `webvtt`, or `matroska`) named by this node's manifest. Requires a signed cluster read request and the subtitle-cluster-sources switch; returns 404 for a missing or corrupt object so the caller can try another published holder. The source video is never opened. |
@@ -5307,6 +5333,7 @@ retain their copy semantics; H.264 remux can still build its index on demand.
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/subs/{index}/overlay/{generation}/objects/{object}` | One immutable overlay PNG (at most 1 MiB). A generation of another track or revision is `404 sharing_asset_not_found`. Same callers as the subtitle route. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/dv/active-area.json` | The Source's `dv-active-area-v1` timeline (Source body at most 1 MiB), read as exactly the document the Local route serves and re-serialized, with its generation as the `ETag`; this viewer's matching `If-None-Match` answers `304`. As with every shared asset it is `Cache-Control: no-store` and never cached on B, where the Local route says `private, no-cache`. `202 {"state":"preparing"}` while the Source's levels job reads the title, and the Source's typed `404` (`no_active_area`, `unreadable`, `too_variable`, `refused`) with the same code. Same callers as the subtitle route. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/chapters/{index}/thumb` | One chapter thumbnail JPEG (at most 1 MiB) made or read by the Source under its own chapter-thumbnail switch. Same callers as the subtitle route. |
+| GET | `/api/v1/shared/imports/{import}/files/{locator}/scrub-previews`, `/api/v1/shared/imports/{import}/files/{locator}/scrub-previews/{generation}/{sheet}` | The Source's scrub preview manifest and sheets (§6), under the Source's own switch. A Source too old to know them makes both fail, and clients show the time alone. Same callers as the subtitle route. |
 | any | `/api/v1/shared/imports/{import}/files/{locator}/stream.mp4` | Always `422 sharing_resource_unsupported`, for every method and before any import, account or Local lookup: progressive remux is not offered for shared files (Copy HLS covers it). |
 | GET/HEAD | `/api/v1/shared/imports/{import}/files/{locator}/direct` | Shared direct-play bytes. Requires exactly one `session=<B session>` query naming a live direct session bound to this file alias, login and delivery grant; account headers are optional and, when present, must name the session's viewer. Range, If-Range, 206 and 416 behave exactly as `/api/v1/files/{id}/direct`. Never admits a session; an unknown session is 404, a missing one 400. |
 

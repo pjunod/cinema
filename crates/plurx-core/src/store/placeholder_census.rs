@@ -2323,7 +2323,10 @@ fn is_sqlite_candidate(text: &str) -> bool {
 // 107 -> 106: due_watched prepares the shared watch_signal::CLAIM_SQL, which
 // the scanner does not read; the store contract claims through it on both
 // backends.
-const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 106;
+// 106 -> 107: media::video_files_before (scrub preview sweep) prepares its
+// ?1/?2 page SELECT, then binds exactly [before_id, limit] in the following
+// query_map call, the same shape as its files_missing_* siblings.
+const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 107;
 
 #[test]
 fn every_sqlite_placeholder_and_local_binding_arity_is_valid() {

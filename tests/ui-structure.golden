@@ -2647,6 +2647,9 @@ catalog|player@1280x860|dom|div#ploading.on.ploading > div.pspin|1
 catalog|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekbuf.pseek-buf[aria-hidden=true]|1
 catalog|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekfill.pseek-fill[aria-hidden=true]|1
 catalog|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekthumb.pseek-thumb[aria-hidden=true]|1
+catalog|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseektip.pseek-tip[aria-hidden=true hidden]|1
+catalog|player@1280x860|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > div#pseektipart.pseek-tip-art[hidden]|1
+catalog|player@1280x860|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > span#pseektiptime|1
 catalog|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfAct.psurfAct|1
 catalog|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfSub.psurfSub|1
 catalog|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfText.psurfText|1
@@ -2835,6 +2838,9 @@ catalog|player@390x780|dom|div#ploading.on.ploading > div.pspin|1
 catalog|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekbuf.pseek-buf[aria-hidden=true]|1
 catalog|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekfill.pseek-fill[aria-hidden=true]|1
 catalog|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekthumb.pseek-thumb[aria-hidden=true]|1
+catalog|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseektip.pseek-tip[aria-hidden=true hidden]|1
+catalog|player@390x780|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > div#pseektipart.pseek-tip-art[hidden]|1
+catalog|player@390x780|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > span#pseektiptime|1
 catalog|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfAct.psurfAct|1
 catalog|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfSub.psurfSub|1
 catalog|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfText.psurfText|1
@@ -6004,6 +6010,9 @@ classic|player@1280x860|dom|div#ploading.on.ploading > div.pspin|1
 classic|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekbuf.pseek-buf[aria-hidden=true]|1
 classic|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekfill.pseek-fill[aria-hidden=true]|1
 classic|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekthumb.pseek-thumb[aria-hidden=true]|1
+classic|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseektip.pseek-tip[aria-hidden=true hidden]|1
+classic|player@1280x860|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > div#pseektipart.pseek-tip-art[hidden]|1
+classic|player@1280x860|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > span#pseektiptime|1
 classic|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfAct.psurfAct|1
 classic|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfSub.psurfSub|1
 classic|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfText.psurfText|1
@@ -6170,6 +6179,9 @@ classic|player@390x780|dom|div#ploading.on.ploading > div.pspin|1
 classic|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekbuf.pseek-buf[aria-hidden=true]|1
 classic|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekfill.pseek-fill[aria-hidden=true]|1
 classic|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekthumb.pseek-thumb[aria-hidden=true]|1
+classic|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseektip.pseek-tip[aria-hidden=true hidden]|1
+classic|player@390x780|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > div#pseektipart.pseek-tip-art[hidden]|1
+classic|player@390x780|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > span#pseektiptime|1
 classic|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfAct.psurfAct|1
 classic|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfSub.psurfSub|1
 classic|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfText.psurfText|1
@@ -9900,6 +9912,9 @@ marquee|player@1280x860|dom|div#ploading.on.ploading > div.pspin|1
 marquee|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekbuf.pseek-buf[aria-hidden=true]|1
 marquee|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekfill.pseek-fill[aria-hidden=true]|1
 marquee|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekthumb.pseek-thumb[aria-hidden=true]|1
+marquee|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseektip.pseek-tip[aria-hidden=true hidden]|1
+marquee|player@1280x860|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > div#pseektipart.pseek-tip-art[hidden]|1
+marquee|player@1280x860|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > span#pseektiptime|1
 marquee|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfAct.psurfAct|1
 marquee|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfSub.psurfSub|1
 marquee|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfText.psurfText|1
@@ -10119,6 +10134,9 @@ marquee|player@390x780|dom|div#ploading.on.ploading > div.pspin|1
 marquee|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekbuf.pseek-buf[aria-hidden=true]|1
 marquee|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekfill.pseek-fill[aria-hidden=true]|1
 marquee|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekthumb.pseek-thumb[aria-hidden=true]|1
+marquee|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseektip.pseek-tip[aria-hidden=true hidden]|1
+marquee|player@390x780|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > div#pseektipart.pseek-tip-art[hidden]|1
+marquee|player@390x780|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > span#pseektiptime|1
 marquee|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfAct.psurfAct|1
 marquee|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfSub.psurfSub|1
 marquee|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfText.psurfText|1
@@ -13684,6 +13702,9 @@ meridian|player@1280x860|dom|div#ploading.on.ploading > div.pspin|1
 meridian|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekbuf.pseek-buf[aria-hidden=true]|1
 meridian|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekfill.pseek-fill[aria-hidden=true]|1
 meridian|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekthumb.pseek-thumb[aria-hidden=true]|1
+meridian|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseektip.pseek-tip[aria-hidden=true hidden]|1
+meridian|player@1280x860|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > div#pseektipart.pseek-tip-art[hidden]|1
+meridian|player@1280x860|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > span#pseektiptime|1
 meridian|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfAct.psurfAct|1
 meridian|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfSub.psurfSub|1
 meridian|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfText.psurfText|1
@@ -13868,6 +13889,9 @@ meridian|player@390x780|dom|div#ploading.on.ploading > div.pspin|1
 meridian|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekbuf.pseek-buf[aria-hidden=true]|1
 meridian|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekfill.pseek-fill[aria-hidden=true]|1
 meridian|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekthumb.pseek-thumb[aria-hidden=true]|1
+meridian|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseektip.pseek-tip[aria-hidden=true hidden]|1
+meridian|player@390x780|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > div#pseektipart.pseek-tip-art[hidden]|1
+meridian|player@390x780|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > span#pseektiptime|1
 meridian|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfAct.psurfAct|1
 meridian|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfSub.psurfSub|1
 meridian|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfText.psurfText|1
@@ -17035,6 +17059,9 @@ theater|player@1280x860|dom|div#ploading.on.ploading > div.pspin|1
 theater|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekbuf.pseek-buf[aria-hidden=true]|1
 theater|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekfill.pseek-fill[aria-hidden=true]|1
 theater|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekthumb.pseek-thumb[aria-hidden=true]|1
+theater|player@1280x860|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseektip.pseek-tip[aria-hidden=true hidden]|1
+theater|player@1280x860|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > div#pseektipart.pseek-tip-art[hidden]|1
+theater|player@1280x860|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > span#pseektiptime|1
 theater|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfAct.psurfAct|1
 theater|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfSub.psurfSub|1
 theater|player@1280x860|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfText.psurfText|1
@@ -17201,6 +17228,9 @@ theater|player@390x780|dom|div#ploading.on.ploading > div.pspin|1
 theater|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekbuf.pseek-buf[aria-hidden=true]|1
 theater|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekfill.pseek-fill[aria-hidden=true]|1
 theater|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseekthumb.pseek-thumb[aria-hidden=true]|1
+theater|player@390x780|dom|div#pseek.pseek[role=slider tabindex=0 aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=* aria-valuetext=*] > div#pseektip.pseek-tip[aria-hidden=true hidden]|1
+theater|player@390x780|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > div#pseektipart.pseek-tip-art[hidden]|1
+theater|player@390x780|dom|div#pseektip.pseek-tip[aria-hidden=true hidden] > span#pseektiptime|1
 theater|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfAct.psurfAct|1
 theater|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfSub.psurfSub|1
 theater|player@390x780|dom|div#psurface.psurface[role=status aria-live=polite] > div#psurfText.psurfText|1
