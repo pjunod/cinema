@@ -3424,7 +3424,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/source_generation.rs" = 2
 "crates/plurxd-media-core/src/source_input.rs" = 3
 "crates/plurxd-media-core/src/source_input/tests.rs" = 7
-"crates/plurxd-media-core/src/source_probe.rs" = 3
+# VA-API Main10 re-proof: +1 detached task beside the scheduler loop, so a hung
+# device cannot hold the background admission. DeviceProof runs one probe at a
+# time and backs off after a failure; status_job_owned owns the child under a
+# 20 s deadline. The task holds no source, title job or admission.
+"crates/plurxd-media-core/src/source_probe.rs" = 4
 "crates/plurxd-media-core/src/source_probe/dv_refit.rs" = 2
 # PR2419 audio equivalence: the window decode drains FFmpeg stdout on one
 # spawn_blocking task it awaits before returning, as levels_work does.

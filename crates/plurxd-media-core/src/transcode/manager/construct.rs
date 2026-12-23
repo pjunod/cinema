@@ -380,7 +380,7 @@ impl TranscodeManager {
             dovi_passthrough_qsv: false,
             hdr10_passthrough: false,
             hdr10_passthrough_qsv: false,
-            hdr10_passthrough_vaapi: false,
+            hdr10_passthrough_vaapi: AtomicBool::new(false),
             dovi_proofs: DoviProofs::default(),
             cached_limits: std::sync::RwLock::new(None),
             playlist_wait_override_ms: std::sync::atomic::AtomicU64::new(0),
@@ -429,9 +429,38 @@ impl TranscodeManager {
         self
     }
 
-    pub fn with_hdr10_passthrough_vaapi(mut self, proved: bool) -> Self {
-        self.hdr10_passthrough_vaapi = proved;
+    pub fn with_hdr10_passthrough_vaapi(self, proved: bool) -> Self {
+        self.hdr10_passthrough_vaapi
+            .store(proved, std::sync::atomic::Ordering::Release);
         self
+    }
+
+    /// Whether this node has proved the VA-API Main10 encode, by now.
+    pub fn hdr10_passthrough_vaapi(&self) -> bool {
+        self.hdr10_passthrough_vaapi
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether this VA-API node lacks the Main10 proof and its probe may run
+    /// again (`ffmpeg::hdr10_passthrough_vaapi_due` paces the retries).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hdr10_passthrough_vaapi_recheck_due(&self) -> bool {
+        self.caps.vaapi
+            && !self.hdr10_passthrough_vaapi()
+            && crate::ffmpeg::hdr10_passthrough_vaapi_due(self.caps.vaapi_hdr_policy)
+    }
+
+    /// Ask again for that proof. Once held it is kept.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn recheck_hdr10_passthrough_vaapi(&self) {
+        if crate::ffmpeg::has_hdr10_passthrough_vaapi(self.caps.vaapi_hdr_policy).await {
+            self.hdr10_passthrough_vaapi
+                .store(true, std::sync::atomic::Ordering::Release);
+            tracing::info!(
+                target: "plurxd::transcode",
+                "ffmpeg proved the VA-API Main10 encode after an earlier failure"
+            );
+        }
     }
 
     /// The tallest frame this node can actually encode HDR10 at, or 0.
@@ -460,7 +489,7 @@ impl TranscodeManager {
 
     pub fn hdr10_ceiling_with_preference(&self, preference: &str) -> i64 {
         match self.encoder_for_preference(preference) {
-            Encoder::Vaapi if self.hdr10_passthrough_vaapi => HDR10_HEIGHT,
+            Encoder::Vaapi if self.hdr10_passthrough_vaapi() => HDR10_HEIGHT,
             _ if !self.hdr10_passthrough => 0,
             Encoder::Qsv if self.hdr10_passthrough_qsv => HDR10_4K_HEIGHT,
             Encoder::Qsv | Encoder::Software => HDR10_HEIGHT,
@@ -1993,11 +2022,15 @@ impl TranscodeManager {
 
     /// An F+ curve fit decodes and composes both layers of a whole title on
     /// the CPU with an explicit thread count, and reserves exactly what it
-    /// measured (`threads`), on the one heavy lane. It coexists with live
-    /// sessions: it is admitted while the reservation fits beside them and
-    /// no viewer waits, and it yields only when a viewer waits for capacity
-    /// or an offline download does (decision F), or exact playback qualification
-    /// needs the lane; an existing playing session alone does not preempt it.
+    /// measured (`threads`), on the one heavy lane. As background work it
+    /// starts only while no live session holds a permit and no viewer waits,
+    /// and it yields as soon as a start registers, an offline download waits
+    /// (decision F) or exact playback qualification needs the lane. That is
+    /// deliberate: a fit runs for minutes, no viewer waits for its result, and
+    /// it resumes at its last whole scene, so it never takes CPU from a
+    /// playing session. Companion admission would, and is for work a current
+    /// viewer is waiting on. `coexist` lets it run beside other background
+    /// permits.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) async fn admit_dv_refit(&self, threads: usize) -> Option<FragmentAdmission> {
         let restart_admission = self.serving_authority.try_restart_admission().await?;

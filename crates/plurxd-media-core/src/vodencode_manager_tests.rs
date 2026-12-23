@@ -162,8 +162,9 @@ async fn actual_processed_hdr_windows_verify_audio_cadence_native_shapes_and_see
     );
     manager.dovi_passthrough = crate::ffmpeg::has_dovi_passthrough().await;
     manager.hdr10_passthrough = crate::ffmpeg::has_hdr10_passthrough().await;
-    manager.hdr10_passthrough_vaapi =
+    let vaapi_proved =
         crate::ffmpeg::has_hdr10_passthrough_vaapi(manager.caps.vaapi_hdr_policy).await;
+    manager = manager.with_hdr10_passthrough_vaapi(vaapi_proved);
     let actual_encoder = manager
         .fel_qualification_encoder()
         .await

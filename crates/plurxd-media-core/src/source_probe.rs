@@ -476,6 +476,15 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
             }
             return;
         }
+        // Beside the loop, never inside a turn: a turn holds the background
+        // admission, which would keep a viewer waiting on a hung device.
+        #[cfg(target_os = "linux")]
+        if state.transcode.hdr10_passthrough_vaapi_recheck_due() {
+            let transcode = Arc::clone(&state.transcode);
+            drop(tokio::spawn(async move {
+                transcode.recheck_hdr10_passthrough_vaapi().await;
+            }));
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut yielded = false;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
