@@ -623,7 +623,7 @@ impl AppState {
                 crate::decoder_health::diagnostic_policy().clone(),
             ))
             .with_measured_decoders(system.measured_decoders.clone())
-            .with_decode_probe(system.decode_probe_identity.clone())
+            .with_decode_probe_binding(system.decode_probe_identity.clone())
             .with_dv_strippable(system.dovi_rpu)
             .with_dv_convertible(system.dolby_vision_convert)
             .with_dovi_reshape(system.dovi_reshape)
