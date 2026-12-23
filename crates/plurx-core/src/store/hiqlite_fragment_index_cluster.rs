@@ -1767,6 +1767,26 @@ impl HiqliteAuthStore {
         if !membership {
             return Ok(0);
         }
+        // Every pass asks this, and a removed node almost never has a request
+        // left. Replicating the update regardless would make every node apply
+        // a statement that changes nothing.
+        let owed = self
+            .client()
+            // authority: a removed node's committed request must not be missed through replica lag.
+            .query_consistent_map::<SchemaCountRow, _>(
+                method,
+                "SELECT EXISTS (SELECT 1 FROM analysis_requests
+                   WHERE target_node_id <> '' AND target_node_id IN (
+                     SELECT node_id FROM cluster_nodes WHERE removed_at IS NOT NULL)
+                     AND state IN ('queued', 'running', 'submitted')) AS count",
+                params!(),
+            )
+            .await?
+            .first()
+            .is_some_and(|row| row.0 != 0);
+        if !owed {
+            return Ok(0);
+        }
         self.retire_analysis_requests_where(
             method,
             "target_node_id <> '' AND target_node_id IN (
@@ -2837,6 +2857,29 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                 0
             }
         };
+        // Both updates below touch only a submitted request whose job has
+        // finished. They run on every node's serial apply path and visit every
+        // submitted request, so replicate them only when one is due. A job that
+        // finishes after this read is settled by the next pass.
+        let due = self
+            .client()
+            // authority: a committed job completion must not be missed through replica lag.
+            .query_consistent_map::<SchemaCountRow, _>(
+                "settle_analysis_requests",
+                "SELECT EXISTS (SELECT 1 FROM analysis_requests request
+                   JOIN cluster_fragment_index_jobs job
+                     ON job.cache_key = request.result_cache_key
+                    AND job.target_node_id = request.target_node_id
+                  WHERE request.state = 'submitted'
+                    AND job.state IN ('ready', 'failed', 'cancelled')) AS count",
+                params!(),
+            )
+            .await?
+            .first()
+            .is_some_and(|row| row.0 != 0);
+        if !due {
+            return Ok(retired);
+        }
         let results = self
             .client()
             .txn("settle_analysis_requests", vec![
