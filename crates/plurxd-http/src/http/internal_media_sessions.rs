@@ -2356,6 +2356,17 @@ mod tests {
         worker: uuid::Uuid,
         generation: u64,
     ) -> crate::media_sessions::AdaptiveAttemptPrepareV1 {
+        claimed_prepare_before(state, worker, generation, 0).await
+    }
+
+    /// The same, committed `age_ms` ago by its own clock and deadline.
+    #[cfg(target_os = "linux")]
+    async fn claimed_prepare_before(
+        state: &AppState,
+        worker: uuid::Uuid,
+        generation: u64,
+        age_ms: i64,
+    ) -> crate::media_sessions::AdaptiveAttemptPrepareV1 {
         use plurx_core::store::adaptive_resource_attempts::AttemptMutation;
         let user = state
             .store
@@ -2372,6 +2383,8 @@ mod tests {
         );
         prepare.claim.worker_instance_id = worker;
         prepare.claim.serving_generation = generation;
+        prepare.claim.context.now_ms -= age_ms;
+        prepare.claim.binding.original_deadline_ms -= age_ms;
         assert!(prepare.is_valid());
         let claim = &prepare.claim;
         assert!(matches!(
@@ -2620,7 +2633,8 @@ mod tests {
         );
     }
 
-    /// Take a committed Claim as far as its worker's own Store steps would.
+    /// Take a committed Claim as far as its worker's own Store steps would, at
+    /// the Claim's own time.
     #[cfg(target_os = "linux")]
     pub(crate) async fn advance_claim(
         state: &AppState,
@@ -2636,7 +2650,7 @@ mod tests {
             operation_id: uuid::Uuid::new_v4(),
             expected_request_sequence: sequence,
             expected_attempt_sequence: sequence,
-            now_ms: unix_ms(),
+            now_ms: claim.context.now_ms,
         };
         let worker = WorkerBinding {
             node_id: claim.key.worker_node_id.clone(),
@@ -2721,6 +2735,9 @@ mod tests {
     /// Only a Claim can lack an owner while its process lives. What a proven
     /// dead process won closes too, but what it adopted only after the route's
     /// End. A live owner settles its own adopted attempt.
+    ///
+    /// The rows are ten minutes old. Maintenance and the sweeps then run on the
+    /// actual clock, as they do in the daemon.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_sweep_keeps_live_products_and_adopted_routes() {
@@ -2784,7 +2801,9 @@ mod tests {
                 AttemptPhase::Winner,
             ),
         ] {
-            let claim = claimed_prepare(&state, instance, 1).await.claim;
+            let claim = claimed_prepare_before(&state, instance, 1, 600_000)
+                .await
+                .claim;
             advance_claim(&state, &claim, winner, adopted).await;
             assert_eq!(attempt_phase(&state, &claim).await, before);
             rows.push((claim, after));
@@ -2807,10 +2826,10 @@ mod tests {
             assert_eq!(attempt_phase(&state, claim).await, *after);
         }
 
-        // Every adopted route's lease ran out long ago by this clock.
+        // Every adopted route's lease ran out nine minutes ago.
         state
             .store
-            .maintain_media_sessions(unix_ms() + 600_000)
+            .maintain_media_sessions(unix_ms())
             .await
             .expect("maintenance");
         // The Close also needs an expired job lease. Until then the row is
@@ -2833,7 +2852,7 @@ mod tests {
             };
             extended |= state
                 .store
-                .renew_lease(&lease, lease_end - 1, unix_ms() + 1_200_000)
+                .renew_lease(&lease, lease_end - 1, unix_ms() + 600_000)
                 .await
                 .expect("job lease renewal")
                 .is_some();
@@ -2842,7 +2861,7 @@ mod tests {
         assert_eq!(sweep().await, OwnerlessSweep { closed: 0, held: 6 });
         state
             .store
-            .maintain_media_sessions(unix_ms() + 600_000)
+            .maintain_media_sessions(unix_ms())
             .await
             .expect("maintenance of the job lease");
         assert_eq!(sweep().await, OwnerlessSweep { closed: 1, held: 5 });

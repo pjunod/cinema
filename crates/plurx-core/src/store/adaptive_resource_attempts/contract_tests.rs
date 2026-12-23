@@ -1107,6 +1107,99 @@ async fn an_adopted_attempt_closes_after_maintenance_ends_its_route() {
     .await;
 }
 
+/// The restarted worker reads the actual clock, and so does its maintenance.
+/// Its Close may use that clock or the End's, whichever is later.
+///
+/// A job lease that another node's faster clock settled after the End is not
+/// expired at that time yet. The Close waits until the worker's own clock has
+/// passed it, so clock difference only delays the row.
+#[tokio::test]
+async fn an_adopted_attempt_of_a_crashed_worker_closes_on_the_actual_clock() {
+    fn actual_ms() -> i64 {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after 1970");
+        i64::try_from(since.as_millis()).expect("clock in range")
+    }
+    for_each_adaptive_backend(|store, backend| async move {
+        // How far the maintaining node's clock is ahead of the worker's.
+        for ahead in [0, 600_000] {
+            let fixture = AttemptFixture::new(store.as_ref()).await;
+            let adoption = ready_adoption(store.as_ref(), &fixture).await;
+            assert_adopt_publishes_once_worker_publishes(store.as_ref(), backend, &adoption).await;
+            let binding = &adoption.binding;
+            let route_id = &adoption.activation.incarnation_id;
+            let status = store
+                .adaptive_request_status(&binding.key, &binding.principal)
+                .await
+                .expect("adopted request read")
+                .expect("adopted request");
+            let row = status.attempts[0].clone();
+            let close = |now_ms: i64| AdoptedAttemptClose {
+                context: MutationContext {
+                    operation_id: Uuid::new_v4(),
+                    expected_request_sequence: status.sequence,
+                    expected_attempt_sequence: row.sequence,
+                    now_ms,
+                },
+                binding: status.binding.clone(),
+                key: row.key.clone(),
+                worker: row.worker.clone().expect("adopted worker"),
+                adoption_operation_id: row.last_operation_id,
+            };
+            let refused = AttemptMutation::Refused(AttemptRefusal::StaleBinding);
+
+            store
+                .maintain_media_sessions(actual_ms() + ahead)
+                .await
+                .expect("maintenance ends the route");
+            let route = store
+                .media_session_route_by_incarnation(route_id)
+                .await
+                .expect("route read")
+                .expect("route");
+            assert_eq!(route.state, "ended", "{backend}");
+            let worker_ms = || actual_ms().max(row.updated_at_ms).max(route.updated_at_ms);
+
+            let lease_end = adoption.activation.lease_expires_at_ms;
+            let live_until = actual_ms() + 1_200_000;
+            extend_ended_job_lease(store.as_ref(), &row.key, lease_end, live_until).await;
+            assert_eq!(
+                store
+                    .close_adopted_adaptive_attempt(&close(worker_ms()))
+                    .await
+                    .expect("live job lease"),
+                refused,
+                "{backend}"
+            );
+            // Strictly later than the End, as the next run always is.
+            let settled = (actual_ms() + ahead).max(route.updated_at_ms + 1);
+            store
+                .maintain_media_sessions(settled)
+                .await
+                .expect("maintenance settles the job lease");
+            if ahead > 0 {
+                assert_eq!(
+                    store
+                        .close_adopted_adaptive_attempt(&close(worker_ms()))
+                        .await
+                        .expect("job lease settled in the worker's future"),
+                    refused,
+                    "{backend}"
+                );
+            }
+            let closed = applied(
+                store
+                    .close_adopted_adaptive_attempt(&close(worker_ms().max(settled)))
+                    .await
+                    .expect("Close once the worker's clock has passed the lease"),
+            );
+            assert_eq!(closed.attempts[0].phase, AttemptPhase::Closed, "{backend}");
+        }
+    })
+    .await;
+}
+
 async fn extend_ended_job_lease(store: &dyn Store, key: &AttemptKey, from: i64, until: i64) {
     for revision in 1..=16 {
         let lease = plurx_core::cluster::coordination::Lease {

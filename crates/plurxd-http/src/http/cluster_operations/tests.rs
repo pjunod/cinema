@@ -3123,6 +3123,9 @@ pub(crate) mod adaptive_outage_http_regressions {
                         .phase
                 };
 
+                // The daemon's fence monitor does not run here. Without serving
+                // authority the passes would wait and never read a row.
+                state.cluster.test_fence().validation_set_ready(true).await;
                 // The row outlasts far more Store reads than a pass needs.
                 let still_held = || async {
                     for _ in 0..100 {
