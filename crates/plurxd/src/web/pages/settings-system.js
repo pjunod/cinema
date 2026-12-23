@@ -44,7 +44,7 @@ function buildTag(sys){
   return ` <span class="muted" style="font-size:12px">(${esc(b)})</span>`;
 }
 // The build's source date (`built_at`: SOURCE_DATE_EPOCH, else the commit
-// time, else the compile time; crates/plurxd/build_support/source_date.rs),
+// time, else the compile time; crates/plurxd-version/build_support/source_date.rs),
 // shortened for a UI: the date distinguishes one deploy from another, the
 // seconds never do.
 function sourceDateLabel(s){
@@ -580,7 +580,7 @@ function resourceReservationsRow(owner){
     plan?["Planning work",`${resourcePlural(plan.metadata_owners,"metadata owner")} · ${resourcePlural(plan.native_roles_held,"native role")} held · ${resourcePlural(plan.original_tasks_pending,"original task")} pending · ${resourcePlural(plan.cleanup_requested,"cleanup request")}${plan.uncertain_native_owners===0?"":` · <span class="system-warn">${resourcePlural(plan.uncertain_native_owners,"uncertain native owner")}</span>`}`]
       :plan===null?["Planning work","Unavailable; no empty inventory is implied"]:null,
     Array.isArray(cleanup)&&!cleanup.length?["Copy cleanup","None held"]:null,
-    ["Startup custody",custody===true?'<span class="system-warn">Unreconciled</span> · held, and blocks competing startup work':custody===false?"Nothing unreconciled":"Unknown"],
+    ["Startup custody",custody===true?'<span class="system-warn">Unreconciled</span> · held and charged; only that job’s resources are withheld, everything else serves':custody===false?"Nothing unreconciled":"Unknown"],
     ["Service history",history?`${resourcePlural(history.classes,"class","classes")} · ${resourceCount(history.recent_classes)===null?resourceUnknown():esc(history.recent_classes)} recent · ${history.storage?esc(history.storage):resourceUnknown()}`:"Unknown"],
     latest?["Latest sample",latestText]:history?["Latest sample","None recorded"]:null,
   ]);

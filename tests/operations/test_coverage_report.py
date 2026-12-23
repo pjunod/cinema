@@ -90,3 +90,24 @@ class CoverageReportCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProfileBoundCase(unittest.TestCase):
+    def test_a_split_workspace_profile_above_the_single_crate_bound_is_stamped(self):
+        with tempfile.TemporaryDirectory(prefix="coverage-bound-test-") as scratch:
+            profile = Path(scratch) / "coverage.lcov"
+            with profile.open("wb") as stream:
+                stream.truncate(65 * 1024 * 1024)
+            coverage_report.stamp(profile, "daemon", "0" * 40, 1, 1)
+            receipt = json.loads((Path(scratch) / "profile.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["part"], "daemon")
+            oversized = Path(scratch) / "oversized.lcov"
+            with oversized.open("wb") as stream:
+                stream.truncate(coverage_report.MAX_PROFILE_SIZE + 1)
+            with self.assertRaisesRegex(ReceiptError, r"oversized profile \(\d+ bytes"):
+                coverage_report.profile_digest(oversized)
+
+    def test_both_lcov_writers_skip_function_records(self):
+        root = Path(__file__).resolve().parents[2]
+        for path in ("validation/coverage_profiles.py", "scripts/unit_coverage/exact_coverage.py"):
+            self.assertIn("-skip-functions", (root / path).read_text(encoding="utf-8"), path)

@@ -61,6 +61,8 @@ struct SharedDecisionPresentation: Decodable {
     var displayAwareAutoProtocol: String?
     var deliveredDynamicRange: String?
     var deliveredDolbyVisionProfile: Int?
+    /// See `Decision.deliveredHdr10Plus`.
+    var deliveredHdr10Plus: String?
 }
 
 /// No conversion to Decision: Source file IDs remain strings, including IDs above 2^53.
@@ -142,9 +144,13 @@ struct SharedPlaybackTimeline: Equatable {
     static let capability = "hls-bounded-range-v1"
     let mediaOriginMs: Int
     let wholeTitle: Bool
+    /// B's authenticated bounded Start reports the origin committed by the
+    /// Source muxer. Whole-title VOD proves source zero.
+    let originExact: Bool
 
     init(vod: Bool?, mediaOriginMs: Int?, startSeconds: Double?, requestedStartMs: Int) {
         wholeTitle = vod == true && (mediaOriginMs ?? 0) == 0
+        originExact = wholeTitle || mediaOriginMs != nil
         self.mediaOriginMs = PlayerController.sessionMediaOriginMs(
             vod: wholeTitle, mediaOriginMs: mediaOriginMs, startSeconds: startSeconds,
             requestedStartMs: requestedStartMs)

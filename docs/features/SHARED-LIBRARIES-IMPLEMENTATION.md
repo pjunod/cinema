@@ -127,17 +127,13 @@ mode = "interface"
 name = "tailscale0"
 ```
 
-For Linux Docker bridge hosting, select `listener_profile = "docker_bridge"`,
-bind the process to `0.0.0.0:32444` or its static container IPv4 address, and
-set `sharing.egress.mode = "local_address"` with that concrete RFC1918 address.
-Publish only host `127.0.0.1:32444:32444`. The
-[opt-in deployment recipe](../../deploy/README.md#sharing-uses-an-explicit-linux-bridge-profile)
-and normal startup preflight check the rendered configuration; running-host
-isolation and private egress remain qualification requirements. Treat other
-containers as network peers without application authority. Do not use host
-`100.x` publication: Docker must start before Tailscale obtains an address.
-TLS files remain under the daemon's data directory at `sharing-tls`; `transport`,
-`peer_port` and `key_directory` are not configuration fields.
+Docker Cinema runs its own Tailscale device ([own node](SHARING-OWN-NODE.md)):
+the listener binds container loopback, the device's Serve forwards 32443 to
+it, and outbound peers use `PinnedEgress::OwnNode` through that device's
+loopback SOCKS port. The earlier `docker_bridge` profile settings are still
+parsed but ignored. TLS files remain under the daemon's data directory at
+`sharing-tls`; `transport`, `peer_port` and `key_directory` are not
+configuration fields.
 
 Proposed initialization command and existing Tailscale commands:
 
@@ -2990,7 +2986,7 @@ fixture remains pending execution from this newly committed combined source.
 The candidate [relative HLS grammar](../../crates/plurx-core/src/sharing_resources.rs)
 is derived from the actual
 [router](../../crates/plurxd/src/http/mod.rs),
-[master/subtitle generator](../../crates/plurxd/src/http/hls/playlist_text.rs),
+[master/subtitle generator](../../crates/plurxd-media/src/playlist_text.rs),
 [rolling start/discontinuity projection](../../crates/plurxd/src/transcode/rolling/segment_index.rs),
 [init-object naming](../../crates/plurxd/src/transcode/session_request.rs), and
 [TS muxer arguments](../../crates/plurx-core/src/transcode/mod.rs).

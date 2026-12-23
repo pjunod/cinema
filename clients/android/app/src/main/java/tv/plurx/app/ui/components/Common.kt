@@ -7,10 +7,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,15 +41,18 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import androidx.compose.ui.platform.LocalContext
@@ -61,7 +68,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import kotlinx.coroutines.launch
 import tv.plurx.app.ui.FormFactor
+import tv.plurx.app.ui.LocalShellStartInset
 import tv.plurx.app.ui.currentFormFactor
+import tv.plurx.app.ui.mediaRowSide
 import tv.plurx.app.remote.*
 
 enum class PosterResolutionPlacement {
@@ -74,7 +83,11 @@ fun imageUrl(path: String?): String? = path?.let { Session.url(it) }
 
 
 @Composable
-fun NetworkImage(url: String?, modifier: Modifier = Modifier) {
+fun NetworkImage(
+    url: String?,
+    modifier: Modifier = Modifier,
+    contentScale: androidx.compose.ui.layout.ContentScale = androidx.compose.ui.layout.ContentScale.Crop,
+) {
     if (url == null) {
         Box(modifier.background(SurfaceHi))
         return
@@ -83,9 +96,12 @@ fun NetworkImage(url: String?, modifier: Modifier = Modifier) {
         model = ImageRequest.Builder(LocalContext.current).data(url).crossfade(true).build(),
         contentDescription = null,
         modifier = modifier,
-        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+        contentScale = contentScale,
     )
 }
+
+/** Marquee's contract (§5) caps focus growth at 1.06; the other layouts keep 1.08. */
+internal fun posterFocusScale(marquee: Boolean): Float = if (marquee) 1.06f else 1.08f
 
 /**
  * A poster tile that grows and gains a red outline when focused — the D-pad
@@ -104,11 +120,15 @@ internal fun PosterCard(
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) 1.08f else 1f, label = "poster-scale")
+    val badges = posterBadgeMetrics(width)
     val focusRing = tvFocusGradient()
+    val marqueeFocus = LocalTvFocusStyle.current == TvFocusStyle.Marquee
+    val scale by animateFloatAsState(if (focused) posterFocusScale(marqueeFocus) else 1f, label = "poster-scale")
 
     Column(
         modifier
+            // Above its neighbours, or the next poster would cover the shadow.
+            .zIndex(if (focused && marqueeFocus) 1f else 0f)
             .remoteAction(LocalRemoteItemPrefix.current + ":" + item.id, item.title, enabled = remoteEnabled) { remoteActivate?.invoke() ?: run { onClick(); RemoteOutcome.Applied } }
             .width(width)
             .scale(scale)
@@ -129,10 +149,15 @@ internal fun PosterCard(
                 .fillMaxWidth()
                 .testTag("poster-artwork")
                 .aspectRatio(if (landscape) 16f / 9f else 2f / 3f)
+                .then(if (focused && marqueeFocus) Modifier.shadow(12.dp, MaterialTheme.shapes.medium, clip = false) else Modifier)
                 .clip(MaterialTheme.shapes.medium)
                 .background(SurfaceHi)
                 .then(
-                    if (focused) {
+                    if (focused && marqueeFocus) {
+                        // Marquee (contract §5): white, never amber; the dark outer
+                        // edge keeps it visible on a light surface or light artwork.
+                        Modifier.border(4.dp, MarqueeFocusWhite, MaterialTheme.shapes.medium).border(1.dp, MarqueeFocusEdge, MaterialTheme.shapes.medium)
+                    } else if (focused) {
                         Modifier.border(2.dp, focusRing, MaterialTheme.shapes.medium)
                     } else {
                         Modifier
@@ -140,43 +165,58 @@ internal fun PosterCard(
                 )
         ) {
             NetworkImage(imageUrl(if (landscape) item.backdrop ?: item.poster else item.poster), Modifier.fillMaxSize())
-            if (resolutionPlacement == PosterResolutionPlacement.ArtworkOverlay) item.resolution?.let { height ->
-                Text(
-                    resolutionLabel(height),
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier
-                        .testTag("poster-resolution-overlay")
-                        .align(Alignment.TopEnd)
-                        .padding(5.dp)
-                        .background(Color(0xB3000000), MaterialTheme.shapes.small)
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
-                )
-            }
             if (item.hasOffloadedLeaves) {
                 Text(
                     if (item.offloaded) "Offloaded" else "${item.rollup?.offloaded ?: 0} offloaded",
                     color = Color.White,
                     style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .testTag("poster-offloaded")
                         .align(Alignment.BottomStart)
-                        .padding(5.dp)
+                        .padding(badges.inset)
                         .background(Color(0xB3000000), MaterialTheme.shapes.small)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        .padding(horizontal = badges.padding, vertical = 2.dp),
                 )
             }
-            if (item.watch?.watched == true) {
-                Text(
-                    "✓",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(5.dp)
-                        .background(Accent, MaterialTheme.shapes.small)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                )
+            val overlayResolution = if (resolutionPlacement == PosterResolutionPlacement.ArtworkOverlay) {
+                item.resolution
+            } else {
+                null
+            }
+            val watched = item.watch?.watched == true
+            if (watched || overlayResolution != null) {
+                val horizontalPadding = if (badges.compact) 3.dp else badges.padding
+                // Measure both badges in one row so the resolution gets only the width left by the checkmark.
+                Row(Modifier.fillMaxWidth().padding(badges.inset)) {
+                    if (watched) {
+                        Text(
+                            "✓",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            style = if (badges.compact) MaterialTheme.typography.labelSmall else LocalTextStyle.current,
+                            modifier = Modifier
+                                .testTag("poster-watched")
+                                .background(Accent, MaterialTheme.shapes.small)
+                                .padding(horizontal = horizontalPadding, vertical = 2.dp),
+                        )
+                    }
+                    if (overlayResolution != null) {
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            resolutionLabel(overlayResolution),
+                            color = Color.White,
+                            style = if (badges.compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .testTag("poster-resolution-overlay")
+                                .background(Color(0xB3000000), MaterialTheme.shapes.small)
+                                .padding(horizontal = horizontalPadding, vertical = if (badges.compact) 2.dp else 3.dp),
+                        )
+                    }
+                }
             }
             item.watch?.let { w ->
                 val pct = progressFraction(w.position_ms, w.duration_ms ?: item.runtime_ms)
@@ -212,6 +252,7 @@ internal fun PosterCard(
                 itemResolutionFact(height)?.let { fact ->
                     MediaFactChip(
                         fact,
+                        ground = tv.plurx.app.ui.theme.Bg,
                         Modifier.testTag("poster-resolution-metadata").padding(start = 6.dp),
                     )
                 }
@@ -229,12 +270,15 @@ fun MediaRow(
     onViewAll: (() -> Unit)? = null,
     landscape: Boolean = false,
     rowFocusRequester: FocusRequester? = null,
+    /** Where the screen puts focus on arrival. Unlike [rowFocusRequester] it redirects no key press. */
+    arrivalFocusRequester: FocusRequester? = null,
     previousRowFocusRequester: FocusRequester? = null,
     nextRowFocusRequester: FocusRequester? = null,
     remoteKey: String = title,
     onOpen: (Item) -> Unit,
 ) {
     if (items.isEmpty()) return
+    val side = mediaRowSide(currentFormFactor(), LocalShellStartInset.current)
     val viewAllFocusRequester = remember { FocusRequester() }
     val remotePrefix = "row:" + remoteKey + ":item"
     val remoteRowState = rememberLazyListState()
@@ -245,7 +289,7 @@ fun MediaRow(
     }
     Column(Modifier.padding(vertical = 10.dp)) {
         androidx.compose.foundation.layout.Row(
-            Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, bottom = 10.dp),
+            Modifier.fillMaxWidth().padding(start = side, end = side - 8.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
@@ -304,8 +348,13 @@ fun MediaRow(
             modifier = Modifier
                 .testTag(shelfTestTag(title))
                 .then(rowFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
+                .then(arrivalFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
+                // Marquee asks every row to remember its last-focused card
+                // (design reference §3 rule 5); Standard and Meridian keep the
+                // container's own hand-off unchanged.
+                .then(if (LocalTvFocusStyle.current == TvFocusStyle.Marquee) Modifier.focusRestorer() else Modifier)
                 .focusGroup(),
-            contentPadding = PaddingValues(horizontal = 20.dp),
+            contentPadding = PaddingValues(horizontal = side),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             items(items, key = { item -> item.id }) { item ->
@@ -335,28 +384,47 @@ fun <T> ChoicePicker(
     modifier: Modifier = Modifier,
     /** A second line under each option in the open list; null for none. */
     optionDetail: (T) -> String? = { null },
+    /**
+     * One chip reading "Label  Value" instead of a label over a full-width
+     * selector: toolbar size, for screens whose controls sit above content
+     * (UI design reference §4, "sort and filters are visible chips"). The
+     * remote key, the picker it opens and the choice it makes are the same.
+     */
+    compact: Boolean = false,
 ) {
     var open by remember { mutableStateOf(false) }
     val television = currentFormFactor() == FormFactor.Television
-    val selectorShape = MaterialTheme.shapes.small
+    val selectorShape = if (compact) CircleShape else MaterialTheme.shapes.small
     Column(modifier) {
-        Text(label, color = Muted, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(bottom = 6.dp))
+        if (!compact) Text(label, color = Muted, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(bottom = 6.dp))
         Box {
-            Text(
-                optionLabel(value),
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    // The focus transform must wrap the painted selector so the ring, surface,
-                    // outline, and label scale as one shape without side gaps.
-                    .tvFocusRing(selectorShape, focusedScale = 1.03f)
-                    .background(SurfaceHi, selectorShape)
-                    .border(1.dp, Outline, selectorShape)
-                    // `clickable` carries the focus target; see PosterCard.
-                    .remoteAction("choice:" + label, label) { open = true; RemoteOutcome.Applied }
-                    .clickable { open = true }
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-            )
+            val selector = Modifier
+                // The focus transform must wrap the painted selector so the ring, surface,
+                // outline, and label scale as one shape without side gaps.
+                .tvFocusRing(selectorShape, focusedScale = if (compact) 1.05f else 1.03f)
+                .background(SurfaceHi, selectorShape)
+                .border(1.dp, Outline, selectorShape)
+                // `clickable` carries the focus target; see PosterCard.
+                .remoteAction("choice:" + label, label) { open = true; RemoteOutcome.Applied }
+                .clickable { open = true }
+            if (compact) {
+                Row(
+                    selector.heightIn(min = 32.dp).padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(label, color = Muted, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                    Text(optionLabel(value), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                }
+            } else {
+                Text(
+                    optionLabel(value),
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = selector
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                )
+            }
             if (open && television) {
                 RemoteChoiceDialog(label, options.mapIndexed { index, option ->
                     RemoteChoice(index.toString(), optionLabel(option), option == value, optionDetail(option)) { onSelect(option); RemoteOutcome.Applied }
@@ -402,6 +470,19 @@ private fun subtitleFor(item: Item): String = when {
     item.show_title != null -> item.show_title
     else -> item.kind.replaceFirstChar { it.uppercase() }
 }
+
+/**
+ * Badges drawn on the artwork. A narrow card (a television poster at Small or
+ * Medium is 64-78 dp) uses smaller type and tighter padding so the
+ * resolution badge and the watched check both fit across the top.
+ */
+internal data class PosterBadgeMetrics(val compact: Boolean, val inset: Dp, val padding: Dp)
+
+internal val NarrowPosterWidth = 96.dp
+
+internal fun posterBadgeMetrics(width: Dp): PosterBadgeMetrics =
+    if (width < NarrowPosterWidth) PosterBadgeMetrics(compact = true, inset = 3.dp, padding = 4.dp)
+    else PosterBadgeMetrics(compact = false, inset = 5.dp, padding = 6.dp)
 
 private fun resolutionLabel(height: Long): String = when {
     height >= 2160 -> "4K"

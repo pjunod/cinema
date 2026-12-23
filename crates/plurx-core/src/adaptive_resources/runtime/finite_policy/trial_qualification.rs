@@ -44,6 +44,92 @@ impl FiniteQualificationWindow {
     }
 }
 
+/// Charge the original trial from permit issuance through its first verified
+/// segment. Only the original writer's observed pipe waits pause this clock.
+pub(in crate::adaptive_resources::runtime) struct TrialStartupWork {
+    remaining: Duration,
+    phase: StartupWorkPhase,
+}
+
+enum StartupWorkPhase {
+    Charging(Instant),
+    WaitingForOutput(Instant),
+    OutputPublished(Instant),
+    Exhausted,
+}
+
+impl TrialStartupWork {
+    pub(in crate::adaptive_resources::runtime) fn new(issued_at: Instant) -> Self {
+        Self {
+            remaining: STARTUP_BOUND,
+            phase: StartupWorkPhase::Charging(issued_at),
+        }
+    }
+
+    pub(in crate::adaptive_resources::runtime) fn begin_pipe_wait(&mut self, now: Instant) -> bool {
+        let StartupWorkPhase::Charging(since) = self.phase else {
+            return false;
+        };
+        self.remaining = now
+            .checked_duration_since(since)
+            .and_then(|elapsed| self.remaining.checked_sub(elapsed))
+            .unwrap_or_default();
+        self.phase = if self.remaining.is_zero() {
+            StartupWorkPhase::Exhausted
+        } else {
+            StartupWorkPhase::WaitingForOutput(now)
+        };
+        true
+    }
+
+    pub(in crate::adaptive_resources::runtime) fn end_pipe_wait(&mut self, now: Instant) -> bool {
+        let StartupWorkPhase::WaitingForOutput(since) = self.phase else {
+            return false;
+        };
+        self.phase = if since <= now {
+            StartupWorkPhase::Charging(now)
+        } else {
+            StartupWorkPhase::Exhausted
+        };
+        true
+    }
+
+    pub(in crate::adaptive_resources::runtime) fn first_segment_published(&mut self) -> bool {
+        match self.phase {
+            StartupWorkPhase::Charging(since) => {
+                self.phase = StartupWorkPhase::OutputPublished(since);
+                true
+            }
+            StartupWorkPhase::WaitingForOutput(_) => {
+                // A serial writer cannot publish while its pipe read is pending.
+                self.phase = StartupWorkPhase::Exhausted;
+                true
+            }
+            StartupWorkPhase::OutputPublished(_) | StartupWorkPhase::Exhausted => false,
+        }
+    }
+
+    /// The outer option represents usable evidence. The inner option is
+    /// absent only while the writer has reported a pending encoder read.
+    pub(in crate::adaptive_resources::runtime) fn deadline(
+        &self,
+        now: Instant,
+    ) -> Option<Option<Instant>> {
+        match self.phase {
+            StartupWorkPhase::Charging(since) | StartupWorkPhase::OutputPublished(since) => {
+                let deadline = since.checked_add(self.remaining)?;
+                (since <= now && now < deadline).then_some(Some(deadline))
+            }
+            StartupWorkPhase::WaitingForOutput(since) => (since <= now).then_some(None),
+            StartupWorkPhase::Exhausted => None,
+        }
+    }
+
+    pub(in crate::adaptive_resources::runtime) fn verified(&self, now: Instant) -> bool {
+        matches!(self.phase, StartupWorkPhase::OutputPublished(_)) && self.deadline(now).is_some()
+    }
+}
+
 #[derive(Default)]
 pub(in crate::adaptive_resources::runtime) struct FiniteTimingWitness {
     key: Option<FiniteTrialKey>,
@@ -430,5 +516,49 @@ mod tests {
             !proof.scope.unchanged(),
             "a new owner invalidates qualification through final closure"
         );
+    }
+}
+
+#[cfg(test)]
+mod trial_startup_work_tests {
+    use super::*;
+
+    #[test]
+    fn trial_charges_work_through_verification_excluding_only_observed_pipe_waits() {
+        let issued = Instant::now();
+        let at = |ms| issued + Duration::from_millis(ms);
+        let mut work = TrialStartupWork::new(issued);
+        assert_eq!(work.deadline(at(200)), Some(Some(at(1000))));
+        assert!(work.begin_pipe_wait(at(600)));
+        assert_eq!(work.deadline(at(1200)), Some(None));
+        assert!(!work.verified(at(1200)));
+        assert!(work.end_pipe_wait(at(1300)));
+        assert_eq!(work.deadline(at(1400)), Some(Some(at(1700))));
+        assert!(work.first_segment_published());
+        assert!(!work.begin_pipe_wait(at(1510)));
+        assert!(work.verified(at(1699)));
+        assert!(!work.verified(at(1700)));
+    }
+
+    #[test]
+    fn an_expired_startup_cannot_be_revived_by_a_late_pipe_wait() {
+        let issued = Instant::now();
+        let mut work = TrialStartupWork::new(issued);
+        let expired = issued + STARTUP_BOUND;
+        assert_eq!(work.deadline(expired), None);
+        assert!(work.begin_pipe_wait(expired));
+        assert!(!work.end_pipe_wait(expired + Duration::from_millis(10)));
+        assert!(!work.first_segment_published());
+        assert!(!work.verified(expired));
+    }
+
+    #[test]
+    fn publication_during_a_pending_read_loses_the_startup_evidence() {
+        let issued = Instant::now();
+        let mut work = TrialStartupWork::new(issued);
+        assert!(work.begin_pipe_wait(issued));
+        assert!(work.first_segment_published());
+        assert_eq!(work.deadline(issued), None);
+        assert!(!work.verified(issued));
     }
 }

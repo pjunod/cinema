@@ -408,7 +408,7 @@ async fn script_with_matching_digest_is_not_accepted_as_executable_elf() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn inherited_source_stages_only_the_planned_child_copy_on_the_same_file() {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = crate::test_tempdir().expect("fixture directory");
     let path = directory.path().join("source.mkv");
     std::fs::write(&path, b"inherited source fixture").expect("fixture source");
     let mut cell = source_cell(&path, filesystem_domain(namespace()));
@@ -477,7 +477,7 @@ async fn inherited_source_stages_only_the_planned_child_copy_on_the_same_file() 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn parent_close_releases_original_descriptor_once_and_keeps_it_unexportable() {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = crate::test_tempdir().expect("fixture directory");
     let path = directory.path().join("source.mkv");
     std::fs::write(&path, b"parent close fixture").expect("fixture source");
     let mut cell = source_cell(&path, filesystem_domain(namespace()));
@@ -517,7 +517,7 @@ async fn parent_close_releases_original_descriptor_once_and_keeps_it_unexportabl
 
 #[tokio::test]
 async fn unreleased_source_latch_retains_original_job_and_never_acquires_file() {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = crate::test_tempdir().expect("fixture directory");
     let path = directory.path().join("source.mkv");
     std::fs::write(&path, b"fixture source bytes").expect("fixture source");
     let mut cell = source_cell(
@@ -550,7 +550,7 @@ async fn unreleased_source_latch_retains_original_job_and_never_acquires_file() 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn source_open_uses_scanner_s1_and_retains_the_same_file_arc() {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = crate::test_tempdir().expect("fixture directory");
     let path = directory.path().join("source.mkv");
     std::fs::write(&path, b"scanner-bound source").expect("fixture source");
     let expected = std::fs::metadata(&path).expect("fixture metadata");
@@ -603,7 +603,7 @@ async fn source_open_uses_scanner_s1_and_retains_the_same_file_arc() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn scanner_or_expected_version_mismatch_keeps_open_file_without_observation() {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = crate::test_tempdir().expect("fixture directory");
     let path = directory.path().join("source.mkv");
     std::fs::write(&path, b"mismatch fixture").expect("fixture source");
     let domain = filesystem_domain(namespace());
@@ -643,7 +643,7 @@ async fn scanner_or_expected_version_mismatch_keeps_open_file_without_observatio
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn path_replacement_after_open_does_not_redirect_retained_source() {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = crate::test_tempdir().expect("fixture directory");
     let path = directory.path().join("source.mkv");
     let moved = directory.path().join("source-opened.mkv");
     std::fs::write(&path, b"original opened bytes").expect("fixture source");

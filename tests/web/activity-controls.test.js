@@ -108,3 +108,18 @@ test("any job in the shared progress registry shows its stage and elapsed time; 
   assert.match(html, /gpu render compare · 2 min 5 s so far|gpu render compare · [^<]*so far/);
   assert.doesNotMatch(html, /no progress reported/);
 });
+
+test("a job's opened Stage table has Read and Speed only when the work reports bytes", () => {
+  const h = clustered();
+  const job = {id: "dv-2", kind: "dv_title_scan", state: "running", fence: 2, owner_node_id: NODE_B, created_at_ms: Date.now()};
+  const progress = (extra) => h.run(`ACTIVITY_DATA.detail.analysis = {now_ms: Date.now(), progress: [${JSON.stringify(Object.assign(
+    {durable_job_id: "dv-2", durable_fence: 2, node_id: NODE_B, stage: "gpu_render_compare", elapsed_ms: 125000, updated_at_ms: Date.now()}, extra))}]}`);
+  const heads = () => [...h.run(`activityJobDetailHtml(${JSON.stringify(job)})`).matchAll(/<th[^>]*>([^<]*)<\/th>/g)].map((m) => m[1]);
+  progress({bytes_read: 0, total_bytes: 0});
+  const dv = heads();
+  assert.ok(dv.includes("Elapsed"), "the stage-only pass keeps its elapsed time");
+  assert.ok(!dv.includes("Read") && !dv.includes("Speed"), `no byte columns for a pass that measures none: ${dv}`);
+  progress({bytes_read: 1 << 30, total_bytes: 4 << 30, throughput_bps: 80 << 20});
+  const index = heads();
+  assert.ok(index.includes("Read") && index.includes("Speed"), `a byte-reporting job keeps Read and Speed: ${index}`);
+});

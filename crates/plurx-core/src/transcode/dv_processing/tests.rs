@@ -134,6 +134,14 @@ fn completed_packet_authoring_keeps_base_and_dynamic_association() {
     .expect("HDR10 control");
     let authored = dv_author_profile81_window(&base, (64, 64), 24000, 48048, 1001, &rpus, 1)
         .expect("packet-aware author");
+    // M7 checks an authored clip's decoder configuration against its encode's
+    // from both clips' own bytes (`clip_configuration`): authoring must keep
+    // the VPS, SPS and PPS byte for byte, adding only RPU units.
+    assert_eq!(
+        scanned_configuration(&authored),
+        scanned_configuration(&base),
+        "authoring keeps the encode's parameter sets"
+    );
     let mut completed = fmp4::FragmentReader::new();
     completed.push(&authored);
     while completed
@@ -248,6 +256,7 @@ fn backend() -> DvBackendIdentity {
 }
 fn media() -> crate::domain::MediaFile {
     crate::domain::MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 42,
         item_id: 7,
@@ -269,6 +278,7 @@ fn media() -> crate::domain::MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(60_000_000),
         audio_streams: vec![],
         subtitle_streams: vec![],
@@ -294,6 +304,7 @@ fn source() -> DvSourceFacts {
             bl_compat_id: Some(1),
             el_present: Some(true),
             rpu_present: Some(true),
+            in_band_only: false,
         },
         0,
         DecodeSourceIdentity::from_sha256("a".repeat(64)).expect("valid synthetic control"),
@@ -2241,6 +2252,51 @@ fn completed_profile81_signalling_uses_authored_level_instead_of_source_geometry
     // This is a retained declaration-only control, not pixel/decoder acceptance.
 }
 
+/// A settled MEL title never decodes its enhancement layer: it runs as base
+/// plus RPU. FEL, an unsettled kind and an inconsistent title keep composing.
+#[test]
+fn a_settled_mel_title_runs_as_base_plus_rpu() {
+    use crate::scan::dv_title::TitleElKind;
+    let mode = DvProcessingMode::for_source;
+    let p7 = p7_fel_catalog();
+    assert_eq!(mode(&p7, Some(TitleElKind::Mel)), DvProcessingMode::BaseRpu);
+    assert_eq!(mode(&p7, Some(TitleElKind::Fel)), DvProcessingMode::Fel);
+    assert_eq!(mode(&p7, None), DvProcessingMode::Fel);
+    let no_el = DolbyVisionFacts {
+        el_present: Some(false),
+        ..p7
+    };
+    assert_eq!(mode(&no_el, None), DvProcessingMode::BaseRpu);
+    let p8 = DolbyVisionFacts {
+        profile: Some(8),
+        el_present: None,
+        ..p7
+    };
+    assert_eq!(mode(&p8, None), DvProcessingMode::BaseRpu);
+}
+
+#[test]
+fn an_el_pairing_refusal_round_trips_its_code() {
+    let reason = el_pairing_refusal("unmatched or ambiguous BL/EL PTS/duration");
+    assert_eq!(
+        el_pairing_refusal_message(&reason),
+        Some("unmatched or ambiguous BL/EL PTS/duration")
+    );
+    assert_eq!(el_pairing_refusal_message("not FEL"), None);
+    assert_eq!(
+        el_pairing_refusal_message(&format!("{EL_PAIRING_REFUSAL_CODE}: ")),
+        None
+    );
+    assert_eq!(
+        DvFallbackReason::from_refusal_code(EL_PAIRING_REFUSAL_CODE),
+        Some(DvFallbackReason::MissingOrMisalignedEl)
+    );
+    assert_eq!(
+        DvFallbackReason::from_refusal_code("processed_worker_capacity"),
+        None
+    );
+}
+
 fn p7_fel_catalog() -> DolbyVisionFacts {
     DolbyVisionFacts {
         profile: Some(7),
@@ -2248,6 +2304,7 @@ fn p7_fel_catalog() -> DolbyVisionFacts {
         bl_compat_id: Some(1),
         el_present: Some(true),
         rpu_present: Some(true),
+        in_band_only: false,
     }
 }
 
@@ -2344,9 +2401,40 @@ fn a_source_the_processing_cannot_serve_is_not_reported_as_off_in_settings() {
         bl_compat_id: Some(4),
         el_present: Some(false),
         rpu_present: Some(true),
+        in_band_only: false,
     };
     assert_eq!(
         processed_destination(&destination_inputs(&hlg_base, DvPreferences::default())),
         ProcessedDestination::None
     );
+}
+
+/// A clip's `Scan` digest, as M7's `clip_configuration` takes it.
+fn scanned_configuration(bytes: &[u8]) -> String {
+    use crate::fmp4::{self, Unit};
+    let mut reader = fmp4::FragmentReader::new();
+    reader.push(bytes);
+    let mut scan = crate::hevc_configuration::Scan::for_copy(false);
+    let mut track = 0;
+    while let Some(unit) = reader.next_unit().expect("clip parses") {
+        match unit {
+            Unit::Init(init) => {
+                track = init.video().expect("video").id;
+                scan.configuration_record(
+                    fmp4::hevc_configuration_record(&init)
+                        .expect("one hvcC")
+                        .expect("hvcC"),
+                );
+            }
+            Unit::Fragment(fragment) => {
+                for (_, sample) in fragment.samples_with_bytes(track) {
+                    scan.packet(sample.expect("sample bytes"));
+                }
+            }
+            Unit::Trailer => {}
+        }
+    }
+    scan.finish_range()
+        .expect("one configuration")
+        .configuration_sha256
 }

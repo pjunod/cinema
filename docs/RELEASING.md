@@ -4,7 +4,7 @@
 
 plurx carries **one version for the whole workspace**. `plurx-core`,
 `plurx-compat-plex`, and `plurxd` are not published to crates.io and are never
-useful apart from each other, so a single number is what "a plurx release"
+useful apart from each other, so a single number is what "a Cinema release"
 means. It lives in exactly one place:
 
 ```toml
@@ -21,7 +21,7 @@ take one number derived at build time by
 count of the `main` commit a build is based on — so it rises with every
 commit that lands on `main` and no pull request ever raises a counter.
 
-plurx follows [semantic versioning](https://semver.org/) under the 0.x rules,
+Cinema follows [semantic versioning](https://semver.org/) under the 0.x rules,
 which are worth stating plainly because they are not what 1.x users expect:
 
 | Change | While `0.x` | After `1.0` |
@@ -57,7 +57,7 @@ and `GET /api/v1/system`, on the `plurx_build_info` metric, and in Settings →
 Server (the build stamp is hidden there when it says nothing the version
 doesn't).
 
-`crates/plurxd/build.rs` produces the stamp and is not allowed to fail a build.
+`crates/plurxd-version/build.rs` produces the stamp and is not allowed to fail a build.
 Without a git checkout — a source tarball, or the Docker context, which excludes
 `.git` — it falls back to `unknown` unless `PLURX_BUILD_REF` is set:
 
@@ -86,7 +86,7 @@ CI passes the tag name automatically when it publishes an image.
    (`clients/apple/README.md`, `clients/android/README.md`,
    `docs/clients/APPLE-CLIENT-PARITY.md`) so the tree it leaves passes
    `make operations-check`, and lets Cargo relock `Cargo.lock` and
-   `spikes/hiqlite-m0/Cargo.lock`. It never tags, and it touches no build
+   `tests/workspaces/hiqlite-m0/Cargo.lock`. It never tags, and it touches no build
    number: those are derived at build time by `scripts/build-number`.
 
    Review the exact-file fingerprints before pushing. The cut re-pins
@@ -221,7 +221,7 @@ builds and publishes the GitHub release for that tag:
 
 The Linux binary is built in AlmaLinux 8, so it needs only glibc 2.28; the
 distribution list is set by the packages' ffmpeg dependency instead: 5.1 is
-the floor plurx paces streams on (`-readrate`; 6.1 adds the initial burst, see
+the floor Cinema paces streams on (`-readrate`; 6.1 adds the initial burst, see
 [OPERATIONS.md](OPERATIONS.md)), which Debian 12 and Ubuntu 24.04 ship and
 Ubuntu 22.04 does not. Both packages come from one nfpm description,
 [`deploy/packaging/nfpm.yaml`](../deploy/packaging/nfpm.yaml), assembled by
@@ -354,6 +354,22 @@ carries a `Landed-Untested:` line or more than one `Reviewed-on:` line, which
 includes such text quoted in the release pull request's description), the
 forge could not be read, or the tag push could not happen. It is never a
 reason to move or overwrite an existing tag.
+
+### Rollback floor
+
+Indexed AVC routing ([indexed routing](performance/ADAPTIVE-PLAYBACK-INDEXED-ROUTING.md))
+writes `<key>.ix1` output under resource custody. Only a daemon with startup
+disposal can settle that output when it outlives its owner. Startup disposal
+landed on `main` as `01f5e3b6d2` (PR #2685, which promoted PRs #2664 and #2676
+and added [reboot disposal](performance/ADAPTIVE-PLAYBACK-REBOOT-DISPOSAL.md)),
+before routing. The **rollback floor** is the first release
+that contains it; name that version here once it is cut.
+
+- A node that has run a build with indexed routing must not be rolled back
+  below the floor. An older daemon finds custody it cannot dispose of and
+  refuses startup until the retained output is cleared by hand.
+- Routing is not held for a release (owner, 2026-12-19): while development
+  continues, a release cut does not mark a supported rollback point.
 
 ## Checking what a build reports
 

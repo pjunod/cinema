@@ -385,6 +385,10 @@ interface PlurxApi {
     @GET("hls/{session}/status")
     suspend fun hlsSessionStatus(@Path("session") session: String): PlaybackSessionStatus
 
+    /** A progressive remux's status, by the `stream=` id this player supplied when it opened it. */
+    @GET("stream/{id}/status")
+    suspend fun progressiveStreamStatus(@Path("id") id: String): ProgressiveStreamStatus
+
     /**
      * Release a session the moment playback ends, instead of leaving its
      * encoder to the server's idle reaper (over a minute of a hardware slot

@@ -18,6 +18,11 @@ impl Backend for SqliteStore {
     fn sharing_is_replicated(&self) -> bool {
         false
     }
+    fn local_source_authority(
+        &self,
+    ) -> Option<&crate::sharing_source_sessions::LocalSourceAuthority> {
+        self.source_authority.get()
+    }
     async fn sharing_purpose_archive_rows(&self) -> Result<Vec<String>, StoreError> {
         self.with_read(|connection| {
             let snapshot=connection.unchecked_transaction()?;
@@ -303,7 +308,6 @@ mod tests {
             .is_err());
         assert!(s.delete_library(l.id).await.expect("transactional delete"));
     }
-    #[cfg(feature = "hiqlite-store")]
     #[tokio::test]
     async fn sharing_restore_fences_old_authority_without_deleting_private_history() {
         let s = SqliteStore::open_in_memory().expect("store");

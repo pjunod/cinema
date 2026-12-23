@@ -78,23 +78,22 @@ use tokio::time::Instant as TokioInstant;
 // Compile the production daemon policy directly. This avoids a test-only
 // coalescer and keeps the already-governed plurxd source path as its sole home.
 #[allow(dead_code)] // Response fields are consumed by HTTP, not this load driver.
-#[path = "../../plurxd/src/progress.rs"]
+#[path = "../../plurxd-base/src/progress.rs"]
 mod production_progress;
 use production_progress::ProgressCoalescer;
 
 // Compile the production daemon lease lifecycle directly. A harness-only
 // heartbeat would not prove that a paused provider job self-fences in plurxd.
 #[allow(dead_code)] // Fixed production policy is used by plurxd; the harness injects a short one.
-#[path = "../../plurxd/src/job_lease.rs"]
+#[path = "../../plurxd-base/src/job_lease.rs"]
 mod production_job_lease;
 use production_job_lease::ActiveJobLease;
 
-// Compile the production daemon serving fence directly. The partition proof
-// below is a separate live process, but its readiness decision must remain the
-// exact projection used by plurxd rather than a harness imitation.
-#[allow(dead_code)]
-#[path = "../../plurxd/src/serving_fence.rs"]
-mod production_serving_fence;
+// Use the production daemon serving fence itself (plurxd-cluster, which
+// plurxd re-exports). The partition proof below is a separate live process,
+// but its readiness decision must remain the exact projection used by plurxd
+// rather than a harness imitation.
+use plurxd_cluster::serving_fence as production_serving_fence;
 use production_serving_fence::ServingFence;
 
 mod cluster_activity;
@@ -5375,12 +5374,17 @@ async fn run_degraded_four_voter_leader_self_leave_case() -> Result<()> {
     let root = tempfile::tempdir().context("degraded four-voter leave data root")?;
     let (mut cluster, _) = start_cluster_with_port_retry(&executable, root.path(), 4).await?;
 
-    cluster.request(1, Request::Bootstrap).await?.require_ok()?;
+    cluster
+        .request(1, Request::Bootstrap)
+        .await?
+        .require_ok()
+        .context("bootstrap the four-voter leave fixture")?;
     for node_id in 2..=4 {
         cluster
             .request(node_id, Request::Open)
             .await?
-            .require_ok()?;
+            .require_ok()
+            .with_context(|| format!("open voter {node_id} for the degraded leave"))?;
     }
     cluster.wait_for_voters(&[1, 2, 3, 4]).await?;
 
@@ -5397,28 +5401,11 @@ async fn run_degraded_four_voter_leader_self_leave_case() -> Result<()> {
     cluster
         .request(departed, Request::LeaveVoter)
         .await?
-        .require_ok()?;
-    cluster
-        .request(
-            departed,
-            Request::HeartbeatPreservesTombstone {
-                node_id: harness_node_identity(departed),
-            },
-        )
-        .await?
-        .require_ok()?;
-    require_membership_error(
-        cluster
-            .request(
-                departed,
-                Request::ClaimArtworkRepair {
-                    item_id: 9_004,
-                    lease_ms: 100,
-                },
-            )
-            .await?,
-        "local_node_not_active",
-    )?;
+        .require_ok()
+        .context("commit the degraded leader's self-leave")?;
+
+    // The leave commits before the surviving quorum elects. Wait for the
+    // new leader before forcing a subsequent heartbeat from the removed node.
     cluster.wait_for_voters(&remaining).await?;
 
     let live_survivors = remaining
@@ -5440,6 +5427,28 @@ async fn run_degraded_four_voter_leader_self_leave_case() -> Result<()> {
     cluster
         .wait_for_membership_roster(observer, &remaining, successor)
         .await?;
+    cluster
+        .request(
+            departed,
+            Request::HeartbeatPreservesTombstone {
+                node_id: harness_node_identity(departed),
+            },
+        )
+        .await?
+        .require_ok()
+        .context("confirm the removed leader's heartbeat preserves its tombstone")?;
+    require_membership_error(
+        cluster
+            .request(
+                departed,
+                Request::ClaimArtworkRepair {
+                    item_id: 9_004,
+                    lease_ms: 100,
+                },
+            )
+            .await?,
+        "local_node_not_active",
+    )?;
     cluster.shutdown_all().await?;
     Ok(())
 }

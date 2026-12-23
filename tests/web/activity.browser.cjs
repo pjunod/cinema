@@ -109,6 +109,9 @@ test("AC-3: what the operator opened, selected, typed and scrolled survives refr
     await waitFor(page,"search applied",()=>ACTIVITY_UI.work.q==="n"&&ACTIVITY_DATA.work&&new URLSearchParams(ACTIVITY_DATA.workKey).get("q")==="n");
     await search.evaluate(el=>{el.__ac3="search";});
     await page.evaluate(()=>window.scrollTo(0,300));
+    // Scrolling slides the job table under the pointer left on the search box,
+    // and a list holds while the pointer is in it; move it out, as open() does.
+    await page.mouse.move(2,2);
     const workY=await page.evaluate(()=>scrollY);
     assert.ok(workY>=250,"the Work page scrolled");
     const rowsBefore=await page.locator('#activity-root tr[data-open-key^="job:"]').count();
@@ -125,8 +128,7 @@ test("AC-3: what the operator opened, selected, typed and scrolled survives refr
     // Starts: open a start, refresh (a new start arrives at the top).
     await tab(page,"starts");
     // Holding a list while the pointer is in it keeps its rows where they are;
-    // it must never hide them. (Starts rows carry no data-row-key, so the held
-    // order is empty: activityListEnter in activity-ui.js, activityStartsRowHtml.)
+    // it must never hide them.
     const startRows=await page.locator('#activity-root tr[data-open-key^="start:"]').count();
     await page.locator(`${row(START)} td:nth-child(2)`).hover();
     await page.evaluate(()=>activityRepaint());
@@ -174,5 +176,74 @@ test("AC-3: what the operator opened, selected, typed and scrolled survives refr
     assert.deepEqual(errors,[],"no page errors");
     assert.deepEqual(server.unknown,[],"every API read was answered by the fixture");
     await page.close();
+  }finally{await browser.close();}
+});
+
+// activityMorph keeps a table's element when an optional keyed sibling above it
+// (the "N new" marker, the bulk bar) and its surrounding whitespace come or go,
+// so a held list is never rebuilt under the pointer or focus.
+test("a marker or bulk bar coming or going above a table never replaces the table",async()=>{
+  const browser=await launchChromium();
+  try{
+    const {page,errors}=await setup(browser);
+    const kept=await page.evaluate(()=>{
+      const marker=n=>n?`<button class="activity-new" data-key="new:x">${n} new</button>`:"";
+      const bulk=on=>on?'<div class="act-bulk" data-key="bulk">1 selected</div>':"";
+      const table='<table><tbody><tr data-key="r1"><td><input type="checkbox"></td></tr></tbody></table>';
+      // Work puts the marker flush against the table; Starts puts whitespace around it.
+      const shapes={
+        work:(s)=>`<div class="t">bar</div>${bulk(s.bulk)}${marker(s.fresh)}${table}<div class="f">foot</div>`,
+        starts:(s)=>`<div class="t">bar</div>\n  ${marker(s.fresh)}\n  ${table}<div class="f">foot</div>`,
+      };
+      const steps=[{fresh:0,bulk:false},{fresh:1,bulk:false},{fresh:2,bulk:true},{fresh:0,bulk:true},{fresh:1,bulk:false},{fresh:0,bulk:false}];
+      const out={};
+      for(const [name,shape] of Object.entries(shapes)){
+        const host=document.createElement("div");document.body.appendChild(host);
+        host.innerHTML=shape(steps[0]);
+        const first=host.querySelector("table"),box=host.querySelector("input");
+        out[name]=steps.slice(1).map(s=>{
+          const t=document.createElement("div");t.innerHTML=shape(s);activityMorphChildren(host,t);
+          return {table:host.querySelector("table")===first,box:host.querySelector("input")===box,
+            markers:host.querySelectorAll(".activity-new").length,bulks:host.querySelectorAll(".act-bulk").length,
+            text:host.textContent.replace(/\s+/g," ").trim()};
+        });
+        host.remove();
+      }
+      return out;
+    });
+    for(const [name,results] of Object.entries(kept))results.forEach((r,i)=>{
+      assert.equal(r.table,true,`${name} step ${i+1}: the table element is kept`);
+      assert.equal(r.box,true,`${name} step ${i+1}: the checkbox element is kept`);
+      assert.ok(r.markers<=1&&r.bulks<=1,`${name} step ${i+1}: no duplicated marker or bulk bar`);
+      assert.match(r.text,/^bar.*foot$/,`${name} step ${i+1}: header and footer intact`);
+    });
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});
+
+test("a cause's Show filters Work by its code as a chip that refreshes keep, and Drain changes the group's state",async()=>{
+  const browser=await launchChromium();
+  try{
+    const {server,page,errors}=await setup(browser);
+    await tab(page,"work");
+    await page.locator('[data-key="g:analysis"]').click();
+    await waitFor(page,"analysis group",()=>ACTIVITY_UI.work.group==="analysis"&&document.querySelector('[data-key="lane:causes"]'));
+    await page.locator('[data-key="cause:source_unavailable"] button',{hasText:"Show"}).first().click();
+    const chip='[data-key="chip:cause"]';
+    await waitFor(page,"cause chip",sel=>!!document.querySelector(sel)&&ACTIVITY_DATA.workKey&&ACTIVITY_DATA.workKey.includes("error_code=source_unavailable"),chip);
+    assert.ok(server.requests.some(r=>/GET \/cluster\/jobs\?.*error_code=source_unavailable/.test(r)),"the server filters by the code");
+    const rows=async()=>page.evaluate(()=>[...document.querySelectorAll("#activity-root tr[data-row-key]")].map(r=>r.dataset.rowKey));
+    assert.deepEqual(await rows(),["job-copper"]);
+    await refresh(page,server);
+    assert.equal(await page.locator(chip).count(),1,"the chip survives a refresh");
+    assert.deepEqual(await rows(),["job-copper"]);
+    await page.locator(`${chip} button`).click();
+    await waitFor(page,"chip removed",sel=>!document.querySelector(sel)&&!ACTIVITY_UI.work.cause,chip);
+    // Drain: the server's switch is sent, and the next read shows it pressed.
+    await page.locator('[data-key="lane:analysis"] .act-seg button',{hasText:"Drain"}).click();
+    await waitFor(page,"draining",()=>ACTIVITY_DATA.overview.groups.find(g=>g.id==="analysis").state==="draining"
+      &&document.querySelector('[data-key="lane:analysis"] .act-seg button[aria-pressed="true"]')?.textContent==="Drain");
+    assert.deepEqual(server.bodies.filter(b=>b.path==="/cluster/jobs/drain").map(b=>b.body),[{group:"analysis",draining:true}]);
+    assert.deepEqual(errors,[]);
   }finally{await browser.close();}
 });

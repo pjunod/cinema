@@ -118,6 +118,27 @@ class MediaFactsTest {
             activeGeneration = generation).any { it.kind == MediaFactKind.ToneMapping })
     }
 
+    /**
+     * Bad Boys: Ride or Die tone-mapped on a VA-API node: the session says
+     * `tone_mapped` but carries no peak, because that graph takes none. The
+     * pill follows the flag; the peak is only detail.
+     */
+    @Test
+    fun toneMappingPillFollowsTheSessionFlagWithoutAPeak() {
+        fun pills(mapped: Boolean?, peak: Long? = null, source: String? = null) =
+            playerMediaFacts(null, null, delivered = "sdr", toneMapped = mapped,
+                toneMapPeakNits = peak, toneMapPeakSource = source)
+                .filter { it.kind == MediaFactKind.ToneMapping }
+        assertEquals(listOf("Tone mapping"), pills(true).map { it.label })
+        assertEquals(1, pills(true, 1000, "cll").size)
+        assertTrue(pills(false).isEmpty())
+        // The flag is the server's word: a stray peak cannot overrule it.
+        assertTrue(pills(false, 1000, "cll").isEmpty())
+        // An older server sends no flag; its peak still answers.
+        assertEquals(1, pills(null, 1000, "cll").size)
+        assertTrue(pills(null).isEmpty())
+    }
+
     @Test
     fun nativeDynAndServerToneMappingDescribeDifferentAppliedPaths() {
         val file = MediaFileDto(id = 8, filename = "native-p8.mp4", hdr = "dolby_vision",

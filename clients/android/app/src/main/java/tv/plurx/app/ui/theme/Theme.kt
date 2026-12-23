@@ -31,6 +31,17 @@ data class ViewerColors(
     val good: Color,
     val warning: Color,
     val bad: Color,
+    /**
+     * The accent as a fill (Material `primary`) and the ink drawn on it.
+     * [accent] stays the accent used as text, an outline or a progress mark.
+     * Every palette but Marquee keeps one accent for both, with white ink,
+     * except Meridian dark, whose ink was already dark; hard-coded white on
+     * gold is the contrast trap the Meridian plan named.
+     */
+    val accentFill: Color = accent,
+    val onAccent: Color = Color.White,
+    /** Informational status (Marquee's Direct Stream badge); older palettes never show it. */
+    val info: Color = accent,
 )
 
 private val ClassicDark = ViewerColors(
@@ -87,6 +98,7 @@ private val MeridianDark = ViewerColors(
     text = Color(0xFFF5F5F6), muted = Color(0xFFAAAAB2),
     accent = Color(0xFFE5A00D), accentSecondary = Color(0xFFE5A00D),
     good = Color(0xFF52B788), warning = Color(0xFFF2C14E), bad = Color(0xFFEE7168),
+    onAccent = Color(0xFF171205),
 )
 private val MeridianLight = ViewerColors(
     background = Color(0xFFF5F4F1), surface = Color.White,
@@ -96,7 +108,42 @@ private val MeridianLight = ViewerColors(
     good = Color(0xFF246B49), warning = Color(0xFF805600), bad = Color(0xFFBD332D),
 )
 
+/*
+ * Marquee — docs/clients/MARQUEE-DESIGN-CONTRACT.md §2, Cinema rows. Role map:
+ * bg → background, surface → surface, raised → surfaceHigh, border → outline,
+ * text → text, text-2 → muted, accent-text → accent, accent → accentFill,
+ * on-accent → onAccent, ok/warn/danger/info → good/warning/bad/info.
+ * text-3 has no slot here; its nearest role is text-2 (muted), so section
+ * labels use muted. accentSecondary has no Marquee role and takes accent-text.
+ * MarqueeContrastTest measures every text pair these values produce.
+ */
+internal val MarqueeDark = ViewerColors(
+    background = Color(0xFF0E0F13), surface = Color(0xFF16181D),
+    surfaceHigh = Color(0xFF1F2128), outline = Color(0xFF2D3039),
+    text = Color(0xFFEEEFF2), muted = Color(0xFFB0B3BC),
+    accent = Color(0xFFE8B04A), accentSecondary = Color(0xFFE8B04A),
+    good = Color(0xFF4CC38A), warning = Color(0xFFF0B429), bad = Color(0xFFF2766B),
+    accentFill = Color(0xFFE8B04A), onAccent = Color(0xFF16181D), info = Color(0xFF6CA8F0),
+)
+internal val MarqueeLight = ViewerColors(
+    background = Color(0xFFF7F8FA), surface = Color(0xFFFFFFFF),
+    surfaceHigh = Color(0xFFECEEF2), outline = Color(0xFFDCDFE5),
+    text = Color(0xFF1B1D23), muted = Color(0xFF555A66),
+    accent = Color(0xFF7A4F00), accentSecondary = Color(0xFF7A4F00),
+    good = Color(0xFF18794E), warning = Color(0xFF8A5A00), bad = Color(0xFFC5312A),
+    accentFill = Color(0xFFE0A12E), onAccent = Color(0xFF16181D), info = Color(0xFF1D5FBF),
+)
+
+internal fun viewerColors(theme: ThemeId, dark: Boolean): ViewerColors = when (theme) {
+    ThemeId.Classic -> if (dark) ClassicDark else ClassicLight
+    ThemeId.Terminal -> if (dark) TerminalDark else TerminalLight
+    ThemeId.Noirr -> if (dark) NoirrDark else NoirrLight
+    ThemeId.Meridian -> if (dark) MeridianDark else MeridianLight
+    ThemeId.Marquee -> if (dark) MarqueeDark else MarqueeLight
+}
+
 private val LocalViewerColors = staticCompositionLocalOf { NoirrDark }
+private val LocalVideoChromeColors = staticCompositionLocalOf { NoirrDark }
 
 val Bg: Color
     @Composable @ReadOnlyComposable get() = LocalViewerColors.current.background
@@ -115,6 +162,15 @@ val Outline: Color
 /** A caution: a fallback or a dropped layer that should be seen, not hidden. */
 val Warning: Color
     @Composable @ReadOnlyComposable get() = LocalViewerColors.current.warning
+/** The whole current palette, for chrome that needs a role the getters above do not name. */
+val Palette: ViewerColors
+    @Composable @ReadOnlyComposable get() = LocalViewerColors.current
+/**
+ * The current theme's dark palette. Player chrome always sits on a black
+ * scrim, so its status colours come from dark mode whatever the room setting.
+ */
+val VideoChrome: ViewerColors
+    @Composable @ReadOnlyComposable get() = LocalVideoChromeColors.current
 
 private fun typography(theme: ThemeId): Typography {
     val family = if (theme == ThemeId.Terminal) FontFamily.Monospace else FontFamily.SansSerif
@@ -140,15 +196,10 @@ fun PlurxTheme(
         Appearance.Light -> false
         Appearance.Dark -> true
     }
-    val colors = when (theme) {
-        ThemeId.Classic -> if (dark) ClassicDark else ClassicLight
-        ThemeId.Terminal -> if (dark) TerminalDark else TerminalLight
-        ThemeId.Noirr -> if (dark) NoirrDark else NoirrLight
-        ThemeId.Meridian -> if (dark) MeridianDark else MeridianLight
-    }
+    val colors = viewerColors(theme, dark)
     val scheme = if (dark) {
         darkColorScheme(
-            primary = colors.accent, onPrimary = if (theme == ThemeId.Meridian && dark) Color(0xFF171205) else Color.White,
+            primary = colors.accentFill, onPrimary = colors.onAccent,
             secondary = colors.accentSecondary, secondaryContainer = colors.text, onSecondaryContainer = colors.background, background = colors.background,
             onBackground = colors.text, surface = colors.surface, onSurface = colors.text,
             surfaceVariant = colors.surfaceHigh, onSurfaceVariant = colors.muted,
@@ -156,7 +207,7 @@ fun PlurxTheme(
         )
     } else {
         lightColorScheme(
-            primary = colors.accent, onPrimary = if (theme == ThemeId.Meridian && dark) Color(0xFF171205) else Color.White,
+            primary = colors.accentFill, onPrimary = colors.onAccent,
             secondary = colors.accentSecondary, secondaryContainer = colors.text, onSecondaryContainer = colors.background, background = colors.background,
             onBackground = colors.text, surface = colors.surface, onSurface = colors.text,
             surfaceVariant = colors.surfaceHigh, onSurfaceVariant = colors.muted,
@@ -164,7 +215,7 @@ fun PlurxTheme(
         )
     }
     val radius = if (theme == ThemeId.Terminal) 0.dp else if (theme == ThemeId.Noirr) 10.dp else 12.dp
-    androidx.compose.runtime.CompositionLocalProvider(LocalViewerColors provides colors) {
+    androidx.compose.runtime.CompositionLocalProvider(LocalViewerColors provides colors, LocalVideoChromeColors provides viewerColors(theme, dark = true)) {
         MaterialTheme(
             colorScheme = scheme,
             typography = typography(theme),

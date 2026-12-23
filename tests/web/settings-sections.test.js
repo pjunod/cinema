@@ -1168,6 +1168,7 @@ function developerPanels(){
       "const PlurxClusterPanel=globalThis.PlurxClusterPanel;",
       shippedSource("clusterSettingRows"), shippedSource("clusterBackupChecks"), shippedSource("clusterSettingChecks"),
       shippedSource("clusterChecksChip"), shippedSource("clusterChecksMore"), shippedSource("clusterChecksHtml"),
+      "let CLUSTER_ROW_OPEN={};", shippedSource("clusterRowOpen"), shippedSource("clusterRow"), shippedSource("clusterBackupVerdict"),
       shippedSource("clusterSettingRow"),
       shippedSource("clusterPlacementEvidenceNow"), shippedSource("clusterPlacementChecks"), shippedSource("clusterFeatureClock"),
       // The fourth time (see above): `clusterBackupCard` shipped with the
@@ -1281,12 +1282,12 @@ test("Developer holds three switches; everything else keeps its saves in its own
   // rows are advisory: no hard gate in code. It lives in Cluster now, on one
   // list with the other cluster-wide switches and one Save for all of them.
   const clusterHtml = panels.clusterSettingsSection({ settings, developerReadiness: readiness });
-  assert.match(clusterHtml, /<input type="checkbox" id="cluster-clock-enforced">/, "enforcement is off by default");
+  assert.match(clusterHtml, /<input type="checkbox" id="cluster-clock-enforced" aria-label="Enforce clock guard">/, "enforcement is off by default");
   assert.match(clusterHtml, /Requirements are advisory and never prevent saving, in either direction/);
   assert.doesNotMatch(clusterHtml, /Leaves Developer when/, "a graduated card no longer waits on anything");
   assert.match(
     panels.clusterSettingsSection({ settings: { ...settings, cluster_clock_guard_enforced: true }, developerReadiness: readiness }),
-    /<input type="checkbox" id="cluster-clock-enforced" checked>/,
+    /<input type="checkbox" id="cluster-clock-enforced" checked aria-label="Enforce clock guard">/,
   );
   for (const id of ["cluster-placement-enabled", "cluster-takeover-enabled", "bounded-catalogue-reads", "subcluster"])
     assert.match(clusterHtml, new RegExp(`<input type="checkbox" id="${id}"`), `Cluster owns ${id}`);
@@ -1321,7 +1322,7 @@ test("Developer holds three switches; everything else keeps its saves in its own
     "saveRollingRetention", "saveContentEncoding", "saveSdrMasterCodecs"])
     assert.equal(shippedDeclares(gone), false, `${gone} was removed: its feature is always on`);
   const unverified = panels.developerPanel({...settings, hevc_unverified_copy:true,
-    hevc_header_trace_available:false, vod_index_cluster_cache:false, vod_index_mins:0}, readiness);
+    vod_index_mins:15}, readiness);
   assert.match(unverified, /TOG:hevc-unverified\|[^|]*\|[^|]*\|checked=true\|/);
   assert.match(unverified, /FOOT:saveHevcCopy/);
   assert.doesNotMatch(unverified, /Leaves Developer when/);
@@ -1362,20 +1363,20 @@ test("Developer holds three switches; everything else keeps its saves in its own
   // Neither the unseen schema report nor an unmet queue reading may remove
   // the switch or force a saved cluster/backfill choice off.
   const unmet = {items:[
-    {id:"subtitle_cluster_sources",requirements:[{id:"analysis_queue",status:"unmet",evidence:"Queue is off."}]},
+    {id:"subtitle_cluster_sources",requirements:[{id:"reachable_peer",status:"unmet",evidence:"No peer answered."}]},
     {id:"subtitle_backfill",requirements:[{id:"backfill_lease",status:"unobservable",evidence:"No holder between passes."}]},
   ]};
   const optedInSettings = {...settings,subtitle_cluster_sources:true,subtitle_backfill:true};
   const optedIn = panels.clusterSettingsSection({ settings: optedInSettings, developerReadiness: unmet })
     + panels.analysisSettingsPanel(optedInSettings, null, unmet);
-  assert.match(optedIn, /<input type="checkbox" id="subcluster" checked>/);
+  assert.match(optedIn, /<input type="checkbox" id="subcluster" checked aria-label="Shared subtitle tracks">/);
   // The chip counts only what was reported, and the server's evidence is
   // shown verbatim beside the requirement it belongs to.
   assert.match(optedIn, /data-clchip="subcluster"[^>]*><span class="clchip warn">0 of 1 checks<\/span>/);
-  assert.match(optedIn, /<b>Analysis queue is enabled<\/b> <span>— Queue is off\.<\/span>/);
+  assert.match(optedIn, /<b>A media peer is reachable<\/b> <span>— No peer answered\.<\/span>/);
   assert.match(optedIn, /TOG:subbackfill\|[^|]*\|[^|]*\|checked=true/);
   assert.match(optedIn, /FOOT:saveSubtitleBackfill/);
-  assert.match(optedIn, /Queue is off\./);
+  assert.match(optedIn, /No peer answered\./);
   assert.match(optedIn, /No holder between passes\./);
   for (const id of ["backfill_lease","backfill_enqueued","backfill_remaining","backfill_bytes"])
     assert.match(optedIn,new RegExp(`data-devstat="subtitle_backfill:${id}"`));
@@ -1386,7 +1387,7 @@ test("Developer holds three switches; everything else keeps its saves in its own
   // Libraries beside the roots it names.
   assert.doesNotMatch(html, /Durable cluster work|Shared storage budgets|storageDomains/);
   assert.match(shippedSource("librariesPanel"), /\$\{storageDomainsCard\(\)\}/, "Libraries owns the storage-domain editor");
-  assert.match(shippedSource("analysisSettingsPanel"), /togRow\("an-enabled"/, "Analysis keeps the analysis-worker switch");
+  assert.doesNotMatch(shippedSource("analysisSettingsPanel"), /togRow\("an-enabled"/, "Activity's pause is the only analysis control");
   assert.match(shippedSource("maintenanceBody"), /"cache_produce_mins"/, "Maintenance keeps the pre-transcoding cadence");
   for (const id of ["pcpv1", "dvlr", "dvrenabled", "lcenabled", "lcsubjectenabled", "ca-enabled", "dvwin", "durable-analysis", "durable-pretranscode"])
     assert.ok(!html.includes(`TOG:${id}|`), `Developer no longer owns ${id}`);
@@ -1479,12 +1480,12 @@ test("unmet readiness cannot refuse the saved cluster or backfill switches", asy
   const nodes=new Map([
     ...ids.map((id,index)=>[id,{checked:index%2===0}]), ["subbackfill",{checked:true}],
     ["cluster-settings-error",{textContent:""}], ["subbackfillerr",{textContent:""}],
-    ["cluster-settings",{outerHTML:""}], ["subbackfillcard",{outerHTML:""}],
+    ["cluster-settings",{outerHTML:"",dataset:{revision:"1"}}], ["subbackfillcard",{outerHTML:""}],
   ]);
   const document={getElementById:id=>nodes.get(id)};
   const api=async (_path,request)=>{writes.push(request.body);return request.body;};
   const save=new Function("document","api",
-    `const DEVELOPER_READINESS={items:[{id:"subtitle_cluster_sources",requirements:[{id:"analysis_queue",status:"unmet"}]},
+    `const DEVELOPER_READINESS={items:[{id:"subtitle_cluster_sources",requirements:[{id:"reachable_peer",status:"unmet"}]},
        {id:"cluster_clock",requirements:[{id:"coverage",status:"unmet"}]}]};
      const cacheSettings=value=>value,toast=()=>{},setCardSaved=()=>{};
      const clusterSettingsSection=d=>\`cluster: \${JSON.stringify(d.settings)}\`;
@@ -1506,17 +1507,23 @@ test("unmet readiness cannot refuse the saved cluster or backfill switches", asy
   assert.equal(nodes.get("subbackfillcard").outerHTML,"backfill: true");
   assert.equal(nodes.get("cluster-settings-error").textContent,"");
   assert.equal(nodes.get("subbackfillerr").textContent,"");
+  // A switch changed while the PUT is in flight was not sent, so the card is
+  // not replaced by the answer and its Save stays available.
+  const card=nodes.get("cluster-settings"); card.outerHTML="live";
+  const saving=save.saveClusterSettings(button); card.dataset.revision="2"; await saving;
+  assert.equal(card.outerHTML,"live");
+  assert.equal(button.disabled,false);
 });
 
 test("server guidance sends disabled Live TV features to their current settings", () => {
-  const sourceRoot = path.resolve(__dirname, "../../crates/plurxd/src");
-  for (const file of ["http/dvr.rs", "http/library_channels.rs", "channel_subjects.rs"]) {
+  const sourceRoot = path.resolve(__dirname, "../../crates/plurxd-http/src");
+  for (const file of ["http/dvr.rs", "http/library_channels.rs", "http/channel_subjects.rs"]) {
     const source = fs.readFileSync(path.join(sourceRoot, file), "utf8");
     assert.match(source, /Settings → Live TV/, `${file} names the current destination`);
     assert.doesNotMatch(source, /Settings → Developer|Developer settings|use Developer recovery|Run the Developer readiness check/,
       `${file} must not send an operator to the retired destination`);
   }
-  for (const file of ["http/live_tv.rs", "live_tv.rs"]) {
+  for (const file of ["http/live_tv.rs", "../../plurxd-media-core/src/live_tv.rs"]) {
     const source = fs.readFileSync(path.join(sourceRoot, file), "utf8");
     assert.match(source, /Live TV is disabled[^"\n]*Settings → Live TV/,
       `${file} sends enablement to the Live TV section, where the switch lives`);
@@ -1592,7 +1599,7 @@ test("a section repaint carries kept settings cards across as live nodes", () =>
   // enabled Save, open disclosures and focus — so the node itself is kept.
   const make=(id,state)=>{
     const node={id,dataset:state?{state}:{},isConnected:true,contains:other=>other===node||other===node.child,replaced:null};
-    node.child={isConnected:true,focused:0,focus(){this.focused+=1;}};
+    node.child={isConnected:true,focused:0,focus(options){this.focused+=1;this.options=options;}};
     node.replaceWith=other=>{node.replaced=other;};
     return node;
   };
@@ -1609,6 +1616,7 @@ test("a section repaint carries kept settings cards across as live nodes", () =>
   keep.restore(captured);
   assert.equal(repainted.replaced,editing,"the repaint's copy is replaced by the node being edited");
   assert.equal(editing.child.focused,1,"focus goes back where it was");
+  assert.deepEqual(editing.child.options,{preventScroll:true},"and the page stays where the reader scrolled it");
   // Waiting for /settings is never kept over the cards themselves…
   dom={"cluster-settings":make("cluster-settings","loading")};
   assert.deepEqual(keep.capture("cluster").nodes,[]);
@@ -1631,6 +1639,17 @@ test("a section repaint carries kept settings cards across as live nodes", () =>
   assert.equal(freshSettings.replaced,settingsCard);
   assert.equal(freshBackup.replaced,backupCard);
   assert.equal(backupCard.child.focused,1);
+  // The log card is kept too, so a filter, a height and the full window outlast
+  // a status change — and moving the node must not lose the reader's place.
+  const logCard=make("cluster-log"), logBox={scrollTop:120};
+  logCard.querySelectorAll=selector=>selector==="[data-keep-scroll]"?[logBox]:[];
+  dom={"cluster-log":logCard}; active=null;
+  const logKeep=keep.capture("cluster"), freshLog=make("cluster-log");
+  freshLog.replaceWith=other=>{freshLog.replaced=other;logBox.scrollTop=0;};
+  dom={"cluster-log":freshLog};
+  keep.restore(logKeep);
+  assert.equal(freshLog.replaced,logCard);
+  assert.equal(logBox.scrollTop,120);
   // Analysis keeps the backfill card across its own panel's Save.
   const backfill=make("subbackfillcard"); dom={subbackfillcard:backfill}; active=null;
   assert.deepEqual(keep.capture("analysis").nodes,[backfill]);
@@ -2198,7 +2217,7 @@ test("password reset is a form with a confirm field, not two prompt() dialogs", 
 });
 
 test("the viewer's four appearance choices share one popover", () => {
-  assert.equal((SHIPPED_UI.match(/id="lookmenu"/g) || []).length, 4, "one menu per layout chrome");
+  assert.equal((SHIPPED_UI.match(/id="lookmenu"/g) || []).length, 5, "one menu per layout chrome");
   assert.equal((SHIPPED_UI.match(/id="thememenu"|id="appmenu"|id="sizemenu"/g) || []).length, 0);
   const menu = shippedSource("lookMenuHtml");
   assert.match(menu, /themeMenuHtml\(\)/); assert.match(menu, /appMenuHtml\(\)/); assert.match(menu, /sizeMenuHtml\(\)/);
@@ -2215,7 +2234,7 @@ test("HEVC override saves either choice without consulting advisory readiness", 
     const err={textContent:""}, card={outerHTML:""};
     const save = new Function("api","document","cacheSettings","hevcCopyCard","toast",
       `${shippedSource("saveHevcCopy")}\nreturn saveHevcCopy;`)(
-      async (path, opts) => {calls.push([path,opts.body]);return {hevc_unverified_copy:enabled,hevc_header_trace_available:false};},
+      async (path, opts) => {calls.push([path,opts.body]);return {hevc_unverified_copy:enabled};},
       {getElementById:(id)=>id==="hevc-copy-error"?err:id==="hevc-copy-card"?card:{checked:enabled}},
       ()=>{}, s=>`saved:${s.hevc_unverified_copy}`, ()=>{});
     await save({disabled:false});
@@ -2304,7 +2323,7 @@ test("Default plus a typed value sends {null, null}", async () => {
 
 test("the version stamp dates a release by its source date, not a compile time", () => {
   // built_at is SOURCE_DATE_EPOCH, else the commit time, else the compile
-  // clock (crates/plurxd/build_support/source_date.rs). For an exact-tag
+  // clock (crates/plurxd-version/build_support/source_date.rs). For an exact-tag
   // release it is the tagged commit's date, so the label must not say "built".
   const make = (server) => new Function("SERVER",
     `${shippedSource("sourceDateLabel")}\n${shippedSource("buildLabel")}\nreturn buildLabel;`)(server);
@@ -2389,7 +2408,7 @@ test("a standalone server keeps every local switch; cluster switches live only i
   const clustered=panels.clusterSettingsSection({settings,developerReadiness:{items:[]}});
   assert.match(clustered,/Remote media placement[\s\S]*Shared subtitle tracks/);
   assert.match(panels.clusterBackupCard(settings,{items:[]}),/id="backup-destination"/);
-  assert.match(clustered,/<input type="checkbox" id="subcluster" checked>/,
+  assert.match(clustered,/<input type="checkbox" id="subcluster" checked aria-label="Shared subtitle tracks">/,
     "moving a control never changes its saved value");
 });
 
@@ -2672,7 +2691,7 @@ test("Source launch verification is gone from the System page while its endpoint
   // Owner decision 2026-12-04: removed from Settings → System, not moved to
   // Developer. The read-only endpoint and its Prometheus metric remain.
   assert.doesNotMatch(SHIPPED_UI, /Source launch verification|sourceLaunch|source-launch|reloadSourceLaunch|SETTINGS_SOURCE_LAUNCH_EPOCH/);
-  const routes = fs.readFileSync(path.join(__dirname, "..", "..", "crates", "plurxd", "src", "http", "mod.rs"), "utf8");
+  const routes = fs.readFileSync(path.join(__dirname, "..", "..", "crates", "plurxd-http", "src", "http", "mod.rs"), "utf8");
   assert.match(routes, /\.route\("\/developer\/source-launch", get\(developer::source_launch\)\)/);
 });
 

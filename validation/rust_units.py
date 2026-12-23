@@ -10,7 +10,9 @@ Four steps, one module (docs/ci/RUST-UNIT-FANOUT.md is the operating guide):
 * ``adopt`` looks up authenticated receipts for each due crate's head key.
   A test that already passed under that exact key — in any earlier run, on any
   branch — is not run again. A crate whose whole test listing passed is
-  dropped. Anything that cannot be authenticated is simply not adopted.
+  dropped. While only declared run-time reads differ from an earlier commit
+  of the branch, its authenticated passes outside the reader set count too.
+  Anything that cannot be authenticated runs again.
 * ``plan`` / ``shard`` build one cargo-nextest archive of the due crates and
   run it in ``slice:i/N`` partitions on idle runners. A shard checkpoints each
   pass in its job log as it happens, so one that is killed keeps them.
@@ -18,13 +20,17 @@ Four steps, one module (docs/ci/RUST-UNIT-FANOUT.md is the operating guide):
   authenticated under the same key or executed in this run. Missing and
   skipped cases are incomplete; failures block promotion. ``baseline`` runs
   failures on the merge-base to diagnose their origin, never to waive them.
+
+``devcheck-*`` run named crates' tests the same way in a development check
+(plurx's compile.yml, dispatched by ``ci-fleet compile submit --units``) and
+publish receipts under the same names, so ``adopt`` reuses those passes too.
 """
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
 import hashlib
+from dataclasses import dataclass, field
 import io
 import json
 import math
@@ -36,33 +42,31 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 import zipfile
 
+from validation import evidence
 from validation.runner import matches
 
 
 SCHEMA = 1
 KEY_VERSION = "rust-units-key-v1"
+WORKSPACE_KEY_VERSION = "rust-units-workspace-key-v1"
 CONFIG = Path("validation/rust-unit-inputs.toml")
 STATE = Path("target/rust-units")
 JUNIT_REPORT = Path("target/nextest/ci/rust-units.xml")
-JUNIT_MAX_BYTES = 32 * 1024 * 1024
-EVIDENCE_CASE = "rust-units case "
-EVIDENCE_END = "rust-units invocation "
-# One line per test the moment nextest reports it passed: what a shard that
-# dies before its report still leaves in the job log (RUST-UNIT-FANOUT.md §5a).
-EVIDENCE_PASS = "rust-units pass "
-# nextest's per-test event stream. Experimental upstream, so the format
-# version is pinned and every completed shard checks it against the report.
-STREAM_ARGUMENTS = ("--message-format", "libtest-json-plus", "--message-format-version", "0.1")
-STREAM_ENVIRONMENT = {"NEXTEST_EXPERIMENTAL_LIBTEST_JSON": "1"}
+# A shard's log is its evidence (validation/evidence.py): a checkpoint per test
+# the moment nextest reports it passed, which a shard that dies before its
+# report still leaves behind (RUST-UNIT-FANOUT.md §5a), then its report's frame.
+FRAMES = evidence.Frames("rust-units")
+EVIDENCE_CASE = FRAMES.case
+EVIDENCE_END = FRAMES.end
+EVIDENCE_PASS = FRAMES.passed
+STREAM_ARGUMENTS = evidence.STREAM_ARGUMENTS
 NEXTEST_VERSION = "0.9.151"
 # Partitioning: one shard until a selection is worth splitting, then about this
 # many tests per shard. A shard is the unit a timeout, a lost runner or a spot
@@ -77,6 +81,8 @@ MAX_SHARDS = 20
 MAX_FILTER_BYTES = 96 * 1024
 MAX_RECEIPT_BYTES = 8 * 1024 * 1024
 MAX_CANDIDATES = 6
+# First parents whose passes `adopt` may credit; each costs about a second of key hashing.
+MAX_ANCESTORS = 8
 # CI API requests one selection may spend on history. Authenticating a
 # candidate run reads its verdict log and every shard log, so the cost of a
 # run grows with the shard count: this covers a listing and MAX_CANDIDATES
@@ -93,6 +99,15 @@ ARTIFACT_ARCHIVE = "rust-units-archive-{run}"
 # Runs whose jobs may carry receipts, and the job ids (as the runner names them
 # in a log's first line) that may publish or evidence one.
 RECEIPT_WORKFLOWS = ("rust-units.yml", "main-fast-lane.yml")
+# A development check: one job of plurx's compile workflow, dispatched on main
+# by `ci-fleet compile submit --units` (docs/ci/RUST-UNIT-FANOUT.md §4a).
+COMPILE_WORKFLOW = "compile.yml"
+# The features the lane's archive builds the unit workspace with (rust-units.yml,
+# `make unit`). A development check builds the same features (devcheck-features).
+LANE_FEATURES = ("plurxd/cluster",)
+COMPILE_PATH = ".forgejo/workflows/compile.yml"
+JOB_COMPILE = "compile"
+COMPILE_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7}-[0-9a-f]{6}")
 TASK_LINE = re.compile(r"received task \d+ of job (?:rust_units\.)?([A-Za-z0-9_-]+), "
                        r"triggered by event: (workflow_dispatch|workflow_call|pull_request)\b")
 CRATE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -105,8 +120,9 @@ STATUS_LINE = re.compile(
     r" \[\s*[0-9.]+s\](?: \(\s*[0-9]+/\s*[0-9]+\))? (\S+) (\S.*?)\s*$")
 
 
-class UnitsError(RuntimeError):
-    """The current run cannot proceed; this fails the job."""
+# The current run cannot proceed; this fails the job. Malformed or
+# self-contradicting evidence is one such case, so the two are one class.
+UnitsError = evidence.EvidenceError
 
 
 class NotAdopted(RuntimeError):
@@ -143,12 +159,35 @@ def read_json(path, limit=MAX_RECEIPT_BYTES):
     return json.loads(data)
 
 
-def digest_lines(lines):
-    hasher = hashlib.sha256()
-    for line in lines:
-        hasher.update(line.encode("utf-8"))
-        hasher.update(b"\n")
-    return hasher.hexdigest()
+digest_lines = evidence.digest_lines
+
+
+def archive_identity(path):
+    """The archive's size and SHA-256, as the plan records them and a shard checks them."""
+    digest, size = hashlib.sha256(), 0
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+            size += len(block)
+    return {"bytes": size, "sha256": digest.hexdigest()}
+
+
+def require_archive(plan, archive):
+    """Refuse an archive that is not the one the plan was made from.
+
+    The plan is the archive job's statement of what it built. A shard runs nothing from bytes
+    that statement does not name: a cut-off download, or an archive from another build.
+    """
+    stated = plan.get("archive")
+    require(isinstance(stated, dict) and set(stated) == {"bytes", "sha256"}
+            and type(stated["bytes"]) is int and isinstance(stated["sha256"], str)
+            and HEX64.fullmatch(stated["sha256"]),
+            "the plan does not state its archive's size and SHA-256")
+    size = Path(archive).stat().st_size
+    require(size == stated["bytes"], f"the archive is {size} bytes; the plan states {stated['bytes']}")
+    found = archive_identity(archive)["sha256"]
+    require(found == stated["sha256"], f"the archive's SHA-256 is {found}; the plan states {stated['sha256']}")
+    return found
 
 
 # --------------------------------------------------------------------------
@@ -225,6 +264,11 @@ class Crate:
     # Workspace or external path dependencies by kind: normal, build, dev.
     deps: dict = field(default_factory=lambda: {"normal": set(), "build": set(), "dev": set()})
     external: set = field(default_factory=set)
+    # The manifest's [features] table, its dependency keys that name members, and
+    # the (member, feature) pairs its dependency specs turn on (any kind).
+    features: dict = field(default_factory=dict)
+    aliases: dict = field(default_factory=dict)
+    requests: set = field(default_factory=set)
 
 
 def _dependency_tables(manifest):
@@ -266,15 +310,21 @@ def workspace(tree):
         crates[name] = Crate(name, directory)
         by_dir[directory] = name
         manifests[name] = manifest
+        features = manifest.get("features", {})
+        require(isinstance(features, dict), f"{path}: [features] must be a table")
+        crates[name].features = features
     for name, manifest in manifests.items():
         crate = crates[name]
+        path = f"{crate.directory}/Cargo.toml"
         for kind, table in _dependency_tables(manifest):
             for key, spec in table.items():
                 if not isinstance(spec, dict):
                     continue
+                inherited = {}
                 if spec.get("workspace") is True:
                     inherited = shared.get(key, {})
-                    relative, base = (inherited.get("path"), "") if isinstance(inherited, dict) else (None, "")
+                    inherited = inherited if isinstance(inherited, dict) else {}
+                    relative, base = inherited.get("path"), ""
                 else:
                     relative, base = spec.get("path"), crate.directory
                 if not relative:
@@ -282,7 +332,16 @@ def workspace(tree):
                 target = posixpath.normpath(posixpath.join(base, relative))
                 if target in by_dir:
                     if by_dir[target] != name:
-                        crate.deps[kind].add(by_dir[target])
+                        member = by_dir[target]
+                        crate.deps[kind].add(member)
+                        crate.aliases[key] = member
+                        # activated_features follows weak `dep?/f` entries unconditionally.
+                        require(not spec.get("optional") and not inherited.get("optional"),
+                                f"{path}: member dependency {key} must not be optional")
+                        wanted = [*inherited.get("features", ()), *spec.get("features", ())]
+                        if spec.get("default-features", inherited.get("default-features", True)):
+                            wanted.append("default")
+                        crate.requests.update((member, f) for f in wanted)
                 else:
                     crate.external.add(target)
     return crates
@@ -303,6 +362,68 @@ def closure(crates, name):
         seen.add(current)
         stack.extend(sorted(crates[current].deps["normal"] | crates[current].deps["build"]))
     return seen
+
+
+def activated_features(crates, roots=LANE_FEATURES, excluded=()):
+    """Each member's own features a lane build turns on: `--workspace --exclude
+    <excluded> --features <roots>` with its tests, so every other member's
+    dependency specs (dev-dependencies included) unify in their features too.
+
+    Follows the manifests' [features] tables: `f` names another feature of the
+    same crate, `dep/f` and `dep?/f` a member dependency's feature (a weak
+    entry is followed too: workspace() refuses an optional member dependency),
+    and `dep:x` or a non-member's feature activates nothing a member defines.
+    """
+    on = {}
+    stack = []
+    for root in roots:
+        crate, _, feature = root.partition("/")
+        require(crate in crates and feature in crates[crate].features,
+                f"{root!r} is not a feature a workspace member defines")
+        stack.append((crate, feature))
+    for name in sorted(set(crates) - set(excluded)):
+        stack.extend(sorted((m, f) for m, f in crates[name].requests if f in crates[m].features))
+    while stack:
+        crate, feature = stack.pop()
+        if feature in on.setdefault(crate, set()):
+            continue
+        on[crate].add(feature)
+        for entry in crates[crate].features.get(feature, ()):
+            if entry.startswith("dep:"):
+                continue
+            if "/" not in entry:
+                stack.append((crate, entry))
+                continue
+            key, _, theirs = entry.partition("/")
+            member = crates[crate].aliases.get(key.removesuffix("?"))
+            if member is not None and theirs in crates[member].features:
+                stack.append((member, theirs))
+    return on
+
+
+def devcheck_features(crates, named, excluded=()):
+    """`--features` values that give each named package the lane's features.
+
+    `--features plurxd/cluster` is refused unless plurxd is selected, so a
+    targeted check names, for each crate it selects, the crate's own features
+    the lane's build turns on (plurxd-media-core/cluster, plurx-core/hiqlite-store,
+    plurx-core/fixtures, ...), and those of each member it depends on directly
+    (`dep/feature`, by its dependency key). A crate's own features reach only the
+    dependencies they forward to: plurxd-media, plurx-support and plurx-compat-plex
+    have no cluster feature, and without `plurx-core/hiqlite-store` their tests
+    would build plurx-core without the lane's store. Members further down get what
+    those forward, as in the lane. Build-dependencies are left alone: a
+    command-line `dep/feature` does not reach a host-built copy alone.
+    """
+    on = activated_features(crates, excluded=excluded)
+    values = set()
+    for crate in named:
+        values.update(f"{crate}/{feature}" for feature in on.get(crate, ()))
+        direct = crates[crate].deps["normal"] | crates[crate].deps["dev"]
+        for key, member in crates[crate].aliases.items():
+            if member in direct:
+                values.update(f"{key}/{feature}" for feature in on.get(member, ()))
+    return sorted(values)
 
 
 def reverse_dependents(crates, name):
@@ -401,6 +522,78 @@ def dynamic_sites(tree, crate):
     return sites
 
 
+def shared_manifest_keys(tree, crates, config):
+    """Remove redundant feature forwarding only from the workspace-wide contribution.
+
+    The archive builds every included member's test targets together. For a
+    direct dependency used normally and in tests, its unconditional dev feature
+    is already enabled. A new forwarding edge to that feature cannot enable
+    anything else. This proof does not apply to host builds under resolver 2.
+    """
+    if tomllib.loads(tree.text("Cargo.toml"))["workspace"].get("resolver") != "2":
+        return {}
+    manifests = {n: tomllib.loads(tree.text(c.directory + "/Cargo.toml"))
+                 for n, c in crates.items()}
+    host = {n for n, m in manifests.items()
+            if m.get("lib", {}).get("proc-macro") or m.get("lib", {}).get("proc_macro")
+            or any("proc-macro" in m.get("lib", {}).get(field, [])
+                   for field in ("crate-type", "crate_type"))}
+    for crate in crates.values():
+        host.update(crate.deps["build"])
+    host = {member for root in host for member in closure(crates, root)}
+    result = {}
+    for name, manifest in manifests.items():
+        crate = crates[name]
+        path = crate.directory + "/Cargo.toml"
+        lib = manifest.get("lib", {})
+        features = manifest.get("features", {})
+        if (name in config.excluded or name in host or not features
+                or matches(path, config.harness) or not crate.directory.startswith("crates/")
+                or manifest["package"].get("autolib") is False
+                or not lib.get("test", True) or "path" in lib or "required-features" in lib
+                or crate.directory + "/src/lib.rs" not in tree.entries):
+            continue
+        redundant = set()
+        for dep in crate.deps["normal"] & crate.deps["dev"]:
+            normal = manifest.get("dependencies", {}).get(dep)
+            dev = manifest.get("dev-dependencies", {}).get(dep)
+            if not all(isinstance(d, dict) and set(d) <= {"path", "features"}
+                       and d.get("path") == "../" + dep for d in (normal, dev)):
+                continue
+            if (dep in config.excluded or dep in host or crates[dep].directory != "crates/" + dep
+                    or posixpath.dirname(crate.directory) != "crates"
+                    or dep in manifest.get("build-dependencies", {})
+                    or any(dep in deps for t in manifest.get("target", {}).values()
+                           for _, deps in _dependency_tables(t))
+                    or not isinstance(dev.get("features"), list)):
+                continue
+            redundant.update(f"{dep}/{feature}" for feature in dev["features"])
+        if not redundant:
+            continue
+        # Keep all bytes outside simple feature arrays. Verify the edit
+        # against parsed TOML to reject lookalikes in strings or other tables.
+        source = tree.text(path)
+        canonical = source
+        for feature, edges in features.items():
+            if not isinstance(edges, list) or not all(isinstance(e, str) for e in edges):
+                continue
+            pattern = rf"(?m)^{re.escape(feature)}[ \t]*=[ \t]*(\[[^\]\r\n]*\])"
+            arrays = list(re.finditer(pattern, canonical))
+            if len(arrays) != 1:
+                continue
+            start, end = arrays[0].span(1)
+            kept = [edge for edge in edges if edge not in redundant]
+            canonical = canonical[:start] + json.dumps(kept) + canonical[end:]
+            features[feature] = kept
+        try:
+            if tomllib.loads(canonical) != manifest:
+                continue
+        except tomllib.TOMLDecodeError:
+            continue
+        result[path] = "unified-" + hashlib.sha256(canonical.encode()).hexdigest()
+    return result
+
+
 class Keys:
     """Content keys for every unit crate of one tree."""
 
@@ -422,6 +615,7 @@ class Keys:
             crate.directory + "/Cargo.toml" for crate in self.crates.values()
         }
         self._own = {}
+        self.unified = shared_manifest_keys(tree, self.crates, config)
 
     def own_inputs(self, name):
         """Inputs a crate contributes to every crate whose closure holds it."""
@@ -457,17 +651,44 @@ class Keys:
         return sorted({test for site in self.config.dynamic if site["crate"] == name and site["reads"]
                        for test in site["tests"]})
 
-    def inputs(self, name, dynamic=True):
-        paths = set(self.shared)
+    def direct_inputs(self, name, dynamic=True):
+        paths = set()
         for member in closure(self.crates, name):
             paths |= self.own_inputs(member)
         if dynamic:
             paths |= self.dynamic_inputs(name)
         return paths
 
+    def inputs(self, name, dynamic=True):
+        return self.shared | self.direct_inputs(name, dynamic)
+
+    def contributions(self, name, dynamic=True):
+        # Direct inputs win even if the same path also contributes globally.
+        direct = self.direct_inputs(name, dynamic)
+        entries = {path: self.tree.entries[path] for path in self.shared | direct}
+        for path, key in self.unified.items():
+            if path not in direct:
+                entries[path] = (entries[path][0], key)
+        return entries
+
     def key(self, name, dynamic=True):
         lines = [KEY_VERSION, f"crate {name}"]
-        for path in sorted(self.inputs(name, dynamic)):
+        for path, (mode, oid) in sorted(self.contributions(name, dynamic).items()):
+            lines.append(f"{mode} {oid} {path}")
+        return digest_lines(lines)
+
+    def workspace_key(self):
+        """One key over every workspace member's inputs: all the code a workspace build can run.
+
+        A crate's key covers what its tests can observe. A job that builds the
+        workspace also runs every other member's build scripts and proc macros,
+        so evidence produced in that job is only as trustworthy as all of them.
+        """
+        paths = set()
+        for name in self.crates:
+            paths |= self.inputs(name)
+        lines = [WORKSPACE_KEY_VERSION]
+        for path in sorted(paths):
             mode, oid = self.tree.entries[path]
             lines.append(f"{mode} {oid} {path}")
         return digest_lines(lines)
@@ -491,10 +712,8 @@ def changed_inputs(head, base, name, limit=5):
     """A few input paths that differ, to say why a crate is due."""
     if name not in base.crates:
         return ["(crate is new)"]
-    now, before = head.inputs(name), base.inputs(name)
-    changed = sorted(p for p in now | before
-                     if head.tree.entries.get(p) != base.tree.entries.get(p)
-                     or (p in now) != (p in before))
+    now, before = head.contributions(name), base.contributions(name)
+    changed = sorted(p for p in now.keys() | before.keys() if now.get(p) != before.get(p))
     return changed[:limit] + ([f"... {len(changed) - limit} more"] if len(changed) > limit else [])
 
 
@@ -521,7 +740,7 @@ def selection(head_rev, base_rev, repository=".", config=None):
             only = head.dynamic_tests(name)
         crates[name] = {"key": key, "base_key": base_key, "due": due, "only": only, "reason": reason}
     return {"schema": SCHEMA, "head": head_tree.commit, "base": base_tree.commit,
-            "crates": crates}
+            "workspace": head.workspace_key(), "crates": crates}
 
 
 # --------------------------------------------------------------------------
@@ -568,75 +787,14 @@ def baseline_outcomes(log):
     return outcomes
 
 
-def merge_outcomes(outcomes, incoming):
-    repeated = outcomes.keys() & incoming.keys()
-    require(not repeated, f"duplicate Rust unit outcomes: {sorted(repeated)[:5]}")
-    outcomes.update(incoming)
+merge_outcomes = evidence.merge_outcomes
+verify_exit = evidence.verify_exit
+evidence_digest = evidence.digest
 
 
-def verify_exit(returncode, outcomes):
-    """Require nextest's documented exit to agree with the completed cases."""
-    if "FAIL" in outcomes.values():
-        expected = 100
-    elif "PASS" in outcomes.values():
-        expected = 0
-    else:
-        expected = 4
-    require(type(returncode) is int and returncode == expected,
-            f"nextest exit {returncode} disagrees with its case outcomes (expected {expected})")
-
-
-def evidence_digest(outcomes):
-    return digest_lines(f"{status} {test}" for test, status in sorted(outcomes.items()))
-
-
-def logged_outcomes(log):
-    """Outcomes a shard job's log proves: complete report frames, then checkpoints.
-
-    A frame is authoritative for its invocation: its count, digest and exit
-    agreement bind every case, and each checkpoint printed before it must be
-    one of its passes, or the log is rejected (a checkpoint the report does
-    not confirm means the stream and the report disagree). Checkpoints after
-    the last complete frame belong to an invocation that never finished: each
-    is a pass on its own. Case records that no summary closes prove nothing.
-    """
-    outcomes, invocation, checkpoints = {}, {}, set()
-    for line in log.split("\n"):
-        line = re.sub(r"^\d{4}-\d\d-\d\dT[0-9:.]+Z ", "", line)
-        if line.startswith(EVIDENCE_PASS):
-            try:
-                record = json.loads(line[len(EVIDENCE_PASS):])
-            except ValueError:
-                continue  # cut off while being written: it proves nothing
-            require(isinstance(record, list) and len(record) == 1 and isinstance(record[0], str)
-                    and record[0].isprintable() and " " in record[0], "malformed Rust unit checkpoint")
-            require(record[0] not in checkpoints, f"duplicate Rust unit checkpoint: {record[0]}")
-            checkpoints.add(record[0])
-        elif line.startswith(EVIDENCE_CASE):
-            record = json.loads(line[len(EVIDENCE_CASE):])
-            require(isinstance(record, list) and len(record) == 2, "malformed Rust unit case record")
-            test, status = record
-            require(isinstance(test, str) and test.isprintable() and " " in test
-                    and status in ("PASS", "FAIL", "SKIP"), "malformed Rust unit case evidence")
-            merge_outcomes(invocation, {test: status})
-        elif line.startswith(EVIDENCE_END):
-            record = json.loads(line[len(EVIDENCE_END):])
-            require(isinstance(record, list) and len(record) == 3, "malformed Rust unit invocation summary")
-            returncode, count, sha256 = record
-            require(type(count) is int and count == len(invocation) and sha256 == evidence_digest(invocation),
-                    "incomplete or corrupt Rust unit invocation evidence")
-            verify_exit(returncode, invocation)
-            unconfirmed = sorted(test for test in checkpoints if invocation.get(test) != "PASS")
-            require(not unconfirmed, f"Rust unit checkpoints the report does not confirm: {unconfirmed[:5]}")
-            merge_outcomes(outcomes, invocation)
-            invocation, checkpoints = {}, set()
-    # Whatever follows the last summary is an invocation that did not finish.
-    # Its case records are not a frame, but one that denies a checkpoint
-    # still means the report and the stream disagreed.
-    denied = sorted(test for test in checkpoints if invocation.get(test, "PASS") != "PASS")
-    require(not denied, f"Rust unit checkpoints the report does not confirm: {denied[:5]}")
-    merge_outcomes(outcomes, dict.fromkeys(checkpoints, "PASS"))
-    return outcomes
+def logged_outcomes(log, standalone=True):
+    """Outcomes a shard job's log proves (`evidence.Frames.outcomes`)."""
+    return FRAMES.outcomes(log, standalone)
 
 
 class Forge:
@@ -730,23 +888,94 @@ class Authenticator:
     workflow and the CI image, a run whose harness differs can never match.
     """
 
-    def __init__(self, forge, current_run, config, repository="."):
+    def __init__(self, forge, current_run, config, repository=".", workspace_key=None):
         self.forge, self.current_run, self.config = forge, current_run, config
         self.repository = repository
+        # The workspace key of the head being tested: a development check's
+        # receipt is adopted only when everything its job built is this code.
+        self.workspace_key = workspace_key
         self._keys = {}
         self._jobs = {}
         self._logs = {}
         self._outcomes = {}
         self._workflows = {}
 
-    def key_at(self, commit, crate):
+    def keys_at(self, commit):
         if commit not in self._keys:
             require(ensure_commit(commit, self.repository), f"commit {commit[:12]} is not fetchable", NotAdopted)
             tree = Tree(commit, self.repository)
             self._keys[commit] = Keys(tree, self.config)
-        keys = self._keys[commit]
+        return self._keys[commit]
+
+    def key_at(self, commit, crate):
+        keys = self.keys_at(commit)
         require(crate in keys.units, f"{crate} is not a unit crate at {commit[:12]}", NotAdopted)
         return keys.key(crate)
+
+    def blob_at(self, commit, path):
+        require(ensure_commit(commit, self.repository), f"commit {commit[:12]} is not fetchable", NotAdopted)
+        found = subprocess.run(["git", "-C", self.repository, "rev-parse", "--verify", "-q", f"{commit}:{path}"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        require(found.returncode == 0, f"{path} is absent at {commit[:12]}", NotAdopted)
+        return found.stdout.strip()
+
+    def dispatched_inputs(self, meta):
+        """A development check's request, as the forge itself recorded the dispatch."""
+        require(meta.get("trigger_event") == "workflow_dispatch" and meta.get("prettyref") == "main",
+                "a development check is a dispatch of main's compile workflow", NotAdopted)
+        try:
+            payload = json.loads(meta.get("event_payload") or "")
+        except (TypeError, ValueError):
+            payload = None
+        require(isinstance(payload, dict) and payload.get("ref") == "refs/heads/main"
+                and isinstance(payload.get("inputs"), dict), "the dispatch payload is unreadable", NotAdopted)
+        inputs = payload["inputs"]
+        require(COMPILE_ID.fullmatch(str(inputs.get("id"))) and inputs.get("source") == "refs/compile/" + inputs["id"]
+                and COMMIT.fullmatch(str(inputs.get("commit"))), "the dispatch names no snapshot", NotAdopted)
+        require(not str(inputs.get("command") or "").strip(),
+                "a compile request that ran a command is not a development check", NotAdopted)
+        units = str(inputs.get("units") or "").split()
+        require(units and all(CRATE_NAME.fullmatch(u) for u in units), "the dispatch named no unit crates",
+                NotAdopted)
+        return inputs, units
+
+    def development_check(self, meta, receipt, run, name, crate):
+        """The compile job published this receipt for the snapshot the forge dispatched it on."""
+        inputs, units = self.dispatched_inputs(meta)
+        require(inputs.get("units_scope") == "workspace",
+                "the development check did not use the lane's workspace feature selection", NotAdopted)
+        require(receipt["commit"] == inputs["commit"], "receipt commit is not the dispatched snapshot", NotAdopted)
+        require(crate in units, f"the development check did not name {crate}", NotAdopted)
+        # The check built the whole workspace and ran every named crate's tests
+        # in the job that wrote this evidence, so all of that code must be the
+        # code under test, not only this crate's closure.
+        require(self.workspace_key is not None
+                and self.keys_at(receipt["commit"]).workspace_key() == self.workspace_key,
+                "the checked workspace differs from the head's (only an identical workspace adopts a check)",
+                NotAdopted)
+        require(receipt.get("publisher") == JOB_COMPILE and receipt["evidence_jobs"] == [JOB_COMPILE],
+                "receipt names jobs that cannot publish or evidence one", NotAdopted)
+        # The workflow that ran is main's at dispatch; the key covers the
+        # snapshot's copy. Only when they are the same file does the key
+        # describe the harness that produced the evidence.
+        require(COMMIT.fullmatch(str(meta.get("commit_sha"))) and
+                self.blob_at(meta["commit_sha"], COMPILE_PATH) == self.blob_at(receipt["commit"], COMPILE_PATH),
+                "the compile workflow that ran is not the snapshot's", NotAdopted)
+        job = self.job(run, JOB_COMPILE, {"success", "failure"}, JOB_COMPILE)
+        require(self.log(job["id"]).count(f"Artifact {name} has been successfully uploaded!") >= 1,
+                "the publishing job's log does not show this upload", NotAdopted)
+        return [(job, False)]
+
+    def lane_run(self, meta, receipt, run, name):
+        require(receipt["commit"] == meta.get("commit_sha"), "receipt run/commit disagree with the forge", NotAdopted)
+        require(receipt.get("publisher") == JOB_VERDICT and all(
+            re.fullmatch(r"Rust units shard [1-9][0-9]?", job) for job in receipt["evidence_jobs"]),
+            "receipt names jobs that cannot publish or evidence one", NotAdopted)
+        publisher = self.job(run, JOB_VERDICT, {"success", "failure"}, "verdict")
+        require(self.log(publisher["id"]).count(f"Artifact {name} has been successfully uploaded!") >= 1,
+                "the publishing job's log does not show this upload", NotAdopted)
+        return [(self.job(run, job_name, {"success", "failure"}, "shard"), True)
+                for job_name in receipt["evidence_jobs"]]
 
     def jobs(self, run):
         if run not in self._jobs:
@@ -772,7 +1001,7 @@ class Authenticator:
         head = self.log(found[0]["id"])[:4096]
         task = TASK_LINE.search(head)
         require(task is not None and task.group(1) == job_id and (task.group(2) == "workflow_dispatch") ==
-                (self._workflows[run] == "rust-units.yml"),
+                (self._workflows[run] in ("rust-units.yml", COMPILE_WORKFLOW)),
                 f"{name!r} in run {run} was not the stage's {job_id} job", NotAdopted)
         return found[0]
 
@@ -784,32 +1013,30 @@ class Authenticator:
         require(run != self.current_run, "the current run is not history", NotAdopted)
         meta = self.forge.get(f"/actions/runs/{run}")
         require(meta.get("id") == run, "run identity mismatch", NotAdopted)
-        require(meta.get("workflow_id") in RECEIPT_WORKFLOWS, "run is not of the stage's workflows", NotAdopted)
-        self._workflows[run] = meta["workflow_id"]
+        workflow = meta.get("workflow_id")
+        require(workflow in RECEIPT_WORKFLOWS + (COMPILE_WORKFLOW,), "run is not of the stage's workflows",
+                NotAdopted)
+        self._workflows[run] = workflow
         size = artifact.get("size_in_bytes")
         require(isinstance(size, int) and 0 < size <= MAX_RECEIPT_BYTES, "artifact size out of bounds", NotAdopted)
         receipt = unzip_receipt(self.forge.bytes(f"/actions/artifacts/{artifact['id']}/zip"))
         validate_receipt(receipt, crate, key)
-        require(receipt["run"] == run and receipt["commit"] == meta.get("commit_sha"),
-                "receipt run/commit disagree with the forge", NotAdopted)
-        require(receipt.get("publisher") == JOB_VERDICT and all(
-            re.fullmatch(r"Rust units shard [1-9][0-9]?", job) for job in receipt["evidence_jobs"]),
-            "receipt names jobs that cannot publish or evidence one", NotAdopted)
-        publisher = self.job(run, JOB_VERDICT, {"success", "failure"}, "verdict")
-        require(self.log(publisher["id"]).count(f"Artifact {name} has been successfully uploaded!") >= 1,
-                "the publishing job's log does not show this upload", NotAdopted)
+        require(receipt["run"] == run, "receipt run disagrees with the forge", NotAdopted)
+        if workflow == COMPILE_WORKFLOW:
+            evidence = self.development_check(meta, receipt, run, name, crate)
+        else:
+            evidence = self.lane_run(meta, receipt, run, name)
         require(self.key_at(receipt["commit"], crate) == key,
                 "key recomputed from the receipt's commit differs", NotAdopted)
         logged = {}
-        for job_name in receipt["evidence_jobs"]:
-            job = self.job(run, job_name, {"success", "failure"}, "shard")
+        for job, standalone in evidence:
             job_id = job["id"]
             if job_id not in self._outcomes:
-                self._outcomes[job_id] = logged_outcomes(self.log(job_id))
+                self._outcomes[job_id] = logged_outcomes(self.log(job_id), standalone)
             merge_outcomes(logged, self._outcomes[job_id])
         passed = {test for test in receipt["passed"] if logged.get(test) == "PASS"}
         failed = {test for test in receipt["failed"] if logged.get(test) == "FAIL"}
-        return {"run": run, "commit": receipt["commit"], "listing": receipt.get("listing"),
+        return {"run": run, "workflow": workflow, "commit": receipt["commit"], "listing": receipt.get("listing"),
                 "passed": passed, "failed": failed, "unproven": len(receipt["passed"]) - len(passed)}
 
 
@@ -825,17 +1052,19 @@ def history(forge, authenticator, crate, key):
         # run-id types into a sorting error before authentication starts.
         artifacts = sorted((a for a in artifacts if isinstance(a, dict) and a.get("name") == name
                             and type(a.get("run_id")) is int and a["run_id"] > 0),
-                           key=lambda a: a["run_id"], reverse=True)[:MAX_CANDIDATES]
+                           key=lambda a: a["run_id"], reverse=True)
     except (NotAdopted, ValueError, TypeError) as error:
         print(f"{crate}: receipt lookup unavailable ({type(error).__name__}); its tests run")
-        return {"passed": set(), "failed": set(), "listings": [], "runs": []}
+        return {"passed": set(), "failed": set(), "listings": [], "runs": [], "complete": False}
     passed, failed, listings, runs = set(), set(), [], []
-    for artifact in artifacts:
+    complete = len(artifacts) <= MAX_CANDIDATES
+    for artifact in artifacts[:MAX_CANDIDATES]:
         try:
             outcome = authenticator.authenticate(artifact, crate, key)
         except (NotAdopted, UnitsError, KeyError, TypeError, ValueError, zipfile.BadZipFile) as error:
             print(f"{crate}: receipt from run {artifact.get('run_id')} not adopted — "
                   f"{type(error).__name__}: {error}; its tests run")
+            complete = False
             continue
         passed |= outcome["passed"]
         failed |= outcome["failed"]
@@ -843,10 +1072,69 @@ def history(forge, authenticator, crate, key):
         if outcome["listing"]:
             listings.append(outcome["listing"])
         note = f", {outcome['unproven']} claimed passes not in its logs" if outcome["unproven"] else ""
-        print(f"{crate}: adopted {len(outcome['passed'])} passes from run {outcome['run']}{note}")
+        source = ("development check (compile) run" if outcome.get("workflow") == COMPILE_WORKFLOW
+                  else "run")
+        print(f"{crate}: adopted {len(outcome['passed'])} passes from {source} {outcome['run']} "
+              f"at {outcome['commit'][:12]}{note}")
     # A pass recorded anywhere under this key outranks a failure elsewhere:
     # every test only has to pass once on these exact inputs.
-    return {"passed": passed, "failed": failed - passed, "listings": listings, "runs": runs}
+    # ``complete`` is false when a receipt could not be read: a failure under
+    # this key may then be unknown.
+    return {"passed": passed, "failed": failed - passed, "listings": listings, "runs": runs,
+            "complete": complete}
+
+
+class Ancestors:
+    """Keys of a head's nearest first parents, read only as far as a crate needs."""
+
+    def __init__(self, tree, config):
+        self.tree, self.config, self.keys, self.commits = tree, config, [], None
+
+    def __iter__(self):
+        if self.commits is None:
+            self.commits = self.tree._git("rev-list", "--first-parent", f"--max-count={MAX_ANCESTORS + 1}",
+                                          self.tree.commit).decode().split()[1:]
+        for index, commit in enumerate(self.commits):
+            if index == len(self.keys):
+                try:
+                    self.keys.append(Keys(Tree(commit, self.tree.repository), self.config))
+                except (UnitsError, KeyError, tomllib.TOMLDecodeError):
+                    print(f"No usable unit keys at {commit[:12]}; earlier passes stop there")
+                    del self.commits[index:]
+                    return
+            yield self.keys[index]
+
+
+def previous_passes(forge, authenticator, crate, current_keys, ancestors):
+    """(passes, runs) of non-readers from commits that differ solely in run-time reads.
+
+    A run publishes only what it ran itself, so the passes a commit reused are
+    still found under the older key that produced them. A failure on a nearer
+    commit outranks an older pass. The walk ends at the first commit whose
+    static inputs differ or whose receipts cannot all be read.
+    """
+    readers = set(current_keys.dynamic_tests(crate))
+    passed, failed, runs = set(), set(), []
+    if not readers:
+        return passed, runs
+    static = current_keys.key(crate, dynamic=False)
+    seen = {current_keys.key(crate)}
+    for keys in ancestors:
+        if crate not in keys.units or keys.key(crate, dynamic=False) != static:
+            break
+        key = keys.key(crate)
+        if key in seen:
+            continue
+        seen.add(key)
+        # The old full key authenticates the original evidence. Never credit a
+        # previous listing or a test that could have observed the modified files.
+        found = history(forge, authenticator, crate, key)
+        passed |= {case for case in found["passed"] - failed if case.split(" ", 1)[1] not in readers}
+        failed |= found["failed"]
+        runs += found["runs"]
+        if not found["complete"]:
+            break
+    return passed, runs
 
 
 def fully_passed(listing_options, passed):
@@ -909,7 +1197,29 @@ def crate_tests(suites, crate, serial):
     return sorted(tests), sorted(serial_found)
 
 
-def filter_expressions(test_ids, suites):
+# Test binaries a target move renamed. The merge-base check runs a head
+# failure where the merge-base builds it: plurxd crate split S0 turned the
+# daemon's unit harness from the binary `plurxd::bin/plurxd` into the lib
+# `plurxd`, so a merge-base before S0 has only the old id and one after it
+# only the new one. nextest rejects a binary_id that matches nothing.
+RENAMED_BINARIES = {"plurxd": "plurxd::bin/plurxd"}
+HTTP_BINARY = "plurxd-http"
+
+
+def exact_binary(binary_id):
+    return f"binary_id(={binary_id})"
+
+
+def either_binary(binary_id):
+    """At the merge-base: the binary under its current id or its pre-move id."""
+    old = RENAMED_BINARIES.get(binary_id)
+    if old is None:
+        return exact_binary(binary_id)
+    names = "|".join(re.escape(name).replace("/", "\\/") for name in (binary_id, old))
+    return f"binary_id(/^(?:{names})$/)"
+
+
+def filter_expressions(test_ids, suites, binary=exact_binary):
     """nextest filtersets selecting exactly `test_ids`, each argument bounded.
 
     Exactness is load-bearing twice: the verdict's exactly-once check, and
@@ -925,11 +1235,11 @@ def filter_expressions(test_ids, suites):
         names = sorted(by_binary[binary_id])
         runnable = sorted(n for n, ignored in suites.get(binary_id, {}).items() if not ignored)
         if names == runnable:
-            terms.append(f"binary_id(={binary_id})")
+            terms.append(binary(binary_id))
         else:
             for start in range(0, len(names), 200):
                 chunk = " | ".join(f"test(={n})" for n in names[start:start + 200])
-                terms.append(f"binary_id(={binary_id}) & ({chunk})")
+                terms.append(f"{binary(binary_id)} & ({chunk})")
     expressions, current = [], []
     for term in terms:
         if current and len(" | ".join(current + [term])) > MAX_FILTER_BYTES:
@@ -979,7 +1289,7 @@ def make_plan(selection_doc, pending, listing, config, run, fanout=False):
     if executor == "fanout":
         count = 1
     return {"schema": SCHEMA, "run": run, "head": selection_doc["head"], "base": selection_doc["base"],
-            "shards": count, "executor": executor, "crates": crates,
+            "workspace": selection_doc.get("workspace"), "shards": count, "executor": executor, "crates": crates,
             "filters": filter_expressions(partitioned, suites) if partitioned else [],
             "serial_filters": filter_expressions(serial_all, {}) if serial_all else []}
 
@@ -988,149 +1298,14 @@ def make_plan(selection_doc, pending, listing, config, run, fanout=False):
 # Running a shard
 
 
-def require_junit_totals(element, tests, failures, errors):
-    for name, count in (("tests", tests), ("failures", failures), ("errors", errors)):
-        require(element.get(name) == str(count), f"nextest JUnit {element.tag} {name} count disagrees with cases")
-
-
-def junit_outcomes(report):
-    """Read final cases from pinned nextest's JUnit report, never case output."""
-    with report.open("rb") as stream:
-        data = stream.read(JUNIT_MAX_BYTES + 1)
-    require(len(data) <= JUNIT_MAX_BYTES, "nextest JUnit report exceeds its bound")
-    require(b"<!DOCTYPE" not in data, "unexpected nextest JUnit document type")
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError as error:
-        raise UnitsError(f"invalid nextest JUnit report: {error}") from error
-    require(root.tag == "testsuites", "invalid nextest JUnit report root")
-    outcomes = {}
-    failures = errors = 0
-    seen_suites = set()
-    for suite in root:
-        binary = suite.get("name", "")
-        require(suite.tag == "testsuite" and binary and binary.isprintable() and " " not in binary
-                and binary not in seen_suites, "invalid or duplicate nextest JUnit suite")
-        seen_suites.add(binary)
-        cases = {}
-        suite_failures = suite_errors = 0
-        for case in suite:
-            name = case.get("name", "")
-            require(case.tag == "testcase" and case.get("classname") == binary and name and name.isprintable(),
-                    f"{binary}: invalid nextest JUnit case")
-            tags = [child.tag for child in case if child.tag not in ("system-out", "system-err")]
-            require(not tags or tags in (["failure"], ["error"], ["skipped"]),
-                    f"{binary} {name}: invalid or repeated nextest JUnit outcome")
-            tag = tags[0] if tags else None
-            suite_failures += tag == "failure"
-            suite_errors += tag == "error"
-            status = {None: "PASS", "failure": "FAIL", "error": "FAIL", "skipped": "SKIP"}[tag]
-            merge_outcomes(cases, {f"{binary} {name}": status})
-        require_junit_totals(suite, len(cases), suite_failures, suite_errors)
-        failures += suite_failures
-        errors += suite_errors
-        merge_outcomes(outcomes, cases)
-    require_junit_totals(root, len(outcomes), failures, errors)
-    return outcomes
-
-
-def stream_index(planned):
-    """{(crate, target, test name): planned test id} for nextest's event names.
-
-    The stream names a test `<crate>::<target>$<test>`; a binary id is
-    `<crate>` for a lib, whose target is the crate's own name, and
-    `<crate>::<target>`, `<crate>::bin/<target>` and so on for the others,
-    with `-` and `_` not told apart here. A name that fits two planned tests
-    (a lib and a binary of the crate's name with the same test) maps to
-    neither.
-    """
-    index = {}
-    for test_id in planned:
-        binary_id, name = test_id.split(" ", 1)
-        crate, _, target = binary_id.partition("::")
-        crate = crate.replace("-", "_")
-        key = (crate, target.rsplit("/", 1)[-1].replace("-", "_") if target else crate, name)
-        index[key] = None if key in index else test_id
-    return index
-
-
-def stream_pass(line, index):
-    """The planned test one stream line reports as passed, or None.
-
-    Only nextest's own `ok` event for exactly one planned test counts. A
-    `failed` event is never evidence: nextest reports the tests its own
-    cancellation killed as failed.
-    """
-    try:
-        event = json.loads(line)
-    except ValueError:
-        return None
-    if not (isinstance(event, dict) and event.get("type") == "test" and event.get("event") == "ok"
-            and isinstance(event.get("name"), str) and "$" in event["name"]):
-        return None
-    prefix, name = event["name"].split("$", 1)
-    crate, _, target = prefix.partition("::")
-    return index.get((crate.replace("-", "_"), target.rsplit("/", 1)[-1].replace("-", "_"), name))
+junit_outcomes = evidence.junit_outcomes
+stream_index = evidence.stream_index
+stream_pass = evidence.stream_pass
 
 
 def run_nextest(command, planned=()):
-    """Checkpoint each pass as nextest reports it, then validate its fresh report.
-
-    stdout is nextest's event stream and stderr its console. A stream line
-    becomes a checkpoint only through `stream_pass`; every other line of
-    either pipe is diagnostic and printed in an escaped field, so captured
-    test text cannot inject a case, a summary or a checkpoint.
-    """
-    JUNIT_REPORT.unlink(missing_ok=True)
-    index, checkpointed, output = stream_index(planned), set(), threading.Lock()
-
-    def console(stream):
-        for line in stream:
-            with output:
-                print("nextest: " + json.dumps(line.rstrip("\n")), flush=True)
-
-    # The stream's arguments and the variable that enables it belong together:
-    # nextest refuses the format without the variable.
-    with subprocess.Popen([*command, *STREAM_ARGUMENTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, errors="replace", bufsize=1,
-                          env={**os.environ, **STREAM_ENVIRONMENT}) as process:
-        reader = threading.Thread(target=console, args=(process.stderr,), daemon=True)
-        reader.start()
-        for line in process.stdout:
-            test = stream_pass(line, index)
-            with output:
-                if test is None:
-                    if not line.lstrip().startswith("{"):
-                        print("nextest: " + json.dumps(line.rstrip("\n")), flush=True)
-                elif test not in checkpointed:
-                    checkpointed.add(test)
-                    # Flushed: the line must leave this process before the next test ends.
-                    print(EVIDENCE_PASS + json.dumps([test], separators=(",", ":")), flush=True)
-        returncode = process.wait()
-        reader.join()
-    try:
-        require(returncode in (0, 4, 100), f"nextest could not run (exit {returncode})")
-        # Nextest can exit before its reporter starts for an empty partition.
-        require(JUNIT_REPORT.is_file() or returncode == 4, "nextest did not publish its JUnit report")
-        outcomes = junit_outcomes(JUNIT_REPORT) if JUNIT_REPORT.is_file() else {}
-        verify_exit(returncode, outcomes)
-    except UnitsError:
-        # This invocation ended and its report cannot be trusted. Close it with
-        # a summary no reader accepts, so its checkpoints are not taken for
-        # those of an invocation that was killed.
-        print(EVIDENCE_END + json.dumps([returncode, -1, ""], separators=(",", ":")), flush=True)
-        raise
-    for test, status in sorted(outcomes.items()):
-        print(EVIDENCE_CASE + json.dumps([test, status], separators=(",", ":")))
-    print(EVIDENCE_END + json.dumps([returncode, len(outcomes), evidence_digest(outcomes)], separators=(",", ":")),
-          flush=True)
-    # After the frame, so a reader of this log rejects it for the same reason.
-    unconfirmed = sorted(test for test in checkpointed if outcomes.get(test) != "PASS")
-    require(not unconfirmed, f"nextest's event stream passed tests its report does not: {unconfirmed[:5]}")
-    silent = sum(status == "PASS" for status in outcomes.values()) - len(checkpointed)
-    if silent:
-        print(f"::warning::{silent} passed tests had no checkpoint: a shard killed here would repeat them")
-    return returncode, outcomes
+    """Run a shard's nextest, printing its checkpoints and frame (`evidence.run_nextest`)."""
+    return evidence.run_nextest(command, FRAMES, JUNIT_REPORT, planned)
 
 
 EXTRACT = STATE / "extract"
@@ -1174,7 +1349,7 @@ def bound_cpus(limit=SHARD_CPUS):
 
 
 # plurxd's playback cache keeps max(1 GiB, 2% of the filesystem) free and
-# refuses every write below that (crates/plurxd/src/playback_cache.rs
+# refuses every write below that (crates/plurxd-media/src/playback_cache.rs
 # `DiskSpace::floor`; tests/validation/test_rust_units.py holds these two
 # numbers to that source). The tests that play real media build that cache in
 # the temp directory, so on a runner whose disk is under the floor they fail
@@ -1209,32 +1384,68 @@ def require_test_disk(directory=None, statvfs=os.statvfs):
     print(f"test disk: {free / 2**30:.1f} GiB free at {directory} (need {needed / 2**30:.1f} GiB)")
 
 
+def make_test_tmp(parent):
+    """Create private test scratch under `parent` and name it through a symlink.
+
+    Returns `(scratch, alias)`. `scratch` is a real directory holding the
+    `real/` directory the tests write to and `tmp`, a relative symlink to
+    it; `alias` is that symlink, the path TMPDIR names. Removing `scratch`
+    removes both.
+
+    Darwin reaches its per-user temporary directory through `/var`, a
+    system symlink to `/private/var`, and the capability-style walker in
+    `plurx_core::fs_secure` refuses every symlink component by design. A
+    fixture that hands it a path under the uncanonicalised temporary root
+    (bare `tempfile::tempdir()` instead of the crate's `test_tempdir()`)
+    therefore fails on a developer Mac. Linux temporary directories have
+    no symlink, so without this alias the same fixture passes CI and the
+    breakage is found only on macOS.
+    """
+    parent = Path(parent).resolve()
+    parent.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix="shard-tmp-", dir=parent))
+    (scratch / "real").mkdir()
+    alias = scratch / "tmp"
+    alias.symlink_to("real", target_is_directory=True)
+    require(os.path.realpath(alias) != str(alias),
+            f"test scratch alias {alias} does not go through a symlink")
+    return scratch, alias
+
+
 def use_checkout_test_tmp():
     """Create this shard's private scratch on the checkout filesystem.
 
     The runner's /tmp is an overlay. Custody fixtures need the local
-    disk behind the checkout.
+    disk behind the checkout. TMPDIR names the scratch through a symlink
+    on that same disk (`make_test_tmp`), so the shard sees the temporary
+    root the way a Mac does. Returns the real scratch directory, which the
+    caller removes.
     """
-    state = STATE.resolve()
-    state.mkdir(parents=True, exist_ok=True)
-    directory = Path(tempfile.mkdtemp(prefix="shard-tmp-", dir=state))
-    os.environ["TMPDIR"] = str(directory)
+    scratch, alias = make_test_tmp(STATE)
+    os.environ["TMPDIR"] = str(alias)
     tempfile.tempdir = None
-    return directory
+    return scratch
+
+
+def command_test_tmp(args):
+    _scratch, alias = make_test_tmp(args.under)
+    print(alias)
+    return 0
 
 
 def run_shard(plan_path, archive, index, threads):
     plan = read_json(plan_path)
     count = plan["shards"]
     require(1 <= index <= count, f"shard {index} is outside 1..{count}")
+    checked = require_archive(plan, archive)
     test_tmp = use_checkout_test_tmp()
     try:
-        return run_shard_tests(plan, archive, index, count, threads, test_tmp)
+        return run_shard_tests(plan, archive, index, count, threads, test_tmp, checked=checked)
     finally:
         shutil.rmtree(test_tmp, ignore_errors=True)
 
 
-def run_shard_tests(plan, archive, index, count, threads, test_tmp):
+def run_shard_tests(plan, archive, index, count, threads, test_tmp, *, checked):
     require_test_disk(test_tmp)
     bound_cpus()
     outcomes = {}
@@ -1265,8 +1476,11 @@ def run_shard_tests(plan, archive, index, count, threads, test_tmp):
         results[crate] = {"passed": sorted(t for t, o in mine.items() if o == "PASS"),
                           "failed": sorted(t for t, o in mine.items() if o == "FAIL"),
                           "skipped": sorted(t for t, o in mine.items() if o == "SKIP")}
+    # `checked` is the digest run_shard measured and matched to the plan before any test ran; the
+    # receipt names it so the verdict can hold it to the plan it reads itself.
     receipt = {"schema": SCHEMA, "producer": "validation.rust_units", "run": plan["run"],
                "index": index, "shards": count, "head": plan["head"],
+               "archive": checked,
                "job": JOB_SHARD.format(index=index), "results": results}
     write_json(STATE / "shard" / "receipt.json", receipt)
     failed = sum(len(r["failed"]) for r in results.values())
@@ -1285,15 +1499,21 @@ def collect(plan, receipts):
 
     Complete means one receipt per shard and every planned test exactly once
     with a non-skipped outcome. Failed outcomes remain visible to the gate.
-    Integrity problems (a receipt from another plan, a test in two shards)
-    raise; a missing shard or test is returned so the passes that did run can
-    still be published.
+    Integrity problems (a receipt from another plan or archive, a test in two
+    shards) raise; a missing shard or test is returned so the passes that did
+    run can still be published.
     """
+    stated = plan.get("archive")
+    require(isinstance(stated, dict) and isinstance(stated.get("sha256"), str)
+            and HEX64.fullmatch(stated["sha256"]), "the plan does not state its archive's size and SHA-256")
     by_index = {}
     for receipt in receipts:
         require(receipt.get("schema") == SCHEMA and receipt.get("run") == plan["run"]
                 and receipt.get("shards") == plan["shards"] and receipt.get("head") == plan["head"],
                 "a shard receipt belongs to another plan")
+        require(receipt.get("archive") == stated["sha256"],
+                f"shard {receipt.get('index')} ran from archive {receipt.get('archive')}; "
+                f"the plan states {stated['sha256']}")
         index = receipt.get("index")
         require(index not in by_index, f"two receipts for shard {index}")
         by_index[index] = receipt
@@ -1366,7 +1586,8 @@ def crate_receipt(plan, crate, outcome, run, publisher, evidence_jobs, key=None,
     entry = plan["crates"].get(crate, {})
     ran = [t for t in outcome if crate_of(t.split(" ", 1)[0]) == crate]
     return {"schema": SCHEMA, "producer": "validation.rust_units", "crate": crate,
-            "key": key or entry["key"], "commit": commit or plan["head"], "run": run,
+            "key": key or entry["key"], "workspace": plan.get("workspace"),
+            "commit": commit or plan["head"], "run": run,
             "publisher": publisher, "evidence_jobs": evidence_jobs,
             "listing": entry.get("listing") if listing else None,
             "passed": sorted(t for t in ran if outcome[t] == "passed"),
@@ -1414,19 +1635,34 @@ def command_select(args):
 
 def command_adopt(args):
     doc = read_json(args.selection)
-    config = Config.load(Tree(doc["head"]).text(str(CONFIG)))
+    tree = Tree(doc["head"])
+    config = Config.load(tree.text(str(CONFIG)))
+    current = Keys(tree, config)
     pending = {"schema": SCHEMA, "head": doc["head"], "base": doc["base"], "crates": {}, "adopted": {}}
     forge = forge_from_environment() if os.environ.get("GITHUB_TOKEN") else None
-    authenticator = Authenticator(forge, int(os.environ.get("GITHUB_RUN_ID", "0")), config) if forge else None
+    workspace_key = doc.get("workspace") or current.workspace_key()
+    authenticator = (Authenticator(forge, int(os.environ.get("GITHUB_RUN_ID", "0")), config,
+                                   workspace_key=workspace_key) if forge else None)
+    ancestors = Ancestors(tree, config)
     for crate, entry in sorted(doc["crates"].items()):
         if not entry["due"]:
             continue
         found = (history(forge, authenticator, crate, entry["key"]) if forge
-                 else {"passed": set(), "failed": set(), "listings": [], "runs": []})
+                 else {"passed": set(), "failed": set(), "listings": [], "runs": [], "complete": False})
+        # Without every current receipt, a failure at these exact inputs may be
+        # unknown, and an earlier commit's pass could hide it.
+        if (found["complete"] and entry.get("only") is None and current.key(crate) == entry["key"]
+                and not fully_passed(found["listings"], found["passed"])):
+            reusable, runs = previous_passes(forge, authenticator, crate, current, ancestors)
+            additional = reusable - found["failed"] - found["passed"]
+            if additional:
+                print(f"{crate}: reused {len(additional)} non-reader passes from earlier commits")
+                found["passed"].update(additional)
+                found["runs"] += runs
         if fully_passed(found["listings"], found["passed"]):
             pending["adopted"][crate] = {"key": entry["key"], "runs": found["runs"],
                                          "passed": len(found["passed"])}
-            print(f"{crate}: every test already passed under key {entry['key'][:16]}; not run")
+            print(f"{crate}: every test already passed with matching inputs (key {entry['key'][:16]}); not run")
             continue
         pending["crates"][crate] = {"key": entry["key"], "passed": sorted(found["passed"]),
                                     "only": entry.get("only")}
@@ -1442,12 +1678,13 @@ def command_plan(args):
     listing = read_json(args.listing, limit=256 * 1024 * 1024)
     plan = make_plan(selection_doc, pending, listing, config, int(os.environ.get("GITHUB_RUN_ID", "0")),
                      fanout=getattr(args, "fanout", False))
+    plan["archive"] = archive_identity(args.archive)
     write_json(args.output, plan)
     total = sum(len(c["remaining"]) + len(c["serial"]) for c in plan["crates"].values())
     adopted = sum(len(c["adopted"]) for c in plan["crates"].values())
     where = "on spot VMs (AWS fan-out)" if plan["executor"] == "fanout" else f"in {plan['shards']} shard(s)"
     summarize([f"Rust units plan: {total} tests to run {where}; "
-               f"{adopted} already passed under the same keys."] +
+               f"{adopted} already passed with matching test inputs."] +
               [f"- `{name}`: {len(c['remaining']) + len(c['serial'])} to run of {c['listing']['count']}"
                for name, c in sorted(plan["crates"].items())])
     emit("shards", list(range(1, plan["shards"] + 1)) if total else [])
@@ -1492,10 +1729,8 @@ def command_verdict(args):
     shards = [JOB_SHARD.format(index=i) for i in sorted(reported | set(checkpoints))]
     out = []
     for crate in sorted(plan["crates"]):
-        # This run's own outcomes only. The adopted passes stay provable from
-        # their original receipts under the same name; a later lookup unions
-        # them, which is what lets a whole crate be skipped once its listing
-        # has passed piecewise.
+        # Publish only this run's own outcomes. Reused passes remain tied to
+        # the original receipts and logs, including non-readers from a parent.
         out.append(crate_receipt(plan, crate, claimed, run, JOB_VERDICT, shards))
     write_crate_receipts(args.output, out)
     failures = {crate: r["failed"] for crate, r in zip(sorted(plan["crates"]), out) if r["failed"]}
@@ -1520,12 +1755,60 @@ def command_verdict(args):
     return 0
 
 
+def base_suites(path):
+    """Test binary and qualified case inventory from merge-base nextest discovery."""
+    try:
+        listing = read_json(path, limit=256 * 1024 * 1024)
+    except (OSError, ValueError) as error:
+        raise UnitsError(f"merge-base nextest listing is unreadable: {error}") from error
+    require(isinstance(listing, dict) and isinstance(listing.get("rust-suites"), dict),
+            "merge-base nextest listing must contain a rust-suites object")
+    # An empty listing would label every failure "new at head".
+    require(listing["rust-suites"], "merge-base nextest listing names no test binaries")
+    return nextest_suites(listing)
+
+
+def merge_base_binary(test, suites):
+    """The id `test`'s binary has at the merge-base, or None when the merge-base does not build it.
+
+    A binary new at head (a crate or target added since the merge-base) has
+    no merge-base id. nextest rejects a binary_id matching nothing for the
+    whole invocation (exit 94), so such tests are left out of the filter.
+    """
+    binary, name = test.split(" ", 1)
+    if binary == HTTP_BINARY:
+        # The daemon keeps its own library and tests after this extraction.
+        # Resolve the requested name within each actual base binary.
+        for candidate in (HTTP_BINARY, "plurxd", RENAMED_BINARIES["plurxd"]):
+            if name in suites.get(candidate, {}):
+                return candidate
+        return None
+    for candidate in (binary, RENAMED_BINARIES.get(binary)):
+        if candidate is not None and candidate in suites:
+            return candidate
+    return None
+
+
 def command_baseline_filter(args):
     """Filtersets for the failing tests, to run at the merge-base."""
     failures = read_json(args.failures)["failures"]
     tests = sorted(t for tests in failures.values() for t in tests)
     require(tests, "no failures to check")
-    for expression in filter_expressions(tests, {}):
+    if args.base_listing is None:
+        require(not any(crate_of(test.split(" ", 1)[0]) == HTTP_BINARY for test in tests),
+                "HTTP failures require exact merge-base nextest discovery")
+        expressions = filter_expressions(tests, {}, binary=either_binary)
+    else:
+        # Exact merge-base ids, and only for binaries the merge-base builds;
+        # no output means there is nothing to run there.
+        suites = base_suites(args.base_listing)
+        runnable = []
+        for test in tests:
+            binary = merge_base_binary(test, suites)
+            if binary is not None:
+                runnable.append(binary + " " + test.split(" ", 1)[1])
+        expressions = filter_expressions(runnable, {}) if runnable else []
+    for expression in expressions:
         print(expression)
     return 0
 
@@ -1534,9 +1817,35 @@ def command_classify(args):
     """Classify failure provenance for diagnostics, never promotion authority."""
     failures = read_json(args.failures)
     head_failures = failures["failures"]
+    suites = base_suites(args.base_listing) if args.base_listing else None
+    relocated = {}
+    if suites is not None:
+        requested = {test for tests in head_failures.values() for test in tests}
+        for test in sorted(requested):
+            binary, name = test.split(" ", 1)
+            if binary != HTTP_BINARY:
+                continue
+            owner = merge_base_binary(test, suites)
+            if owner is not None and owner != binary:
+                base_key = f"{owner} {name}"
+                previous = RENAMED_BINARIES["plurxd"]
+                if owner == previous:
+                    require(f"plurxd {name}" not in requested,
+                            f"Merge-base case has multiple requested owners: {base_key}")
+                require(base_key not in requested,
+                        f"Merge-base case has multiple requested owners: {base_key}")
+                relocated[base_key] = test
     base_outcomes = {}
     if Path(args.log).exists():
-        base_outcomes = baseline_outcomes(Path(args.log).read_text(encoding="utf-8", errors="replace"))
+        logged = baseline_outcomes(Path(args.log).read_text(encoding="utf-8", errors="replace"))
+        # A merge-base before a rename reports the test under its old binary id.
+        renamed = {old: new for new, old in RENAMED_BINARIES.items()}
+        for key, status in logged.items():
+            binary, name = key.split(" ", 1)
+            head_key = relocated.get(key, renamed.get(binary, binary) + " " + name)
+            require(head_key not in base_outcomes,
+                    f"merge-base log reports {head_key} under both its old and new binary id")
+            base_outcomes[head_key] = status
     pre_existing, new = {}, {}
     for crate, tests in sorted(head_failures.items()):
         for test in tests:
@@ -1546,8 +1855,13 @@ def command_classify(args):
         lines += [f"- pre-existing on main (`{crate}`, diagnostic only): `{t}`" for t in tests]
     for crate, tests in sorted(new.items()):
         for test in tests:
-            state = ("passes at the merge-base" if base_outcomes.get(test) == "PASS"
-                     else "not run at the merge-base (absent there, or it did not build)")
+            if base_outcomes.get(test) == "PASS":
+                state = "passes at the merge-base"
+            elif suites is not None and merge_base_binary(test, suites) is None:
+                subject = "test case" if test.startswith(HTTP_BINARY + " ") else "test binary"
+                state = f"new at head: its {subject} is absent at the merge-base"
+            else:
+                state = "not run at the merge-base (absent there, or it did not build)"
             lines.append(f"- NEW failure (`{crate}`, {state}): `{test}`")
     summarize(lines)
     write_json(STATE / "classification.json", {"pre_existing": pre_existing, "new": new})
@@ -1572,6 +1886,118 @@ def command_check_graph(args):
     return 0
 
 
+# --------------------------------------------------------------------------
+# Development checks: named crates' tests, run by plurx's compile workflow
+# (`ci-fleet compile submit --units`), published as ordinary crate receipts.
+
+
+def devcheck_crates(text, keys):
+    """The unit crates a development check names, each once, in order."""
+    crates = text.split()
+    require(crates, "a development check names at least one unit crate")
+    require(len(crates) == len(set(crates)), "a development check names a crate twice")
+    for crate in crates:
+        require(CRATE_NAME.fullmatch(crate) and crate in keys.units,
+                f"{crate!r} is not a unit crate at HEAD (unit crates: {', '.join(keys.units)})")
+    return crates
+
+
+def filter_matches(listing):
+    """Tests a `nextest list -E <filterset>` listing reports as matching."""
+    require(isinstance(listing, dict) and isinstance(listing.get("rust-suites"), dict),
+            "nextest listing must contain a rust-suites object")
+    found = set()
+    for binary_id, suite in listing["rust-suites"].items():
+        for name, case in (suite.get("testcases") or {}).items():
+            match = case.get("filter-match") if isinstance(case, dict) else None
+            if isinstance(match, dict) and match.get("status") == "matches":
+                found.add(f"{binary_id} {name}")
+    return found
+
+
+def devcheck_plan(head, crates, keys, listing, config, run, matching=None):
+    """A one-shard plan of exactly the named tests, keyed as the lane keys them.
+
+    It is the lane's own plan (`make_plan`) of those crates with nothing
+    adopted, narrowed to the tests the filterset matched. Its listing digest
+    is the whole crate's, so a check that ran every test lets a later lane
+    skip the crate outright.
+    """
+    pending = {"crates": {crate: {"key": keys.key(crate), "passed": [], "only": None} for crate in crates}}
+    plan = make_plan({"head": head, "base": head}, pending, listing, config, run)
+    partitioned, serial_all = [], []
+    for entry in plan["crates"].values():
+        if matching is not None:
+            entry["remaining"] = [t for t in entry["remaining"] if t in matching]
+            entry["serial"] = [t for t in entry["serial"] if t in matching]
+        partitioned += entry["remaining"]
+        serial_all += entry["serial"]
+    require(partitioned or serial_all, "the development check selects no test of the named crates")
+    suites = nextest_suites(listing)
+    plan.update(shards=1, executor="shards", workspace=keys.workspace_key(),
+                filters=filter_expressions(partitioned, suites) if partitioned else [],
+                serial_filters=filter_expressions(serial_all, {}) if serial_all else [])
+    return plan
+
+
+def command_devcheck_filter(args):
+    """The archive filterset: binaries of the crates the development check names."""
+    config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
+    crates = devcheck_crates(args.crates, Keys(Tree("HEAD"), config))
+    print(" | ".join(f"package(={c})" for c in crates))
+    return 0
+
+
+def command_devcheck_features(args):
+    """One `--features` value per line: the lane's, for a targeted check's crates."""
+    config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
+    tree = Tree("HEAD")
+    named = devcheck_crates(args.crates, Keys(tree, config))
+    for value in devcheck_features(workspace(tree), named, config.excluded):
+        print(value)
+    return 0
+
+
+def command_devcheck_plan(args):
+    config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
+    tree = Tree("HEAD")
+    keys = Keys(tree, config)
+    crates = devcheck_crates(args.crates, keys)
+    listing = read_json(args.listing, limit=256 * 1024 * 1024)
+    matching = filter_matches(read_json(args.matching, limit=256 * 1024 * 1024)) if args.matching else None
+    plan = devcheck_plan(tree.commit, crates, keys, listing, config,
+                         int(os.environ.get("GITHUB_RUN_ID", "0")), matching)
+    plan["archive"] = archive_identity(args.archive)
+    write_json(args.output, plan)
+    summarize([f"Rust units development check at {tree.commit[:12]}: "
+               f"{sum(len(c['remaining']) + len(c['serial']) for c in plan['crates'].values())} tests."] +
+              [f"- `{name}` key {c['key'][:16]}: {len(c['remaining']) + len(c['serial'])} of {c['listing']['count']}"
+               for name, c in sorted(plan["crates"].items())])
+    return 0
+
+
+def command_devcheck_receipts(args):
+    """Crate receipts from the check's one shard; this job is publisher and evidence."""
+    plan = read_json(args.plan)
+    outcome, problems = collect(plan, [read_json(args.receipt)])
+    out = [crate_receipt(plan, crate, outcome, plan["run"], JOB_COMPILE, [JOB_COMPILE])
+           for crate in sorted(plan["crates"])]
+    write_crate_receipts(args.output, out)
+    failures = {r["crate"]: r["failed"] for r in out if r["failed"]}
+    lines = [f"Rust units development check: {sum(len(r['passed']) for r in out)} passed, "
+             f"{sum(map(len, failures.values()))} failed."]
+    if os.environ.get("UNITS_SCOPE") == "workspace":
+        lines.append("A lane on the same crate keys adopts the passes.")
+    lines += [f"- `{crate}` failed: " + ", ".join(f"`{t}`" for t in tests[:20]) for crate, tests in failures.items()]
+    lines += [f"- incomplete: {problem}" for problem in problems]
+    summarize(lines)
+    emit("failures", "true" if failures else "false")
+    emit("complete", "false" if problems else "true")
+    for receipt in out:
+        emit(f"key_{receipt['crate'].replace('-', '_')}", receipt["key"])
+    return 0
+
+
 def command_local(args):
     base = subprocess.run(["git", "merge-base", args.base, "HEAD"], stdout=subprocess.PIPE,
                           text=True, check=True).stdout.strip()
@@ -1585,7 +2011,8 @@ def command_local(args):
     config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
     expression = " | ".join(f"package(={name})" for name in due)
     commands = [["cargo", "nextest", "run", "--locked", "--workspace", "--exclude",
-                 *[x for c in config.excluded for x in (c,)], "--no-fail-fast", "-E", expression]]
+                 *[x for c in config.excluded for x in (c,)],
+                 *[x for f in LANE_FEATURES for x in ("--features", f)], "--no-fail-fast", "-E", expression]]
     serial = [t for name in due for t in config.serial_ignored.get(name, ())]
     if serial:
         commands.append(commands[0][:-2] + ["--run-ignored", "only", "--test-threads", "1", "-E",
@@ -1621,6 +2048,7 @@ def main(argv=None):
     p.add_argument("--selection", default=str(STATE / "selection.json"))
     p.add_argument("--pending", default=str(STATE / "pending.json"))
     p.add_argument("--listing", required=True)
+    p.add_argument("--archive", required=True, help="the archive the listing was read from")
     p.add_argument("--output", default=str(STATE / "plan.json"))
     p.add_argument("--fanout", action="store_true",
                    help="run a plan of two or more shards as one job on AWS spot VMs (validation/fanout/ci.py)")
@@ -1631,6 +2059,9 @@ def main(argv=None):
     p.add_argument("--index", type=int, required=True)
     p.add_argument("--threads", type=int, default=2)
     p.set_defaults(func=command_shard)
+    p = sub.add_parser("test-tmp", help="make test scratch named through a symlink; print the TMPDIR path")
+    p.add_argument("--under", required=True, help="the directory to create the scratch in")
+    p.set_defaults(func=command_test_tmp)
     p = sub.add_parser("verdict", help="prove coverage, write per-crate receipts")
     p.add_argument("--plan", default=str(STATE / "plan.json"))
     p.add_argument("--receipts", required=True)
@@ -1638,11 +2069,31 @@ def main(argv=None):
     p.set_defaults(func=command_verdict)
     p = sub.add_parser("baseline-filter", help="filtersets for the failures, for the merge-base run")
     p.add_argument("--failures", default=str(STATE / "failures.json"))
+    p.add_argument("--base-listing", help="the merge-base's `cargo nextest list --message-format json`")
     p.set_defaults(func=command_baseline_filter)
     p = sub.add_parser("classify", help="pre-existing versus new failures")
     p.add_argument("--failures", default=str(STATE / "failures.json"))
     p.add_argument("--log", required=True, help="the merge-base nextest output")
+    p.add_argument("--base-listing", help="the merge-base's `cargo nextest list --message-format json`")
     p.set_defaults(func=command_classify)
+    p = sub.add_parser("devcheck-filter", help="nextest archive filterset for a development check's crates")
+    p.add_argument("--crates", required=True)
+    p.set_defaults(func=command_devcheck_filter)
+    p = sub.add_parser("devcheck-features", help="the lane's features for a targeted check's crates, as --features values")
+    p.add_argument("--crates", required=True)
+    p.set_defaults(func=command_devcheck_features)
+    p = sub.add_parser("devcheck-plan", help="a one-shard plan of a development check's tests")
+    p.add_argument("--crates", required=True)
+    p.add_argument("--listing", required=True)
+    p.add_argument("--archive", required=True, help="the archive the listing was read from")
+    p.add_argument("--matching", help="the same listing filtered by the check's filterset")
+    p.add_argument("--output", default=str(STATE / "plan.json"))
+    p.set_defaults(func=command_devcheck_plan)
+    p = sub.add_parser("devcheck-receipts", help="crate receipts from a development check's shard")
+    p.add_argument("--plan", default=str(STATE / "plan.json"))
+    p.add_argument("--receipt", default=str(STATE / "shard" / "receipt.json"))
+    p.add_argument("--output", default=str(STATE / "receipts"))
+    p.set_defaults(func=command_devcheck_receipts)
     p = sub.add_parser("local", help="print (or --run) the same selection with cargo nextest")
     p.add_argument("--base", default="origin/main")
     p.add_argument("--run", action="store_true")

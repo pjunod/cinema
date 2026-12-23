@@ -148,11 +148,11 @@ test('a paused remux repeats its position at most once a floor',async()=>{
   // afterwards, so the repeat is delayed, not abolished.
   clock.ms+=floorMs; await c.reportProgress(7,false);
   assert.equal(posts.length,2,'a paused player went silent past the floor every reader depends on');
-  assert.ok(floorMs<150_000,'the floor must stay under Trakt IDLE_PAUSE (crates/plurxd/src/trakt.rs)');
+  assert.ok(floorMs<150_000,'the floor must stay under Trakt IDLE_PAUSE (crates/plurxd-base/src/trakt.rs)');
 });
 
 test('a paused DIRECT PLAY keeps every beat',async()=>{
-  // `DirectPlays` in crates/plurxd/src/delivery.rs prunes at IDLE_TIMEOUT
+  // `DirectPlays` in crates/plurxd-base/src/delivery.rs prunes at IDLE_TIMEOUT
   // (30 s) and this beat is its only signal: a viewer paused with the film
   // buffered issues no further range requests.
   const {c,posts,p,clock}=harness(pausedElement(),{method:'direct_play',knownDur:7_200_000});

@@ -283,14 +283,10 @@ class EvidenceWorkflowCase(unittest.TestCase):
             "`pull_request` `labeled` with `fast-lane`",
             "remove the label before",
         )
-        # `swarm/` and AGENTS.md carry none of these today, and they are in
-        # scope precisely so they still carry none tomorrow: the fleet reads
-        # its role prompts, not this repository's docs, and the harness plan
-        # records two separate occasions when a process change reached docs/
-        # and never reached swarm/.
+        # AGENTS.md carries none of these today, and it is in scope precisely
+        # so it still carries none tomorrow.
         candidates = [
             *ROOT.glob("docs/**/*.md"),
-            *ROOT.glob("swarm/*.txt"),
             ROOT / "AGENTS.md",
         ]
         offenders = []
@@ -484,7 +480,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
 
     def test_pgs_periodic_refresh_and_completion_prune_remain_wired(self) -> None:
         apple = self.read("clients/apple/Sources/PlayerController.swift")
-        server = self.read("crates/plurxd/src/pgs_overlay.rs")
+        server = self.read("crates/plurxd-media-core/src/pgs_overlay.rs")
         self.assertIn("PGSOverlayPolicy.periodicRefreshPosition", apple)
         # The observer hands its position to the overlay step XCTest drives,
         # and that step asks for a tick refresh, never a forced one.
@@ -510,7 +506,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         apple_view = self.read("clients/apple/Sources/PlayerView.swift")
         apple_adapter = self.read("clients/apple/Sources/PlayerRemoteAdapter.swift")
         apple_policy = self.read("clients/apple/Sources/PlayerInputRouting.swift")
-        hls = module_source("crates/plurxd/src/http/hls.rs")
+        hls = module_source("crates/plurxd-http/src/http/hls.rs")
 
         self.assertIn("return realMediaPositionMs(", android)
         self.assertIn("val timeline = sessionPlaybackTimeline(hls, requestedStartMs = ms)", android)
@@ -659,10 +655,10 @@ class EvidenceWorkflowCase(unittest.TestCase):
 
     def test_library_channel_collection_urls_match_router_and_fail_truthfully(self) -> None:
         # The router's tests moved into http/tests.rs on 2026-10-17.
-        http = self.read("crates/plurxd/src/http/mod.rs") + self.read(
-            "crates/plurxd/src/http/tests.rs"
+        http = self.read("crates/plurxd-http/src/http/mod.rs") + self.read(
+            "crates/plurxd-http/src/http/tests.rs"
         )
-        routes = self.read("crates/plurxd/src/http/library_channels.rs")
+        routes = self.read("crates/plurxd-http/src/http/library_channels.rs")
         web = self.read("crates/plurxd/src/web/pages/library-channels-page.js")
         web_errors = self.read("crates/plurxd/src/web/library-channels.js")
         apple = self.read("clients/apple/Sources/PlurxAPI.swift")

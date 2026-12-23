@@ -88,6 +88,10 @@ const BORROWED = [
   "clusterChecksChip",
   "clusterChecksMore",
   "clusterChecksHtml",
+  "setCardFoot",
+  "clusterRowOpen",
+  "clusterRow",
+  "clusterBackupVerdict",
   "clusterSettingRow",
   "setCard",
   "cardHead",
@@ -112,11 +116,12 @@ const BORROWED = [
 
 // One sandbox per test so a mutation of ME or CLUSTER_REFUSAL cannot leak into
 // the next assertion.
-function sandbox({ isAdmin = true, refusal = null, token = null, expanded = [], open = [], clustered, data = {} } = {}) {
+function sandbox({ isAdmin = true, refusal = null, token = null, expanded = [], open = [], rows = {}, clustered, data = {} } = {}) {
   const source = `
     const CLUSTER_OPS_RECEIVED_AT = new WeakMap();
     const SERVER={cluster_enabled:${JSON.stringify(clustered)}},SETTINGS_DATA=${JSON.stringify(data)};
     let CLUSTER_OPEN_FEATURES = [];
+    let CLUSTER_ROW_OPEN = ${JSON.stringify(rows)};
     let ME = ${JSON.stringify({ is_admin: isAdmin })};
     let CLUSTER_REFUSAL = ${JSON.stringify(refusal)};
     let CLUSTER_TOKEN = ${JSON.stringify(token)};
@@ -2070,7 +2075,7 @@ test("a refusal says the node answered; only silence says unreachable", () => {
 // identifier to an operator.
 test("every observation code the aggregator can emit has a sentence", () => {
   const source = fs.readFileSync(
-    path.join(__dirname, "../../crates/plurxd/src/http/cluster_operations.rs"),
+    path.join(__dirname, "../../crates/plurxd-http/src/http/cluster_operations.rs"),
     "utf8",
   );
   const arm = source.split("fn observation_error_class(")[1];
@@ -2387,9 +2392,11 @@ test("the healthy cluster layout combines node membership and operations evidenc
     sys: { replication: REPLICATION },
   });
   // Top to bottom: header, strip, the (empty) alert mount, the nodes table
-  // with a drawer per node, settings beside the store, maintenance, the log.
+  // with a drawer per node, then one full-width card after another: settings,
+  // the store, the features table, maintenance, backup and the log.
   const order = ['class="sethead"', 'class="clcard clstrip"', 'id="cluster-operations"', 'id="cluster-nodes"',
-    'id="cluster-settings"', 'id="cluster-database"', 'id="cluster-maintenance"', 'id="cluster-log"'];
+    'id="cluster-settings"', 'id="cluster-database"', 'id="cluster-features"', 'id="cluster-maintenance"',
+    'id="cluster-backup"', 'id="cluster-log"'];
   const at = order.map((marker) => html.indexOf(marker));
   assert.ok(at.every((index) => index !== -1), `missing a region: ${order.filter((_, i) => at[i] === -1)}`);
   assert.deepEqual([...at].sort((x, y) => x - y), at, "regions are out of order");
@@ -2858,6 +2865,7 @@ test("the web app calls only the cluster endpoints the node API ships", () => {
       "/cluster/jobs/<id>/prioritize",
       "/cluster/jobs/<id>/retry",
       "/cluster/jobs/<id>/run-on",
+      "/cluster/jobs/drain",
       "/cluster/jobs/overview",
       "/cluster/jobs/pause",
       "/cluster/jobs/retry-cause",
@@ -3439,8 +3447,8 @@ test("the page is one column of regions, with the alerts above the table", () =>
   assert.ok(html.indexOf('id="cluster-operations"') < html.indexOf('id="cluster-nodes"'));
   assert.match(html, /<div id="cluster-operations"><div class="clalert" role="status"><div><b>Do not restart another voter\.<\/b>[\s\S]*timeout/);
   assert.equal((html.match(/id="cluster-operations"/g) || []).length, 1);
-  // Two two-up rows: settings beside the store, maintenance beside backup.
-  assert.equal((html.match(/<div class="cltwo">/g) || []).length, 2);
+  // No card stands beside another: every one is the width of the page.
+  assert.doesNotMatch(html, /cltwo|clstack/);
   // One election dialog, once — inside the Maintenance card — whatever opens it.
   assert.equal((html.match(/id="clelection"/g) || []).length, 1);
   const recovering = status("high_availability", [
@@ -4399,7 +4407,7 @@ test("the ledger's freshness cell is addressable, and the clock is stamped where
   const age = rows.find((row) => row[0] === "Reading age");
   assert.equal(age[3], "cldb-reading-age");
   const panel = ui.clusterDatabasePanel(cluster, REPLICATION, cluster.capacity, operationStatus(cluster));
-  assert.match(panel, /<dd id="cldb-reading-age">/);
+  assert.match(panel, /<dt>Reading age<\/dt><dd id="cldb-reading-age">/);
   assert.match(shippedSource("patchClusterReadingAge"), /getElementById\("cldb-reading-age"\)/);
   assert.match(shippedSource("patchClusterReadingAge"), /clusterReadingAge\(clenv\(\)/);
 
@@ -4908,7 +4916,7 @@ test("late readiness redraws only the chips and their text, never a switch", () 
   const patch = new Function("document", "PlurxClusterPanel",
     `const SETTINGS_DATA={settings:{cluster_media_pool_ready:true}};
      ${["esc", "devReadinessRow", "devReadinessEvidence", "clusterSettingRows", "clusterBackupChecks", "clusterSettingChecks",
-        "clusterChecksChip", "clusterChecksMore", "clusterPlacementEvidenceNow", "clusterPlacementChecks", "clusterFeatureClock",
+        "clusterChecksChip", "clusterChecksMore", "clusterBackupVerdict", "clusterPlacementEvidenceNow", "clusterPlacementChecks", "clusterFeatureClock",
         "patchClusterReadiness"].map(shippedSource).join("\n")}
      return patchClusterReadiness;`)(document, PANEL);
   patch({ items: [{ id: "cluster_clock", requirements: [
@@ -4921,6 +4929,141 @@ test("late readiness redraws only the chips and their text, never a switch", () 
   patch({ unavailable: "offline" });
   assert.equal(chips.get("subcluster").innerHTML, '<span class="clchip warn">checks unavailable</span>');
   assert.match(mores.get("subcluster").innerHTML, /The prerequisite reading failed: offline/);
+});
+
+// ---- the full-width rows -----------------------------------------------------
+
+test("a maintenance row opens for a new finding and stays closed once read", () => {
+  const cluster = labCluster();
+  const ops = operationStatus(cluster);
+  const restart = (options = {}) => {
+    const html = sandbox(options).clusterMaintenanceCard(cluster, ops);
+    return {
+      html,
+      open: !/id="clmore-cluster-restart" hidden/.test(html),
+      expanded: /data-clrow="cluster-restart"[^>]*aria-expanded="([^"]*)"/.exec(html)[1],
+      signature: /data-clrow="cluster-restart" data-signature="([^"]*)"/.exec(html)[1],
+    };
+  };
+  const calm = restart();
+  assert.equal(calm.open, false, "nothing to report stays one line");
+  assert.match(calm.html, /Safe to restart lab2/);
+  ops.verdict = { ...ops.verdict, warnings: [{ code: "build_skew", node_id: null, message: "two builds" }] };
+  const warned = restart();
+  assert.equal(warned.open, true, "a warning on a safe verdict is not hidden behind a row");
+  assert.match(warned.html, /system-warn">Safe to restart lab2 · 1 warning</);
+  ops.verdict = { safe_to_restart_one: false, warnings: [],
+    blockers: [{ code: "voter_unreachable", node_id: "node-4", message: "no answer" }] };
+  const blocked = restart();
+  assert.equal(blocked.open, true);
+  assert.equal(blocked.expanded, "true");
+  assert.match(blocked.html, /Blocked · do not restart a voter/);
+  const closed = { "cluster-restart": { open: false, signature: blocked.signature } };
+  assert.equal(restart({ rows: closed }).open, false, "a repaint keeps the operator's choice");
+  assert.match(restart({ rows: closed }).html, /Blocked · do not restart a voter/, "the closed row still says it is blocked");
+  ops.verdict.blockers.push({ code: "apply_lag", node_id: "node-3", message: "behind" });
+  assert.equal(restart({ rows: closed }).open, true, "a different finding opens it again");
+  const page = sandbox().clusterMaintenanceCard(cluster, { unavailable: true, message: "timeout" });
+  assert.match(page, /Blocked · status unavailable/);
+  assert.doesNotMatch(page, /id="clmore-cluster-restart" hidden/);
+});
+
+test("the storage row opens for a standing fault and never for a write in flight", () => {
+  const cluster = labCluster();
+  const read = (change) => {
+    const ops = operationStatus(cluster);
+    change(ops.nodes.find((row) => row.membership.node_id === cluster.local_node_id).status);
+    return PANEL.clusterDatabaseStorage(cluster, ops);
+  };
+  const healthy = read(() => {});
+  assert.equal(healthy.fault, "");
+  assert.match(healthy.label, /^WAL healthy · \d+ snapshots?$/);
+  const flushing = read((status) => { status.wal.snapshot.last_log_index = status.wal.snapshot.last_durable_index + 3; });
+  assert.deepEqual([flushing.fault, flushing.tone], ["", "bad"]);
+  assert.match(flushing.label, /WAL catching up/);
+  assert.equal(read((status) => { status.wal.snapshot.last_error = { message: "disk full" }; }).fault, "wal-error");
+  assert.equal(read((status) => { status.wal.snapshot.lock_owned = false; }).fault, "wal-lock");
+  assert.equal(read((status) => { status.wal.snapshot = null; }).fault, "wal-unavailable");
+  const erred = read((status) => { status.snapshot = { ...status.snapshot, available: true, build_error_count: 9, install_error_count: 4 }; });
+  assert.deepEqual([erred.fault, erred.tone], ["", "warn"], "past errors are said, not held open");
+  assert.match(erred.label, /13 snapshot errors$/);
+  const dark = read((status) => { status.snapshot = { available: false }; });
+  assert.equal(dark.fault, "snapshots-unavailable");
+  assert.match(dark.label, /snapshots unavailable/);
+  assert.deepEqual(PANEL.clusterDatabaseStorage(cluster, null), { tone: "", label: "Not observed", fault: "" },
+    "an unread status is neither healthy nor a fault");
+  const ops = operationStatus(cluster);
+  ops.nodes.find((row) => row.membership.node_id === cluster.local_node_id).status.wal.snapshot.lock_owned = false;
+  const html = sandbox().clusterDatabasePanel(cluster, REPLICATION, ops);
+  assert.doesNotMatch(html, /id="clmore-cluster-database-details" hidden/);
+  assert.match(html, /system-bad">WAL needs attention/);
+});
+
+test("Backup is one line until it is scheduled, and an unmet check changes its verdict", () => {
+  const ui = sandbox();
+  const off = ui.clusterBackupCard({ backup_destination: " " }, null);
+  assert.match(off, /Not scheduled/);
+  assert.match(off, /id="cluster-backup-body" hidden/);
+  assert.match(off, /id="backup-destination"/, "the fields are there for Set up to show");
+  assert.doesNotMatch(sandbox({ rows: { "cluster-backup-setup": { open: true, signature: "" } } })
+    .clusterBackupCard({ backup_destination: "" }, null), /id="cluster-backup-body" hidden/);
+  const settings = { backup_destination: "/mnt/a", backup_schedule_utc: "03:15<" };
+  const on = ui.clusterBackupCard(settings, null);
+  assert.match(on, /system-good">Scheduled · daily at 03:15&lt; UTC/);
+  assert.doesNotMatch(on, /id="cluster-backup-body" hidden/);
+  const late = { items: [{ id: "cluster_backup", requirements: [{ id: "recent_success", status: "unmet", evidence: "3 days" }] }] };
+  assert.match(ui.clusterBackupCard(settings, late), /system-warn">Scheduled · a check needs attention/);
+});
+
+test("the log filter narrows what is on screen and keeps every line in the export", () => {
+  const nodes = {};
+  const row = (textContent) => ({ textContent, hidden: false });
+  const lines = [row("10:00 INFO raft heartbeat"), row("10:01 WARN Raft lag"), row("10:02 INFO membership joined")];
+  nodes.cllogbox = { querySelectorAll: () => lines };
+  nodes.cllogfilter = { value: " RAFT " };
+  nodes.cllogfoot = { textContent: "" };
+  const page = new Function("document", "esc", "fmtTs",
+    `${shippedSource("clusterLogLines")}\n${shippedSource("filterClusterLog")}\nreturn {filterClusterLog,clusterLogLines};`)(
+    { getElementById: (id) => nodes[id] || null }, (value) => String(value).replaceAll("<", "&lt;"), (value) => `t${value}`);
+  page.filterClusterLog();
+  assert.deepEqual(lines.map((line) => line.hidden), [false, false, true]);
+  assert.match(nodes.cllogfoot.textContent, /2 of 3 lines match$/);
+  nodes.cllogfilter.value = "";
+  page.filterClusterLog();
+  assert.ok(lines.every((line) => !line.hidden));
+  assert.match(nodes.cllogfoot.textContent, /3 lines$/);
+  // The roster snapshot exports the box's text, so fields and lines stay apart.
+  const html = page.clusterLogLines([{ ts_ms: 1, level: "INFO", target: "raft", message: "<b>" }, { ts_ms: 2, level: "WARN", target: "x", message: "y" }]);
+  assert.equal(html.replace(/<[^>]+>/g, ""), "t1 INFO raft &lt;b>\nt2 WARN x y");
+});
+
+test("the full-window log closes on Escape from anywhere and keeps following the tail", () => {
+  const listeners = new Set();
+  const classes = new Set();
+  const box = { scrollTop: 740, scrollHeight: 1000, style: {}, get clientHeight() { return classes.has("full") ? 900 : 260; } };
+  const button = { textContent: "", setAttribute() {}, focus() {} };
+  const card = { dataset: {}, classList: { contains: (name) => classes.has(name),
+    toggle: (name, on) => { if (on) classes.add(name); else classes.delete(name); } } };
+  const nodes = { "cluster-log": card, cllogbox: box, cllogfull: button };
+  const document = { activeElement: null, getElementById: (id) => nodes[id] || null,
+    addEventListener: (type, listener) => listeners.add(listener), removeEventListener: (type, listener) => listeners.delete(listener) };
+  const page = new Function("document", `${["clusterLogResize", "toggleClusterLogFull", "clusterLogKeys", "clusterLogKey"].map(shippedSource).join("\n")}
+    return {toggleClusterLogFull};`)(document);
+  page.toggleClusterLogFull();
+  assert.ok(classes.has("full"));
+  box.scrollTop = 100; // the browser's clamp in the taller box: still the tail
+  let stopped = 0;
+  const escape = { key: "Escape", preventDefault() {}, stopImmediatePropagation() { stopped += 1; } };
+  for (const listener of [...listeners]) listener(escape);
+  assert.equal(classes.has("full"), false);
+  assert.equal(stopped, 1, "the page behind it does not also act on the key");
+  assert.equal(box.scrollTop, box.scrollHeight, "the reader is still at the newest line");
+  assert.equal(listeners.size, 0);
+  // Leaving the page while it is full: the next key retires the listener.
+  page.toggleClusterLogFull();
+  delete nodes["cluster-log"];
+  for (const listener of [...listeners]) listener(escape);
+  assert.deepEqual([listeners.size, stopped], [0, 1]);
 });
 
 // ---- review fixes: what the page does, pinned where it is painted ----------

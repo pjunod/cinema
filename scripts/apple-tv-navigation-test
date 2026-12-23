@@ -45,6 +45,7 @@ REQUIRED = [
     "TVPlaybackNavigationTests/testLocalMovieHiddenRevealReportAndBackRetainPlayback",
     "TVPlaybackNavigationTests/testLocalMovieTimelineSelectCommitsForwardAndBackwardPreview",
     "TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease",
+    "TVPlaybackNavigationTests/testPlaybackInfoTopicsPagingAndBackKeepNativeFocus",
     "TVLiveNavigationTests/testGuide77ChannelsKeepsNativeFocusVisibleAndResponsive",
     "TVLiveNavigationTests/testGuideToolsAndTimeReturnKeepNativeFocus",
     "TVLiveNavigationTests/testLiveFullscreenRevealMoreReportAndBackRetainSession",

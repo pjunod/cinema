@@ -1,5 +1,6 @@
 package tv.plurx.app
 
+import tv.plurx.app.ui.navigatePrimary
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.ui.unit.dp
@@ -115,9 +116,12 @@ class MainActivity : ComponentActivity() {
         setContent {
             val vm: AppViewModel = viewModel()
             val preferences by vm.preferences.collectAsStateWithLifecycle()
-            PlurxTheme(preferences.theme, preferences.appearance) {
-                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    AppRoot(vm, reminderChannel, { reminderChannel.value = null }, invitationId, { invitationId.value = null })
+            // The one reader of the fold; screens read LocalWindowFold.
+            ProvideWindowFold(this) {
+                PlurxTheme(preferences.theme, preferences.appearance) {
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        AppRoot(vm, reminderChannel, { reminderChannel.value = null }, invitationId, { invitationId.value = null })
+                    }
                 }
             }
         }
@@ -214,16 +218,21 @@ internal fun MainNav(
     val features by vm.features.collectAsStateWithLifecycle()
     val formFactor = currentFormFactor()
     val meridian = preferences.layout == tv.plurx.app.data.ViewerLayout.Meridian
+    val marquee = preferences.layout == tv.plurx.app.data.ViewerLayout.Marquee
+    // Both alternative layouts own primary destinations through selectPrimary;
+    // Standard keeps its original Home navigation.
+    val primaryShell = meridian || marquee
+    // A screen showing full-bleed video claims this; the chrome below hides
+    // while it is held (see ImmersiveChrome).
+    val immersive = remember { tv.plurx.app.ui.ImmersiveChrome() }
     var selectedPrimary by rememberSaveable { mutableStateOf("home") }
     var selectedSource by rememberSaveable { mutableStateOf<String?>(null) }
     var sourceNotice by rememberSaveable { mutableStateOf<String?>(null) }
+    val destinations = meridianDestinations(features, formFactor == FormFactor.Television)
+    // The back stack decides what a tab press does; selectedPrimary only
+    // mirrors it for the tab bar's highlight.
     fun selectPrimary(destination: MeridianDestination) {
-        if (selectedPrimary == destination.id) return
-        nav.navigate(destination.route) {
-            popUpTo(nav.graph.startDestinationId) { saveState = true }
-            launchSingleTop = true
-            restoreState = true
-        }
+        nav.navigatePrimary(destination.route, destinations.map { it.route })
         selectedPrimary = destination.id
     }
     fun selectSource(ids: String, name: String) {
@@ -240,7 +249,6 @@ internal fun MainNav(
         selectedSource = ids
         sourceNotice = null
     }
-    val destinations = meridianDestinations(features, formFactor == FormFactor.Television)
     LaunchedEffect(home.libraries, home.loading, selectedSource) {
         val source = selectedSource ?: return@LaunchedEffect
         if (!home.loading && source.split(',').any { id -> home.libraries.none { it.id.toString() == id } }) {
@@ -264,7 +272,7 @@ internal fun MainNav(
     val route = currentEntry?.destination?.route.orEmpty()
     val category = tv.plurx.app.remote.RemoteRoutes.category(route)
     val selectHome by androidx.compose.runtime.rememberUpdatedState({
-        if (meridian) selectPrimary(MeridianDestination("home", "Home", "home"))
+        if (primaryShell) selectPrimary(MeridianDestination("home", "Home", "home"))
         else nav.navigate("home") { popUpTo("home") { inclusive = true }; launchSingleTop = true }
     })
     val profileIdentity = Triple(vm.origin, vm.currentUserId, vm.serverInstanceId)
@@ -281,7 +289,8 @@ internal fun MainNav(
         }
     }
     LaunchedEffect(route) {
-        destinations.firstOrNull { it.route == route || (it.id == "live-tv" && route.startsWith("live-tv?")) || (it.id == "library-channels" && route.startsWith("library-channels?")) }?.let { selectedPrimary = it.id }
+        val primary = tv.plurx.app.ui.primaryOf(route, destinations.map { it.route })
+        destinations.firstOrNull { it.route == primary }?.let { selectedPrimary = it.id }
     }
     DisposableEffect(entryScope, category) {
         val entry = currentEntry
@@ -321,10 +330,18 @@ internal fun MainNav(
         onReminderChannelUsed()
     }
     Box(Modifier.fillMaxSize().onGloballyPositioned { remoteNavigation.viewport = it.boundsInWindow() }) {
-    CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope) {
-    val chromeVisible = meridian && !(route == "shared-libraries" && remoteNavigation.route in setOf("playback", "tracks")) && !route.startsWith("player/") && !route.startsWith("offline/") && !route.startsWith("reader/") && !route.startsWith("pdf-reader/") && !route.startsWith("offline-book/") && !route.startsWith("photo/")
-    NavHost(navController = nav, startDestination = "viewer", modifier = Modifier.padding(
-        start = if (chromeVisible && formFactor != FormFactor.Compact) (if (formFactor == FormFactor.Television) 88.dp else 208.dp) else 0.dp,
+    CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope, tv.plurx.app.ui.LocalImmersiveChrome provides immersive) {
+    val chromeVisible = tv.plurx.app.ui.shellChromeVisible(primaryShell, immersive.active, route, remoteNavigation.route)
+    val marqueeInsets = if (marquee && chromeVisible) marqueeContentInsets(formFactor) else MarqueeInsets()
+    val shellStart = if (marquee) marqueeInsets.start else if (chromeVisible && formFactor != FormFactor.Compact) (if (formFactor == FormFactor.Television) 88.dp else 208.dp) else 0.dp
+    CompositionLocalProvider(
+        tv.plurx.app.ui.components.LocalTvFocusStyle provides if (marquee) tv.plurx.app.ui.components.TvFocusStyle.Marquee else tv.plurx.app.ui.components.TvFocusStyle.Standard,
+        tv.plurx.app.ui.LocalShellStartInset provides shellStart,
+    ) {
+    NavHost(navController = nav, startDestination = "viewer", modifier = if (marquee) Modifier.padding(
+        start = shellStart, top = marqueeInsets.top, bottom = marqueeInsets.bottom,
+    ).then(if (chromeVisible && formFactor == FormFactor.Compact) Modifier.navigationBarsPadding() else Modifier) else Modifier.padding(
+        start = shellStart,
         top = if (chromeVisible) 88.dp else 0.dp,
         bottom = if (chromeVisible && formFactor == FormFactor.Compact) 88.dp else 0.dp,
     )) {
@@ -338,7 +355,7 @@ internal fun MainNav(
                 vm = vm,
                 onOpenItem = { id -> nav.navigate("detail/$id") },
                 onOpenCollection = { title, libraries ->
-                    if (meridian) selectSource(libraries.joinToString(",") { it.id.toString() }, title) else nav.navigate("library/${libraries.joinToString(",") { it.id.toString() }}/${Uri.encode(title)}")
+                    if (primaryShell) selectSource(libraries.joinToString(",") { it.id.toString() }, title) else nav.navigate("library/${libraries.joinToString(",") { it.id.toString() }}/${Uri.encode(title)}")
                 },
                 onOpenRow = { id, title -> nav.navigate("row/$id/${Uri.encode(title)}") },
                 onSearch = { nav.navigate("search") },
@@ -601,6 +618,7 @@ internal fun MainNav(
             OfflinePlayerScreen(
                 downloadId = entry.arguments!!.getString("id").orEmpty(),
                 onExit = { nav.popBackStackFrom(entry) },
+                vm = vm,
             )
             }
         }
@@ -665,8 +683,10 @@ internal fun MainNav(
         }
     }
     }
-    MeridianChrome(chromeVisible, formFactor, selectedPrimary, destinations, home.libraries,
+    MeridianChrome(chromeVisible && meridian, formFactor, selectedPrimary, destinations, home.libraries,
         onSelect = ::selectPrimary, onLibrary = { selectSource(it.id.toString(), it.name) })
+    MarqueeChrome(chromeVisible && marquee, formFactor, selectedPrimary, destinations, onSelect = ::selectPrimary)
+    }
     val requestedInvitation by invitationId.collectAsStateWithLifecycle()
     requestedInvitation?.let { invitation ->
         AlertDialog(onDismissRequest = onInvitationUsed, title = { Text("Open invited screen?") },

@@ -31,6 +31,7 @@ pub(crate) use fileless_prunable_leaf;
 /// `$2` is a JSON array of item ids: the ones an offload keeps, restricted to
 /// those now holding no file. Used inside the reconcile transaction, between
 /// the file delete and the leaf prune.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MARK_KEPT_PREDICATE: &str = "kind IN ('movie','episode') \
      AND id IN (SELECT value FROM json_each($2)) \
      AND id NOT IN (SELECT item_id FROM files)";
@@ -60,8 +61,10 @@ pub(crate) fn mark_kept_fileless(
 
 /// The SQLite migration introducing the column and the attach triggers.
 pub(crate) const SQLITE_INTRODUCED_SCHEMA: i64 = 130;
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const COLUMN_SQL: &str = "ALTER TABLE items ADD COLUMN offloaded_at INTEGER";
 /// A file attaching (insert, or moving to another item) ends the offload.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const TRIGGER_SQL: [&str; 2] = [
     "CREATE TRIGGER IF NOT EXISTS items_offloaded_clear_on_file_insert \
      AFTER INSERT ON files BEGIN \
@@ -75,6 +78,7 @@ pub(crate) const TRIGGER_SQL: [&str; 2] = [
      END",
 ];
 /// Whether the column exists (replicated install is idempotent).
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const COLUMN_PRESENT_SQL: &str =
     "SELECT COUNT(*) AS count FROM pragma_table_info('items') WHERE name = 'offloaded_at'";
 

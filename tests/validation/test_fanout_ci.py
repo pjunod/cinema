@@ -3,8 +3,11 @@
 import json
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -70,21 +73,38 @@ class EvidenceTest(unittest.TestCase):
 class ReceiptTest(unittest.TestCase):
     def plan(self):
         return {"schema": ru.SCHEMA, "run": 7, "head": "h" * 40, "base": "b" * 40, "shards": 1,
-                "executor": "fanout",
+                "executor": "fanout", "archive": {"bytes": 5, "sha256": "d" * 64},
                 "crates": {"app": {"remaining": [A, B], "serial": [], "adopted": []},
                            "core": {"remaining": [C], "serial": [], "adopted": []}}}
 
     def test_the_receipt_is_the_one_the_verdict_collects(self):
         plan = self.plan()
-        outcome, problems = ru.collect(plan, [ci.receipt(plan, {A: "PASS", B: "FAIL", C: "PASS"})])
+        made = ci.receipt(plan, {A: "PASS", B: "FAIL", C: "PASS"}, "d" * 64)
+        self.assertEqual(made["archive"], "d" * 64)
+        outcome, problems = ru.collect(plan, [made])
         self.assertEqual(problems, [])
         self.assertEqual(outcome, {A: "passed", B: "failed", C: "passed"})
 
     def test_a_test_without_an_outcome_keeps_the_run_incomplete(self):
         plan = self.plan()
-        _, problems = ru.collect(plan, [ci.receipt(plan, {A: "PASS", B: "PASS"})])
+        _, problems = ru.collect(plan, [ci.receipt(plan, {A: "PASS", B: "PASS"}, "d" * 64)])
         self.assertEqual(len(problems), 1)
         self.assertIn("did not run", problems[0])
+
+    def test_an_archive_the_plan_does_not_state_is_never_uploaded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "archive.tar.zst"
+            archive.write_bytes(b"built")
+            plan = {"run": 7, "archive": ru.archive_identity(archive)}
+            archive.write_bytes(b"other")
+            client = mock.Mock()
+            run = ci.Run(SimpleNamespace(archive=str(archive), listing="unread", results=directory),
+                         fanout=SimpleNamespace(client=client))
+            with self.assertRaisesRegex(ru.UnitsError, "the archive's SHA-256 is"):
+                run.upload(plan)
+            with self.assertRaisesRegex(ru.UnitsError, "does not state its archive"):
+                run.upload({"run": 7})
+            self.assertEqual(client.mock_calls, [])
 
     def test_slots_follow_the_test_count_up_to_the_cap(self):
         self.assertEqual(ci.wanted_slots(100, 8), 1)
@@ -105,6 +125,69 @@ class WorkspaceTest(unittest.TestCase):
                         self.listing()):
             with self.subTest(listing), self.assertRaises(ru.UnitsError):
                 ci.compile_workspace(listing, Path("/workspace/noirr/plurx"))
+
+
+class FillTest(unittest.TestCase):
+    def launcher(self, grants):
+        calls = []
+
+        def launch(market, slots):
+            calls.append((market, slots))
+            granted = min(slots, grants.get(market, 0))
+            return [(f"i-{market}-{n}", 1) for n in range(granted)], [] if granted else [("fleet", "InsufficientInstanceCapacity: refused")]
+        return launch, calls
+
+    def test_last_replacement_slot_limits_both_markets(self):
+        launch, calls = self.launcher({"on-demand": 8})
+        ci.fill(ci.topup_slots(8, 0, 15), 8, launch)
+        self.assertEqual(calls, [("spot", 1), ("on-demand", 1)])
+        self.assertEqual(ci.topup_slots(8, 0, 16), 0)
+        self.assertEqual(ci.topup_slots(8, 7, 8), 1)
+
+    def test_fleet_weights_cannot_round_up_the_last_vm(self):
+        for slots in range(1, 17):
+            types = ci.exact_types(driver.EXEC_TYPES.split(","), slots)
+            weights = {driver.slots_for(t) for t in types}
+            self.assertEqual(len(weights), 1)
+            self.assertEqual(slots % weights.pop(), 0)
+
+    def test_configuration_failure_does_not_buy_on_demand(self):
+        def refused(market, slots):
+            self.assertEqual(market, "spot")
+            return [], [("fleet", "UnauthorizedOperation: denied")]
+        self.assertEqual(len(ci.fill(8, 8, refused)), 1)
+
+    def test_spot_takes_what_its_quota_allows_and_on_demand_the_rest(self):
+        launch, calls = self.launcher({"spot": 8, "on-demand": 8})
+        asked = ci.fill(8, 3, launch)
+        self.assertEqual(calls, [("spot", 3), ("on-demand", 5)])
+        self.assertEqual(sum(len(more) for _, _, more, _ in asked), 8)
+
+    def test_slots_spot_refuses_for_capacity_go_on_demand(self):
+        launch, calls = self.launcher({"spot": 1, "on-demand": 8})
+        ci.fill(6, 6, launch)
+        self.assertEqual(calls, [("spot", 6), ("on-demand", 5)])
+
+    def test_no_on_demand_when_spot_grants_everything(self):
+        launch, calls = self.launcher({"spot": 8})
+        ci.fill(4, 8, launch)
+        self.assertEqual(calls, [("spot", 4)])
+
+    def test_a_full_spot_quota_goes_straight_to_on_demand(self):
+        launch, calls = self.launcher({"on-demand": 2})
+        asked = ci.fill(4, 0, launch)
+        self.assertEqual(calls, [("on-demand", 4)])
+        self.assertEqual(len(asked[0][2]), 2)   # the on-demand quota's room; the run waits for the rest
+
+
+class SpotRoomTest(unittest.TestCase):
+    def test_on_demand_vms_leave_the_spot_quota_alone(self):
+        from types import SimpleNamespace
+        run = ci.Run.__new__(ci.Run)
+        run.args = SimpleNamespace(quota_vcpu=32)
+        run.fanout = SimpleNamespace(instances=lambda filters: [
+            {"type": "m7a.4xlarge", "lifecycle": "spot"}, {"type": "c6a.4xlarge", "lifecycle": "on-demand"}])
+        self.assertEqual(run.free_slots(), 4)   # (32 - 16 spot vCPUs) / 4
 
 
 class HarnessTest(unittest.TestCase):

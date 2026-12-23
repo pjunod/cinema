@@ -23,6 +23,8 @@ from validation.python_unit_receipts import IntegrityError, atomic_json, bounded
 
 WORKFLOW = '.github/workflows/main-fast-lane.yml'
 JOB = 'fast web syntax gate'
+# The origin job's runs_on as Forgejo's jobs API reports it: web_compile runs on the
+# static `general` runners, because its tsc install cannot leave a Firecracker guest.
 RUNS_ON = ['self-hosted', 'Linux', 'X64', 'lab', 'general']
 COMMANDS = {
     'jsconfig-generated': ['node', 'tests/web/jsconfig-generated.test.js'],
@@ -31,9 +33,13 @@ COMMANDS = {
 }
 LEGACY_JOB_SHA256 = '438b7d51e99d364e7f7ba1c2ea287d1872b9f18d2b0732d1e9eba04a7071f793'
 WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa8722194f3'
-# Reviewed Main ff74993e3 requested-lane producer. The full shared-workflow
+# Reviewed Main ff74993e3 requested-lane producer, waiting on the structural
+# gate instead of preflight; its steps are unchanged. The full shared-workflow
 # and original-execution checks still bind receipt reuse.
-CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
+# #2779 moved it to the ci-fleet-plurx-light-v1 class, where it could not install tsc.
+# It is back on `general` with its earlier runs-on and options; the only other
+# difference from 38a5236165d8 is a comment. Steps unchanged.
+CURRENT_JOB_SHA256 = '5ad83d776316d19926dbf833b362e31d2bf733d2100b8bdda408499a47b81875'
 # The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
 # PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
 # PR #2179 changes only the android and android-release recipes.
@@ -41,7 +47,37 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # PR #2203 adds the Activity cluster-path Node test to web-unit-check.
 # PR #2259 adds the Activity controls and Settings Maintenance Node tests to
 # web-unit-check, and the separate activity-browser-check target.
-MAKEFILE_SHA256 = '7de52327306cc2a2e07b569996b39200d6decf02c09cabd4197d57cdbdad255f'
+# The Library channel stage fix adds only the separate
+# library-channel-stage-browser-check target.
+# PR #2318 adds the Marquee registry and contrast Node tests to
+# web-unit-check and the Marquee browser journey to the browser recipe.
+# The standalone storage and Store query changes add Rust checks.
+# The Store query-efficiency change adds only a cluster-wal-check run.
+# plurx#1988 renames the docker-up image helper to scripts/shared-image and
+# rewords its comment; no web command changes.
+# PR #2328 adds the Activity gap-fix Node test to web-unit-check.
+# PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
+# The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
+# library (`-p plurxd --lib` for `-p plurxd --bin plurxd`); no web command changes.
+# The plurxd-cluster crate (split C1) points the serving_fence exact runs of
+# cluster-wal-check at `-p plurxd-cluster --lib`; no web command changes.
+# HTTP extraction changes only the package for 64 cluster-wal-check tests.
+# Only build stamp comments changed in the Makefile.
+# The SQLite promotion adds `--features cluster` to the daemon unit recipes;
+# no web command changes.
+# Playback info adds its page-model Node test to web-unit-check and the
+# separate playback-info-browser-check target, whose fixture lives in a
+# private mktemp directory.
+# Playback info also runs android-test's Kotlin compiler out of process (one
+# GRADLE_OPTS line); no web command changes.
+# The HDR10+ delivered attribute adds tests/web/hdr10plus-delivered.test.js to
+# web-unit-check.
+# The standalone default build chooses the daemon variant in the docker and
+# docker-up recipes; no web command changes.
+# The root layout cleanup moves the isolated Cargo workspaces from spikes/ to
+# tests/workspaces/ (manifest paths and comments only); no web command changes.
+# Season air dates add tests/web/season-air-dates.test.js to web-unit-check.
+MAKEFILE_SHA256 = '3f80dde42d5a38bf1b76baf6d9af0261cdd795337cb9f0cc123bd023e8b56410'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

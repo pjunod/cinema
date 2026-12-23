@@ -86,6 +86,7 @@ fn make_fixture_with_source(
         transfer: transfer.clone(),
         reader_ids: Vec::new(),
         reconciliation: v2::Reconciliation::LiveOwned,
+        indexed_output: None,
     };
     let settlement = v2::Settlement {
         version: 2,

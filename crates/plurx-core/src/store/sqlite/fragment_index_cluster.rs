@@ -3,12 +3,12 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::SqliteStore;
 use crate::error::StoreError;
+use crate::store::fragment_index_cluster::ANALYSIS_CANONICAL_CTE;
 use crate::store::fragment_index_cluster::{
-    analysis_request_id_is_valid, bounded_analysis_backoff_base_secs,
+    analysis_request_id_is_valid, analysis_status_summary_sql, bounded_analysis_backoff_base_secs,
     bounded_analysis_backoff_max_secs, bounded_analysis_max_attempts,
     new_analysis_request_id_is_valid, valid_subtitle_source_publication,
 };
-use crate::store::fragment_index_cluster::{ANALYSIS_CANONICAL_CTE, ANALYSIS_SUMMARY_CTE};
 use crate::store::fragment_index_cluster::{
     SUBTITLE_BACKFILL_CANDIDATES, SUBTITLE_BACKFILL_DIAGNOSTICS,
     SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS, SUBTITLE_SOURCE_READY_UNCOVERED,
@@ -373,6 +373,22 @@ impl ClusterFragmentIndexStore for SqliteStore {
         .await
     }
 
+    async fn subtitle_backfill_queued(
+        &self,
+        live_engines: Option<&super::super::LiveAnalysisEngines>,
+    ) -> Result<i64, StoreError> {
+        let live = super::super::live_engines_param(live_engines);
+        self.with_read(move |conn| {
+            conn.query_row(
+                &super::super::fragment_index_cluster::subtitle_backfill_queued_sql(),
+                params![live],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .await
+    }
+
     async fn subtitle_backfill_candidates(
         &self,
         after_scanned_at: i64,
@@ -594,6 +610,8 @@ impl ClusterFragmentIndexStore for SqliteStore {
         }
         let live = super::super::live_engines_param(live_engines);
         let stranded = super::super::fragment_index_cluster::analysis_request_stranded_sql("?18");
+        let draining =
+            super::super::background_jobs_observation::analysis_lane_draining_sql("?9", "?10");
         let request = request.clone();
         let semantic_fingerprint = crate::segplan::argv_fingerprint(&[
             "timeline-annotations".to_owned(),
@@ -640,6 +658,8 @@ impl ClusterFragmentIndexStore for SqliteStore {
                         NULL, 0, ?15, ?15
                   WHERE EXISTS (SELECT 1 FROM files
                                  WHERE id = ?2 AND size = ?3 AND mtime = ?4)
+                    -- A draining analysis group takes no new request.
+                    AND NOT {draining}
                     AND (?8 NOT LIKE 'predict:%' OR EXISTS (
                     SELECT 1 FROM background_predictions prediction WHERE prediction.request_id = ?1
                       AND prediction.state = 'pending' AND prediction.expires_ms > ?15
@@ -950,7 +970,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
                 transaction.execute(
                     &format!("UPDATE analysis_attempts
                         SET phase = 'failed', phase_updated_at_ms = ?1,
-                            terminal_code = 'attempt_limit'
+                            terminal_code = COALESCE(NULLIF(terminal_code, ''), 'attempt_limit')
                       WHERE (request_id, claim_epoch) IN (
                         SELECT request_id, fence FROM analysis_requests
                          WHERE {component} AND attempts >= ?2 AND state = 'queued' AND not_before_ms <= ?1)"),
@@ -1406,48 +1426,6 @@ impl ClusterFragmentIndexStore for SqliteStore {
         .await
     }
 
-    async fn prune_analysis_requests(
-        &self,
-        older_than_ms: i64,
-        limit: i64,
-    ) -> Result<u64, StoreError> {
-        let limit = limit.clamp(1, MAX_ANALYSIS_REQUESTS);
-        self.with_conn(move |conn| {
-            let changed = conn.execute(
-                "WITH ranked AS (
-                   SELECT request_id, updated_at_ms, file_id, source_size, source_mtime,
-                          force_rebuild,
-                          ROW_NUMBER() OVER (
-                            PARTITION BY file_id, component, target_node_id
-                            ORDER BY updated_at_ms DESC, request_id DESC) AS generation_rank,
-                          ROW_NUMBER() OVER (
-                            PARTITION BY file_id, component, target_node_id, force_rebuild
-                            ORDER BY updated_at_ms DESC, request_id DESC) AS priority_generation_rank,
-                          ROW_NUMBER() OVER (
-                            PARTITION BY file_id, source_size, source_mtime, component,
-                                         pipeline_version, requested_generation,
-                                         target_node_id, force_rebuild
-                            ORDER BY updated_at_ms DESC, request_id DESC) AS identity_rank
-                     FROM analysis_requests
-                    WHERE state IN ('ready', 'failed', 'cancelled')
-                 )
-                 DELETE FROM analysis_requests WHERE request_id IN (
-                   SELECT request_id FROM ranked
-                    WHERE (updated_at_ms < ?1 OR generation_rank > 20)
-                      AND (force_rebuild = 1 OR identity_rank > 1
-                        OR priority_generation_rank > 1
-                        OR NOT EXISTS (SELECT 1 FROM files
-                             WHERE files.id = ranked.file_id
-                               AND files.size = ranked.source_size
-                               AND files.mtime = ranked.source_mtime))
-                    ORDER BY updated_at_ms, request_id LIMIT ?2)",
-                params![older_than_ms, limit],
-            )?;
-            Ok(changed as u64)
-        })
-        .await
-    }
-
     async fn analysis_requests(&self, limit: i64) -> Result<Vec<AnalysisRequest>, StoreError> {
         let limit = limit.clamp(1, MAX_LIST_ROWS);
         self.with_read(move |conn| {
@@ -1539,6 +1517,29 @@ impl ClusterFragmentIndexStore for SqliteStore {
             }
             transaction.commit()?;
             Ok(changed == 1)
+        })
+        .await
+    }
+
+    async fn retire_stranded_subtitle_requests(
+        &self,
+        request_ids: &[String],
+        live: &super::super::LiveAnalysisEngines,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let Some((ids, live)) =
+            super::super::fragment_index_cluster::stranded_subtitle_parameters(request_ids, live)?
+        else {
+            return Ok(0);
+        };
+        self.with_conn(move |conn| {
+            let transaction = conn.unchecked_transaction()?;
+            let mut retired = 0;
+            for sql in super::super::fragment_index_cluster::retire_stranded_subtitle_sql() {
+                retired = transaction.execute(&sql, params![now_ms, ids, live])?;
+            }
+            transaction.commit()?;
+            Ok(retired as u64)
         })
         .await
     }
@@ -2246,25 +2247,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
 
     async fn analysis_status_summary(&self) -> Result<AnalysisStatusSummary, StoreError> {
         self.with_read(|conn| {
-            let sql = format!(
-                "{ANALYSIS_SUMMARY_CTE}
-                 SELECT COUNT(*) AS total,
-                        COALESCE(SUM(CASE WHEN disposition IN ('working', 'automatic') THEN 1 ELSE 0 END), 0) AS working,
-                        COALESCE(SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
-                        COALESCE(SUM(CASE WHEN state = 'running' THEN 1 ELSE 0 END), 0) AS running,
-                        COALESCE(SUM(CASE WHEN state = 'submitted' THEN 1 ELSE 0 END), 0) AS submitted,
-                        COALESCE(SUM(CASE WHEN disposition = 'attention' THEN 1 ELSE 0 END), 0) AS attention,
-                        COALESCE(SUM(CASE WHEN disposition IN ('expected', 'unsupported') THEN 1 ELSE 0 END), 0) AS expected,
-                        COALESCE(SUM(CASE WHEN disposition = 'ready' THEN 1 ELSE 0 END), 0) AS ready,
-                        COALESCE((SELECT COALESCE(NULLIF(job_error_code, ''), request_error_code)
-                          FROM summary_classified WHERE disposition = 'attention'
-                          ORDER BY updated_at_ms DESC, row_key LIMIT 1), '') AS latest_error_code,
-                        COALESCE((SELECT file_id FROM summary_classified WHERE disposition = 'attention'
-                          ORDER BY updated_at_ms DESC, row_key LIMIT 1), 0) AS latest_error_file_id,
-                        COALESCE((SELECT updated_at_ms FROM summary_classified WHERE disposition = 'attention'
-                          ORDER BY updated_at_ms DESC, row_key LIMIT 1), 0) AS latest_error_updated_at_ms
-                   FROM summary_classified"
-            );
+            let sql = analysis_status_summary_sql();
             conn.query_row(&sql, [], |row| {
                 Ok(AnalysisStatusSummary {
                     total: row.get(0)?,

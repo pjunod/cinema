@@ -3,7 +3,10 @@
 use super::*;
 use crate::resource_custody::codec_v2 as v2;
 
-fn owner_for_audit(connection: &Connection, id: Uuid) -> Result<OwnerIdentity, CustodyError> {
+pub(super) fn owner_for_audit(
+    connection: &Connection,
+    id: Uuid,
+) -> Result<OwnerIdentity, CustodyError> {
     let row: (String, String, String, String, String) = connection.query_row(
         "SELECT node_id,cluster_id,os_boot_json,daemon_process_json,platform_domain_json FROM owners WHERE owner_id=?1",
         [id.as_bytes()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),

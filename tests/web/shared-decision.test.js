@@ -299,22 +299,31 @@ test("HLS HEVC requires selected MSE transport and every claimed profile",async(
  for(const override of [{nativeHls:true},{hlsJsSupported:false},{mediaSource:{isTypeSupported:()=>false}},{mediaCapabilities:{decodingInfo:async()=>({supported:false})}}])
   assert.deepEqual(Array.from(await probe([true,true,false,true,false],null,{...injected,...override})),[]);
 });
-test("qualified macOS Safari claims native HEVC HLS despite a negative standalone hev1 probe",async()=>{
+test("macOS Safari from the qualified 27.2 floor claims native HEVC HLS despite a negative standalone hev1 probe",async()=>{
  const probe=hlsHevcHarness();
  const tiers=[true,true,true,true,true], pq=[false,false,false,true,true];
  const videoElement={canPlayType:type=>type==="application/vnd.apple.mpegurl"?"maybe":""};
- const native={nativeHls:true,userAgent:"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/27.2 Safari/605.1.15",maxTouchPoints:0,videoElement};
+ const mac=v=>`Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${v} Safari/605.1.15`;
+ const native={nativeHls:true,userAgent:mac("27.2"),maxTouchPoints:0,videoElement};
  assert.equal(videoElement.canPlayType('video/mp4; codecs="hev1.2.4.L153.B0"'),"");
- assert.deepEqual(Array.from(await probe(tiers,pq,native)),["hvc1","hev1"]);
+ // A floor, not a pin: a point update must not withdraw the claim (27.3 did).
+ for(const v of ["27.2","27.2.1","27.3","27.10","28","28.0"])
+  assert.deepEqual(Array.from(await probe(tiers,pq,{...native,userAgent:mac(v)})),["hvc1","hev1"],v);
  assert.deepEqual(Array.from(await probe(tiers,null,native)),[]);
  for(const override of [
   {nativeHls:false,hlsJsSupported:false},
   {maxTouchPoints:5},
+  {maxTouchPoints:5,userAgent:mac("27.3")},
   {videoElement:{canPlayType:()=>""}},
-  {userAgent:"Mozilla/5.0 (Macintosh) Version/26.4 Safari/605.1.15"},
-  {userAgent:"Mozilla/5.0 (iPhone) Version/27.2 Safari/605.1.15"},
-  {userAgent:"Mozilla/5.0 (Macintosh) Chrome/147.0.0.0 Safari/537.36"},
- ]) assert.deepEqual(Array.from(await probe(tiers,pq,{...native,...override})),[]);
+  {userAgent:mac("27.1")},
+  {userAgent:mac("27")},
+  {userAgent:mac("26.4")},
+  // The token must be Version/ itself, not the tail of another product token.
+  {userAgent:"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) FooVersion/99.0 Version/26.0 Safari/605.1.15"},
+  {userAgent:"Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X) Version/27.3 Mobile/15E148 Safari/604.1"},
+  {userAgent:"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"},
+  {userAgent:"Mozilla/5.0 (Macintosh; Intel Mac OS X 15.7; rv:147.0) Gecko/20100101 Firefox/147.0"},
+ ]) assert.deepEqual(Array.from(await probe(tiers,pq,{...native,...override})),[],JSON.stringify(override.userAgent||override));
 });
 
 
@@ -440,7 +449,7 @@ test("bounded seek reopens outside advertised coverage and prepared clock keeps 
 
 test("a bounded EVENT ending without title duration never marks the title watched",async()=>{
  const reports=[];let finished=0;
- const player={rangePresentation:true};
+ const player={fileId:7,rangePresentation:true};
  const c=vm.createContext({PLAYER:player,playbackOwnsAttachedMedia:()=>true,
   playbackContinuation:()=>()=>true,pbTotalSec:()=>0,pbPosSec:()=>5400,
   reportProgress:async(id,watched)=>reports.push({id,watched}),finishPlayback:()=>++finished});
@@ -478,6 +487,7 @@ test("every refusal that offers Convert says so, and a refused source declaratio
  assert.ok(line);
  const offered=[...line.matchAll(/error\.code==="([a-z_]+)"/g)].map(m=>m[1]),decision=fs.readFileSync(WEB+"core/shared-decision.js","utf8");
  assert.ok(offered.includes("source_declaration_unsupported"));
+ assert.ok(offered.includes("copy_recipe_disagrees"));
  for(const code of offered){const m=decision.match(new RegExp(code+':"([^"]+)"'));assert.ok(m,code);assert.ok(m[1].endsWith("Convert it to play."),code);}
 });
 // tests/sharing/protocol-cases.json `start_refusals`, the rows Swift and

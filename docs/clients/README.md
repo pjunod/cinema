@@ -10,12 +10,14 @@ player obeys, subtitles and overlays, layouts and themes.
 
 | File | Answers | |
 |---|---|---|
+| [ANDROID-FOLDABLES.md](ANDROID-FOLDABLES.md) | How Cinema for Android uses a foldable's hinge (tabletop player and Live TV, the player's companion panel, the split series page, the two-page PDF reader) and why folding no longer restarts playback; emulator-verified, phone acceptance pending. | built |
 | [Native media-wait retirement](../apple-builds/1378-native-media-wait-retirement.md) | Apple and Android source-table parity for intent settlement and supersession, found during recovery qualification. | built |
 | [Apple TV settings labels](../apple-builds/1130-settings-labels.md) | Persistent setting names beside selected values, one focusable menu row and native Settings regression; physical Apple TV acceptance pending. | built |
 | [LINUX-PLAYER-CINEMA-UI.md](LINUX-PLAYER-CINEMA-UI.md) | Cinema controls and scoped sessions; 0.5.0 frontend package/system-renderer interfaces qualified, coordinated installation and physical acceptance pending; earlier 0.4.0 installation evidence retained. | open |
 | [LINUX-PLAYER-PLAN.md](LINUX-PLAYER-PLAN.md) | How Dolby Vision plays on Linux through plurx: a web handoff to plurx Player (an mpv launcher), the server playback handoff (§3.1), Profile 7 FEL composed in the player (reconstructed Profile 8.1 from the server for clients that cannot compose), the closed-form mapping in a private mpv, packaging, and the milestones with their acceptance. | open |
 | [HDR-DISPLAY-PEAK.md](HDR-DISPLAY-PEAK.md) | Android/TV platform reports, browser peak choices, session boundaries and the synthetic PQ comparison; physical qualification pending. | open |
 | [LINUX-PLAYER-PLAN.md](LINUX-PLAYER-PLAN.md) | How Dolby Vision reaches Linux through plurx: mpv with a launcher, the playback handoff, the caps the player claims, Profile 7 FEL composed in the player, reconstructed P8.1 for other clients (M2), and the milestones. | open |
+| [CINEMA-COMPARISON-LAB.md](CINEMA-COMPARISON-LAB.md) | Same-frame FEL parity, opt-in local export, Playback Info evidence and device results. | open |
 | [FRAME-DROP-RECORDER.md](FRAME-DROP-RECORDER.md) | Automatic web incident capture, bounds, privacy, retrieval and attribution limits; production acceptance pending. | built |
 | [AVATAR-WEB-PLAYBACK-STATUS.md](AVATAR-WEB-PLAYBACK-STATUS.md) | Avatar Safari presentation faults, FEL encoder-selection root cause, physical evidence and review state. | open |
 | [Apple TV library row clipping](../apple-builds/1245-tvos-library-row-clipping.md) | Complete movie/show posters and metadata fit while browsing; the preamble scrolls and compact tools retain Back/Down focus. Physical Apple TV acceptance pending. | built |
@@ -57,6 +59,7 @@ player obeys, subtitles and overlays, layouts and themes.
 | [NATIVE-LIBRARY-PAGING.md](NATIVE-LIBRARY-PAGING.md) | Implementation plan from the 2026-09-20 architecture review: paging large libraries on demand on Apple and Android while preserving merged multi-library order and defined search behaviour for unloaded titles. | open |
 | [ANDROID-DISPLAY-MODE-AND-BUFFER-BUDGET.md](ANDROID-DISPLAY-MODE-AND-BUFFER-BUDGET.md) | Android TV display-mode selection, actual-granted-heap containment for every buffer role, isolated measurement provenance and the still-open three-device allocation/HDMI qualification. | open |
 | [ANDROID-LIFECYCLE-PLAYER-BUILDER-AND-ERROR-CLASSIFICATION.md](ANDROID-LIFECYCLE-PLAYER-BUILDER-AND-ERROR-CLASSIFICATION.md) | Implementation plan from the 2026-09-20 architecture review: background pause and audio foreground service as one contract, one player builder with role overrides, live-window recovery, audio-sink error classification, and status-gated node failover. | open |
+| [ANDROID-TUNNELLED-START-THAT-BREAKS-THE-OUTPUT.md](ANDROID-TUNNELLED-START-THAT-BREAKS-THE-OUTPUT.md) | Why a tunnelled start that hangs the device's audio output is remembered the first time: the compound evidence, what the rule deliberately leaves alone, and its limits. | implemented; not yet run on a device |
 | [ANDROID-CREDENTIAL-EXPOSURE-AND-RELEASE-BUILD.md](ANDROID-CREDENTIAL-EXPOSURE-AND-RELEASE-BUILD.md) | D-03 plan and 2026-09-25 approval ruling: the server grant exists, external book handoff remains open, and the mobile clients use in-app readers; also covers backup exclusions, dispatcher evidence, and signed release deployment. | open |
 | [WATCH-AND-BROWSE-IMPLEMENTATION.md](WATCH-AND-BROWSE-IMPLEMENTATION.md) | Approved movie/episode watch browser, retained web host, task ownership, tests and pending native/real-media gates. | open |
 | [WATCH-VIEW-LAYOUT.md](WATCH-VIEW-LAYOUT.md) | What the web watch view shows beside and below the picture: the collapsible chapter rail with on-request thumbnails, the media ledger whose chips pick tracks, one Close, and the Playback switch behind the thumbnails (Developer until 2026-09-28). | built |
@@ -66,6 +69,9 @@ player obeys, subtitles and overlays, layouts and themes.
 | [ANDROID-DOUBLE-BACK-IMPLEMENTATION-HANDOFF.md](ANDROID-DOUBLE-BACK-IMPLEMENTATION-HANDOFF.md) | Sol's build and delivery contract: recover the rebased candidate, finish the Media3 lint opt-in, preserve six regressions, validate, and prepare review and landing evidence. | open |
 | [ANDROID-DOUBLE-BACK-STATUS.md](ANDROID-DOUBLE-BACK-STATUS.md) | Current branch, milestones, validation, review, PR, and physical acceptance for the Android double-Back fix. | open |
 | [PLAYBACK-INFO-PER-SHOT-L1-DECISION.md](PLAYBACK-INFO-PER-SHOT-L1-DECISION.md) | Whether Playback info should show the current shot's L1 brightness, with the measured per-shot storage and wire cost; decided no. | done |
+| [PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md) | What do the playback info screens hold and how do they look on each of the six surfaces? The design the owner accepted on 2026-12-12, with renderings and the repairs it depends on. | live |
+| [PLAYBACK-INFO-FINDING-AMENDMENT.md](PLAYBACK-INFO-FINDING-AMENDMENT.md) | Should Playback info say in one sentence that frames keep dropping, when, and with what suggestion? An addition to that design, accepted on 2026-12-21 and not built yet. | open |
+| [PLAYBACK-INFO-IMPLEMENTATION.md](PLAYBACK-INFO-IMPLEMENTATION.md) | Which task builds which part of that design, which files each task owns, and the check that closes each milestone. | open |
 | [PLAYBACK-INFO-REDESIGN.md](PLAYBACK-INFO-REDESIGN.md) | Playback info hierarchy, measurement semantics and qualification. | open |
 | [PLAYBACK-INFO-DV-PROVENANCE-PLAN.md](PLAYBACK-INFO-DV-PROVENANCE-PLAN.md) | Playback info rows for Dolby Vision metadata provenance and the display target a stream was mapped for. | open |
 | [PLAYBACK-INFO-DIMENSIONS-STATUS.md](PLAYBACK-INFO-DIMENSIONS-STATUS.md) | Live build ledger for frame, aspect and provenance repairs across web, Apple and Android. | live |
@@ -119,11 +125,15 @@ player obeys, subtitles and overlays, layouts and themes.
 | [PGS-OVERLAY-M0-FEASIBILITY.md](PGS-OVERLAY-M0-FEASIBILITY.md) | The feasibility evidence for M0. | open |
 | [PGS-OVERLAY-REVIEW-ASSESSMENT.md](PGS-OVERLAY-REVIEW-ASSESSMENT.md) | Accepted findings, and the re-review requested. | done |
 | [APPLE-PGS-OVERLAY-ACCEPTANCE.md](APPLE-PGS-OVERLAY-ACCEPTANCE.md) | One iPad Pro run, one decidable acceptance record. | open |
+| [DV-LEVEL5-CAPTION-HINT.md](DV-LEVEL5-CAPTION-HINT.md) | How Apple caption placement can prefer frame-bound Dolby Vision Level 5 active-area offsets, served as a source-timed sidecar, while keeping the luma bar detector as fallback and cross-check. | built |
 | [UI-LAYOUTS-PLAN.md](UI-LAYOUTS-PLAN.md) | Four layouts and five themes, proposed for review. | done |
 | [MERIDIAN-IMPLEMENTATION.md](MERIDIAN-IMPLEMENTATION.md) | Meridian web/Apple/Android layout and theme: visual contract, native navigation ownership, Sol build packets, review and rendered acceptance ledger. | open |
 | [MERIDIAN-M0.md](MERIDIAN-M0.md) | Meridian M0 platform references, route/state-owner map, lifetime adapters, semantic tokens, toolchains and reproducible design gallery. | open |
 | [MERIDIAN-APPLE-STATE.md](MERIDIAN-APPLE-STATE.md) | Every Apple Meridian destination, implicit/bound stack, sheet/player lifetime, retained-host adapter and focused acceptance gap. | open |
 | [MERIDIAN-ANDROID-STATE.md](MERIDIAN-ANDROID-STATE.md) | Every Android Meridian destination, presentation/player lifetime, branch/selection migration and focused acceptance gap. | open |
+| [MARQUEE-IMPLEMENTATION.md](MARQUEE-IMPLEMENTATION.md) | Marquee web/Apple/Android layout and theme: entry points, file ownership per task, acceptance and delivery ledger. | built |
+| [MARQUEE-DESIGN-CONTRACT.md](MARQUEE-DESIGN-CONTRACT.md) | What does Marquee look like? Identifiers, exact colours, navigation containers, components and screens, shared with Curator and Runner. | open |
+| [UI-DESIGN-REFERENCE.md](UI-DESIGN-REFERENCE.md) | What rules is every screen held to? Standing UI principles, platform numbers, anti-patterns and the pre-merge checklist. | live |
 | [UI-LAYOUTS-REVIEW.md](UI-LAYOUTS-REVIEW.md) | Ship a smaller, honest first slice. | done |
 | [UI-LAYOUTS-IMPLEMENTATION.md](UI-LAYOUTS-IMPLEMENTATION.md) | The accepted slice, as built. | built |
 | [UI-LAYOUTS-STATUS.md](UI-LAYOUTS-STATUS.md) | Ground truth for what of that slice is proven. | open |

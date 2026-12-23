@@ -15,6 +15,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -61,7 +62,8 @@ class LibraryRowsNavigationTest {
             compose.onNodeWithContentDescription("View all Z · 21").performClick()
             compose.onNodeWithText("All rows").performClick()
             compose.onNodeWithText("Zulu 401").assertIsDisplayed()
-            compose.onNodeWithText("Rows").performClick()
+            // The View chip sits in the toolbar's sideways-scrolling chip row.
+            compose.onNodeWithText("Rows").performScrollTo().performClick()
             compose.onNodeWithText("Grid").performClick()
             compose.onNodeWithText("Alpha 1").assertIsDisplayed()
         } finally { scope.cancel() }

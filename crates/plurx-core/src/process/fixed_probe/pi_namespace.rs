@@ -126,7 +126,7 @@ pub(super) fn configure(
     };
     let bootstrap = std::fs::File::open(bootstrap_path)
         .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
-    let supervisor = LinuxProbeExecSupervisor::start(mode, deadline)
+    let supervisor = LinuxProbeExecSupervisor::start(mode, deadline, None)
         .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
     let sender = supervisor.child_sender_fd();
     let receiver = supervisor.child_receiver_fd();

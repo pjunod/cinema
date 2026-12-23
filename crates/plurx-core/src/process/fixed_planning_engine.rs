@@ -4,7 +4,7 @@
 //! code. Errors retain the enclosing P obligation as Unknown until recovery.
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,8 +14,12 @@ use tokio::io::AsyncReadExt;
 
 #[cfg(any(test, feature = "fixtures"))]
 pub(crate) mod fixtures;
+pub(crate) mod native;
+pub(crate) mod package;
 use uuid::Uuid;
 
+use crate::adaptive_resources::runtime::finite_native::NativeFactoryRef;
+use crate::process::contained_launch::FixedEngineCommand;
 use crate::process::observation::{Metric, ProcessIdentity, ProcessObserver};
 use crate::process::{spawn_job_custodied, ChildJob, ChildWork};
 use crate::resource_custody::codec_v2::{
@@ -46,6 +50,7 @@ pub(crate) fn fixed_engine_native_profile() -> FixedEngineNativeProfile {
     let object_version_bytes = 7 * 20 + 6;
     let file_inventory_bytes = FIXED_PLANNING_ENGINE_MAX_OBJECTS as u64
         * (size_of::<FixedEngineFileClosed>() as u64
+            + size_of::<HeldPackageFile>() as u64
             + libc::PATH_MAX as u64
             + object_version_bytes
             + size_of::<(PathBuf, String)>() as u64
@@ -60,6 +65,7 @@ pub(crate) fn fixed_engine_native_profile() -> FixedEngineNativeProfile {
         + size_of::<FixedEngineNativeCompletion>() as u64
         + size_of::<FixedEngineNativeFailure>() as u64
         + size_of::<EngineCommandCustody>() as u64
+        + size_of::<PreparedEnginePackage>() as u64
         + 2 * arc_fd_bytes
         + 2 * libc::PATH_MAX as u64
         + 2 * size_of::<Vec<u8>>() as u64;
@@ -89,6 +95,7 @@ pub(crate) struct FixedEngineRootClosed {
 enum SessionClosed {
     KilledOriginalGroupAndObservedAbsent,
     OriginalGroupAlreadyAbsent,
+    OriginalSealedDomain(crate::process::containment::NativeDomainIdentity),
 }
 struct PidfdClosed;
 pub(crate) struct FixedEnginePipeClosed {
@@ -139,11 +146,11 @@ impl FixedEngineRootClosed {
             && self.identity.start_marker != 0
             && self.stdout.verified()
             && self.stderr.verified()
-            && matches!(
-                self.session_closed,
+            && match self.session_closed {
                 SessionClosed::KilledOriginalGroupAndObservedAbsent
-                    | SessionClosed::OriginalGroupAlreadyAbsent
-            )
+                | SessionClosed::OriginalGroupAlreadyAbsent => true,
+                SessionClosed::OriginalSealedDomain(identity) => identity.inode != 0,
+            }
             && matches!(self.pidfd_closed, PidfdClosed)
     }
     pub(crate) fn pipe_closures(&self) -> (&FixedEnginePipeClosed, &FixedEnginePipeClosed) {
@@ -204,6 +211,18 @@ pub(crate) struct FixedEngineNativeCompletion {
     pub(crate) hash_buffer: FixedEngineHashBufferClosed,
 }
 
+/// Both version and dependency roots stayed unentered. The engine collector
+/// matched and positively closed every File it opened, in the original plan's
+/// contiguous file-slot prefix, and released its charged hash buffer.
+pub(crate) struct FixedEnginePrelaunchClose {
+    closed_file_prefix: u16,
+}
+impl FixedEnginePrelaunchClose {
+    pub(crate) fn closed_file_prefix(&self) -> u16 {
+        self.closed_file_prefix
+    }
+}
+
 /// An error is kept in the original P task book. This type intentionally has
 /// no clone or positive-close conversion: a partially entered native command
 /// must remain charged until its original handles are resolved.
@@ -217,6 +236,9 @@ pub(crate) struct FixedEngineNativeFailure {
     closed_files: Vec<FixedEngineFileClosed>,
     hash_buffer: Option<FixedEngineHashBufferClosed>,
     live_file: Option<BoundEngineFile>,
+    held_package: Option<PreparedEnginePackage>,
+    prelaunch_close: Option<FixedEnginePrelaunchClose>,
+    sealed_command: Option<Box<native::SealedEngineCustody>>,
     live_hash_buffer: Option<BoundHashBuffer>,
     cleanup_closed_file: Option<(Uuid, Uuid, PathBuf)>,
     uncertain_native_fds: Vec<i32>,
@@ -381,6 +403,9 @@ impl FixedEngineNativeFailure {
             closed_files: Vec::new(),
             hash_buffer: None,
             live_file: None,
+            held_package: None,
+            prelaunch_close: None,
+            sealed_command: None,
             live_hash_buffer: None,
             cleanup_closed_file: None,
             uncertain_native_fds: Vec::new(),
@@ -399,6 +424,11 @@ impl FixedEngineNativeFailure {
 
     fn with_live_file(mut self, owner: BoundEngineFile) -> Self {
         self.live_file = Some(owner);
+        self
+    }
+
+    fn with_held_package(mut self, package: Option<PreparedEnginePackage>) -> Self {
+        self.held_package = package;
         self
     }
 
@@ -428,10 +458,77 @@ impl FixedEngineNativeFailure {
         self
     }
 
+    pub(crate) fn take_prelaunch_close(&mut self) -> Option<FixedEnginePrelaunchClose> {
+        self.prelaunch_close.take()
+    }
+
+    /// Called only when the admitted package's preflight refused, before
+    /// either engine root or any of its pipes could have entered.
+    fn close_refused_package(&mut self, task: &FixedPlanningEngineTaskV1) -> io::Result<()> {
+        let package = self
+            .held_package
+            .as_mut()
+            .ok_or_else(|| io::Error::other("original engine package custody is missing"))?;
+        let producer = self
+            .live_file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("original engine producer custody is missing"))?;
+        let buffer = package
+            .buffer
+            .as_ref()
+            .ok_or_else(|| io::Error::other("original engine hash buffer custody is missing"))?;
+        let original_files =
+            std::iter::once(producer).chain(package.files.iter().map(|file| &file.owner));
+        let used = package.files.len() + 1;
+        if used > task.file_slots.len()
+            || used > FIXED_PLANNING_ENGINE_MAX_OBJECTS
+            || original_files.zip(&task.file_slots).any(|(file, slot)| {
+                file.owner_id != slot.owner_id.uuid()
+                    || file.close_operation_id != slot.close_operation_id.uuid()
+            })
+            || buffer.owner_id != task.hash_buffer_owner_id.uuid()
+            || buffer.close_operation_id != task.hash_buffer_close_operation_id.uuid()
+        {
+            return Err(io::Error::other(
+                "preflight file custody differs from its original plan",
+            ));
+        }
+        let closed_file_prefix = u16::try_from(used).map_err(io::Error::other)?;
+        let producer = self
+            .live_file
+            .take()
+            .expect("original producer verified above");
+        for file in std::iter::once(producer).chain(package.files.drain(..).map(|file| file.owner))
+        {
+            if let Err((error, raw)) = checked_close_owned_fd(file.file.into()) {
+                self.uncertain_native_fds.push(raw);
+                // Continue closing the other original handles, but withhold
+                // the proof if any checked close was indeterminate.
+                self.error = error;
+            }
+        }
+        let package = self
+            .held_package
+            .take()
+            .expect("original package verified above");
+        self.hash_buffer = package.buffer.map(BoundHashBuffer::checked_close);
+        if !self.uncertain_native_fds.is_empty() {
+            return Err(io::Error::other(
+                "an original preflight descriptor close was uncertain",
+            ));
+        }
+        self.prelaunch_close = Some(FixedEnginePrelaunchClose { closed_file_prefix });
+        Ok(())
+    }
+
     /// Maintenance may retry this on the already-entered original P owner.
     /// An unsuccessful close keeps the owner here; raw descriptor tombstones
     /// are diagnostic only and are never passed to `close` on a later retry.
     pub(crate) async fn retry_cleanup(&mut self, deadline: Instant) -> io::Result<()> {
+        if let Some(original) = self.sealed_command.as_mut() {
+            original.retry_cleanup(deadline).await?;
+            self.sealed_command = None;
+        }
         if let Some(command) = self.command.as_mut() {
             command.retry_cleanup(deadline).await?;
         }
@@ -442,6 +539,17 @@ impl FixedEngineNativeFailure {
                 return Err(error);
             }
             self.cleanup_closed_file = Some(bound);
+        }
+        if let Some(package) = self.held_package.as_mut() {
+            while let Some(original) = package.files.pop() {
+                if let Err((error, raw)) = checked_close_owned_fd(original.owner.file.into()) {
+                    self.uncertain_native_fds.push(raw);
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(package) = self.held_package.take() {
+            self.hash_buffer = package.buffer.map(BoundHashBuffer::checked_close);
         }
         if let Some(buffer) = self.live_hash_buffer.take() {
             self.hash_buffer = Some(buffer.checked_close());
@@ -549,7 +657,13 @@ impl BoundEngineFile {
         path: PathBuf,
         slot: &crate::resource_custody::codec_v2::FixedPlanningEngineFileSlotV1,
     ) -> io::Result<Self> {
-        let file = std::fs::File::open(&path)?;
+        // The executable locator and dependency report already resolve to
+        // canonical paths. A replacement link or FIFO must not redirect or
+        // stall the original owner's open.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
         Ok(Self {
             file,
             owner_id: slot.owner_id.uuid(),
@@ -622,57 +736,139 @@ fn hash_bound_file(
     buffer: &mut BoundHashBuffer,
     deadline: Instant,
 ) -> Result<FixedEngineFileClosed, EngineFileFailure> {
-    // The exec/ldd child receives a descriptor duplicate of this open file
-    // description. Its offset may have moved before the original root exited.
-    if let Err(error) = owner.file.seek(SeekFrom::Start(0)) {
-        return Err(EngineFileFailure::held(error, owner));
-    }
-    let before = match owner.file.metadata() {
+    let fingerprint = match fingerprint_file(&mut owner.file, buffer, deadline, None) {
         Ok(value) => value,
         Err(error) => return Err(EngineFileFailure::held(error, owner)),
     };
+    owner.checked_close(fingerprint.version, fingerprint.sha256)
+}
+
+struct EngineFingerprint {
+    version: String,
+    sha256: [u8; 32],
+}
+
+fn fingerprint_file(
+    file: &mut std::fs::File,
+    buffer: &mut BoundHashBuffer,
+    deadline: Instant,
+    continuous: Option<&crate::cluster::clock::ContinuousDeadline>,
+) -> io::Result<EngineFingerprint> {
+    // The exec/ldd child receives a descriptor duplicate of this open file
+    // description. Its offset may have moved before the original root exited.
+    check_original_engine_entry(deadline, continuous)?;
+    file.seek(SeekFrom::Start(0))?;
+    let before = file.metadata()?;
     if !before.is_file() || before.len() > MAX_OBJECT_BYTES {
-        return Err(EngineFileFailure::held(
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "engine object exceeds fixed regular-file bound",
-            ),
-            owner,
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "engine object exceeds fixed regular-file bound",
         ));
     }
     let version = engine_object_version(&before);
     let mut digest = Sha256::new();
     loop {
-        if Instant::now() >= deadline {
-            return Err(EngineFileFailure::held(
-                io::Error::new(io::ErrorKind::TimedOut, "engine object hash deadline"),
-                owner,
-            ));
-        }
-        let read = match owner.file.read(&mut buffer.bytes) {
-            Ok(value) => value,
-            Err(error) => return Err(EngineFileFailure::held(error, owner)),
-        };
+        check_original_engine_entry(deadline, continuous)?;
+        let read = file.read(&mut buffer.bytes)?;
         if read == 0 {
             break;
         }
         digest.update(&buffer.bytes[..read]);
     }
-    let after = match owner.file.metadata() {
-        Ok(value) => value,
+    let after = file.metadata()?;
+    if engine_object_version(&after) != version {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "engine object changed while hashing",
+        ));
+    }
+    Ok(EngineFingerprint {
+        version,
+        sha256: digest.finalize().into(),
+    })
+}
+
+struct HeldPackageFile {
+    owner: BoundEngineFile,
+    fingerprint: Option<EngineFingerprint>,
+}
+
+struct PreparedEnginePackage {
+    files: Vec<HeldPackageFile>,
+    producer: Option<EngineFingerprint>,
+    buffer: Option<BoundHashBuffer>,
+}
+
+impl PreparedEnginePackage {
+    fn open_before_entry(
+        &mut self,
+        package: &package::FixedEnginePackage,
+        task: &FixedPlanningEngineTaskV1,
+        producer: &mut BoundEngineFile,
+        deadline: Instant,
+        continuous: Option<&crate::cluster::clock::ContinuousDeadline>,
+    ) -> io::Result<()> {
+        let mut slots = task.file_slots.iter().skip(1);
+        let buffer = self.buffer.as_mut().expect("prearmed package hash buffer");
+        let verified = fingerprint_file(&mut producer.file, buffer, deadline, continuous)?;
+        if package.objects.get(&producer.path) != Some(&verified.sha256) {
+            return Err(io::Error::other(
+                "FFmpeg did not match its audited package image",
+            ));
+        }
+        producer.file.seek(SeekFrom::Start(0))?;
+        self.producer = Some(verified);
+        self.files
+            .try_reserve_exact(package.objects.len() - 1)
+            .map_err(io::Error::other)?;
+        if self.files.capacity() > FIXED_PLANNING_ENGINE_MAX_OBJECTS {
+            return Err(io::Error::other(
+                "FFmpeg package file inventory exceeds its bound",
+            ));
+        }
+        for (path, expected) in &package.objects {
+            if path == &producer.path {
+                continue;
+            }
+            check_original_engine_entry(deadline, continuous)?;
+            let slot = slots
+                .next()
+                .ok_or_else(|| io::Error::other("FFmpeg package has no original file slot"))?;
+            let owner = BoundEngineFile::open(path.clone(), slot)?;
+            self.files.push(HeldPackageFile {
+                owner,
+                fingerprint: None,
+            });
+            let original = self.files.last_mut().expect("original file was retained");
+            let verified =
+                fingerprint_file(&mut original.owner.file, buffer, deadline, continuous)?;
+            if &verified.sha256 != expected {
+                return Err(io::Error::other(
+                    "FFmpeg package object differed before entry",
+                ));
+            }
+            original.fingerprint = Some(verified);
+        }
+        self.files.reverse();
+        Ok(())
+    }
+}
+
+fn close_preverified_file(
+    owner: BoundEngineFile,
+    fingerprint: EngineFingerprint,
+) -> Result<FixedEngineFileClosed, EngineFileFailure> {
+    let metadata = match owner.file.metadata() {
+        Ok(metadata) => metadata,
         Err(error) => return Err(EngineFileFailure::held(error, owner)),
     };
-    if engine_object_version(&after) != version {
+    if engine_object_version(&metadata) != fingerprint.version {
         return Err(EngineFileFailure::held(
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "engine object changed while hashing",
-            ),
+            io::Error::other("verified FFmpeg object changed after original entry"),
             owner,
         ));
     }
-    let sha256: [u8; 32] = digest.finalize().into();
-    owner.checked_close(version, sha256)
+    owner.checked_close(fingerprint.version, fingerprint.sha256)
 }
 
 struct BoundPipeReader<R> {
@@ -805,19 +1001,18 @@ async fn run_original_command(
     deadline: Instant,
     continuous: Option<&crate::cluster::clock::ContinuousDeadline>,
 ) -> Result<ClosedCommand, FixedEngineNativeFailure> {
-    if close_operation_id.is_nil()
-        || Instant::now() >= deadline
-        || continuous.is_some_and(|limit| limit.entry_remaining().is_err())
-    {
+    if close_operation_id.is_nil() {
         return Err(FixedEngineNativeFailure::at(
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "engine root has no prearmed close operation or deadline",
+                "engine root has no prearmed close operation",
             ),
             phase,
             None,
         ));
     }
+    check_original_engine_entry(deadline, continuous)
+        .map_err(|error| FixedEngineNativeFailure::at(error, phase, None))?;
     let held_producer_fd = held_producer.map(|owner| owner.file.as_raw_fd());
     let held_producer_owner_id = held_producer.map(|owner| owner.owner_id);
     let held_path = held_producer_fd.map(|fd| PathBuf::from(format!("/proc/self/fd/{fd}")));
@@ -858,16 +1053,8 @@ async fn run_original_command(
             Ok(())
         });
     }
-    if continuous.is_some_and(|limit| limit.entry_remaining().is_err()) {
-        return Err(FixedEngineNativeFailure::at(
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "original continuous engine root deadline",
-            ),
-            phase,
-            None,
-        ));
-    }
+    check_original_engine_entry(deadline, continuous)
+        .map_err(|error| FixedEngineNativeFailure::at(error, phase, None))?;
     let (child, child_job) = match spawn_job_custodied(&mut command, ENGINE_WORK) {
         Ok(value) => value,
         Err(failure) => {
@@ -1091,6 +1278,93 @@ async fn run_original_command(
     })
 }
 
+fn check_original_engine_entry(
+    deadline: Instant,
+    continuous: Option<&crate::cluster::clock::ContinuousDeadline>,
+) -> io::Result<()> {
+    if Instant::now() >= deadline
+        || continuous.is_some_and(|limit| limit.entry_remaining().is_err())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "original engine entry deadline",
+        ));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Both sealed and legacy routes receive the same original root and pipe owners."
+)]
+async fn run_planning_engine_root(
+    mode: FixedEngineCommand,
+    legacy_executable: Option<&Path>,
+    producer: &BoundEngineFile,
+    sealed: Option<(
+        &NativeFactoryRef,
+        &package::FixedEnginePackage,
+        &PreparedEnginePackage,
+    )>,
+    owners: native::EngineRootOwners,
+    phase: FixedEngineFailurePhase,
+    deadline: Instant,
+    continuous: Option<&crate::cluster::clock::ContinuousDeadline>,
+) -> Result<ClosedCommand, FixedEngineNativeFailure> {
+    if let Some((factory, package, held)) = sealed {
+        let mut interpreter = None;
+        let mut libraries = Vec::with_capacity(held.files.len());
+        for original in &held.files {
+            if original.owner.path == package.interpreter {
+                interpreter = Some(&original.owner.file);
+            } else {
+                libraries.push(&original.owner.file);
+            }
+        }
+        let interpreter = interpreter.ok_or_else(|| {
+            FixedEngineNativeFailure::at(
+                io::Error::other("original audited interpreter was not retained"),
+                phase,
+                None,
+            )
+        })?;
+        return native::run_sealed_engine_command(
+            factory,
+            mode,
+            producer,
+            interpreter,
+            &libraries,
+            owners,
+            deadline,
+            continuous,
+            phase,
+        )
+        .await;
+    }
+    let legacy = legacy_executable.ok_or_else(|| {
+        FixedEngineNativeFailure::at(
+            io::Error::other("original engine command has no selected launch profile"),
+            phase,
+            None,
+        )
+    })?;
+    run_original_command(
+        legacy,
+        &[],
+        matches!(mode, FixedEngineCommand::Version),
+        Some(producer),
+        owners.close,
+        owners.stdout.0,
+        owners.stdout.1,
+        owners.stderr.0,
+        owners.stderr.1,
+        phase,
+        deadline,
+        continuous,
+    )
+    .await
+}
+
 /// Invoke from the original, retained P task only after its durable arm. The
 /// task owns the command roots and the sequential object File loop. A failure
 /// does not produce a close capability; P remains held until explicit recovery.
@@ -1099,17 +1373,10 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
     boot_id: Option<Uuid>,
     deadline: Instant,
     continuous: Option<crate::cluster::clock::ContinuousDeadline>,
+    package: Option<&package::FixedEnginePackage>,
+    native_factory: Option<&NativeFactoryRef>,
 ) -> Result<FixedEngineNativeCompletion, FixedEngineNativeFailure> {
-    if continuous
-        .as_ref()
-        .is_some_and(|limit| limit.entry_remaining().is_err())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "original continuous engine entry deadline",
-        )
-        .into());
-    }
+    check_original_engine_entry(deadline, continuous.as_ref())?;
     if task.file_slots.len() != FIXED_PLANNING_ENGINE_MAX_OBJECTS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1117,9 +1384,47 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
         )
         .into());
     }
+    if native_factory.is_some()
+        != package.is_some_and(|package| {
+            package.interpreter().as_os_str() == task.dependency_tool_locator.as_str()
+        })
+    {
+        return Err(io::Error::other("original engine package and launch selection differ").into());
+    }
     let producer = resolve_executable_path(&task.configured_ffmpeg_locator)?;
-    let dependency_tool = resolve_executable_path(&task.dependency_tool_locator)?;
-    let producer_file = BoundEngineFile::open(producer.clone(), &task.file_slots[0])?;
+    let dependency_tool = if native_factory.is_none() {
+        Some(resolve_executable_path(&task.dependency_tool_locator)?)
+    } else {
+        None
+    };
+    check_original_engine_entry(deadline, continuous.as_ref())?;
+    let mut producer_file = BoundEngineFile::open(producer.clone(), &task.file_slots[0])?;
+    if let Some(package) = package {
+        let verified = (|| {
+            if package.producer != producer {
+                return Err(io::Error::other(
+                    "configured FFmpeg differs from its startup package",
+                ));
+            }
+            let interpreter = super::contained_launch::interpreter_path(&producer_file.file)?
+                .ok_or_else(|| io::Error::other("package FFmpeg has no ELF interpreter"))?
+                .canonicalize()?;
+            if interpreter != package.interpreter {
+                return Err(io::Error::other(
+                    "original FFmpeg has a different package interpreter",
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(error) = verified {
+            return Err(FixedEngineNativeFailure::at(
+                error,
+                FixedEngineFailurePhase::BeforeNativeEntry,
+                None,
+            )
+            .with_live_file(producer_file));
+        }
+    }
     if producer_file.file.as_raw_fd() < 3 {
         return Err(FixedEngineNativeFailure::at(
             io::Error::new(
@@ -1155,16 +1460,52 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
             .with_live_file(producer_file))
         }
     };
-    let version = run_original_command(
-        &producer,
-        &[],
-        true,
-        Some(&producer_file),
-        task.version_close_operation_id.uuid(),
-        task.version_stdout_owner_id.uuid(),
-        task.version_stdout_close_operation_id.uuid(),
-        task.version_diagnostic_owner_id.uuid(),
-        task.version_diagnostic_close_operation_id.uuid(),
+    let mut held_package = package.map(|_| PreparedEnginePackage {
+        files: Vec::new(),
+        producer: None,
+        buffer: Some(BoundHashBuffer::new(&task)),
+    });
+    if let Some((package, held)) = package.zip(held_package.as_mut()) {
+        if let Err(error) = held.open_before_entry(
+            package,
+            &task,
+            &mut producer_file,
+            deadline,
+            continuous.as_ref(),
+        ) {
+            let mut failure = FixedEngineNativeFailure::at(
+                error,
+                FixedEngineFailurePhase::BeforeNativeEntry,
+                None,
+            )
+            .with_live_file(producer_file)
+            .with_held_package(held_package);
+            if let Err(error) = failure.close_refused_package(&task) {
+                tracing::warn!(%error, "original sealed engine preflight cleanup is uncertain");
+            }
+            return Err(failure);
+        }
+    }
+    let sealed = native_factory
+        .zip(package)
+        .zip(held_package.as_ref())
+        .map(|((factory, package), held)| (factory, package, held));
+    let version = run_planning_engine_root(
+        FixedEngineCommand::Version,
+        native_factory.is_none().then_some(&producer),
+        &producer_file,
+        sealed,
+        native::EngineRootOwners {
+            close: task.version_close_operation_id.uuid(),
+            stdout: (
+                task.version_stdout_owner_id.uuid(),
+                task.version_stdout_close_operation_id.uuid(),
+            ),
+            stderr: (
+                task.version_diagnostic_owner_id.uuid(),
+                task.version_diagnostic_close_operation_id.uuid(),
+            ),
+        },
         FixedEngineFailurePhase::VersionEntered,
         deadline,
         continuous.as_ref(),
@@ -1172,7 +1513,11 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
     .await;
     let version = match version {
         Ok(value) => value,
-        Err(failure) => return Err(failure.with_live_file(producer_file)),
+        Err(failure) => {
+            return Err(failure
+                .with_live_file(producer_file)
+                .with_held_package(held_package))
+        }
     };
     let ClosedCommand {
         stdout: version_stdout,
@@ -1194,20 +1539,27 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
                 None,
             )
             .with_version(version_root)
-            .with_live_file(producer_file))
+            .with_live_file(producer_file)
+            .with_held_package(held_package))
         }
     };
     let build_line = format!("{} ({first_line})", task.configured_ffmpeg_locator);
-    let dependency = match run_original_command(
-        &dependency_tool,
-        &[],
-        false,
-        Some(&producer_file),
-        task.dependency_close_operation_id.uuid(),
-        task.dependency_stdout_owner_id.uuid(),
-        task.dependency_stdout_close_operation_id.uuid(),
-        task.dependency_diagnostic_owner_id.uuid(),
-        task.dependency_diagnostic_close_operation_id.uuid(),
+    let dependency = match run_planning_engine_root(
+        FixedEngineCommand::Dependencies,
+        dependency_tool.as_deref(),
+        &producer_file,
+        sealed,
+        native::EngineRootOwners {
+            close: task.dependency_close_operation_id.uuid(),
+            stdout: (
+                task.dependency_stdout_owner_id.uuid(),
+                task.dependency_stdout_close_operation_id.uuid(),
+            ),
+            stderr: (
+                task.dependency_diagnostic_owner_id.uuid(),
+                task.dependency_diagnostic_close_operation_id.uuid(),
+            ),
+        },
         FixedEngineFailurePhase::DependencyEntered,
         deadline,
         continuous.as_ref(),
@@ -1218,7 +1570,8 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
         Err(failure) => {
             return Err(failure
                 .with_version(version_root)
-                .with_live_file(producer_file))
+                .with_live_file(producer_file)
+                .with_held_package(held_package))
         }
     };
     let ClosedCommand {
@@ -1236,9 +1589,13 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
             )
             .with_version(version_root)
             .with_dependency(dependency_root)
-            .with_live_file(producer_file))
+            .with_live_file(producer_file)
+            .with_held_package(held_package))
         }
     };
+    if let Some((_, package, _)) = sealed {
+        paths.push(package.interpreter.clone());
+    }
     paths.push(producer.clone());
     paths.sort();
     paths.dedup();
@@ -1253,7 +1610,19 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
         )
         .with_version(version_root)
         .with_dependency(dependency_root)
-        .with_live_file(producer_file));
+        .with_live_file(producer_file)
+        .with_held_package(held_package));
+    }
+    if package.is_some_and(|package| !paths.iter().eq(package.objects.keys())) {
+        return Err(FixedEngineNativeFailure::at(
+            io::Error::other("original FFmpeg dependency paths differed from its audited package"),
+            FixedEngineFailurePhase::BothRootsClosedFilesPartial,
+            None,
+        )
+        .with_version(version_root)
+        .with_dependency(dependency_root)
+        .with_live_file(producer_file)
+        .with_held_package(held_package));
     }
     let mut digest = Sha256::new();
     digest.update(b"plurx/fragment-index/engine\0");
@@ -1262,12 +1631,22 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
     digest.update((version_stderr.len() as u64).to_be_bytes());
     digest.update(&version_stderr);
     let mut closed_files = Vec::with_capacity(paths.len());
-    let mut hash_buffer = BoundHashBuffer::new(&task);
+    let mut hash_buffer = held_package
+        .as_mut()
+        .and_then(|original| original.buffer.take())
+        .unwrap_or_else(|| BoundHashBuffer::new(&task));
     let mut object_digests = Vec::with_capacity(paths.len());
     let mut producer_object = None;
     // Hash and checked-close the same File that both child commands inherited.
     // The remaining file slots belong only to dependency paths from ldd.
-    let producer_closed = match hash_bound_file(producer_file, &mut hash_buffer, deadline) {
+    let producer_fingerprint = held_package
+        .as_mut()
+        .and_then(|original| original.producer.take());
+    let producer_result = match producer_fingerprint {
+        Some(verified) => close_preverified_file(producer_file, verified),
+        None => hash_bound_file(producer_file, &mut hash_buffer, deadline),
+    };
+    let producer_closed = match producer_result {
         Ok(value) => value,
         Err(file_failure) => {
             return Err(FixedEngineNativeFailure::at(
@@ -1277,7 +1656,8 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
             )
             .with_version(version_root)
             .with_dependency(dependency_root)
-            .with_file_failure(file_failure, closed_files, hash_buffer))
+            .with_file_failure(file_failure, closed_files, hash_buffer)
+            .with_held_package(held_package))
         }
     };
     let mut producer_closed = Some(producer_closed);
@@ -1291,7 +1671,23 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
             let slot = dependency_slots
                 .next()
                 .expect("prearmed dependency file slot");
-            match hash_original_file(path, slot, &mut hash_buffer, deadline) {
+            let result = match held_package.as_mut() {
+                Some(original) => {
+                    let original = original
+                        .files
+                        .pop()
+                        .expect("audited dependency was retained");
+                    debug_assert_eq!(original.owner.path, path);
+                    close_preverified_file(
+                        original.owner,
+                        original
+                            .fingerprint
+                            .expect("audited dependency was verified"),
+                    )
+                }
+                None => hash_original_file(path, slot, &mut hash_buffer, deadline),
+            };
+            match result {
                 Ok(value) => value,
                 Err(file_failure) => {
                     if let Some(producer_closed) = producer_closed.take() {
@@ -1304,7 +1700,8 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
                     )
                     .with_version(version_root)
                     .with_dependency(dependency_root)
-                    .with_file_failure(file_failure, closed_files, hash_buffer));
+                    .with_file_failure(file_failure, closed_files, hash_buffer)
+                    .with_held_package(held_package));
                 }
             }
         };
@@ -1335,6 +1732,20 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
             .with_files(closed_files, Some(hash_buffer.checked_close())))
         }
     };
+    if package.is_some_and(|package| {
+        closed_files
+            .iter()
+            .any(|file| package.objects.get(&file.path) != Some(&file.sha256))
+    }) {
+        return Err(FixedEngineNativeFailure::at(
+            io::Error::other("original FFmpeg object bytes differed from its audited package"),
+            FixedEngineFailurePhase::AllNativeClosedLogicalFailure,
+            None,
+        )
+        .with_version(version_root)
+        .with_dependency(dependency_root)
+        .with_files(closed_files, Some(hash_buffer.checked_close())));
+    }
     object_digests.sort();
     for object_digest in object_digests {
         digest.update((object_digest.len() as u64).to_be_bytes());
@@ -1406,6 +1817,78 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn package_drift_retains_the_original_files_and_refuses_before_entry() {
+        let (_, task) =
+            super::token_tests::synthetic_completion(1, super::token_tests::SyntheticFault::None);
+        let directory = tempfile::tempdir().expect("private package fixture");
+        let producer_path = directory.path().join("ffmpeg");
+        let verified_path = directory.path().join("lib-a");
+        let drifted_path = directory.path().join("lib-b");
+        std::fs::write(&producer_path, b"producer").expect("producer fixture");
+        std::fs::write(&verified_path, b"library").expect("library fixture");
+        std::fs::write(&drifted_path, b"changed").expect("changed library fixture");
+        let package = package::FixedEnginePackage {
+            producer: producer_path.clone(),
+            interpreter: verified_path.clone(),
+            objects: std::collections::BTreeMap::from([
+                (producer_path.clone(), Sha256::digest(b"producer").into()),
+                (verified_path, Sha256::digest(b"library").into()),
+                (drifted_path, Sha256::digest(b"expected").into()),
+            ]),
+        };
+        let mut producer =
+            BoundEngineFile::open(producer_path, &task.file_slots[0]).expect("original producer");
+        let mut held = PreparedEnginePackage {
+            files: Vec::new(),
+            producer: None,
+            buffer: Some(BoundHashBuffer::new(&task)),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let error = held
+            .open_before_entry(&package, &task, &mut producer, deadline, None)
+            .expect_err("changed package must refuse before command entry");
+        assert_eq!(held.files.len(), 2);
+        assert!(held.files[0].fingerprint.is_some());
+        assert!(held.files[1].fingerprint.is_none());
+        let mut failure =
+            FixedEngineNativeFailure::at(error, FixedEngineFailurePhase::BeforeNativeEntry, None)
+                .with_live_file(producer)
+                .with_held_package(Some(held));
+        failure
+            .close_refused_package(&task)
+            .expect("close originals");
+        let proof = failure
+            .take_prelaunch_close()
+            .expect("checked original close");
+        assert_eq!(proof.closed_file_prefix(), 3);
+        assert!(failure.take_prelaunch_close().is_none());
+        assert!(failure.live_file.is_none() && failure.held_package.is_none());
+        assert!(failure.command.is_none() && failure.uncertain_native_fds.is_empty());
+        assert!(failure.hash_buffer.is_some());
+    }
+
+    #[tokio::test]
+    async fn expired_engine_collect_never_resolves_the_producer() {
+        let (_, mut task) =
+            super::token_tests::synthetic_completion(1, super::token_tests::SyntheticFault::None);
+        let directory = tempfile::tempdir().expect("private engine fixture");
+        task.configured_ffmpeg_locator = directory
+            .path()
+            .join("absent-ffmpeg")
+            .to_str()
+            .expect("fixture path")
+            .into();
+        let failure =
+            collect_fixed_engine_with_continuous(task, None, Instant::now(), None, None, None)
+                .await
+                .err()
+                .expect("expired engine entry must refuse before file lookup");
+        assert_eq!(failure.error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(failure.phase, FixedEngineFailurePhase::BeforeNativeEntry);
+        assert!(failure.live_file.is_none() && failure.command.is_none());
+    }
+
+    #[tokio::test]
     async fn original_engine_child_reads_prearmed_file_after_path_replacement() {
         let cat = ["/usr/bin/cat", "/bin/cat"]
             .into_iter()
@@ -1423,7 +1906,13 @@ mod tests {
         };
         let owner = BoundEngineFile::open(path.clone(), &slot).expect("prearmed original File");
         std::fs::rename(&path, directory.path().join("replaced")).expect("replace original path");
-        std::fs::write(&path, b"replacement image").expect("write replacement");
+        let substitute = directory.path().join("substitute");
+        std::fs::write(&substitute, b"replacement image").expect("write replacement");
+        std::os::unix::fs::symlink(substitute, &path).expect("redirect replaced locator");
+        let redirected = BoundEngineFile::open(path, &slot)
+            .err()
+            .expect("opening a redirected canonical path must refuse");
+        assert_eq!(redirected.raw_os_error(), Some(libc::ELOOP));
         let ids = [(); 5].map(|_| Uuid::new_v4());
         let result = run_original_command(
             cat,
@@ -1495,6 +1984,268 @@ mod tests {
         assert!(original.stderr_closed.is_some());
         assert!(original.pidfd_checked_closed);
         assert!(original.uncertain_native_fds.is_empty());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test]
+    #[ignore = "requires a private delegated cgroup, real dynamic FFmpeg and the host ldd script"]
+    async fn native_engine_roots_execute_held_ffmpeg_and_report_its_dynamic_dependencies() {
+        use crate::process::contained_launch::SealedLaunchSpec;
+        use crate::process::containment::NativeDomainRoot;
+        use crate::resource_custody::codec_v2::{FixedPlanningEngineFileSlotV1, Id};
+        use std::ffi::CString;
+        use std::fs::File;
+
+        let fixture_path = |name| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .expect("explicit fixture path")
+                .canonicalize()
+                .expect("resolve the trusted lab object")
+        };
+        let producer = fixture_path("PLURX_TEST_DYNAMIC_FFMPEG");
+        let bash = fixture_path("PLURX_TEST_LDD_SHELL");
+        let ldd = fixture_path("PLURX_TEST_LDD");
+        let parent = fixture_path("PLURX_TEST_CGROUP_ROOT");
+        let files = tempfile::tempdir().expect("private executable fixture");
+        let locator = files.path().join("ffmpeg");
+        std::fs::copy(producer, &locator).expect("copy the original dynamic executable");
+        let producer = BoundEngineFile::open(
+            locator.clone(),
+            &FixedPlanningEngineFileSlotV1 {
+                owner_id: Id::new(Uuid::new_v4()).expect("owner identity"),
+                close_operation_id: Id::new(Uuid::new_v4()).expect("close identity"),
+            },
+        )
+        .expect("hold the original executable");
+        std::fs::rename(&locator, files.path().join("original")).expect("move owned locator");
+        std::fs::write(&locator, b"replacement cannot execute").expect("replace owned locator");
+        let original = engine_object_version(&producer.file.metadata().expect("held metadata"));
+        let root = NativeDomainRoot::open(&parent).expect("open original private cgroup");
+        let empty_input = files.path().join("empty");
+        std::fs::write(&empty_input, []).expect("empty fixture standard input");
+        let arguments = |args: &[&str]| {
+            args.iter()
+                .map(|arg| CString::new(*arg).expect("fixed argument"))
+                .collect()
+        };
+
+        let version = SealedLaunchSpec::test_executable(
+            producer
+                .file
+                .try_clone()
+                .expect("original engine descriptor"),
+            File::open(empty_input).expect("open empty fixture standard input"),
+            arguments(&["ffmpeg", "-version"]),
+            Vec::new(),
+        )
+        .expect("prepare the original version command");
+        let version = run_native_engine_fixture(&root, &parent, version).await;
+        assert!(
+            version.starts_with(b"ffmpeg version "),
+            "the original dynamic FFmpeg produced its build line"
+        );
+
+        // The lab's ldd is a Bash script. Execute its held image with the
+        // same held FFmpeg object as its sole dependency-scan argument.
+        let dependency = SealedLaunchSpec::test_finite_executable(
+            File::open(bash).expect("open the lab interpreter"),
+            vec![
+                File::open(ldd).expect("open the lab dependency tool"),
+                producer
+                    .file
+                    .try_clone()
+                    .expect("original engine descriptor"),
+            ],
+            arguments(&["bash", "/proc/self/fd/3", "/proc/self/fd/4"]),
+            arguments(&["LC_ALL=C", "PATH=/usr/bin:/bin"]),
+        )
+        .expect("prepare the actual dynamic dependency scan");
+        let report = run_native_engine_fixture(&root, &parent, dependency).await;
+        let dependencies =
+            dependency_paths_from_report(&report).expect("original dependency report");
+        assert!(dependencies.len() < FIXED_PLANNING_ENGINE_MAX_OBJECTS);
+        assert!(
+            dependencies.iter().any(|path| path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("libavcodec"))),
+            "a real dynamic dependency is required"
+        );
+        assert_eq!(
+            engine_object_version(&producer.file.metadata().expect("same held metadata")),
+            original
+        );
+        checked_close_owned_fd(producer.file.into()).expect("close the held executable");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test]
+    #[ignore = "requires an isolated cgroup and a real pre-captured glibc FFmpeg closure"]
+    async fn sealed_engine_roots_match_the_pre_captured_loader_closure() {
+        use crate::process::contained_launch::{interpreter_path, SealedLaunchSpec};
+        use crate::process::containment::NativeDomainRoot;
+        use std::ffi::CString;
+        use std::fs::File;
+
+        let fixture = |name| PathBuf::from(std::env::var_os(name).expect("explicit fixture path"));
+        let parent = fixture("PLURX_TEST_CGROUP_ROOT");
+        let producer = File::open(fixture("PLURX_TEST_DYNAMIC_FFMPEG")).expect("held FFmpeg image");
+        let interpreter_path = interpreter_path(&producer)
+            .expect("read original ELF interpreter")
+            .expect("FFmpeg must be dynamic")
+            .canonicalize()
+            .expect("canonicalize original interpreter");
+        let interpreter = File::open(&interpreter_path).expect("hold original ELF interpreter");
+        let report = std::fs::read(fixture("PLURX_TEST_ENGINE_DEPENDENCY_REPORT"))
+            .expect("load the independently captured dependency fixture");
+        assert!(report.len() <= MAX_COMMAND_OUTPUT_BYTES);
+        let mut expected =
+            dependency_paths_from_report(&report).expect("parse pre-captured dependencies");
+        expected.sort();
+        expected.dedup();
+        assert!(expected.binary_search(&interpreter_path).is_ok());
+        assert!(expected.len() > 1 && expected.len() < FIXED_PLANNING_ENGINE_MAX_OBJECTS);
+        let libraries: Vec<_> = expected
+            .iter()
+            .filter(|path| *path != &interpreter_path)
+            .map(|path| File::open(path).expect("hold an exact pre-captured DSO"))
+            .collect();
+        let root = NativeDomainRoot::open(&parent).expect("open original private cgroup");
+        let strings = |args: &[&str]| {
+            args.iter()
+                .map(|arg| CString::new(*arg).expect("fixed engine argument"))
+                .collect()
+        };
+        let empty = tempfile::NamedTempFile::new().expect("private empty standard input");
+        let mut version = SealedLaunchSpec::test_executable(
+            producer
+                .try_clone()
+                .expect("duplicate the held FFmpeg image"),
+            File::open(empty.path()).expect("read-only empty standard input"),
+            strings(&["ffmpeg", "-version"]),
+            strings(&["LC_ALL=C"]),
+        )
+        .expect("prepare FFmpeg version");
+        version
+            .test_restrict_engine_objects(std::slice::from_ref(&interpreter), &libraries)
+            .expect("restrict version to the original package files");
+        let output = run_native_engine_fixture(&root, &parent, version).await;
+        assert!(output.starts_with(b"ffmpeg version "));
+
+        let mut dependency = SealedLaunchSpec::test_finite_executable(
+            interpreter,
+            vec![producer],
+            strings(&["ld.so", "--inhibit-cache", "--list", "/proc/self/fd/3"]),
+            strings(&["LC_ALL=C"]),
+        )
+        .expect("prepare the shell-free dependency command");
+        dependency
+            .test_restrict_engine_objects(&[], &libraries)
+            .expect("restrict the dependency command to the same package files");
+        let output = run_native_engine_fixture(&root, &parent, dependency).await;
+        let mut observed = dependency_paths_from_report(&output).expect("sealed dependency report");
+        // The descriptor-executed glibc loader is itself an independently
+        // held ELF object. Its listing can omit its own absolute pathname.
+        observed.push(interpreter_path);
+        observed.sort();
+        observed.dedup();
+        assert!(
+            observed == expected,
+            "sealed dependency closure changed: expected {} objects, observed {}",
+            expected.len(),
+            observed.len()
+        );
+        println!(
+            "Both sealed original engine roots closed with {} matching loader objects",
+            observed.len()
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    async fn run_native_engine_fixture(
+        root: &crate::process::containment::NativeDomainRoot,
+        parent: &Path,
+        spec: crate::process::contained_launch::SealedLaunchSpec,
+    ) -> Vec<u8> {
+        use crate::process::containment::NativeDomainLimits;
+        use std::os::unix::fs::MetadataExt;
+        use tokio::net::unix::pipe::Receiver;
+
+        let limits = NativeDomainLimits::new(128 * 1024 * 1024, 16).expect("finite fixture limits");
+        let domain = root
+            .create_domain(limits)
+            .expect("create original native leaf");
+        let inode = domain.identity().inode;
+        let leaf = std::fs::read_dir(parent)
+            .expect("read delegated root")
+            .map(|entry| entry.expect("delegated entry").path())
+            .find(|path| {
+                path.metadata()
+                    .is_ok_and(|metadata| metadata.ino() == inode)
+            })
+            .expect("find exact native leaf");
+        for (name, expected) in [
+            ("memory.max", limits.memory_bytes()),
+            ("pids.max", u64::from(limits.tasks())),
+        ] {
+            let actual = std::fs::read_to_string(leaf.join(name)).expect("read kernel ceiling");
+            assert_eq!(actual.trim().parse::<u64>(), Ok(expected));
+        }
+
+        let mut child = crate::process::contained_launch::launch(domain, spec)
+            .unwrap_or_else(|_| panic!("original engine launch failed"));
+        let pipe = |file: std::fs::File| {
+            BoundPipeReader::new(
+                Receiver::from_owned_fd(file.into()).expect("original async pipe"),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+            )
+        };
+        let mut stdout = pipe(child.take_stdout().expect("root stdout"));
+        let mut stderr = pipe(child.take_stderr().expect("root stderr"));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (output, diagnostics) = tokio::time::timeout_at(deadline.into(), async {
+            tokio::try_join!(read_bounded(&mut stdout), read_bounded(&mut stderr))
+        })
+        .await
+        .expect("both original pipes close within the deadline")
+        .expect("both original pipes stay within the engine output bound");
+        for pipe in [stdout, stderr] {
+            let fd = pipe
+                .reader
+                .into_nonblocking_fd()
+                .expect("retain the exact pipe");
+            checked_close_owned_fd(fd).expect("close original drained pipe");
+        }
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("reap the original engine root") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the original engine root did not exit"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "{}",
+            String::from_utf8_lossy(&diagnostics)
+        );
+        let peak = std::fs::read_to_string(leaf.join("pids.peak")).expect("kernel task peak");
+        assert!((1..=limits.tasks()).contains(&peak.trim().parse::<u32>().expect("task count")));
+        while !child
+            .try_close_native()
+            .expect("close original engine leaf")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "original leaf did not become extinct"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!leaf.exists(), "original engine leaf was removed");
+        output
     }
 }
 

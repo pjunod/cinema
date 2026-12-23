@@ -423,17 +423,88 @@ pub struct AudioStream {
     /// Never inferred from channel count; `5.1` and `5.1(side)` are distinct.
     #[serde(
         default,
-        deserialize_with = "deserialize_source_channel_layout",
+        deserialize_with = "deserialize_source_spelling",
         skip_serializing_if = "Option::is_none"
     )]
     pub channel_layout: Option<String>,
+    /// Bounded, opaque ffprobe `profile` spelling for this audio stream, such
+    /// as `Dolby TrueHD + Dolby Atmos` or `DTS-HD MA + DTS:X`. It is a stream
+    /// fact from the decoder's parse of the bitstream, never from the title.
+    /// Older catalog rows and ffprobe builds that do not report it omit it;
+    /// absence is unknown, not proof that the stream carries no objects.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_source_spelling",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub profile: Option<String>,
     pub language: Option<String>,
     pub title: Option<String>,
     pub default: bool,
+    /// The container's stream identifier as ffprobe reports it (`id`, such
+    /// as a Blu-ray PID `0x1100`). Two audio streams share one only when the
+    /// demuxer split one elementary stream in two, as it does with an HDMV
+    /// TrueHD stream and the AC-3 interleaved with it: then they carry the
+    /// same program with the same timing. Absent on containers without ids
+    /// and on rows probed before the fact was kept.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_source_spelling",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stream_id: Option<String>,
+    /// The container's `comment` disposition: a commentary track, a different
+    /// program from the film's soundtrack whatever its language.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commentary: bool,
+    /// The container's `visual_impaired` or `descriptions` disposition: an
+    /// audio-description mix, a different program from the soundtrack.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub descriptions: bool,
+}
+
+/// Object audio carried by a source stream, as its probed profile states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectAudio {
+    /// The stream carries no object audio.
+    None,
+    /// Dolby Atmos in a TrueHD stream.
+    TruehdAtmos,
+    /// Dolby Atmos as E-AC-3 Joint Object Coding.
+    Eac3Joc,
+    /// DTS:X (including IMAX Enhanced) in a DTS-HD MA stream.
+    DtsX,
+}
+
+impl AudioStream {
+    /// Object audio as the probe reported it. `None` means unknown: the
+    /// catalog row predates the fact, or the codec has a profile this
+    /// classification does not know. Track titles are never consulted.
+    pub fn object_audio(&self) -> Option<ObjectAudio> {
+        let profile = self.profile.as_deref().map(str::to_ascii_lowercase);
+        match self.codec.as_str() {
+            "truehd" => Some(match profile?.contains("atmos") {
+                true => ObjectAudio::TruehdAtmos,
+                false => ObjectAudio::None,
+            }),
+            "eac3" => Some(match profile?.contains("atmos") {
+                true => ObjectAudio::Eac3Joc,
+                false => ObjectAudio::None,
+            }),
+            "dts" => Some(match profile?.contains("dts:x") {
+                true => ObjectAudio::DtsX,
+                false => ObjectAudio::None,
+            }),
+            "" => None,
+            // No other codec in a Cinema source carries object audio.
+            _ => Some(ObjectAudio::None),
+        }
+    }
 }
 
 /// Retain a source fact without interpreting positions or inventing support.
-pub(crate) fn normalize_source_channel_layout(value: &str) -> Option<String> {
+pub(crate) fn normalize_source_spelling(value: &str) -> Option<String> {
     if value.chars().any(char::is_control) {
         return None;
     }
@@ -449,12 +520,12 @@ pub(crate) fn normalize_source_channel_layout(value: &str) -> Option<String> {
     }
 }
 
-fn deserialize_source_channel_layout<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+fn deserialize_source_spelling<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(value.as_str().and_then(normalize_source_channel_layout))
+    Ok(value.as_str().and_then(normalize_source_spelling))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -507,6 +578,18 @@ pub struct DolbyVisionFacts {
     /// Is there an RPU? Without one there is no Dolby Vision to preserve,
     /// whatever the container says.
     pub rpu_present: Option<bool>,
+    /// Were these RPUs found only in the stream's own pictures, with no
+    /// configuration record beside them?
+    ///
+    /// True only for a stream promoted from a verified packet sample
+    /// (`plurx_dv_packet_sample_v1` in its probe document, which both stores
+    /// project at load). A copy of such a stream hands a client no Dolby
+    /// Vision signalling at all, so routing must not count on one: a DV
+    /// decoder would read the base layer, and a non-DV decoder has no
+    /// configuration to reject. Not a column: the graft is the verified
+    /// observation, and it travels with the probe document.
+    #[serde(default)]
+    pub in_band_only: bool,
 }
 
 impl DolbyVisionFacts {
@@ -611,6 +694,15 @@ pub struct MediaFile {
     /// `stream`, `frame`, or `none`; `none` is an observed absence, not a
     /// source-authored luminance value.
     pub luminance_source: Option<String>,
+    /// Whether a Dolby Vision title's HDR10 base layer carries HDR10+
+    /// (ST 2094-40) of its own, as its first frame showed for the file's
+    /// current identity (`store::hdr10plus_authored`). `None` until observed,
+    /// and for every title that is not Dolby Vision with an HDR10 base: a
+    /// plain HDR10+ title says so in [`MediaFile::hdr_format`]. Read through
+    /// [`crate::playback::is_hdr10plus`], never alone. Omitted when `None`,
+    /// so an unobserved file serializes exactly as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hdr10plus_authored: Option<bool>,
     /// The Dolby Vision configuration record's own facts, as columns. Empty
     /// for a non-DV file, and empty for a DV file whose row predates the
     /// backfill — `hdr_format` is the fallback for those.
@@ -633,6 +725,11 @@ pub struct MediaFile {
     /// permissions keeps its size and mtime when the permissions are fixed, so
     /// nothing else would ever mark it as worth looking at again.
     pub probed: bool,
+    /// Measured same-program siblings among `audio_streams`, from the probe
+    /// document's equivalence graft, checked against these very streams
+    /// when the row was read. Empty proves nothing. Not public metadata.
+    #[serde(skip)]
+    pub audio_equivalence: Vec<crate::scan::audio_equivalence::AudioEquivalence>,
 }
 
 /// A provider subtitle belongs to one exact catalog source revision.
@@ -751,7 +848,9 @@ impl MediaFile {
                 .checked_add(stream.codec.capacity())?
                 .checked_add(option_string_capacity(stream.channel_layout.as_ref()))?
                 .checked_add(option_string_capacity(stream.language.as_ref()))?
-                .checked_add(option_string_capacity(stream.title.as_ref()))?;
+                .checked_add(option_string_capacity(stream.title.as_ref()))?
+                .checked_add(option_string_capacity(stream.profile.as_ref()))?
+                .checked_add(option_string_capacity(stream.stream_id.as_ref()))?;
         }
         for stream in &self.subtitle_streams {
             bytes = bytes
@@ -781,6 +880,14 @@ impl MediaFile {
     }
 
     /// Called once by storage decoders. Embedded ordinals remain unchanged.
+    /// Fills [`Self::audio_equivalence`] from the projected graft, against
+    /// the streams already read. A malformed or stale graft proves nothing.
+    pub(crate) fn with_audio_equivalence(mut self, graft: Option<&str>) -> Self {
+        self.audio_equivalence =
+            crate::scan::audio_equivalence::deliverable_from_graft(graft, &self.audio_streams);
+        self
+    }
+
     pub(crate) fn with_downloaded_subtitles(
         mut self,
         raw: &str,
@@ -2567,6 +2674,18 @@ mod tests {
         assert_eq!(sort_title_for("Heat"), "heat");
         // Degenerate: the whole title is an article-ish word.
         assert_eq!(sort_title_for("The "), "the ");
+    }
+
+    /// Memory budgets size a file by its counted heap, so every probed audio
+    /// string fact must be counted, including the profile and container id.
+    #[test]
+    fn audio_profile_and_stream_id_count_toward_the_file_heap() {
+        let mut file = crate::testfixtures::hevc_media_file("/x.mkv".into());
+        file.audio_streams = vec![AudioStream::default()];
+        let base = file.requested_heap_bytes().expect("bounded");
+        file.audio_streams[0].profile = Some(String::with_capacity(40));
+        file.audio_streams[0].stream_id = Some(String::with_capacity(24));
+        assert_eq!(file.requested_heap_bytes(), Some(base + 64));
     }
 }
 

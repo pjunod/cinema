@@ -407,9 +407,24 @@ fn receipt_requires_exact_generation_nonce_clean_drain_and_store_close() {
         http_drained: true,
         store_closed: true,
         exit_class: ExitClass::Clean,
+        children_reaped: Some(ChildrenReapedV1 {
+            ended: 2,
+            survivors: Vec::new(),
+        }),
     };
     assert!(clean_receipt_matches(&j, &receipt));
-    for case in 0..6 {
+    // A daemon from before the reap reports no children at all.
+    let legacy: ShutdownReceiptV1 = serde_json::from_value({
+        let mut value = serde_json::to_value(&receipt).expect("receipt json");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("children_reaped");
+        value
+    })
+    .expect("a receipt without children_reaped still parses");
+    assert!(clean_receipt_matches(&j, &legacy));
+    for case in 0..7 {
         let mut bad = receipt.clone();
         match case {
             0 => bad.process.start_generation = "reused-pid".into(),
@@ -417,6 +432,15 @@ fn receipt_requires_exact_generation_nonce_clean_drain_and_store_close() {
             2 => bad.http_drained = false,
             3 => bad.store_closed = false,
             4 => bad.exit_class = ExitClass::Unclean,
+            5 => {
+                bad.children_reaped = Some(ChildrenReapedV1 {
+                    ended: 1,
+                    survivors: vec![NamedProcessV1 {
+                        pid: 4012,
+                        name: "ffmpeg".into(),
+                    }],
+                })
+            }
             _ => bad.operation_id = "other-operation".into(),
         };
         assert!(!clean_receipt_matches(&j, &bad), "case {case}");
@@ -1496,9 +1520,14 @@ fn unresolved_transaction_refusal_names_phase_and_explicit_recovery() {
             )),
             matches!(
                 phase,
-                Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop
+                Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop | Phase::Restoring
             )
         );
+        // Files a transaction replaced need their own inspection.
+        let mut replaced = linux.clone();
+        replaced.last_transaction_id = Some(j.transaction_id.clone());
+        let error = ensure_resolved(&replaced, Some(&j)).expect_err("unresolved replacement");
+        assert!(phase != Phase::Restoring || !error.message.contains("--transaction"));
         assert_eq!(j.phase, phase, "preflight never changes transaction state");
     }
     for phase in [Phase::Committed, Phase::Cancelled] {
@@ -1601,6 +1630,7 @@ fn interrupted_committed_shutdown_recovers_only_with_exact_clean_exit_evidence()
         http_drained: true,
         store_closed: true,
         exit_class: ExitClass::Clean,
+        children_reaped: Some(ChildrenReapedV1::default()),
     };
     for case in 0..10 {
         let mut pending = committed.clone();
@@ -1655,4 +1685,80 @@ fn interrupted_committed_shutdown_recovers_only_with_exact_clean_exit_evidence()
         serde_json::to_value(committed.clean_receipt).expect("retained receipt"),
         serde_json::to_value(receipt).expect("original receipt")
     );
+}
+
+/// A packaged restart that outlasted its readiness wait: the daemon may be
+/// healthy, but the journal stays at `Restoring` with its start permit gone.
+#[test]
+fn a_slow_linux_restart_neither_holds_the_next_boot_nor_needs_package_repair() {
+    use plurx_desktop_control::{controller, transaction};
+    let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/linux-slow-restart-tests")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&scratch).expect("scratch");
+    std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).expect("private");
+    let scratch = scratch.canonicalize().expect("absolute scratch");
+    let mut i = installed();
+    assert_eq!(i.method, InstallMethod::LinuxDeb);
+    i.owner_uid = plurx_desktop_control::installation::native_uid();
+    i.paths.state = scratch.clone();
+
+    let mut j = journal();
+    j.operation = Operation::Restart;
+    j.old_version = i.current_version.clone();
+    j.target_version = None;
+    j.phase = Phase::Restoring;
+    j.detail = Some("readiness wait expired".into());
+    let id = j.transaction_id.clone();
+    let write = |j: &JournalV1, retained: &InstallationV1| {
+        let store = TransactionStore::locked(&i).expect("store");
+        store
+            .transactions
+            .child(&id, true)
+            .expect("transaction")
+            .write_json("installation-before.json", retained)
+            .expect("retained identity");
+        store.save(j).expect("journal");
+        store
+            .root
+            .write_json(
+                "active.json",
+                &serde_json::json!({"schema_version": 1, "transaction_id": id}),
+            )
+            .expect("active pointer");
+    };
+    write(&j, &i);
+    transaction::guard(&i).expect("the unchanged server may start at boot");
+
+    let mut replaced = i.clone();
+    replaced.last_transaction_id = Some(id.clone());
+    j.operation = Operation::Upgrade;
+    write(&j, &i);
+    transaction::guard(&replaced).expect_err("replaced packages still wait for inspection");
+    j.operation = Operation::Restart;
+    j.initial_running = false;
+    write(&j, &i);
+    transaction::guard(&i).expect_err("a deliberately stopped server stays stopped");
+
+    if !cfg!(target_os = "linux") {
+        // Recovery refuses to act on another platform's installation.
+        std::fs::remove_dir_all(scratch).expect("cleanup");
+        return;
+    }
+    let mut other = i.clone();
+    other.current_commit = "b".repeat(40);
+    write(&j, &other);
+    controller::recover(&i, &id).expect_err("changed files are not a plain restart");
+    write(&j, &i);
+    controller::recover(&i, &id).expect("only the start was unfinished");
+    let store = TransactionStore::locked(&i).expect("store");
+    assert_eq!(store.load(&id).expect("journal").phase, Phase::Committed);
+    drop(store);
+    j.operation = Operation::Upgrade;
+    write(&j, &i);
+    controller::recover(&i, &id).expect("an upgrade that installed nothing");
+    let store = TransactionStore::locked(&i).expect("store");
+    assert_eq!(store.load(&id).expect("journal").phase, Phase::Cancelled);
+    drop(store);
+    std::fs::remove_dir_all(scratch).expect("cleanup");
 }

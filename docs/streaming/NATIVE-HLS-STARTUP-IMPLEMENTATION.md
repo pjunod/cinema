@@ -70,7 +70,7 @@ the RCA are historical evidence locators.
 | Native timeline | Same file, `refreshSegTimes`, `parseSegTimes` | Master has no `EXTINF`; subtitle-bearing master sessions never populate `segTimes` |
 | Create retry | Same file, `beginPlaybackPreparation`, `openSessionRetryingNotYet` | Web create owner is 20 s; one request ID spans the sequence; exhaustion stops unconditionally |
 | Web policy | [playback-policy.js](../../crates/plurxd/src/web/playback-policy.js) | 40 s cold / 20 s seek attachment, 16 application manifest sends; create row is start-only |
-| Source fence | [fragment_index_cluster.rs](../../crates/plurxd/src/fragment_index_cluster.rs), `open_source_fence` | Open/stat and identity failures currently share a string error channel |
+| Source fence | [source_fence.rs](../../crates/plurxd/src/source_fence.rs), `open_source_fence` | Open/stat and identity failures currently share a string error channel |
 | Source inspection | [ffmpeg.rs](../../crates/plurxd/src/ffmpeg.rs), `held_source_probe_json` | Uses the five-second local engine-probe timeout |
 | Encoded recipe | [transcode.rs](../../crates/plurxd/src/transcode.rs), `prepare_vod_encoding` | Both source-fence errors and probe errors become rescan refusals |
 | Idempotency | Same file, `RequestState`, `RequestClaim`, `claim_request` | InFlight waits; Ready recovers; dropping a failed claim removes the reservation |

@@ -1,0 +1,799 @@
+//! One serial text-model/caption pass on the existing subtitle worker loop.
+use super::TextWorker;
+use super::{artifacts, config, engine, text, ADAPTER_CONTRACT, MODEL_ID};
+use crate::subtitle_translation::ttfc::{FirstJob, Kind};
+use crate::{
+    background_jobs::{ActiveBackgroundJob, JobFence},
+    fragment_admission::FragmentAdmission,
+};
+use plurx_core::{
+    domain::{DownloadedSubtitle, MediaFile, SubtitleTextTranslation},
+    error::StoreError,
+    store::{
+        background_jobs::{CandidateQuery, ClaimJob, JobKind, JobPayload, JobSettlement},
+        background_jobs_transcription::{
+            artifact_key, ModelAction, SubtitleModelReceipt, SubtitlePhase,
+        },
+    },
+};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+fn failure(reason: &str) -> StoreError {
+    StoreError::Task(reason.into())
+}
+fn interrupted(cancel: &CancellationToken) -> Result<(), StoreError> {
+    if cancel.is_cancelled() {
+        Err(failure("worker_interrupted"))
+    } else {
+        Ok(())
+    }
+}
+async fn phase(
+    fence: &JobFence,
+    phase: SubtitlePhase,
+    done: usize,
+    total: usize,
+) -> Result<(), StoreError> {
+    if !fence
+        .observe_text_progress(
+            phase,
+            u32::try_from(done).map_err(|_| failure("output_invalid"))?,
+            u32::try_from(total).map_err(|_| failure("output_invalid"))?,
+        )
+        .await?
+    {
+        return Err(failure("worker_interrupted"));
+    }
+    Ok(())
+}
+async fn infer(
+    state: &TextWorker<'_>,
+    bundle: Arc<artifacts::VerifiedBundle>,
+    cues: Vec<text::TextCue>,
+    fence: &JobFence,
+    admission: Arc<FragmentAdmission>,
+    cancel: &CancellationToken,
+    (offset, overall): (usize, usize),
+) -> Result<Vec<text::TextCue>, StoreError> {
+    let total = cues.len();
+    phase(fence, SubtitlePhase::Translating, offset, overall).await?;
+    let progress = Arc::new(AtomicUsize::new(0));
+    let keepalive: Arc<dyn Send + Sync> = admission.clone();
+    let inference =
+        engine::translate_with_progress(bundle, cues, cancel.clone(), keepalive, progress.clone());
+    tokio::pin!(inference);
+    let capacity =
+        crate::subtitle_transcription::watch_speech_capacity(state.local.transcode, &admission);
+    tokio::pin!(capacity);
+    let mut prior = 0;
+    loop {
+        tokio::select! {
+            result=&mut inference=>{let output=result.map_err(|why|failure(safe_reason(&why)))?;phase(fence,SubtitlePhase::Validating,offset+total,overall).await?;return Ok(output);},
+            ()=&mut capacity=>{cancel.cancel();let _=inference.await;return Err(failure("waiting_for_playback_capacity"));},
+            ()=tokio::time::sleep(Duration::from_millis(500))=>{let done=progress.load(Ordering::Acquire).min(total);if done!=prior{if let Err(error)=phase(fence,SubtitlePhase::Translating,offset+done,overall).await { cancel.cancel(); let _=inference.await; return Err(error); }prior=done;}}
+        }
+    }
+}
+async fn current_source(
+    state: &TextWorker<'_>,
+    file: &MediaFile,
+    held: &crate::fragment_index_cluster::SourceFence,
+) -> Result<(), StoreError> {
+    if !held.unchanged().await {
+        return Err(failure("source_changed"));
+    }
+    let current = state
+        .local
+        .store
+        .get_file(file.id)
+        .await?
+        .filter(|current| current.size == file.size && current.mtime == file.mtime)
+        .ok_or_else(|| failure("source_changed"))?;
+    let named = crate::fragment_index_cluster::open_source_playback_fence(
+        &current,
+        Some(held.object_version()),
+    )
+    .await
+    .map_err(|_| failure("source_changed"))?;
+    if plurx_core::media_io::identity(&named.handle).await.ok()
+        != plurx_core::media_io::identity(&held.handle).await.ok()
+        || !named.unchanged().await
+    {
+        return Err(failure("source_changed"));
+    }
+    Ok(())
+}
+async fn execute(
+    state: &TextWorker<'_>,
+    job_id: &str,
+    source: &JobPayload,
+    fence: &JobFence,
+    admission: Option<Arc<FragmentAdmission>>,
+    cancel: &CancellationToken,
+) -> Result<bool, StoreError> {
+    interrupted(cancel)?;
+    match source {
+        JobPayload::SubtitleTextModelOperation {
+            action,
+            model_sha256,
+            target_boot_id,
+            ..
+        } => {
+            if target_boot_id != &state.local.models.boot_id {
+                return Err(failure("worker_changed"));
+            }
+            phase(fence, SubtitlePhase::Downloading, 0, 0).await?;
+            let bundle = match action {
+                ModelAction::Install => artifacts::install(&state.local.models.root, cancel).await,
+                ModelAction::Verify => artifacts::inspect(&state.local.models.root, cancel).await,
+                _ => return Err(failure("model_unverified")),
+            }
+            .map_err(|why| failure(safe_reason(&why)))?;
+            if bundle.bundle_digest != *model_sha256 {
+                return Err(failure("model_changed"));
+            }
+            phase(fence, SubtitlePhase::WaitingForCapacity, 0, 0).await?;
+            let admission = Arc::new(
+                state
+                    .local
+                    .transcode
+                    .admit_speech_queued(cancel)
+                    .await
+                    .ok_or_else(|| failure("waiting_for_playback_capacity"))?,
+            );
+            let bundle = Arc::new(bundle);
+            let before = super::engine_identity()
+                .await
+                .map_err(|why| failure(safe_reason(&why)))?;
+            phase(fence, SubtitlePhase::Verifying, 0, 3).await?;
+            let keepalive: Arc<dyn Send + Sync> = admission.clone();
+            let verification = engine::self_test(bundle.clone(), cancel.clone(), keepalive);
+            tokio::pin!(verification);
+            tokio::select! {
+                result=&mut verification=>result.map_err(|why|failure(safe_reason(&why)))?,
+                ()=crate::subtitle_transcription::watch_speech_capacity(state.local.transcode,&admission)=>{cancel.cancel();let _=verification.await;return Err(failure("waiting_for_playback_capacity"));}
+            }
+            phase(fence, SubtitlePhase::Validating, 3, 3).await?;
+            interrupted(cancel)?;
+            let named = artifacts::inspect(&state.local.models.root, cancel)
+                .await
+                .map_err(|why| failure(safe_reason(&why)))?;
+            if named.identity() != bundle.identity()
+                || super::engine_identity()
+                    .await
+                    .map_err(|why| failure(safe_reason(&why)))?
+                    != before
+            {
+                return Err(failure("model_changed"));
+            }
+            fence
+                .publish_subtitle_model(
+                    source.clone(),
+                    SubtitleModelReceipt {
+                        node_id: String::new(),
+                        boot_id: String::new(),
+                        model_id: MODEL_ID.into(),
+                        model_sha256: bundle.bundle_digest.clone(),
+                        adapter_contract: ADAPTER_CONTRACT.into(),
+                        engine_sha256: before.0,
+                        model_file_identity: bundle.identity(),
+                        engine_file_identity: before.1,
+                        job_id: String::new(),
+                        fence: 0,
+                        verified_at_ms: 0,
+                    },
+                )
+                .await
+        }
+        JobPayload::SubtitleTextTranslate {
+            file_id,
+            source_size,
+            source_mtime,
+            subtitle_index,
+            input_sha256,
+            source_language,
+            target_language,
+            model_sha256,
+            engine_sha256,
+            ..
+        }
+        | JobPayload::SubtitleTextTranslateArtifact {
+            file_id,
+            source_size,
+            source_mtime,
+            subtitle_index,
+            input_sha256,
+            source_language,
+            target_language,
+            model_sha256,
+            engine_sha256,
+            ..
+        } => {
+            let admission = admission.ok_or_else(|| failure("waiting_for_playback_capacity"))?;
+            if !config::read(state.local.store.as_ref())
+                .await
+                .map_err(|_| failure("configuration_conflict"))?
+                .enabled
+            {
+                return Err(failure("disabled"));
+            }
+            if !super::workers(state)
+                .await
+                .map_err(|_| failure("model_unverified"))?
+                .iter()
+                .any(|worker| worker["status"] == "verified")
+            {
+                return Err(failure("model_unverified"));
+            }
+            let file = state
+                .local
+                .store
+                .get_file(*file_id)
+                .await?
+                .filter(|file| file.size == *source_size && file.mtime == *source_mtime)
+                .ok_or_else(|| failure("source_changed"))?;
+            phase(fence, SubtitlePhase::CheckingSource, 0, 0).await?;
+            let held = crate::fragment_index_cluster::open_source_playback_fence(&file, None)
+                .await
+                .map_err(|_| failure("source_changed"))?;
+            let (input, _input_pin) = super::artifact_input_bytes(
+                state.subs_dir,
+                &file,
+                *subtitle_index,
+                &state.source.open_access(),
+                input_sha256,
+            )
+            .await
+            .map_err(|why| failure(safe_reason(&why)))?;
+            let cues = text::parse(&input).map_err(|_| failure("subtitle_invalid"))?;
+            current_source(state, &file, &held).await?;
+            let bundle = Arc::new(
+                artifacts::inspect(&state.local.models.root, cancel)
+                    .await
+                    .map_err(|why| failure(safe_reason(&why)))?,
+            );
+            if bundle.bundle_digest != *model_sha256 {
+                return Err(failure("model_changed"));
+            }
+            let bundle_identity = bundle.identity();
+            let engine = super::engine_identity()
+                .await
+                .map_err(|why| failure(safe_reason(&why)))?;
+            if engine.0 != *engine_sha256 {
+                return Err(failure("engine_changed"));
+            }
+            let mut translated = std::collections::BTreeMap::new();
+            for saved in state
+                .local
+                .store
+                .read_text_translation_cues(source.clone())
+                .await?
+            {
+                let original = cues
+                    .get(saved.cue_index as usize)
+                    .ok_or_else(|| failure("subtitle_changed"))?;
+                let input_digest = plurx_core::store::subtitle_translation::digest(original)?;
+                if saved.input_sha256 != input_digest
+                    || saved.id != original.id
+                    || saved.start_ms != original.start_ms
+                    || saved.end_ms != original.end_ms
+                {
+                    return Err(failure("subtitle_changed"));
+                }
+                translated.insert(
+                    saved.cue_index as usize,
+                    text::TextCue {
+                        id: saved.id,
+                        start_ms: saved.start_ms,
+                        end_ms: saved.end_ms,
+                        text: saved.text,
+                    },
+                );
+            }
+            let missing = (0..cues.len())
+                .filter(|index| !translated.contains_key(index))
+                .take(8)
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                let chunk = missing
+                    .iter()
+                    .map(|index| cues[*index].clone())
+                    .collect::<Vec<_>>();
+                // Only a traced viewer job still waiting for its first
+                // slice records these.
+                let ttfc = |stage| {
+                    state.local.models.translation.ttfc.stage(
+                        crate::subtitle_translation::ttfc::Kind::Text,
+                        job_id,
+                        0,
+                        stage,
+                        crate::clock::clock_ms(),
+                    )
+                };
+                ttfc(crate::subtitle_translation::ttfc::Stage::Decoded);
+                let output = infer(
+                    state,
+                    bundle,
+                    chunk.clone(),
+                    fence,
+                    admission.clone(),
+                    cancel,
+                    (translated.len(), cues.len()),
+                )
+                .await?;
+                ttfc(crate::subtitle_translation::ttfc::Stage::Inferred);
+                if output.len() != chunk.len()
+                    || output.iter().zip(&chunk).any(|(translated, original)| {
+                        translated.id != original.id
+                            || translated.start_ms != original.start_ms
+                            || translated.end_ms != original.end_ms
+                    })
+                {
+                    return Err(failure("output_invalid"));
+                }
+                let drafts = output
+                    .iter()
+                    .zip(&missing)
+                    .map(|(cue, index)| {
+                        Ok(
+                            plurx_core::store::subtitle_text_translation::TextTranslationCue {
+                                cue_index: *index as u32,
+                                input_sha256: plurx_core::store::subtitle_translation::digest(
+                                    &cues[*index],
+                                )?,
+                                id: cue.id.clone(),
+                                start_ms: cue.start_ms,
+                                end_ms: cue.end_ms,
+                                text: cue.text.clone(),
+                            },
+                        )
+                    })
+                    .collect::<Result<Vec<_>, StoreError>>()?;
+                current_source(state, &file, &held).await?;
+                interrupted(cancel)?;
+                if !fence.publish_text_slice(source.clone(), drafts).await? {
+                    return Err(failure("slice_publication_refused"));
+                }
+                for (cue, index) in output.into_iter().zip(missing) {
+                    translated.insert(index, cue);
+                }
+            }
+            if translated.len() < cues.len() {
+                let checkpoint = serde_json::json!({"recipe_digest":artifact_key(source)?,"completed_cues":translated.len(),"total_cues":cues.len(),"phase":"translating","fence":fence.snapshot().await.ok_or_else(||failure("worker_interrupted"))?.fence});
+                if !fence
+                    .settle(JobSettlement::Yield {
+                        error_code: None,
+                        checkpoint: Some(checkpoint),
+                        not_before_ms: crate::clock::clock_ms() + 1,
+                    })
+                    .await?
+                {
+                    return Err(failure("worker_interrupted"));
+                }
+                return Ok(true);
+            }
+            let output = translated.into_values().collect::<Vec<_>>();
+            let bytes = text::render(&output).map_err(|_| failure("output_invalid"))?;
+            let vtt = String::from_utf8(bytes).map_err(|_| failure("output_invalid"))?;
+            if vtt.len() > plurx_core::store::MAX_DOWNLOADED_SUBTITLE_BYTES {
+                return Err(failure("subtitle_too_large"));
+            }
+            current_source(state, &file, &held).await?;
+            let (_current_input, _current_pin) = super::artifact_input_bytes(
+                state.subs_dir,
+                &file,
+                *subtitle_index,
+                &state.source.open_access(),
+                input_sha256,
+            )
+            .await
+            .map_err(|why| failure(safe_reason(&why)))?;
+            if artifacts::inspect(&state.local.models.root, cancel)
+                .await
+                .map_err(|why| failure(safe_reason(&why)))?
+                .identity()
+                != bundle_identity
+                || super::engine_identity()
+                    .await
+                    .map_err(|why| failure(safe_reason(&why)))?
+                    != engine
+            {
+                return Err(failure("model_changed"));
+            }
+            interrupted(cancel)?;
+            phase(fence, SubtitlePhase::Publishing, output.len(), output.len()).await?;
+            let key = artifact_key(source)?;
+            let caption = DownloadedSubtitle {
+                source_size: *source_size,
+                source_mtime: *source_mtime,
+                provider_file_id: 0,
+                transcription: None,
+                text_translation: Some(SubtitleTextTranslation {
+                    artifact_key: key,
+                    subtitle_index: *subtitle_index,
+                    input_sha256: input_sha256.clone(),
+                    source_language: source_language.clone(),
+                    target_language: target_language.clone(),
+                    model_id: MODEL_ID.into(),
+                    model_sha256: model_sha256.clone(),
+                    adapter_contract: ADAPTER_CONTRACT.into(),
+                    engine_sha256: engine.0,
+                    generated_at_ms: crate::clock::clock_ms(),
+                }),
+                language: target_language.clone(),
+                title: format!("English · translated from {source_language}"),
+                hearing_impaired: false,
+                forced: false,
+                vtt,
+            };
+            // The admission remains alive until fenced publication completes.
+            let published = fence.publish_transcription(source.clone(), caption).await;
+            drop(admission);
+            published
+        }
+        _ => Ok(false),
+    }
+}
+/// How long after its creation a watched text translation may still ask
+/// for the preempting admission before its first slice: a backstop for a job
+/// whose first slice keeps failing.
+const VIEWER_TEXT_PREEMPTS_FOR_MS: i64 = 10 * 60 * 1000;
+
+/// Whether this text translation takes the preempting viewer admission
+/// (asking background work to yield) instead of a single try at a free turn.
+/// Only a watched job's first slice does, which is all its first cue needs:
+/// later slices run ahead of the player and take free turns, so a watched
+/// track does not keep background work (and parked scans) yielding.
+fn viewer_text_preempts(viewer: bool, fresh: bool, created_at_ms: i64, now_ms: i64) -> bool {
+    viewer && fresh && now_ms.saturating_sub(created_at_ms) < VIEWER_TEXT_PREEMPTS_FOR_MS
+}
+
+/// Whether this job has published no slice yet.
+fn first_slice(candidate: &plurx_core::store::background_jobs::BackgroundJob) -> bool {
+    candidate
+        .checkpoint
+        .as_ref()
+        .and_then(|checkpoint| checkpoint["completed_cues"].as_u64())
+        .unwrap_or(0)
+        == 0
+}
+
+/// Whether a viewer still waits on this text translation: a pending live
+/// request, not one whose player released it into a background finish
+/// (`IntentAccess::ReleaseTextViewer`).
+async fn viewer_waiting(state: &TextWorker<'_>, job_id: &str) -> Result<bool, StoreError> {
+    let now = crate::clock::clock_ms();
+    Ok(state
+        .local
+        .store
+        .job_waiters(plurx_core::store::background_jobs::WaiterQuery {
+            job_id: job_id.into(),
+            after: None,
+            limit: 16,
+        })
+        .await?
+        .waiters
+        .iter()
+        .any(|waiter| {
+            waiter.consumer_kind == "subtitle_text_translation"
+                && waiter.state == "pending"
+                && waiter.deadline_ms.is_none_or(|deadline| deadline > now)
+        }))
+}
+
+pub async fn worker_pass(
+    state: &TextWorker<'_>,
+    shutdown: &CancellationToken,
+) -> Result<bool, StoreError> {
+    let authority = std::sync::Arc::clone(&state.local.authority);
+    let candidates = state
+        .local
+        .store
+        .job_candidates(CandidateQuery {
+            node_id: state.local.node_id.to_owned(),
+            kinds: vec![
+                JobKind::SubtitleTextModelOperation,
+                JobKind::SubtitleTextTranslate,
+                JobKind::SubtitleTextTranslateArtifact,
+            ],
+            after: None,
+            now_ms: crate::clock::clock_ms(),
+            limit: 16,
+            admissible_only: false,
+        })
+        .await?;
+    for candidate in candidates.jobs {
+        let source = candidate.supported_payload()?;
+        if shutdown.is_cancelled() || !authority.may_execute_job(source.kind()).await {
+            continue;
+        }
+        let file_id = match &source {
+            JobPayload::SubtitleTextTranslate { file_id, .. }
+            | JobPayload::SubtitleTextTranslateArtifact { file_id, .. } => Some(*file_id),
+            _ => None,
+        };
+        let viewer = match file_id {
+            Some(_) => viewer_waiting(state, &candidate.id).await?,
+            None => false,
+        };
+        let ttfc = &state.local.models.translation.ttfc;
+        let fresh = first_slice(&candidate);
+        let mut waited = std::time::Duration::ZERO;
+        let admission = if file_id.is_some() {
+            let started = std::time::Instant::now();
+            let transcode = state.local.transcode;
+            let admitted = if viewer_text_preempts(
+                viewer,
+                fresh,
+                candidate.created_at_ms,
+                crate::clock::clock_ms(),
+            ) {
+                transcode
+                    .admit_viewer_text(shutdown)
+                    .await
+                    .filter(|admission| transcode.speech_capacity_available(admission))
+            } else {
+                transcode.admit_speech().await
+            };
+            waited = started.elapsed();
+            if viewer {
+                ttfc.permit_wait(Kind::Text, waited, admitted.is_some());
+            }
+            match admitted {
+                Some(admission) => Some(Arc::new(admission)),
+                None => continue,
+            }
+        } else {
+            None
+        };
+        let now = crate::clock::clock_ms();
+        let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
+            state.local.store.as_ref(),
+            &candidate,
+            ClaimJob {
+                job_id: candidate.id.clone(),
+                expected_revision: candidate.revision,
+                node_id: state.local.node_id.to_owned(),
+                boot_id: state.local.models.boot_id.clone(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: source.kind(),
+                payload_version: 1,
+                now_ms: now,
+                dispatched_at_ms: now,
+            },
+        )
+        .await?
+        else {
+            continue;
+        };
+        let claimed_at_ms = crate::clock::clock_ms();
+        // A viewer job with no slice yet starts its time-to-first-cue trace;
+        // one resumed from earlier slices has no first cue left to measure.
+        if let (true, true, Some(file_id)) = (viewer, fresh, file_id) {
+            ttfc.claimed(
+                Kind::Text,
+                &candidate.id,
+                0,
+                file_id,
+                candidate.created_at_ms,
+                claimed_at_ms,
+            );
+        }
+        if viewer {
+            ttfc.waited(Kind::Text, &candidate.id, 0, waited);
+        }
+        let active = ActiveBackgroundJob::start(
+            state.local.store.clone(),
+            authority.clone(),
+            job.token
+                .clone()
+                .ok_or_else(|| failure("worker_interrupted"))?,
+            deadline,
+            source.kind(),
+        )
+        .await?;
+        let fence = active.fence();
+        let cancel = fence.loss_token().child_token();
+        let operation = plurx_core::process::bounded::cancellable(
+            cancel.clone(),
+            execute(state, &candidate.id, &source, &fence, admission, &cancel),
+        );
+        tokio::pin!(operation);
+        let result = tokio::select! {result=&mut operation=>result,()=shutdown.cancelled()=>{cancel.cancel();operation.await}};
+        match result {
+            Ok(true) => {
+                if let Some(report) = ttfc.published(
+                    Kind::Text,
+                    &candidate.id,
+                    0,
+                    FirstJob {
+                        claimed_at_ms,
+                        published_at_ms: crate::clock::clock_ms(),
+                    },
+                ) {
+                    crate::subtitle_translation::ttfc::log(&report, state.local.node_id);
+                }
+                // A viewer's next slice is due at once (its yield asks for
+                // the next millisecond); do not leave it to the loop's poll.
+                crate::subtitle_translation::manager::wake_after_viewer_progress(
+                    &state.local.models.translation.wake,
+                    viewer,
+                );
+            }
+            Ok(false) => {
+                let _ = fence
+                    .settle(JobSettlement::Stop {
+                        error_code: "publication_refused".into(),
+                    })
+                    .await;
+            }
+            Err(error) => {
+                let reason = safe_reason(&error.to_string());
+                let settlement =
+                    if cancel.is_cancelled() || reason == "waiting_for_playback_capacity" {
+                        JobSettlement::Yield {
+                            error_code: Some(reason.into()),
+                            checkpoint: None,
+                            not_before_ms: crate::clock::clock_ms() + 1000,
+                        }
+                    } else {
+                        JobSettlement::Fail {
+                            error_code: reason.into(),
+                        }
+                    };
+                let _ = fence.settle(settlement).await;
+            }
+        }
+        active.finish().await;
+        return Ok(true);
+    }
+    Ok(false)
+}
+pub(crate) fn safe_reason(message: &str) -> &'static str {
+    for reason in [
+        "waiting_for_playback_capacity",
+        "worker_interrupted",
+        "configuration_conflict",
+        "disabled",
+        "worker_changed",
+        "source_changed",
+        "subtitle_changed",
+        "subtitle_unavailable",
+        "subtitle_invalid",
+        "subtitle_too_large",
+        "model_missing",
+        "model_not_installed",
+        "model_unverified",
+        "model_self_test_failed",
+        "text_self_test_failed",
+        "text_inference_timeout",
+        "text_input_too_long",
+        "slice_publication_refused",
+        "model_changed",
+        "engine_changed",
+        "engine_unavailable",
+        "inference_timeout",
+        "output_invalid",
+    ] {
+        if message.contains(reason) {
+            return reason;
+        }
+    }
+    "text_translation_failed"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A background producer holds the node's one heavy turn. The single
+    /// try a background text translation makes loses to it; a translation a
+    /// viewer waits on queues as a preempting viewer, takes the turn as soon
+    /// as the producer releases it, and reserves only the text engine's
+    /// threads. It honours an upgrade's background pause, and only the
+    /// job's first slice preempts.
+    #[tokio::test]
+    async fn a_viewer_text_translation_takes_the_heavy_turn_a_producer_releases() {
+        use crate::fragment_admission::SubtitleCapacity;
+        use plurx_core::transcode::{EncoderCaps, Pipeline};
+        use std::{future::Future, task::Poll};
+        let store: Arc<dyn plurx_core::store::Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let work = crate::test_tempdir().expect("work");
+        let manager = crate::transcode::TranscodeManager::new(
+            Arc::clone(&store),
+            work.path().to_path_buf(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        let gate = manager.background_heavy_gate();
+        let shutdown = CancellationToken::new();
+        let title = Arc::clone(&gate)
+            .try_acquire_owned()
+            .expect("producer's current title");
+        assert!(
+            SubtitleCapacity::admit_speech(&manager).await.is_none(),
+            "a background text slice's single try loses to the held turn"
+        );
+        let mut viewer = Box::pin(SubtitleCapacity::admit_viewer_text(&manager, &shutdown));
+        std::future::poll_fn(|cx| {
+            assert!(viewer.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(title);
+        let admission = viewer
+            .await
+            .expect("the viewer's text slice takes the released turn");
+        assert_eq!(admission.cpu_threads(), engine::THREADS);
+        assert!(manager.speech_capacity_available(&admission));
+        assert!(
+            Arc::clone(&gate).try_acquire_owned().is_err(),
+            "the producer's next title waits behind the viewer"
+        );
+        drop(admission);
+        let upgrade = manager.pause_background_for_upgrade();
+        assert!(
+            SubtitleCapacity::admit_viewer_text(&manager, &shutdown)
+                .await
+                .is_none(),
+            "a viewer text slice waits out an upgrade's background pause"
+        );
+        drop(upgrade);
+
+        // Only a watched job's first slice preempts, within its backstop.
+        assert!(viewer_text_preempts(true, true, 1_000, 1_000));
+        assert!(viewer_text_preempts(
+            true,
+            true,
+            1_000,
+            1_000 + VIEWER_TEXT_PREEMPTS_FOR_MS - 1
+        ));
+        assert!(!viewer_text_preempts(
+            true,
+            true,
+            1_000,
+            1_000 + VIEWER_TEXT_PREEMPTS_FOR_MS
+        ));
+        assert!(
+            !viewer_text_preempts(true, false, 1_000, 1_000),
+            "later slices of a watched job take free turns"
+        );
+        assert!(!viewer_text_preempts(false, true, 1_000, 1_000));
+        let mut job = plurx_core::store::background_jobs::BackgroundJob {
+            id: "job".into(),
+            payload_version: 1,
+            payload: serde_json::Value::Null,
+            dedupe_key: String::new(),
+            priority: 1,
+            state: plurx_core::store::background_jobs::JobState::Queued,
+            token: None,
+            fence: 0,
+            revision: 0,
+            failed_attempts: 0,
+            attempt_limit: 1,
+            retry_deadline_ms: 0,
+            attempt_errors: String::new(),
+            index_diagnostic_json: String::new(),
+            yield_count: 0,
+            abandoned_count: 0,
+            not_before_ms: 0,
+            checkpoint: None,
+            result_ref: None,
+            last_error_code: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        assert!(first_slice(&job));
+        job.checkpoint = Some(serde_json::json!({"completed_cues": 0}));
+        assert!(first_slice(&job));
+        job.checkpoint = Some(serde_json::json!({"completed_cues": 8}));
+        assert!(!first_slice(&job));
+    }
+}
