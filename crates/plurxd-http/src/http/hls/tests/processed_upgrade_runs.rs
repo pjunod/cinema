@@ -352,11 +352,12 @@ async fn an_upgrade_started_before_the_first_exchange_leaves_the_runway_lead() {
         ..Default::default()
     };
     probe.dolby_vision.profile = Some(7);
-    fixture
+    // A new row: saving over an existing one drops its recorded title scan.
+    let measured = fixture
         .store
         .upsert_file(
             file.item_id,
-            file.path.to_str().expect("fixture path"),
+            "/media/measured-fel.mkv",
             file.size,
             file.mtime,
             &probe,
@@ -365,13 +366,15 @@ async fn an_upgrade_started_before_the_first_exchange_leaves_the_runway_lead() {
         .expect("a title measured as full enhancement layer");
     let recipe: RemoteStartRequest =
         serde_json::from_str(&route.recipe_json).expect("the route's recipe");
+    let mut request = recipe.request;
+    request.file_id = measured;
     let user_id = route.principal.local_user_id().expect("a local viewer");
     super::processed_upgrade::register(super::processed_upgrade::UpgradeIntent {
         user_id,
         playback_id: route.playback_id.clone(),
         session_id: session_id.clone(),
         incarnation_id: route.incarnation_id.clone(),
-        request: recipe.request,
+        request,
         hdr10_intent: false,
         auto_policy: false,
         network: None,
