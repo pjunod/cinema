@@ -17,10 +17,10 @@ services:
     # The daemon must see its own cgroup and the root under one mount. In a
     # private cgroup namespace the root is out of sight and the kernel refuses.
     cgroup: host
-    # A small init as PID 1, which collects orphaned processes. As zombies they
-    # would keep a leaf, and its charge. It has a cost after a crash: see
-    # "Docker's init" in the guide.
-    init: true
+    # Never `true`, and no `--init`. plurxd must be PID 1: only then can it
+    # prove after a crash that the old processes ended, and free what they were
+    # charged. It collects orphaned producers itself. See the guide.
+    init: false
     security_opt:
       # Docker's default profile with one change: clone3 is allowed. The path
       # is relative to deploy/, where docker-compose.yml is.

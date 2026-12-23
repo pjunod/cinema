@@ -118,6 +118,16 @@ Then merge the keys of
 into the `plurxd` service of `deploy/docker-compose.override.yml`, and recreate
 the container with `make docker-up`.
 
+**Do not give the container an init** (`init: true`, `docker run --init`, or
+`"init": true` in Docker's `daemon.json`). plurxd must be PID 1. After a crash,
+a restarted daemon releases what the crashed one had charged only if both were
+PID 1 of their container
+([why](ADAPTIVE-RESOURCE-CUSTODY.md#restart-closure-of-fixed-planning-graphs--pid-namespace-extinction)).
+Behind an init, interrupted work would stay charged at least until the host
+reboots, and enough of it makes the daemon refuse new builds. An init is not
+needed either: as PID 1, plurxd collects the orphans of its contained producers
+itself. The example sets `init: false`, and `check` fails on anything else.
+
 Running `setup install` again with the same values changes nothing. With other
 values it replaces the installation, once the container is stopped.
 
@@ -231,21 +241,6 @@ whether or not needrestart is present. The rule is tested as Perl, not yet with
 a real needrestart. Any other tool that restarts services needs the same
 exclusion. Upgrading systemd or Docker does not restart the service.
 
-### Docker's init
-
-The kit sets `init: true`, so PID 1 in the container is Docker's small init and
-plurxd is its child. A process whose parent ended is then collected. Without
-it, it would stay a zombie and hold its leaf, and the memory the daemon charges
-for it, until the container ends. FFmpeg itself is not known to leave one.
-
-**The cost:** after a crash, the daemon releases what the crashed one had
-charged only if both ran as PID 1
-([why](ADAPTIVE-RESOURCE-CUSTODY.md#restart-closure-of-fixed-planning-graphs--pid-namespace-extinction)).
-With an init it cannot prove that the old processes ended. Work that was
-interrupted stays charged through every container restart until the host
-reboots, some of it for good, and enough of it makes the daemon refuse new
-builds. This is read in the code, not observed.
-
 ### Leaf limits
 
 By default each producer gets the whole ceiling, so producers run one at a
@@ -333,10 +328,10 @@ Docker 29.10): **10 of 11 phases proven, so the verdict was `not proven`.**
 - `strict_root_exit_does_not_prove_descendant_extinction`
 
 Each kills a process that outlived its parent. In a container it is handed to
-PID 1, and the test binary, like plurxd, does not collect such a process. It
-stays a zombie, and its leaf stays populated. With `docker run --init` both
-tests passed. The kit now sets `init: true` for that reason; **it has not been
-run with it yet.**
+PID 1, and the test binary, like plurxd then, did not collect such a process. It
+stayed a zombie and held its leaf. plurxd as PID 1 now collects the orphans of a
+leaf when it checks whether the leaf is empty. **The kernel tests and the proof
+have not been run with that change yet.**
 
 It cannot prove your hardware: your kernel's security modules, GPU access
 under the dropped capabilities, `make docker-up` with your override, or a

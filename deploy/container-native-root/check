@@ -220,7 +220,10 @@ def container_rows(host: Host, name: str) -> list[Row]:
     _row(rows, "daemon cgroup", merge, membership)
     _row(rows, "cgroup namespace", merge, lambda: (settings["CgroupnsMode"] == "host", settings["CgroupnsMode"] or "engine default"))
 
-    _row(rows, "init", merge, lambda: (bool(settings.get("Init")), "Docker's init" if settings.get("Init") else "plurxd is PID 1 and collects no orphans"))
+    # plurxd must be PID 1. Unset is not enough: the engine's own default may
+    # be an init, and `docker inspect` does not show that.
+    _row(rows, "no init", "set `init: false` and recreate the container: behind an init, a restarted daemon cannot prove that a crashed one's processes ended",
+         lambda: (settings.get("Init") is False, {False: "plurxd is PID 1", True: "an init is PID 1"}.get(settings.get("Init"), "init is unset, so the engine decides")))
 
     def mount():
         at = [m for m in seen["Mounts"] if m["Destination"] == setup.MOUNT]
