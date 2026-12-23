@@ -2112,6 +2112,7 @@ paths = [
   "crates/plurxd-version/Cargo.toml",
   "scripts/ci-execution-mode",
   "scripts/ci-cargo-cache-prepare",
+  "scripts/ci-source-times",
   "scripts/ci-cargo-jobs",
   "scripts/rust-gate-image",
   "scripts/rust-toolchain-image",

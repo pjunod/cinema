@@ -506,8 +506,8 @@ test("an old Settings tick cannot block or release a newer generation", async ()
 
 test("Settings log refreshes coalesce across initial, manual, and timer callers", async () => {
   const boxes = {
-    logbox: { scrollHeight: 0, scrollTop: 0, clientHeight: 0, innerHTML: "", textContent: "" },
-    cllogbox: { scrollHeight: 0, scrollTop: 0, clientHeight: 0, innerHTML: "", textContent: "" },
+    logbox: { scrollHeight: 0, scrollTop: 0, clientHeight: 0, innerHTML: "", textContent: "", querySelectorAll: () => [] },
+    cllogbox: { scrollHeight: 0, scrollTop: 0, clientHeight: 0, innerHTML: "", textContent: "", querySelectorAll: () => [] },
     loglvl: { value: "info" },
     clloglvl: { value: "warn" },
   };
@@ -518,6 +518,8 @@ test("Settings log refreshes coalesce across initial, manual, and timer callers"
     "document", "api", "esc", "fmtTs",
     `let AUTH_GENERATION=1,LOGS_RUN=null,CLUSTER_LOGS_RUN=null;
      ${shippedSource("sameLogRequest")};
+     ${shippedSource("clusterLogLines")};
+     ${shippedSource("filterClusterLog")};
      ${shippedSource("runLogRequest")};
      ${shippedSource("refreshLogStream")};
      ${shippedSource("refreshLogs")};
@@ -531,7 +533,7 @@ test("Settings log refreshes coalesce across initial, manual, and timer callers"
   boxes.loglvl.value = "error";
   const changedLevel = harness.refreshLogs();
   const oldBox = boxes.logbox;
-  boxes.logbox = { scrollHeight: 0, scrollTop: 0, clientHeight: 0, innerHTML: "", textContent: "" };
+  boxes.logbox = { scrollHeight: 0, scrollTop: 0, clientHeight: 0, innerHTML: "", textContent: "", querySelectorAll: () => [] };
   const changedBox = harness.refreshLogs();
   assert.equal(requests.length, 1, "changed filters coalesce behind the active request");
   requests[0].resolve([{ ts_ms: 1, level: "info", target: "test", message: "one" }]);
