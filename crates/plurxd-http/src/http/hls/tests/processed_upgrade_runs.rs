@@ -1292,6 +1292,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
                 dolby_vision: dv,
                 audio_streams: vec![plurx_core::domain::AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,

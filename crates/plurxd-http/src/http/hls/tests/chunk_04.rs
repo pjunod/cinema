@@ -1640,6 +1640,7 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
                 dolby_vision: dv,
                 audio_streams: vec![plurx_core::domain::AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,

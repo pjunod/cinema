@@ -913,6 +913,7 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
 
     let (mut audio_i, mut sub_i) = (0i64, 0i64);
     let mut video_seen = false;
+    let iso_bmff = is_iso_bmff_document(json);
 
     for stream in streams {
         match stream.get("codec_type").and_then(|v| v.as_str()) {
@@ -957,6 +958,7 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
                         .get("id")
                         .and_then(Value::as_str)
                         .and_then(normalize_source_spelling),
+                    sample_entry: audio_sample_entry(stream, iso_bmff),
                     commentary: disposition(stream, "comment"),
                     descriptions: disposition(stream, "visual_impaired")
                         || disposition(stream, "descriptions"),
@@ -1244,6 +1246,67 @@ fn video_codec_tag(stream: &Value) -> Option<String> {
     }
     let normalized = raw.to_ascii_lowercase();
     (normalized != "0000").then_some(normalized)
+}
+
+/// Whether the probe document is of an ISO base media file. FFprobe names its
+/// one demuxer for the family `mov,mp4,m4a,3gp,3g2,mj2`, whatever the file is
+/// called, so the document answers without the path. A document that does not
+/// say (a stored probe without its `format` object) is not one.
+fn is_iso_bmff_document(json: &Value) -> bool {
+    json.get("format")
+        .and_then(|format| format.get("format_name"))
+        .and_then(Value::as_str)
+        .is_some_and(|names| names.split(',').any(|name| matches!(name, "mp4" | "mov")))
+}
+
+/// The sample-entry label an ISO-BMFF audio track is stored under.
+///
+/// `codec_tag_string` means a sample entry only in that family: MPEG-TS puts
+/// a registration descriptor there and Matroska nothing, so every other
+/// container answers `None`. [`video_codec_tag`] cannot be reused because the
+/// Dolby labels (`ac-3`, `ec-3`) carry a hyphen it rejects, and because an
+/// audio label's case is part of it.
+fn audio_sample_entry(stream: &Value, iso_bmff: bool) -> Option<String> {
+    if !iso_bmff {
+        return None;
+    }
+    stream
+        .get("codec_tag_string")
+        .and_then(Value::as_str)
+        .and_then(crate::domain::normalize_audio_sample_entry)
+}
+
+/// The stored audio streams of one row with the sample-entry labels its
+/// stored probe document carries, serialized for the catalogue, or `None`
+/// when the document adds nothing (another container, no usable label, the
+/// label already recorded, or either document unreadable).
+///
+/// Only the label moves. A stored stream takes it from the document's stream
+/// with the same audio ordinal and the same codec name, so a document that
+/// no longer describes the stored row labels nothing.
+pub fn audio_streams_with_stored_sample_entries(
+    probe_json: &str,
+    audio_streams: &str,
+) -> Option<String> {
+    let document = serde_json::from_str::<Value>(probe_json).ok()?;
+    let probed = parse_probe_json(&document).audio_streams;
+    let mut stored = serde_json::from_str::<Vec<AudioStream>>(audio_streams).ok()?;
+    let mut changed = false;
+    for stream in &mut stored {
+        let label = probed
+            .iter()
+            .find(|probed| probed.index == stream.index && probed.codec == stream.codec)
+            .and_then(|probed| probed.sample_entry.as_deref());
+        if let Some(label) = label {
+            if stream.sample_entry.as_deref() != Some(label) {
+                stream.sample_entry = Some(label.to_owned());
+                changed = true;
+            }
+        }
+    }
+    changed
+        .then(|| serde_json::to_string(&stored).ok())
+        .flatten()
 }
 
 fn int_field(stream: &Value, key: &str) -> Option<i64> {
@@ -2707,6 +2770,125 @@ pub(crate) mod tests {
             parse_probe_json(&valid_other).video_codec_tag.as_deref(),
             Some("avc1")
         );
+    }
+
+    /// The reference fault: an MP4 whose audio entry says `ac-3` while each
+    /// sample carries an AC-3 core frame and an E-AC-3 dependent frame.
+    /// ffprobe names the essence and still prints the container's label.
+    #[test]
+    fn audio_sample_entry_is_the_iso_bmff_label_beside_the_probed_codec() {
+        let stream = json!({
+            "codec_type": "audio", "codec_name": "eac3", "channels": 8,
+            "codec_tag_string": "ac-3", "codec_tag": "0x332d6361"
+        });
+        let mp4 = json!({
+            "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2" },
+            "streams": [stream.clone()]
+        });
+        let audio = &parse_probe_json(&mp4).audio_streams[0];
+        assert_eq!(audio.codec, "eac3");
+        assert_eq!(audio.sample_entry.as_deref(), Some("ac-3"));
+        assert!(audio.sample_entry_contradiction().is_some());
+
+        // The same key is not a sample entry anywhere else: Matroska has no
+        // tag, MPEG-TS prints a registration descriptor, and a document with
+        // no format object does not say what it is.
+        for format in [
+            Some("matroska,webm"),
+            Some("mpegts"),
+            Some("mp3"),
+            Some("mpeg"),
+            None,
+        ] {
+            let mut document = json!({ "streams": [stream.clone()] });
+            if let Some(format) = format {
+                document["format"] = json!({ "format_name": format });
+            }
+            assert_eq!(
+                parse_probe_json(&document).audio_streams[0].sample_entry,
+                None,
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_sample_entry_keeps_only_a_four_byte_label_in_its_own_case() {
+        let entry = |value: Value| {
+            let document = json!({
+                "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2" },
+                "streams": [{
+                    "codec_type": "audio", "codec_name": "aac",
+                    "codec_tag_string": value
+                }]
+            });
+            parse_probe_json(&document).audio_streams[0]
+                .sample_entry
+                .clone()
+        };
+        for label in ["mp4a", "ec-3", "ac-3", "fLaC", "Opus", ".mp3", "raw "] {
+            assert_eq!(entry(json!(label)).as_deref(), Some(label));
+        }
+        for value in [
+            Value::Null,
+            json!(7),
+            json!(""),
+            json!("0000"),
+            json!("[0][0][0][0]"),
+            json!("ms[0]U"),
+            json!("ac3"),
+            json!("ec-3x"),
+            json!("éc-3"),
+            json!("ac\n3"),
+        ] {
+            assert_eq!(entry(value.clone()), None, "{value}");
+        }
+        // A stored row is read through the same rule.
+        let stored: AudioStream = serde_json::from_value(json!({
+            "index": 0, "codec": "eac3", "channels": 8, "language": null,
+            "title": null, "default": true, "sample_entry": "not a label"
+        }))
+        .expect("stored audio stream");
+        assert_eq!(stored.sample_entry, None);
+        let legacy: AudioStream = serde_json::from_value(json!({
+            "index": 0, "codec": "eac3", "channels": 8, "language": null,
+            "title": null, "default": true
+        }))
+        .expect("legacy audio stream");
+        assert_eq!(legacy.sample_entry, None);
+        assert!(legacy.sample_entry_contradiction().is_none());
+        assert!(!serde_json::to_string(&legacy)
+            .expect("serialized")
+            .contains("sample_entry"));
+    }
+
+    /// Only the measured pair is a contradiction.
+    #[test]
+    fn only_an_ac3_entry_over_eac3_essence_is_a_contradiction() {
+        let stream = |codec: &str, entry: Option<&str>| AudioStream {
+            codec: codec.to_owned(),
+            sample_entry: entry.map(str::to_owned),
+            ..AudioStream::default()
+        };
+        let fault = stream("eac3", Some("ac-3"))
+            .sample_entry_contradiction()
+            .expect("the measured fault");
+        assert_eq!((fault.labelled, fault.carried), ("AC-3", "E-AC-3"));
+        for (codec, entry) in [
+            ("eac3", Some("ec-3")),
+            ("eac3", None),
+            ("ac3", Some("ac-3")),
+            ("ac3", Some("ec-3")),
+            ("aac", Some("mp4a")),
+            ("dts", Some("mp4a")),
+            ("truehd", Some("mlpa")),
+        ] {
+            assert_eq!(
+                stream(codec, entry).sample_entry_contradiction(),
+                None,
+                "{codec} in {entry:?}"
+            );
+        }
     }
 
     #[test]

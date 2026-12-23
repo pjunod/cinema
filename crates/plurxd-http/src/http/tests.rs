@@ -17410,6 +17410,227 @@ async fn progressive_remux_delivers_first_playable_video_and_selected_audio() {
     }
 }
 
+/// A file whose audio sample entry misnames its essence, end to end: the
+/// scanner records the label beside the probed codec, `/decision` answers a
+/// copy remux instead of direct play, and the progressive remux that plan
+/// names really does deliver the track under an `ec-3` entry whose `dec3`
+/// places the dependent substream. Nothing is encoded on the way.
+#[tokio::test]
+async fn an_ac3_labelled_eac3_file_is_scanned_decided_and_remuxed_under_its_own_entry() {
+    use plurx_core::fmp4::{
+        dolby_audio_sample_entry_facts, DolbyAudioSampleEntryFacts, FragmentReader, Unit,
+    };
+
+    plurx_core::testfixtures::require_ffmpeg();
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("mislabelled audio fixture");
+    let source = dir.path().join("ac3-labelled-eac3.mp4");
+    std::fs::write(&source, plurx_core::testfixtures::ac3_labelled_eac3_mp4(64)).expect("fixture");
+
+    let scan = plurx_core::scan::probe::probe(&source)
+        .await
+        .expect("scan source");
+    let [audio] = scan.audio_streams.as_slice() else {
+        panic!("one audio stream: {:?}", scan.audio_streams);
+    };
+    assert_eq!(audio.codec, "eac3");
+    assert_eq!(audio.channels, Some(8));
+    assert_eq!(audio.sample_entry.as_deref(), Some("ac-3"));
+    let metadata = std::fs::metadata(&source).expect("metadata");
+    let mtime = metadata
+        .modified()
+        .expect("modified")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("duration since");
+    let file = state
+        .store
+        .upsert_file(
+            seed.movie,
+            source.to_str().expect("UTF-8 fixture path"),
+            metadata.len() as i64,
+            mtime.as_secs() as i64,
+            &scan,
+        )
+        .await
+        .expect("catalogue fixture");
+
+    let caps = "acodec=aac,ac3,eac3&container=mp4&hdr=0";
+    let (status, decision) = call(
+        &app,
+        get(
+            &format!("/api/v1/files/{file}/decision?{caps}"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(decision["method"], "remux", "{decision}");
+    assert_eq!(decision["delivery"]["mode"], "remux", "{decision}");
+    assert_eq!(decision["delivery"]["aac"], false, "{decision}");
+    assert_eq!(
+        decision["reasons"],
+        json!([
+            "audio track is labelled AC-3 in this MP4 but carries E-AC-3; relabelled through \
+             copy delivery"
+        ]),
+        "{decision}"
+    );
+    let url = decision["delivery"]["url"].as_str().expect("remux URL");
+    assert_eq!(url, format!("/api/v1/files/{file}/stream.mp4"));
+
+    let response = app
+        .clone()
+        .oneshot(get(&format!("{url}?{caps}"), Some(&admin)))
+        .await
+        .expect("progressive response");
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body")
+        .to_bytes();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let mut reader = FragmentReader::new();
+    reader.push(&body);
+    let mut init = None;
+    let mut media_bytes = 0;
+    while let Some(unit) = reader.next_unit().expect("progressive fMP4") {
+        match unit {
+            Unit::Init(found) => init = Some(found),
+            Unit::Fragment(fragment) => media_bytes += fragment.bytes.len(),
+            Unit::Trailer => {}
+        }
+    }
+    assert_eq!(
+        dolby_audio_sample_entry_facts(&init.expect("init segment")).expect("Dolby entry"),
+        DolbyAudioSampleEntryFacts {
+            codec: "ec-3",
+            channels: 8,
+            joc_complexity: None,
+        }
+    );
+    assert!(
+        media_bytes > 64 * (2560 + 512),
+        "every access unit is copied: {media_bytes}"
+    );
+}
+
+/// The same fault on a track that is not the container's default: playing the
+/// default is untouched, and choosing the mislabelled track is a copy remux
+/// for the label's reason, with the choice carried in the plan.
+#[tokio::test]
+async fn a_selected_ac3_labelled_eac3_track_is_remuxed_for_its_label() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("media dir");
+    let path = dir.path().join("Second Track Mislabelled.mp4");
+    std::fs::write(&path, b"\x00\x00\x00\x18ftypmp42 placeholder").expect("media file");
+    let file = state
+        .store
+        .upsert_file(
+            seeded.movie,
+            &path.to_string_lossy(),
+            24,
+            1,
+            &ProbeResult {
+                duration_ms: Some(60_000),
+                container: Some("mp4".into()),
+                video_codec: Some("h264".into()),
+                width: Some(1920),
+                height: Some(1080),
+                audio_streams: vec![
+                    AudioStream {
+                        index: 0,
+                        codec: "aac".into(),
+                        channels: Some(2),
+                        language: Some("eng".into()),
+                        default: true,
+                        sample_entry: Some("mp4a".into()),
+                        ..Default::default()
+                    },
+                    AudioStream {
+                        index: 1,
+                        codec: "eac3".into(),
+                        channels: Some(8),
+                        sample_rate: Some(48_000),
+                        language: Some("fre".into()),
+                        sample_entry: Some("ac-3".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("file");
+    let caps = "vcodec=h264&acodec=aac,ac3,eac3&container=mp4&hdr=0";
+
+    for query in ["", "&audio=0"] {
+        let (status, body) = call(
+            &app,
+            get(
+                &format!("/api/v1/files/{file}/decision?{caps}{query}"),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["method"], "direct_play", "{query}: {body}");
+    }
+
+    let (status, selected) = call(
+        &app,
+        get(
+            &format!("/api/v1/files/{file}/decision?{caps}&audio=1"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{selected}");
+    assert_eq!(selected["method"], "remux", "{selected}");
+    assert_eq!(selected["delivery"]["aac"], false, "{selected}");
+    assert_eq!(
+        selected["delivery"]["url"],
+        format!("/api/v1/files/{file}/stream.mp4?audio=1"),
+        "{selected}"
+    );
+    assert!(
+        selected["reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons.iter().any(|reason| {
+                reason
+                    == "audio track is labelled AC-3 in this MP4 but carries E-AC-3; \
+                        relabelled through copy delivery"
+            })),
+        "{selected}"
+    );
+
+    // The item detail carries the fact a client would show.
+    let (status, detail) = call(
+        &app,
+        get(&format!("/api/v1/items/{}", seeded.movie), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let streams = detail["files"]
+        .as_array()
+        .and_then(|files| {
+            files
+                .iter()
+                .find(|entry| entry["id"] == file)
+                .map(|entry| entry["audio_streams"].clone())
+        })
+        .expect("the file's audio streams");
+    assert_eq!(streams[1]["codec"], "eac3", "{streams}");
+    assert_eq!(streams[1]["sample_entry"], "ac-3", "{streams}");
+}
+
 /// A caller-selected audio track must replace the policy default before
 /// capability evaluation. This is the retained regression for #265: with
 /// the production selection handling removed, the second request silently
@@ -24166,6 +24387,7 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 bitrate: Some(56_000_000),
                 audio_streams: vec![AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,
@@ -24199,6 +24421,7 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 bitrate: Some(5_000_000),
                 audio_streams: vec![AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,
@@ -24411,6 +24634,7 @@ async fn facts_skip_photos_and_folders() {
                 bitrate: Some(8_000_000),
                 audio_streams: vec![plurx_core::domain::AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,

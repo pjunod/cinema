@@ -1325,6 +1325,7 @@ fn remux_omission_uses_the_preferred_audio_instead_of_stream_zero() {
 
     let track = |index: i64, language: &str, default: bool| AudioStream {
         stream_id: None,
+        sample_entry: None,
         commentary: false,
         descriptions: false,
         profile: None,
@@ -1387,6 +1388,7 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
         audio_streams: vec![
             AudioStream {
                 stream_id: None,
+                sample_entry: None,
                 commentary: false,
                 descriptions: false,
                 profile: None,
@@ -1401,6 +1403,7 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
             },
             AudioStream {
                 stream_id: None,
+                sample_entry: None,
                 commentary: false,
                 descriptions: false,
                 profile: None,

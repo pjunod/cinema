@@ -492,6 +492,163 @@ fn continuous_avc_facts_come_from_the_actual_single_sample_entry() {
 }
 
 /// Everything a feed produces, in order.
+/// The link the audio sample-entry decision depends on. A file whose `ac-3`
+/// entry misnames E-AC-3 samples is taken off direct play because any copy
+/// the server writes is labelled by its packager, not by the source's entry.
+/// This is that claim, on the copy pipe's own argv: for an input labelled
+/// `ac-3` whose samples each hold an AC-3 core and an E-AC-3 dependent frame,
+/// the init segment carries an `ec-3` entry, and its `dec3` describes the
+/// 5.1 core plus a dependent substream placing the Lrs/Rrs pair: 8 channels.
+///
+/// FFmpeg writes that entry from the packets, which is why every copy output
+/// carries `delay_moov`: without it the same copy has no packet to read when
+/// the `moov` is due, and fails instead of mislabelling.
+#[test]
+fn a_copy_of_ac3_labelled_eac3_is_written_under_an_ec3_entry_for_all_eight_channels() {
+    use crate::domain::AudioStream;
+    use crate::playback::{decide, AudioAction, DeviceProfile, PlaybackMethod, RenderCaps};
+    use crate::transcode::{copy_pipe_args_with_audio_delivery, CopyVideoOptions, Pacing};
+
+    crate::testfixtures::require_ffmpeg();
+    let dir = tempfile::tempdir().expect("fixture dir");
+    let path = dir.path().join("ac3-labelled-eac3.mp4");
+    std::fs::write(&path, crate::testfixtures::ac3_labelled_eac3_mp4(64)).expect("fixture");
+
+    // The fixture is the fault: the container says AC-3, the probe E-AC-3.
+    let probed: serde_json::Value = serde_json::from_slice(&run(Command::new(ffprobe())
+        .args([
+            "-v",
+            "error",
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "json",
+        ])
+        .arg(&path)))
+    .expect("ffprobe document");
+    let probed = crate::scan::probe::parse_probe_json(&probed).audio_streams;
+    let [stream] = probed.as_slice() else {
+        panic!("one audio stream: {probed:?}");
+    };
+    assert_eq!(
+        (
+            stream.codec.as_str(),
+            stream.channels,
+            stream.sample_entry.as_deref()
+        ),
+        ("eac3", Some(8), Some("ac-3"))
+    );
+    assert!(stream.sample_entry_contradiction().is_some());
+    let source_entry = {
+        let bytes = std::fs::read(&path).expect("fixture bytes");
+        let at = bytes
+            .windows(4)
+            .position(|window| window == b"stsd")
+            .expect("sample description");
+        bytes[at + 16..at + 20].to_vec()
+    };
+    assert_eq!(source_entry, b"ac-3");
+
+    // Decide it as a passthrough box does, and build the copy that decision
+    // asks for with the production argv.
+    let mut source = crate::testfixtures::hevc_media_file(path);
+    source.container = Some("mp4".into());
+    source.video_codec = None;
+    source.video_profile = None;
+    source.audio_streams = vec![AudioStream {
+        index: 0,
+        default: true,
+        ..stream.clone()
+    }];
+    let tv = DeviceProfile::from_caps_v2(
+        &serde_json::from_str(
+            r#"{"v":2,"video":[{"codec":"hevc"}],"audio":["aac","ac3","eac3"],
+                "containers":["mkv","mp4"],
+                "audio_sinks":[{"codec":"eac3","max_channels":8,"passthrough":true,
+                                "sample_rates_hz":[48000]}]}"#,
+        )
+        .expect("caps"),
+    );
+    let decision = decide(&source, &tv, &RenderCaps::proven(true));
+    assert_eq!(
+        decision.method,
+        PlaybackMethod::Remux,
+        "{:?}",
+        decision.reasons
+    );
+    assert_eq!(
+        decision.delivered_audio.action,
+        AudioAction::Copy {
+            codec: "eac3".to_owned(),
+            channels: 8
+        }
+    );
+    let argv = copy_pipe_args_with_audio_delivery(
+        &source,
+        0.0,
+        None,
+        decision.transcode_audio,
+        Pacing::unpaced(),
+        CopyVideoOptions::new(false, false),
+        Some(&decision.delivered_audio),
+    );
+    assert!(
+        argv.windows(2).any(|pair| pair == ["-c:a", "copy"]),
+        "{argv:?}"
+    );
+    let movflags = argv
+        .iter()
+        .position(|arg| arg == "-movflags")
+        .map(|at| argv[at + 1].clone())
+        .expect("copy output movflags");
+    assert!(movflags.contains("delay_moov"), "{movflags}");
+
+    let bytes = run(Command::new(ffmpeg()).args(&argv));
+    let (init, fragments, _) = read_all(&bytes);
+    assert_eq!(
+        dolby_audio_sample_entry_facts(&init).expect("Dolby decoder configuration"),
+        DolbyAudioSampleEntryFacts {
+            codec: "ec-3",
+            channels: 8,
+            joc_complexity: None,
+        }
+    );
+    // The record itself: 640 kbit/s, one independent substream; 48 kHz with
+    // the core's bsid 6; 3/2 with LFE; one dependent substream at Lrs/Rrs.
+    let dec3 = init
+        .bytes
+        .windows(4)
+        .position(|window| window == b"dec3")
+        .expect("dec3 record");
+    assert_eq!(
+        init.bytes[dec3 + 4..dec3 + 10],
+        [0x14, 0x00, 0x0C, 0x0F, 0x02, 0x02]
+    );
+    assert!(
+        !init.bytes.windows(4).any(|window| window == b"dac3"),
+        "the AC-3 record does not survive the copy"
+    );
+    // Nothing was encoded: every access unit's bytes went through.
+    let copied: usize = fragments.iter().map(|fragment| fragment.bytes.len()).sum();
+    assert!(copied > 64 * (2560 + 512), "{copied}");
+
+    // The reason every copy output asks for `delay_moov`.
+    let mut eager = argv.clone();
+    let at = eager
+        .iter()
+        .position(|arg| arg == "-movflags")
+        .expect("copy output movflags");
+    eager[at + 1] = movflags.replace("+delay_moov", "");
+    let refused = Command::new(ffmpeg())
+        .args(&eager)
+        .output()
+        .expect("running ffmpeg");
+    assert!(
+        !refused.status.success(),
+        "an eager moov cannot describe this stream"
+    );
+}
+
 fn read_all(feed: &[u8]) -> (Init, Vec<Fragment>, bool) {
     let mut reader = FragmentReader::new();
     reader.push(feed);
