@@ -20166,12 +20166,20 @@ async fn replicated_analysis_handoff_is_atomic_and_fenced() {
         .submit_fragment_index_analysis(&replacement_claim, &replacement_job, 31)
         .await
         .expect("submit replacement source identity"));
+    // The replacement is submitted and its job has not finished: the settle
+    // that finds nothing due must not make every node apply an empty update.
+    let before_idle_settle = contract_applied_index(&client).await;
     assert_eq!(
         store
             .settle_analysis_requests(32)
             .await
             .expect("settle replacement request"),
         0
+    );
+    assert_eq!(
+        contract_applied_index(&client).await,
+        before_idle_settle,
+        "a settle with nothing due must replicate nothing"
     );
 
     store
@@ -30108,6 +30116,14 @@ async fn hiqlite_settle_retires_requests_of_a_node_membership_removed() {
             .expect("row")
             .state,
         "queued"
+    );
+    // Nothing is owed now, though the removed node is still on record.
+    let before_idle_settle = contract_applied_index(&raw).await;
+    store.settle_analysis_requests(21).await.expect("settle");
+    assert_eq!(
+        contract_applied_index(&raw).await,
+        before_idle_settle,
+        "a settle with no removed node's request must replicate nothing"
     );
 }
 

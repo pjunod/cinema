@@ -2001,6 +2001,7 @@ paths = [
   "scripts/web-hls-startup-browser-check",
   "scripts/subtitle-readiness-browser-check",
   "scripts/js-check",
+  "scripts/playwright-node",
   "scripts/web-jsconfig",
   "scripts/web-shape-check",
   "scripts/web-types",

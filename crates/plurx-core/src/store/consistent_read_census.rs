@@ -105,7 +105,10 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     ("hiqlite_dv_conversion.rs", 13),
     // One capture census for local finite trial admission.
     ("hiqlite_dvr.rs", 20),
-    ("hiqlite_fragment_index_cluster.rs", 35),
+    // Each settle pass asks whether a finished job or a removed node's request
+    // is owed before it replicates either update. A lagging replica could
+    // answer no and leave committed work unsettled: two reads.
+    ("hiqlite_fragment_index_cluster.rs", 37),
     ("hiqlite_import.rs", 4),
     ("hiqlite_remote.rs", 4),
     ("hiqlite_invitations.rs", 22),
