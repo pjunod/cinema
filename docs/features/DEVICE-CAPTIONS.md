@@ -1,12 +1,13 @@
 # Captions recognized on the viewer's device
 
-**Status:** open — built; no device run yet · **Updated:** 2026-12-22
+**Status:** open — Apple and Android built; no device run yet · **Updated:** 2026-12-22
 
 iPhone, iPad and Apple TV can caption the soundtrack with Apple's own
 recognizer (`SpeechAnalyzer` and `SpeechTranscriber`, iOS and tvOS 26). The
 device's hardware does the work. Captions stay in the app's memory: they are
 never uploaded, written to disk or shared, and there is no network recognizer
-fallback.
+fallback. Android phones, tablets and televisions can do the same with the
+platform's on-device recognizer; see [Android](#android).
 
 **Built; not yet run on a real device.** It has compiled and passed unit tests
 on simulators with a stand-in recognizer. Nothing below about speed, accuracy
@@ -62,6 +63,59 @@ No speech permission is declared or requested: the SDK ties the usage string to
 - The server spends one CPU thread per window (foreground helper admission),
   decodes one window at a time for each viewer and file, stops when the client
   goes away, and sends about 32 KB/s while captions are on.
+
+## Android
+
+Android uses `SpeechRecognizer.createOnDeviceSpeechRecognizer` and never
+`createSpeechRecognizer`, whose provider may send audio off the device. The
+window's samples reach it through a pipe (`EXTRA_AUDIO_SOURCE`, segmented
+session, word timing). Nothing is played through a speaker or a microphone, no
+audio or caption is written to a file, and plurx bundles no model or library
+for it. The offer rules, the server route, the look-ahead numbers, seeks,
+soundtrack changes, retries, notices and download consent are those above.
+
+**Real limits:**
+
+- Android 14 (API 34) or newer. Android 12 has the recognizer but cannot take
+  supplied audio; Android 13 takes it but reports no word times, so nothing
+  could be placed on the film clock. The app still installs on Android 9.
+- The recognizer is a system component chosen by the device maker. It may be
+  missing, especially on televisions and devices without Google services, and
+  its languages and quality vary. The menu entry then says why.
+- Supplied audio, segmented sessions, word timing and formatting are all
+  optional for a provider. One that returns no usable word times, or answers
+  for the first utterance only, turns captions off with that reason.
+- Android reports where a word starts, not where it ends. A word ends at the
+  next one, or after 0.6 seconds.
+- Android requires `RECORD_AUDIO` of `SpeechRecognizer` callers. It is asked for
+  only when the viewer chooses device captions (or times the clip), and the app
+  never opens the microphone. The manifest marks the microphone hardware not
+  required, so televisions stay compatible.
+- Heat is read from `PowerManager` (severe or Battery Saver shortens the
+  look-ahead to 45 seconds, critical pauses). Android 9 reports no thermal
+  status, and cannot run the recognizer either.
+- A system download the recognizer only schedules reports no progress; the
+  viewer is told to choose captions again later.
+- Picture in Picture does not show them. A caption delivery offset applies only
+  where the server's delivery applies it (not direct play).
+
+**Differs from Apple:** the permission, the OS floor, the word end times, and a
+recognizer that cannot do the job is stopped at once rather than retried.
+
+**Unverified on any Android device:**
+
+1. Which phones and TV boxes report an on-device recognizer, and its languages.
+2. That the provider accepts piped audio, the segmented session and word
+   timing, and that its times run from the start of the session.
+3. Whether it demands the microphone permission, or refuses a supplied source
+   even with it, and whether Android shows a microphone indicator.
+4. The model download dialog, progress and the scheduled case.
+5. Speed (a provider may read the audio only in real time, which would leave no
+   look-ahead after a seek), and whether it ever stops answering.
+6. Accuracy, cue timing, punctuation, battery, heat and memory beside 4K HDR.
+7. That one recognizer per window does not answer busy or too many requests.
+8. Behaviour with the app in the background.
+9. That Play accepts the microphone permission declaration for this use.
 
 ## Settings → Developer → On-device captions
 

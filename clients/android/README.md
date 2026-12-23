@@ -366,6 +366,11 @@ recomputed on every decision, because unplugging HDMI changes the answer.
 
 ## What works
 
+- **Captions on this device** (Android 14+, where the system has an on-device
+  speech recognizer): when no subtitle track fits, the soundtrack is transcribed
+  on the device and nothing is uploaded or kept. Asks for the microphone
+  permission Android requires of recognizers, without opening the microphone.
+  [What it does and what is unverified](../../docs/features/DEVICE-CAPTIONS.md#android).
 - **HDHomeRun Live TV** — channel selection, pause/resume, mute, fullscreen and
   stop on a dedicated H.264/AAC live player. No library watch-progress writes.
   *Enable Live TV* is the first card in Settings → Live TV (it left Developer

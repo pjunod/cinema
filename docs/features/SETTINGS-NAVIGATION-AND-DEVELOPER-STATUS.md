@@ -180,7 +180,8 @@ Developer screens are gone; their items moved the same way.
 
 ## Developer lifecycle — every card graduates
 
-2026-12-22: the Apple apps have a Developer heading again, holding one advisory
+2026-12-22: the Apple and Android apps have a Developer heading again, holding
+one advisory
 entry with no switch, [On-device captions](DEVICE-CAPTIONS.md). It leaves once
 the feature is measured on devices.
 
