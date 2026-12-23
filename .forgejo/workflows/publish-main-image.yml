@@ -1,0 +1,136 @@
+name: publish main image
+
+# Every merge to main publishes the image the fleet deploys: `make
+# docker-image-up` pulls `:main`, and `make docker-up` finds the same image
+# under its commit's `build-` tag instead of compiling. The owner asked for
+# this on 2026-12-22; it replaces the "a merge starts no image build" half of
+# the 2026-09-29 ruling. It starts no test sweep: `:main` means built from
+# main and smoke-tested, not qualified.
+#
+# Forgejo queues every run of a group that does not cancel and later runs all
+# of them, oldest first. So a run does not build the commit that started it: it
+# checks out whatever main is when it reaches a runner, and scripts/registry-push
+# exits at once if `:main` already carries that commit. A burst of merges then
+# costs one build in progress and one for the newest commit. Cancelling instead
+# would let steady merging starve every build. Forgejo 17 ignores a job-level
+# group, so this one is on the workflow.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: publish-main-image-on-merge
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish main image (Forgejo registry)
+    if: github.server_url != 'https://github.com' && github.ref == 'refs/heads/main'
+    runs-on: [ci-nonvoter-release-amd64]
+    timeout-minutes: 90
+    steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      # main as it is now, not github.sha: see the note at the top. The full
+      # history proves `:main` only moves forward.
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0
+      # The runner's own named builder, so the Cargo cache mounts survive.
+      - id: buildx-cache
+        uses: ./.github/actions/buildx-cache
+        with:
+          lane: main-image
+      - name: Bound the main publisher builder before compilation
+        env:
+          BUILDER: ${{ steps.buildx-cache.outputs.builder-name }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILDER" =~ ^plurx-[a-z0-9_.-]+$ ]] || exit 1
+          builder_info="$(docker buildx inspect "$BUILDER" | python3 -c 'import sys; data = sys.stdin.buffer.read(65537); len(data) <= 65536 or sys.exit("Buildx inspection exceeds 64 KiB"); sys.stdout.buffer.write(data)')"
+          printf '%s\n' "$builder_info" | awk -v expected="$BUILDER" '
+            /^Nodes:[[:space:]]*$/ { nodes = 1 }
+            !nodes && /^[[:space:]]*Name[[:space:]]*:/ {
+              names++
+              if ($0 !~ /^Name:[[:space:]]+/) invalid = 1
+              value = $0
+              sub(/^Name:[[:space:]]*/, "", value)
+              sub(/[[:space:]]*$/, "", value)
+              if (value != expected) invalid = 1
+            }
+            !nodes && /^[[:space:]]*Driver[[:space:]]*:/ {
+              drivers++
+              if ($0 !~ /^Driver:[[:space:]]+/) invalid = 1
+              value = $0
+              sub(/^Driver:[[:space:]]*/, "", value)
+              sub(/[[:space:]]*$/, "", value)
+              if (value != "docker-container") invalid = 1
+            }
+            END { if (names != 1 || drivers != 1 || !nodes || invalid) exit 1 }
+          '
+          container="buildx_buildkit_${BUILDER}0"
+          test "$(docker inspect --format '{{.Name}}' "$container")" = "/$container"
+          # This dedicated nonvoter builder shares the verified 20-GiB budget.
+          # Bound its sibling container independently of the runner service.
+          docker update --memory 20g --memory-swap 20g --pids-limit 4096 --cpuset-cpus 0-3 --cpu-period 100000 --cpu-quota 400000 "$container"
+          test "$(docker inspect --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.CpuQuota}} {{.HostConfig.CpuPeriod}} {{.HostConfig.CpusetCpus}} {{.HostConfig.PidsLimit}}' "$container")" = '21474836480 21474836480 400000 100000 0-3 4096'
+      - uses: https://github.com/docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          username: fleet
+          password: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
+      - name: Build main once and publish it
+        env:
+          BUILDX_BUILDER: ${{ steps.buildx-cache.outputs.builder-name }}
+          PLURX_REGISTRY: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          PLURX_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          PLURX_BUILD_SHA="$(git rev-parse HEAD)"
+          export PLURX_BUILD_SHA PLURX_BUILD_REF="$PLURX_BUILD_SHA"
+          scripts/registry-push
+      - name: Bound persistent BuildKit state
+        if: always() && steps.buildx-cache.outputs.local == 'true'
+        env:
+          BUILDER_NAME: ${{ steps.buildx-cache.outputs.builder-name }}
+        run: scripts/ci-buildkit-prune "$BUILDER_NAME" 50
+      # The registry has the image. Keep only `:main`, whose layers the next
+      # run reuses, or this host's Docker would gain one image per build.
+      - name: Remove local copies of published images
+        if: always()
+        env:
+          REPOSITORY: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurxd
+        run: |
+          set -euo pipefail
+          docker image ls --format '{{.Repository}}:{{.Tag}}' "$REPOSITORY" \
+            | { grep -E ':(sha|build)-[0-9a-f]+' || true; } \
+            | xargs -r docker image rm
+          docker image prune --force --filter label=tv.plurx.plurxd-variant=cluster

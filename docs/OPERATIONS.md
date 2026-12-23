@@ -367,15 +367,13 @@ ssh lab3 'cat /opt/noirr/plurx-agent/.forgejo-registry-token' |
     --username fleet --password-stdin'
 ```
 
-Only a manual Forgejo dispatch on `main` (`publish-qualified-main.yml`, which
-needs a qualification receipt, or `ci.yml`) can reach
-`publish merged image (Forgejo registry)`. A merge starts no runtime sweep
-or image build, as P-01 option (a) requires. The `ci.yml` job waits for
-the full validation fan-out (the qualified-main job checks a qualification receipt instead), builds once on an X64 runner, verifies the
-immutable registry copy, and only then moves the fleet tag. It publishes
-`sha-<12hex>` for rollback and `main` for the newest merge of a qualified
-effort head (the clean merge into the `main` it landed on; the qualified
-tree itself when `main` had not moved). A dispatch on another branch and a `v*` tag cannot reach this job.
+Every merge to `main` runs `publish-main-image.yml` (owner's decision,
+2026-12-22). It builds the newest `main` once on an X64 runner, smoke-tests
+the registry copy, and publishes `sha-<12hex>` for rollback,
+`build-<sha>-amd64-cluster` for `make docker-up`, and then `main`, which only
+moves forward. Merges that land during a build share the next one. No test
+sweep runs, so `main` means built and smoke-tested, not qualified; the manual
+`publish-qualified-main.yml` and `ci.yml` publishers remain for that.
 Versioned releases own `latest`; fleet images never overwrite that alias.
 The 2026-09-29 trigger decision and its first-tag limits are recorded in
 [LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md](ci/LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md)
@@ -430,7 +428,7 @@ restart. Replacement remains serial: pull · startup-budget proof · no-build
 ```bash
 cd /opt/noirr/plurx
 git fetch origin
-git switch --detach origin/main # must match the revision in the fleet image
+git switch --detach origin/main # may be ahead of the fleet image
 make docker-image-up
 curl -fsS http://127.0.0.1:32400/readyz
 curl -fsS http://127.0.0.1:32400/api/v1/server
@@ -438,15 +436,14 @@ curl -fsS http://127.0.0.1:32400/api/v1/server
 
 `make docker-image-up` pulls `plurxd`, freezes its immutable local image ID,
 and reads `org.opencontainers.image.revision` from that ID rather than from the
-moving tag. The label must be nonempty and exactly match a tracked-clean
-checkout's `HEAD`; the server and discovery companion must both resolve to the
+moving tag. The label must name a tracked-clean checkout's `HEAD`,
+or an ancestor of it with the same startup limits and `deploy/` files that is
+not older than the running container; the server and discovery companion must both resolve to the
 same frozen ID. Only then does the target derive one startup period from the
 resolved Compose/TOML/environment configuration, prove that exact value, and
 apply it with `docker compose up -d --no-build --pull never`. An identity,
-configuration, or budget failure leaves the running voter untouched. If
-`origin/main` moved ahead of the published fleet tag, use the image revision
-printed by the refusal or wait for publication rather than bypassing the
-check.
+configuration, or budget failure leaves the running voter untouched and says
+what to do.
 
 **Rollback by digest-bearing tag, not by rebuilding an old tree on every
 node.** Replace `main` in `deploy/.env` with the known-good

@@ -371,16 +371,19 @@ curl -fsS http://127.0.0.1:32400/readyz
 On a replicated cluster, run `make docker-image-up` and the readiness probe on
 one voter at a time, and require `/readyz` to return 200 before advancing. The
 target pulls while the existing voter runs, freezes the pulled image ID, and
-requires its nonempty `org.opencontainers.image.revision` OCI label to match
-the clean checkout before any checkout-owned budget proof runs. It also
+checks its `org.opencontainers.image.revision` OCI label against the clean
+checkout before any checkout-owned budget proof runs. The image may be the
+checked-out commit, or an ancestor of it when the startup limits and `deploy/`
+files are the same in both and the running container is not newer. It also
 requires the server and discovery companion to resolve to that same frozen ID.
 Only then does it derive and prove one exact startup period and cross the quorum
 boundary with `compose up --no-build --pull never`.
 
-The post-merge Forgejo job runs `scripts/registry-push` after the complete
-`main` validation fan-out. It publishes the moving `main` tag only after the
-immutable `sha-<12hex>` image passes its registry-side identity and smoke
-checks. Versioned releases keep the separate `latest` alias. Use the immutable
+Every merge to `main` runs `scripts/registry-push` in Forgejo. It publishes the
+moving `main` tag only after the immutable `sha-<12hex>` image passes its
+registry-side identity and smoke checks, and never moves it back. `main` is
+therefore usually a few merges behind right after a merge, which
+`make docker-image-up` allows. Versioned releases keep the separate `latest` alias. Use the immutable
 tag for rollback:
 
 ```bash
@@ -393,10 +396,9 @@ make docker-image-up
 curl -fsS http://127.0.0.1:32400/readyz
 ```
 
-The 40-character checkout SHA and the image's `sha-` tag must name the same
-commit. A mismatch is refused before the startup-budget checker or replacement
-runs; use the exact revision printed by the target rather than guessing which
-commit a moving tag contains.
+For a rollback, the 40-character checkout SHA and the image's `sha-` tag must
+name the same commit. Otherwise an image older than the running container is
+refused before the startup-budget checker or replacement runs.
 
 If the registry is unavailable, the tracked `build:` block remains the local
 fallback. Build the checked-out revision with `make docker-up`; it preserves
@@ -453,8 +455,8 @@ Things to know:
 Exported in the environment (it does not read `deploy/.env`),
 `PLURX_IMAGE_REPOSITORY` is also the repository `scripts/registry-push`
 publishes versioned `sha-<12hex>` and `main` images to (see "Pull a prebuilt
-fleet image" above). `build-` tags are separate: a host's own build of a
-commit, not a published image.
+fleet image" above). It also publishes each under its commit's `build-` tag, so
+`make docker-up` pulls the CI build when there is one.
 
 ### Project name
 

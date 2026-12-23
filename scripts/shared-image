@@ -41,7 +41,8 @@ Sharing applies only when it is safe to name the image by its commit:
   host override's `image:`) is a different image from the shared one, so it is
   neither replaced by a pulled image nor published as one.
 
-`build-` tags are a host's own build of a commit. Neither subcommand can fail
+`build-` tags are a build of a commit, by a host or by scripts/registry-push
+in this project's CI. Neither subcommand can fail
 a deploy: an unreachable or unauthenticated registry, a refused push or any
 unexpected error is reported in one line on stderr and the deploy carries on
 with the local build.

@@ -50,7 +50,9 @@ more were found while executing it; they follow the five.
    no-schedule rule still holds, so `publish_main` is instead reachable only
    from an operator's `workflow_dispatch` on `refs/heads/main`. A merge alone
    still builds and publishes nothing. The full CI fan-out must pass before
-   that dispatch publishes the `sha-` image.
+   that dispatch publishes the `sha-` image. **2026-12-22:** the owner asked for
+   the image on every merge; `publish-main-image.yml` builds and smoke-tests it.
+   The no-sweep half of the ruling stands, and `ci.yml` is unchanged.
 2. **There *is* a server-side release gate; it is the weekly cadence that
    does not exist.** §4.5 says "nothing equivalent exists for the server".
    `make release-check` (`Makefile:1584-1592`) refuses a dirty tree, an
@@ -523,8 +525,8 @@ named as the fleet-wide form of the same question.
 - **Do not treat production counters as the replacement for a regression
   test.** They supplement (review §5.3, assessment row 4.4); a counter reports
   the field, a test refuses the merge.
-- **Do not add a `push: branches: [main]` trigger** to make `publish_main`
-  reachable. That is the ruling DEVELOPMENT_PIPELINE.md records; the bounded
+- **Do not add a `push: branches: [main]` trigger** to `ci.yml` to make
+  `publish_main` reachable. That is the ruling DEVELOPMENT_PIPELINE.md records; the bounded
   alternative is the schedule in
   [RUST-TEST-EXECUTION-POLICY.md](RUST-TEST-EXECUTION-POLICY.md) §3.1(b).
 - **Do not make a release tag the deployment qualification.** The `sha-` image

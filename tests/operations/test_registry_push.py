@@ -20,11 +20,14 @@ case "$1 $2" in
     if [[ "$SCENARIO" == missing || ( "$SCENARIO" == build && ! -f "$BUILT" ) ]]; then echo 'manifest unknown' >&2; exit 1; fi
     if [[ "$SCENARIO" == moved && -f "$PULLED" ]]; then echo "Digest: $OTHER"; else echo "Digest: $DIGEST"; fi ;;
   'pull --platform') touch "$PULLED" ;;
+  'pull --quiet')
+    if [[ -z "${PUBLISHED-}" ]]; then echo 'manifest unknown' >&2; exit 1; fi
+    if [[ "$PUBLISHED" == unreachable ]]; then echo 'connection refused' >&2; exit 1; fi ;;
   'image inspect')
     case "$4" in
       '{{.Id}}') if [[ "$SCENARIO" == conflict ]]; then echo "$OTHER"; else echo "$EXPECTED"; fi ;;
       *Architecture*) echo linux/amd64 ;;
-      *revision*) echo "$PLURX_BUILD_SHA" ;;
+      *revision*) if [[ "$5" == *:main ]]; then echo "$PUBLISHED"; else echo "$PLURX_BUILD_SHA"; fi ;;
       *source*) echo "$PLURX_SOURCE_URL" ;;
       *) exit 2 ;;
     esac ;;
@@ -103,6 +106,7 @@ class RegistryPushCase(unittest.TestCase):
             smoke = root / "scripts/container-smoke"
             smoke.write_text('#!/bin/sh\necho "smoke $1" >> "$TRANSCRIPT"\n')
             smoke.chmod(0o755)
+            env_shared = f"build-{sha}-amd64-cluster"
             for override, repository in ((None, None),
                                          ("mirror.invalid:5000/custom/media-runtime", None),
                                          (None, "registry.example:5000/you/plurxd")):
@@ -139,6 +143,56 @@ class RegistryPushCase(unittest.TestCase):
                     image = repository or "registry.invalid:3000/noirr/plurxd"
                     smoke_index = calls.index("smoke " + image + ":sha-" + sha[:12])
                     self.assertGreater(calls.index("tag " + image + ":sha-" + sha[:12] + " " + image + ":main"), smoke_index)
+                    # docker-up finds the image by commit, before :main names it.
+                    shared = calls.index("push " + image + ":" + env_shared)
+                    self.assertGreater(shared, smoke_index)
+                    self.assertLess(shared, calls.index("push " + image + ":main"))
+                    self.assertIn(" --load ", builds[0])
+
+    def test_main_only_moves_forward(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                   "-c", "core.hooksPath=/dev/null"]
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True)
+
+            def commit(message):
+                subprocess.run([*git, "commit", "--allow-empty", "-qm", message], cwd=root, check=True)
+                return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+            old, sha, new = commit("old"), commit("this"), commit("new")
+            subprocess.run(["git", "checkout", "-q", "-b", "side", old], cwd=root, check=True)
+            side = commit("side")
+            subprocess.run(["git", "checkout", "-q", "--detach", sha], cwd=root, check=True)
+            (root / "scripts").mkdir()
+            for path, body in ((root / "docker", DOCKER),
+                               (root / "scripts/container-smoke", "#!/bin/sh\n")):
+                path.write_text(body)
+                path.chmod(0o755)
+            # published: (exit code, builds, pushes the commit's tags, moves :main)
+            for published, expected in ((old, (0, True, True, True)),
+                                        (sha, (0, False, False, False)),
+                                        (new, (0, True, True, False)),
+                                        (side, (1, True, True, False)),
+                                        ("f" * 40, (1, True, True, False)),
+                                        ("unreachable", (1, False, False, False))):
+                with self.subTest(published=published):
+                    transcript = root / f"{published}.log"
+                    env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
+                               PLURX_REGISTRY="registry.invalid", PLURX_BUILD_SHA=sha,
+                               PLURX_BUILD_REF=sha, PLURX_SOURCE_URL="https://forge.invalid/repo",
+                               DIGEST=DIGEST, EXPECTED=IMAGE_ID, OTHER=OTHER, SCENARIO="build",
+                               PUBLISHED=published, BUILT=str(root / f"{published}.built"),
+                               PULLED=str(root / f"{published}.pulled"), TRANSCRIPT=str(transcript))
+                    env.pop("PLURX_EXPECTED_IMAGE_ID", None)
+                    env.pop("PLURX_IMAGE_REPOSITORY", None)
+                    result = subprocess.run([str(SCRIPT)], cwd=root, env=env, text=True, capture_output=True)
+                    calls = transcript.read_text().splitlines()
+                    self.assertEqual((result.returncode,
+                                      any(call.startswith("build ") for call in calls),
+                                      any(call.startswith("push ") and ":build-" in call for call in calls),
+                                      any(call.startswith("push ") and call.endswith(":main") for call in calls)),
+                                     expected, result.stderr)
 
     def test_verified_publication_requires_the_reviewed_manifest_and_configuration(self):
         with tempfile.TemporaryDirectory() as temp:

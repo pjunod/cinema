@@ -41,6 +41,19 @@ is_missing_ref() {
     { grep -Fq "$ref" "$err" && grep -Eqi '(^|[[:space:]:])not found([[:space:].:]|$)' "$err"; }
 }
 
+# The commit `:main` carries now, or nothing before the first publication.
+published_revision() {
+  if docker pull --quiet --platform "linux/$EXPECTED_ARCH" "$FLEET_REF" \
+      > /dev/null 2> inspect.err; then
+    docker image inspect --format \
+      '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$FLEET_REF"
+  elif ! is_missing_ref "$FLEET_REF" inspect.err; then
+    cat inspect.err >&2
+    echo "cannot read $FLEET_REF; refusing to publish" >&2
+    return 1
+  fi
+}
+
 index_digest() {
   docker buildx imagetools inspect "$1" \
     | sed -n 's/^Digest:[[:space:]]*//p' | head -1
@@ -69,7 +82,8 @@ ensure_immutable() {
     echo "reusing existing immutable image $IMMUTABLE_REF"
   elif is_missing_ref "$IMMUTABLE_REF" inspect.err; then
     # Fleet voters pull this image: it carries cluster support.
-    docker build \
+    # --load: a docker-container builder otherwise keeps the result to itself.
+    docker build --load \
       --build-arg PLURXD_VARIANT=cluster \
       --build-arg PLURX_MEDIA_RUNTIME_REPOSITORY="${PLURX_MEDIA_RUNTIME_REPOSITORY:-ghcr.io/pjunod/cinema-media-runtime}" \
       --build-arg PLURX_BUILD_REF="$REF" \
@@ -86,6 +100,16 @@ ensure_immutable() {
     exit 1
   fi
 }
+
+# `:main` moves last, so if it already carries this commit there is nothing
+# left to publish. A queued run that a newer build overtook ends here.
+if [[ -z ${PLURX_EXPECTED_IMAGE_ID+x} ]]; then
+  published="$(published_revision)"
+  if [[ "$published" == "$FULL_SHA" ]]; then
+    echo "$FLEET_REF already carries $FULL_SHA"
+    exit 0
+  fi
+fi
 
 if [[ ${PLURX_EXPECTED_IMAGE_ID+x} ]]; then
   [[ "$PLURX_EXPECTED_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || {
@@ -110,6 +134,25 @@ else
   immutable_digest="$(index_digest "$IMMUTABLE_REF")"
   test -n "$immutable_digest"
   publish_from="$IMMUTABLE_REF"
+fi
+
+# The name `make docker-up` looks for before it compiles (scripts/shared-image).
+SHARED_REF="$IMAGE:build-$FULL_SHA-$EXPECTED_ARCH-cluster"
+docker tag "$publish_from" "$SHARED_REF"
+docker push "$SHARED_REF"
+
+# `:main` only moves forward: a database that has run newer code may not open
+# in older code, and a slow or repeated run can finish after a newer one.
+published="$(published_revision)"
+if [[ -n "$published" && "$published" != "$FULL_SHA" ]]; then
+  if git merge-base --is-ancestor "$FULL_SHA" "$published" 2>/dev/null; then
+    echo "published $IMMUTABLE_REF; $FLEET_REF already carries the newer $published"
+    exit 0
+  fi
+  git merge-base --is-ancestor "$published" "$FULL_SHA" || {
+    echo "$FLEET_REF carries $published, which is not in the history of $FULL_SHA; not moving it" >&2
+    exit 1
+  }
 fi
 
 # The moving alias changes only after the immutable registry copy passes its

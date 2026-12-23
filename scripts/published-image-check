@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Decide whether this checkout may deploy a published image.
+
+`make docker-image-up` pulls an image that CI built from main, then proves its
+startup budget with constants and Compose files read from this checkout. Right
+after a merge the checkout is newer than the newest finished build, so asking
+for the same commit would refuse most deploys. The image is accepted when
+
+- it was built from HEAD (this includes a deliberate rollback, where the
+  operator checks out the old commit and names its `sha-` image), or
+- it was built from an ancestor of HEAD, nothing the deploy reads from the
+  checkout changed in between, and the running container is not newer. A
+  database that has run newer code may not open in older code.
+
+Prints one line and exits 0, or says why not and exits 1. Run from deploy/
+with COMPOSE_FILE exported.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+
+REVISION = '{{ index .Config.Labels "org.opencontainers.image.revision" }}'
+# What validate-docker-startup-budget reads from the source (load_source_limits),
+# and the Compose files and configuration HEAD would start the image with.
+DEPLOY_INPUTS = (
+    ":/crates/plurx-core/src/config.rs",
+    ":/crates/plurx-core/src/cluster/migration.rs",
+    ":/crates/plurx-core/src/cluster/timing.rs",
+    ":/deploy",
+    ":(top,exclude,glob)deploy/**/*.md",
+)
+
+
+class Refused(Exception):
+    pass
+
+
+def run(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def output(*args: str) -> str:
+    result = run(*args)
+    if result.returncode != 0:
+        raise Refused(f"{' '.join(args[:3])} failed: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def revision(*inspect: str) -> str:
+    found = output("docker", *inspect, "--format", REVISION)
+    return "" if found == "<no value>" else found
+
+
+def is_ancestor(older: str, newer: str) -> bool:
+    return run("git", "merge-base", "--is-ancestor", older, newer).returncode == 0
+
+
+def check(image_id: str, image_ref: str) -> str:
+    if output("git", "status", "--porcelain", "--untracked-files=no"):
+        raise Refused("this checkout has tracked changes, so it cannot vouch for a "
+                      "published image; commit or stash them")
+    built = revision("image", "inspect", image_id)
+    if not built:
+        raise Refused(f"{image_ref} has no org.opencontainers.image.revision label; "
+                      "choose an image built with PLURX_BUILD_SHA")
+    head = output("git", "rev-parse", "HEAD")
+    if built == head:
+        return f"deploying {built[:12]}, the commit checked out here"
+    if not is_ancestor(built, head):
+        raise Refused(f"{image_ref} was built from {built}, which is not in the history of "
+                      f"this checkout ({head[:12]}); run git pull and try again")
+
+    containers = output("docker", "compose", "ps", "--all", "--quiet", "plurxd").split()
+    for container in containers:
+        running = revision("inspect", container)
+        if not running:
+            raise Refused("cannot tell which commit this host runs, so an older image might be a "
+                          "downgrade; make docker-up deploys the checkout itself")
+        if not is_ancestor(running, built):
+            raise Refused(f"this host already has {running[:12]}, which the published image "
+                          f"({built[:12]}) does not contain; nothing newer is published yet. "
+                          "Try again after CI's next build, or run make docker-up to deploy "
+                          "this checkout now")
+
+    changed = run("git", "diff", "--quiet", built, head, "--", *DEPLOY_INPUTS)
+    if changed.returncode != 0:
+        raise Refused(f"the published image ({built[:12]}) is older than a change to the startup "
+                      f"limits or deploy files in this checkout ({head[:12]}). Try again after "
+                      "CI's next build, or run make docker-up to deploy this checkout now")
+    behind = output("git", "rev-list", "--count", "--first-parent", f"{built}..{head}")
+    return (f"deploying {built[:12]}, the newest published image; this checkout is "
+            f"{behind} merge(s) ahead of it")
+
+
+def main() -> int:
+    if len(sys.argv) != 3:
+        print("usage: published-image-check <image id> <image reference>", file=sys.stderr)
+        return 2
+    try:
+        print("docker-image-up: " + check(sys.argv[1], sys.argv[2]))
+    except Refused as refusal:
+        print(f"docker-image-up: {refusal}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

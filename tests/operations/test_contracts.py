@@ -863,6 +863,8 @@ assert.equal(context.ACT_TIMER, null);
             "#!/bin/sh\n"
             'case "$*" in\n'
             '  *"shared-image pull"*) printf "%s" "${STUB_SHARED_IMAGE:-}" ;;\n'
+            # The real check, against the stubbed docker and git below.
+            f'  *published-image-check*) exec "{sys.executable}" "$@" ;;\n'
             f'  *"shared-image push"*) printf "%s" "$PLURX_IMAGE" > "{directory / "shared-image-push-ran"}" ;;\n'
             f'  *docker-hardware*) printf "%s" "$3" > "{directory / 'hardware-output-path'}"; '
             f'echo docker-compose.yml; exit {hardware_exit} ;;\n'
@@ -880,10 +882,10 @@ assert.equal(context.ACT_TIMER, null);
             '  *"compose config --images plurxd"*) echo registry.example/plurxd:test ;;\n'
             f'  *"compose pull plurxd"*) printf pulled > "{pull_marker}" ;;\n'
             '  *"org.opencontainers.image.revision"*) '
-            'last=; for argument do last="$argument"; done; '
-            'test "$last" = sha256:1111111111111111111111111111111111111111111111111111111111111111 '
+            'test "$3" = sha256:1111111111111111111111111111111111111111111111111111111111111111 '
             '|| exit 86; '
             'printf "%s\\n" "$STUB_IMAGE_REVISION" ;;\n'
+            '  *"compose ps"*) ;;\n'
             '  *"image inspect"*) '
             'echo sha256:1111111111111111111111111111111111111111111111111111111111111111 ;;\n'
             f'  *"compose up"*) printf "%s" "$PLURX_HEALTH_START_PERIOD" > "{up_marker}"; '
@@ -897,6 +899,8 @@ assert.equal(context.ACT_TIMER, null);
             '  "status --porcelain --untracked-files=no") '
             '[ "$STUB_TRACKED_DIRTY" = 1 ] && echo " M Makefile"; exit 0 ;;\n'
             '  "rev-parse HEAD") printf "%s\\n" "$STUB_CHECKOUT_REVISION" ;;\n'
+            # Two different stub revisions share no history.
+            '  "merge-base --is-ancestor "*) exit 1 ;;\n'
             "  *) exit 99 ;;\n"
             "esac\n",
             encoding="utf-8",
@@ -1080,9 +1084,8 @@ assert.equal(context.ACT_TIMER, null);
             rollout,
         )
         self.assertIn("docker image inspect --format '{{.Id}}'", rollout)
-        self.assertIn('org.opencontainers.image.revision', rollout)
-        self.assertIn('git status --porcelain --untracked-files=no', rollout)
-        self.assertIn('git rev-parse HEAD', rollout)
+        check = 'python3 ../scripts/published-image-check "$image_id" "$image_ref"'
+        self.assertIn(check, rollout)
         self.assertIn(
             'PLURX_IMAGE="$image_id" docker compose config --images plurxd plurx-discovery',
             rollout,
@@ -1092,7 +1095,7 @@ assert.equal(context.ACT_TIMER, null);
             "plurxd plurx-discovery"
         )
         self.assertLess(
-            rollout.index("org.opencontainers.image.revision"),
+            rollout.index(check),
             rollout.index(frozen_images),
         )
         self.assertLess(
@@ -1199,6 +1202,39 @@ assert.equal(context.ACT_TIMER, null);
         self.assertFalse(derive_marker.exists())
         self.assertFalse(proof_marker.exists())
         self.assertFalse(up_marker.exists())
+
+    def test_every_merge_publishes_the_main_image_without_a_test_sweep(self):
+        path = ".forgejo/workflows/publish-main-image.yml"
+        workflow = read(path)
+        code = "\n".join(line for line in workflow.splitlines()
+                         if not line.lstrip().startswith("#"))
+        self.assertIn("on:\n  push:\n    branches: [main]\n  workflow_dispatch:\n", code)
+        self.assertNotIn("paths", code)
+        # Forgejo ignores a job-level group, and cancelling would let steady
+        # merging starve every build.
+        self.assertIn("\nconcurrency:\n  group: publish-main-image-on-merge\n"
+                      "  cancel-in-progress: false\n", code)
+        self.assertEqual(code.count("concurrency:"), 1)
+        jobs = workflow_job_blocks(path)
+        self.assertEqual(set(jobs), {"publish"})
+        job = jobs["publish"]
+        # A queued run builds main as it is now, not the commit that queued it.
+        self.assertIn("          ref: main\n", job)
+        self.assertIn("          fetch-depth: 0\n", job)
+        self.assertNotIn("github.sha }}", job)
+        self.assertIn('PLURX_BUILD_SHA="$(git rev-parse HEAD)"', job)
+        self.assertEqual(job.count("secrets."), 1)
+        self.assertNotIn("make ", job)
+        ci = workflow_job_blocks(".forgejo/workflows/ci.yml")["publish_main"]
+        name = "Bound the main publisher builder before compilation"
+
+        def script(block, step):
+            body = workflow_step_blocks(block)[step].split("        run: |\n", 1)[1]
+            return re.split(r"(?m)^      (?=[-#])", body, maxsplit=1)[0]
+
+        for step in ("Verify effective nonvoter resource bounds", name):
+            self.assertEqual(script(job, step), script(ci, step))
+        self.assertLess(job.index(name), job.index("scripts/registry-push\n"))
 
     def test_docker_up_preserves_override_discovery_and_stamps_the_build(self):
         commands = make_dry_run_commands("docker-up")
@@ -3862,6 +3898,7 @@ assert.equal(context.ACT_TIMER, null);
         release = ("ci-nonvoter-release-amd64",)
         publishing = {
             (".forgejo/workflows/ci.yml", "publish_main"),
+            (".forgejo/workflows/publish-main-image.yml", "publish"),
             (".forgejo/workflows/publish-release.yml", "image"),
             (".forgejo/workflows/media-runtime.yml", "platform"),
             (".forgejo/workflows/linux-player-apt.yml", "package"),

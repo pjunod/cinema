@@ -2728,9 +2728,10 @@ jobs:
           BUILDER_NAME: ${{ steps.buildx-cache.outputs.builder-name }}
         run: scripts/ci-buildkit-prune "$BUILDER_NAME" 50
 
-  # Only an operator's manual dispatch on main may publish a sha- image.
-  # Merging allocates no runtime sweep or image build (P-01 option (a)); the
-  # dispatch proves that exact main tree before moving the fleet image alias.
+  # Only an operator's manual dispatch on main reaches this publisher: merging
+  # allocates no runtime sweep (P-01 option (a)). Merges publish a smoke-tested
+  # image through publish-main-image.yml; this one proves the exact main tree
+  # with the full fan-out first.
   # Build on one X64 runner because every deployed voter is X64; versioned
   # release tags keep their separate multi-architecture publisher. The release
   # label has exactly one carrier, so an image never changes build host with
