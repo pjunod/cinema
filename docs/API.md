@@ -810,6 +810,10 @@ applied at startup; `encoder_selected` and `tone_map` report what its probes
 actually selected. `hwaccel_requested` is the saved node preference, and
 `hwaccel_restart_required` distinguishes a pending change from active state.
 
+`decode_probe_identity` reports the node's current FFprobe binding. Its
+`state` is `bound` or `missing`. While missing, `reason` describes the discovery
+phase or failure. The `build_digest` is present once discovery succeeds.
+
 `resource_limits` reports node-local `available_threads`, `cpu_ns_per_second`,
 `memory_ceiling_bytes`, `open_file_ceiling` and `age_ms`. Dimensioned values use
 `{"state":"known","value":123}` or `{"state":"unknown","value":"reason"}`;
@@ -3818,9 +3822,11 @@ create-or-join and retirement. A changed request returns `changed`; a successful
 repair returns `reconciled`. Re-preview after any interrupted batch. Applying
 while content analysis is disabled returns 409.
 
-Only queued fragment-index requests without a worker result are eligible.
-Current requests, running/submitted work, live playback interests, and worker
-retry deadlines are preserved. The engine comes from the target node's current
+Queued fragment-index requests without a worker result are eligible. So is a
+submitted request whose engine no reporting worker runs, while no worker owns its
+build: that build can never be claimed, even if it was waiting to retry. Current
+requests, running builds, other submitted work and live playback interests are
+preserved. The engine comes from the target node's current
 worker report, which must be less than 30 seconds old. Peers predating this
 field are unknown. Explicit `reassign_unavailable:true` permits moving unknown
 targets to the receiving node only when that node can access the source.
@@ -3831,7 +3837,10 @@ producer's expiry ownership and report `producer_owned`; a different generation
 alone does not make a playback request obsolete.
 
 The operation retains the predecessor with `request_reconciled`, subject to
-normal history retention, and does not delete artifacts or rewrite attempts.
+normal history retention, and does not delete artifacts. Replacing a submitted
+request cancels its build unless another request waits on it, and closes the
+attempt that staged it; finished attempts are not rewritten. A replaced request
+does not use up its generation, so returning to the old engine can queue it again.
 Ordinary successors join an identical existing generation. Forced successors
 retain rebuild intent and use a deterministic identity for safe retries, joining
 an active forced rebuild on the same target when its source, engine and video
@@ -4997,6 +5006,11 @@ returns `learner_route_ineligible` (§3.2).
 | GET | `/healthz` | none | Liveness |
 | GET | `/readyz` | none | Readiness |
 | GET | `/metrics` | none | Prometheus text exposition |
+
+A live `/healthz` response includes `x-plurx-ffprobe-identity` (`bound` or
+`missing`). For a missing binding it also includes
+`x-plurx-ffprobe-identity-reason`. The response still uses liveness status and
+the `ok` body.
 
 Every asset is embedded in the binary — the single-binary, works-offline
 promise, no CDN.

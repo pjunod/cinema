@@ -868,6 +868,9 @@ struct DetailView: View {
         .toolbar(.hidden, for: .tabBar)
         #endif
         .task(id: itemId) {
+            // Taken before anything can fail or be cancelled: a request that
+            // could not play now must not play when the title is next opened.
+            let playsOnArrival = remoteNavigation.consumePlaybackRequest(itemId)
             do {
                 #if os(tvOS)
                 let authorizationGeneration = Session.shared.playbackAuthorization.generation
@@ -891,13 +894,13 @@ struct DetailView: View {
                 } else {
                     seriesPlayback = nil
                 }
-                if remoteNavigation.consumePlaybackRequest(itemId) {
+                if playsOnArrival, !Task.isCancelled {
                     if let seriesPlayback { play = seriesPlayback }
                     else if loaded.item.isPlayable, !loaded.item.isBook,
-                            let file = Self.playbackFile(in: loaded, positionMs: loaded.item.watch?.positionMs ?? 0), file.available != false {
-                        let position = loaded.item.watch?.positionMs ?? 0
+                            let file = Self.playbackFile(in: loaded, positionMs: loaded.item.resumeMs), file.available != false {
+                        let position = loaded.item.resumeMs
                         play = primaryPlayContext(item: loaded.item, file: file, durationMs: file.durationMs ?? loaded.item.runtimeMs ?? 0,
-                                                  resumeMs: position, canResume: position > 3_000)
+                                                  resumeMs: position, canResume: position > 0)
                     }
                 }
                 #if os(tvOS)
@@ -939,6 +942,9 @@ struct DetailView: View {
             EnhancementWorkView(jobId: job.id) { workJob = nil }.environmentObject(model)
         }
         #endif
+        .onTitleChange { changed in
+            Task { await refreshAfterChange(to: changed) }
+        }
         .fullScreenCover(item: $play, onDismiss: {
             // Finishing an episode changes Continue Watching and Next Up, and
             // nothing else ever asked the server about it: leaving the player
@@ -2793,10 +2799,23 @@ struct DetailView: View {
     }
 
     private func isWatched(_ item: Item) -> Bool {
-        if let rollup = item.rollup, rollup.leaves > 0 {
-            return rollup.watched >= rollup.leaves
+        item.isFullyWatched
+    }
+
+    /// A title in one of this page's rows was marked from its card. The page's
+    /// own progress and next episode come from those titles, so read it again.
+    private func refreshAfterChange(to changed: Item) async {
+        guard let shown = detail, shown.item.id != changed.id,
+              ((shown.children ?? []) + (shown.editions ?? [])).contains(where: { $0.id == changed.id }) else { return }
+        detail?.children = shown.children?.applyingReaderState(of: changed)
+        detail?.editions = shown.editions?.applyingReaderState(of: changed)
+        guard let loaded = try? await model.itemDetail(shown.item.id), detail?.item.id == loaded.item.id else { return }
+        detail = loaded
+        if loaded.item.kind == "show" || loaded.item.kind == "season" {
+            let next = await model.seriesPlayback(loaded)
+            guard detail?.item.id == loaded.item.id else { return }
+            seriesPlayback = next
         }
-        return item.watch?.watched == true
     }
 
     private func toggleWatched(_ item: Item, watched: Bool) async {
@@ -2806,7 +2825,9 @@ struct DetailView: View {
         if isSeries { seriesPlayback = nil; resolvingSeries = true }
         do {
             try await model.setWatched(itemId: item.id, watched: !watched)
-            detail = try await model.itemDetail(item.id)
+            let loaded = try await model.itemDetail(item.id)
+            detail = loaded
+            model.publishTitleChange(loaded.item)
             await model.loadHome()
             if isSeries, let detail { seriesPlayback = await model.seriesPlayback(detail) }
         } catch {

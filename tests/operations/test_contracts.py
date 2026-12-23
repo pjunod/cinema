@@ -3020,7 +3020,7 @@ assert.equal(context.ACT_TIMER, null);
         # The toolchain is baked into the pinned image; the job proves it.
         image_check = effort_rust_steps["Require the gate image built from this tree"]
         self.assertIn("rustc --version | grep -F 'rustc 1.97.1 '", image_check)
-        self.assertIn("rustup-init -y --no-modify-path --profile minimal \\\n        --default-toolchain 1.97.1 --component rustfmt,clippy", read("docker/Dockerfile.rust-gate"))
+        self.assertIn("rustup-init -y --no-modify-path --profile minimal \\\n        --default-toolchain 1.97.1 --component rustfmt,clippy \\\n        --target aarch64-apple-darwin", read("docker/Dockerfile.rust-gate"))
         self.assertEqual(
             workflow_step_literal(
                 effort_rust_steps["Compile every Rust target without executing tests"],
@@ -3038,6 +3038,7 @@ assert.equal(context.ACT_TIMER, null);
                 "Install the pinned FFmpeg",
                 "Restore the main fast Rust cache",
                 "Run the Rust gate",
+                "Type-check the macOS release binaries",
                 "Record the pass for reuse",
                 "Publish the pass for reuse",
                 "Report the build's memory use",

@@ -21,6 +21,9 @@ final class TVNavigationServer: @unchecked Sendable {
 
     func allowSearchSuccess() { queue.sync { failSearch = false } }
     private var requestCounts: [String: Int] = [:]
+    /// The reader state of movie 1, as the long-press menu changes it.
+    private var movieWatched = false
+    private var movieListed = false
     private let epoch = Int64(Date().timeIntervalSince1970 * 1000)
     // Stay beyond the 240-second native case budget, including authentication and focus setup.
     private let channelProgrammeDurationMs: Int64 = 600_000
@@ -104,6 +107,13 @@ final class TVNavigationServer: @unchecked Sendable {
                 connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
                 return
             }
+            switch String(request.prefix(while: { $0 != " " })) + " " + plainPath {
+            case "POST /api/v1/items/1/scrobble": self.movieWatched = true
+            case "POST /api/v1/items/1/unscrobble": self.movieWatched = false
+            case "PUT /api/v1/items/1/watchlist": self.movieListed = true
+            case "DELETE /api/v1/items/1/watchlist": self.movieListed = false
+            default: break
+            }
             let body = self.response(path, requestBody: requestBody)
             let status = (plainPath == "/api/v1/search" && self.failSearch) || (plainPath == "/api/v1/hubs" && self.failHome) || (plainPath == "/api/v1/me" && self.failConnection) ? "500 Internal Server Error" : "200 OK"
             var response = Data("HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
@@ -183,7 +193,7 @@ final class TVNavigationServer: @unchecked Sendable {
                 "Synopsis section \(index + 1). " + String(repeating: "A synthetic sentence for television reading. ", count: 5)
                 + (index == 3 ? "FINAL SYNOPSIS LINE." : "")
             }
-            value = ["item": ["id": 1, "library_id": 1, "kind": "movie", "title": "A Movie 0",
+            value = ["item": ["id": 1, "library_id": 1, "kind": "movie", "title": "A Movie 0", "watch": ["watched": movieWatched],
                               "overview": paragraphs.joined(separator: "\n\n")], "files": playableTitles ? [["id": 1, "filename": "fixture.mp4", "duration_ms": 120000, "container": "mp4", "video_codec": "h264", "width": 640, "height": 360]] : []]
         case "/api/v1/items/10001":
             value = ["item": ["id": 10001, "library_id": 2, "kind": "show", "title": "Fixture show"],
@@ -196,6 +206,9 @@ final class TVNavigationServer: @unchecked Sendable {
         case "/api/v1/items/10003":
             value = ["item": ["id": 10003, "library_id": 2, "kind": "episode", "title": "Fixture episode",
                               "overview": "Synthetic episode information without starting playback."], "files": []]
+        case "/api/v1/items/1/scrobble", "/api/v1/items/1/unscrobble": value = ["ok": true, "updated": 1]
+        case "/api/v1/lists/watchlist":
+            value = ["items": movieListed ? [["id": 1, "library_id": 1, "kind": "movie", "title": "A Movie 0"]] : []]
         case "/api/v1/search":
             value = ["results": [["id": 1, "library_id": 1, "kind": "movie", "title": "A Movie 0"]]]
         case "/api/v1/shared/libraries":
@@ -304,7 +317,8 @@ final class TVNavigationServer: @unchecked Sendable {
                 let letter = String(UnicodeScalar(65 + min(25, id * 26 / itemCount))!)
                 let title = "\(letter) Movie \(id)"
                 return ["id": id + 1, "library_id": 1, "kind": "movie", "title": title,
-                        "sort_title": title.lowercased(), "year": 2000 + id / 16]
+                        "sort_title": title.lowercased(), "year": 2000 + id / 16,
+                        "watch": ["watched": id == 0 && movieWatched]]
             }
             if query["sort"] == "year" { items.reverse() }
             value = ["items": Array(items.dropFirst(offset).prefix(limit)), "total": items.count]

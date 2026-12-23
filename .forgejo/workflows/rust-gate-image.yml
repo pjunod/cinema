@@ -138,6 +138,8 @@ jobs:
           lane: main-fast-rust
       - name: Run the Rust gate
         run: make fast-rust-gate
+      - name: Type-check the macOS release binaries
+        run: scripts/check-macos-cross
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         continue-on-error: true

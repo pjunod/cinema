@@ -2223,10 +2223,11 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                       AND component = $5 AND pipeline_version = $6
                       AND video_identity = $7
                       AND requested_generation = $8 AND target_node_id = $12
-                      -- A coordinator retired as stranded was never worked;
-                      -- it does not use up its generation.
+                      -- A coordinator retired as stranded was never worked, nor
+                      -- was a request replaced under another engine or target;
+                      -- neither uses up its generation.
                       AND NOT (state = 'cancelled'
-                        AND last_error_code = 'coordination_stranded'))
+                        AND last_error_code IN ('coordination_stranded', 'request_reconciled')))
                 ))
              ON CONFLICT DO NOTHING"
                         ),
@@ -3037,7 +3038,9 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         replacement: &NewAnalysisRequest,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        use super::fragment_index_cluster::{reconciliation_parameters, ANALYSIS_RECONCILE_SQL};
+        use super::fragment_index_cluster::{
+            reconciliation_applied, reconciliation_parameters, ANALYSIS_RECONCILE_SQL,
+        };
         let (old, new) = reconciliation_parameters(expected, replacement)?;
         let statements: Vec<_> = ANALYSIS_RECONCILE_SQL
             .split("\n-- next\n")
@@ -3050,7 +3053,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .map_err(database_error)?;
-        Ok(counts.last() == Some(&1))
+        Ok(reconciliation_applied(&counts))
     }
 
     async fn retire_stranded_subtitle_requests(

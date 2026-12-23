@@ -871,7 +871,7 @@ pub struct TranscodeManager {
     /// Descriptor-bound per-source decode facts, scoped to the configured
     /// FFprobe build rather than to a mutable pathname.
     decode_facts: Arc<crate::decode_facts::DecodeFactCache>,
-    decode_probe_identity: Option<crate::decode_facts::DecodeProbeIdentity>,
+    decode_probe_identity: crate::system_info::DecodeProbeBinding,
     candidate_production_proofs: Arc<crate::vodencode::CandidateProductionProofs>,
     /// Whole-track packet censuses this process has already proved.
     #[cfg(unix)]
