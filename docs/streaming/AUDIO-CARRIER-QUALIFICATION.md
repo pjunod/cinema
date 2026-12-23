@@ -65,8 +65,12 @@ fingerprint, so the walk does not end a negotiated play.
 No cell above changes. E-AC-3 is already carried by the muxed remux, the
 rolling copy pipe and the split rendition, and their writer (FFmpeg's MP4
 muxer, with `delay_moov` so the `moov` is written from the packets) emits
-`ec-3` with a `dec3` that places the dependent substream; the same copy
-without `delay_moov` fails rather than mislabel. The copy pipe's own argv is
+`ec-3` with a `dec3` that declares the dependent substream; the same copy
+without `delay_moov` fails rather than mislabel. FFmpeg through 9.0, the
+shipped Jellyfin 8.1 builds included, records an Lrs/Rrs pair in that `dec3`
+as Lsd/Rsd (`chan_loc` 0x10 rather than 0x02; 9.1 writes 0x02). The channel
+count is the same and the copied frames keep their own channel map; whether
+any receiver reads the box's location instead is part of the owed receipt. The copy pipe's own argv is
 proved on a synthetic fixture of this shape in `fmp4/tests.rs`
 (`a_copy_of_ac3_labelled_eac3_is_written_under_an_ec3_entry_for_all_eight_channels`)
 and the progressive remux end to end in `plurxd-http`. No other

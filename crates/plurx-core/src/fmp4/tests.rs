@@ -614,16 +614,24 @@ fn a_copy_of_ac3_labelled_eac3_is_written_under_an_ec3_entry_for_all_eight_chann
         }
     );
     // The record itself: 640 kbit/s, one independent substream; 48 kHz with
-    // the core's bsid 6; 3/2 with LFE; one dependent substream at Lrs/Rrs.
+    // the core's bsid 6; 3/2 with LFE; one dependent substream.
     let dec3 = init
         .bytes
         .windows(4)
         .position(|window| window == b"dec3")
         .expect("dec3 record");
     assert_eq!(
-        init.bytes[dec3 + 4..dec3 + 10],
-        [0x14, 0x00, 0x0C, 0x0F, 0x02, 0x02]
+        init.bytes[dec3 + 4..dec3 + 9],
+        [0x14, 0x00, 0x0C, 0x0F, 0x02]
     );
+    // Its `chan_loc` depends on the FFmpeg that muxed it. The frame's chanmap
+    // says Lrs/Rrs, which the record spells 0x02 (ETSI TS 102 366 F.6), as
+    // 9.1 does. Releases through 9.0, the shipped Jellyfin 8.1 builds among
+    // them, shift the chanmap instead (`(channel_map >> 5) & 0x1f` in
+    // movenc.c) and write 0x10. Either names one pair, so the count above is
+    // eight, and the copied frames carry their own chanmap.
+    let chan_loc = init.bytes[dec3 + 9];
+    assert!(matches!(chan_loc, 0x02 | 0x10), "chan_loc {chan_loc:#04x}");
     assert!(
         !init.bytes.windows(4).any(|window| window == b"dac3"),
         "the AC-3 record does not survive the copy"
