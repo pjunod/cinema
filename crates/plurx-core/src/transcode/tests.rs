@@ -2723,24 +2723,6 @@ fn a_copy_session_begins_at_the_keyframe_before_the_requested_start() {
     write_long_gop_clip(&src, 30, 5);
     let requested = 12.3;
 
-    // What the probe says.
-    let probe = std::process::Command::new(ffmpeg())
-        .args(copy_origin_probe_args(&src.to_string_lossy(), requested))
-        .output()
-        .expect("probe the source");
-    assert!(
-        probe.status.success(),
-        "probe failed: {}",
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    let (origin, keyframe) = parse_copy_origin(&String::from_utf8_lossy(&probe.stdout), requested)
-        .expect("the probe found a keyframe");
-    assert!(keyframe, "the copy's first packet must be a keyframe");
-    assert!(
-        origin < requested - 1.0,
-        "a 5 s-GOP fixture must put the keyframe well before a 12.3 s start, got {origin}"
-    );
-
     // What the session actually produces. The honest measure is how much
     // media comes out: a copy that begins at the keyframe emits
     // `duration - origin` seconds, not `duration - requested`.
@@ -2757,6 +2739,30 @@ fn a_copy_session_begins_at_the_keyframe_before_the_requested_start() {
         default: true,
         ..Default::default()
     }];
+    // What the probe says.
+    let probe = std::process::Command::new(ffmpeg())
+        .args(copy_origin_probe_args(
+            &source, requested, None, false, None,
+        ))
+        .output()
+        .expect("probe the source");
+    assert!(
+        probe.status.success(),
+        "probe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let measured = parse_copy_origin(&String::from_utf8_lossy(&probe.stdout), requested)
+        .expect("the probe found a keyframe");
+    let origin = measured.earliest;
+    assert!(
+        measured.keyframe,
+        "the copy's first packet must be a keyframe"
+    );
+    assert!(
+        origin < requested - 1.0,
+        "a 5 s-GOP fixture must put the keyframe well before a 12.3 s start, got {origin}"
+    );
+
     let out_dir = dir.path().join("cp");
     std::fs::create_dir_all(&out_dir).expect("out dir");
     run_ffmpeg(&hls_copy_args(

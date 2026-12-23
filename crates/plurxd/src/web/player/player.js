@@ -1296,6 +1296,9 @@ function attachHls(video, playlistUrl, startAt){
       &&playbackOwnsAttachedMedia(attachedPlayer)
       &&!playbackAttemptTerminallyStopped(attachedPlayer,startup.mediaAttachment);
     const hls=constructHls(startup,tgt,video,startAt,observesCurrent);
+    // Not one of the observers: a prepared successor adopts those after it has
+    // already applied its own lead.
+    onHlsPictureLead(hls,observesCurrent,ms=>{PLAYER.offset=(PLAYER.offset||0)-ms/1000;});
     wireHlsObservers(hls,startup,video,observesCurrent);
     hls.on(Hls.Events.ERROR,onHlsError(hls,startup,video,observesCurrent));
   }else{
