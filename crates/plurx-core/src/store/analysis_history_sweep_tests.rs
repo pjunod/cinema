@@ -1151,3 +1151,69 @@ fn history_sweep_extension_is_exact() {
         .expect("damage");
     assert!(verify_sqlite(&conn).is_err(), "a missing cursor is refused");
 }
+
+/// Two nodes start at once and both upgrade. Read apart, one node's shape and
+/// marker can straddle the other's commit and look corrupt; the one-statement
+/// snapshot, even while it is being stepped, is one version or the other. A
+/// marker or cursor that is really gone is still refused.
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn a_peers_upgrade_between_two_reads_is_not_a_missing_marker() {
+    fn snapshot(
+        conn: &Connection,
+        mut after_first: impl FnMut(),
+    ) -> Result<Option<i64>, StoreError> {
+        let mut statement = conn.prepare(&snapshot_sql()).expect("snapshot");
+        let mut found = statement.query([]).expect("read");
+        let (mut shape, mut marker) = (Vec::new(), 0);
+        while let Some(row) = found.next().expect("row") {
+            shape.push((row.get(0).expect("name"), row.get(1).expect("sql")));
+            marker = row.get(2).expect("marker");
+            if shape.len() == 1 {
+                after_first();
+            }
+        }
+        marked_version(&shape, marker)
+    }
+    for (before, upgrade) in [(1, MIGRATION_V2), (2, MIGRATION_V3)] {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("sweep.db");
+        let peer = Connection::open(&path).expect("peer");
+        peer.execute_batch("PRAGMA journal_mode = WAL")
+            .expect("wal");
+        peer.execute_batch(DEPENDENCIES).expect("dependencies");
+        peer.execute_batch(legacy_trigger()).expect("published");
+        for migration in &[SCHEMA, MIGRATION_V2][..before] {
+            peer.execute_batch(migration).expect("installed");
+        }
+        let before = i64::try_from(before).expect("version");
+        let reader = Connection::open(&path).expect("reader");
+
+        let shape = rows(&reader).expect("the shape alone");
+        let seen = snapshot(&reader, || {
+            peer.execute_batch(&format!("BEGIN IMMEDIATE; {upgrade}; COMMIT"))
+                .expect("the peer upgrades");
+        });
+        assert_eq!(seen.expect("one snapshot"), Some(before));
+        let marker = reader
+            .query_row(MARKER_SQL, [], |row| row.get(0))
+            .expect("the marker alone");
+        assert_eq!(
+            (version(&shape).expect("shape"), marker),
+            (Some(before), before + 1),
+            "separate reads straddle the upgrade"
+        );
+        assert!(marked_version(&shape, marker).is_err());
+        assert_eq!(snapshot(&reader, || {}).expect("settled"), Some(before + 1));
+
+        for lost in ["analysis_history_sweep", "analysis_history_sweep_schema"] {
+            peer.execute_batch(&format!("BEGIN; DELETE FROM {lost}"))
+                .expect("lose a row");
+            assert!(snapshot(&peer, || {}).is_err(), "{lost}");
+            peer.execute_batch("ROLLBACK").expect("restore");
+        }
+        peer.execute_batch("DROP TRIGGER analysis_requests_bound_terminal_generations")
+            .expect("partial");
+        assert!(snapshot(&peer, || {}).is_err(), "a partial shape");
+    }
+}

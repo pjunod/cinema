@@ -29,6 +29,17 @@ pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE nam
 pub(crate) const MARKER_SQL: &str =
     "SELECT coalesce((SELECT version FROM analysis_history_sweep_schema WHERE singleton=1), 0) \
      * (SELECT count(*) FROM analysis_history_sweep WHERE id=1) AS count";
+/// [`SHAPE_SQL`] and [`MARKER_SQL`] in one statement, so one snapshot. Every
+/// upgrade commits its shape and its marker together, but a peer may commit one
+/// between two separate reads, and an old shape beside a new marker reads as
+/// corruption. Only for a catalogue that has the marker and cursor tables.
+#[cfg(feature = "hiqlite-store")]
+pub(crate) fn snapshot_sql() -> String {
+    format!(
+        "SELECT shape.name AS name, shape.sql AS sql, marker.count AS marker \
+         FROM ({SHAPE_SQL}) shape CROSS JOIN ({MARKER_SQL}) marker ORDER BY shape.name"
+    )
+}
 /// Requests one firing examines (the SQL's `OFFSET 63`).
 #[cfg(test)]
 pub(crate) const WINDOW: usize = 64;
@@ -122,20 +133,30 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
     }
 }
 
-/// The installed sweep version on SQLite: `None` while only the published v47
-/// trigger stands, else the exact version whose marker and cursor agree with
-/// its shape. A shape without its marker and cursor is refused.
-pub(crate) fn sqlite_version(conn: &rusqlite::Connection) -> Result<Option<i64>, StoreError> {
-    let Some(installed) = version(&rows(conn)?)? else {
-        return Ok(None);
-    };
-    let count: i64 = conn.query_row(MARKER_SQL, [], |row| row.get(0))?;
-    if count != installed {
+/// [`version`], refusing an installed shape whose marker (see [`MARKER_SQL`])
+/// does not agree with it.
+pub(crate) fn marked_version(
+    shape: &[(String, String)],
+    marker: i64,
+) -> Result<Option<i64>, StoreError> {
+    let installed = version(shape)?;
+    if installed.is_some_and(|version| version != marker) {
         return Err(StoreError::Migration(
             "terminal history sweep marker or cursor missing".into(),
         ));
     }
-    Ok(Some(installed))
+    Ok(installed)
+}
+
+/// The installed sweep version on SQLite: `None` while only the published v47
+/// trigger stands, else the exact version whose marker and cursor agree with
+/// its shape. A shape without its marker and cursor is refused.
+pub(crate) fn sqlite_version(conn: &rusqlite::Connection) -> Result<Option<i64>, StoreError> {
+    let shape = rows(conn)?;
+    if version(&shape)?.is_none() {
+        return Ok(None);
+    }
+    marked_version(&shape, conn.query_row(MARKER_SQL, [], |row| row.get(0))?)
 }
 
 pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreError> {

@@ -5680,24 +5680,26 @@ impl HiqliteAuthStore {
             .into_iter()
             .map(|r| (r.name, r.sql))
             .collect::<Vec<_>>();
-        let version = super::analysis_history_sweep::version(&shape)?;
-        if let Some(version) = version {
-            let rows = self
-                .client()
-                // authority: admission must observe the committed marker and cursor paired with the shape.
-                .query_consistent_map::<CountRow, _>(
-                    "analysis_history_sweep_schema_version",
-                    super::analysis_history_sweep::MARKER_SQL,
-                    params!(),
-                )
-                .await?;
-            if !matches!(rows.as_slice(), [row] if row.count == version) {
-                return Err(StoreError::Migration(
-                    "terminal history sweep marker or cursor missing".into(),
-                ));
-            }
+        if super::analysis_history_sweep::version(&shape)?.is_none() {
+            return Ok(None);
         }
-        Ok(version)
+        // The marker and cursor tables exist, so both facts can come from one
+        // statement: a peer's upgrade may have committed since the read above.
+        let rows = self
+            .client()
+            // authority: admission must observe the committed marker and cursor paired with the shape.
+            .query_consistent_map::<MarkedShapeRow, _>(
+                "analysis_history_sweep_schema_version",
+                super::analysis_history_sweep::snapshot_sql(),
+                params!(),
+            )
+            .await?;
+        let marker = rows.first().map_or(0, |row| row.marker);
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        super::analysis_history_sweep::marked_version(&shape, marker)
     }
 
     /// Terminal analysis history swept behind a replicated cursor. It
@@ -11227,6 +11229,23 @@ fn sharing_lineage_is_ambiguous(version: i64, sharing_objects: i64) -> bool {
 struct RemoteShapeRow {
     name: String,
     sql: String,
+}
+
+/// A catalogue row beside its extension's marker, read in one statement.
+struct MarkedShapeRow {
+    name: String,
+    sql: String,
+    marker: i64,
+}
+
+impl From<&mut Row<'_>> for MarkedShapeRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self {
+            name: row.get("name"),
+            sql: row.get("sql"),
+            marker: row.get("marker"),
+        }
+    }
 }
 
 fn baseline_sharing_statements(schema: &str) -> Vec<&str> {
