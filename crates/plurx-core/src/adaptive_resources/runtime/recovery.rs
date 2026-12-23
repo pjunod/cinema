@@ -8,7 +8,6 @@ pub(super) use producer::RecoveredProducerNativeParts;
 pub(super) use producer::RecoveryRAdoption;
 pub(crate) use producer::{ImportedActiveR, NativeActiveRImportProof, RecoveredRAuthority};
 
-use super::operations::Remount;
 use super::*;
 use crate::resource_custody::codec_v2::{self as v2, scratch::OutputKey};
 use crate::resource_custody::recovery::{PositivePreviousOwnerExit, RetainedSImportClaim};
@@ -172,7 +171,6 @@ pub(super) struct RecoveredNativeParts {
     pub(super) parent_observed: v2::scratch::DirectoryObservedV1,
     pub(super) child_observed: v2::scratch::DirectoryObservedV1,
     pub(super) adoption_id: v2::Id,
-    pub(super) remount: Remount,
 }
 impl RecoveredSAuthority {
     pub(super) fn take_native(
@@ -241,9 +239,6 @@ impl RecoveredSAuthority {
             parent_observed,
             child_observed,
             adoption_id,
-            // A retained output is imported only in the mount namespace that
-            // wrote it.
-            remount: Remount::default(),
         })
     }
 }
@@ -458,34 +453,17 @@ fn filename(output: OutputKey) -> String {
 
 /// Match recorded native identity and allocation without acquiring another
 /// descriptor. Future counted readers must do their own native open/recheck.
+// libc device/inode widths differ across supported Unix/Linux ABIs; retain
+// the same explicit identity projection rather than specializing to x86_64.
+#[allow(clippy::unnecessary_cast)]
 fn regular_entry_matches(
     child: &File,
     name: &str,
     expected: &v2::scratch::FileObservedV1,
     domain: &v2::FilesystemDomain,
 ) -> bool {
-    regular_entry_identity(child, name, expected, &expected.native_object, domain).is_some_and(
-        |allocated| {
-            expected.reported_allocated_bytes == (v2::NativeValue::Known { value: allocated })
-                && expected.charged_bytes >= allocated
-        },
-    )
-}
-
-/// The allocated bytes of `name`, when it is the regular file `native` with
-/// the recorded length.
-// libc device/inode widths differ across supported Unix/Linux ABIs; retain
-// the same explicit identity projection rather than specializing to x86_64.
-#[allow(clippy::unnecessary_cast)]
-fn regular_entry_identity(
-    child: &File,
-    name: &str,
-    expected: &v2::scratch::FileObservedV1,
-    native: &v2::NativeObject,
-    domain: &v2::FilesystemDomain,
-) -> Option<u64> {
     let Ok(name) = component(name) else {
-        return None;
+        return false;
     };
     let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: child stays held, name is one NUL-terminated component, and the
@@ -499,29 +477,33 @@ fn regular_entry_identity(
         )
     } != 0
     {
-        return None;
+        return false;
     }
     // SAFETY: successful fstatat initialized stat.
     let stat = unsafe { stat.assume_init() };
     if stat.st_blocks < 0 {
-        return None;
+        return false;
     }
-    let allocated = (stat.st_blocks as u64).checked_mul(512)?;
+    let Some(allocated) = (stat.st_blocks as u64).checked_mul(512) else {
+        return false;
+    };
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG
         || stat.st_size < 0
         || stat.st_size as u64 != expected.logical_len
-        || native.file_type != v2::FileType::Regular
-        || native.filesystem_domain != *domain
-        || native.device
+        || expected.native_object.file_type != v2::FileType::Regular
+        || expected.native_object.filesystem_domain != *domain
+        || expected.native_object.device
             != (v2::NativeValue::Known {
                 value: stat.st_dev as u64,
             })
-        || native.inode
+        || expected.native_object.inode
             != (v2::NativeValue::Known {
                 value: stat.st_ino as u64,
             })
+        || expected.reported_allocated_bytes != (v2::NativeValue::Known { value: allocated })
+        || expected.charged_bytes < allocated
     {
-        return None;
+        return false;
     }
     let mut extra = std::mem::MaybeUninit::<libc::statx>::zeroed();
     // SAFETY: same held child/name; statx supplies recorded mount identity.
@@ -535,18 +517,17 @@ fn regular_entry_identity(
         )
     } != 0
     {
-        return None;
+        return false;
     }
     // SAFETY: successful statx initialized extra.
     let extra = unsafe { extra.assume_init() };
-    (extra.stx_mask & libc::STATX_MNT_ID != 0
+    extra.stx_mask & libc::STATX_MNT_ID != 0
         && extra.stx_ino == stat.st_ino as u64
         && extra.stx_size == expected.logical_len
-        && native.mount_id
+        && expected.native_object.mount_id
             == (v2::NativeValue::Known {
                 value: extra.stx_mnt_id,
-            }))
-    .then_some(allocated)
+            })
 }
 
 /// Read the exact held directory without opening an uncharged directory fd.

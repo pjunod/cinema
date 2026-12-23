@@ -1,5 +1,6 @@
 //! Real SQLite transitions with typed fixture data; no physical receipts minted.
 pub(in crate::resource_custody) mod bootstrap;
+mod container_exit;
 mod planning;
 mod scratch;
 use super::*;

@@ -189,6 +189,10 @@ impl CustodyJournal {
         let snapshot = reboot_exit::close_previous(&mut storage, &options, snapshot)?;
         #[cfg(target_os = "linux")]
         let snapshot = rolling_copy_reader_exit::close_previous(&mut storage, &options, snapshot)?;
+        // An encode or rolling copy whose container ended: remove its output
+        // and settle it (container_exit.rs).
+        #[cfg(target_os = "linux")]
+        let snapshot = container_exit::close_previous(&mut storage, &options, snapshot)?;
         #[cfg(target_os = "linux")]
         let recovery_candidates = snapshot
             .retained_assets
@@ -255,36 +259,38 @@ impl CustodyJournal {
                     record.obligation_id,
                 )?
             {
-                // The reduced charge stands until the output is removed below.
                 extinct_copy_admission_paths.insert(record.obligation_id, path);
+                // A projected ledger entry cannot also become a native
+                // adopted producer whose exact original vector will refund.
+                continue;
             }
             let previous_holder = snapshot
                 .recovered_r_holders
                 .iter()
                 .filter(|holder| holder.obligation_id == record.obligation_id)
                 .max_by_key(|holder| holder.adoption_sequence);
-            let instance_end = |owner| {
-                recovery::prove_previous_instance_end(
-                    &options,
-                    &storage.connection,
-                    &snapshot,
-                    owner,
-                )
-            };
-            let Ok(daemon_end) = instance_end(record.owner_id) else {
-                continue;
-            };
-            let Ok(previous_holder_end) = previous_holder
-                .map(|holder| instance_end(holder.current_owner_id))
-                .transpose()
+            let Ok(daemon_exit) =
+                recovery::prove_previous_daemon_exit(&options, &snapshot, record.owner_id)
             else {
                 continue;
+            };
+            let previous_holder_exit = if let Some(holder) = previous_holder {
+                let Ok(exit) = recovery::prove_previous_daemon_exit(
+                    &options,
+                    &snapshot,
+                    holder.current_owner_id,
+                ) else {
+                    continue;
+                };
+                Some(exit)
+            } else {
+                None
             };
             let Ok(root_exit) = recovery::prove_previous_fixed_root_exit(
                 &options,
                 &snapshot,
-                daemon_end,
-                previous_holder_end,
+                recovery::PreviousInstanceEnd::SameNamespaceExit(Box::new(daemon_exit)),
+                previous_holder_exit,
                 record.obligation_id,
             ) else {
                 continue;

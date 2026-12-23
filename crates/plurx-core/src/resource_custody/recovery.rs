@@ -270,14 +270,10 @@ pub(crate) struct PositivePreviousNamespaceExtinction {
 pub(crate) enum PreviousInstanceEnd {
     /// This daemon runs in the same PID namespace and the old daemon's process
     /// is gone. A child of it may have survived, so a root needs its own proof.
-    SameNamespaceExit(PositivePreviousOwnerExit),
+    SameNamespaceExit(Box<PositivePreviousOwnerExit>),
     /// The old daemon was init of a PID namespace that is destroyed, and with
     /// it every process in that namespace.
     NamespaceExtinct(Box<PositivePreviousNamespaceExtinction>),
-    /// The machine has rebooted since. No producer recovery accepts this yet:
-    /// a manifest binds its output to the boot that wrote it.
-    #[cfg(target_os = "linux")]
-    BootEnded(PositivePreviousBootEnd),
 }
 
 impl PreviousInstanceEnd {
@@ -285,8 +281,6 @@ impl PreviousInstanceEnd {
         match self {
             Self::SameNamespaceExit(exit) => &exit.old_owner,
             Self::NamespaceExtinct(end) => &end.old_owner,
-            #[cfg(target_os = "linux")]
-            Self::BootEnded(end) => &end.old_owner,
         }
     }
 
@@ -298,13 +292,11 @@ impl PreviousInstanceEnd {
         match self {
             Self::SameNamespaceExit(exit) => exit.matches(recovered, current, exit.owner_id()),
             Self::NamespaceExtinct(end) => end.matches_recorded(recovered, current, end.owner_id()),
-            #[cfg(target_os = "linux")]
-            Self::BootEnded(end) => end.matches(recovered, current, end.owner_id()),
         }
     }
 
     /// Whether the journal registered the owners of this proof in its order.
-    fn registered_in_order(&self, connection: &Connection) -> bool {
+    pub(super) fn registered_in_order(&self, connection: &Connection) -> bool {
         match self {
             Self::NamespaceExtinct(end) => end.registered_in_order(connection),
             _ => true,
@@ -330,31 +322,8 @@ impl PreviousInstanceEnd {
             // The proof holds only for the namespace's own init, and a PID of
             // a destroyed namespace names nothing in this one.
             Self::NamespaceExtinct(_) => true,
-            #[cfg(target_os = "linux")]
-            Self::BootEnded(_) => false,
         }
     }
-}
-
-/// Startup only, under the held installation lock that `OpenOptions` owns.
-/// Extinction comes first because it proves the most, and because the kernel
-/// may give a restarted container the token of the one it replaces.
-#[cfg(target_os = "linux")]
-pub(crate) fn prove_previous_instance_end(
-    options: &OpenOptions,
-    connection: &Connection,
-    recovered: &RecoverySnapshot,
-    old_owner_id: Uuid,
-) -> Result<PreviousInstanceEnd, CustodyError> {
-    if let Ok(end) =
-        prove_previous_namespace_extinction(options, connection, recovered, old_owner_id)
-    {
-        return Ok(PreviousInstanceEnd::NamespaceExtinct(Box::new(end)));
-    }
-    if let Ok(exit) = prove_previous_daemon_exit(options, recovered, old_owner_id) {
-        return Ok(PreviousInstanceEnd::SameNamespaceExit(exit));
-    }
-    prove_previous_boot_ended(options, recovered, old_owner_id).map(PreviousInstanceEnd::BootEnded)
 }
 
 fn same_owner(left: &OwnerIdentity, right: &OwnerIdentity) -> bool {
@@ -558,7 +527,7 @@ pub(crate) struct PositivePreviousRootExit {
     pid_namespace: String,
     executable_binding: String,
     previous_holder: Option<RecoveredRHolder>,
-    previous_holder_end: Option<PreviousInstanceEnd>,
+    previous_holder_exit: Option<PositivePreviousOwnerExit>,
 }
 
 fn exact_latest_r_holder(
@@ -583,18 +552,9 @@ impl PositivePreviousRootExit {
     pub(crate) fn creation_marker(&self) -> u64 {
         self.creation_marker
     }
-    /// Whether the PID namespace that the root ran in is destroyed. Its mount
-    /// namespace is another one than this daemon's then, too.
-    pub(crate) fn namespace_extinct(&self) -> bool {
-        matches!(self.daemon_end, PreviousInstanceEnd::NamespaceExtinct(_))
-    }
-    /// Audit text for the settlement. No reader compares it.
-    pub(crate) fn evidence(&self) -> &'static str {
-        if self.namespace_extinct() {
-            "same-boot PID namespace of fixed software root and previous daemon positively extinct under installation lock"
-        } else {
-            "same-boot exact fixed software root and previous daemon positively extinct under installation lock"
-        }
+    /// How the daemon that started this root ended.
+    pub(super) fn daemon_end(&self) -> &PreviousInstanceEnd {
+        &self.daemon_end
     }
     pub(crate) fn effective_previous_owner_id(&self) -> Uuid {
         self.previous_holder
@@ -637,15 +597,15 @@ impl PositivePreviousRootExit {
                     && record.graph_id == graph_id
                     && record.owner_id == self.daemon_end.owner_id()
             })
-            && match (&self.previous_holder, &self.previous_holder_end) {
+            && match (&self.previous_holder, &self.previous_holder_exit) {
                 (None, None) => !recovered
                     .recovered_r_holders
                     .iter()
                     .any(|holder| holder.obligation_id == obligation_id),
-                (Some(expected), Some(end)) => {
+                (Some(expected), Some(exit)) => {
                     exact_latest_r_holder(&recovered.recovered_r_holders, obligation_id, expected)
-                        && expected.current_owner_id == end.owner_id()
-                        && end.matches(recovered, current)
+                        && expected.current_owner_id == exit.owner_id()
+                        && exit.matches(recovered, current, expected.current_owner_id)
                 }
                 _ => false,
             }
@@ -816,7 +776,7 @@ pub(crate) fn prove_previous_fixed_root_exit(
     options: &OpenOptions,
     recovered: &RecoverySnapshot,
     daemon_end: PreviousInstanceEnd,
-    previous_holder_end: Option<PreviousInstanceEnd>,
+    previous_holder_exit: Option<PositivePreviousOwnerExit>,
     obligation_id: Uuid,
 ) -> Result<PositivePreviousRootExit, CustodyError> {
     let unavailable = || {
@@ -835,11 +795,11 @@ pub(crate) fn prove_previous_fixed_root_exit(
         .filter(|holder| holder.obligation_id == obligation_id)
         .max_by_key(|holder| holder.adoption_sequence)
         .cloned();
-    match (&previous_holder, &previous_holder_end) {
+    match (&previous_holder, &previous_holder_exit) {
         (None, None) => {}
-        (Some(holder), Some(end))
-            if holder.current_owner_id == end.owner_id()
-                && end.matches(recovered, &options.owner) => {}
+        (Some(holder), Some(exit))
+            if holder.current_owner_id == exit.owner_id()
+                && exit.matches(recovered, &options.owner, holder.current_owner_id) => {}
         _ => return Err(unavailable()),
     }
     let _held_installation_lock = &options.daemon_lock;
@@ -1064,7 +1024,7 @@ pub(crate) fn prove_previous_fixed_root_exit(
         pid_namespace: pid_namespace.clone(),
         executable_binding: executable_binding.clone(),
         previous_holder,
-        previous_holder_end,
+        previous_holder_exit,
     })
 }
 
@@ -1159,12 +1119,9 @@ pub(crate) fn select_active_finite_r(
         exit.obligation_id,
         exit.graph_id,
         exit.root_member_id,
-    ) || !exit.daemon_end.registered_in_order(connection)
-        || !exit
-            .previous_holder_end
-            .as_ref()
-            .is_none_or(|end| end.registered_in_order(connection))
+    ) || !matches!(exit.daemon_end, PreviousInstanceEnd::SameNamespaceExit(_))
     {
+        // `container_exit` removes what an ended container left.
         return Err(unavailable());
     }
     let record = recovered
@@ -1827,7 +1784,7 @@ mod namespace_tests {
             Some(token.clone()),
         );
         let same = |namespace: Option<&str>| {
-            PreviousInstanceEnd::SameNamespaceExit(PositivePreviousOwnerExit {
+            PreviousInstanceEnd::SameNamespaceExit(Box::new(PositivePreviousOwnerExit {
                 journal_id: Uuid::nil(),
                 installation_id: Uuid::nil(),
                 old_owner: owner(
@@ -1837,7 +1794,7 @@ mod namespace_tests {
                     namespace.map(Into::into),
                 ),
                 current_owner: current.clone(),
-            })
+            }))
         };
         assert!(same(Some(&token)).ended_process(&token, &current, || true));
         assert!(!same(Some(&token)).ended_process(&token, &current, || false));
@@ -1862,14 +1819,6 @@ mod namespace_tests {
         assert!(!extinct(Some("1:1")).ended_process("1:2", &current, unused));
         assert!(!extinct(Some("1:1")).ended_process(&token, &current, unused));
         assert!(!extinct(None).ended_process("1:1", &current, unused));
-
-        let rebooted = PreviousInstanceEnd::BootEnded(PositivePreviousBootEnd {
-            journal_id: Uuid::nil(),
-            installation_id: Uuid::nil(),
-            old_owner: owner(Uuid::new_v4(), 1, Uuid::new_v4(), Some(token.clone())),
-            current_owner: current.clone(),
-        });
-        assert!(!rebooted.ended_process(&token, &current, unused));
     }
 
     #[test]

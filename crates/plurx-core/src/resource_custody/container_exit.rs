@@ -1,0 +1,389 @@
+//! Startup-only removal of what an encode or a rolling copy left on disk when
+//! the container of its daemon ended.
+//!
+//! The old daemon was PID 1 of a PID namespace that is destroyed, so every
+//! process of the job has ended and nothing can still read or write its output.
+//! The output is only ever removed, never served or continued. A restarted
+//! container has another mount namespace, so [`Expected`] identifies the output
+//! by what a remount keeps.
+//!
+//! The journal stays untouched until the output is gone. One transaction then
+//! writes the whole retirement and the settlement, so a second crash at any
+//! moment leaves the original rows and at most some of the files, and the next
+//! start does the same work again. No holder is recorded: the journal format
+//! admits no second holder after the first one's cleanup has begun.
+//!
+//! The rows are the ones a live daemon writes when it cancels a job, plus the
+//! settlement of a producer whose root is extinct. An older release replays
+//! them.
+use super::*;
+use codec_v2::scratch::bootstrap::*;
+use codec_v2::scratch::*;
+use codec_v2::{self as v2, Id};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(target_os = "linux")]
+mod native;
+#[cfg(target_os = "linux")]
+pub(super) use native::close_previous;
+
+/// The end of the producer's root process, as the journal recorded that root.
+pub(super) struct EndedRoot {
+    pub(super) member_id: Uuid,
+    pub(super) pid: u32,
+    pub(super) creation_marker: u64,
+}
+
+/// All that one journal transaction writes about one ended job.
+pub(super) struct Closure {
+    pub(super) obligation: Uuid,
+    pub(super) graph: Uuid,
+    pub(super) prior_sequence: i64,
+    pub(super) changes: Vec<(Id, AssetChangeV3)>,
+    pub(super) settlement: v2::Settlement,
+}
+
+fn fresh() -> Option<Id> {
+    Id::new(Uuid::new_v4()).ok()
+}
+
+/// Applies each event to the fold as it is written, so that a sequence which a
+/// replay would refuse is never offered to the journal.
+struct Retirement<'a> {
+    plan: &'a ScratchPlanV3,
+    fold: BootstrapFold,
+    changes: Vec<(Id, AssetChangeV3)>,
+}
+
+impl Retirement<'_> {
+    fn write(mut self, operation: Id, event: AssetEventV3) -> Option<Self> {
+        let change = AssetChangeV3 {
+            scratch_member_id: self.fold.member_id(),
+            asset_id: self.plan.asset_id,
+            generation_epoch: self.plan.generation_epoch,
+            previous: self.fold.state().asset.head,
+            event,
+        };
+        self.fold = self.fold.apply(self.plan, operation, &change).ok()?;
+        self.changes.push((operation, change));
+        Some(self)
+    }
+
+    fn output(self, operation: AssetIoV1, observation: AssetObservationV1) -> Option<Self> {
+        let io_id = fresh()?;
+        let event = AssetEventV1::ArmIo { io_id, operation };
+        self.write(io_id, AssetEventV3::OutputV2 { event })?
+            .observe_output(io_id, NativeOutcomeV1::Completed, observation)
+    }
+
+    fn observe_output(
+        self,
+        io_id: Id,
+        outcome: NativeOutcomeV1,
+        observation: AssetObservationV1,
+    ) -> Option<Self> {
+        let event = AssetEventV1::ObserveIo {
+            io_id,
+            native_join_operation_id: fresh()?,
+            outcome,
+            observation,
+        };
+        self.write(fresh()?, AssetEventV3::OutputV2 { event })
+    }
+
+    fn directory(self, operation: BootstrapIoV1) -> Option<Self> {
+        let io_id = fresh()?;
+        let event = AssetEventV3::ArmBootstrapV1 {
+            io_id,
+            operation: operation.clone(),
+        };
+        self.write(io_id, event)?
+            .observe_directory(io_id, operation)
+    }
+
+    /// Only the steps of a retirement. An acquisition cannot be completed for
+    /// a daemon that has ended.
+    fn observe_directory(self, io_id: Id, operation: BootstrapIoV1) -> Option<Self> {
+        let (closed_copy_ids, child_effect, parent_synced) = match operation {
+            BootstrapIoV1::RemoveRenditionChild { .. } => (vec![], ChildEffect::Removed, true),
+            BootstrapIoV1::SyncRetainedParent { .. } => (vec![], ChildEffect::None, false),
+            BootstrapIoV1::CloseRetainedHandles { copy_ids } => {
+                (copy_ids, ChildEffect::None, false)
+            }
+            _ => return None,
+        };
+        let event = AssetEventV3::ObserveBootstrapV1 {
+            io_id,
+            native_join_operation_id: fresh()?,
+            result: BootstrapResultV1 {
+                outcome: NativeOutcomeV1::Completed,
+                acquired: None,
+                closed_copy_ids,
+                child_effect,
+                inventory: InventoryCertainty::Exact,
+                parent_synced,
+            },
+        };
+        self.write(fresh()?, event)
+    }
+
+    /// The daemon's own descriptors ended with it.
+    fn close_descriptors(self) -> Option<Self> {
+        let state = self.fold.state();
+        let copy_ids: BTreeSet<_> = state
+            .bootstrap
+            .parent
+            .iter()
+            .map(|directory| &directory.observed)
+            .chain(&state.asset.directory)
+            .flat_map(|directory| directory.held_copy_ids.iter().copied())
+            .collect();
+        self.directory(BootstrapIoV1::CloseRetainedHandles {
+            copy_ids: copy_ids.into_iter().collect(),
+        })
+    }
+}
+
+/// The events that take a job of an ended container from where its daemon
+/// stopped to its terminal state, once its output is gone. `None` leaves the
+/// job held.
+fn retire(plan: &ScratchPlanV3, fold: BootstrapFold) -> Option<Vec<(Id, AssetChangeV3)>> {
+    let mut job = Retirement {
+        plan,
+        fold,
+        changes: Vec::new(),
+    };
+    let state = job.fold.state();
+    if state.asset.lifecycle != ScratchLifecycleV1::Open
+        || state.bootstrap.phase != BootstrapPhase::SinkReady
+        || state.asset.totals.pending_jobs != 0
+        || state.asset.totals.readers != 0
+    {
+        return None;
+    }
+    job = job.write(
+        fresh()?,
+        AssetEventV3::OutputV2 {
+            event: AssetEventV1::BeginProducerCancellation {
+                exact_head_before_cancellation: state.asset.head?,
+            },
+        },
+    )?;
+    if !job.fold.files().is_empty() {
+        let file_count = u32::try_from(job.fold.files().len()).ok()?;
+        job = job.output(
+            AssetIoV1::RemoveAllOwned { file_count },
+            AssetObservationV1::RemovedAll {
+                file_count,
+                synced: true,
+            },
+        )?;
+    } else {
+        job = job.output(
+            AssetIoV1::SyncFiles { file_ids: vec![] },
+            AssetObservationV1::Synced,
+        )?;
+    }
+    let parent = OwnedDirectoryRefV1 {
+        owning_obligation: job.fold.obligation_id(),
+        member_id: job.fold.member_id(),
+        directory_id: state.bootstrap.parent?.observed.directory_id,
+    };
+    job = job
+        .directory(BootstrapIoV1::RemoveRenditionChild {
+            parent,
+            child_directory_id: state.asset.directory?.directory_id,
+            child_component: plan.bootstrap().child_component.clone(),
+        })?
+        .close_descriptors()?;
+    (job.fold.state().asset.lifecycle == ScratchLifecycleV1::RetiredClosed).then_some(job.changes)
+}
+
+/// Every member of the job is closed: its process and descriptors ended with
+/// the namespace, and its output reached `head` in the terminal state.
+fn settlement(
+    manifest: &v2::Manifest,
+    root: &EndedRoot,
+    head: &AssetEventRefV1,
+) -> Option<v2::Settlement> {
+    let operation_id = fresh()?;
+    let mut members = Vec::with_capacity(manifest.members.len());
+    for member in &manifest.members {
+        let fact = match member {
+            v2::MemberPlan::SourceV1 { source, .. } => v2::ClosedFact::SourceV1 {
+                holder_id: source.holder_id,
+                copies: source
+                    .planned_copies
+                    .iter()
+                    .cloned()
+                    .map(|copy| v2::CopyClosed::DomainExtinct {
+                        copy,
+                        operation_id,
+                        domain: source.filesystem_domain.clone(),
+                    })
+                    .collect(),
+            },
+            v2::MemberPlan::LegacyV1 { planned } if planned.member_id == root.member_id => {
+                v2::ClosedFact::LegacyV1 {
+                    fact: ClosedMemberFact {
+                        member_id: planned.member_id,
+                        adapter: planned.adapter.clone(),
+                        adapter_version: planned.adapter_version,
+                        domain: planned.domain.clone(),
+                        object_identity: format!("{}:{}", root.pid, root.creation_marker),
+                        evidence: "PID namespace of the software root and its daemon positively extinct under installation lock".into(),
+                    },
+                }
+            }
+            v2::MemberPlan::VodOutputTaskV1 { task, .. }
+                if task.root_member_id.uuid() == root.member_id =>
+            {
+                v2::ClosedFact::VodOutputTaskDomainExtinctV1 {
+                    task: task.clone(),
+                    root_member_id: task.root_member_id,
+                    root_pid: root.pid,
+                    root_creation_marker: root.creation_marker,
+                    operation_id,
+                }
+            }
+            v2::MemberPlan::ScratchAssetsV3 { plan, .. } => v2::ClosedFact::ScratchAssetsV3 {
+                plan: plan.clone(),
+                exact_head: head.clone(),
+                operation_id: head.operation_id,
+            },
+            _ => return None,
+        };
+        members.push(v2::MemberDisposition::Closed {
+            member_id: Id::new(member.member_id()).ok()?,
+            fact,
+        });
+    }
+    Some(v2::Settlement {
+        version: 2,
+        owner_id: manifest.owner_id,
+        graph_id: manifest.graph_id,
+        operation_id,
+        members,
+    })
+}
+
+/// The rows for `record`, or `None` to leave it held. This reads the journal
+/// only; the caller proves the end of the root and removes the output first.
+pub(super) fn closure(
+    record: &ObligationRecord,
+    root: &EndedRoot,
+    plan: &ScratchPlanV3,
+    fold: BootstrapFold,
+) -> Option<Closure> {
+    let ObligationInventory::TypedV2 { manifest, .. } = &record.inventory else {
+        return None;
+    };
+    let head = fold.state().asset.head;
+    let changes = retire(plan, fold)?;
+    let head = match changes.last() {
+        Some((operation, change)) => AssetEventRefV1 {
+            operation_id: *operation,
+            revision: change.previous.as_ref()?.revision.checked_add(1)?,
+        },
+        None => head?,
+    };
+    Some(Closure {
+        obligation: record.obligation_id,
+        graph: record.graph_id,
+        prior_sequence: record.sequence,
+        settlement: settlement(manifest, root, &head)?,
+        changes,
+    })
+}
+
+/// What `statx` says about one object, without following a link.
+#[derive(Clone, Copy, Debug)]
+struct Object {
+    directory: bool,
+    regular: bool,
+    device: u64,
+    inode: u64,
+    mount: u64,
+    length: u64,
+}
+
+/// The configured rendition root as this start finds it.
+struct Root {
+    object: Object,
+    /// The top directory of a mount. Its inode is the same on every filesystem
+    /// of its kind and then does not say which one this is.
+    mount_point: bool,
+}
+
+/// The recorded identity of the output, compared by what a remount keeps.
+struct Expected {
+    root: (u64, u64),
+    child_inode: u64,
+    /// Inode and length of every published file.
+    files: BTreeMap<String, (u64, u64)>,
+}
+
+/// Linux `major()`. The kernel gives major 0 to a filesystem without a block
+/// device of its own: overlay, btrfs, tmpfs, NFS.
+fn anonymous(device: u64) -> bool {
+    ((device >> 8) & 0xfff) | ((device >> 32) & !0xfff) == 0
+}
+
+impl Expected {
+    #[cfg(target_os = "linux")]
+    fn new(plan: &ScratchPlanV3, fold: &BootstrapFold) -> Option<Self> {
+        let known = |value: &v2::NativeValue<u64>| match value {
+            v2::NativeValue::Known { value } => Some(*value),
+            v2::NativeValue::Unknown { .. } => None,
+        };
+        let state = fold.state();
+        let root = &state.bootstrap.parent.as_ref()?.observed.native_object;
+        let mut files = BTreeMap::new();
+        for file in fold.files() {
+            let output = file.published?;
+            let identity = (known(&file.native_object.inode)?, file.logical_len);
+            if file.temporary
+                || !plan.outputs.contains(&output)
+                || files.insert(output.file_name(), identity).is_some()
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            root: (known(&root.device)?, known(&root.inode)?),
+            child_inode: known(&state.asset.directory.as_ref()?.native_object.inode)?,
+            files,
+        })
+    }
+
+    /// A block device keeps its number for as long as the machine runs, so
+    /// another number is another disk. An anonymous number belongs to the mount
+    /// and may change when the container restarts.
+    fn is_root(&self, root: &Object) -> bool {
+        let (device, inode) = self.root;
+        root.directory
+            && root.inode == inode
+            && (root.device == device || (anonymous(root.device) && anonymous(device)))
+    }
+
+    /// Whether a missing output directory proves that this output is gone.
+    fn missing_is_removed(&self, root: &Root) -> bool {
+        self.is_root(&root.object) && (!anonymous(root.object.device) || !root.mount_point)
+    }
+
+    fn is_child(&self, root: &Object, child: &Object) -> bool {
+        self.is_root(root)
+            && child.directory
+            && child.inode == self.child_inode
+            && (child.device, child.mount) == (root.device, root.mount)
+    }
+
+    fn is_file(&self, child: &Object, name: &str, file: &Object) -> bool {
+        file.regular
+            && (file.device, file.mount) == (child.device, child.mount)
+            && self.files.get(name) == Some(&(file.inode, file.length))
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests;

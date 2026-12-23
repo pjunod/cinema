@@ -19,6 +19,8 @@ use std::time::Duration;
 
 const ROOT: &str = "PLURX_CONTAINER_RESTART_ROOT";
 const STEP: &str = "PLURX_CONTAINER_RESTART_STEP";
+/// Where a restarted daemon stops for its own kill (`container_exit::tests`).
+const STOP: &str = "PLURX_CONTAINER_RESTART_STOP";
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(90)
@@ -85,8 +87,7 @@ async fn encode(root: &Path) {
     wait_for_the_kill(root).await;
 }
 
-/// Killed inside a client's read, which leaves the readers for the restarted
-/// daemon to close before it can remove the output.
+/// Killed inside a client's read, which leaves an open reader.
 async fn copy(root: &Path) {
     let (runtime, request) = super::physical_tests::positive_publication_request(root).await;
     let mut owner = runtime
@@ -237,12 +238,20 @@ fn listing(directory: &Path) -> Vec<(PathBuf, u64, u64)> {
     found
 }
 
+/// The daemon that wrote the output.
+fn first_owner(root: &Path) -> Uuid {
+    let owner: Vec<u8> = journal(root)
+        .query_row("SELECT owner_id FROM obligations", [], |row| row.get(0))
+        .expect("one obligation");
+    Uuid::from_slice(&owner).expect("an owner")
+}
+
 async fn settle(root: &Path) {
     assert_eq!(std::process::id(), 1);
+    assert_ne!(row(root).0, "settled");
+    let old = first_owner(root);
     let runtime = reopen(root);
-    let old = runtime.recovery().obligations[0].owner_id;
-    assert_eq!(runtime.accounting().expect("restored").unknown_held, 1);
-    assert!(!runtime.previous_instance_settled(old));
+    assert!(runtime.recovery().obligations.is_empty());
     runtime
         .finish_daemon_startup()
         .await
@@ -253,12 +262,12 @@ async fn settle(root: &Path) {
     assert_eq!(accounting.used, ResourceVector::default());
     assert!(runtime.previous_instance_settled(old));
     assert!(!runtime.has_unreconciled_custody());
-    assert_eq!(row(root), ("settled".into(), 1));
+    assert_eq!(row(root), ("settled".into(), 0));
     runtime.drain().expect("journal closed");
 }
 
-/// The next start validates the whole history: the adoption, the cleanup and
-/// the settlement, with the rules that an older release has too.
+/// The next start validates the whole history: the retirement and the
+/// settlement, with the rules that an older release has too.
 fn replay(root: &Path) {
     let runtime = reopen(root);
     assert!(runtime.recovery().obligations.is_empty());
@@ -337,7 +346,9 @@ async fn hold(root: &Path, kind: &str) {
             std::fs::rename(&file, &kept).expect("original moved away");
             std::fs::copy(&kept, &file).expect("same bytes");
         }
-        "foreign-file" => std::fs::write(child.join("foreign"), b"x").expect("foreign file"),
+        "foreign-file" | "foreign-file-in-a-copy" => {
+            std::fs::write(child.join("foreign"), b"x").expect("foreign file");
+        }
         "other-disk" => {
             let original = root.join("original");
             copy_directory(&child, &original);
@@ -357,6 +368,11 @@ async fn hold(root: &Path, kind: &str) {
     let accounting = runtime.accounting().expect("restored");
     assert_eq!(accounting.unknown_held, 1, "{kind}");
     assert_ne!(accounting.used, ResourceVector::default(), "{kind}");
+    if kind == "foreign-file-in-a-copy" {
+        // Its processes ended, whatever keeps its output here.
+        assert_eq!(accounting.used.processes, 0);
+        assert_eq!(accounting.used.cpu_ns_per_second, 0);
+    }
     assert!(!runtime.previous_instance_settled(old), "{kind}");
     assert!(runtime.has_unreconciled_custody(), "{kind}");
     assert!(runtime.protects_output_path(&child), "{kind}");
@@ -380,6 +396,16 @@ fn killed_container(writer: &str) -> (tempfile::TempDir, Container) {
     std::fs::write(bystander.join("init.mp4"), b"not ours").expect("another job's file");
     // The container keeps its namespace token from being reused.
     (root, container)
+}
+
+/// Start the daemon again and kill it at `moment` of its removal.
+fn restart_and_kill(root: &Path, moment: &str) {
+    let ready = root.join("ready");
+    std::fs::remove_file(&ready).expect("the previous kill");
+    spawn(step(root, "settle").env(STOP, moment)).kill_when(&ready);
+    let (phase, holders) = row(root);
+    assert_ne!(phase, "settled", "{moment}");
+    assert_eq!(holders, 0, "{moment}");
 }
 
 fn restart(root: &Path, name: &str) {
@@ -406,6 +432,29 @@ fn output_of_a_killed_container_is_removed_and_its_charge_returned() {
         );
         restart(root.path(), "replay");
     }
+}
+
+/// `unlinked` is after the first file, `removed` before the journal's
+/// transaction and `written` before its commit.
+#[test]
+fn a_second_kill_during_the_removal_is_finished_by_the_next_start() {
+    for writer in ["encode", "copy"] {
+        let (root, _first) = killed_container(writer);
+        for moment in ["unlinked", "removed", "written"] {
+            restart_and_kill(root.path(), moment);
+        }
+        restart(root.path(), "settle");
+        restart(root.path(), "replay");
+    }
+}
+
+/// A copy counts without its processes from the first start on. A kill during
+/// the removal does not charge them again.
+#[test]
+fn a_copy_that_stays_held_keeps_its_reduced_charge_after_a_second_kill() {
+    let (root, _first) = killed_container("copy");
+    restart_and_kill(root.path(), "unlinked");
+    restart(root.path(), "hold:foreign-file-in-a-copy");
 }
 
 #[test]

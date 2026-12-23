@@ -227,20 +227,32 @@ boot.
 
 **Amendment, 2026-12-23 — the output of an encode or a rolling copy whose
 container ended is removed at the next start.** This applies to an uncontained
-software root on the same boot, and only to cleanup: output of the ended run is
-never served or continued. The proof is one of `PreviousInstanceEnd`. The end of
-a PID namespace ends a root only if that root's own record names the namespace
-and the old daemon was its init. A daemon that adopted the output and then ended
-itself is proven in the same way. A restarted container has another mount
-namespace, so its start compares what a remount keeps: the inodes of the
-rendition root, the output directory and every file, the file lengths, and that
-all of them lie on the one filesystem and mount of the rendition root. One
-missing, foreign or different entry leaves the whole output in place and
-charged. The journal records the adoption, the removal and the settlement in the
-rows that a restart in the same namespace already writes.
+software root on the same boot, and only to removal: output of the ended run is
+never served or continued. The end of a PID namespace ends a root only if that
+root's own record names the namespace and the old daemon was its init.
+
+A restarted container has another mount namespace, so its start compares what a
+remount keeps: the inodes of the rendition root, the output directory and every
+file, the file lengths, and that all of them lie on one filesystem and mount.
+The mount id is never compared with the recorded one. The device number is, if
+it belongs to a block device: another number is another disk. An anonymous
+number (major 0: overlay, btrfs, tmpfs, NFS) belongs to the mount and may
+change. One foreign or different entry leaves the whole output in place and
+charged. A missing file or output directory counts as removed. A missing
+directory does not if the rendition root is itself the top of a mount without a
+block device, because its inode then does not say which filesystem it is.
+
+The start checks everything, removes the files and only then writes to the
+journal, in one transaction: the retirement events that a live daemon writes and
+the settlement. Before that the rows are those of the ended daemon, so a second
+crash at any moment leaves work that the next start repeats. It records no
+holder. The format admits no further holder once the first one has written a
+cleanup event, so a holder that crashed there would keep the output for good.
+An older release replays all of these rows.
 These stay held: an output with a write, sync or removal in flight at the crash,
-an encode with an open reader, anything after a reboot, finished output after a
-container restart, a native root, and a rolling copy whose daemon was not PID 1.
+an encode with an open reader, an output that was being handed over for reuse, a
+job whose process was not recorded yet, anything after a reboot, finished output
+after a container restart, a native root, and a job whose daemon was not PID 1.
 
 **Amendment, 2026-12-20 — an extinct joined rolling copy stops serializing
 admission.** The rule above stands: a root wait and closed pipes alone are not

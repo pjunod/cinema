@@ -15,6 +15,8 @@
 
 mod codec;
 pub(crate) mod codec_v2;
+#[cfg(any(target_os = "linux", test))]
+mod container_exit;
 #[cfg(target_os = "linux")]
 mod direct_exit;
 #[cfg(any(target_os = "linux", test))]

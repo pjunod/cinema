@@ -93,7 +93,6 @@ fn held_fixture(path: &Path, plan: &ScratchPlanV3) -> RootCell {
         pending: None,
         failed_join: false,
         imported_retained: false,
-        remount: Remount::default(),
         result: Some(RootResult {
             #[cfg(target_os = "linux")]
             memory_backed_sink: false,

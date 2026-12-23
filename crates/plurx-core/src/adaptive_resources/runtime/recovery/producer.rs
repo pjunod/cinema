@@ -6,7 +6,6 @@ use crate::resource_custody::recovery::{ActiveFiniteRImportClaim, PositivePrevio
 pub(crate) struct ImportedActiveR {
     claim: ActiveFiniteRImportClaim,
     root_exit: PositivePreviousRootExit,
-    remount: Remount,
     directories: Mutex<Option<(File, File)>>,
 }
 impl ImportedActiveR {
@@ -145,12 +144,8 @@ pub(crate) struct RecoveredRAuthority {
     root_member_id: Uuid,
     root_pid: u32,
     root_creation_marker: u64,
-    root_exit_evidence: &'static str,
 }
 impl RecoveredRAuthority {
-    pub(crate) fn root_exit_evidence(&self) -> &'static str {
-        self.root_exit_evidence
-    }
     pub(crate) fn journal_id(&self) -> Uuid {
         self.journal_id
     }
@@ -263,7 +258,6 @@ impl NativeActiveRImportProof {
             root_member_id: self.root_exit().root_member_id(),
             root_pid: self.root_exit().pid(),
             root_creation_marker: self.root_exit().creation_marker(),
-            root_exit_evidence: self.root_exit().evidence(),
         })
     }
 }
@@ -278,7 +272,6 @@ pub(in crate::adaptive_resources::runtime) struct RecoveredProducerNativeParts {
     pub(in crate::adaptive_resources::runtime) parent_observed: v2::scratch::DirectoryObservedV1,
     pub(in crate::adaptive_resources::runtime) child_observed: v2::scratch::DirectoryObservedV1,
     pub(in crate::adaptive_resources::runtime) adoption_id: v2::Id,
-    pub(in crate::adaptive_resources::runtime) remount: Remount,
 }
 
 impl RecoveredRAuthority {
@@ -329,11 +322,11 @@ impl RecoveredRAuthority {
         let (parent, child) = dirs.as_ref().ok_or_else(unavailable)?;
         if !native_matches(
             parent,
-            &imported.remount.live(&parent_observed.native_object),
+            &parent_observed.native_object,
             &plan.filesystem_domain,
         ) || !native_matches(
             child,
-            &imported.remount.live(&child_observed.native_object),
+            &child_observed.native_object,
             &plan.filesystem_domain,
         ) {
             return Err(unavailable());
@@ -348,7 +341,6 @@ impl RecoveredRAuthority {
             parent_observed,
             child_observed,
             adoption_id,
-            remount: imported.remount,
         })
     }
 }
@@ -487,23 +479,6 @@ impl NodeResourceRuntime {
         failed.map_or(Ok(()), Err)
     }
 
-    /// What startup charged for this R: the journal's vector, or only what a
-    /// rolling copy still holds after its processes and readers ended.
-    pub(in crate::adaptive_resources::runtime) fn restored_r_charge(
-        &self,
-        claim: &ActiveFiniteRImportClaim,
-    ) -> crate::adaptive_resources::ResourceVector {
-        let id = claim.obligation_id();
-        self.recovered
-            .obligations
-            .iter()
-            .find(|record| {
-                record.obligation_id == id && self.quarantined_extinct_copies.contains(&id)
-            })
-            .and_then(extinct_copy_admission_charge)
-            .unwrap_or_else(|| claim.resources())
-    }
-
     /// Call synchronously while the restored R is UnknownHeld and before any
     /// journal adoption is queued. The caller must retain the returned proof
     /// in its runtime owner map before awaiting anything.
@@ -525,7 +500,7 @@ impl NodeResourceRuntime {
             .ok_or_else(unavailable)?;
         if entry.binding != binding
             || entry.durable != Some(id)
-            || entry.resources != self.restored_r_charge(&claim)
+            || entry.resources != claim.resources()
             || entry.resources.handles < 2
             || entry.state != ReservationState::UnknownHeld
             || claim.journal_id() != self.recovered.journal_id
@@ -560,11 +535,8 @@ impl NodeResourceRuntime {
             || bootstrap.authority.installation_id.uuid() != self.recovered.installation_id
             || plan.filesystem_domain.daemon_owner_id.uuid() != claim.original_owner_id()
             || plan.filesystem_domain.os_boot != self.owner.os_boot
-            // A restarted container never has the mount namespace of the old
-            // one. Its output is identified below by what a remount keeps.
             || !matches!(&plan.filesystem_domain.mount_namespace, v2::NativeValue::Known { value }
-                if root_exit.namespace_extinct()
-                    || std::fs::metadata("/proc/self/ns/mnt").is_ok_and(|m| m.ino() == *value))
+                if std::fs::metadata("/proc/self/ns/mnt").is_ok_and(|m| m.ino() == *value))
             || plan.limits.live_handles < 2
             || bootstrap.bounds.peak_directory_handles < 2
         {
@@ -592,21 +564,12 @@ impl NodeResourceRuntime {
         })?;
         let parent_observed = parent_observed.ok_or_else(unavailable)?;
         let child_observed = child_observed.ok_or_else(unavailable)?;
-        let remount = if root_exit.namespace_extinct() {
-            let live = (
-                parent.metadata().map_err(|_| unavailable())?.dev(),
-                mount_id(&parent).ok_or_else(unavailable)?,
-            );
-            Remount::new(&parent_observed.native_object, live).ok_or_else(unavailable)?
-        } else {
-            Remount::default()
-        };
         if parent_observed.held_copy_ids.len() != 1
             || child_observed.held_copy_ids.len() != 1
             || parent_observed.held_copy_ids[0] == child_observed.held_copy_ids[0]
             || !native_matches(
                 &parent,
-                &remount.live(&parent_observed.native_object),
+                &parent_observed.native_object,
                 &plan.filesystem_domain,
             )
         {
@@ -615,7 +578,7 @@ impl NodeResourceRuntime {
         let child = open_dir(&parent, &bootstrap.child_component)?;
         if !native_matches(
             &child,
-            &remount.live(&child_observed.native_object),
+            &child_observed.native_object,
             &plan.filesystem_domain,
         ) || mount_id(&parent) != mount_id(&child)
             || parent.metadata().map_err(|_| unavailable())?.dev()
@@ -635,22 +598,9 @@ impl NodeResourceRuntime {
                         return None;
                     }
                     let name = filename(output);
-                    let same = if root_exit.namespace_extinct() {
-                        // The filesystem may still have settled the allocation
-                        // after the old daemon read it. Inode, length and
-                        // filesystem identify the file.
-                        regular_entry_identity(
-                            &child,
-                            &name,
-                            observed,
-                            &remount.live(&observed.native_object),
-                            &plan.filesystem_domain,
-                        )
-                        .is_some()
-                    } else {
-                        regular_entry_matches(&child, &name, observed, &plan.filesystem_domain)
-                    };
-                    if !names.insert(name) || !same {
+                    if !names.insert(name.clone())
+                        || !regular_entry_matches(&child, &name, observed, &plan.filesystem_domain)
+                    {
                         return None;
                     }
                 }
@@ -661,7 +611,6 @@ impl NodeResourceRuntime {
         let imported = Arc::new(ImportedActiveR {
             claim,
             root_exit,
-            remount,
             directories: Mutex::new(Some((parent, child))),
         });
         retained.insert(id, imported.clone());

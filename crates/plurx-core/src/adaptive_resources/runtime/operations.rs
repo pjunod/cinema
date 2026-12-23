@@ -22,8 +22,6 @@ use tokio::sync::Mutex as AsyncMutex;
 
 pub(super) mod bootstrap;
 #[cfg(target_os = "linux")]
-pub(super) use bootstrap::Remount;
-#[cfg(target_os = "linux")]
 pub(in crate::adaptive_resources::runtime) mod copy_close;
 #[cfg(target_os = "linux")]
 pub(in crate::adaptive_resources::runtime) mod copy_vod;
