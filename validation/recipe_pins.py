@@ -44,6 +44,7 @@ PINNED_JOBS = {
     'main-fast-lane.yml': frozenset({
         'paperwork', 'scope', 'structure', 'preflight', 'rust_units', 'promotion_gate',
         'web_compile', 'apple_compile',  # these two produce the web and native receipts
+        'rust_compile', 'rust_gate_reuse',  # one records a passed Rust gate, the other reuses it
     }),
     'rust-units.yml': frozenset({
         'select', 'rust_units_archive', 'shard', 'verdict', 'rust_units_baseline', 'gate',

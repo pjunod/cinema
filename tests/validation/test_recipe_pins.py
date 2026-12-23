@@ -385,7 +385,7 @@ class MergeTests(unittest.TestCase):
         ci, fast = WORKFLOWS + 'ci.yml', WORKFLOWS + 'main-fast-lane.yml'
         self.assert_merges(
             [(ci, b'\n  web_layout:\n', b'\n  web_layout:\n    continue-on-error: false\n'),
-             (fast, b'\n  rust_compile:\n', b'\n  rust_compile:\n    continue-on-error: false\n')],
+             (fast, b'\n  worker_control_proof:\n', b'\n  worker_control_proof:\n    continue-on-error: false\n')],
             [(ci, b'\n  cluster_wal:\n', b'\n  cluster_wal:\n    continue-on-error: false\n'),
              (fast, b'\n  android_compile:\n', b'\n  android_compile:\n    continue-on-error: false\n')])
 
