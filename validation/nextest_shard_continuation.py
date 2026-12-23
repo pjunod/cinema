@@ -242,6 +242,11 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # turns on for each crate a targeted compile.yml check names, and `local` passes
 # LANE_FEATURES. Workspace member dependencies must not be optional. No select, plan,
 # shard, verdict, merge-base or archive command, filter, image or bound changes.
+# rust-units.yml re-reviewed for the merge-base listing's features: the merge-base check
+# reads `plurxd/cluster` from the checked-out merge-base's plurxd manifest once and gives
+# `cargo nextest list` the same feature arguments as `cargo nextest run`, which already had
+# them; a merge-base with no `cluster` feature gets none. No select, plan, shard, verdict,
+# report or archive step, command, filter, image or bound changes.
 # rust_units.py re-reviewed for targeted dev checks naming direct member dependencies:
 # devcheck_features also gives each named crate's direct member dependencies the lane's
 # features (plurx-core/hiqlite-store for crates with no cluster feature). It feeds only
@@ -278,7 +283,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '320d713c468309155f48dd9abb9c9a673b06267c9193465b68bc9fb3260e086a',
+ '.github/workflows/rust-units.yml': '6c8b906056ac6d1e766035f7d2944cf434c8eec1e7c549c8115453bee74855ba',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
