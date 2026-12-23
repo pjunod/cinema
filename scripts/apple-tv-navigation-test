@@ -53,6 +53,7 @@ REQUIRED = [
     "TVRemoteManagementNavigationTests/testPairingRevocationAndRegistrationResetStartSafeAndRestoreOpeners",
     "TVSecondaryNavigationTests/testMovieAboutReadsFinalRegionAndRestoresMovie",
     "TVSecondaryNavigationTests/testEpisodeDetailsDoNotStartPlayback",
+    "TVSecondaryNavigationTests/testHoldMenuActsOnPosterAndPlays",
     "TVSecondaryNavigationTests/testSettingsPickerHelpReportAndExactReturn",
     "TVSecondaryNavigationTests/testSearchKeyboardBackRetrySameQueryAndResultReturn",
     "TVHomeNavigationTests/testStandardNativeTabsReturnAfterLeavingLibrary",
