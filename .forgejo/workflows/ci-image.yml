@@ -98,10 +98,10 @@ jobs:
     if: github.server_url != 'https://github.com'
     name: preflight suites on the published image, no unreviewed skip
     needs: publish
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ needs.publish.outputs.image }}
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 7g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}

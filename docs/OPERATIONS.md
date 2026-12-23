@@ -918,11 +918,11 @@ endpoints' own gating; a non-admin never sees the tab or its data. The roster is
 read when you open the tab, not on every Settings visit.
 
 The page runs top to bottom: header, **status strip**, an **alert slot** (empty
-when nothing needs action), **Nodes**, **Cluster features**, **Cluster
-settings** beside **Replicated database**, **Maintenance** beside **Backup**,
-and the **Cluster log**. Nothing on it is tabbed or remembered in the browser
-(rows and chips expand in place), and it grows with the roster rather than
-scrolling inside a box.
+when nothing needs action), **Nodes**, **Cluster settings**, **Replicated
+database**, **Cluster features**, **Maintenance**, **Backup** and the **Cluster
+log**, each the full width of the page. Nothing on it is tabbed or remembered in
+the browser. Press a row's name to open it; one with a restart blocker, warning
+or storage fault opens by itself, and closing it holds until that changes.
 
 The header reads `<n> nodes · sampled <age>`; the age is the oldest direct
 sample and moves in place without a fetch. **Refresh** re-reads the roster and
@@ -1031,19 +1031,23 @@ fences, are answered by the server when you act, as a refused-operation alert.
 One list, one **Save**, one request carrying all five switches: Remote media
 placement, Session takeover (under it), Local catalogue reads, Enforce clock
 guard and Shared subtitle tracks. **Transport recovery** is listed as `always
-on`. Each row's chip, such as `3 of 4 checks`, expands to the full description
-and each requirement's status, detail and the server's evidence verbatim. It
-counts only requirements the server reports a status for, and reads `checking…`
-or `checks unavailable` otherwise.
+on`. Pressing a row's name opens the full description and each requirement's
+status, detail and the server's evidence verbatim; only the checkbox changes the
+setting. The row's reading, such as `3 of 4 checks`, counts only requirements the
+server reports a status for, and says `checking…` or `checks unavailable`
+otherwise. **Save** appears once something changed.
 
-Readiness is advisory: a chip never disables a switch or Save, and a Save is
+Readiness is advisory: a check never disables a switch or Save, and a Save is
 never refused for runtime state. Unsaved changes survive repaints and **Refresh**.
 
 #### Replicated database
 
-The store, apart from the machines carrying it: a health pill and a ledger of backend, leader and term, quorum commit against this node's applied
-index, behind-by, last converged, WAL, snapshots, database size, read capacity,
-protocol range and reading age (updated in place).
+The store, apart from the machines carrying it: its health, then leader and
+term, behind-by, last converged, database size, voters and reading age (updated
+in place). **Raft and storage details** holds backend, quorum commit, this node's
+applied index, WAL, snapshots, read capacity and protocol range. It opens by
+itself on a WAL or snapshot fault, not for log entries still being flushed.
+Snapshot errors since the process started are named on its line.
 
 #### Maintenance, Backup and the log
 
@@ -1054,14 +1058,17 @@ candidate node, otherwise the row names the host to open. **Leader election** (m
 force-election dialog: a bounded campaign request, never a quorum override. **Diagnostics** downloads a support bundle or roster snapshot.
 
 **Backup** holds the destination, daily time (UTC) and retention, with its own
-**Save**, a status pill and a readiness chip. The full-width **Cluster log**
-below has a level filter, auto-refresh and Refresh.
+**Save**, a one-line state and its checks. With no destination it is one line,
+`Not scheduled`, with **Set up**. The **Cluster log** has a text filter over the
+lines on screen, a severity choice, auto-refresh, Refresh, three heights, a
+drag handle and **Full window** (Escape closes it). A roster snapshot keeps
+filtered lines.
 
 #### Not clustered and disabled
 
 A machine that is not in a cluster gets a shorter page: a calm sentence, the
-settings, a **Replicated database** ledger that names the backend and says there
-are no peers, Backup and the log. There is no roster, restart verdict or
+settings, a **Replicated database** line that names the backend and says there
+is nothing to replicate, Backup and the log. There is no roster, restart verdict or
 maintenance, because eleven `unknown` rows would read as a failed read rather
 than as an install with no Raft in it. With clustering disabled the page says so
 and nothing more.
@@ -1237,7 +1244,7 @@ redacted all-voter status, cluster log, README, and checksum manifest;
 **Download roster snapshot** captures the current browser roster and loaded log.
 Both are evidence for repair work, not restore artifacts.
 
-The **Cluster log** under the roster holds membership, Hiqlite, and Raft events
+The **Cluster log** at the foot of the page holds membership, Hiqlite, and Raft events
 in its own 2,000-line process-local ring. Those events do not consume the
 general Settings → System log ring; cluster warnings and errors still reach
 stdout/journald so a startup failure remains visible without the web UI.
@@ -5914,7 +5921,7 @@ rest to `0`. The same answer is in the `health` block of `GET /api/v1/analysis/s
 | Verdict | What it means | What to do |
 |---|---|---|
 | `healthy` | Indexes were built in the last 24 hours and most claims finished. | Nothing. |
-| `idle` | Nothing waiting, nothing picked up, nothing built, no lapsed lease. There is genuinely nothing to judge. | Nothing, unless you expected work: check that `vod_index_mins` is not `0` and that the library is not already fully indexed. |
+| `idle` | Nothing waiting, nothing picked up, nothing built, no lapsed lease. There is genuinely nothing to judge. | Nothing, unless you expected work: check that analysis is not paused in Activity (Run/Drain/Pause) and that the library is not already fully indexed. |
 | `degraded` | Producing, but losing a quarter of the claims this process watched, or a tenth of the jobs it picked up are exhausting their retry budget, or a row has sat `running` past its lease across two samples. | Read `attempt_errors` on the failing rows in the workspace — it names what each attempt actually hit. A standing `running_past_lease` means the claim sweep is not running: check that a node is draining the queue at all. |
 | `dead` | Nothing built in 24 hours, and either twenty or more jobs were picked up in that window, or twenty or more are sitting claimable and **none** were picked up at all. | This is the shape of the 2026-08-31 outage. The two halves point different ways: jobs picked up and none finished is a worker or source fault — check the daemon log for `analysis lease` warnings, then `plurx_analysis_lease_total{event="renew_failed"}`, since a renewal that always errors is a store or statement fault. A backlog nobody touched means no node is claiming: check that a daemon is running the queue at all. |
 

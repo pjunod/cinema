@@ -1,17 +1,19 @@
 # Inputs of the PR-time Rust unit stage (validation/rust_units.py).
 #
-# A crate's content key hashes every input its tests can observe. Two keys are
-# equal only when those inputs are byte-identical, and that equality is the
-# whole of the reuse rule: a crate is *selected* when its key at the PR head
-# differs from its key at the merge-base, and a selected crate's test is
-# *skipped* when an authenticated receipt already records it passing under the
-# head key. docs/ci/RUST-UNIT-FANOUT.md explains both.
+# A crate's content key hashes every input its tests can observe. A crate is
+# *selected* when its key at the PR head differs from its key at the
+# merge-base. A selected crate's test is *skipped* when an authenticated
+# receipt records it passing under the head key, or, for a test that is not a
+# declared run-time reader, under an earlier commit's key that differs only in
+# run-time reads. docs/ci/RUST-UNIT-KEYS.md explains both.
 #
 # The input set of crate C is:
 #   1. every tracked file outside `crates/` that no `exempt` glob matches
 #      (anything not explicitly exempted is an input of every crate);
 #   2. every `harness` file, exempt or not, and every workspace member manifest
-#      (workspace archive builds unify features requested by all members);
+#      (workspace archive builds unify features requested by all members).
+#      For indirect manifests only, shared_manifest_keys omits feature
+#      forwarding already enabled by an unconditional dev dependency;
 #   3. the directory of C and of every workspace crate in C's dependency
 #      closure (C's normal, build and dev dependencies, then their normal and
 #      build dependencies), plus external path dependencies;
@@ -53,6 +55,7 @@ harness = [
     "scripts/ci-runner-cache-audit",
     "scripts/ci-cache-prune",
     "scripts/ci-cargo-cache-prepare",
+    "scripts/ci-source-times",
     "validation/__init__.py",
     "validation/runner.py",
     "validation/evidence.py",
@@ -68,23 +71,21 @@ exempt = [
     ".forgejo/**",
     ".ignore",
     "Dockerfile*",
+    "docker/**",
     "LICENSE*",
     "Makefile",
     "NOTICE*",
     "benchmarks/**",
-    "brand/**",
     "clients/**",
     "deny.toml",
     "deploy/**",
     "docs/**",
     "fuzz/**",
-    "plurx.example.toml",
     "scripts/**",
-    "swarm/**",
     "tests/**",
     "tools/**",
     "validation/**",
-    "verification/**",
+    "formal/**",
 ]
 
 # Tests that locate the workspace at run time (`CARGO_MANIFEST_DIR` followed
@@ -246,8 +247,8 @@ reads = [
     "crates/plurxd-http/src/lib.rs",
     "crates/plurxd-media/src/lib.rs",
     "crates/plurxd-media-core/src/lib.rs",
-    "spikes/*/Cargo.toml",
-    "spikes/*/clippy.toml",
+    "tests/workspaces/*/Cargo.toml",
+    "tests/workspaces/*/clippy.toml",
 ]
 tests = ["process::census::clippy_refuses_every_spawning_method_outside_tests"]
 reason = "Checks workspace spawn policy, crate attributes and separate spike workspaces."

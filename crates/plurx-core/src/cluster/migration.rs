@@ -2945,6 +2945,94 @@ fn verify_backup_key(
     Ok(())
 }
 
+/// Empty the tables that fence or coordinate work between the nodes of the
+/// cluster the archive came from: its members, their lifecycle operations,
+/// the join tokens it issued, and its playback and job leases.
+///
+/// Replicated delete guards protect some of these rows from old coordinators
+/// by silently ignoring the delete, so the order matters and every table is
+/// checked afterwards: a row that survives here would outlive the node it
+/// names and fence the restored cluster for good.
+#[cfg(feature = "hiqlite-store")]
+fn clear_restored_coordination(transaction: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    let exists = |table: &str| {
+        transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| {
+                StoreError::Migration(format!("checking restore table {table}: {error}"))
+            })
+    };
+    // `cluster_operation_lease_delete_intent_guard` accepts a delete only with
+    // the claim's transaction-local intent; the loop clears both.
+    if exists("cluster_operation_leases")? && exists("cluster_operation_lease_intents")? {
+        transaction
+            .execute(
+                "INSERT INTO cluster_operation_lease_intents(claim_id)
+                 SELECT claim_id FROM cluster_operation_leases WHERE 1
+                 ON CONFLICT(claim_id) DO NOTHING",
+                (),
+            )
+            .map_err(|error| {
+                StoreError::Migration(format!("releasing restored operation lease: {error}"))
+            })?;
+    }
+    for table in [
+        "media_session_requests",
+        "media_session_preparations",
+        "media_session_terminal_acks",
+        "quality_cancellation_receipts",
+        "continuous_quality_ledgers",
+        "quality_preparation_owners",
+        "media_session_producer_recovery",
+        "media_playback_pointers",
+        "media_sessions",
+        "job_leases",
+        "cluster_operation_leases",
+        "cluster_operation_lease_intents",
+        // Attempts before removals: `cluster_node_removal_attempt_delete_guard`
+        // ignores the delete of a removal while an attempt references it. The
+        // same references arm `cluster_node_removal_owner_delete_guard` on
+        // `settings`; those owner fences are kept, because restored work rows
+        // can still name the dead owner.
+        "cluster_node_removal_attempts",
+        "cluster_node_removals",
+        "cluster_node_removal_intents",
+        // Each of these also refuses lifecycle work until its node finishes
+        // or leaves, which a node of the source cluster never can.
+        "cluster_node_maintenance",
+        "cluster_node_promotions",
+        "cluster_node_join_staging",
+        "cluster_join_tokens",
+        "cluster_node_capabilities",
+        "cluster_nodes",
+    ] {
+        if !exists(table)? {
+            continue;
+        }
+        transaction
+            .execute(&format!("DELETE FROM {table}"), ())
+            .map_err(|error| {
+                StoreError::Migration(format!("clearing restored {table}: {error}"))
+            })?;
+        let kept: i64 = transaction
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), (), |row| {
+                row.get(0)
+            })
+            .map_err(|error| StoreError::Migration(format!("checking cleared {table}: {error}")))?;
+        if kept != 0 {
+            return Err(StoreError::Migration(format!(
+                "clearing restored {table}: {table} still holds {kept} row(s) of the source \
+                 cluster after the delete"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "hiqlite-store")]
 fn apply_restore_image_changes(
     connection: &mut Connection,
@@ -3077,41 +3165,7 @@ fn apply_restore_image_changes(
             }
         }
     }
-    for table in [
-        "media_session_requests",
-        "media_session_preparations",
-        "media_session_terminal_acks",
-        "quality_cancellation_receipts",
-        "continuous_quality_ledgers",
-        "quality_preparation_owners",
-        "media_session_producer_recovery",
-        "media_playback_pointers",
-        "media_sessions",
-        "job_leases",
-        "cluster_operation_leases",
-        "cluster_node_removals",
-        "cluster_node_removal_attempts",
-        "cluster_node_removal_intents",
-        "cluster_node_capabilities",
-        "cluster_nodes",
-    ] {
-        let exists: i64 = transaction
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-                [table],
-                |row| row.get(0),
-            )
-            .map_err(|error| {
-                StoreError::Migration(format!("checking restore table {table}: {error}"))
-            })?;
-        if exists != 0 {
-            transaction
-                .execute(&format!("DELETE FROM {table}"), ())
-                .map_err(|error| {
-                    StoreError::Migration(format!("clearing restored {table}: {error}"))
-                })?;
-        }
-    }
+    clear_restored_coordination(&transaction)?;
     // Published DVR paths and their manifest must move together. An unchanged
     // old absolute manifest path would hide a valid restored recording.
     let has_tuner_authority: i64 = transaction.query_row(
