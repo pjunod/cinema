@@ -473,7 +473,10 @@ pub async fn claim_with_resolution(
         .max(0) as u64;
     let mut path = None;
     let result = claim_with_resolution_inner(store, request, &mut path).await;
-    if matches!(result, Ok(None)) {
+    // Library work has turns of its own.
+    if matches!(result, Ok(None))
+        && !matches!(kind, JobKind::LibraryScan | JobKind::MetadataRefresh)
+    {
         // The caller holds this node's capacity for the job, so a refusal
         // for want of a reader is the only thing in its way.
         want_reader(store, &node_id, std::slice::from_ref(&candidate.id)).await;

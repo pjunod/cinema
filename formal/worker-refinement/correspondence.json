@@ -1498,7 +1498,7 @@
       "used_by": "claim_library",
       "scope": "item",
       "item": "fn claim_with_resolution",
-      "item_sha256": "86e198159f309e830996921b579c3f017ceb80e42d4728c2d0f63dd6bc3f5667"
+      "item_sha256": "0ff74de50724bcec8926163e3093d801c7eac5ba89a6de1c1331686ff692825e"
     },
     {
       "file": "crates/plurxd-admission/src/background_jobs.rs",
