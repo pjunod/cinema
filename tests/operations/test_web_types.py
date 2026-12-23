@@ -259,7 +259,8 @@ class Wired(unittest.TestCase):
 
     def test_no_vm_class_job_downloads_from_a_package_registry(self):
         # scripts/web-types installs tsc from registry.npmjs.org, and a full
-        # python_unit_receipts run can stage NumPy from files.pythonhosted.org.
+        # python_unit_receipts run or a selected Python run can stage NumPy from
+        # files.pythonhosted.org.
         # A Firecracker guest's egress proxy refuses both hosts.
         recipes = [target for target, recipe in re.findall(
             r"(?m)^([\w-]+):.*\n((?:\t.*\n|#.*\n)+)", (ROOT / "Makefile").read_text(encoding="utf-8"))
@@ -268,6 +269,7 @@ class Wired(unittest.TestCase):
         downloads = re.compile(
             r"scripts/web-types\b|\bnpm (?:ci|install)\b|\bpip3? install\b"
             r"|validation\.python_unit_receipts run\b"
+            r"|validation\.native_python_execute prepare\b"
             r"|\bmake [^\n]*(?<![\w-])(?:%s)(?![\w-])" % "|".join(map(re.escape, recipes)))
         found = set()
         for path in sorted((ROOT / ".forgejo/workflows").glob("*.yml")):
@@ -278,7 +280,7 @@ class Wired(unittest.TestCase):
                     route = re.search(r"(?m)^    runs-on: (.+)$", job)
                     self.assertNotIn("ci-fleet-", route[1], f"{path.name}:{name}")
         self.assertLessEqual({("main-fast-lane.yml", "web_compile"), ("effort-ci.yml", "web_static"),
-                              ("effort-ci.yml", "preflight")}, found)
+                              ("effort-ci.yml", "preflight"), ("ci.yml", "preflight")}, found)
 
 
 class Pinned(unittest.TestCase):

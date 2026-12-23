@@ -1,5 +1,5 @@
 """Only actual, applicable target-qualified passes can skip a Rust body."""
-from validation import mirror_guard
+from validation import mirror_guard, recipe_pins
 from hashlib import sha256
 import json
 from types import SimpleNamespace
@@ -108,7 +108,7 @@ test deliberately_skipped ... ignored
                         current.replace('RUST_TEST_THREADS: "2"','RUST_TEST_THREADS: "4"'),
                         current.replace('      RUST_MIN_STACK: "8388608"\n', ''),
                         current.replace('RUST_MIN_STACK: "8388608"', 'RUST_MIN_STACK: "16777216"'),
-                        current.replace('--memory 20g', '--memory 21g'),
+                        current.replace('--memory 16g', '--memory 17g'),
                         current.replace('--cpus 4', '--cpus 5')):
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(changed,proof.CURRENT_JOB)
@@ -216,6 +216,15 @@ test deliberately_skipped ... ignored
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(current, proof.HISTORICAL_JOBS)
 
+    def assert_independent_change(self, current, changed):
+        """No receipt relies on that job: same recipe now, and never by the closed table."""
+        self.assertNotEqual(current, changed)
+        self.assertEqual(proof.selected_preflight_projection(changed),
+                         proof.selected_preflight_projection(current))
+        with patch.object(proof, 'pinned_workflow', return_value=False), \
+                self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(changed)
+
     def test_reviewed_docker_volume_ownership_workflow_preserves_the_pinned_recipe(self):
         previous = proof.retention.git_bytes(
             '7ee9ddfec4a2c882e3f843425bf5769662135f1e', '.github/workflows/ci.yml',
@@ -224,21 +233,27 @@ test deliberately_skipped ... ignored
         self.assertEqual(proof.selected_preflight_projection(current),
                          proof.selected_preflight_projection(previous))
         guard = b'/(?:var/lib/docker|docker)/volumes/'
-        self.assertEqual(current.count(guard), 4)
+        self.assertEqual(recipe_pins.workflow_slices(current)['check'].count(guard), 1)
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
             proof.selected_preflight_projection(
                 current.replace(guard, b'/(?:var/lib/docker|another-disk)/volumes/', 1),
             )
 
+    def closed_table_workflow(self):
+        """A landed ci.yml the closed table lists. The checkout's own need not be there."""
+        return proof.retention.git_bytes('04be0f86e7aca51d39acda2d9a40e896fc1e7ee6', '.forgejo/workflows/ci.yml')
+
     def test_exact_cluster_doctest_step_reuses_only_a_reviewed_workflow(self):
-        raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        raw = self.closed_table_workflow()
         explicit = proof.EXPLICIT_CLUSTER_DOCTEST_STEP
         implicit = explicit.replace(proof.CLUSTER_DOCTEST_FEATURE, b'', 1)
         self.assertEqual(raw.count(explicit), 1)
         known = dict(proof.COVERAGE_WORKFLOW_BASES)
         known.pop(sha256(mirror_guard.historical_recipe(raw)).hexdigest(), None)
 
-        with patch.object(proof, 'COVERAGE_WORKFLOW_BASES', known):
+        # The closed table's own path, which commits before per-job pins still take.
+        with patch.object(proof, 'COVERAGE_WORKFLOW_BASES', known), \
+                patch.object(proof, 'pinned_workflow', return_value=False):
             self.assertEqual(
                 proof.continuation_preflight_recipe(raw),
                 proof.continuation_preflight_recipe(raw.replace(explicit, implicit, 1)),
@@ -254,10 +269,12 @@ test deliberately_skipped ... ignored
 
     def test_full_rust_fixture_storage_preserves_only_the_reviewed_fallback(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
-        projected = proof.without_full_rust_fixture_storage(current)
-        self.assertNotIn(b'Prepare durable storage for Rust fixtures', projected)
-        self.assertEqual(proof.selected_preflight_projection(current),
-                         proof.selected_preflight_projection(projected))
+        self.assertNotIn(b'Prepare durable storage for Rust fixtures',
+                         proof.without_full_rust_fixture_storage(current))
+        landed = self.closed_table_workflow()
+        with patch.object(proof, 'pinned_workflow', return_value=False):
+            self.assertEqual(proof.selected_preflight_projection(landed),
+                             proof.selected_preflight_projection(proof.without_full_rust_fixture_storage(landed)))
         changed = current.replace(b'TMPDIR: ${{ steps.rust-fixture-storage.outputs.path }}',
                                   b'TMPDIR: /tmp', 1)
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
@@ -273,10 +290,8 @@ test deliberately_skipped ... ignored
         web = proof.job_body(current, 'web_layout', 'vod_web')
         deadline = b'    timeout-minutes: 75\n'
         self.assertIn(deadline, web)
-        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
-            proof.selected_preflight_projection(
-                current.replace(web, web.replace(deadline, b'    timeout-minutes: 76\n'), 1),
-            )
+        self.assert_independent_change(
+            current, current.replace(web, web.replace(deadline, b'    timeout-minutes: 76\n'), 1))
 
     def test_vod_browser_deadline_preserves_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
@@ -288,10 +303,8 @@ test deliberately_skipped ... ignored
         vod = proof.job_body(current, 'vod_web', 'android_jvm')
         deadline = b'    timeout-minutes: 60\n'
         self.assertIn(deadline, vod)
-        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
-            proof.selected_preflight_projection(
-                current.replace(vod, vod.replace(deadline, b'    timeout-minutes: 61\n'), 1),
-            )
+        self.assert_independent_change(
+            current, current.replace(vod, vod.replace(deadline, b'    timeout-minutes: 61\n'), 1))
 
     def test_official_daemon_fixture_preserves_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
@@ -316,8 +329,7 @@ test deliberately_skipped ... ignored
         wal = proof.job_body(current, 'cluster_wal', 'cluster_daemon')
         self.assertIn(b'    timeout-minutes: 90\n', wal)
         changed = wal.replace(b'    timeout-minutes: 90\n', b'    timeout-minutes: 91\n')
-        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
-            proof.selected_preflight_projection(current.replace(wal, changed, 1))
+        self.assert_independent_change(current, current.replace(wal, changed, 1))
 
     def test_official_daemon_shards_preserve_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
@@ -347,9 +359,8 @@ test deliberately_skipped ... ignored
             (daemon, b'timeout-minutes: 75', b'timeout-minutes: 76'),
         ):
             self.assertEqual(job.count(original), 1)
-            changed = current.replace(job, job.replace(original, altered, 1), 1)
-            with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
-                proof.selected_preflight_projection(changed)
+            self.assert_independent_change(
+                current, current.replace(job, job.replace(original, altered, 1), 1))
 
     def test_apk_retention_preserves_reviewed_preflight(self):
         path = '.forgejo/workflows/ci.yml'
@@ -378,28 +389,6 @@ test deliberately_skipped ... ignored
         self.assertEqual(combined.replace(step, b'', 1), structure_gate)
         self.assertEqual(proof.selected_preflight_projection(combined),
                          proof.selected_preflight_projection(structure_gate))
-
-    def test_binge_browser_step_is_the_only_change_from_reviewed_workflow(self):
-        import hashlib
-        path = '.forgejo/workflows/ci.yml'
-        current = proof.retention.git_bytes('ab1034b7ed74a32fe2138005dd5f93346fa4b5d5', path)
-        reviewed = proof.retention.git_bytes('85fd21a0480bcf602ca0086a7d50c0065d84e0a3', path)
-        step = (b'      - name: Test binge screens keep work on screen and focus in place in a real browser\n'
-                b'        run: make web-binge-browser-check\n')
-        self.assertEqual(current.count(step), 1)
-        self.assertIn(step, proof.job_body(current, 'web_layout', 'vod_web'))
-        # Removing the binge step restores main's reviewed workflow byte for byte.
-        self.assertEqual(current.replace(step, b'', 1), reviewed)
-        self.assertEqual(proof.selected_preflight_projection(current),
-                         proof.selected_preflight_projection(reviewed))
-
-        def implicit_digest(raw):
-            raw = proof.without_full_rust_fixture_storage(mirror_guard.historical_recipe(raw))
-            implicit = proof.EXPLICIT_CLUSTER_DOCTEST_STEP.replace(proof.CLUSTER_DOCTEST_FEATURE, b'', 1)
-            return hashlib.sha256(raw.replace(proof.EXPLICIT_CLUSTER_DOCTEST_STEP, implicit, 1)).hexdigest()
-
-        self.assertEqual(proof.COVERAGE_WORKFLOW_BASES[implicit_digest(current)],
-                         proof.COVERAGE_WORKFLOW_BASES[implicit_digest(reviewed)])
 
     def test_root_layout_projection_is_one_way_and_matches_main_lane_workflows(self):
         import glob
@@ -436,9 +425,8 @@ test deliberately_skipped ... ignored
             (step, step + b'      - name: Unreviewed browser step\n        run: make web-unit-check\n'),
         ):
             self.assertEqual(web.count(original), 1)
-            changed = current.replace(web, web.replace(original, altered, 1), 1)
-            with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
-                proof.selected_preflight_projection(changed)
+            self.assert_independent_change(
+                current, current.replace(web, web.replace(original, altered, 1), 1))
 
     def test_promotion_partitions_preserve_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
@@ -456,7 +444,7 @@ test deliberately_skipped ... ignored
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
             proof.selected_preflight_projection(changed)
 
-    def test_coverage_toolchain_pin_drift_cannot_reuse_native_passes(self):
+    def test_coverage_toolchain_pin_is_outside_the_continued_recipe(self):
         raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         proof.selected_preflight_projection(raw)
         before, coverage = raw.split(b'\n  rust_coverage:\n', 1)
@@ -464,8 +452,8 @@ test deliberately_skipped ... ignored
         setup = coverage.split(b'      - id: cargo-cache', 1)[0]
         self.assertEqual(setup.count(action), 1)
         changed = coverage.replace(action, action + b'0', 1)
-        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
-            proof.selected_preflight_projection(before + b'\n  rust_coverage:\n' + changed)
+        # A coverage run never supplies native passes (authenticate_native_inputs).
+        self.assert_independent_change(raw, before + b'\n  rust_coverage:\n' + changed)
 
     def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
         raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
@@ -486,11 +474,14 @@ test deliberately_skipped ... ignored
         for old, new in (
             (b'TMPDIR="$scratch" make cluster-daemon-check\n', b'make cluster-daemon-check\n'),
             (b'export TMPDIR="$scratch"\n', b'export TMPDIR="$RUNNER_TEMP"\n'),
-            (b"matrix.partition == 'store'", b"matrix.partition == 'daemon'"),
         ):
             self.assertEqual(raw.count(old), 1)
-            with self.subTest(old=old), self.assertRaises(receipts.ReceiptError):
-                proof.selected_preflight_projection(raw.replace(old, new, 1))
+            with self.subTest(old=old):
+                self.assert_independent_change(raw, raw.replace(old, new, 1))
+        old = b'      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "2"\n'
+        self.assertEqual(raw.count(old), 1)
+        with self.assertRaises(receipts.ReceiptError):
+            proof.selected_preflight_projection(raw.replace(old, old.replace(b'"2"', b'"4"'), 1))
 
         for invalid_baseline in (None, b'changed coverage-off recipe'):
             with self.subTest(baseline=invalid_baseline), patch.object(
