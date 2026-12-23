@@ -304,7 +304,8 @@ class RustGateTests(unittest.TestCase):
                 self.assertEqual(jobs.report(root, 640),
                                  "ci-cargo-jobs: build took 640 s with CARGO_BUILD_JOBS=16; "
                                  "container memory peak unknown of 56.0 GiB, OOM kills unknown, "
-                                 "stalled on memory unknown")
+                                 "stalled on memory unknown, reclaimed at the limit unknown times, "
+                                 "some task waited unknown")
                 (root / "memory.peak").write_text(str(38 * gib + gib // 2) + "\n")
                 (root / "memory.events").write_text("low 0\nhigh 0\nmax 7\noom 1\noom_kill 2\noom_group_kill 0\n")
                 (root / "memory.pressure").write_text(
@@ -312,7 +313,8 @@ class RustGateTests(unittest.TestCase):
                     "full avg10=0.00 avg60=0.00 avg300=0.00 total=3000000\n")
                 self.assertEqual(jobs.report(root, 640),
                                  "ci-cargo-jobs: build took 640 s with CARGO_BUILD_JOBS=16; "
-                                 "container memory peak 38.5 GiB of 56.0 GiB, OOM kills 2, stalled on memory 3 s")
+                                 "container memory peak 38.5 GiB of 56.0 GiB, OOM kills 2, stalled on memory 3 s, "
+                                 "reclaimed at the limit 7 times, some task waited 9 s")
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     self.assertEqual(jobs.main(["--cgroup", str(root), "--report", "640"]), 0)
@@ -322,7 +324,8 @@ class RustGateTests(unittest.TestCase):
                     self.assertEqual(jobs.main(["--cgroup", str(root), "--report"]), 0)
                 self.assertEqual(out.getvalue(),
                                  "ci-cargo-jobs: build ran with CARGO_BUILD_JOBS=16; "
-                                 "container memory peak 38.5 GiB of 56.0 GiB, OOM kills 2, stalled on memory 3 s\n")
+                                 "container memory peak 38.5 GiB of 56.0 GiB, OOM kills 2, stalled on memory 3 s, "
+                                 "reclaimed at the limit 7 times, some task waited 9 s\n")
                 # It is the last command of a finished build: what it cannot read is "unknown",
                 # never a failure.
                 (root / "memory.max").unlink()
@@ -332,7 +335,8 @@ class RustGateTests(unittest.TestCase):
                     self.assertEqual(jobs.report(missing, 640),
                                      "ci-cargo-jobs: build took 640 s with CARGO_BUILD_JOBS=16; "
                                      "container memory peak unknown of unknown, OOM kills unknown, "
-                                     "stalled on memory unknown")
+                                     "stalled on memory unknown, reclaimed at the limit unknown times, "
+                                     "some task waited unknown")
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     self.assertEqual(jobs.main(["--cgroup", str(root / "absent"), "--report", "640"]), 0)
@@ -351,6 +355,17 @@ class RustGateTests(unittest.TestCase):
                 reported = steps(path, "rust_compile")["Report the build's memory use"]
                 self.assertEqual(run_text(reported), "python3 scripts/ci-cargo-jobs --report")
                 self.assertIn("if: always()", reported)
+        # A development compile is the same build in the same leased VM, so it
+        # gets the same jobs: with the default rule it built on one of four CPUs.
+        compile_steps = steps(ROOT / ".forgejo/workflows/compile.yml", "compile")
+        # The script is the snapshot's own: one older than the check profile
+        # must still size the build instead of failing the compile.
+        sized = compile_steps["Size Cargo parallelism from the container's limits"]
+        self.assertIn('python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV" ||\n', sized)
+        self.assertIn('  python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"\n', sized)
+        reported = compile_steps["Report the build's memory use"]
+        self.assertEqual(run_text(reported), "python3 scripts/ci-cargo-jobs --report")
+        self.assertIn("if: always()", reported)
 
     def test_the_fast_gate_type_checks_the_workspace_once(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
