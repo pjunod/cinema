@@ -2189,6 +2189,7 @@ paths = [
   "scripts/docker-https-ports.py",
   "scripts/registry-push",
   "scripts/shared-image",
+  "scripts/published-image-check",
   "scripts/release-cut",
   "scripts/release-readiness",
   "scripts/nightly-mutation",
