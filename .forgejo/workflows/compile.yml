@@ -121,8 +121,20 @@ jobs:
         env:
           COMMIT: ${{ inputs.commit }}
         run: test "$(git rev-parse HEAD)" = "$COMMIT"
+      # The gate's profile, not the default one: the default rule allows one
+      # Cargo job per 12 GiB, so this 20 GiB, four-CPU VM built with one job and
+      # left three CPUs idle (run 19260: a workspace build took 1371 s). `check`
+      # gives the split workspace's measured four jobs only where the container
+      # has the machine to itself, as in a leased VM, and one job anywhere else.
+      # Four jobs were measured on test builds; a `command` that builds an
+      # optimised or release profile can pass its own `-j`.
+      # The script is the submitted snapshot's, and one from before the `check`
+      # profile refuses the argument without printing a value: it then sizes
+      # itself the way it always has.
       - name: Size Cargo parallelism from the container's limits
-        run: python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"
+        run: |
+          python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV" ||
+            python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"
       - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-native-deps
         with:
@@ -257,6 +269,10 @@ jobs:
           UNITS: ${{ inputs.units }}
           UNITS_SCOPE: ${{ inputs.units_scope || 'targeted' }}
           UNITS_FILTER: ${{ inputs.units_filter }}
+          # Unit tests build unstamped, as the lane's archive does (the Cargo
+          # cache action, "Leave lint and unit-test builds unstamped"). A
+          # `command` build keeps the real stamp: it may be a binary to run.
+          PLURX_BUILD_UNSTAMPED: "1"
         run: |
           set -euo pipefail
           mkdir -p target/rust-units
@@ -552,6 +568,13 @@ jobs:
           SCCACHE_TOOL: ${{ steps.compiler-cache.outputs.tool }}
         run: |
           "$SCCACHE_TOOL" --stop-server
+      # One line per run: the sized job count, and the container's peak memory,
+      # OOM kills and memory pressure over the whole job (the command or the
+      # tests included, not the build alone).
+      - name: Report the build's memory use
+        if: always()
+        continue-on-error: true
+        run: python3 scripts/ci-cargo-jobs --report
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         continue-on-error: true

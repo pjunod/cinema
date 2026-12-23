@@ -3,7 +3,7 @@
 > **Note, 2026-11-18:** the panel layout this plan describes (operations rail,
 > folds, Troubleshooting tabs, `#cluster-node-list`, `plurx.cluster.fold`) was
 > replaced by the status strip, alert slot, nodes table with drawers, and
-> two-up cards. The functions and storage key named below are history; see
+> cards below it. The functions and storage key named below are history; see
 > [OPERATIONS.md](../OPERATIONS.md) §"The Cluster tab" for the current page.
 > The invariants in §4 (credential surface, repaint survival, server-owned
 > preconditions) still hold. The tick's `/cluster/nodes` read is no longer

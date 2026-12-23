@@ -194,6 +194,9 @@ struct PosterCard: View {
         }
         .frame(width: width, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
+        // A filled picture is wider or taller than its cell. Clipping hides the
+        // rest but leaves it tappable, over the cards on either side.
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder
@@ -271,6 +274,9 @@ struct LandscapeCard: View {
             }
         }
         .frame(width: width, alignment: .leading)
+        // A filled picture is wider or taller than its cell. Clipping hides the
+        // rest but leaves it tappable, over the cards on either side.
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder
@@ -1035,6 +1041,9 @@ private struct ComingSoonCard: View {
         }
         .frame(width: width, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
+        // A filled picture is wider or taller than its cell. Clipping hides the
+        // rest but leaves it tappable, over the cards on either side.
+        .contentShape(Rectangle())
     }
 }
 

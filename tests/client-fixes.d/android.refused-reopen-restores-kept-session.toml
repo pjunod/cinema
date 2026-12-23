@@ -1,0 +1,8 @@
+# A refused reopen left the session it had kept without its encoder, VOD flag or status poll.
+[[fixes]]
+id = "android.refused-reopen-restores-kept-session"
+commits = ["96ca04e09093c5d798f0f23552d5c0d4eede67dd"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "private fun restoreKeptIncumbent(requestVersion: Long) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RefusedCreateIncumbentTest.kt"
+test_anchor = "@Test fun aRefusedAutoRecoveryLeavesThePlayingSessionDescribed() {"
