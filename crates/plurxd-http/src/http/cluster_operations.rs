@@ -1114,9 +1114,12 @@ pub(crate) async fn close_ownerless_adaptive_attempts(state: &AppState) {
         )
         .await
         {
-            Ok(Ok(0)) => {}
-            Ok(Ok(closed)) => {
-                tracing::info!(closed, "closed adaptive attempts that had no owner");
+            Ok(Ok(sweep)) if sweep.closed == 0 => {}
+            Ok(Ok(sweep)) => {
+                tracing::info!(
+                    closed = sweep.closed,
+                    "closed adaptive attempts that had no owner"
+                );
             }
             Ok(Err(error)) => {
                 tracing::warn!(%error, "an ownerless adaptive attempt stays held");

@@ -5330,7 +5330,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/cluster_features.rs" = 1
 # The outage's ownerless-attempt sweep has the inventory read's 2 s bound. It owns no worker.
 "crates/plurxd-http/src/http/cluster_operations.rs" = 16
-"crates/plurxd-http/src/http/cluster_operations/tests.rs" = 17
+# One test bounds the ownerless sweep that its maintenance signal starts.
+"crates/plurxd-http/src/http/cluster_operations/tests.rs" = 18
 # Native SQLite adds one bounded inventory wait.
 "crates/plurxd-http/src/http/desktop_control.rs" = 8
 # Native SQLite adds three fixture timers.

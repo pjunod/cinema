@@ -236,8 +236,11 @@ pub struct AttemptClose {
 }
 
 /// An exact worker-local terminal settlement for a previously adopted winner.
-/// Created by the original physical/application owner; there is no wire
-/// decoder or resource refund capability in this Store input.
+/// Created by the original physical/application owner or, once that owner's
+/// whole process is proven gone and its custody settled, by its node from the
+/// durable row. The Store checks the same exact binding and ended route for
+/// both, never the caller's proof. There is no wire decoder or resource refund
+/// capability in this Store input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdoptedAttemptClose {
     pub context: MutationContext,

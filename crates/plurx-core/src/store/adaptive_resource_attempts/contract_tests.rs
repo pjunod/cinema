@@ -917,6 +917,136 @@ async fn adopted_terminal_settlement_keeps_live_winner_and_replays_its_exact_clo
     .await;
 }
 
+/// After its owner is gone, lease maintenance ends an adopted route. The row
+/// then closes whether or not the End's terminal projection has completed. No
+/// takeover gives the route another owner first.
+#[tokio::test]
+async fn an_adopted_attempt_closes_after_maintenance_ends_its_route() {
+    for_each_adaptive_backend(|store, backend| async move {
+        for key in [
+            plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED,
+            plurx_core::store::keys::CLUSTER_SESSION_TAKEOVER_ENABLED,
+        ] {
+            store.put_setting(key, "true").await.expect("takeover on");
+        }
+        for projected in [false, true] {
+            let fixture = AttemptFixture::new(store.as_ref()).await;
+            let adoption = ready_adoption(store.as_ref(), &fixture).await;
+            assert_adopt_publishes_once_worker_publishes(store.as_ref(), backend, &adoption).await;
+            let binding = &adoption.binding;
+            let route_id = &adoption.activation.incarnation_id;
+            let status = store
+                .adaptive_request_status(&binding.key, &binding.principal)
+                .await
+                .expect("adopted request read")
+                .expect("adopted request");
+            let row = status.attempts[0].clone();
+            // Everything here comes from the durable row, as it does when the
+            // original owner no longer exists.
+            let close = |now_ms: i64| AdoptedAttemptClose {
+                context: MutationContext {
+                    operation_id: Uuid::new_v4(),
+                    expected_request_sequence: status.sequence,
+                    expected_attempt_sequence: row.sequence,
+                    now_ms,
+                },
+                binding: status.binding.clone(),
+                key: row.key.clone(),
+                worker: row.worker.clone().expect("adopted worker"),
+                adoption_operation_id: row.last_operation_id,
+            };
+            let refused = AttemptMutation::Refused(AttemptRefusal::StaleBinding);
+
+            let expired = adoption.activation.lease_expires_at_ms + 1;
+            let takeover = store
+                .claim_media_session_takeover(&plurx_core::domain::MediaSessionTakeover {
+                    incarnation_id: route_id.clone(),
+                    expected_owner_node_id: row.key.worker_node_id.clone(),
+                    expected_owner_epoch: row.key.owner_epoch,
+                    next_owner_node_id: "another-worker".into(),
+                    now_ms: expired,
+                    lease_expires_at_ms: expired + 10_000,
+                })
+                .await;
+            assert!(!matches!(takeover, Ok(Some(_))), "{backend}: {takeover:?}");
+            store
+                .maintain_media_sessions(expired)
+                .await
+                .expect("maintenance inside the recovery window");
+            let route = store
+                .media_session_route_by_incarnation(route_id)
+                .await
+                .expect("route read")
+                .expect("route");
+            assert_eq!(route.state, "active", "{backend}");
+            assert_eq!(route.owner_node_id, row.key.worker_node_id, "{backend}");
+            assert_eq!(route.owner_epoch, row.key.owner_epoch, "{backend}");
+            assert_eq!(
+                store
+                    .close_adopted_adaptive_attempt(&close(expired))
+                    .await
+                    .expect("expired but not ended"),
+                refused
+            );
+
+            let ended = expired + 60_000;
+            store
+                .maintain_media_sessions(ended)
+                .await
+                .expect("maintenance after the recovery window");
+            if projected {
+                store
+                    .complete_media_session_terminal_projection(
+                        route_id,
+                        &row.key.worker_node_id,
+                        row.key.owner_epoch,
+                        plurx_core::domain::MediaSessionProjectionCompletion::PredecessorAcknowledged,
+                        ended,
+                    )
+                    .await
+                    .expect("terminal projection")
+                    .expect("ended route");
+            }
+            let route = store
+                .media_session_route_by_incarnation(route_id)
+                .await
+                .expect("route read")
+                .expect("route");
+            assert_eq!(route.state, "ended", "{backend}");
+            assert_eq!(
+                route.publication_ready_at_ms,
+                if projected {
+                    0
+                } else {
+                    MEDIA_SESSION_PUBLICATION_BLOCKED
+                }
+            );
+            let mut other_route = close(ended);
+            other_route.key.route_incarnation_id = Uuid::new_v4();
+            let mut newer_owner = close(ended);
+            newer_owner.key.owner_epoch += 1;
+            for wrong in [other_route, newer_owner] {
+                assert!(
+                    !matches!(
+                        store.close_adopted_adaptive_attempt(&wrong).await,
+                        Ok(AttemptMutation::Applied(_) | AttemptMutation::Replay(_))
+                    ),
+                    "{backend}: only the adopted route under its own epoch"
+                );
+            }
+            let closed = applied(
+                store
+                    .close_adopted_adaptive_attempt(&close(ended))
+                    .await
+                    .expect("Close for the owner that is gone"),
+            );
+            assert_eq!(closed.attempts[0].phase, AttemptPhase::Closed);
+            assert_eq!(closed.disposition, RequestDisposition::Adopted);
+        }
+    })
+    .await;
+}
+
 #[cfg(feature = "hiqlite-contract-tests")]
 #[tokio::test]
 async fn adopted_terminal_cleanup_transition_is_atomic_and_lost_reply_replays() {

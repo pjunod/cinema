@@ -2135,6 +2135,9 @@ pub(crate) fn output_capture_test_state() -> AppState {
     super::tests::test_app_with_state().1
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::advance_claim;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2619,7 +2622,7 @@ mod tests {
 
     /// Take a committed Claim as far as its worker's own Store steps would.
     #[cfg(target_os = "linux")]
-    async fn advance_claim(
+    pub(crate) async fn advance_claim(
         state: &AppState,
         claim: &plurx_core::store::adaptive_resource_attempts::AttemptClaim,
         winner: bool,
@@ -2716,11 +2719,12 @@ mod tests {
     }
 
     /// Only a Claim can lack an owner while its process lives. What a proven
-    /// dead process won but never adopted closes too; an adopted route does not.
+    /// dead process won closes too, but what it adopted only after the route's
+    /// End. A live owner settles its own adopted attempt.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_sweep_keeps_live_products_and_adopted_routes() {
-        use crate::transcode::adaptive_attempts::{AttemptWorker, OwnerlessRows};
+        use crate::transcode::adaptive_attempts::{AttemptWorker, OwnerlessRows, OwnerlessSweep};
         use plurx_core::adaptive_resources::runtime::attempt_root;
         use plurx_core::store::adaptive_resource_attempts::AttemptPhase;
         let (_dir, runtime, _root, _client, earlier) =
@@ -2772,26 +2776,53 @@ mod tests {
                 AttemptPhase::Winner,
                 AttemptPhase::Winner,
             ),
+            (
+                earlier.crashed,
+                true,
+                true,
+                AttemptPhase::Winner,
+                AttemptPhase::Winner,
+            ),
         ] {
             let claim = claimed_prepare(&state, instance, 1).await.claim;
             advance_claim(&state, &claim, winner, adopted).await;
             assert_eq!(attempt_phase(&state, &claim).await, before);
             rows.push((claim, after));
         }
-        let closed = state
-            .transcode
-            .close_ownerless_rows(
-                AttemptWorker {
-                    node_id: &state.node_id,
-                    runtime: &runtime,
-                },
-                OwnerlessRows::All,
-            )
-            .await
-            .expect("sweep");
-        assert_eq!(closed, 2);
+        let sweep = || async {
+            state
+                .transcode
+                .close_ownerless_rows(
+                    AttemptWorker {
+                        node_id: &state.node_id,
+                        runtime: &runtime,
+                    },
+                    OwnerlessRows::All,
+                )
+                .await
+                .expect("sweep")
+        };
+        assert_eq!(sweep().await, OwnerlessSweep { closed: 2, held: 6 });
         for (claim, after) in &rows {
             assert_eq!(attempt_phase(&state, claim).await, *after);
+        }
+
+        // Every adopted route's lease ran out long ago by this clock.
+        state
+            .store
+            .maintain_media_sessions(unix_ms() + 600_000)
+            .await
+            .expect("maintenance");
+        assert_eq!(sweep().await, OwnerlessSweep { closed: 1, held: 5 });
+        for (claim, after) in &rows {
+            let adopted_and_proven =
+                claim.worker_instance_id == earlier.rebooted && *after == AttemptPhase::Winner;
+            let expected = if adopted_and_proven {
+                AttemptPhase::Closed
+            } else {
+                *after
+            };
+            assert_eq!(attempt_phase(&state, claim).await, expected);
         }
     }
 
@@ -2807,8 +2838,10 @@ mod tests {
         state.resource_runtime = Some(std::sync::Arc::clone(&runtime));
         let claim = claimed_prepare(&state, earlier.rebooted, 1).await.claim;
         state.cluster.test_fence().validation_set_ready(false).await;
+        let maintenance = tokio::sync::watch::Sender::new(());
         let pass = crate::close_previous_adaptive_attempts(
             state.clone(),
+            maintenance.subscribe(),
             tokio_util::sync::CancellationToken::new(),
         );
         tokio::pin!(pass);
@@ -2847,11 +2880,25 @@ mod tests {
         let live = claimed_prepare(&state, runtime.owner().owner_id, 1)
             .await
             .claim;
-        crate::close_previous_adaptive_attempts(
+        let maintenance = tokio::sync::watch::Sender::new(());
+        let passes = crate::close_previous_adaptive_attempts(
             state.clone(),
+            maintenance.subscribe(),
             tokio_util::sync::CancellationToken::new(),
-        )
-        .await;
+        );
+        // Far more Store reads than two whole passes need.
+        let observe = async {
+            for read in 0..200 {
+                if read == 100 {
+                    maintenance.send_replace(());
+                }
+                attempt_phase(&state, &live).await;
+            }
+        };
+        tokio::select! {
+            () = passes => panic!("a held row ended the passes"),
+            () = observe => {}
+        }
         for (claim, expected) in [
             (&rebooted, AttemptPhase::Closed),
             (&replaced, AttemptPhase::Closed),

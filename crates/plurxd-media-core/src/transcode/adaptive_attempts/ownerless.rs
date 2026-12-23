@@ -13,7 +13,10 @@
 //!   be remembered about an attempt once its Close has returned.
 //! * The row names an earlier process of this node. Instance ids are minted
 //!   per process, so it can never register again. The row still waits for the
-//!   proof that no process or charged scratch of that instance survives.
+//!   proof that no process or charged scratch of that instance survives. If
+//!   that process had adopted the attempt, the row also waits for the durable
+//!   End of its exact route. Nothing here ends a route: its owner, the origin
+//!   or lease maintenance on any node does.
 //!
 //! Anything else stays held. An unknown Store answer also leaves the row as it
 //! is, and the next trigger reads it afresh.
@@ -49,6 +52,14 @@ pub enum OwnerlessRows {
     /// Also this process's rows. For a drained worker, which admits no new
     /// registration anyway.
     All,
+}
+
+/// What a sweep found among the rows it considered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnerlessSweep {
+    pub closed: usize,
+    /// Still unclosed: owned, unproven, or adopted with a route not yet ended.
+    pub held: usize,
 }
 
 /// What is between a Store read and its consequence for one attempt. Every
@@ -191,14 +202,13 @@ fn definite(answer: Result<AttemptMutation, StoreError>) -> Result<(), String> {
 }
 
 /// Whether an attempt in this phase may have no owner. An instance that is
-/// gone cannot adopt, so what it prepared or won without adopting qualifies
-/// too. An adopted route has its own durable End.
+/// gone can neither adopt nor settle what it adopted, so its products qualify
+/// too.
 fn may_be_ownerless(status: &RequestStatus, row: &AttemptRecord, live: bool) -> bool {
     match row.phase {
         AttemptPhase::Provisional | AttemptPhase::Cleanup | AttemptPhase::Losing => true,
-        AttemptPhase::Prepared | AttemptPhase::Winner => {
-            !live && status.disposition != RequestDisposition::Adopted
-        }
+        AttemptPhase::Prepared => !live && status.disposition != RequestDisposition::Adopted,
+        AttemptPhase::Winner => !live,
         AttemptPhase::Closed => false,
     }
 }
@@ -233,16 +243,16 @@ impl crate::transcode::TranscodeManager {
     }
 
     /// Close every selected ownerless row that names this node. One row's
-    /// failure does not stop the others. Returns how many closed, or the
-    /// first failure.
+    /// failure does not stop the others. Returns what closed and what stays
+    /// held, or the first failure.
     pub async fn close_ownerless_rows(
         &self,
         worker: AttemptWorker<'_>,
         rows: OwnerlessRows,
-    ) -> Result<usize, String> {
+    ) -> Result<OwnerlessSweep, String> {
         let live = worker.runtime.owner().owner_id;
         let mut after_attempt_id = None;
-        let mut closed = 0;
+        let mut sweep = OwnerlessSweep::default();
         let mut failure = None;
         loop {
             let page = self
@@ -264,8 +274,8 @@ impl crate::transcode::TranscodeManager {
                     .close_ownerless(worker, &entry.binding, &row.key, named, None)
                     .await
                 {
-                    Ok(true) => closed += 1,
-                    Ok(false) => {}
+                    Ok(true) => sweep.closed += 1,
+                    Ok(false) => sweep.held += 1,
                     Err(error) => {
                         failure.get_or_insert(error);
                     }
@@ -273,7 +283,7 @@ impl crate::transcode::TranscodeManager {
             }
             match page.next_cursor {
                 Some(next) => after_attempt_id = Some(next),
-                None => return failure.map_or(Ok(closed), Err),
+                None => return failure.map_or(Ok(sweep), Err),
             }
         }
     }
@@ -311,7 +321,10 @@ impl crate::transcode::TranscodeManager {
                 return Ok(false);
             }
             // The phase was read first: an owner that has come and gone since
-            // left a Closed row, which the next Store answer reports.
+            // left a Closed row, which the next Store answer reports. That
+            // holds only because the read is linearizable (`attempt_read` uses
+            // `query_consistent_map`). A lagging replica could show the row as
+            // it was before that owner registered.
             if !proven {
                 if live {
                     _closing = self
@@ -327,14 +340,45 @@ impl crate::transcode::TranscodeManager {
                     return Ok(false);
                 }
             }
+            // Winner was admitted above only for an instance that is gone.
+            let adopted = row.phase == AttemptPhase::Winner
+                && status.disposition == RequestDisposition::Adopted;
+            let mut ended_at_ms = 0;
+            if adopted {
+                let route = self
+                    .store
+                    .media_session_route_by_incarnation(&key.route_incarnation_id.to_string())
+                    .await
+                    .map_err(|error| format!("reading an adopted attempt's route: {error}"))?;
+                // `ended` is final, and the Close asserts it again.
+                match route {
+                    Some(route) if route.state == "ended" => ended_at_ms = route.updated_at_ms,
+                    _ => return Ok(false),
+                }
+            }
             let context = MutationContext {
                 operation_id: Uuid::new_v4(),
                 expected_request_sequence: status.sequence,
                 expected_attempt_sequence: row.sequence,
-                // Another node's clock may have written the row.
-                now_ms: crate::media_sessions::unix_ms().max(row.updated_at_ms),
+                // Another node's clock may have written the row or its route.
+                now_ms: crate::media_sessions::unix_ms()
+                    .max(row.updated_at_ms)
+                    .max(ended_at_ms),
             };
-            let answer = if matches!(row.phase, AttemptPhase::Cleanup | AttemptPhase::Losing) {
+            let answer = if adopted {
+                self.store
+                    .close_adopted_adaptive_attempt(&AdoptedAttemptClose {
+                        context,
+                        binding: binding.clone(),
+                        key: key.clone(),
+                        worker: row
+                            .worker
+                            .clone()
+                            .ok_or("adopted adaptive attempt names no worker")?,
+                        adoption_operation_id: row.last_operation_id,
+                    })
+                    .await
+            } else if matches!(row.phase, AttemptPhase::Cleanup | AttemptPhase::Losing) {
                 self.store
                     .close_adaptive_attempt(&AttemptClose {
                         context,

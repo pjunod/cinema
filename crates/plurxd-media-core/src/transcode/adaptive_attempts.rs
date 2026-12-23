@@ -47,7 +47,7 @@ mod processed;
 
 #[path = "adaptive_attempts/ownerless.rs"]
 mod ownerless;
-pub use ownerless::{AttemptWorker, OwnerlessRows};
+pub use ownerless::{AttemptWorker, OwnerlessRows, OwnerlessSweep};
 
 // One prepared product per attempt, moved once into adoption and never kept
 // in a collection, so the Finite variant's size costs nothing.

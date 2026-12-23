@@ -40,8 +40,18 @@ run has ended (a reboot, or a container whose init was the daemon) and that
 none of that run's recorded custody is still charged, apart from extinct
 rolling copies in quarantine, which never belong to an attempt. After a crash
 on the same boot outside a container there is no such proof, and the row stays
-held. An adopted attempt of an earlier run is not covered either. The Linux
-tests have not run yet.
+held.
+
+An attempt that the earlier run had adopted needs one more fact: the durable
+End of its exact route. Nothing ends a route only to close its row. Lease
+maintenance on any node ends it 60 seconds or more after its lease ran out, and
+the restarted node looks again after each successful maintenance run of its own,
+at most five minutes later. An adopted attempt keeps its worker for good, so no
+takeover can give the route another owner. The Close no longer requires the
+ended route's publication to be blocked, because completing the End's terminal
+projection clears that. The row still waits while a viewer keeps an ordinary
+finite route alive on the restarted node, and while any custody of that earlier
+run stays charged. The Linux tests have not run yet.
 
 ## 2026-11-29 onward — landing and remaining qualification
 

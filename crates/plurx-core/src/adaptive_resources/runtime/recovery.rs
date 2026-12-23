@@ -1182,6 +1182,13 @@ impl NodeResourceRuntime {
         if instance == self.owner.owner_id || !self.journal.previous_instance_exited(instance) {
             return false;
         }
+        self.previous_custody_settled(instance)
+    }
+
+    /// The custody half of [`Self::previous_instance_settled`]. What this
+    /// instance adopted has a durable holder of its own and stays charged
+    /// here, so it no longer belongs to the earlier instance.
+    fn previous_custody_settled(&self, instance: Uuid) -> bool {
         let recovered = &self.recovered;
         let recorded = recovered
             .obligations
@@ -1210,6 +1217,11 @@ impl NodeResourceRuntime {
         let active = self.active_recovered(&state, |id| named.contains(&id));
         drop(state);
         !self.any_unadopted(&active, self.canonical_rendition_root())
+    }
+
+    #[cfg(feature = "fixtures")]
+    pub fn previous_custody_settled_for_test(&self, instance: Uuid) -> bool {
+        self.previous_custody_settled(instance)
     }
 
     /// The selected restored obligations that the ledger still charges.

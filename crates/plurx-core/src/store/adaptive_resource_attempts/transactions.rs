@@ -1274,7 +1274,9 @@ pub(crate) async fn close_adopted<B: Backend>(
     let playback = quote(&binding.playback_id);
     let request_fingerprint = quote(&binding.request_fingerprint);
     let recovery_epoch = quote(&binding.recovery_epoch.to_string());
-    let ended = format!("EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases l ON l.resource={lease} WHERE s.incarnation_id={route} AND s.session_id={session} AND {route_owner}={owner} AND s.user_id={user} AND s.playback_id={playback} AND s.request_fingerprint={request_fingerprint} AND s.recovery_epoch={recovery_epoch} AND s.owner_node_id={node} AND s.owner_epoch={owner_epoch} AND s.state='ended' AND s.publication_ready_at_ms={} AND s.lease_expires_at_ms<={now} AND s.updated_at_ms<={now} AND l.owner_node_id={node} AND l.fence={owner_epoch} AND l.expires_at_ms<={now}) AND NOT EXISTS(SELECT 1 FROM media_playback_pointers WHERE current_incarnation_id={route})",crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED);
+    // `ended` is final. An End blocks publication, and completing its terminal
+    // projection later clears that again, so publication proves nothing here.
+    let ended = format!("EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases l ON l.resource={lease} WHERE s.incarnation_id={route} AND s.session_id={session} AND {route_owner}={owner} AND s.user_id={user} AND s.playback_id={playback} AND s.request_fingerprint={request_fingerprint} AND s.recovery_epoch={recovery_epoch} AND s.owner_node_id={node} AND s.owner_epoch={owner_epoch} AND s.state='ended' AND s.lease_expires_at_ms<={now} AND s.updated_at_ms<={now} AND l.owner_node_id={node} AND l.fence={owner_epoch} AND l.expires_at_ms<={now}) AND NOT EXISTS(SELECT 1 FROM media_playback_pointers WHERE current_incarnation_id={route})");
     let rows = store
         .attempt_read(format!(
             "SELECT CASE WHEN ({}) THEN json_quote(({ended})) ELSE 'unavailable' END AS payload",
