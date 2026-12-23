@@ -61,6 +61,39 @@ class PlaybackInfoModelTest {
 
     private fun PlaybackInfo.lines() = pages.flatMap { page -> page.groups.flatMap { group -> group.lines.map { page.page to it } } }
 
+    private fun PlaybackInfo.diagnosticsGroup(title: String) =
+        page(InfoPage.Diagnostics)?.groups?.firstOrNull { it.title == title }?.lines?.filterIsInstance<InfoLine.Pair>()
+
+    @Test
+    fun theSurfaceGroupExistsOnlyAfterASurfaceEvent() {
+        assertNull(surfaceKindLabel(PlaybackSurface.None, surfaceEventSeen = false))
+        assertEquals("None", surfaceKindLabel(PlaybackSurface.None, surfaceEventSeen = true))
+        assertNull(surfaceHistoryLine(emptyList(), epochMs = 0))
+        val plain = buildPlaybackInfo(rich.copy(surfaceKind = null))
+        assertNull(plain.diagnosticsGroup("Surface"))
+    }
+
+    @Test
+    fun surfaceHistoryIsOneLineAFaultInWordsFromThePlayersStart() {
+        fun row(seq: Long, cls: SurfaceClass, source: String, raised: Long, cleared: Long?) = SurfaceLedgerRow(
+            seq = seq, cls = cls, source = source, attached = 1, intent = null, raisedAtMs = raised,
+            playerAtRaise = SurfacePlayerSample(rate = 0f, positionMs = 0, presenting = false, stoppedByOwner = false),
+            clearedAtMs = cleared, clearedBy = cleared?.let { "presenting" },
+        )
+        val text = surfaceHistoryLine(
+            listOf(
+                row(1, SurfaceClass.Preparing, "client_preparing", 252_848_100, 252_848_900),
+                row(2, SurfaceClass.Recovering, "owner_recovery_step", 252_848_922, null),
+            ),
+            epochMs = 252_848_000,
+        )
+        assertEquals(
+            "recovering · owner_recovery_step · 922 ms → open · rate 0.0 · 0 ms · not presenting · owner running\n" +
+                "preparing · client_preparing · 100 ms → 900 ms (presenting) · rate 0.0 · 0 ms · not presenting · owner running",
+            text,
+        )
+    }
+
     @Test
     fun missingProducerStateDoesNotImplyCompletionOrRunning() {
         val sample = PlaybackSessionStatus(id = "s-1", recent_speed = 3.2)
