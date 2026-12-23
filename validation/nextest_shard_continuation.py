@@ -263,9 +263,6 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # authenticate_observed refuses both, so a continuation never inherits one. The inputs
 # file changes only its comment; rust-units.yml only one summary line. No archive, shard, verdict
 # or merge-base command, filter, image, bound or outcome schema changes.
-# main-fast-lane.yml re-reviewed for the Rust gate's memory: rust_compile's container and its
-# bounds check go from 20 to 16 GiB. It is the Clippy gate; the unit stage's bounds, commands,
-# filters and images are unchanged.
 # rust-units.yml re-reviewed for a third CPU per shard: the shard job's container options (3 CPUs,
 # cpuset 0-2; memory unchanged), the matching cgroup bounds check, its nextest thread count (2 to 3)
 # and comments change. One process per test, the image and every filter and partition are unchanged.
@@ -277,7 +274,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # command, filter, image, needs edge and shard step is unchanged.
  # Then web_compile alone went back to `general` and its earlier container
  # options: a guest cannot download its pinned tsc. No step changed.
- '.github/workflows/main-fast-lane.yml': 'e5bf888a77f5414ac305565f792155a831e4a1833a60f1f9caae67ad77d2c99b',
+ '.github/workflows/main-fast-lane.yml': '98a18a8e7176328888be28c3edca766b38f4f744b6297347ff11f833e908955c',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.

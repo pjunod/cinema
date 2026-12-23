@@ -287,12 +287,7 @@ class RustGateTests(unittest.TestCase):
             (str(20 * gib), f"MemTotal: {24 * 1024**2 - 500000} kB\n", 1),  # a slice shared with the runner
             (str(20 * gib), f"MemTotal: {31 * 1024**2} kB\n", 1),           # a shared carrier
             (str(20 * gib), "unreadable\n", 1),
-            # The fast gate's VM of 18 GiB. A 22 GiB guest reports 21.52, so this one about 17.6.
-            (str(16 * gib), f"MemTotal: {18 * 1024**2 - 420000} kB\n", 2),
-            (str(16 * gib), f"MemTotal: {24 * 1024**2 - 500000} kB\n", 1),  # the static runners' shared slice
-            (str(16 * gib), f"MemTotal: {31 * 1024**2} kB\n", 1),
-            (str(16 * gib - 1), f"MemTotal: {17 * 1024**2} kB\n", 1),       # below the pair's bound
-            (str(20 * gib - 1), f"MemTotal: {21 * 1024**2} kB\n", 2),       # below the four-job point
+            (str(19 * gib), f"MemTotal: {20 * 1024**2} kB\n", 1),           # below the measured point
         ]
         for memory, meminfo, expected in check_cases:
             with self.subTest(profile="check", meminfo=meminfo), tempfile.TemporaryDirectory() as temporary:
