@@ -2612,6 +2612,7 @@ fn dv_hdr_processing(snapshot: &plurx_core::store::PlaybackPlanningSnapshot) -> 
     )
 }
 
+#[allow(clippy::too_many_arguments)] // one create's worth of inputs
 pub(crate) fn muxed_catalog_audio_claim(
     file: &MediaFile,
     caps: &plurx_core::playback::DeviceCaps,
@@ -2653,9 +2654,10 @@ pub(crate) fn muxed_catalog_audio_claim(
 ///
 /// - this copy of a Dolby Vision title's HDR10 base layer has a picture
 ///   upgrade to move to: Dolby Vision processing is on (`dv_hdr_processing`),
-///   it supports the source, and the client plays its output. The upgrade
-///   happens in place only while the soundtrack is split off, and audio never
-///   changes a picture decision.
+///   it supports the source, and the client plays its output and names the
+///   audio its output route takes, as the upgrade requires. Only a split
+///   soundtrack lets the picture change under a running player, and audio
+///   never changes a picture decision.
 /// - the split itself carries the soundtrack: AVC video and an admitted
 ///   prepared TrueHD rendition. No split rendition carries DTS.
 fn split_preference_holds(
@@ -2667,7 +2669,9 @@ fn split_preference_holds(
 ) -> Result<bool, &'static str> {
     use plurx_core::playback::audio::AudioClaim;
 
-    if caps.accepts_hvc1_fmp4_hls()
+    let claim = AudioClaim::from_caps(caps)?;
+    if claim.is_some()
+        && caps.accepts_hvc1_fmp4_hls()
         && plurx_core::transcode::dv_processing::base_copy_upgrade_admitted(
             dv_hdr_processing,
             &file.dolby_vision,
@@ -2681,8 +2685,7 @@ fn split_preference_holds(
     let Some(stream) = selected_copy_audio(file, audio_index) else {
         return Ok(true);
     };
-    Ok(AudioClaim::from_caps(caps)?
-        .is_some_and(|claim| claim.admits_split_truehd(stream, offset_ms)))
+    Ok(claim.is_some_and(|claim| claim.admits_split_truehd(stream, offset_ms)))
 }
 
 /// One selected-track/offset resolver for catalog Copy identity and execution.
@@ -3843,7 +3846,8 @@ async fn resolve_plan_for_principal_with_local_evidence(
     // Freeze provenance before even the geometry fallback can change body.copy.
     let original_copy_scope = body.reviewed_copy_scope(review.as_ref());
     // Without a snapshot the saved choice is unknown and the picture upgrade is
-    // assumed possible. Only prepared successors plan so, and they never split.
+    // assumed possible. Only a prepared successor plans a source so, and it
+    // asks for `split_audio=false`, which settles the claim before this does.
     let dv_hdr_processing = snapshot.is_none_or(dv_hdr_processing);
     if body.copy == Some(true) {
         if let (Some(source), Some(caps)) = (

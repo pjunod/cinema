@@ -7316,10 +7316,10 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
         (3, false, false, Some("truehd")),
         (5, false, false, Some("dts")),
         (7, false, true, None),
-        // An admitted picture upgrade keeps the split it needs.
-        (3, true, true, None),
-        // Decoder-only DTS retains the legacy copy contract without a muxed claim.
-        (5, true, false, None),
+        // These caps name no audio output route, which a picture upgrade
+        // requires, so asking for split does not cost the muxed copy.
+        (3, true, false, Some("truehd")),
+        (5, true, false, Some("dts")),
     ] {
         let body = CreateSession {
             copy: Some(true),
@@ -7485,6 +7485,7 @@ fn preserved_dolby_vision_keeps_qualified_audio_when_split_is_preferred() {
     ];
     let qualified = caps_v2(r#"{"v":2,"audio":["aac","truehd","ac3"],
         "containers":["mp4"],"transports":["hls","hls-split-av-v1"],"hls_hevc_sample_entries":["hvc1","hev1"],
+        "audio_sinks":[{"codec":"aac","max_channels":2,"sample_rates_hz":[48000]}],
         "hls_audio_sample_entries":["mlpa"]}"#);
     for (entry, index, offset, preserve, copies) in [
         (true, 0, 0, true, true),
@@ -7704,6 +7705,7 @@ async fn create_keeps_source_audio_when_dolby_vision_processing_is_off() {
     let caps = caps_v2(
         r#"{"v":2,"video":[{"codec":"hevc","profiles":["main10"],"present":["sdr","pq"]}],
         "audio":["aac","truehd"],"containers":["mp4"],"transports":["hls","hls-split-av-v1"],
+        "audio_sinks":[{"codec":"aac","max_channels":2,"sample_rates_hz":[48000]}],
         "hls_hevc_sample_entries":["hvc1"],"hls_audio_sample_entries":["mlpa"]}"#,
     );
     for (setting, splits) in [

@@ -220,8 +220,8 @@ A Dolby Vision source delivered as its HDR10 base layer keeps its split only
 where a picture upgrade can follow, because the in-place upgrade rides on the
 rolling split ([audio plan](AUDIO-TRANSPORT-PARITY-PLAN.md) 3.1). That needs
 Dolby Vision HDR processing switched on, a source the processing supports,
-and a client that plays its output (`hvc1` in fMP4 over HLS). These are the
-upgrade's own admission rules, asked before the audio carrier is chosen.
+and a client that plays its output (`hvc1` in fMP4 over HLS) and reports its
+audio output route. These are the upgrade's own admission rules, asked before the audio carrier is chosen.
 Anywhere else the muxed copy serves the soundtrack as above. The choice is
 made at create; changing the setting applies to the next start. An explicit
 `split_audio=false`, which the Linux player sends for a title with one
