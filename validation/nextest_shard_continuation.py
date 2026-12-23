@@ -251,6 +251,10 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # `ci-cargo-jobs --profile check` and a new always() step prints the build's memory use. It is
 # the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
 # bound changes.
+# main-fast-lane.yml re-reviewed for reused gate passes: a new small job, rust_gate_reuse, looks
+# up an earlier pass on the same Rust inputs; rust_compile runs unless one was proved and
+# uploads a receipt after passing; the promotion gate accepts a skipped Rust gate only with that
+# proof. No unit select, build, shard, verdict or report command, filter, image or bound changes.
 # rust_units.py and rust-unit-inputs.toml re-reviewed for reuse across manifest edits
 # (#2546): an unrelated crate's key omits a feature forward its owner's unconditional
 # dev-dependency already turns on, and `adopt` may credit authenticated passes from up to
@@ -267,7 +271,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # command, filter, image, needs edge and shard step is unchanged.
  # Then web_compile alone went back to `general` and its earlier container
  # options: a guest cannot download its pinned tsc. No step changed.
- '.github/workflows/main-fast-lane.yml': '9eca1c7b8a354f9825a9cba16aad57dbbcabb255c6a309910efdf5c22433cc59',
+ '.github/workflows/main-fast-lane.yml': '98a18a8e7176328888be28c3edca766b38f4f744b6297347ff11f833e908955c',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
