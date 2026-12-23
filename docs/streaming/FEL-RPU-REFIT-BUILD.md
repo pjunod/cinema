@@ -277,7 +277,7 @@ segment_decode_render --dump-composed SOURCE VIDEO_INDEX FIRST LAST
 
 `JobKind::DvRefit` copies `DvTitleScan`'s shape (`source_probe/title_work.rs`):
 - `may_execute_job` and admission;
-- a demand query of P7 FEL titles without current curves;
+- a demand query of P7 FEL titles without curves ([order](FEL-RPU-REFIT-QUICK.md));
 - a claim with lease, heartbeat and cancellation;
 - `ChildWork::background("Dolby Vision F+ curve fit")` as the Activity
   label;

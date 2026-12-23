@@ -34,7 +34,9 @@ use plurx_core::{
             CancelJob, CandidateCursor, ClaimJob, EnqueueJob, EnqueueOutcome, JobKind, JobPayload,
             JobRequest, JobSettlement, JobState, PrioritizedEnhancementJob,
         },
-        dv_refit_jobs::{RebindRefit, RefitDemand, RefitSceneRow, RefitTitle},
+        dv_refit_jobs::{
+            RebindRefit, RecentPosition, RefitDemand, RefitSceneRow, RefitTitle, RefitWalk,
+        },
     },
     transcode::{
         dv_refit::FIT_VERSION,
@@ -64,6 +66,153 @@ pub(super) struct RefitTask {
     file_id: i64,
     probe_pipeline: String,
     probe_after: Option<CandidateCursor>,
+}
+
+/// Demanded titles read at a time.
+const DEMAND_PAGE: u32 = 16;
+/// Pages a walk reads in one tick while nothing in them can start here, such
+/// as the titles of a library this node does not mount. Past that the other
+/// walk gets the lane, and this one goes on from there on its next turn.
+const WALK_PAGES: usize = 4;
+
+/// Which demand walk a start serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Turn {
+    /// The most recently played, added or replaced title first.
+    Recent,
+    /// Every title in file order.
+    Backlog,
+}
+
+/// Where the lane's two demand walks stand. Starts alternate between them
+/// while both have work: a title someone just played or added waits for at
+/// most the running fit and one backlog fit, and a steady flow of recent
+/// titles never holds the backlog back. An interrupted fit has spent its turn;
+/// what it decoded stays in the spool for the title's next one.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct RefitTurns {
+    after_file_id: i64,
+    after_recent: Option<RecentPosition>,
+    backlog_next: bool,
+}
+
+impl RefitTurns {
+    /// The walk whose turn it is, then the other: a walk that starts nothing
+    /// leaves the lane to the other one and keeps its turn.
+    pub(super) fn order(&self) -> [Turn; 2] {
+        if self.backlog_next {
+            [Turn::Backlog, Turn::Recent]
+        } else {
+            [Turn::Recent, Turn::Backlog]
+        }
+    }
+
+    /// The next page to read. A recent turn's `first` page is always the top,
+    /// so it sees whatever was played or added since; it then goes on past
+    /// the titles already found not to start here.
+    pub(super) fn walk(&self, turn: Turn, first: bool) -> RefitWalk {
+        match turn {
+            Turn::Recent => RefitWalk::Recent {
+                after: self.after_recent.filter(|_| !first),
+            },
+            Turn::Backlog => RefitWalk::Files {
+                after_file_id: self.after_file_id,
+            },
+        }
+    }
+
+    /// The walk is past `demand`: it started, or cannot start here now.
+    pub(super) fn passed(&mut self, turn: Turn, demand: &RefitDemand) {
+        match turn {
+            Turn::Recent => {
+                let key = |at: &RecentPosition| (at.recent_at, at.file_id);
+                let here = demand.recent_position();
+                // Reading the top again does not lose the place further down.
+                if self.after_recent.is_none_or(|at| key(&here) < key(&at)) {
+                    self.after_recent = Some(here);
+                }
+            }
+            Turn::Backlog => self.after_file_id = demand.file_id,
+        }
+    }
+
+    /// The walk reached its end and begins again.
+    pub(super) fn wrapped(&mut self, turn: Turn) {
+        match turn {
+            Turn::Recent => self.after_recent = None,
+            Turn::Backlog => self.after_file_id = 0,
+        }
+    }
+
+    /// A start spends the turn.
+    pub(super) fn started(&mut self, turn: Turn) {
+        self.backlog_next = turn == Turn::Recent;
+    }
+}
+
+/// What trying to start one demanded title came to.
+pub(super) enum Attempt<Fit> {
+    Started(Fit),
+    /// It cannot start here now.
+    Passed,
+    /// The node has no room for a fit: no other title would start either.
+    NoRoom,
+}
+
+/// What [`start_next`] walks: the demand, and this node's way to start it.
+#[async_trait::async_trait]
+pub(super) trait RefitLane: Send {
+    type Fit: Send;
+    async fn page(&mut self, walk: RefitWalk) -> Result<Vec<RefitDemand>, StoreError>;
+    async fn try_start(&mut self, demand: &RefitDemand) -> Result<Attempt<Self::Fit>, StoreError>;
+    /// The backlog walk reached its end.
+    async fn backlog_ended(&mut self);
+}
+
+/// Starts the first startable title of the walk whose turn it is, else of
+/// the other. A title refused only for room keeps its place; any other,
+/// failing ones included, is passed.
+pub(super) async fn start_next<Lane: RefitLane>(
+    lane: &mut Lane,
+    turns: &mut RefitTurns,
+) -> Result<Option<Lane::Fit>, StoreError> {
+    for turn in turns.order() {
+        for page in 0..WALK_PAGES {
+            let demands = lane.page(turns.walk(turn, page == 0)).await?;
+            if demands.is_empty() {
+                turns.wrapped(turn);
+                if turn == Turn::Backlog {
+                    lane.backlog_ended().await;
+                }
+                break;
+            }
+            for demand in demands {
+                let attempt = lane.try_start(&demand).await;
+                if matches!(attempt, Ok(Attempt::NoRoom)) {
+                    return Ok(None);
+                }
+                turns.passed(turn, &demand);
+                if let Attempt::Started(fit) = attempt? {
+                    turns.started(turn);
+                    return Ok(Some(fit));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// This node's lane: its helper, and the room for one fit once admitted.
+struct NodeLane<'a> {
+    state: &'a ProbeDeps,
+    boot: &'a str,
+    tools: Arc<ToolSet>,
+    helper: String,
+    probe_pipeline: String,
+    include_all: bool,
+    /// Only the queued jobs an administrator moved to the front may start.
+    prioritized: bool,
+    admission: Option<crate::transcode::FragmentAdmission>,
 }
 
 /// The fit identity (decision G): the source, the selected video stream,
@@ -189,214 +338,48 @@ async fn prune(state: &ProbeDeps) {
 
 impl RefitTask {
     /// Starts at most one fit, after the title lane found no title scan to
-    /// run. `after` walks the demand by file across ticks.
+    /// run: from the walk whose turn it is, else from the other.
     pub(super) async fn start(
         state: &ProbeDeps,
         boot: &str,
-        after: &mut i64,
+        turns: &mut RefitTurns,
     ) -> Result<Option<Self>, StoreError> {
-        Self::start_turn(state, boot, after, None).await
+        let Some(mut lane) = NodeLane::ready(state, boot, false).await? else {
+            return Ok(None);
+        };
+        start_next(&mut lane, turns).await
     }
 
-    pub(super) async fn start_turn(
+    /// Starts the first startable fit an administrator moved to the front.
+    pub(super) async fn start_prioritized(
         state: &ProbeDeps,
         boot: &str,
-        after: &mut i64,
-        prioritized: Option<&[PrioritizedEnhancementJob]>,
+        jobs: &[PrioritizedEnhancementJob],
     ) -> Result<Option<Self>, StoreError> {
-        let authority = state.jobs.execution_authority();
-        if !authority.may_execute_job(JobKind::DvRefit).await {
-            return Ok(None);
-        }
-        let tools = match ToolSet::capture().await {
-            Ok(Some(tools)) => tools,
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                tracing::debug!(%error, "F+ helper unavailable");
-                return Ok(None);
-            }
-        };
-        let Some(probe_pipeline) = plurx_core::scan::probe::pipeline_digest().await else {
+        let Some(mut lane) = NodeLane::ready(state, boot, true).await? else {
             return Ok(None);
         };
-        Self::start_with(state, boot, after, tools, probe_pipeline, prioritized).await
-    }
-
-    pub(super) async fn start_with(
-        state: &ProbeDeps,
-        boot: &str,
-        after: &mut i64,
-        tools: Arc<ToolSet>,
-        probe_pipeline: String,
-        prioritized: Option<&[PrioritizedEnhancementJob]>,
-    ) -> Result<Option<Self>, StoreError> {
-        let authority = state.jobs.execution_authority();
-        let helper = tools.refit_helper_identity();
-        let include_all = enabled(state.store.as_ref()).await?;
-        let demands = if let Some(jobs) = prioritized {
-            let mut demands = Vec::new();
-            for job in jobs.iter().filter(|job| job.kind == JobKind::DvRefit) {
-                let demand = state
-                    .store
-                    .dv_refit_demands(
-                        &helper,
-                        FIT_VERSION,
-                        include_all,
-                        job.file_id.saturating_sub(1),
-                        1,
-                    )
-                    .await?
-                    .into_iter()
-                    .next();
-                if let Some(demand) = demand.filter(|demand| {
-                    demand.file_id == job.file_id
-                        && demand
-                            .queued
-                            .as_ref()
-                            .is_some_and(|queued| queued.job_id == job.id)
-                }) {
-                    demands.push(demand);
+        for job in jobs.iter().filter(|job| job.kind == JobKind::DvRefit) {
+            let walk = RefitWalk::Files {
+                after_file_id: job.file_id.saturating_sub(1),
+            };
+            let demand = lane.demands(walk, 1).await?.into_iter().next();
+            if let Some(demand) = demand.filter(|demand| {
+                demand.file_id == job.file_id
+                    && demand
+                        .queued
+                        .as_ref()
+                        .is_some_and(|queued| queued.job_id == job.id)
+            }) {
+                match lane.try_start(&demand).await? {
+                    Attempt::Started(task) => return Ok(Some(task)),
+                    Attempt::Passed => {}
+                    Attempt::NoRoom => return Ok(None),
                 }
             }
-            demands
-        } else {
-            state
-                .store
-                .dv_refit_demands(&helper, FIT_VERSION, include_all, *after, 16)
-                .await?
-        };
-        if prioritized.is_none() && demands.is_empty() {
-            *after = 0;
-            prune(state).await;
-            return Ok(None);
-        }
-        let mut admission = None;
-        for demand in demands {
-            if prioritized.is_none() {
-                *after = demand.file_id;
-            }
-            let Some(source) = source_of(&demand, &helper) else {
-                continue;
-            };
-            if let Some(rebind) = rebind_of(&demand, &source) {
-                if prioritized.is_none() {
-                    state.store.rebind_dv_refit(rebind).await?;
-                }
-                continue;
-            }
-            let Some(file) = state.store.get_file(demand.file_id).await? else {
-                continue;
-            };
-            if file.size != demand.source_size
-                || file.mtime != demand.source_mtime
-                || snapshot(&file.path).await != Some((file.size, file.mtime))
-                || tokio::fs::File::open(&file.path).await.is_err()
-            {
-                continue;
-            }
-            if admission.is_none() {
-                admission = state.transcode.admit_dv_refit(RESERVED_THREADS).await;
-            }
-            if admission.is_none() {
-                return Ok(None);
-            }
-            let now = now_ms();
-            let key = identity(&source);
-            let id = match &demand.queued {
-                Some(queued) if queued.identity == key => queued.job_id.clone(),
-                _ if prioritized.is_some() => continue,
-                stale => {
-                    // A queued job for an identity that is no longer current
-                    // (an older helper or source) can never publish.
-                    if let Some(stale) = stale {
-                        state
-                            .store
-                            .cancel_job(CancelJob {
-                                job_id: stale.job_id.clone(),
-                                now_ms: now,
-                            })
-                            .await?;
-                    }
-                    match state
-                        .store
-                        .enqueue_job(enqueue_request(&source, now))
-                        .await?
-                    {
-                        EnqueueOutcome::Accepted { job_id, .. }
-                        | EnqueueOutcome::Existing {
-                            job_id,
-                            cancelled: false,
-                            ..
-                        } => job_id,
-                        _ => continue,
-                    }
-                }
-            };
-            let Some(candidate) = state.store.background_job(&id).await? else {
-                continue;
-            };
-            if prioritized.is_some() && candidate.state != JobState::Queued {
-                continue;
-            }
-            let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
-                state.store.as_ref(),
-                &candidate,
-                ClaimJob {
-                    job_id: id.clone(),
-                    expected_revision: candidate.revision,
-                    node_id: state.node_id.clone(),
-                    boot_id: boot.into(),
-                    claim_id: uuid::Uuid::new_v4().to_string(),
-                    kind: JobKind::DvRefit,
-                    payload_version: 1,
-                    now_ms: now,
-                    dispatched_at_ms: now,
-                },
-            )
-            .await?
-            else {
-                continue;
-            };
-            let token = job
-                .token
-                .clone()
-                .ok_or_else(|| StoreError::Task("claimed F+ fit has no token".into()))?;
-            let active = ActiveBackgroundJob::start(
-                Arc::clone(&state.store),
-                Arc::clone(&authority),
-                token,
-                deadline,
-                JobKind::DvRefit,
-            )
-            .await?;
-            // Same-source probe generations share a job identity. Publish
-            // against the claimed payload; the normal rebind pass then moves
-            // the completed table to the latest title-scan generation.
-            let source = claimed_source(source, &job)?;
-            let cancel = CancellationToken::new();
-            let file_id = file.id;
-            let work = execute(
-                state.clone(),
-                file,
-                source,
-                tools,
-                admission.take().expect("admitted"),
-                job,
-                active,
-                cancel.clone(),
-            );
-            return Ok(Some(Self {
-                work: Box::pin(work),
-                cancel,
-                job_id: id,
-                file_id,
-                probe_pipeline,
-                probe_after: None,
-            }));
         }
         Ok(None)
     }
-
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn owned_lane_fixture(
         work: Pin<Box<dyn Future<Output = bool> + Send>>,
@@ -445,6 +428,183 @@ impl RefitTask {
         self.cancel.cancel();
         // Never drop the child future to release the lane: reap, settle, finish.
         self.work.as_mut().await
+    }
+}
+
+impl<'a> NodeLane<'a> {
+    /// `None` when this node may not run a fit now, or has no helper.
+    async fn ready(
+        state: &'a ProbeDeps,
+        boot: &'a str,
+        prioritized: bool,
+    ) -> Result<Option<Self>, StoreError> {
+        let authority = state.jobs.execution_authority();
+        if !authority.may_execute_job(JobKind::DvRefit).await {
+            return Ok(None);
+        }
+        let tools = match ToolSet::capture().await {
+            Ok(Some(tools)) => tools,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                tracing::debug!(%error, "F+ helper unavailable");
+                return Ok(None);
+            }
+        };
+        let Some(probe_pipeline) = plurx_core::scan::probe::pipeline_digest().await else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            state,
+            boot,
+            helper: tools.refit_helper_identity(),
+            tools,
+            probe_pipeline,
+            include_all: enabled(state.store.as_ref()).await?,
+            prioritized,
+            admission: None,
+        }))
+    }
+
+    async fn demands(&self, walk: RefitWalk, limit: u32) -> Result<Vec<RefitDemand>, StoreError> {
+        self.state
+            .store
+            .dv_refit_demands(&self.helper, FIT_VERSION, self.include_all, walk, limit)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl RefitLane for NodeLane<'_> {
+    type Fit = RefitTask;
+
+    async fn page(&mut self, walk: RefitWalk) -> Result<Vec<RefitDemand>, StoreError> {
+        self.demands(walk, DEMAND_PAGE).await
+    }
+
+    async fn backlog_ended(&mut self) {
+        prune(self.state).await;
+    }
+
+    async fn try_start(&mut self, demand: &RefitDemand) -> Result<Attempt<RefitTask>, StoreError> {
+        let state = self.state;
+        let Some(source) = source_of(demand, &self.helper) else {
+            return Ok(Attempt::Passed);
+        };
+        if let Some(rebind) = rebind_of(demand, &source) {
+            if !self.prioritized {
+                state.store.rebind_dv_refit(rebind).await?;
+            }
+            return Ok(Attempt::Passed);
+        }
+        let Some(file) = state.store.get_file(demand.file_id).await? else {
+            return Ok(Attempt::Passed);
+        };
+        if file.size != demand.source_size
+            || file.mtime != demand.source_mtime
+            || snapshot(&file.path).await != Some((file.size, file.mtime))
+            || tokio::fs::File::open(&file.path).await.is_err()
+        {
+            return Ok(Attempt::Passed);
+        }
+        if self.admission.is_none() {
+            self.admission = state.transcode.admit_dv_refit(RESERVED_THREADS).await;
+        }
+        if self.admission.is_none() {
+            return Ok(Attempt::NoRoom);
+        }
+        let now = now_ms();
+        let key = identity(&source);
+        let id = match &demand.queued {
+            Some(queued) if queued.identity == key => queued.job_id.clone(),
+            _ if self.prioritized => return Ok(Attempt::Passed),
+            stale => {
+                // A queued job for an identity that is no longer current
+                // (an older helper or source) can never publish.
+                if let Some(stale) = stale {
+                    state
+                        .store
+                        .cancel_job(CancelJob {
+                            job_id: stale.job_id.clone(),
+                            now_ms: now,
+                        })
+                        .await?;
+                }
+                match state
+                    .store
+                    .enqueue_job(enqueue_request(&source, now))
+                    .await?
+                {
+                    EnqueueOutcome::Accepted { job_id, .. }
+                    | EnqueueOutcome::Existing {
+                        job_id,
+                        cancelled: false,
+                        ..
+                    } => job_id,
+                    _ => return Ok(Attempt::Passed),
+                }
+            }
+        };
+        let Some(candidate) = state.store.background_job(&id).await? else {
+            return Ok(Attempt::Passed);
+        };
+        if self.prioritized && candidate.state != JobState::Queued {
+            return Ok(Attempt::Passed);
+        }
+        let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
+            state.store.as_ref(),
+            &candidate,
+            ClaimJob {
+                job_id: id.clone(),
+                expected_revision: candidate.revision,
+                node_id: state.node_id.clone(),
+                boot_id: self.boot.into(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::DvRefit,
+                payload_version: 1,
+                now_ms: now,
+                dispatched_at_ms: now,
+            },
+        )
+        .await?
+        else {
+            return Ok(Attempt::Passed);
+        };
+        let token = job
+            .token
+            .clone()
+            .ok_or_else(|| StoreError::Task("claimed F+ fit has no token".into()))?;
+        let active = ActiveBackgroundJob::start(
+            Arc::clone(&state.store),
+            state.jobs.execution_authority(),
+            token,
+            deadline,
+            JobKind::DvRefit,
+        )
+        .await?;
+        // Same-source probe generations share a job identity. Publish
+        // against the claimed payload; the normal rebind pass then moves
+        // the completed table to the latest title-scan generation.
+        let source = claimed_source(source, &job)?;
+        let cancel = CancellationToken::new();
+        let file_id = file.id;
+        let work = execute(
+            state.clone(),
+            file,
+            source,
+            Arc::clone(&self.tools),
+            self.admission.take().expect("admitted"),
+            job,
+            active,
+            cancel.clone(),
+        );
+        Ok(Attempt::Started(RefitTask {
+            work: Box::pin(work),
+            cancel,
+            job_id: id,
+            file_id,
+            probe_pipeline: self.probe_pipeline.clone(),
+            probe_after: None,
+        }))
     }
 }
 

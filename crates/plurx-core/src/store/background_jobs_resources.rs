@@ -2085,6 +2085,48 @@ mod source_tests {
             .expect("new foreground revokes opportunity")
             .is_none());
     }
+    /// Each lease view resolves every live lease. The grant's gates name them
+    /// more than a dozen times, so the statement must resolve them once.
+    #[test]
+    fn a_source_grant_resolves_the_lease_views_once() {
+        let store = fixture();
+        let connection = store.0.lock().expect("connection");
+        let job = BackgroundSourceOwner::Job {
+            token: crate::store::background_jobs::JobToken {
+                job_id: "job".into(),
+                node_id: "node".into(),
+                boot_id: "boot".into(),
+                claim_id: "claim".into(),
+                fence: 1,
+                revision: 1,
+                lease_expires_ms: 1,
+            },
+        };
+        for exact_phase in [false, true] {
+            let sql = background_service_sql(&job, exact_phase, "background_job_commands");
+            let plan = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("grant statement")
+                .query_map(["{}"], |row| row.get::<_, String>(3))
+                .expect("grant plan")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("plan rows");
+            let count = |needle: &str| plan.iter().filter(|step| step.contains(needle)).count();
+            for view in [
+                "source_lease_effective_resources",
+                "source_lease_permissions",
+            ] {
+                assert_eq!(count(&format!("MATERIALIZE {view}")), 1, "{view}: {plan:?}");
+            }
+            // One evaluation for each materialized view: permissions are a
+            // projection of the effective resources.
+            assert_eq!(
+                count("CO-ROUTINE source_lease_effective_resources"),
+                2,
+                "a gate resolved every lease again: {plan:?}"
+            );
+        }
+    }
     #[tokio::test]
     async fn deferred_companion_yields_original_reads_to_primary_refill() {
         let store = fixture();
@@ -3553,40 +3595,34 @@ pub(super) async fn claim_analysis_phase_service<T: QueueSql>(
     }
     claim_background_service_inner(store, phase.custody.owner.clone(), now_ms, Some(phase)).await
 }
-async fn claim_background_service_inner<T: QueueSql>(
-    store: &T,
-    owner: BackgroundSourceOwner,
-    now_ms: i64,
-    exact_phase: Option<&super::analysis_coordination::AnalysisPhysicalPhase>,
-) -> Result<Option<BackgroundSourceServiceGrant>, StoreError> {
-    if !(0..=i64::MAX - 5000).contains(&now_ms) {
-        return Err(StoreError::Task("invalid source service epoch".into()));
-    }
-    let owner_key = background_owner_key(&owner)?;
-    let identity = background_owner_identity(&owner);
-    let companion = matches!(&owner, BackgroundSourceOwner::Companion { .. });
-    let blocked = background_blocks(&owner, "resource.value", "json_extract($1,'$.now_ms')");
-    let mut body = serde_json::to_value(&owner).map_err(|e| StoreError::Task(e.to_string()))?;
-    body["id"] = uuid::Uuid::new_v4().to_string().into();
-    body["owner_key"] = owner_key.into();
-    body["owner"] = serde_json::to_value(&owner).map_err(|e| StoreError::Task(e.to_string()))?;
-    body["now_ms"] = now_ms.into();
-    body["epoch_id"] = (now_ms / 5000).into();
-    if let Some(phase) = exact_phase {
-        body["custody_id"] = phase.custody.custody_id.clone().into();
-        body["phase_sequence"] = phase.phase_sequence.into();
-    }
-    let offline = matches!(&owner, BackgroundSourceOwner::Offline { .. });
+/// Both lease views resolve every live lease on each evaluation, and the
+/// grant's gates name them many times over. These CTEs shadow the views, so one
+/// statement resolves the leases once however many gates consult them.
+/// Goes after `custody`: the slow-apply fingerprint reads only the statement's
+/// first 512 bytes, and the custody text is what tells the owners apart.
+const SOURCE_LEASE_VIEWS_ONCE: &str = "source_lease_effective_resources AS MATERIALIZED (
+        SELECT lease_id,resource_key FROM main.source_lease_effective_resources),
+      source_lease_permissions AS MATERIALIZED (
+        SELECT * FROM main.source_lease_permissions)";
+fn background_service_sql(
+    owner: &BackgroundSourceOwner,
+    exact_phase: bool,
+    command_table: &str,
+) -> String {
+    let identity = background_owner_identity(owner);
+    let companion = matches!(owner, BackgroundSourceOwner::Companion { .. });
+    let blocked = background_blocks(owner, "resource.value", "json_extract($1,'$.now_ms')");
+    let offline = matches!(owner, BackgroundSourceOwner::Offline { .. });
     let now = "json_extract($1,'$.now_ms')";
     let counted_offline = format!("EXISTS(SELECT 1 FROM source_leases owned WHERE owned.lease_id=json_extract($1,'$.owner_key') AND owned.owner_kind='offline' AND owned.phase!='paused' AND owned.expires_at_ms>{now}-60000)");
     // Expiry frees capacity independently of collection. A preparing package
     // that resumes after that boundary must reacquire capacity in this same
     // write, whether its expired row is still present or has been collected.
-    let offline_resources = background_owner_resources(&owner);
+    let offline_resources = background_owner_resources(owner);
     let offline_custody = format!("SELECT (SELECT json_group_array(resource_key) FROM (SELECT resource_key FROM source_lease_effective_resources WHERE lease_id=source_leases.lease_id ORDER BY resource_key)) AS resource_keys_json FROM source_leases WHERE lease_id=json_extract($1,'$.owner_key') AND ({counted_offline}) UNION ALL SELECT json_group_array(resource_key) AS resource_keys_json FROM ({offline_resources}) WHERE NOT ({counted_offline}) HAVING count(*)>0");
     let custody = if offline {
         offline_custody.as_str()
-    } else if exact_phase.is_some() {
+    } else if exact_phase {
         "SELECT (SELECT json_group_array(resource_key) FROM (SELECT resource_key FROM source_lease_effective_resources WHERE lease_id=owned.lease_id ORDER BY resource_key)) AS resource_keys_json FROM source_leases owned JOIN analysis_coordination_roles role ON role.active_custody_id=owned.lease_id AND role.request_id=owned.work_id AND role.physical_fence=owned.fence WHERE owned.lease_id=json_extract($1,'$.custody_id') AND owned.owner_kind='analysis' AND role.phase_sequence=json_extract($1,'$.phase_sequence') AND owned.phase IN ('active','paused')"
     } else if companion {
         "SELECT (SELECT json_group_array(resource_key) FROM (SELECT resource_key FROM source_lease_effective_resources WHERE lease_id=fg.lease_id ORDER BY resource_key)) AS resource_keys_json FROM source_leases fg WHERE fg.lease_id=json_extract($1,'$.token.owner.owner_id') AND fg.owner_kind='playback' AND fg.owner_json=json_extract($1,'$.token.owner') AND json_extract(fg.owner_json,'$.policy')='companion' AND fg.phase='transfer_service' AND fg.expires_at_ms>json_extract($1,'$.now_ms') AND json_extract(fg.projection_json,'$.transfer_grant.expires_at_ms')>json_extract($1,'$.now_ms')"
@@ -3607,10 +3643,10 @@ async fn claim_background_service_inner<T: QueueSql>(
     // Revalidate and reduce a replay in the same transaction as allocation.
     // A pre-pressure unlimited receipt becomes finite under the SAME identity;
     // its local spend ledger therefore cannot be reset by a resumed reader.
-    let command_table = store.source_service_command_table().await?;
-    let sql = format!(
+    format!(
         r#"INSERT INTO {command_table}(id,operation,request_json,result_json)
       WITH custody AS ({custody}),
+      {SOURCE_LEASE_VIEWS_ONCE},
       prior AS (SELECT * FROM background_source_service_grants WHERE owner_key=json_extract($1,'$.owner_key') AND epoch_id=json_extract($1,'$.epoch_id')),
       resource_set AS (SELECT CASE WHEN EXISTS(SELECT 1 FROM source_lease_permissions fg WHERE fg.resource_key='source_io'
           AND (fg.expires_at_ms>json_extract($1,'$.now_ms') OR (fg.expires_at_ms>json_extract($1,'$.now_ms')-60000 AND fg.source_quiescent=0)))
@@ -3657,7 +3693,30 @@ async fn claim_background_service_inner<T: QueueSql>(
               AND fg.permits_through_ms>json_extract($1,'$.now_ms')),(json_extract($1,'$.epoch_id')+1)*5000)),
           'byte_allowance',allowance.bytes,'resource_keys',json(resource_set.resources))
         ELSE 'false' END FROM allowance,resource_set RETURNING result_json"#
-    );
+    )
+}
+async fn claim_background_service_inner<T: QueueSql>(
+    store: &T,
+    owner: BackgroundSourceOwner,
+    now_ms: i64,
+    exact_phase: Option<&super::analysis_coordination::AnalysisPhysicalPhase>,
+) -> Result<Option<BackgroundSourceServiceGrant>, StoreError> {
+    if !(0..=i64::MAX - 5000).contains(&now_ms) {
+        return Err(StoreError::Task("invalid source service epoch".into()));
+    }
+    let owner_key = background_owner_key(&owner)?;
+    let mut body = serde_json::to_value(&owner).map_err(|e| StoreError::Task(e.to_string()))?;
+    body["id"] = uuid::Uuid::new_v4().to_string().into();
+    body["owner_key"] = owner_key.into();
+    body["owner"] = serde_json::to_value(&owner).map_err(|e| StoreError::Task(e.to_string()))?;
+    body["now_ms"] = now_ms.into();
+    body["epoch_id"] = (now_ms / 5000).into();
+    if let Some(phase) = exact_phase {
+        body["custody_id"] = phase.custody.custody_id.clone().into();
+        body["phase_sequence"] = phase.phase_sequence.into();
+    }
+    let command_table = store.source_service_command_table().await?;
+    let sql = background_service_sql(&owner, exact_phase.is_some(), command_table);
 
     let rows = store.queue_sql(sql, encode(&body)?, true, true).await?;
     match rows.first() {
