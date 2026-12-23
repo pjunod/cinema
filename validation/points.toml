@@ -185,7 +185,7 @@ title = "Risk-weighted browser playback matrix"
 command = "make playback-smoke"
 profiles = ["full", "nightly"]
 platforms = ["darwin", "linux"]
-requires = ["cargo", "ffmpeg", "node"]
+requires = ["cargo", "ffmpeg", "node", "python3"]
 missing = "fail"
 timeout_seconds = 3600
 
@@ -446,7 +446,7 @@ title = "Every browser playback fixture, quality, and restart case"
 command = "make playback-full"
 profiles = ["nightly"]
 platforms = ["darwin", "linux"]
-requires = ["cargo", "ffmpeg", "node"]
+requires = ["cargo", "ffmpeg", "node", "python3"]
 missing = "fail"
 timeout_seconds = 7200
 
@@ -456,7 +456,7 @@ title = "Auto quality changes seamlessly through the accepted bandwidth cliff"
 command = "make playback-stall-recovery"
 profiles = ["nightly"]
 platforms = ["darwin", "linux"]
-requires = ["cargo", "ffmpeg", "node"]
+requires = ["cargo", "ffmpeg", "node", "python3"]
 missing = "fail"
 timeout_seconds = 1800
 
@@ -1395,6 +1395,7 @@ paths = [
   # gives probed rows the token the scanner writes for the same document.
   "crates/plurx-core/src/store/field_order_backfill.rs",
   "crates/plurxd-app/src/state/backfill_tests.rs",
+  "crates/plurxd-app/src/state/fragment_index_validation_tests.rs",
   "crates/plurx-core/src/store/sqlite/library.rs",
   "crates/plurx-core/src/store/sqlite/media.rs",
   "crates/plurxd-http/src/http/{browse,comingsoon,images,images_worker,items,libraries,offload,photos,scan}.rs",
@@ -1543,6 +1544,9 @@ paths = [
   "crates/plurxd-media-core/src/ffmpeg/linux_dolby.rs",
   "crates/plurxd-media-core/src/ffmpeg/output_pipe.rs",
   "crates/plurx-core/src/fmp4.rs",
+  "crates/plurx-core/src/fmp4/copied_audio.rs",
+  "crates/plurx-core/src/fmp4/copied_audio/evidence.rs",
+  "crates/plurx-core/src/fmp4/copied_audio/tests.rs",
   "crates/plurx-core/src/fmp4/child_iter.rs",
   "crates/plurx-core/src/fmp4/dts_core.rs",
   "crates/plurx-core/src/fmp4/init_view.rs",
@@ -1610,6 +1614,7 @@ paths = [
   "crates/plurx-core/examples/dv_target_fixtures.rs",
   "crates/plurxd-media-core/src/dv_report_lifetime.rs",
   "crates/plurx-pgs/**",
+  "crates/plurx-object-render/**",
   "fuzz/**",
   "scripts/fuzz-campaign",
   "scripts/fuzz-seeds",
@@ -1987,6 +1992,7 @@ paths = [
   "scripts/web-hls-startup-browser-check",
   "scripts/subtitle-readiness-browser-check",
   "scripts/js-check",
+  "scripts/playwright-node",
   "scripts/web-jsconfig",
   "scripts/web-shape-check",
   "scripts/web-types",

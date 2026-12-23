@@ -164,9 +164,9 @@ BUILD_SPECS = {
     # The root layout cleanup moves the isolated Cargo workspaces from spikes/
     # to tests/workspaces/ (manifest paths and comments only); no native
     # recipe changes.
-    # Season air dates add their Node test to web-unit-check; no native recipe
-    # changes.
-    'Makefile': '3f80dde42d5a38bf1b76baf6d9af0261cdd795337cb9f0cc123bd023e8b56410',
+    # Season air dates add their Node test to web-unit-check, and the slow-apply
+    # stage tests join cluster-wal-check; no native recipe changes.
+    'Makefile': 'b2a39b9c00dd22674df49cfb50864cdb0b5c85cb4b35ea3ce17e3c41cc096547',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

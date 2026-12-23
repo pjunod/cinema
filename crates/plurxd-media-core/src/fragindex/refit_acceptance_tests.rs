@@ -355,6 +355,7 @@ async fn publish(
         landing_clock,
         encoded_audio_anchor: None,
         source_audio: None,
+        copied_audio: None,
         encoded_frame_ticks: None,
         encoded_video_origin: None,
         identity,
@@ -444,6 +445,7 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
         source_mtime: 1,
         video_index: i64::from(stream),
         probe_revision: 1,
+        fit_version: plurx_core::transcode::dv_refit::FIT_VERSION.into(),
         helper_identity: hex::encode(Sha256::digest(
             std::fs::read(&helper).expect("helper identity"),
         )),
