@@ -76,7 +76,10 @@ def deny_netlink():
 def main(argv):
     if argv[:1] == ["--exec"]:
         deny_netlink()
-        os.execv(argv[1], argv[1:])
+        try:
+            os.execv(argv[1], argv[1:])
+        except OSError as error:
+            raise SystemExit(f"cannot run {argv[1]}: {error.strerror}")
 
     import playwright
 

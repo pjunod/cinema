@@ -45,9 +45,10 @@ subprocess.run([sys.executable, "-c", CHILD], check=True)
 """
 
 # Stands in for a program the playback lab starts: records whether it can open
-# a netlink socket, then stays up as a browser or a server would.
+# a netlink socket, then stays up like a browser or a server until the lab exits.
 RECORDER = """#!{python}
 import json, os, socket, sys, time
+parent = os.getppid()
 try:
     socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
     netlink = "open"
@@ -59,7 +60,8 @@ report = sys.argv[0] + ".json"
 with open(report + ".part", "w") as out:
     json.dump(dict(pid=os.getpid(), arguments=sys.argv[1:], netlink=netlink), out)
 os.rename(report + ".part", report)
-time.sleep(60)
+while os.getppid() == parent:
+    time.sleep(0.05)
 """
 
 # Starts the lab's own server and Chromium drivers on two recorders. Neither
@@ -78,8 +80,6 @@ const written = async (program) => {
   const chromium = await Promise.race([driver.start(), written(browser)]);
   const plurxd = await Promise.race([lab.startServer({ server }, runtime), written(server)]);
   const spawned = driver.child.pid;
-  process.kill(chromium.pid, "SIGKILL");
-  process.kill(plurxd.pid, "SIGKILL");
   process.stdout.write(JSON.stringify({ chromium, plurxd, spawned }), () => process.exit(0));
 })();
 """
@@ -130,6 +130,12 @@ class BrowserNetworkIsolationTests(unittest.TestCase):
         self.assertEqual(seen["chromium"]["pid"], seen["spawned"])
         self.assertIn("--no-sandbox", seen["chromium"]["arguments"])
         self.assertEqual(seen["chromium"]["arguments"][-1], "http://127.0.0.1:9/")
+
+    def test_a_browser_that_cannot_start_is_named(self):
+        result = subprocess.run([sys.executable, str(WRAPPER), "--exec", "/nonexistent/chromium"],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot run /nonexistent/chromium: No such file", result.stderr)
 
     def test_provisioned_node_browser_tests_run_through_the_wrapper(self):
         action = (ROOT / ".github/actions/playwright/action.yml").read_text()
