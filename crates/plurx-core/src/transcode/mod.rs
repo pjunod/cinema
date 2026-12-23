@@ -23,6 +23,7 @@ pub mod dv_m7_receipt;
 pub mod dv_m7_scoring;
 pub mod dv_processing;
 pub mod dv_refit;
+pub mod dv_refit_quick;
 pub mod dv_refit_serve;
 pub mod dv_refit_title;
 pub mod dvconvert;
