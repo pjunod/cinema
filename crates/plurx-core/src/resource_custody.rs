@@ -18,6 +18,8 @@ pub(crate) mod codec_v2;
 #[cfg(any(target_os = "linux", test))]
 mod container_exit;
 #[cfg(target_os = "linux")]
+pub(crate) use container_exit::outside_pid_namespace;
+#[cfg(target_os = "linux")]
 mod direct_exit;
 #[cfg(any(target_os = "linux", test))]
 mod ended_processes;

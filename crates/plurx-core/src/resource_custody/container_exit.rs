@@ -75,6 +75,17 @@ pub(super) fn recorded_root<'a>(
     fixed_executable_binding(executable).then_some((namespace, executable))
 }
 
+/// Whether a process is known to be in another PID namespace than its daemon.
+/// Such a process must not be recorded, because the end of the daemon's
+/// namespace stands for its end ([`recorded_root`]).
+///
+/// An unknown namespace is no reason to refuse a launch. The kernel hides that
+/// of a child which this daemon may not trace, and [`recorded_root`] does not
+/// depend on this check: older releases never made it.
+pub(crate) fn outside_pid_namespace(daemon: Option<&str>, process: Option<&str>) -> bool {
+    matches!((daemon, process), (Some(daemon), Some(process)) if daemon != process)
+}
+
 /// The end of the producer's root process, as the journal recorded that root.
 pub(super) struct EndedRoot {
     pub(super) member_id: Uuid,

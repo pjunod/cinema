@@ -543,15 +543,28 @@ fn the_output_of_a_contained_job_is_retired_and_settled() {
         job.arm_publish(OutputKey::Segment { index: 0 });
         job.assert_settles("a write in flight");
     }
-    let mut job = Job::contained(true);
-    let init = job.publish(OutputKey::Init);
-    let lease = job.open_reader(&init);
-    job.arm_read(lease);
-    let owner = job.restarted();
-    job.close_extinct_readers(&owner);
-    let closure = job.closure().unwrap();
-    job.close(owner.owner_id, &closure).unwrap();
-    assert!(job.snapshot().obligations.is_empty());
+}
+
+/// The readers of a rolling copy are closed by an event of their own, before
+/// the start looks at its output.
+#[test]
+fn a_contained_copy_whose_readers_were_ended_first_is_retired_and_settled() {
+    for readers in [1, 3] {
+        let mut job = Job::contained(true);
+        let init = job.publish(OutputKey::Init);
+        for _ in 1..readers {
+            job.open_reader(&init);
+        }
+        let lease = job.open_reader(&init);
+        job.arm_read(lease);
+        assert_eq!(job.state().asset.totals.readers, readers);
+        let owner = job.restarted();
+        job.close_extinct_readers(&owner);
+        assert_eq!(job.state().asset.totals.readers, 0);
+        let closure = job.closure().unwrap();
+        job.close(owner.owner_id, &closure).unwrap();
+        assert!(job.snapshot().obligations.is_empty());
+    }
 }
 
 /// The daemon had armed the launch when it ended. Whether a process existed is

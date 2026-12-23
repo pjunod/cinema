@@ -23,6 +23,8 @@ pub(in crate::adaptive_resources) struct NativeRootEntry<'a> {
 #[cfg(all(test, feature = "fixtures", target_arch = "x86_64"))]
 tokio::task_local! {
     pub(crate) static REFUSE_AFTER_NATIVE_SETUP: ();
+    /// A child that this daemon may not trace. Set once a launch asked for it.
+    pub(crate) static HIDE_CHILD_PID_NAMESPACE: std::sync::Arc<std::sync::atomic::AtomicBool>;
 }
 
 impl NativeRootEntry<'_> {
@@ -38,13 +40,16 @@ impl NativeRootEntry<'_> {
     }
 }
 
-/// A later daemon takes the end of this daemon's PID namespace for the end of
-/// its contained processes, so a process that is not known to be in it must
-/// not be recorded. A daemon without a recorded namespace gets no such proof.
-fn shares_pid_namespace(recorded: Option<&str>, pid: u32) -> bool {
-    recorded.is_none_or(|recorded| {
-        crate::resource_custody::recovery::pid_namespace_token(pid).as_deref() == Some(recorded)
-    })
+/// `None` if the kernel does not show it to this daemon.
+fn child_pid_namespace(pid: u32) -> Option<String> {
+    #[cfg(all(test, feature = "fixtures", target_arch = "x86_64"))]
+    if HIDE_CHILD_PID_NAMESPACE
+        .try_with(|asked| asked.store(true, std::sync::atomic::Ordering::Relaxed))
+        .is_ok()
+    {
+        return None;
+    }
+    crate::resource_custody::recovery::pid_namespace_token(pid)
 }
 
 pub(super) struct NativeSetup {
@@ -325,7 +330,10 @@ fn enter_original_root(
     root.control = job.registered_control();
     owned.job = Some(job);
     owned.child.install_native_pipes()?;
-    if !shares_pid_namespace(request.pid_namespace, pid) {
+    if crate::resource_custody::outside_pid_namespace(
+        request.pid_namespace,
+        child_pid_namespace(pid).as_deref(),
+    ) {
         return Err(io::Error::other(
             "original native root is not in the PID namespace of its daemon",
         ));

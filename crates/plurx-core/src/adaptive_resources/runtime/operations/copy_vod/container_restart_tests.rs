@@ -103,7 +103,19 @@ async fn encode(root: &Path, moment: &str) {
     let (runtime, mut owner, preparation, member) =
         original_software_fixture_selected(root, complete_output_plan(), contained().as_deref());
     let mut events = owner.take_events().expect("producer events");
-    owner.start(deadline()).await.expect("software encode");
+    #[cfg(target_arch = "x86_64")]
+    if moment == "hidden-namespace" {
+        use crate::adaptive_resources::physical_graph::finite_native::HIDE_CHILD_PID_NAMESPACE;
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        HIDE_CHILD_PID_NAMESPACE
+            .scope(asked.clone(), owner.start(deadline()))
+            .await
+            .expect("a process whose namespace is hidden still launches");
+        assert!(asked.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    if moment != "hidden-namespace" {
+        owner.start(deadline()).await.expect("software encode");
+    }
     loop {
         match tokio::time::timeout_at(deadline().into(), events.recv())
             .await
@@ -225,7 +237,7 @@ async fn wait_in(
     output: v2::scratch::OutputKey,
 ) {
     match moment {
-        "quiet" => wait_for_the_kill(root).await,
+        "quiet" | "hidden-namespace" => wait_for_the_kill(root).await,
         "write" | "unfinished-write" => {
             let child = output_directory(root);
             let name = output.file_name();
@@ -882,6 +894,7 @@ fn output_of_a_killed_contained_job_is_removed_and_its_charge_returned() {
         "encode",
         "encode+write",
         "encode+reader",
+        "encode+hidden-namespace",
         "copy",
         "copy+write",
         "copy+read",

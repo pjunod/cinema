@@ -237,12 +237,17 @@ its own below the delegated root, whatever it encodes) records neither its
 namespace nor its cgroup, only that its recovery is live-only. Its process is
 still known to have ended. A process creates children only in its own PID
 namespace or in one below it, and both end with the daemon that is their init.
-The daemon also compares the namespace of each contained process with its own
-right after the launch. If they differ or cannot be read, it records no process
-and cleans up as after any failed launch. So the end of the daemon's namespace is
-accepted for a contained root if the journal has its process, and nothing weaker
-is. After a daemon exit in a PID namespace that still exists the root stays held:
-the process may be alive, and no row says in which cgroup to look.
+So the end of the daemon's namespace is accepted for a contained root if the
+journal has its process, and nothing weaker is.
+
+As a second check, the daemon compares the namespace of each contained process
+with its own right after the launch. If they differ, it records no process and
+cleans up as after any failed launch. If the kernel does not show the namespace,
+the launch goes on. The kernel hides it for a process that the daemon may not
+trace, and the rule above does not depend on this check.
+
+After a daemon exit in a PID namespace that still exists the root stays held: the
+process may be alive, and no row says in which cgroup to look.
 
 At startup the daemon also removes the empty cgroups that earlier daemons left
 below the delegated root. It does this under the installation lock and before its

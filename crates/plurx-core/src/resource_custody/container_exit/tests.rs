@@ -319,3 +319,15 @@ fn a_contained_root_ends_only_with_its_daemons_namespace() {
     assert_eq!(recorded(&root, &daemon, true), known("7:1"));
     assert_eq!(recorded(&root, &daemon, false), known("7:1"));
 }
+
+/// The kernel hides the namespace of a child that the daemon may not trace.
+/// Such a child still launches.
+#[test]
+fn only_a_known_other_namespace_refuses_a_launch() {
+    let (own, other) = (Some("7:4026532757"), Some("7:4026532758"));
+    assert!(!outside_pid_namespace(own, own));
+    assert!(outside_pid_namespace(own, other));
+    assert!(!outside_pid_namespace(own, None));
+    assert!(!outside_pid_namespace(None, other));
+    assert!(!outside_pid_namespace(None, None));
+}
