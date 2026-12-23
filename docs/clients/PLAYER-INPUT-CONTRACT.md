@@ -644,7 +644,9 @@ contract inputs: like Home and End on the timeline, the web adapter answers
 them itself. The panel scrolls its own page because its header sits beside the
 scroller, where the browser's default would scroll the page behind the player.
 A paired phone or CEC remote reads the open panel with the same directions,
-wherever focus is, and Back closes it (TV-REMOTE-PROTOCOL.md §1).
+wherever focus is, and Back closes it (TV-REMOTE-PROTOCOL.md §1). While a seek
+is pending or a failure prompt is up, those come first (§2.2) and the remote
+stays restricted.
 On televisions each group is one focus stop, every row stays reachable to
 VoiceOver and TalkBack, and pages never scroll (design §3). Phone rows stack; wider displays keep
 source and player measurements beside each other.

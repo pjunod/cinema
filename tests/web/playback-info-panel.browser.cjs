@@ -435,7 +435,9 @@ async function readsFromPhone(page,panel){
   assert.ok(now.top>=now.end-1,`Down reads to the end (${JSON.stringify(now)})`);
   for(let i=0;i<60&&now.top>0;i++){assert.equal(await fromPhone(page,{type:"navigate",direction:"up"}),"applied");now=await read();}
   assert.deepEqual([now.top,now.behind],[0,0],"Up reads back, and the page behind never moved");
-  // The phone stops a held direction when the screen's context changes.
+  // The phone stops a held direction when the screen's context changes, so the
+  // panel's own refresh, once a second, must not change it.
+  await page.waitForTimeout(1300);
   assert.equal(await context(),held,"a held direction keeps reading");
 }
 function longPageByPhone(viewport,form){
@@ -452,6 +454,15 @@ function longPageByPhone(viewport,form){
       // Also with focus on the transport beside a docked panel.
       if(form==="dock")await page.evaluate(()=>document.getElementById("pbplay").focus());
       await readsFromPhone(page,"#statsov");
+      // A pending seek is answered before the panel, and not from a phone.
+      if(form==="dock"){
+        await page.evaluate(()=>{document.getElementById("pseek").focus();PLAYER._seekPending=50;});
+        assert.deepEqual(await remoteState(page),restricted);
+        assert.equal(await fromPhone(page,{type:"back"}),"restricted_surface");
+        assert.deepEqual(await page.evaluate(()=>[PLAYER._seekPending,PI_PLAYER.open]),[50,true]);
+        await page.evaluate(()=>{cancelPendingSeek();document.getElementById("pbplay").focus();});
+        assert.deepEqual(await remoteState(page),reading);
+      }
       // A phone reads; it cannot press what the page offers, or anything else.
       await page.evaluate(()=>{window.copied=0;document.querySelector('#statsov [data-pi-action="copy"]').addEventListener("click",()=>{window.copied++;});
         document.querySelector('#statsov [data-pi-action="copy"]').focus();});
@@ -550,6 +561,10 @@ test("Live TV: the open panel follows the picture into fullscreen and back to th
     const sheet=await page.evaluate(()=>{const b=document.querySelector("#live-tv-stats .pi-body");return {top:b.scrollTop,end:b.scrollHeight-b.clientHeight,behind:scrollY};});
     assert.ok(sheet.end>1&&sheet.top>=sheet.end-1&&sheet.behind===0,`End reads the sheet, not the page behind (${JSON.stringify(sheet)})`);
     await page.evaluate(()=>{document.querySelector("#live-tv-stats .pi-body").scrollTop=0;});
+    assert.deepEqual(await remoteState(page),reading);
+    // Meridian's navigation, which a phone may drive, does not open over it.
+    await page.evaluate(()=>meridianOpenPanel(document.getElementById("main")));
+    assert.equal(await page.locator(".md-panel").count(),0,"navigation stays closed under an open panel");
     assert.deepEqual(await remoteState(page),reading);
     await readsFromPhone(page,"#live-tv-stats");
     await page.evaluate(()=>document.activeElement.blur());

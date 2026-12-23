@@ -84,6 +84,8 @@ test("an open Playback info panel takes only directions and Back, and a menu or 
   assert.equal(h.dispatch({type:"set_playing",playing:false}),"restricted_surface");assert.deepEqual(h.calls,[]);
   h.menu.classList.add("on");h.menu.dataset.kind="audio";assert.equal(h.dispatch({type:"back"}),"restricted_surface");h.menu.classList.remove("on");
   const over=h.node("editwrap");over.overlay=true;assert.equal(h.dispatch({type:"back"}),"restricted_surface");over.hidden=true;
+  for(const state of ["failed","scrub"]){h.context.playerInputState=()=>state;assert.equal(h.dispatch({type:"back"}),"restricted_surface");}
+  h.context.playerInputState=()=>"info";
   assert.equal(h.dispatch({type:"back"}),"applied");assert.deepEqual(h.calls,["close_info"]);
 });
 test("physical focus change fences an old Select",()=>{

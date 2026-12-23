@@ -83,11 +83,14 @@ function cinemaRemoteVisible(el){
 // The open Playback info panel, docked or a sheet. It is a reading page of the
 // player, not a settings or account surface, so it is the one panel a remote
 // may use: directions read it and Back closes it (TV-REMOTE-PROTOCOL.md §1).
-// An owned choice or presentation above it keeps the remote, not the panel.
+// An owned choice or presentation above it keeps the remote, not the panel. A
+// pending seek and a failure prompt come before the panel in the player's
+// input order (PLAYER-INPUT-CONTRACT.md §2.2), so there it stays restricted.
 function cinemaRemoteInfoPanel(){
   if(CINEMA_REMOTE_CHOICE||CINEMA_REMOTE_PRESENTATION)return null;
-  const panel=document.getElementById(cinemaRemoteVod()?"statsov":"live-tv-stats");
-  return panel?.classList.contains("on")&&(cinemaRemoteVod()||cinemaRemoteLive())&&cinemaRemoteVisible(panel)?panel:null;
+  const vod=cinemaRemoteVod(),panel=document.getElementById(vod?"statsov":"live-tv-stats");
+  if(!panel?.classList.contains("on")||!cinemaRemoteVisible(panel)||!(vod||cinemaRemoteLive()))return null;
+  return vod&&["scrub","failed"].includes(playerInputState())?null:panel;
 }
 function cinemaRemoteBindInfo(panel,signature){
   const vod=cinemaRemoteVod();
