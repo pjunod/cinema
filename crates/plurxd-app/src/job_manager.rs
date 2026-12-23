@@ -3412,7 +3412,11 @@ impl JobManager {
         match stats.el_kind {
             TitleConstant::Consistent(TitleElKind::Mel) => Ok(None),
             TitleConstant::Consistent(TitleElKind::Fel) => {
-                let table = self.store.dv_refit_curves(file_id).await?;
+                // A quick fit's table says nothing about discarding the EL.
+                let table = self.store.dv_refit_curves(file_id).await?.filter(|table| {
+                    table.title.fit_version
+                        != plurx_core::transcode::dv_refit_quick::QUICK_FIT_VERSION
+                });
                 if table
                     .as_ref()
                     .is_some_and(|table| refit_keeps_el(&table.title))
@@ -5686,9 +5690,7 @@ impl JobManager {
                 ];
                 let before = crate::background_jobs::accepted_claims(&kinds);
                 #[cfg(unix)]
-                if transcode.fragment_worker_may_start()
-                    && !self.split_truehd_working.swap(true, Ordering::AcqRel)
-                {
+                if !self.split_truehd_working.swap(true, Ordering::AcqRel) {
                     let jobs = Arc::clone(&self);
                     let transcode = Arc::clone(&transcode);
                     tokio::spawn(async move {

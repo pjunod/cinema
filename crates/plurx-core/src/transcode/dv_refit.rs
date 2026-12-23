@@ -1109,14 +1109,17 @@ pub const MAX_REFIT_LINE_BYTES: usize = 512 * 1024;
 /// (FEL-RPU-REFIT-BUILD.md §3.1).
 pub const MIN_SCENE_FRAMES: u64 = 24;
 
-fn time_base_valid(text: &str) -> bool {
+pub(super) fn time_base_valid(text: &str) -> bool {
     let Some((num, den)) = text.split_once('/') else {
         return false;
     };
     matches!((num.parse::<u32>(), den.parse::<u32>()), (Ok(n), Ok(d)) if n > 0 && d > 0)
 }
 
-fn helper_line<T: serde::de::DeserializeOwned>(line: &str, kind: &str) -> Result<T, RefitError> {
+pub(super) fn helper_line<T: serde::de::DeserializeOwned>(
+    line: &str,
+    kind: &str,
+) -> Result<T, RefitError> {
     if line.len() > MAX_REFIT_LINE_BYTES {
         return Err(RefitError::Output("line longer than the cap"));
     }
