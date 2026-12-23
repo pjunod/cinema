@@ -163,9 +163,13 @@ async fn a_build_adopts_only_the_digest_it_was_queued_for() {
         ..fixture.same_object()
     };
     let memo = fixture
-        .adopt(Some(&wanted), &[fixture.same_object(), agreeing], true)
+        .adopt(Some(&wanted), std::slice::from_ref(&agreeing), true)
         .expect("the peer that agrees with the job");
     assert_eq!(memo.source_sha256, wanted);
+    // Two digests of one object: one is wrong, and nothing here says which.
+    let disagreeing = [fixture.same_object(), agreeing];
+    assert_eq!(fixture.adopt(Some(&wanted), &disagreeing, true), None);
+    assert_eq!(fixture.adopt(None, &disagreeing, true), None);
 }
 
 #[tokio::test]
@@ -197,7 +201,20 @@ async fn this_nodes_own_record_comes_first_and_a_local_test_disk_adopts_nothing(
         .record_fragment_index_source(&fixture.same_object())
         .await
         .expect("peer record");
-    // The fixture is on a local disk, so the peer's record is not usable.
+    let adopted = copy_source_memo_on(
+        &store,
+        "us",
+        &fixture.file,
+        &fixture.version,
+        None,
+        |_| true,
+    )
+    .await
+    .expect("lookup")
+    .expect("the stored peer record is adopted on NFS");
+    assert_eq!(adopted.node_id, "us");
+    assert_eq!(adopted.object_version, fixture.version);
+    // The fixture is on a local disk, so production would not use it.
     let missing = copy_source_memo(&store, "us", &fixture.file, &fixture.version, None)
         .await
         .expect("lookup");

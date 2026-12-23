@@ -47063,6 +47063,8 @@ async fn one_node_at_a_time_reads_a_film_for_analysis_on_every_backend() {
         // Two libraries, so the storage readers never decide these claims.
         let (_, shared) = seed_file(&store, "turn-shared").await;
         let (_, other) = seed_file(&store, "turn-other").await;
+        let (_, sampled) = seed_file(&store, "turn-sampled").await;
+        let (_, raced) = seed_file(&store, "turn-raced").await;
         let request = |node: &str, file_id: i64, at: i64| NewAnalysisRequest {
             request_id: format!("turn-{node}-{file_id}"),
             file_id,
@@ -47079,6 +47081,35 @@ async fn one_node_at_a_time_reads_a_film_for_analysis_on_every_backend() {
             not_before_ms: at,
             created_at_ms: at,
         };
+        for (name, file_id, codec) in [
+            ("turn-shared", shared, "hevc"),
+            ("turn-other", other, "hevc"),
+            ("turn-sampled", sampled, "h264"),
+            ("turn-raced", raced, "hevc"),
+        ] {
+            let item = store
+                .get_file(file_id)
+                .await
+                .expect(backend)
+                .expect("file")
+                .item_id;
+            let again = store
+                .upsert_file(
+                    item,
+                    &format!("/{name}/movie.mkv"),
+                    10_000,
+                    1,
+                    &ProbeResult {
+                        duration_ms: Some(7_200_000),
+                        container: Some("mkv".into()),
+                        video_codec: Some(codec.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect(backend);
+            assert_eq!(again, file_id, "{backend}");
+        }
         let mut waiting = None;
         for (node, file_id, at) in [
             ("node-a", shared, 1),
@@ -47115,6 +47146,12 @@ async fn one_node_at_a_time_reads_a_film_for_analysis_on_every_backend() {
                 .is_none(),
             "{backend}: node-c has only the film being read"
         );
+        let held = store
+            .analysis_preparation_observation(&waiting.request_id, 12)
+            .await
+            .expect(backend)
+            .expect("observation");
+        assert!(held.film_being_read, "{backend}: the wait names its cause");
         assert!(store
             .join_analysis_viewer(AnalysisViewerInterest {
                 analysis_request_id: waiting.request_id.clone(),
@@ -47160,6 +47197,79 @@ async fn one_node_at_a_time_reads_a_film_for_analysis_on_every_backend() {
             .expect(backend)
             .expect("the film is free");
         assert_eq!(turn.file_id, shared, "{backend}");
+
+        // An expired reading holds nobody.
+        let later = store
+            .enqueue_analysis_request(&request("node-d", shared, 5))
+            .await
+            .expect(backend);
+        assert!(store
+            .claim_analysis_request("node-d", 19, 30_019)
+            .await
+            .expect(backend)
+            .is_none());
+        assert!(
+            !store
+                .analysis_preparation_observation(&later.request_id, 30_019)
+                .await
+                .expect(backend)
+                .expect("observation")
+                .film_being_read,
+            "{backend}: node-b's lease has run out"
+        );
+        // Once a whole-file digest is on record there is nothing to wait for.
+        store
+            .record_fragment_index_source(&plurx_core::store::FragmentIndexSourceObservation {
+                node_id: "node-a".into(),
+                file_id: shared,
+                object_version: "hevc-full-v1:s1:1:2:3:4:5:6:7".into(),
+                source_size: 10_000,
+                source_mtime: 1,
+                source_sha256: "a".repeat(64),
+                observed_at_ms: 20,
+            })
+            .await
+            .expect(backend);
+        let known = store
+            .claim_analysis_request("node-d", 21, 30_021)
+            .await
+            .expect(backend)
+            .expect("a recorded digest ends the wait");
+        assert_eq!(known.file_id, shared, "{backend}");
+
+        // A sampled file is each node's own short read.
+        for (node, at) in [("node-e", 40), ("node-f", 41)] {
+            store
+                .enqueue_analysis_request(&request(node, sampled, at))
+                .await
+                .expect(backend);
+            assert!(
+                store
+                    .claim_analysis_request(node, 42, 30_042)
+                    .await
+                    .expect(backend)
+                    .is_some(),
+                "{backend}: {node} reads its own sample"
+            );
+        }
+
+        // Two nodes claiming one film together: the fenced claim settles it.
+        for node in ["node-g", "node-h"] {
+            store
+                .enqueue_analysis_request(&request(node, raced, 50))
+                .await
+                .expect(backend);
+        }
+        let (left, right) = tokio::join!(
+            store.claim_analysis_request("node-g", 51, 30_051),
+            store.claim_analysis_request("node-h", 51, 30_051),
+        );
+        assert_eq!(
+            usize::from(left.expect(backend).is_some())
+                + usize::from(right.expect(backend).is_some()),
+            1,
+            "{backend}: one reader"
+        );
     })
     .await;
 }

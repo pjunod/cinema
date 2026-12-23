@@ -157,23 +157,43 @@ pub(crate) fn analysis_source_capacity_clause(now: &str, node: &str) -> String {
     )
 }
 
-/// One node at a time reads a film for its fragment-index requests.
+/// Whether a request leaves its film to a node that is already reading it.
 ///
 /// Every node has its own request for a file, created together and claimed in
-/// the same order, so without this several nodes hash one film side by side.
-/// The later ones wait instead and reuse the digest the first one records. A
-/// viewer never waits here, and an expired lease holds nobody back.
+/// the same order, so several nodes could hash one HEVC film side by side.
+/// The later ones take other work and reuse the digest the first one records.
+/// Nothing waits once any node has recorded a whole-file digest of this size
+/// and mtime, nor for a file whose digest is only a sample (each node reads
+/// its own). A viewer never waits, and an expired lease holds nobody back.
 /// Coordination requests keep their own receipts and are not counted.
-pub(crate) fn analysis_file_turn_clause(now: &str) -> String {
+///
+/// Meaningful for a queued request; a running one may name its own reading.
+pub(crate) fn analysis_film_being_read_sql(now: &str) -> String {
     let viewer = analysis_live_viewer_clause(now);
+    // `+reading.component`: without statistics SQLite would pick the
+    // component index and walk every finished request to find the few running.
     format!(
-        "(analysis_requests.component <> 'fragment_index' OR {viewer}
-        OR analysis_requests.file_id NOT IN (
+        "(analysis_requests.component = 'fragment_index' AND NOT {viewer}
+        AND analysis_requests.file_id IN (
           SELECT reading.file_id FROM analysis_requests reading
-           WHERE reading.state = 'running' AND reading.component = 'fragment_index'
+           WHERE reading.state = 'running' AND +reading.component = 'fragment_index'
              AND reading.lease_expires_ms > {now}
-             AND reading.pipeline_version NOT LIKE 'coordination-contract:%'))"
+             AND reading.pipeline_version NOT LIKE 'coordination-contract:%')
+        AND EXISTS (SELECT 1 FROM files film WHERE film.id = analysis_requests.file_id
+          AND film.video_codec IN ('hevc', 'h265'))
+        AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_sources known
+          WHERE known.file_id = analysis_requests.file_id
+            AND known.source_size = analysis_requests.source_size
+            AND known.source_mtime = analysis_requests.source_mtime
+            AND known.object_version LIKE 'hevc-full-v1:%'))"
     )
+}
+
+/// The claim's half of [`analysis_film_being_read_sql`]. Both Store backends
+/// place it in candidate selection and in the fenced claim mutation, where it
+/// settles two nodes claiming one film at once.
+pub(crate) fn analysis_file_turn_clause(now: &str) -> String {
+    format!("NOT {}", analysis_film_being_read_sql(now))
 }
 
 /// The cross-node arm of the analysis claim (`cross_node`): a fragment-index

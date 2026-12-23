@@ -2775,6 +2775,7 @@ mod scanner {
             let source = format!(
                 r#"fn claim() {{
                 let capacity = super::fragment_index_cluster::analysis_source_capacity_clause("{backend}3", "{backend}1");
+                let file_turn = super::fragment_index_cluster::analysis_file_turn_clause("{backend}3");
                 let viewer = if viewer_only {{
                     super::fragment_index_cluster::analysis_live_viewer_clause("{backend}3")
                 }} else {{ "1".to_owned() }};
@@ -2787,7 +2788,7 @@ mod scanner {
                 let order = super::fragment_index_cluster::analysis_claim_order("{backend}1", "{backend}3", "{backend}{boost}");
                 conn.query_row(&format!("SELECT {backend}1 FROM analysis_requests WHERE attempts < {backend}2
                     AND not_before_ms <= {backend}3 AND pipeline_version = {backend}{pipeline}
-                    AND {{cross}} AND {{capacity}} AND {{viewer}} AND {{exclusion}} ORDER BY {{order}}"),
+                    AND {{cross}} AND {{capacity}} AND {{file_turn}} AND {{viewer}} AND {{exclusion}} ORDER BY {{order}}"),
                     params![1, 2, 3, 4, 5, 6], |row| row.get(0));
             }}"#
             );
