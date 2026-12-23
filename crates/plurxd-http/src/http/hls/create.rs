@@ -2178,9 +2178,10 @@ impl CreateSession {
         source: &MediaFile,
         caps: &plurx_core::playback::DeviceCaps,
         copy_scope: Option<(bool, bool)>,
+        dv_hdr_processing: bool,
     ) -> crate::media_pool::QualityCatalogRequest {
         let audio_claim = self
-            .copy_audio_claim(source, caps, copy_scope)
+            .copy_audio_claim(source, caps, copy_scope, dv_hdr_processing)
             .ok()
             .flatten();
         let copy_audio = audio_claim.as_ref().map(|claim| {
@@ -2228,6 +2229,7 @@ impl CreateSession {
         source: &MediaFile,
         caps: &plurx_core::playback::DeviceCaps,
         copy_scope: Option<(bool, bool)>,
+        dv_hdr_processing: bool,
     ) -> Result<Option<plurx_core::playback::audio::AudioClaim>, &'static str> {
         let split_requested = self.split_audio.unwrap_or_else(|| caps.plays_split_av());
         muxed_catalog_audio_claim(
@@ -2238,6 +2240,7 @@ impl CreateSession {
             split_requested,
             copy_scope,
             self.native_fel_eligible(caps),
+            dv_hdr_processing,
         )
     }
 
@@ -2598,6 +2601,17 @@ pub(crate) fn normalize_catalog_selection(
     Ok(())
 }
 
+/// The saved Dolby Vision HDR processing choice of one planning snapshot.
+fn dv_hdr_processing(snapshot: &plurx_core::store::PlaybackPlanningSnapshot) -> bool {
+    plurx_core::store::stored_switch(
+        snapshot
+            .settings
+            .get(plurx_core::store::keys::DV_HDR_PROCESSING)
+            .map(String::as_str),
+        false,
+    )
+}
+
 pub(crate) fn muxed_catalog_audio_claim(
     file: &MediaFile,
     caps: &plurx_core::playback::DeviceCaps,
@@ -2606,6 +2620,7 @@ pub(crate) fn muxed_catalog_audio_claim(
     split_requested: bool,
     copy_scope: Option<(bool, bool)>,
     native_fel: bool,
+    dv_hdr_processing: bool,
 ) -> Result<Option<plurx_core::playback::audio::AudioClaim>, &'static str> {
     use plurx_core::playback::audio::AudioClaim;
 
@@ -2620,7 +2635,7 @@ pub(crate) fn muxed_catalog_audio_claim(
         Some((preserve, false)) => {
             preserve
                 || !split_requested
-                || !split_preference_holds(file, caps, audio_index, offset_ms)?
+                || !split_preference_holds(file, caps, audio_index, offset_ms, dv_hdr_processing)?
         }
         None => false,
     };
@@ -2636,9 +2651,11 @@ pub(crate) fn muxed_catalog_audio_claim(
 /// title is packaged; it must not cost a client the source audio its muxed
 /// presentation carries (SPLIT-HLS-RENDITION-CONTRACT section 7). It holds where:
 ///
-/// - the source is Dolby Vision. A copy of its HDR10 base layer can have its
-///   picture upgraded in place, and only while its soundtrack is split off.
-///   Audio never changes a picture decision.
+/// - this copy of a Dolby Vision title's HDR10 base layer has a picture
+///   upgrade to move to: Dolby Vision processing is on (`dv_hdr_processing`),
+///   it supports the source, and the client plays its output. The upgrade
+///   happens in place only while the soundtrack is split off, and audio never
+///   changes a picture decision.
 /// - the split itself carries the soundtrack: AVC video and an admitted
 ///   prepared TrueHD rendition. No split rendition carries DTS.
 fn split_preference_holds(
@@ -2646,10 +2663,16 @@ fn split_preference_holds(
     caps: &plurx_core::playback::DeviceCaps,
     audio_index: Option<i64>,
     offset_ms: i64,
+    dv_hdr_processing: bool,
 ) -> Result<bool, &'static str> {
     use plurx_core::playback::audio::AudioClaim;
 
-    if file.dolby_vision.profile.is_some() {
+    if caps.accepts_hvc1_fmp4_hls()
+        && plurx_core::transcode::dv_processing::base_copy_upgrade_admitted(
+            dv_hdr_processing,
+            &file.dolby_vision,
+        )
+    {
         return Ok(true);
     }
     if !crate::transcode::split_copy_carries_video(file) {
@@ -3819,6 +3842,9 @@ async fn resolve_plan_for_principal_with_local_evidence(
     let mut candidate_copy = false;
     // Freeze provenance before even the geometry fallback can change body.copy.
     let original_copy_scope = body.reviewed_copy_scope(review.as_ref());
+    // Without a snapshot the saved choice is unknown and the picture upgrade is
+    // assumed possible. Only prepared successors plan so, and they never split.
+    let dv_hdr_processing = snapshot.is_none_or(dv_hdr_processing);
     if body.copy == Some(true) {
         if let (Some(source), Some(caps)) = (
             source,
@@ -3918,7 +3944,12 @@ async fn resolve_plan_for_principal_with_local_evidence(
                     .candidate_audio_index(source, body.audio)
                     .await
             };
-            let catalog_request = body.selection_catalog_request(source, caps, original_copy_scope);
+            let catalog_request = body.selection_catalog_request(
+                source,
+                caps,
+                original_copy_scope,
+                dv_hdr_processing,
+            );
             let catalogue_result = if stored_catalogue_only {
                 state
                     .media_pool
@@ -4333,7 +4364,9 @@ async fn resolve_plan_for_principal_with_local_evidence(
         .caps
         .as_ref()
         .map(|caps| match source {
-            Some(source) => body.copy_audio_claim(source, caps, original_copy_scope),
+            Some(source) => {
+                body.copy_audio_claim(source, caps, original_copy_scope, dv_hdr_processing)
+            }
             None => plurx_core::playback::audio::AudioClaim::from_caps(caps),
         })
         .transpose()
@@ -4352,7 +4385,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
         source.zip(body.caps.as_ref()).map(|(file, caps)| {
             (
                 caps.clone(),
-                body.selection_catalog_request(file, caps, original_copy_scope),
+                body.selection_catalog_request(file, caps, original_copy_scope, dv_hdr_processing),
             )
         })
     } else {
@@ -9863,8 +9896,12 @@ async fn plan_source_playback(
     );
     let hdr10_requested = review.hdr10;
     let processed_upgrade = body.processed_upgrade;
-    let processed_query =
-        body.selection_catalog_request(&file, caps, body.reviewed_copy_scope(Some(&review)));
+    let processed_query = body.selection_catalog_request(
+        &file,
+        caps,
+        body.reviewed_copy_scope(Some(&review)),
+        dv_hdr_processing(&snapshot),
+    );
     let mut resolved = resolve_plan_for_principal(
         FilePlanInputs {
             snapshot: Some(&snapshot),
