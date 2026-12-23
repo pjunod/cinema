@@ -59,6 +59,7 @@ REQUIRED = [
     "TVSecondaryNavigationTests/testSearchKeyboardBackRetrySameQueryAndResultReturn",
     "TVHomeNavigationTests/testStandardNativeTabsReturnAfterLeavingLibrary",
     "TVHomeNavigationTests/testForegroundRefreshRetainsHomeContentAndRetryRecovers",
+    "TVHomeNavigationTests/testTitlePageShowsTheLogoInPlaceOfTheTitle",
     "TVMeridianNavigationTests/testPanelOwnsNativeFocusAndBackPreservesLibraryRoute",
     "TVConnectionNavigationTests/testSavedConnectionRecoveryReportAndRetryKeepCredentials",
     "TVConnectionNavigationTests/testSignInCanChooseAnotherServerAndReconnectWithNativeRemote",

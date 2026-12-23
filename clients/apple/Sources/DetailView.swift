@@ -1428,7 +1428,9 @@ struct DetailView: View {
                     AuthImage(path: item.poster ?? item.backdrop)
                         .frame(width: 90, height: 128).clipped().cornerRadius(8)
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(item.title).font(.title.bold()).fixedSize(horizontal: false, vertical: true)
+                        DetailTitle(title: item.title, logo: item.logo, size: TitleLogoSize.compact) {
+                            Text(item.title).font(.title.bold()).fixedSize(horizontal: false, vertical: true)
+                        }
                         ratingsRow
                         ItemMetadataBadgeRow(badges: Self.itemMetadataBadges(item, file: file, durationMs: duration, includeSeries: true))
                         tagsSection(item)
@@ -1524,12 +1526,14 @@ struct DetailView: View {
                             DetailBreadcrumb(ancestors: ancestors)
                         }
 
-                        Text(item.title)
-                            .font(.system(size: 29, weight: .heavy, design: .rounded))
-                            .foregroundStyle(Palette.onBg)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .shadow(color: .black.opacity(0.7), radius: 10, y: 3)
+                        DetailTitle(title: item.title, logo: item.logo, size: TitleLogoSize.compact) {
+                            Text(item.title)
+                                .font(.system(size: 29, weight: .heavy, design: .rounded))
+                                .foregroundStyle(Palette.onBg)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .shadow(color: .black.opacity(0.7), radius: 10, y: 3)
+                        }
 
                         ratingsRow
                         ItemMetadataBadgeRow(badges: Self.itemMetadataBadges(
@@ -1704,16 +1708,18 @@ struct DetailView: View {
                         DetailBreadcrumb(ancestors: ancestors)
                     }
 
-                    Text(item.title)
-                        #if os(tvOS)
-                        .font(.system(size: 54, weight: .bold))
-                        #else
-                        .font(.system(.title, design: .rounded).weight(.bold))
-                        #endif
-                        .foregroundColor(Palette.onBg)
-                        .lineLimit(nil)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    DetailTitle(title: item.title, logo: item.logo, size: TitleLogoSize.regular) {
+                        Text(item.title)
+                            #if os(tvOS)
+                            .font(.system(size: 54, weight: .bold))
+                            #else
+                            .font(.system(.title, design: .rounded).weight(.bold))
+                            #endif
+                            .foregroundColor(Palette.onBg)
+                            .lineLimit(nil)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     ratingsRow
                     ItemMetadataBadgeRow(badges: Self.itemMetadataBadges(
                         item,
@@ -1838,13 +1844,15 @@ struct DetailView: View {
                                 .foregroundColor(Palette.muted)
                         }
 
-                        Text(item.title)
-                            .font(.system(size: 78, weight: .bold))
-                            .foregroundColor(Palette.onBg)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.8)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .shadow(color: .black.opacity(0.72), radius: 14, y: 5)
+                        DetailTitle(title: item.title, logo: item.logo, size: TitleLogoSize.television) {
+                            Text(item.title)
+                                .font(.system(size: 78, weight: .bold))
+                                .foregroundColor(Palette.onBg)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.8)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .shadow(color: .black.opacity(0.72), radius: 14, y: 5)
+                        }
 
                         tvMetadataLine(item, file: file, durationMs: durationMs)
                         ratingsRow
@@ -2222,12 +2230,14 @@ struct DetailView: View {
                                 .foregroundColor(Palette.muted)
                         }
 
-                        Text(item.title)
-                            .font(.system(size: 72, weight: .bold))
-                            .foregroundColor(Palette.onBg)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.8)
-                            .fixedSize(horizontal: false, vertical: true)
+                        DetailTitle(title: item.title, logo: item.logo, size: TitleLogoSize.television) {
+                            Text(item.title)
+                                .font(.system(size: 72, weight: .bold))
+                                .foregroundColor(Palette.onBg)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.8)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
 
                         Text(tvSeriesMeta(item, childCount: children.count))
                             .font(.system(size: 26, weight: .medium))
@@ -3507,6 +3517,7 @@ extension DetailView {
         MarqueeTVDetailLayout(
             eyebrow: series ? tvSeriesEyebrow(detail) : (item.kind == "episode" ? tvPlayableEyebrow(detail) : nil),
             title: item.title,
+            logo: item.logo,
             metadata: series ? tvSeriesMeta(item, childCount: (detail.children ?? []).count)
                 : MarqueeQualityPills.metadataLine(from: badges),
             pills: MarqueeQualityPills.pills(from: badges),
@@ -3652,10 +3663,12 @@ extension DetailView {
             VStack(alignment: .leading, spacing: 16) {
                 if let ancestors = detail.ancestors, !ancestors.isEmpty { DetailBreadcrumb(ancestors: ancestors) }
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(item.title)
-                        .font(.largeTitle.bold())
-                        .foregroundStyle(Palette.onBg)
-                        .fixedSize(horizontal: false, vertical: true)
+                    DetailTitle(title: item.title, logo: item.logo, size: TitleLogoSize.compact) {
+                        Text(item.title)
+                            .font(.largeTitle.bold())
+                            .foregroundStyle(Palette.onBg)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     let metadata = MarqueeQualityPills.metadataLine(from: badges)
                     if !metadata.isEmpty {
                         Text(metadata).font(.subheadline).foregroundStyle(Palette.muted)
