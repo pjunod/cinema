@@ -12,6 +12,34 @@ repeating because every fork below inherits it: **the server's best move is to
 send the file untouched.** Transcoding is the last resort, not the default —
 and the player says so out loud in `/decision`.
 
+## What Cinema does today, in short
+
+- **Copy first.** Direct play, then a remux that copies the video, then a
+  transcode. A numbered quality rung, a subtitle burn, or a failed capability
+  is what forces new video bytes.
+- **Split HLS by default.** Compatible browser, Apple, Android and Linux
+  clients ask for HLS with video and audio as separate renditions and keep a
+  muxed fallback. Each source soundtrack becomes a named rendition (for example
+  "English · E-AC-3 5.1"), so a language or track switch reuses the video. See
+  the [rendition contract](streaming/SPLIT-HLS-RENDITION-CONTRACT.md).
+- **Audio is sent untouched when the device plays it.** Passthrough is decided
+  per track from the client's reported decoders and audio sink; when a title
+  carries the same soundtrack in two formats, the server sends the one the
+  device plays and does not re-encode the other. Browsers cannot decode
+  DTS/TrueHD, so those become AAC for them; qualified native clients can get
+  the original TrueHD or DTS-family track.
+- **Dolby Vision is preserved, converted or stripped by profile.** Profile 8
+  and compatible profiles pass through; Profile 7 converts to 8.1 in the HLS
+  copy path when the client needs it, and an enhancement layer is applied only
+  where a client proves support. Profile 5 has no HDR base and is tone-mapped
+  on its own graph. Newer RPU metadata (CM4+ extension levels) is kept.
+- **HDR10 and HDR10+.** HDR10+ titles keep their per-scene metadata through
+  copy and re-encode, and Dolby Vision titles delivered as HDR10 can carry
+  generated HDR10+ metadata.
+- **Tone mapping is the last step.** HDR is tone-mapped to SDR only when the
+  display or the chosen route cannot show it, and the delivered grade is
+  reported in `delivered_dynamic_range` and the Playback info panel.
+
 ## HEVC header correctness
 
 Copied HEVC normally requires a complete original-header proof showing one
@@ -131,7 +159,7 @@ one.
 | `server.apple-high-tier-master` | High-tier Apple HLS playlist envelope | HDR HEVC High-tier sessions without native text renditions serve their media playlist directly, avoiding AVPlayer's multivariant eligibility rejection without changing video samples. | High/Main-tier, HDR/SDR, and subtitle-gate Rust matrix |
 | `server.apple-high-tier-init` | High-tier Apple HLS initialization record | The generated initialization segment clears only its HEVC High-tier declaration for the same narrowly gated HDR sessions, allowing VideoToolbox to inspect otherwise decodable picture data. | Synthetic High-tier `hvcC` Rust regression |
 | `server.segmented-remux` | Progressive vs segmented remux hint | Every probed remux prefers segments. Average bitrate and storage speed cannot predict a transient path gap, while progressive fMP4 has only about 2.2 s of browser runway. The browser must still prove MSE accepts the exact codec pair; **Original · one stream** remains an explicit veto. | Eligibility units in `playback/mod.rs`; browser policy matrix |
-| `server.track-selection` | Initial audio/subtitle | Item detail exposes the cold-start result from one shared language policy: original-language anime, configured languages, subtitle Auto/Always/Off, then container defaults. Every subtitle candidate in every one of those rules must also be **deliverable as a default** before the policy proposes it: native text always, PGS while the overlay is enabled, a *forced* bitmap track only when the base delivery is already SDR. A candidate that fails is skipped and the rule keeps looking; it is not a veto that collapses the whole selection to nothing. ASS/SSA and `mov_text` are never a default, though they stay selectable by hand. Selection was codec-blind before, and the web client applies the server's default about 400 ms after open, so a `default`-flagged PGS track on an HDR remux became the pick and the viewer was told a subtitle nobody chose required an SDR burn — native clients vetoed the same pick silently and showed nothing. The transcode manager's implicit pick runs the same predicate, which is what stopped a dual-audio anime HDR file with a default English PGS track from being tone-mapped and burned with no client choice at all. A request-local `/decision` choice overrides all of it without changing settings. | Track-policy Rust matrix plus selection-aware HTTP regressions |
+| `server.track-selection` | Initial audio/subtitle | Item detail exposes the cold-start result from one shared language policy: the configured audio language or the container default, followed by subtitle Auto/Always/Off. Every subtitle candidate in every one of those rules must also be **deliverable as a default** before the policy proposes it: native text always, PGS while the overlay is enabled, a *forced* bitmap track only when the base delivery is already SDR. A candidate that fails is skipped and the rule keeps looking; it is not a veto that collapses the whole selection to nothing. ASS/SSA and `mov_text` are never a default, though they stay selectable by hand. Selection was codec-blind before, and the web client applies the server's default about 400 ms after open, so a `default`-flagged PGS track on an HDR remux became the pick and the viewer was told a subtitle nobody chose required an SDR burn — native clients vetoed the same pick silently and showed nothing. The transcode manager uses the same audio policy for live and prepared playback. On SDR, the transcode manager can render a styled subtitle in the preferred language when the configured audio preference selects Japanese and there is no eligible text rendition in the preferred subtitle language. Subtitle Off and request-local track choices still apply. A request-local `/decision` choice overrides all of it without changing settings. | Track-policy Rust matrix plus selection-aware HTTP regressions |
 | `server.subtitle-classification` | Which codec can take which route | Bitmap has no text route. SRT/SubRip/WebVTT may become native HLS renditions. Other text, including ASS and `mov_text`, can be extracted as a sidecar but never advertised as a native rendition, so session selection burns it. The routes themselves — and the order they are decided in — are defined once, under [Subtitles](#subtitles--three-independent-delivery-questions), and answered on the wire as `selection.subtitle_route` so no client rebuilds them out of `text`/`native`/`overlay`. | Classifier Rust unit plus the four-route `/decision` unit |
 | `server.hdr-subtitle-burn-guard` | Burn that would spend the delivered grade | One predicate answers it everywhere: does the burn discard the dynamic range the plan would deliver *without* it? It is asked against that no-burn grade rather than the source `hdr` column, so an HDR title transcoding only for a height cap — which really does deliver HDR10 — is refused too; the old "only a transcode is exempt" carve-out has been wrong since the M4 HDR10 rung existed. `/decision`, session creation, and the M6 preparation candidate all ask it after the plan is resolved, which is the first guard the preparation path has ever had. A refusal is the same machine-readable 422 `hdr_subtitle_burn_refused`, raised before playback accounting or encoder creation. HDR delivered by copy, remux, or direct refuses; an HDR source transcoding at HDR10 refuses; an HDR source the base plan has already tone-mapped allows, because the grade is spent before the burn arrives; SDR allows by any method. `subtitle_burn_sdr` stays on the wire for old clients and is logged, but nothing consults it — the server computes the delivered grade itself rather than trusting a client's claim about it. | Rust HTTP refusal contract plus the four-row guard matrix |
 | `server.pgs-overlay` | PGS capability and artifact delivery | Only a PGS track receives additive `overlay: "pgs-v1"`, and only while the default-off gate is enabled. Authenticated cold manifests return preparation without blocking playback; warm manifests and content-addressed PNGs are published atomically. This does not choose or change video transport. | Auth/type/cache HTTP contract plus parser/cache Rust units |
@@ -387,6 +415,16 @@ overrides (`compatible_hdr_base`, `force`) leave their own note instead of a
 mismatch. `plan_notes` is omitted entirely when the client and the server
 agreed, which is what it should be on every create once the fleet has moved.
 
+`POST /decision` accepts the same `overrides.compatible_hdr_base` as a viewer's
+per-title choice: the HDR10 base instead of Dolby Vision, for example to see a
+hybrid's own HDR10+. The decision then answers `delivered_dynamic_range: hdr10`
+for the copy or direct play it would otherwise have kept as Dolby Vision. A
+direct-play client reads the file without its Dolby Vision metadata. A remux
+client creates the session with the decision's `preserve_dolby_vision: false`,
+so create needs no override of its own. A title without an HDR10-compatible
+base, or a remux on a node that cannot strip Dolby Vision, keeps the plan and
+says why in `reasons` ([API.md](API.md) §7).
+
 `GET /api/v1/system` (admin) carries the fleet view under `plan_derivation`:
 
 | Counter | Reads as |
@@ -412,16 +450,9 @@ Every file in `GET /api/v1/items/{id}` carries `playback_defaults.audio` and
 | `preferred_language` | The configured language code, included so a client can say "no English subtitles" without reading admin settings. |
 | `preferred_language_status` | `selected` · `available` (present, but policy chose something else or Off) · `missing` (all tracks are tagged, none match) · `unknown` (an untagged track prevents an absence claim) · `no_tracks`. |
 
-The original-language anime rule runs inside that same `select_tracks` call. An
-English dub can therefore be `available` while Japanese audio is the selected
-index; the status does not collapse "present" into "selected". Language tags are
-compared case-insensitively: item detail, `/decision`, offline options, and the
-live HLS session all route through the one `prefers_original_audio` predicate, so
-a file tagged `JPN` is not advertised one way, quoted another, and played a
-third. Scanning stores `tags.language` exactly as the container wrote it, so that
-folding is what makes an upper-case tag behave like a lower-case one; a caller
-that adds a fifth delivery path uses the shared predicate rather than its own
-match. The calculation
+Audio selection compares language tags case-insensitively, so a track tagged
+`ENG` matches an English preference. Item detail, `/decision`, offline options,
+and the live HLS session use the same selector. The calculation
 uses stored stream rows and one settings snapshot. It does not probe or open the
 media, create a playback session, or emit the `playback capability decision`
 event. The detail endpoint's separate `available` field retains its existing
@@ -519,7 +550,7 @@ The three outcomes and what they cost:
   burn-in). The expensive path, taken only when the *video itself* won't decode
   (codec / resolution / bitrate / HDR mismatch). Delivered as HLS.
 
-`reasons[]` names every dimension that failed, so the stats overlay can explain
+`reasons[]` names every dimension that failed, so the Playback info panel can explain
 itself. An empty `reasons[]` means direct play.
 
 ## Dynamic range — source, delivered, rendered
@@ -848,7 +879,7 @@ make.
 | Server plan / override | Apple AVPlayer | Android Media3 |
 |---|---|---|
 | Direct, no override | Raw `/direct`; supported DV is normalized through copy HLS | Raw `/direct` |
-| Remux, no override | Copy-video HLS; AVPlayer does not take plurx's progressive fMP4 reliably | Progressive `/stream.mp4`, unless `delivery.requires_hls` selects copy-video HLS |
+| Remux, no override | Copy-video HLS; AVPlayer does not take Cinema's progressive fMP4 reliably | Progressive `/stream.mp4`, unless `delivery.requires_hls` selects copy-video HLS |
 | Transcode | HLS session | HLS session |
 | Native text subtitle needs a session | Copy HLS for a direct/remux plan; existing rendition switches stay in AVPlayer | Direct keeps an embedded text track; remux/transcode opens a native-rendition HLS session |
 | PGS with recognized `pgs-v1` capability | Authenticated application overlay synchronized to the unchanged player item; PiP/external playback unavailable while active | Authenticated PNG composition scheduled from `realPosition()` and drawn in the video content rectangle; PiP unavailable while active |
@@ -891,9 +922,9 @@ browser can't take the source codec. It is a remux, packaged as HLS.
                                                   # non-HEVC/H.264 sources keep ffmpeg's HLS muxer
 ```
 
-**Who cuts the segments.** On an HEVC or H.264 source plurx does, not ffmpeg:
+**Who cuts the segments.** On an HEVC or H.264 source Cinema does, not ffmpeg:
 ffmpeg writes one continuous fragmented stream down a pipe and
-[`copyseg`](../crates/plurxd/src/copyseg.rs) publishes a boundary only in front
+[`copyseg`](../crates/plurxd-media-core/src/copyseg.rs) publishes a boundary only in front
 of a keyframe a player will not discard a leading picture at, because on an
 open-GOP remux every ordinary boundary costs exactly one frame
 ([STUTTER-4K.md](streaming/STUTTER-4K.md) §5.6). Everything downstream is unchanged —
@@ -958,7 +989,7 @@ Three details, each load-bearing:
   15-second reaper is a repair pass for a
   producer nobody is requesting from, not the normal trigger. Session status
   reports the active hold as `time`, per-session `bytes`, or `global`, plus the
-  matching release value; the web and Apple overlays show both beside a held
+  matching release value; Playback info on web and Apple shows both beside a held
   session. This is the bound `-re` used to provide, minus the part where `-re`
   also capped the buffer. A stopped process costs nothing, resumes instantly,
   and — unlike a rate limit — adapts to a viewer who pauses. SIGKILL works on a
@@ -1247,7 +1278,7 @@ repair a disconnected link.
 This is a good safety net and a bad first choice. The trap it created, worth
 documenting because the symptom is confusing: the fallback flips
 `PLAYER.method` to `'transcode'` but **does not rewrite `PLAYER.reasons`.** So
-the stats overlay would read `Method: Transcode` next to the *remux* reasons
+the Playback info panel would read `Method: Transcode` next to the *remux* reasons
 ("container mkv…; audio codec dts…") and a 720p picture — which looks like a
 decision-engine bug but is actually "the remux failed and we re-encoded." On
 Safari that fired every time, on every HEVC remux.
@@ -1529,19 +1560,18 @@ what the rescue always cost — roughly twenty seconds of hitches before it
 switches back, once a week — against the alternative of never getting the
 source back at all.
 
-And when the player *does* move a session off the original, the overlay carries
+And when the player *does* move a session off the original, Playback info carries
 a **Switched** row saying why, for as long as that session lasts. The toast
-says it once and vanishes; the Reason row above it is the server's verdict on
+says it once and vanishes; the Overview's Reason row is the server's verdict on
 the *file* and does not change when the client switches, so neither of them
 could answer "why am I watching 1080p?" ten minutes later.
 
-**How to read it:** the **Hitches** row is the one that means something —
-`drop` and `skip` are frames the viewer lost, and their rate is what the rescue
-judges. The Decoder row states the pipeline figure flat and grey
-(`83ms/frame in the pipeline against a 42ms budget — latency, not load`),
-deliberately without a warning colour: it is `processingDuration`, it grows as
-the pipeline gets healthier, and dressing it in amber is how it came to be
-believed. A `Reason` beginning "this device measured …" is the remembered limit
+**How to read it:** the **Frames** row (Playback health, dropped / total) is
+the one that means something — dropped frames are what the viewer lost, and
+their rate is what the rescue judges. The Decoder row (Diagnostics) reports browser MediaCapabilities predictions on
+the web and decoder identity on Android; neither is a load warning. It once
+showed `processingDuration` in amber, which grows as the pipeline gets
+healthier, and that is how a latency figure came to be believed as load. A `Reason` beginning "this device measured …" is the remembered limit
 steering an Auto session, a **Switched** row is this session having been moved
 off the original, and `decode_rescue` / `decode_limit_cleared` lines in the
 perf report are the same events server-side.
@@ -1556,8 +1586,10 @@ perf report are the same events server-side.
   and copy), the response reports `media_origin_ms`; clients that understand
   it calculate `media origin + player-local time` as the true position. That
   distinction is load-bearing for copied video: a request between keyframes
-  begins at the preceding keyframe after FFmpeg normalizes its timestamp to
-  zero. Apple seeks a newly attached growing item forward by that origin delta,
+  begins at a keyframe after FFmpeg normalizes its timestamp to zero, the
+  preceding one on most containers and the next one where an MPEG-TS seek lands
+  mid-GOP. The origin is on the source timeline (the container clock less its
+  format start), measured by running the copy's own input seek. Apple seeks a newly attached growing item forward by that origin delta,
   so a stall recovery resumes at the requested film position instead of
   replaying the preceding GOP. The progressive remux exposes the same value in
   `X-Plurx-Media-Origin-Ms`; direct play needs no offset because `currentTime`
@@ -1567,16 +1599,21 @@ perf report are the same events server-side.
   which drives the resume bar, "Continue watching", and the server-side Trakt
   scrobble. Best-effort: a dropped beat is not surfaced.
 
-## Reading the stats overlay
+## Reading Playback info
 
 Player navigation follows the shared
 [player input contract](clients/PLAYER-INPUT-CONTRACT.md): hidden chrome reveals before
 it can seek, the timeline previews Left/Right and commits only on Select, and
 Back resolves by the same state precedence on web, Android, and Apple.
 
-Press `i` in the player. The fields, and what each is telling you:
+Press `i` (or **ⓘ Playback info** in the player bar) to open **Playback info**, a paged panel: Overview
+(the playback method and what changed), Picture, Audio and subtitles, Playback
+health, Live TV (live sessions only) and Diagnostics. It docks beside a wide
+player and can be pinned as a one-line strip. Readings a session cannot supply
+are listed once under Data availability rather than shown as blanks. The
+readings below are the ones to start with:
 
-| Field | Meaning |
+| Reading | Meaning |
 |---|---|
 | **Method** | The delivery verdict *as currently running* — `Direct play`, `Remux`, `Transcode`, or `Transcode · cached`. Encoder and rung follow as clauses when applicable, for example `Transcode · nvenc · 1080p`. If it disagrees with the reasons, see [the fallback](#the-error-fallback--and-the-stale-reason-trap). |
 | **Reason** | Why it isn't direct play, one clause per failed dimension. Empty ⇒ direct. |
@@ -1588,7 +1625,7 @@ resolution.** Equal ⇒ you're getting the original video (direct or remux/copy)
 Lower ⇒ the video is being re-encoded down — expected for a true transcode
 verdict, a red flag if the reason is only container/audio.
 
-The overlay closes when *you* close it — the `i` key or its own ✕ — and stays
+The panel closes when *you* close it — the `i` key or its own ✕ — and stays
 open while you use the Quality, Audio, Subtitles and Sync menus, which is the
 point: the reason to have it open during a quality change is to watch what the
 change does to it. The menu slides clear of the panel rather than sitting on
@@ -1607,7 +1644,7 @@ enter the routing inventory at all — it is its own path, with its own
 refusals — and the parts of it that belong here are what a *client* has to do
 differently.
 
-**One shape, three players.** The owner node publishes a rolling six-segment
+**One shape, three players.** The worker node serving the tuner publishes a rolling six-segment
 HLS window (see [ARCHITECTURE.md §3a](ARCHITECTURE.md)) and every first-party
 client consumes exactly that: the web app through a live-only controller of its
 own, Apple through AVPlayer, Android through a dedicated Media3 player. Live TV never invokes the finite-media controller on any client — no
@@ -1804,9 +1841,11 @@ encoder, timer or background task.
   lives there). Whether a given box holds realtime on a 2160p burn remains a
   measurement, not a promise. Direct/remux/copy carry text subs as selectable
   `<track>`s, which toggle for free.
-- **DTS/TrueHD never passthrough to a browser.** No browser decodes them, so a
-  remux/copy always transcodes that audio to AAC. Passthrough is a
-  native-client concern (see [CLIENTS.md](CLIENTS.md)).
+- **DTS/TrueHD are never passed through to a browser.** No browser decodes
+  them, so a remux/copy always transcodes that audio to AAC for the web.
+  Native clients can receive qualified original TrueHD and DTS-family audio in
+  split or muxed HLS where their reported decoders and sink allow it (see
+  [CLIENTS.md](CLIENTS.md)); where they cannot, it falls back as above.
 
 Run the fast playback policy checks without FFmpeg or a browser.
 

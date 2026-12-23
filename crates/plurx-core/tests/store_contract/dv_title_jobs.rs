@@ -1244,7 +1244,7 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_goes_stale_with_its_identi
         // it is what a renderer change re-qualifies.
         assert!(
             store
-                .dv_fel_stale_titles(&identity, &scanner, 16)
+                .dv_fel_stale_titles(&identity, &scanner, "title-node", 2_000, 16)
                 .await
                 .expect("current")
                 .is_empty(),
@@ -1252,21 +1252,21 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_goes_stale_with_its_identi
         );
         assert_eq!(
             store
-                .dv_fel_stale_titles(&"b".repeat(64), &scanner, 16)
+                .dv_fel_stale_titles(&"b".repeat(64), &scanner, "title-node", 2_000, 16)
                 .await
                 .expect("stale"),
             vec![file.id],
             "{backend}"
         );
         assert!(store
-            .dv_fel_stale_titles(&identity, &scanner, 0)
+            .dv_fel_stale_titles(&identity, &scanner, "title-node", 2_000, 0)
             .await
             .is_err());
         // Another scanner's settled title is not one a head measurement here
         // can reopen.
         assert!(
             store
-                .dv_fel_stale_titles(&"b".repeat(64), &"c".repeat(64), 16)
+                .dv_fel_stale_titles(&"b".repeat(64), &"c".repeat(64), "title-node", 2_000, 16)
                 .await
                 .expect("other scanner")
                 .is_empty(),
@@ -2575,6 +2575,204 @@ async fn stale_sweep_reopen_waits_for_its_node_without_lapsing() {
     .await;
 }
 
+/// The stale listing remembers a sweep reopen from its durable waiter, not
+/// the node's memory: a claim the reader cap refused, or a restart, must not
+/// leave the title to a days-behind maintenance walk (file 6781 waited 4.5
+/// days from 2026-12-13). Listed for its own node only, while that node may
+/// claim it.
+#[tokio::test]
+async fn a_queued_sweep_reopen_stays_listed_for_its_node_while_it_may_claim_it() {
+    use plurx_core::transcode::dv_fel_qualification::{self as q, FelVerdict};
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let (_, id) = seed_file(&store, "title-fel-own-reopen").await;
+        let file = store.get_file(id).await.expect("file").expect("file");
+        let mut fel = probe();
+        fel.dolby_vision.el_present = Some(true);
+        store
+            .upsert_file(
+                file.item_id,
+                file.path.to_str().expect("path"),
+                file.size,
+                file.mtime,
+                &fel,
+            )
+            .await
+            .expect("FEL probe");
+        let file = store.get_file(id).await.expect("file").expect("file");
+        let (scanned, job) = active(&store, file.id, &scanner, 1_000).await;
+        assert!(matches!(
+            store
+                .publish_dv_title_job(publication(&scanned, &job, &scanner, 1_001))
+                .await
+                .expect("publish"),
+            JobPublishOutcome::Published { .. }
+        ));
+        let measured = q::identity(
+            &scanner,
+            plurx_core::transcode::RECONSTRUCTED_P81_RECIPE,
+            &encoder_class(),
+        );
+        let verdict = FelVerdict {
+            schema: q::SCHEMA,
+            identity: measured,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            admitted: false,
+            served_mean: 2.9,
+            dropped_mean: 1.79,
+            served_p99: 7.78,
+            dropped_p99: 9.6,
+            p99_tolerance: 0.0,
+            measured_at_ms: 1_001,
+            windows: Vec::new(),
+            derived_from: None,
+            refused: None,
+        };
+        assert!(store
+            .put_dv_fel_verdict(
+                file.id,
+                file.size,
+                file.mtime,
+                &serde_json::to_value(&verdict).expect("verdict"),
+            )
+            .await
+            .expect("store the verdict"));
+        // This node's identity differs from the one measured: stale.
+        let current = "b".repeat(64);
+        let listed = |node: &'static str, now_ms: i64| {
+            let store = store.clone();
+            let current = current.clone();
+            let scanner = scanner.clone();
+            async move {
+                store
+                    .dv_fel_stale_titles(&current, &scanner, node, now_ms, 16)
+                    .await
+                    .expect("stale listing")
+            }
+        };
+        assert_eq!(
+            listed("title-node", 1_002).await,
+            vec![file.id],
+            "{backend}"
+        );
+        assert!(store
+            .dv_fel_stale_titles(&current, &scanner, "", 1_002, 16)
+            .await
+            .is_err());
+
+        let recipe = playback_recipe(&scanned);
+        let request = |node: &str, now_ms: i64, purpose: FelHeadPurpose| FelHeadRequest {
+            file_id: file.id,
+            node: node.into(),
+            scanner_digest: scanner.clone(),
+            request: recipe.clone(),
+            measure_if_missing: true,
+            now_ms,
+            purpose,
+        };
+        assert!(
+            store
+                .request_dv_fel_head(request(
+                    "title-node",
+                    1_003,
+                    FelHeadPurpose::Requalification
+                ))
+                .await
+                .expect("sweep reopen"),
+            "{backend}"
+        );
+        // Its job is queued (the reader cap refused the turn's claim): still
+        // listed for its own node, hours later too, and for no other.
+        assert_eq!(
+            listed("title-node", 1_004).await,
+            vec![file.id],
+            "{backend}"
+        );
+        let hours = 1_004 + 5 * 60 * 60 * 1000;
+        store.maintain_jobs(hours).await.expect("queue upkeep");
+        assert_eq!(
+            listed("title-node", hours).await,
+            vec![file.id],
+            "{backend}"
+        );
+        assert!(listed("other-node", hours).await.is_empty(), "{backend}");
+        // The claim's own job gates apply: a paused reopen is not offered
+        // (its turn would be refused every backoff), and is again on resume.
+        store
+            .put_setting("jobs.paused.all", "true")
+            .await
+            .expect("pause background work");
+        assert!(listed("title-node", hours).await.is_empty(), "{backend}");
+        store
+            .put_setting("jobs.paused.all", "false")
+            .await
+            .expect("resume background work");
+        assert_eq!(
+            listed("title-node", hours).await,
+            vec![file.id],
+            "{backend}"
+        );
+
+        // A viewer joins and is served first: not this node's to take while
+        // the viewer waits; listed again once it lapses.
+        assert!(
+            store
+                .request_dv_fel_head(request(
+                    "viewer-node",
+                    hours,
+                    FelHeadPurpose::Viewer {
+                        deadline_ms: hours + 60_000
+                    },
+                ))
+                .await
+                .expect("viewer joins"),
+            "{backend}"
+        );
+        assert!(
+            listed("title-node", hours + 1).await.is_empty(),
+            "{backend}"
+        );
+        store
+            .maintain_jobs(hours + 60_001)
+            .await
+            .expect("viewer lapses");
+        assert_eq!(
+            listed("title-node", hours + 60_002).await,
+            vec![file.id],
+            "{backend}"
+        );
+
+        // A node that can no longer measure ends its reopen: no waiter is
+        // left for the listing to offer it.
+        let reopen = store
+            .dv_title_demand_for_file(&scanner, 1, file.id, hours + 60_002)
+            .await
+            .expect("read the title")
+            .and_then(|demand| demand.active_job_id)
+            .expect("queued reopen");
+        assert_eq!(
+            store
+                .retire_dv_fel_requalification("title-node", hours + 60_003, 16)
+                .await
+                .expect("retire"),
+            1,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .background_job(&reopen)
+                .await
+                .expect("job")
+                .expect("job")
+                .state,
+            JobState::Cancelled,
+            "{backend}"
+        );
+    })
+    .await;
+}
+
 /// An older binary's claim gate reads a requalification-only job as
 /// unrestricted and would measure its own recipe in the target's place. The
 /// sweep therefore asks only once every node still in the cluster proves,
@@ -3359,6 +3557,126 @@ async fn title_terminal_episode_new_recipe_bootstraps_a_new_job() {
             "{backend}"
         );
         assert_eq!(next[0].playback_recipes, vec![second.identity]);
+    })
+    .await;
+}
+
+/// A viewer keeps one waiter row for its whole session. The row its recipe
+/// settled earlier must not refuse it once that recipe is unmeasured again
+/// (requested anew, or read again under an advanced scanner): the scan would
+/// run as ordinary maintenance while the viewer waits unrecorded.
+#[tokio::test]
+async fn a_viewer_whose_recipe_is_unmeasured_again_waits_on_the_new_scan() {
+    use plurx_core::transcode::dv_fel_qualification as q;
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let file = seed_playback(&store, "title-viewer-again").await;
+        let demand = demand(&store, file.id, &scanner).await;
+        let recipe = playback_recipe(&demand);
+        let viewer = |scanner: &str, generation, now| TitleViewerRequest {
+            file_id: file.id,
+            viewer: "viewer".into(),
+            request: recipe.clone(),
+            scanner_digest: scanner.to_owned(),
+            scanner_generation: generation,
+            deadline_ms: now + 60_000,
+            now_ms: now,
+        };
+        assert!(store
+            .request_dv_fel_variant(file.id, &recipe)
+            .await
+            .expect("register"));
+        assert!(store
+            .attach_dv_title_viewer(viewer(&scanner, 1, 1_000))
+            .await
+            .expect("first wait"));
+        let receipt = q::FelRecipeVerdict {
+            request: recipe.clone(),
+            verdict: q::FelVerdict::unmeasurable(
+                recipe.identity.clone(),
+                file.size,
+                file.mtime,
+                1_001,
+            ),
+            encoder: Some(encoder_class()),
+        };
+        assert!(store
+            .put_dv_fel_verdict(
+                file.id,
+                file.size,
+                file.mtime,
+                &serde_json::to_value(receipt).expect("receipt")
+            )
+            .await
+            .expect("measured"));
+        assert!(store
+            .request_dv_fel_variant(file.id, &recipe)
+            .await
+            .expect("requested anew"));
+        assert!(
+            store
+                .attach_dv_title_viewer(viewer(&scanner, 1, 1_002))
+                .await
+                .expect("wait again"),
+            "{backend}: a succeeded row does not refuse an unmeasured recipe"
+        );
+        let first = store
+            .dv_title_playback_demands(0, 1_003, None)
+            .await
+            .expect("live")[0]
+            .queued_job_id
+            .clone()
+            .expect("queued scan");
+        let job = claim(&store, &first, 1_004).await;
+        assert!(store
+            .settle_job(SettleJob {
+                token: job.token.expect("owner"),
+                now_ms: 1_005,
+                settlement: JobSettlement::Stop {
+                    error_code: "unmeasurable".into()
+                }
+            })
+            .await
+            .expect("scan fails"));
+        assert!(
+            !store
+                .attach_dv_title_viewer(viewer(&scanner, 1, 1_006))
+                .await
+                .expect("same generation"),
+            "{backend}: the generation that failed this viewer stays settled"
+        );
+        assert!(
+            store
+                .dv_title_demands(&scanner, 0, 1_007)
+                .await
+                .expect("settled title")
+                .is_empty(),
+            "{backend}: a refused viewer reopens nothing"
+        );
+        let installed = "c".repeat(64);
+        store
+            .bind_dv_title_demand(demand.probe_revision, &installed, 2, 1_008)
+            .await
+            .expect("advanced scanner")
+            .expect("rebound title");
+        assert!(
+            store
+                .attach_dv_title_viewer(viewer(&installed, 2, 1_009))
+                .await
+                .expect("wait under the new scanner"),
+            "{backend}: a failed row does not refuse the next generation"
+        );
+        let live = store
+            .dv_title_playback_demands(0, 1_010, None)
+            .await
+            .expect("live again");
+        assert_eq!(live.len(), 1, "{backend}");
+        assert_ne!(
+            live[0].queued_job_id.as_deref(),
+            Some(first.as_str()),
+            "{backend}"
+        );
+        assert_eq!(live[0].playback_recipes, vec![recipe.identity.clone()]);
     })
     .await;
 }

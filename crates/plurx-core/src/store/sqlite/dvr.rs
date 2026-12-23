@@ -1752,8 +1752,19 @@ mod recording_page_tests {
         }).await.expect("seed independent ordering and state fixtures");
         store
             .with_conn(|connection| {
+                // Rewind the subtitle binding and core schema (v167), the empty
+                // DV active-area table (v166), and the indexes through v161.
                 connection.execute_batch(
-                    "DROP INDEX dvr_recordings_airing_page; PRAGMA user_version=160;",
+                    "DROP INDEX subtitle_translation_segments_unproved;
+                     ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot;
+                     ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_node;
+                     ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
+                     DROP TRIGGER dv_active_area_file_delete;
+                     DROP TABLE dv_active_area;
+                     DROP INDEX background_job_waiters_consumer;
+                     DROP INDEX background_jobs_subtitle_operation;
+                     DROP INDEX live_subtitle_translation_operations;
+                     DROP INDEX dvr_recordings_airing_page; PRAGMA user_version=160;",
                 )?;
                 SqliteStore::migrate(connection)?;
                 let plan = with_recording_page(

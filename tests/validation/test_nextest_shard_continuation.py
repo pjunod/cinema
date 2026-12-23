@@ -304,9 +304,9 @@ class NextestShardContinuationTests(unittest.TestCase):
                 proof.authenticate(None, record, {'schema': 2, 'pull_request': 42, 'base_sha': 'c' * 40, 'head_ref': 'codex/task'}, 'b' * 40, 9)
 
     def test_complete_census_preserves_failure_and_refuses_missing_duplicate_or_forged_status(self):
-        plan = {'run': 10, 'head': 'a' * 40, 'shards': 2, 'crates': {'plurxd': {
-            'remaining': ['bin green', 'bin red'], 'serial': []}}}
-        shards = [{'schema': 1, 'run': 10, 'head': 'a' * 40, 'index': index, 'shards': 2,
+        plan = {'run': 10, 'head': 'a' * 40, 'shards': 2, 'archive': {'bytes': 1, 'sha256': 'd' * 64},
+                'crates': {'plurxd': {'remaining': ['bin green', 'bin red'], 'serial': []}}}
+        shards = [{'schema': 1, 'run': 10, 'head': 'a' * 40, 'index': index, 'shards': 2, 'archive': 'd' * 64,
                    'results': {'plurxd': {'passed': [name] if index == 1 else [],
                                          'failed': [name] if index == 2 else [], 'skipped': []}}}
                   for index, name in ((1, 'bin green'), (2, 'bin red'))]

@@ -1341,6 +1341,10 @@ struct Shared {
     /// registry. A same-key build must observe this under its build gate.
     #[cfg(target_os = "linux")]
     finite_closing: Mutex<std::collections::BTreeMap<String, shared::FiniteClosingRef>>,
+    /// Sources the indexed AVC producer failed on this boot; routing sends
+    /// them to the legacy copy (see `finite_indexed::IndexedFailures`).
+    #[cfg(target_os = "linux")]
+    indexed_failures: finite_indexed::IndexedFailures,
     /// A collected finite close signals this when it starts waiting for its
     /// application owners and again once it has retired. The transcode
     /// manager then reconciles adaptive attempts at once, so an attempt's
@@ -1651,6 +1655,14 @@ pub struct VodServe {
     ordinary_finalizer: Option<Arc<Mutex<plurx_core::adaptive_resources::runtime::ordinary_finite_collector::OrdinaryFinalizerLifecycle>>>,
 }
 
+/// Private demand for the exact scalar attachment of a reserved successor.
+pub struct PreparedVodRunway<'a> {
+    pub(crate) serve: &'a VodServe,
+    pub(crate) session_id: &'a str,
+    pub(crate) incarnation: &'a str,
+    pub(crate) owner: ResponseOwner,
+}
+
 impl VodServe {
     fn callback_handle(shared: Arc<Shared>) -> Self {
         Self {
@@ -1709,6 +1721,9 @@ mod vod_serve_split;
 #[cfg(target_os = "linux")]
 #[path = "vod/finite_finalizer.rs"]
 mod finite_finalizer;
+#[cfg(target_os = "linux")]
+#[path = "vod/finite_indexed.rs"]
+mod finite_indexed;
 #[cfg(target_os = "linux")]
 #[path = "vod/finite_profile.rs"]
 mod finite_profile;

@@ -359,6 +359,333 @@ impl LuminanceFixture {
     }
 }
 
+impl LuminanceFixture {
+    /// A row catalogued from a record-less stream read, as a pre-v3 scan
+    /// stored it: the stream's own HDR verdict and no packet-sample graft.
+    async fn record_less_row(&self, name: &str, stream: serde_json::Value) -> (i64, PathBuf) {
+        let path = self.root.join(name);
+        std::fs::write(&path, path.to_string_lossy().as_bytes()).expect("media stand-in");
+        let (size, mtime) = scan::file_stat(&path).await.expect("stat");
+        let mut video = serde_json::json!({
+            "index": 0, "codec_type": "video", "codec_name": "hevc",
+            "pix_fmt": "yuv420p10le", "color_range": "tv",
+            "color_transfer": "smpte2084", "color_primaries": "bt2020"
+        });
+        for (key, value) in stream.as_object().expect("stream fields") {
+            video[key] = value.clone();
+        }
+        let document = serde_json::json!({"streams": [video], "path": path.display().to_string()});
+        let mut classified = plurx_core::scan::probe::parse_probe_json(&document);
+        classified.raw_json = Some(document.to_string());
+        let id = self
+            .store
+            .upsert_file(
+                self.item,
+                path.to_str().expect("utf8 path"),
+                size,
+                mtime,
+                &classified,
+            )
+            .await
+            .expect("file");
+        (id, path)
+    }
+
+    async fn run_dv_sample<F, Fut>(&self, digest: &str, read_graft: F)
+    where
+        F: Fn(PathBuf, String) -> Fut,
+        Fut: std::future::Future<
+            Output = Result<
+                Option<plurx_core::scan::probe::PacketSampleRead>,
+                plurx_core::error::ProbeError,
+            >,
+        >,
+    {
+        self.jobs
+            .backfill_dv_packet_sample_with(digest, read_graft, || std::future::ready(true))
+            .await;
+    }
+
+    async fn dv_sample_cursor(&self) -> Option<String> {
+        let key = self
+            .jobs
+            .local_job_key(keys::JOB_DV_PACKET_SAMPLE_BACKFILL_CURSOR);
+        self.store.get_setting(&key).await.expect("cursor")
+    }
+
+    async fn dv_sample_done(&self) -> Option<String> {
+        self.store
+            .get_setting(keys::JOB_DV_PACKET_SAMPLE_BACKFILL_DONE)
+            .await
+            .expect("stamp")
+    }
+
+    fn title_demand(&self, id: i64) -> i64 {
+        rusqlite::Connection::open(&self.database)
+            .expect("connection")
+            .query_row(
+                "SELECT COUNT(*) FROM dv_title_jobs_demand WHERE file_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .expect("title demand")
+    }
+}
+
+/// What the reads saw: a first frame with no HDR10+ and, maybe, a graft.
+fn sample_read(
+    graft: Option<serde_json::Value>,
+) -> Option<plurx_core::scan::probe::PacketSampleRead> {
+    Some(plurx_core::scan::probe::PacketSampleRead {
+        frame: serde_json::json!({"frames": [{"color_transfer": "smpte2084"}]}),
+        graft,
+    })
+}
+
+/// A verified Profile 8 packet sample of stream 0, as `verify` grafts it.
+fn profile8_graft(base_transfer: &str) -> serde_json::Value {
+    serde_json::json!({
+        "origin": "source_packet_sample", "stream_index": 0,
+        "sampled_profile": 8, "packets": 16, "base_transfer": base_transfer
+    })
+}
+
+/// E-5738724726: record-less Dolby Vision titles catalogued before leaf probe
+/// v3 stay plain HDR10, HDR10+ or HLG, so this walk gives each the scanner's
+/// packet sample once per pipeline digest. A promoted row is never read
+/// again, it gets the title demand a rescan would give it, and a graft
+/// another pass writes meanwhile neither fences the promotion nor is lost.
+#[tokio::test]
+async fn dv_packet_sample_backfill_promotes_record_less_rows_once_per_pipeline_digest() {
+    let fixture = LuminanceFixture::new().await;
+    let (dv_id, dv) = fixture
+        .record_less_row("in-band.mkv", serde_json::json!({}))
+        .await;
+    let (plain_id, plain) = fixture
+        .record_less_row("plain.mkv", serde_json::json!({}))
+        .await;
+    let (hlg_id, hlg) = fixture
+        .record_less_row(
+            "hlg.mkv",
+            serde_json::json!({"color_transfer": "arib-std-b67"}),
+        )
+        .await;
+    // Relabelled HDR10+ by the HDR10+ walk; a scan's sample still wins.
+    let (plus_id, plus) = fixture
+        .record_less_row("plus.mkv", serde_json::json!({}))
+        .await;
+    rusqlite::Connection::open(&fixture.database)
+        .expect("connection")
+        .execute(
+            "UPDATE files SET hdr_format = 'HDR10+' WHERE id = ?1",
+            [plus_id],
+        )
+        .expect("HDR10+ label");
+    // Not candidates: a record already decides it, AV1, 8-bit SDR HEVC.
+    let (recorded_id, _) = fixture
+        .record_less_row(
+            "recorded.mkv",
+            serde_json::json!({"side_data_list": [{
+                "side_data_type": "DOVI configuration record",
+                "dv_profile": 8, "dv_level": 6, "rpu_present_flag": 1,
+                "el_present_flag": 0, "dv_bl_signal_compatibility_id": 1
+            }]}),
+        )
+        .await;
+    let (av1_id, _) = fixture
+        .record_less_row("pq.mp4", serde_json::json!({"codec_name": "av1"}))
+        .await;
+    let (sdr_id, _) = fixture
+        .record_less_row(
+            "sdr.mkv",
+            serde_json::json!({"pix_fmt": "yuv420p", "color_transfer": "bt709",
+                               "color_primaries": "bt709"}),
+        )
+        .await;
+    let untouched = [
+        fixture.file(recorded_id).await,
+        fixture.file(av1_id).await,
+        fixture.file(sdr_id).await,
+    ];
+    assert_eq!(fixture.file(dv_id).await.hdr.as_deref(), Some("hdr10"));
+    assert_eq!(fixture.title_demand(dv_id), 0);
+
+    let reads = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+    let read_graft = {
+        let reads = Arc::clone(&reads);
+        let (dv, hlg, plus) = (dv.clone(), hlg.clone(), plus.clone());
+        let database = fixture.database.clone();
+        move |path: PathBuf, _probe_json: String| {
+            reads.lock().expect("reads").push(path.clone());
+            if path == dv {
+                // Another pass grafts the document between the page read and
+                // the write.
+                rusqlite::Connection::open(&database)
+                    .expect("connection")
+                    .execute(
+                        "UPDATE files SET probe_json = json_set(probe_json, \
+                         '$.plurx_content_encoding', json('{\"witness\":1}')) WHERE path = ?1",
+                        [path.to_str().expect("utf8 path")],
+                    )
+                    .expect("concurrent graft");
+            }
+            let answer = if path == dv || path == plus {
+                Ok(sample_read(Some(profile8_graft("smpte2084"))))
+            } else if path == hlg {
+                // Verified, but a base this route cannot carry: no promotion.
+                Ok(sample_read(Some(profile8_graft("bt709"))))
+            } else {
+                Ok(sample_read(None))
+            };
+            async move { answer }
+        }
+    };
+
+    fixture.run_dv_sample("digest-one", &read_graft).await;
+    assert_eq!(
+        *reads.lock().expect("reads"),
+        vec![dv.clone(), plain.clone(), hlg.clone(), plus.clone()],
+        "only record-less HEVC rows a scan would frame-read are read, in id order"
+    );
+    let label = "Dolby Vision · Profile 8 (HDR10-compatible)";
+    let promoted = fixture.file(dv_id).await;
+    assert_eq!(promoted.hdr.as_deref(), Some("dolby_vision"));
+    assert_eq!(promoted.hdr_format.as_deref(), Some(label));
+    assert_eq!(promoted.dolby_vision.profile, Some(8));
+    assert_eq!(promoted.dolby_vision.rpu_present, Some(true));
+    assert_eq!(promoted.dolby_vision.bl_compat_id, None);
+    assert!(promoted.dolby_vision.in_band_only);
+    assert_eq!(fixture.title_demand(dv_id), 1, "a rescan's title demand");
+    let document: serde_json::Value = serde_json::from_str(
+        &fixture
+            .store
+            .get_file_probe_json(dv_id)
+            .await
+            .expect("probe")
+            .expect("probe"),
+    )
+    .expect("document");
+    assert_eq!(
+        document["plurx_content_encoding"]["witness"], 1,
+        "the graft written meanwhile survives the promotion"
+    );
+    assert_eq!(
+        fixture.file(plus_id).await.hdr_format.as_deref(),
+        Some(label),
+        "the sample replaces an HDR10+ label, as in a scan"
+    );
+    for id in [plain_id, hlg_id] {
+        let row = fixture.file(id).await;
+        assert_ne!(row.hdr.as_deref(), Some("dolby_vision"));
+        assert!(!row.dolby_vision.in_band_only);
+        assert_eq!(fixture.title_demand(id), 0);
+    }
+    for row in &untouched {
+        let now = fixture.file(row.id).await;
+        assert_eq!(
+            (now.hdr, now.hdr_format),
+            (row.hdr.clone(), row.hdr_format.clone())
+        );
+    }
+    assert_eq!(
+        fixture.dv_sample_cursor().await,
+        Some(format!("digest-one:{plus_id}"))
+    );
+    assert_eq!(fixture.dv_sample_done().await, None);
+
+    // The next tick finds an empty page and stamps the digest complete.
+    fixture.run_dv_sample("digest-one", &read_graft).await;
+    assert_eq!(
+        fixture.dv_sample_done().await.as_deref(),
+        Some("digest-one")
+    );
+    fixture.run_dv_sample("digest-one", &read_graft).await;
+    assert_eq!(
+        reads.lock().expect("reads").len(),
+        4,
+        "a completed digest never reads again"
+    );
+
+    // Another digest walks again, but never the promoted rows.
+    let promoted = serde_json::to_value(fixture.file(dv_id).await).expect("row");
+    reads.lock().expect("reads").clear();
+    fixture.run_dv_sample("digest-two", &read_graft).await;
+    assert_eq!(*reads.lock().expect("reads"), vec![plain, hlg]);
+    assert_eq!(
+        serde_json::to_value(fixture.file(dv_id).await).expect("row"),
+        promoted,
+        "the promoted row is never written again"
+    );
+}
+
+/// A tick reads at most `DV_PACKET_SAMPLE_READS_PER_TICK` rows, and a read
+/// this node could not finish holds the cursor so the next tick resumes there.
+#[tokio::test]
+async fn dv_packet_sample_backfill_is_bounded_per_tick_and_resumes() {
+    let fixture = LuminanceFixture::new().await;
+    let mut rows = Vec::new();
+    for index in 0..(DV_PACKET_SAMPLE_READS_PER_TICK + 4) {
+        rows.push(
+            fixture
+                .record_less_row(&format!("title-{index:02}.mkv"), serde_json::json!({}))
+                .await,
+        );
+    }
+    let reads = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+    let interrupted = rows[DV_PACKET_SAMPLE_READS_PER_TICK + 1].1.clone();
+    let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let read_graft = {
+        let (reads, interrupt) = (Arc::clone(&reads), Arc::clone(&interrupt));
+        move |path: PathBuf, _probe_json: String| {
+            reads.lock().expect("reads").push(path.clone());
+            let answer = if path == interrupted && interrupt.swap(false, Ordering::Relaxed) {
+                Err(plurx_core::error::ProbeError::Transient {
+                    path: path.display().to_string(),
+                    reason: "timed out".to_owned(),
+                })
+            } else {
+                Ok(sample_read(None))
+            };
+            async move { answer }
+        }
+    };
+    let paths = |range: std::ops::Range<usize>| {
+        rows[range]
+            .iter()
+            .map(|(_, path)| path.clone())
+            .collect::<Vec<_>>()
+    };
+
+    fixture.run_dv_sample("digest", &read_graft).await;
+    assert_eq!(
+        *reads.lock().expect("reads"),
+        paths(0..DV_PACKET_SAMPLE_READS_PER_TICK)
+    );
+    let bound = rows[DV_PACKET_SAMPLE_READS_PER_TICK - 1].0;
+    assert_eq!(
+        fixture.dv_sample_cursor().await,
+        Some(format!("digest:{bound}"))
+    );
+
+    // The second tick reads one row, then a transient failure stops it with
+    // the cursor before the unfinished row.
+    reads.lock().expect("reads").clear();
+    fixture.run_dv_sample("digest", &read_graft).await;
+    let start = DV_PACKET_SAMPLE_READS_PER_TICK;
+    assert_eq!(*reads.lock().expect("reads"), paths(start..start + 2));
+    assert_eq!(
+        fixture.dv_sample_cursor().await,
+        Some(format!("digest:{}", rows[start].0))
+    );
+
+    // The third resumes at the unfinished row and finishes the page.
+    reads.lock().expect("reads").clear();
+    fixture.run_dv_sample("digest", &read_graft).await;
+    assert_eq!(*reads.lock().expect("reads"), paths(start + 1..rows.len()));
+    fixture.run_dv_sample("digest", &read_graft).await;
+    assert_eq!(fixture.dv_sample_done().await.as_deref(), Some("digest"));
+}
+
 fn hdr10plus_frame() -> serde_json::Value {
     serde_json::json!({"frames": [{
         "color_transfer": "smpte2084", "color_primaries": "bt2020",
@@ -450,6 +777,173 @@ async fn hdr10plus_backfill_relabels_plain_hdr10_rows_once_per_pipeline_digest()
     reads.lock().expect("reads").clear();
     fixture.run_hdr10plus("digest-two", &read_frame).await;
     assert_eq!(*reads.lock().expect("reads"), vec![plain.clone()]);
+}
+
+impl LuminanceFixture {
+    /// A Dolby Vision row as the stream read catalogues it: the Dolby Vision
+    /// label, with the configuration record's profile and compatibility.
+    async fn dolby_vision_row(&self, name: &str, profile: i64, compat: i64) -> (i64, PathBuf) {
+        let path = self.root.join(name);
+        std::fs::write(&path, path.to_string_lossy().as_bytes()).expect("media stand-in");
+        let (size, mtime) = scan::file_stat(&path).await.expect("stat");
+        let id = self
+            .store
+            .upsert_file(
+                self.item,
+                path.to_str().expect("utf8 path"),
+                size,
+                mtime,
+                &ProbeResult {
+                    video_codec: Some("hevc".to_owned()),
+                    bit_depth: Some(10),
+                    hdr: Some("dolby_vision".to_owned()),
+                    hdr_format: Some(format!("Dolby Vision · Profile {profile}")),
+                    dolby_vision: plurx_core::domain::DolbyVisionFacts {
+                        profile: Some(profile),
+                        bl_compat_id: Some(compat),
+                        rpu_present: Some(true),
+                        ..Default::default()
+                    },
+                    raw_json: Some("{}".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("file");
+        (id, path)
+    }
+}
+
+/// A Dolby Vision hybrid's own HDR10+ is invisible to the scan's label, so
+/// this walk records it per file identity: once per file, positive and
+/// negative, and again after the file is replaced. Generation waits for it.
+#[tokio::test]
+async fn authored_hdr10plus_walk_records_each_dolby_vision_title_once() {
+    use plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION as VERSION;
+    let fixture = LuminanceFixture::new().await;
+    let (hybrid_id, hybrid) = fixture.dolby_vision_row("hybrid.mkv", 8, 1).await;
+    let (plain_id, plain) = fixture.dolby_vision_row("p7.mkv", 7, 6).await;
+    let (unreadable_id, unreadable) = fixture.dolby_vision_row("broken.mkv", 8, 1).await;
+    // ffprobe exits cleanly without a frame: no answer, never "no HDR10+".
+    let (empty_id, empty) = fixture.dolby_vision_row("empty.mkv", 7, 6).await;
+    // Profile 5 has no HDR10 base: never read.
+    let (p5_id, _) = fixture.dolby_vision_row("p5.mkv", 5, 0).await;
+    let generation_ids = || async {
+        fixture
+            .store
+            .hdr10plus_generation_candidates(0, VERSION, 16)
+            .await
+            .expect("generation candidates")
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        generation_ids().await.is_empty(),
+        "no title is scanned for generation before it is checked"
+    );
+
+    let reads = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+    let read_frame = {
+        let reads = Arc::clone(&reads);
+        let (hybrid, unreadable, empty) = (hybrid.clone(), unreadable.clone(), empty.clone());
+        move |path: PathBuf| {
+            reads.lock().expect("reads").push(path.clone());
+            let answer = if path == hybrid {
+                Ok(hdr10plus_frame())
+            } else if path == empty {
+                Ok(serde_json::json!({"frames": []}))
+            } else if path == unreadable {
+                Err(plurx_core::error::ProbeError::Parse("no frame".to_owned()))
+            } else {
+                Ok(frame_with_transfer("smpte2084"))
+            };
+            async move { answer }
+        }
+    };
+    // The walk's node-local cursor is process-wide: start this test at the top.
+    crate::job_manager::hdr10plus_authored_cursor().store(0, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .jobs
+        .observe_hdr10plus_authored_with(&read_frame)
+        .await;
+    assert_eq!(
+        *reads.lock().expect("reads"),
+        vec![
+            hybrid.clone(),
+            plain.clone(),
+            unreadable.clone(),
+            empty.clone()
+        ],
+        "Dolby Vision titles with an HDR10 base, in id order"
+    );
+    let hybrid_row = fixture.file(hybrid_id).await;
+    assert_eq!(hybrid_row.hdr10plus_authored, Some(true));
+    assert!(plurx_core::playback::is_hdr10plus(&hybrid_row));
+    assert_eq!(
+        hybrid_row.hdr_format.as_deref(),
+        Some("Dolby Vision · Profile 8"),
+        "the label stays the Dolby Vision one"
+    );
+    let plain_row = fixture.file(plain_id).await;
+    assert_eq!(plain_row.hdr10plus_authored, Some(false));
+    assert!(!plurx_core::playback::is_hdr10plus(&plain_row));
+    assert_eq!(fixture.file(unreadable_id).await.hdr10plus_authored, None);
+    assert_eq!(fixture.file(empty_id).await.hdr10plus_authored, None);
+    assert_eq!(fixture.file(p5_id).await.hdr10plus_authored, None);
+    assert_eq!(
+        generation_ids().await,
+        vec![plain_id],
+        "only a title checked and found without HDR10+ of its own is generated for"
+    );
+
+    // Observed titles are not read again; the unanswered ones are held back.
+    reads.lock().expect("reads").clear();
+    fixture
+        .jobs
+        .observe_hdr10plus_authored_with(&read_frame)
+        .await;
+    assert!(reads.lock().expect("reads").is_empty());
+
+    // A replaced file is checked again.
+    std::fs::write(
+        &plain,
+        b"a different, longer stand-in for the replaced file",
+    )
+    .expect("replace");
+    let (size, mtime) = scan::file_stat(&plain).await.expect("stat");
+    let mut probe = ProbeResult {
+        video_codec: Some("hevc".to_owned()),
+        hdr: Some("dolby_vision".to_owned()),
+        hdr_format: Some("Dolby Vision · Profile 7".to_owned()),
+        raw_json: Some("{}".to_owned()),
+        ..Default::default()
+    };
+    probe.dolby_vision.profile = Some(7);
+    probe.dolby_vision.bl_compat_id = Some(6);
+    fixture
+        .store
+        .upsert_file(
+            fixture.item,
+            plain.to_str().expect("utf8"),
+            size,
+            mtime,
+            &probe,
+        )
+        .await
+        .expect("rescan");
+    assert_eq!(
+        fixture.file(plain_id).await.hdr10plus_authored,
+        None,
+        "stale"
+    );
+    assert!(generation_ids().await.is_empty());
+    fixture
+        .jobs
+        .observe_hdr10plus_authored_with(&read_frame)
+        .await;
+    assert_eq!(*reads.lock().expect("reads"), vec![plain.clone()]);
+    assert_eq!(fixture.file(plain_id).await.hdr10plus_authored, Some(false));
 }
 
 fn frame_with_transfer(transfer: &str) -> serde_json::Value {
@@ -2097,6 +2591,120 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
     );
 }
 
+/// Fresh-file priority lives in the replicated store, not in the scanning
+/// node's memory: a discovery pass on a manager that never saw the scan
+/// still queues a re-published file ahead of a backlog the cursor would walk
+/// first, and settles it once queued.
+#[tokio::test]
+async fn cluster_discovery_puts_a_published_file_ahead_of_its_backlog() {
+    let dir = crate::test_tempdir().expect("work directory");
+    let store = Arc::new(SqliteStore::open(&dir.path().join("catalogue.sqlite")).expect("store"));
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Movies".to_owned(),
+            kind: LibraryKind::Movies,
+            paths: vec![dir.path().to_path_buf()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Backlog".to_owned(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let publish = |name: &'static str, size: i64| {
+        let store = Arc::clone(&store);
+        let path = dir.path().join(name);
+        async move {
+            store
+                .upsert_file(
+                    item,
+                    path.to_str().expect("path"),
+                    size,
+                    1,
+                    &ProbeResult {
+                        video_codec: Some("h264".to_owned()),
+                        raw_json: Some(
+                            r#"{"streams":[{"codec_type":"video","codec_name":"h264"}]}"#
+                                .to_owned(),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("file")
+        }
+    };
+    let mut files = Vec::new();
+    for name in ["a.mkv", "b.mkv", "c.mkv", "d.mkv", "e.mkv", "f.mkv"] {
+        files.push(publish(name, 100).await);
+    }
+    // Examined long ago: nothing is fresh, and the cursor sits on the last
+    // file, so the backlog walks a, b, c, d, e and reaches f last.
+    for row in store.fragment_index_fresh(64).await.expect("fresh") {
+        assert!(store
+            .settle_fragment_index_fresh(row)
+            .await
+            .expect("settle"));
+    }
+    let last = *files.last().expect("files");
+    // The scan republishes f. Nothing tells any JobManager.
+    assert_eq!(publish("f.mkv", 200).await, last);
+
+    let jobs = manager(store.clone(), dir.path());
+    store
+        .put_setting(
+            &jobs.local_job_key(keys::JOB_VOD_INDEX_CURSOR),
+            &last.to_string(),
+        )
+        .await
+        .expect("cursor");
+    let transcode = Arc::new(TranscodeManager::new(
+        store.clone(),
+        dir.path().join("work"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    ));
+    let permit = tokio_util::sync::CancellationToken::new();
+    jobs.discover_cluster_fragment_indexes_with_permit(transcode, &permit)
+        .await;
+
+    let queued: HashSet<i64> = store
+        .analysis_requests(64)
+        .await
+        .expect("requests")
+        .into_iter()
+        .map(|row| row.file_id)
+        .collect();
+    let expected: HashSet<i64> = [last, files[0], files[1], files[2]].into_iter().collect();
+    assert_eq!(
+        queued, expected,
+        "the published file first, then the backlog, four files a pass"
+    );
+    assert!(
+        store
+            .fragment_index_fresh(64)
+            .await
+            .expect("fresh")
+            .is_empty(),
+        "settled once its work is queued"
+    );
+    assert_eq!(
+        jobs.job_stamp(&jobs.local_job_key(keys::JOB_VOD_INDEX_CURSOR))
+            .await,
+        Some(files[2]),
+        "only backlog entries move the cursor"
+    );
+}
+
 /// Co-resolve (shared-read §5.5): once one identity's request has
 /// attested the source, every other identity of the file is on the queue
 /// beside it — keyed as its own request would key it, at background
@@ -2137,6 +2745,7 @@ async fn resolving_one_identity_queues_every_sibling_beside_it() {
             bl_compat_id: Some(6),
             el_present: Some(true),
             rpu_present: Some(true),
+            in_band_only: false,
         },
         ..Default::default()
     };
@@ -3849,6 +4458,226 @@ async fn a_node_without_a_vote_dispatches_no_scheduler_tick() {
     );
 }
 
+/// A node with free pools for a direct pass of the disk-conversion worker.
+fn dv_disk_capacity(jobs: &JobManager) -> Arc<TranscodeManager> {
+    Arc::new(TranscodeManager::new(
+        Arc::clone(&jobs.store),
+        std::env::temp_dir().join("plurx-dv-disk-queue-unused"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    ))
+}
+
+/// Finishing a publication starts no tool, and until it is done the file may be
+/// missing from the library. A viewer on the node must not hold it back.
+#[tokio::test]
+async fn a_viewer_does_not_hold_back_an_unfinished_dv_publication() {
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let media = crate::test_tempdir().expect("media");
+    let artwork = crate::test_tempdir().expect("artwork");
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Movies".into(),
+            kind: LibraryKind::Movies,
+            paths: vec![media.path().to_path_buf()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    assert!(store
+        .set_library_dv_conversion_mode(library.id, DvConversionMode::Manual)
+        .await
+        .expect("enable manual conversion"));
+    let mut files = Vec::new();
+    for title in ["queued", "verified"] {
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: title.into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let source = media.path().join(format!("{title}.mkv"));
+        tokio::fs::write(&source, vec![b'7'; 80_000])
+            .await
+            .expect("source");
+        let modified = std::fs::metadata(&source)
+            .and_then(|metadata| metadata.modified())
+            .expect("source modified time")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_secs() as i64;
+        let file_id = store
+            .upsert_file(
+                item,
+                source.to_str().expect("utf8 source"),
+                80_000,
+                modified,
+                &ProbeResult {
+                    container: Some("mkv".to_owned()),
+                    dolby_vision: DolbyVisionFacts {
+                        profile: Some(7),
+                        bl_compat_id: Some(6),
+                        el_present: Some(true),
+                        rpu_present: Some(true),
+                        ..Default::default()
+                    },
+                    raw_json: Some("{}".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("P7 file");
+        assert!(matches!(
+            store.queue_dv_conversion(file_id, 1).await.expect("queue"),
+            QueueDvConversionOutcome::Queued(_)
+        ));
+        files.push(file_id);
+    }
+    let [queued, verified] = files[..] else {
+        unreachable!("two files")
+    };
+    assert!(store
+        .mark_dv_conversion_running(verified, 80_000)
+        .await
+        .expect("running"));
+    assert!(store
+        .mark_dv_conversion_verified(verified, Some("fel"), 60_000)
+        .await
+        .expect("verified"));
+    let file = store
+        .get_file(verified)
+        .await
+        .expect("read file")
+        .expect("stored file");
+    crate::dv_disk::prepare_test_published_recovery_guard(&file)
+        .await
+        .expect("owned guarded scratch");
+    let jobs = Arc::new(
+        JobManager::new(Arc::clone(&store), artwork.path().to_path_buf())
+            .with_dv_disk_capabilities(crate::dv_disk::DvDiskCapabilities {
+                available: true,
+                ..Default::default()
+            }),
+    );
+    let capacity = dv_disk_capacity(&jobs);
+    let _viewer = capacity.test_mark_live_waiting();
+
+    Arc::clone(&jobs).work_dv_disk_queue(capacity).await;
+
+    assert!(
+        store
+            .dv_recovery_guard(verified)
+            .await
+            .expect("read guard")
+            .is_some(),
+        "recovery of the publication began"
+    );
+    assert_eq!(
+        store
+            .dv_conversion(queued)
+            .await
+            .expect("read queued row")
+            .expect("queued row")
+            .state,
+        DvConversionState::Queued,
+    );
+}
+
+/// The slots are cluster-wide: a node whose conversion would only wait for a
+/// viewer must leave them, and the row, to a node that is free.
+#[tokio::test]
+async fn a_busy_node_leaves_queued_dv_conversions_to_other_nodes() {
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let media = crate::test_tempdir().expect("media");
+    let artwork = crate::test_tempdir().expect("artwork");
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Movies".into(),
+            kind: LibraryKind::Movies,
+            paths: vec![media.path().to_path_buf()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Queued movie".into(),
+            year: Some(2026),
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let source = media.path().join("movie.mkv");
+    tokio::fs::write(&source, b"profile seven")
+        .await
+        .expect("source");
+    let file_id = store
+        .upsert_file(
+            item,
+            source.to_str().expect("utf8 source"),
+            13,
+            7,
+            &ProbeResult {
+                container: Some("mkv".to_owned()),
+                dolby_vision: DolbyVisionFacts {
+                    profile: Some(7),
+                    bl_compat_id: Some(6),
+                    el_present: Some(true),
+                    rpu_present: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("P7 file");
+    assert!(store
+        .set_library_dv_conversion_mode(library.id, DvConversionMode::Manual)
+        .await
+        .expect("enable manual conversion"));
+    assert!(matches!(
+        store.queue_dv_conversion(file_id, 1).await.expect("queue"),
+        QueueDvConversionOutcome::Queued(_)
+    ));
+    let jobs = Arc::new(
+        JobManager::new(Arc::clone(&store), artwork.path().to_path_buf())
+            .with_dv_disk_capabilities(crate::dv_disk::DvDiskCapabilities {
+                available: true,
+                ..Default::default()
+            }),
+    );
+    let cursor = jobs.local_job_key(keys::JOB_DV_DISK_CONVERT_CURSOR);
+    let capacity = dv_disk_capacity(&jobs);
+
+    let viewer = capacity.test_mark_live_waiting();
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(Arc::clone(&capacity) as _)
+        .await;
+    assert_eq!(
+        store.get_setting(&cursor).await.expect("cursor"),
+        None,
+        "no candidate was taken under a viewer"
+    );
+
+    drop(viewer);
+    Arc::clone(&jobs).work_dv_disk_queue(capacity).await;
+    assert_eq!(
+        store.get_setting(&cursor).await.expect("cursor"),
+        Some(file_id.to_string()),
+        "the free node examines it"
+    );
+}
+
 #[tokio::test]
 async fn scheduler_converges_guardless_committed_scratch_after_commit_crash() {
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
@@ -3978,7 +4807,9 @@ async fn scheduler_converges_guardless_committed_scratch_after_commit_crash() {
         .await
         .expect("slot claim")
         .expect("hold cleanup slot");
-    Arc::clone(&jobs).work_dv_disk_queue().await;
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(dv_disk_capacity(&jobs))
+        .await;
     assert!(scratch.exists(), "cleanup must respect the shared I/O slot");
     slot.release().await.expect("release cleanup slot");
 
@@ -3987,11 +4818,15 @@ async fn scheduler_converges_guardless_committed_scratch_after_commit_crash() {
         .await
         .expect("file claim")
         .expect("hold cleanup file lease");
-    Arc::clone(&jobs).work_dv_disk_queue().await;
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(dv_disk_capacity(&jobs))
+        .await;
     assert!(scratch.exists(), "cleanup must respect the per-file lease");
     file_lease.release().await.expect("release file lease");
 
-    Arc::clone(&jobs).work_dv_disk_queue().await;
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(dv_disk_capacity(&jobs))
+        .await;
     assert!(
         !scratch.exists(),
         "the next tool-independent bounded pass converges post-commit scratch"
@@ -4136,7 +4971,9 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
     tokio::fs::create_dir(&media_root)
         .await
         .expect("empty underlying mount point");
-    Arc::clone(&jobs).work_dv_disk_queue().await;
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(dv_disk_capacity(&jobs))
+        .await;
     let stranded = store
         .dv_recovery_guard_by_id(&intent.guard_id)
         .await
@@ -4191,7 +5028,9 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
     tokio::fs::create_dir(&media_root)
         .await
         .expect("second empty underlying mount point");
-    Arc::clone(&jobs).work_dv_disk_queue().await;
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(dv_disk_capacity(&jobs))
+        .await;
     assert_eq!(
         store
             .dv_recovery_guard_by_id(&intent.guard_id)
@@ -4233,7 +5072,9 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
     tokio::fs::create_dir(&media_root)
         .await
         .expect("third empty underlying mount point");
-    Arc::clone(&jobs).work_dv_disk_queue().await;
+    Arc::clone(&jobs)
+        .work_dv_disk_queue(dv_disk_capacity(&jobs))
+        .await;
     assert_eq!(
         store
             .dv_recovery_guard_by_id(&intent.guard_id)
@@ -5391,20 +6232,29 @@ async fn analysis_hash_stop_signal_observes_foreground_playback() {
     );
 }
 
-/// Discovery order: the files a scan added or changed come first, in the
-/// order they were noted, then the backlog from its cursor -- each file once,
-/// and only files a library still lists. Only backlog entries are flagged.
+/// Discovery order: the files a scan published come first, in the order the
+/// fresh list gives them, then the backlog from its cursor -- each file once,
+/// and only files a library still lists. A fresh entry carries the row to
+/// settle; a fresh row no library lists comes back apart.
 #[test]
 fn fresh_files_go_before_the_backlog() {
+    use plurx_core::store::fragment_index_fresh::FreshIndexFile;
     let paths = [1, 9, 17, 120, 5910]
         .into_iter()
         .map(|file_id| (file_id, PathBuf::from(format!("/{file_id}.mkv"))))
         .collect();
-    let ordered: Vec<(i64, bool)> =
-        fresh_first(ordered_index_paths(paths, Some(17)), &[9, 404, 1, 9, 5910])
-            .into_iter()
-            .map(|(file_id, _, backlog)| (file_id, backlog))
-            .collect();
+    let row = |file_id| FreshIndexFile {
+        file_id,
+        revision: 1,
+    };
+    let (listed, unlisted) = fresh_first(
+        ordered_index_paths(paths, Some(17)),
+        &[row(9), row(404), row(1), row(5910)],
+    );
+    let ordered: Vec<(i64, bool)> = listed
+        .into_iter()
+        .map(|(file_id, _, fresh)| (file_id, fresh.is_none()))
+        .collect();
     assert_eq!(
         ordered,
         [
@@ -5415,6 +6265,7 @@ fn fresh_files_go_before_the_backlog() {
             (17, true)
         ]
     );
+    assert_eq!(unlisted, [row(404)]);
 }
 
 #[test]

@@ -150,6 +150,10 @@ the child and init alongside the projected video. Reopening an issued
 companion requires the same identities. A fresh request without proof
 retains the canonical fallback. Derivatives and other carriers remain open.
 
+**Source-copy proof.** A copy needs a verified census of the whole track.
+[AUDIO-SOURCE-COPY-PROOF.md](AUDIO-SOURCE-COPY-PROOF.md) covers long films,
+issued layouts and what a stored proof must match.
+
 Protocol 26 lets a versioned client take a proven same-program copy on
 this independent child when the selected track would require a lossy
 encode. Check the indexed writer's codec, channel and sample rate limits
@@ -368,7 +372,12 @@ on, so a probe republish drops the record.
     stream id; dispositions still exclude.
 - **Production.** A background job, `audio_equivalence_scan`, measures and
   grafts. It is modelled on the Dolby Vision levels pass and shares its
-  maintenance lane, admission and preemption.
+  maintenance lane, admission and preemption. The first free turn tries
+  DV levels first. After either pass starts, the other gets the next
+  first attempt. A blocked or failed attempt lets the other pass try in
+  the same tick. Title scans and F+ fits still preempt both. A turn
+  grants no additional worker or admission, and cannot guarantee a
+  completion while higher-priority work keeps arriving.
   - One durable job per source generation, keyed by file, size, mtime and
     algorithm revision.
   - Candidates are paged by one SQL predicate (`needs_measure_sql`), which

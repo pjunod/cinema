@@ -142,6 +142,13 @@ const _: () = assert!(
     ),
     "subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA does not name its migration"
 );
+const _: () = assert!(
+    migration_is(
+        super::subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA,
+        super::subtitle_translation_schema::UNCONFIRMED_MIGRATION
+    ),
+    "subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA does not name its migration"
+);
 
 /// First SQLite schemas containing the continuous-quality tables: the
 /// cancellation receipts and preparation owners, then the parent-fenced
@@ -184,8 +191,26 @@ const DVR_AIRING_INDEX_VERSION: i64 = 161;
 /// The private native v161 carried the identity table before published main
 /// took v161 for the DVR airing page index.
 pub(crate) const PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION: i64 = DVR_AIRING_INDEX_VERSION;
-const NATIVE_AUTHORITY_VERSION: i64 = 162;
+/// The published migration that added native storage identity. Every later
+/// schema carries it, so a database at or past it without a manifest has lost
+/// its native adoption intent.
+pub(crate) const NATIVE_AUTHORITY_VERSION: i64 = 162;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
+const SUBTITLE_LIVE_OPERATIONS_INDEX_VERSION: i64 = 163;
+const SUBTITLE_JOB_OPERATION_INDEX_VERSION: i64 = 164;
+const _: () = assert!(migration_is(
+    SUBTITLE_LIVE_OPERATIONS_INDEX_VERSION,
+    super::subtitle_translation_indexes::LIVE_OPERATIONS_INDEX
+));
+const _: () = assert!(migration_is(
+    SUBTITLE_JOB_OPERATION_INDEX_VERSION,
+    super::subtitle_translation_indexes::JOB_OPERATION_INDEX
+));
+const WAITER_CONSUMER_INDEX_VERSION: i64 = 165;
+const _: () = assert!(migration_is(
+    WAITER_CONSUMER_INDEX_VERSION,
+    super::background_job_waiter_indexes::CONSUMER_INDEX
+));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
     super::source_leases::JOB_RESOURCES_MIGRATION
@@ -217,6 +242,10 @@ const _: () = assert!(migration_is(
 const _: () = assert!(migration_is(
     NATIVE_AUTHORITY_VERSION,
     NATIVE_AUTHORITY_SCHEMA
+));
+const _: () = assert!(migration_is(
+    super::dv_active_area::SQLITE_INTRODUCED_SCHEMA,
+    super::dv_active_area::SCHEMA
 ));
 
 /// Ordered, append-only migration list. `PRAGMA user_version` tracks the last
@@ -1506,6 +1535,19 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     crate::dvr::DVR_RECORDING_AIRING_INDEX,
     // v162: database identity and generation bound by the native storage manifest.
     NATIVE_AUTHORITY_SCHEMA,
+    // v163: finish slots drive from live subtitle operations, not demand history.
+    super::subtitle_translation_indexes::LIVE_OPERATIONS_INDEX,
+    // v164: subtitle job cancellation seeks the operation's own jobs.
+    super::subtitle_translation_indexes::JOB_OPERATION_INDEX,
+    // v165: consumer-addressed waiter writes seek their consumer's waiters.
+    super::background_job_waiter_indexes::CONSUMER_INDEX,
+    // v166: each Dolby Vision title's Level 5 active-area outcome, written
+    // with its levels record.
+    super::dv_active_area::SCHEMA,
+    // v167: a resumed AI subtitle asset binds this boot's local attestation
+    // as unconfirmed until the background re-proof of its digest, and each
+    // core it publishes meanwhile names that node and boot.
+    super::subtitle_translation_schema::UNCONFIRMED_MIGRATION,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -1623,7 +1665,11 @@ const FILE_COLS: &str = concat!(
      max_cll, max_fall, mastering_max_luminance, luminance_source, ",
     crate::scan::audio_equivalence::file_graft_projection!(),
     ", ",
-    super::downloaded_subtitles::file_track_projection!()
+    super::downloaded_subtitles::file_track_projection!(),
+    ", ",
+    crate::scan::probe::file_in_band_projection!(),
+    ", ",
+    super::hdr10plus_authored::hdr10plus_authored_projection!()
 );
 
 fn file_from_row(row: &Row<'_>) -> rusqlite::Result<MediaFile> {
@@ -1662,11 +1708,13 @@ fn file_from_row(row: &Row<'_>) -> rusqlite::Result<MediaFile> {
             bl_compat_id: row.get(22)?,
             el_present: row.get::<_, Option<i64>>(23)?.map(|value| value != 0),
             rpu_present: row.get::<_, Option<i64>>(24)?.map(|value| value != 0),
+            in_band_only: row.get::<_, Option<i64>>(33)?.unwrap_or(0) != 0,
         },
         max_cll: row.get(27)?,
         max_fall: row.get(28)?,
         mastering_max_luminance: row.get(29)?,
         luminance_source: row.get(30)?,
+        hdr10plus_authored: row.get::<_, Option<i64>>(34)?.map(|value| value != 0),
         audio_equivalence: Vec::new(),
     }
     .with_audio_equivalence(row.get::<_, Option<String>>(31)?.as_deref())
@@ -1872,6 +1920,12 @@ impl SqliteStore {
         super::playback_device_caps::install_sqlite(&conn)?;
         // Generated HDR10+ per file, the same additive extension shape.
         super::hdr10plus_generated::install_sqlite(&conn)?;
+        // Authored HDR10+ in Dolby Vision titles, the same additive shape. File
+        // reads project it, so it is installed before the store is handed out.
+        super::hdr10plus_authored::install_sqlite(&conn)?;
+        // Files a scan published, ahead of index discovery's backlog: the
+        // same additive extension shape.
+        super::fragment_index_fresh::install_sqlite(&conn)?;
         Self::backfill_hdr_format(&conn)?;
         Ok(SqliteStore {
             lifecycle,
@@ -2186,6 +2240,9 @@ impl SqliteStore {
             if version == super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA {
                 super::subtitle_translation_schema::verify_provisional_predecessor(&tx)?;
             }
+            if version == super::subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA {
+                super::subtitle_translation_schema::verify_unconfirmed_predecessor(&tx)?;
+            }
             if version == 148 && !Self::contracted_source_lease_schema_matches(&tx, false)? {
                 return Err(StoreError::Migration(
                     "incompatible source lease AI authority predecessor".into(),
@@ -2235,7 +2292,7 @@ impl SqliteStore {
             if version == HISTORY_SWEEP_V2_VERSION {
                 // The first step after v157 refuses a missing provisional
                 // proof catalogue before any later step can commit.
-                super::subtitle_translation_schema::verify_sqlite(&tx)?;
+                super::subtitle_translation_schema::verify_sqlite_at(&tx, version)?;
             }
             if version == HISTORY_SWEEP_V2_VERSION
                 && super::analysis_history_sweep::sqlite_version(&tx)? != Some(1)
@@ -2252,7 +2309,7 @@ impl SqliteStore {
                 ));
             }
             let native_already_installed = if version == NATIVE_AUTHORITY_VERSION {
-                super::subtitle_translation_schema::verify_sqlite(&tx)?;
+                super::subtitle_translation_schema::verify_sqlite_at(&tx, version)?;
                 // Published v158 and v159 precede the identity table; a
                 // private native predecessor must have replayed both.
                 super::analysis_history_sweep::verify_sqlite(&tx)?;
@@ -2509,6 +2566,7 @@ impl SqliteStore {
         super::analysis_source_scope::verify_sqlite(conn)?;
         super::dv_m7_attempts::verify_sqlite(conn)?;
         super::dv_m7_outcomes::verify_sqlite(conn)?;
+        super::dv_active_area::verify_sqlite(conn)?;
         if !Self::native_authority_schema_exists(conn)? {
             return Err(StoreError::Migration(
                 "missing native storage identity schema".into(),

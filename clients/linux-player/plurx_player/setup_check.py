@@ -9,7 +9,8 @@ import tempfile
 import textwrap
 
 from .audio_route import SPDIF_ORDER
-from .mpv import Mpv, MpvError, resolve_renderer
+from .presentation import native_frame
+from .mpv import MINIMUM_MPV, Mpv, MpvError, MpvTooOld, audio_driver_for, pipewire_output, resolve_renderer
 
 MEDIA = Path(__file__).resolve().parent / "checks"
 UNKNOWN = "unknown"
@@ -113,16 +114,19 @@ def output(mpv, audio):
     native = properties(mpv, "native-dovi-target-state")
     dv = properties(mpv, "video-params").get("colormatrix") == "dolbyvision"
     details = f"{vo} · target {gamma} {gamut}"
-    generation = native.get("generation")
-    active = dv and native.get("active") is True and type(generation) is int and 0 <= generation < 2**63
-    if not active and vo == gamma == gamut == UNKNOWN:
+    native = native_frame(native) if dv else {}
+    if not native and vo == gamma == gamut == UNKNOWN:
         return UNKNOWN
-    if active:
+    if native:
         composed = native.get("enhancement-layer-composed")
         nlq = native.get("enhancement-layer-nlq-active")
-        details += " · native DV active"
+        mapped = native.get("physical-mapped")
+        if type(mapped) is bool:
+            details += " · physical mapping applied" if mapped else " · physical mapping skipped"
+        elif native["active"]:
+            details += " · native DV active"
         if type(composed) is bool:
-            details += " · layer composed" if composed else " · no layer composed"
+            details += " · layer composed" if composed else " · layer composition unconfirmed"
         if composed is True and type(nlq) is bool:
             details += " · residual enabled" if nlq else " · residual disabled"
     return details
@@ -221,12 +225,20 @@ def play(check, binary_override, config, runtime_base, deps, trace):
         route = routes.current
         result.advertised = advertised(route, native)
         with tempfile.TemporaryDirectory(prefix="check-", dir=runtime_base) as directory:
-            mpv = Mpv(binary, str(Path(directory) / "ipc"), title=check.name, config_dir=str(config / "mpv"))
+            # The same first driver playback uses, so the check observes its path.
+            mpv = Mpv(binary, str(Path(directory) / "ipc"), title=check.name, config_dir=str(config / "mpv"),
+                      audio_driver=audio_driver_for(route, pipewire_output(binary)))
             try:
                 mpv.start()
                 result.failure = observe(mpv, routes, route, result, deps, trace)
             finally:
                 mpv.quit()
+    except MpvTooOld as error:
+        # The version only: the summary can be exported, and a path is private.
+        major, minor = error.release
+        floor = ".".join(map(str, MINIMUM_MPV))
+        result.failure = (f"This mpv is {major}.{minor}; Cinema needs mpv {floor} or newer. "
+                          f"Install mpv {floor} or newer, or point --mpv or PLURX_PLAYER_MPV at one.")
     except (OSError, MpvError):
         result.failure = "Cinema could not play this clip. Check mpv and the chosen output, then retry."
     finally:

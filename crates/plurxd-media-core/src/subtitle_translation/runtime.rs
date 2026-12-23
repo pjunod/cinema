@@ -667,6 +667,7 @@ impl SourceHash {
     }
     /// One bounded I/O operation; the caller can relinquish CPU between chunks
     /// without discarding the held file position or already verified prefix.
+    #[cfg(test)]
     pub(crate) fn step(
         &mut self,
         cancel: &CancellationToken,
@@ -727,31 +728,19 @@ fn hash_source(
     cancel: &CancellationToken,
 ) -> Result<String, StoreError> {
     let mut hash = SourceHash::new(held, expected)?;
-    hash_source_budgeted(&mut hash, cancel, None)
-}
-/// Advances `hash` to the end of the source. An interruption leaves the
-/// settled prefix in `hash`, so the caller can park and resume it.
-fn hash_source_budgeted(
-    hash: &mut SourceHash,
-    cancel: &CancellationToken,
-    budget: Option<Arc<crate::background_jobs::SourceReadBudget>>,
-) -> Result<String, StoreError> {
     interrupted(cancel)?;
     loop {
-        let next = match budget.as_ref() {
-            Some(budget) => hash.step_budgeted(cancel, budget)?,
-            None => hash.step(cancel)?,
-        };
-        if let Some(digest) = next {
+        if let Some(digest) = hash.step(cancel)? {
             return Ok(digest);
         }
     }
 }
 
-/// Source verification that foreground pressure or lost playback capacity
-/// interrupted. The held fence and its verified prefix resume on the next
-/// attempt for the same revision: a viewer playing the same root keeps
-/// interrupting the hash, so restarting at byte zero would never finish.
+/// A background source hash that playback pressure, a waiting reader or a
+/// demanded promotion interrupted. The held fence and its verified prefix
+/// resume on the next attempt for the same object: a viewer playing the same
+/// root keeps interrupting the hash, so restarting at byte zero would never
+/// finish.
 pub(crate) struct PausedVerification {
     revision: SourceRevision,
     fence: SourceFence,
@@ -787,142 +776,11 @@ impl PausedVerification {
     }
 }
 
-fn is_interruption(error: &StoreError) -> bool {
-    matches!(error, StoreError::Task(reason) if reason == "worker_interrupted")
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn verify_source(
-    execution: Execution<'_>,
-    file: &MediaFile,
-    expected: &SourceRevision,
-    fence: &JobFence,
-    admission: &FragmentAdmission,
-    manager_cancel: &CancellationToken,
-) -> Result<VerifiedSource, StoreError> {
-    let cancel = manager_cancel.child_token();
-    // Set only by the pressure and capacity arms below. Any other
-    // interruption (shutdown, lost demand, a stopped job) abandons the work
-    // and must not keep its held source open in the parked set.
-    let pausing = std::sync::atomic::AtomicBool::new(false);
-    let paused = |error: &StoreError| {
-        is_interruption(error) && pausing.load(std::sync::atomic::Ordering::Relaxed)
-    };
-    let operation = async {
-        use plurx_core::store::background_jobs_transcription::SubtitlePhase;
-        expected.validate()?;
-        interrupted(&cancel)?;
-        check_revision(execution.store, file, expected, &cancel).await?;
-        phase(fence, SubtitlePhase::CheckingSource, &cancel).await?;
-        let resumed = execution.translation.resume_verification(expected);
-        let (source, identity, hash) = match resumed {
-            Some(resumed) => (resumed.fence, resumed.identity, Some(resumed.hash)),
-            None => {
-                let source = tokio::select! {
-                    () = cancel.cancelled() => return Err(failure("worker_interrupted")),
-                    opened = tokio::time::timeout(Duration::from_secs(2), open_source_playback_fence(file, None)) => {
-                        opened.map_err(|_| failure("worker_source_unavailable"))?
-                            .map_err(|_| failure("worker_source_unavailable"))?
-                    }
-                };
-                let identity = plurx_core::media_io::identity(&source.handle)
-                    .await
-                    .map_err(|_| failure("worker_source_unavailable"))?;
-                if u64::try_from(expected.source_size).ok() != Some(identity.size) {
-                    return Err(failure("source_changed"));
-                }
-                (source, identity, None)
-            }
-        };
-        let held = match hash {
-            Some(_) => None,
-            None => Some(
-                source
-                    .handle
-                    .try_clone()
-                    .map_err(|_| failure("worker_source_unavailable"))?,
-            ),
-        };
-        let hash_budget = crate::background_jobs::source_budget();
-        let hash_cancel = cancel.clone();
-        // Never race/drop this JoinHandle on Stop. The owned loop checks the
-        // manager-derived token between bounded chunks; always await its exit.
-        // An interruption hands the settled prefix back for the next attempt.
-        let (sha256, hash) = crate::subtitle_models::admitted_work::spawn_blocking(move || {
-            let mut hash = match (hash, held) {
-                (Some(hash), _) => hash,
-                (None, Some(held)) => match SourceHash::new(held, identity) {
-                    Ok(hash) => hash,
-                    Err(error) => return (Err(error), None),
-                },
-                (None, None) => return (Err(failure("worker_source_unavailable")), None),
-            };
-            let result = hash_source_budgeted(&mut hash, &hash_cancel, hash_budget);
-            (result, Some(hash))
-        })
-        .await
-        .map_err(|_| failure("worker_source_unavailable"))?;
-        let (sha256, finished) = match (sha256, hash) {
-            (Ok(sha256), Some(hash)) => (sha256, hash),
-            (Err(error), Some(hash)) if paused(&error) => {
-                execution.translation.park_verification(PausedVerification {
-                    revision: expected.clone(),
-                    fence: source,
-                    identity,
-                    hash,
-                });
-                return Err(error);
-            }
-            (Ok(_), None) => return Err(failure("worker_source_unavailable")),
-            (Err(error), _) => return Err(error),
-        };
-        let verified = VerifiedSource::held(execution.boot, source, identity, expected.clone())?;
-        verified.set_content_sha256(sha256);
-        match verified.recheck(execution.store, file, &cancel).await {
-            Ok(()) => Ok(verified),
-            // A hash at the end of the source finalizes again on resume, so
-            // an interrupted recheck never discards the completed digest.
-            Err(error) if paused(&error) => {
-                let VerifiedSource {
-                    fence,
-                    identity,
-                    revision,
-                    ..
-                } = verified;
-                execution.translation.park_verification(PausedVerification {
-                    revision,
-                    fence,
-                    identity,
-                    hash: finished,
-                });
-                Err(error)
-            }
-            Err(error) => Err(error),
-        }
-    };
-    let source_budget = crate::background_jobs::source_budget();
-    tokio::pin!(operation);
-    tokio::select! {
-        result = &mut operation => result,
-        ()=async {match source_budget.as_ref() {Some(budget)=>budget.wait_pressure().await,None=>std::future::pending().await}}=>{
-            pausing.store(true, std::sync::atomic::Ordering::Relaxed);
-            cancel.cancel(); operation.await
-        },
-        () = crate::subtitle_transcription::watch_speech_capacity(execution.worker, admission) => {
-            pausing.store(true, std::sync::atomic::Ordering::Relaxed);
-            cancel.cancel();
-            match operation.await {
-                Err(error) if is_interruption(&error) => Err(failure("waiting_for_playback_capacity")),
-                result => result,
-            }
-        }
-    }
-}
-
 /// Node-local attestation of the source in milliseconds: the held object,
 /// its complete local identity and the catalogue revision that names it. It
 /// reads no content. The complete digest follows in the background
-/// (`super::promotion`), and a full-digest asset still uses [`verify_source`].
+/// (`super::promotion`): it promotes a provisional asset, or re-proves the
+/// digest an asset already records.
 pub(crate) async fn attest_local_source(
     execution: Execution<'_>,
     file: &MediaFile,
@@ -1249,6 +1107,40 @@ struct Window {
     audio_index: i64,
     audio_start_samples: i64,
     input_tolerance_samples: i64,
+    /// The selected stream's advertised end. A window ending there may find
+    /// the audio ending slightly earlier (see [`title_end_core`]).
+    source_end_ms: Option<i64>,
+}
+
+/// The advertised end of a title's audio is a millisecond probe estimate,
+/// often the container duration, and video commonly outlasts audio. At that
+/// end a clean decoder EOF is the audio's real end: the final core counts up
+/// to the decoded end, and the rest is silence. Only a shortfall within this
+/// bound is accepted; a larger one, or one before the title end, still fails.
+#[cfg(unix)]
+const TITLE_END_SHORTFALL_SAMPLES: i64 = 2 * 16_000;
+
+/// The core end `inspect_pcm` must see decoded: the window's own core end,
+/// or at the title end the decoded end when the audio stops within the bound.
+#[cfg(unix)]
+fn title_end_core(window: Window, clock: &ClockObservation) -> i64 {
+    let core_end = window.core_end_ms * 16;
+    let decoded_end = clock.anchor_sample + clock.samples;
+    // The core, not the window: the core before a short final one can have
+    // a right context that reaches the end without its own core doing so.
+    if window.source_end_ms == Some(window.core_end_ms)
+        && decoded_end < core_end
+        && core_end - decoded_end <= TITLE_END_SHORTFALL_SAMPLES
+        && decoded_end > window.core_begin_ms * 16
+    {
+        tracing::info!(
+            shortfall_samples = core_end - decoded_end,
+            "subtitle window audio ends before the advertised title end"
+        );
+        decoded_end
+    } else {
+        core_end
+    }
 }
 
 /// The pinned whisper.cpp revision's include/whisper.h declares
@@ -1428,9 +1320,16 @@ async fn decode_window(
     // The manager watches its own token. A lost heavy turn cancels only
     // this child, which must yield after the process and input have drained.
     interrupted(cancel)?;
-    let decoded = decoded.map_err(|_| failure("decode_failed"))?;
+    // The settled code stays `decode_failed`; the prefix (the child's own
+    // error, such as the wall limit, or its exit status) reaches only the
+    // node log, which is the one record of why the window was refused.
+    let decoded = decoded
+        .map_err(|error| StoreError::Task(format!("range decode: {error}: decode_failed")))?;
     if !decoded.status.success() {
-        return Err(failure("decode_failed"));
+        return Err(StoreError::Task(format!(
+            "range decode {}: decode_failed",
+            decoded.status
+        )));
     }
     let clock = observe_source_clock(
         &decoded.stderr,
@@ -1446,6 +1345,7 @@ async fn decode_window(
         .await;
     let pcm_identity = local_file_identity(&pcm).map_err(|_| failure("decode_failed"))?;
     let mut held = pcm.try_clone().map_err(|_| failure("decode_failed"))?;
+    let core_end_sample = title_end_core(window, &clock);
     let scan_cancel = cancel.clone();
     let scan_clock = ClockObservation {
         raw_first_sample: clock.raw_first_sample,
@@ -1457,7 +1357,7 @@ async fn decode_window(
             &mut held,
             &scan_clock,
             window.core_begin_ms * 16,
-            window.core_end_ms * 16,
+            core_end_sample,
             &scan_cancel,
         )
     })
@@ -1642,6 +1542,7 @@ pub(crate) async fn detect_spoken_language(
                 audio_index,
                 audio_start_samples: clock.audio_start_samples,
                 input_tolerance_samples: clock.input_tolerance_samples,
+                source_end_ms: Some(clock.duration_ms),
             },
             scratch.path(),
             &crate::ffmpeg::ffmpeg_bin(),
@@ -1920,6 +1821,7 @@ pub(crate) async fn translate_range(
             audio_index: recipe.audio_index,
             audio_start_samples: clock.audio_start_samples,
             input_tolerance_samples: clock.input_tolerance_samples,
+            source_end_ms: Some(recipe.duration_ms),
         };
         let decoded = decode_window(
             &source.fence.handle,
@@ -1929,6 +1831,16 @@ pub(crate) async fn translate_range(
             &cancel,
         )
         .await?;
+        let ttfc = |stage| {
+            execution.translation.ttfc.stage(
+                super::ttfc::Kind::Audio,
+                &recipe.operation_id,
+                recipe.operation_epoch,
+                stage,
+                crate::clock::clock_ms(),
+            )
+        };
+        ttfc(super::ttfc::Stage::Decoded);
         source.recheck(execution.store, file, &cancel).await?;
         let vad = if super::profile::uses_vad(&recipe.profile) {
             Some(
@@ -1960,6 +1872,7 @@ pub(crate) async fn translate_range(
             &cancel,
         )
         .await?;
+        ttfc(super::ttfc::Stage::Inferred);
         phase(fence, SubtitlePhase::Validating, &cancel).await?;
         crate::subtitle_transcription::managed_artifacts_unchanged(engine, model)?;
         if local_file_identity(&decoded.file).ok() != Some(decoded.identity) {
@@ -2118,6 +2031,7 @@ pub(crate) async fn self_test_translation(
             audio_index: 0,
             audio_start_samples: 0,
             input_tolerance_samples: 1,
+            source_end_ms: None,
         };
         let decoded = decode_window(
             &source,
@@ -2256,6 +2170,7 @@ mod tests {
             audio_index: 2,
             audio_start_samples: 0,
             input_tolerance_samples: 1,
+            source_end_ms: None,
         };
         for (span, seconds) in [
             (12_960, 120),
@@ -2529,6 +2444,103 @@ mod tests {
         assert!(inspect_pcm(&mut malformed, &clock, 0, 2, &CancellationToken::new()).is_err());
     }
 
+    /// File 7065: the final window ends at the advertised 3608.131 s, but the
+    /// DTS track's last packet ends 590 samples earlier. A clean decode there
+    /// covers the final core up to the decoded end; the same shortfall before
+    /// the title end, or one past the bound, still fails the range.
+    #[test]
+    fn a_final_window_accepts_audio_that_ends_just_before_the_title_end() {
+        let window = |end_ms: i64, source_end_ms: Option<i64>| Window {
+            purpose: Purpose::Range,
+            core_begin_ms: 3_600_000,
+            core_end_ms: end_ms,
+            begin_ms: 3_598_000,
+            end_ms,
+            audio_index: 0,
+            audio_start_samples: 0,
+            input_tolerance_samples: 1,
+            source_end_ms,
+        };
+        let decoded = |samples: i64| ClockObservation {
+            raw_first_sample: 3_600_000 * 16,
+            anchor_sample: 3_600_000 * 16,
+            samples,
+        };
+        let title_end = 3_608_131;
+        let short = (title_end - 3_600_000) * 16 - 590;
+        let core_end = title_end * 16;
+        let decoded_end = 3_600_000 * 16 + short;
+        // At the title end: the decoded end bounds the core, so the strict
+        // inspection that follows accepts exactly the samples that exist.
+        let last = title_end_core(window(title_end, Some(title_end)), &decoded(short));
+        assert_eq!(last, decoded_end);
+        assert!(last <= decoded(short).anchor_sample + decoded(short).samples);
+        // Full coverage at the title end keeps the window's own core end.
+        let full = (title_end - 3_600_000) * 16;
+        assert_eq!(
+            title_end_core(window(title_end, Some(title_end)), &decoded(full)),
+            core_end
+        );
+        // The same shortfall before the title end is still a decode failure.
+        assert_eq!(
+            title_end_core(window(title_end, Some(title_end + 30_000)), &decoded(short)),
+            core_end
+        );
+        assert_eq!(
+            title_end_core(window(title_end, None), &decoded(short)),
+            core_end
+        );
+        // A shortfall past the bound, or audio that never reaches the core,
+        // is not the title's natural end.
+        let far = (title_end - 3_600_000) * 16 - TITLE_END_SHORTFALL_SAMPLES - 1;
+        assert_eq!(
+            title_end_core(window(title_end, Some(title_end)), &decoded(far)),
+            core_end
+        );
+        let short_title = 3_601_000;
+        assert_eq!(
+            title_end_core(window(short_title, Some(short_title)), &decoded(0)),
+            short_title * 16
+        );
+        // Exactly the bound is still the title's natural end.
+        let bound = (title_end - 3_600_000) * 16 - TITLE_END_SHORTFALL_SAMPLES;
+        assert_eq!(
+            title_end_core(window(title_end, Some(title_end)), &decoded(bound)),
+            3_600_000 * 16 + bound
+        );
+        // The core before a short final one: its right context reaches the
+        // title end, but its own core does not, so it must be fully decoded.
+        let penultimate = Window {
+            end_ms: title_end,
+            ..window(title_end - 5_000, Some(title_end))
+        };
+        assert_eq!(
+            title_end_core(penultimate, &decoded(short)),
+            (title_end - 5_000) * 16
+        );
+
+        // The strict inspection accepts the clamped end and refuses the
+        // unclamped one, which is what failed the operation on the fleet.
+        let tiny = Window {
+            core_begin_ms: 0,
+            core_end_ms: 1,
+            begin_ms: 0,
+            end_ms: 1,
+            ..window(1, Some(1))
+        };
+        let clock = ClockObservation {
+            raw_first_sample: 0,
+            anchor_sample: 0,
+            samples: 10,
+        };
+        let cancel = CancellationToken::new();
+        let mut pcm = wav(&[3; 10]);
+        let clamped = title_end_core(tiny, &clock);
+        assert_eq!(clamped, 10);
+        assert!(inspect_pcm(&mut pcm, &clock, 0, clamped, &cancel).expect("clamped end"));
+        assert!(inspect_pcm(&mut pcm, &clock, 0, 16, &cancel).is_err());
+    }
+
     #[test]
     fn source_hash_checks_initial_cancellation_and_held_identity_before_qualification() {
         let mut source = tempfile::tempfile().expect("test setup");
@@ -2644,6 +2656,7 @@ mod tests {
             audio_index: 0,
             audio_start_samples: 0,
             input_tolerance_samples: 1,
+            source_end_ms: None,
         };
         let decode = plurx_core::process::bounded::cancellable(
             child.clone(),
@@ -2668,14 +2681,21 @@ mod tests {
         );
         assert!(!parent.is_cancelled());
 
-        // A failed decoder without preemption must still fail the range.
+        // A failed decoder without preemption must still fail the range, with
+        // its exit status kept for the node log ahead of the stable code.
         let failure = decode_window(&source, window, &root, "/usr/bin/false", &parent)
             .await
             .err()
             .expect("decoder reported an error");
         assert!(
-            matches!(&failure, StoreError::Task(code) if code == "decode_failed"),
+            matches!(&failure, StoreError::Task(message)
+                if message.starts_with("range decode exit status: 1")
+                    && message.ends_with(": decode_failed")),
             "{failure:?}"
+        );
+        assert_eq!(
+            crate::subtitle_translation::manager::safe_reason(&failure.to_string()),
+            "decode_failed"
         );
     }
 
@@ -2760,6 +2780,7 @@ mod tests {
                 audio_index: 0,
                 audio_start_samples: 0,
                 input_tolerance_samples: 1,
+                source_end_ms: None,
             },
             &scratch,
             &decoder,
@@ -2811,6 +2832,7 @@ mod tests {
                 audio_index: 0,
                 audio_start_samples: 0,
                 input_tolerance_samples: 1,
+                source_end_ms: None,
             };
             // The held-capability opener rejects symlinked ancestors such as
             // macOS /var. Match the canonical runtime root used in production.

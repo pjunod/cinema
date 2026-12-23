@@ -894,8 +894,13 @@ async fn v6_rebuild_preserves_everything() {
     // v160 expands command-family dispatch.
     // v161 seeks the cursor in newest-airing DVR recording pages.
     // v162 records native storage identity and generation.
+    // v163 indexes live subtitle operations for the finish slots.
+    // v164 indexes subtitle jobs by operation for cancellation.
+    // v165 indexes waiters by consumer for consumer-addressed settlement.
+    // v166 records each Dolby Vision title's Level 5 active-area outcome.
+    // v167 lets AI subtitles bind a digest-holding asset unconfirmed.
     assert_eq!(
-        version, 162,
+        version, 167,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2641,7 +2646,7 @@ fn sqlite_v155_upgrades_published_history_and_prior_native_identity() {
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .expect("schema version"),
-                NATIVE_AUTHORITY_VERSION
+                SQLITE_SCHEMA_VERSION
             );
             super::super::analysis_history_sweep::verify_sqlite(&db).expect("history sweep");
             super::super::dv_refit_jobs::verify_sqlite(&db).expect("F+ retention");
@@ -2705,7 +2710,7 @@ fn sqlite_v157_upgrades_published_proofs_and_preserves_native_preview_identity()
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .expect("schema version"),
-                NATIVE_AUTHORITY_VERSION
+                SQLITE_SCHEMA_VERSION
             );
             super::super::subtitle_translation_schema::verify_sqlite(&db)
                 .expect("published provisional proof catalogue");
@@ -2765,7 +2770,7 @@ fn sqlite_v158_replays_published_sweep_and_indexes_under_native_preview_identity
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .expect("schema version"),
-                NATIVE_AUTHORITY_VERSION
+                SQLITE_SCHEMA_VERSION
             );
             super::super::analysis_history_sweep::verify_sqlite(&db).expect("history sweep v2");
             assert_eq!(
@@ -2792,9 +2797,38 @@ fn sqlite_v158_replays_published_sweep_and_indexes_under_native_preview_identity
     }
 }
 
+#[test]
+fn sqlite_v166_preserves_dv_active_area_when_adding_unconfirmed_subtitles() {
+    let db = SqliteStore::open_migrated_through(166).expect("open the published v166 schema");
+    db.execute(
+        "INSERT INTO dv_active_area (file_id, source_size, source_mtime, parser, outcome)
+         VALUES (1, 1234, 42, 1, 'no_active_area')",
+        [],
+    )
+    .expect("record a Dolby Vision active-area outcome");
+
+    for _ in 0..2 {
+        SqliteStore::migrate(&db).expect("upgrade or reopen the current schema");
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("schema version"),
+            SQLITE_SCHEMA_VERSION
+        );
+        let outcome: (i64, i64, i64, String) = db
+            .query_row(
+                "SELECT source_size, source_mtime, parser, outcome
+                 FROM dv_active_area WHERE file_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("preserved Dolby Vision active-area outcome");
+        assert_eq!(outcome, (1234, 42, 1, "no_active_area".into()));
+    }
+}
+
 /// Published v160 (dispatch), the private native v160 (identity before
-/// dispatch) and a native v160 that already replayed dispatch all reach v162
-/// with their rows and the original identity binding intact.
+/// dispatch) and a native v160 that already replayed dispatch all reach the
+/// current schema with their rows and the original identity binding intact.
 #[test]
 fn sqlite_v160_replays_published_dispatch_under_native_preview_identity() {
     #[derive(Clone, Copy, PartialEq)]
@@ -2839,7 +2873,7 @@ fn sqlite_v160_replays_published_dispatch_under_native_preview_identity() {
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .expect("schema version"),
-                NATIVE_AUTHORITY_VERSION
+                SQLITE_SCHEMA_VERSION
             );
             super::super::background_job_dispatch::verify_sqlite(&db)
                 .expect("published command dispatch");
@@ -2869,7 +2903,7 @@ fn sqlite_v160_replays_published_dispatch_under_native_preview_identity() {
 
 /// Published v161 (DVR airing page index), the private native v161 (identity
 /// before that index) and a native v161 that already replayed it all reach
-/// v162 with the index and the original identity binding intact.
+/// the current schema with the index and the original identity binding intact.
 #[test]
 fn sqlite_v161_replays_published_dvr_index_under_native_preview_identity() {
     #[derive(Clone, Copy, PartialEq)]
@@ -2922,7 +2956,7 @@ fn sqlite_v161_replays_published_dvr_index_under_native_preview_identity() {
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .expect("schema version"),
-                NATIVE_AUTHORITY_VERSION
+                SQLITE_SCHEMA_VERSION
             );
             super::super::background_job_dispatch::verify_sqlite(&db)
                 .expect("published command dispatch");

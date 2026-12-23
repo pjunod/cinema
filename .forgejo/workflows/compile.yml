@@ -11,8 +11,9 @@ name: Compile
 # A request is either a command or a development check of Rust unit tests
 # (`ci-fleet compile submit --units`): `units` names unit crates, and
 # `units_filter` optionally narrows them to a nextest filterset. A check runs
-# exactly those tests with the lane shard's harness. The workspace scope
-# also matches the lane's Cargo features and publishes adoptable passes
+# exactly those tests with the lane shard's harness and the lane's Cargo
+# features. The workspace scope also matches the lane's feature unification
+# across the whole workspace and publishes adoptable passes
 # (docs/ci/RUST-UNIT-FANOUT.md §4a). A units check never runs a command.
 # This file is a key input of every crate (rust-unit-inputs.toml).
 on:
@@ -120,8 +121,20 @@ jobs:
         env:
           COMMIT: ${{ inputs.commit }}
         run: test "$(git rev-parse HEAD)" = "$COMMIT"
+      # The gate's profile, not the default one: the default rule allows one
+      # Cargo job per 12 GiB, so this 20 GiB, four-CPU VM built with one job and
+      # left three CPUs idle (run 19260: a workspace build took 1371 s). `check`
+      # gives the split workspace's measured four jobs only where the container
+      # has the machine to itself, as in a leased VM, and one job anywhere else.
+      # Four jobs were measured on test builds; a `command` that builds an
+      # optimised or release profile can pass its own `-j`.
+      # The script is the submitted snapshot's, and one from before the `check`
+      # profile refuses the argument without printing a value: it then sizes
+      # itself the way it always has.
       - name: Size Cargo parallelism from the container's limits
-        run: python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"
+        run: |
+          python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV" ||
+            python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"
       - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-native-deps
         with:
@@ -256,6 +269,10 @@ jobs:
           UNITS: ${{ inputs.units }}
           UNITS_SCOPE: ${{ inputs.units_scope || 'targeted' }}
           UNITS_FILTER: ${{ inputs.units_filter }}
+          # Unit tests build unstamped, as the lane's archive does (the Cargo
+          # cache action, "Leave lint and unit-test builds unstamped"). A
+          # `command` build keeps the real stamp: it may be a binary to run.
+          PLURX_BUILD_UNSTAMPED: "1"
         run: |
           set -euo pipefail
           mkdir -p target/rust-units
@@ -265,12 +282,19 @@ jobs:
               read -r -a crates <<< "$UNITS"
               packages=()
               for crate in "${crates[@]}"; do packages+=(--package "$crate"); done
+              # plurxd/cluster cannot be named unless plurxd is selected, so each crate
+              # gets its own features the lane's workspace build turns on: plurxd/cluster's
+              # and the other members' dependency specs' (plurxd-http/cluster,
+              # plurx-core/hiqlite-store, plurx-core/fixtures, ...).
+              features="$(python3 -m validation.rust_units devcheck-features --crates "$UNITS")"
+              for feature in $features; do packages+=(--features "$feature"); done
               ;;
-            workspace) packages=(--workspace --exclude plurx-cluster-check) ;;
+            # The lane archive's own selector and features (rust-units.yml; a test keeps them equal).
+            workspace) packages=(--workspace --exclude plurx-cluster-check --features plurxd/cluster) ;;
           esac
           echo "archive build scope: $UNITS_SCOPE (${packages[*]})"
           echo "archive filterset: $filter"
-          cargo nextest archive --locked "${packages[@]}" \
+          RUST_MIN_STACK=16777216 cargo nextest archive --locked "${packages[@]}" \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           list() {
             cargo-nextest nextest list --archive-file target/rust-units/archive.tar.zst \
@@ -283,7 +307,8 @@ jobs:
             matching=(--matching target/rust-units/matching.json)
           fi
           python3 -m validation.rust_units devcheck-plan --crates "$UNITS" \
-            --listing target/rust-units/listing.json "${matching[@]}"
+            --listing target/rust-units/listing.json --archive target/rust-units/archive.tar.zst \
+            "${matching[@]}"
       # Exits nonzero only when the tests could not run; failures go into the receipts.
       - name: Run the named tests
         id: units-run
@@ -534,6 +559,13 @@ jobs:
           SCCACHE_TOOL: ${{ steps.compiler-cache.outputs.tool }}
         run: |
           "$SCCACHE_TOOL" --stop-server
+      # One line per run: the sized job count, and the container's peak memory,
+      # OOM kills and memory pressure over the whole job (the command or the
+      # tests included, not the build alone).
+      - name: Report the build's memory use
+        if: always()
+        continue-on-error: true
+        run: python3 scripts/ci-cargo-jobs --report
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         continue-on-error: true

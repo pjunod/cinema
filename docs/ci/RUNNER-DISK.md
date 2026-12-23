@@ -103,20 +103,20 @@ The current nonvoter capacity and voter bounds below supersede this earlier reci
 ### Dedicated nonvoter compiler capacity
 
 Two labels promise the same 20 GiB / 4 CPU / cpuset 0-3 / 4096 PIDs /
-no-swap box. `ci-nonvoter-release-amd64` pins the publishing jobs that ran on heavy (the AMD
-legs of `publish_main`, the release image and the media runtime, and the Linux
-player APT releases) to one fixed build host: the repository-only
-`gha-lab1-plurx-heavy-01` worker, its only carrier. `ci-nonvoter-heavy-amd64`
-is the multi-host heavy test pool for host-mode jobs, `package_smoke` and the
-other heavy test lanes; that same lab1 worker is its only carrier until
-another host qualifies (see `validation/runner-fleet.toml` for how a carrier
-joins).
+no-swap box. `ci-nonvoter-release-amd64` routes the AMD64 image and media runtime
+publishers and the Linux player APT releases to qualified repository-only
+workers on lab1 and jump1. Each physical nonvoter carries one release worker.
+Verify effective cgroups for the runner, Docker and BuildKit and record a
+successful bounded pickup before enrolling a carrier. `ci-nonvoter-heavy-amd64`
+is the separate heavy test pool for host-mode jobs, `package_smoke` and the
+other heavy test lanes. The Incus nightly jobs still require the lab1
+worker's heavy and Incus labels together. See `validation/runner-fleet.toml`
+for how a carrier joins.
 Forgejo registrations 62 (`gha-lab1-plurx-heavy-02`) and 63
 (`gha-lab2-plurx-heavy-01`) left CI eligibility on 2026-11-13: 62 shared
 `lab1`'s 20 GiB parent slice with 01; 63's service had a 20 GiB bound inside
 an Android guest with ~10 GiB actual memory. Both are stopped and disabled;
-registrations and caches remain. The capacity-one lab1 worker and existing
-lab2 Store worker remain the two physical `ci-nonvoter-store` carriers.
+registrations and caches remain. The roster also records the Store roles on lab1 and jump1 (lab2's Store slot retired on 2026-12-19, when the host became the Forgejo host).
 The older `lab1` organization registration stays under maintenance labels,
 and its three previous GitHub/Forgejo schedulers remain stopped. Preserve
 those registrations and their private rollback backups.
@@ -124,14 +124,13 @@ those registrations and their private rollback backups.
 #### Compile pool: `ci-nonvoter-compile-amd64`
 
 The three `rust_compile` gates and `cluster_daemon` request this pool. Their `container.options` and first-step cgroup check pin the same
-4-CPU / 20 GiB box on any carrier: lab1's heavy worker (which carries both
-labels) and the capacity-one carriers on x1e, intelmac and lab3 (the plurx
-learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
+4-CPU / 20 GiB box on any carrier, including lab1, jump1, x1e, intelmac and
+lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
 paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs, the receipt-pinned unit suite
 `check` (its job block digest is `validation/workspace_rust_continuation.py`
 `CURRENT_JOB`) and the disk-gated `web_layout`/`vod_web` pair stay on the
 heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
-the single-carrier `ci-nonvoter-release-amd64`. lab5 shares 30 GiB and cores 0-3 with other runners
+the dedicated `ci-nonvoter-release-amd64` pool. lab5 shares 30 GiB and cores 0-3 with other runners
 and a `plurxd`; its worker adds `--oom-score-adj=500` so the kernel picks a CI
 container before `plurxd`. Watch lab5 memory and root disk.
 
@@ -194,12 +193,13 @@ sudo systemctl set-property user-1000.slice MemoryHigh=4G MemoryMax=6G MemorySwa
 ```
 
 Each guest runner's `config.yml` keeps `capacity: 1`,
-`shutdown_timeout: 30m`, `CARGO_BUILD_JOBS: "1"` and `RUST_TEST_THREADS: "2"`
+`shutdown_timeout: 3h`, `CARGO_BUILD_JOBS: "1"` and `RUST_TEST_THREADS: "2"`
 under `runner.envs`, plus the table's resource flags under `container.options`.
 Its `20-resource-budget.conf` systemd drop-in sets `MemoryHigh=6G`,
 `MemoryMax=7G`, `MemorySwapMax=7G`, `CPUQuota=300%`. Coverage uses 5G/6G/4G
 and 200% CPU. Both set
-`Restart=always`, `RestartSec=5` and `TimeoutStopSec=30min`. Reconcile again after a job finishes to apply a deferred restart; do not
+`Restart=always`, `RestartSec=5`, `KillMode=mixed` and `TimeoutStopSec=181min`
+(why: ["A stop waits for the job"](#a-stop-waits-for-the-job)). Reconcile again after a job finishes to apply a deferred restart; do not
 stop a daemon or reboot a VM with a live job.
 
 [`deploy/runner-recovery/`](../../deploy/runner-recovery/) installs a
@@ -217,7 +217,8 @@ The watchdog leaves alone any VM with a marker in
 `/var/lib/plurx-runner-watchdog/paused/` (it reports who paused it), and
 `plurx-runner-watchdog --vm <name>` runs one VM's pass on demand.
 [ci-fleet](http://forge.lan:3000/noirr/ci-fleet)'s Drain, Resume and Start VM use exactly these two;
-a drained runner is stopped only once it is idle.
+a drained runner is stopped at once when its unit and config let it finish its
+job, and otherwise once it is idle ([why](#a-stop-waits-for-the-job)).
 
 The reconciliation command keeps each existing registration and config credentials,
 backs up config with mode 0600, activates persistent guest swap, applies
@@ -225,9 +226,15 @@ capacity/build/container/service budgets,
 updates active job containers immediately and records a pending restart when
 configuration changes. It restarts only with no `ACTIONS-TASK-` containers and
 no direct runner children; a pending marker survives until an idle pass.
-Stopping a container runner can cancel its job even with a long stop timeout. The JSON carries
+Stopping a runner can cancel its job even with a long systemd stop timeout, because
+the process keeps the `shutdown_timeout` it started with. A busy retired runner is
+therefore only disabled and reported under `retire_pending`. It keeps taking jobs
+until a later run of the command finds it idle, and any job container on the guest
+counts as busy. A job accepted between that check and the stop still gets only the
+old grace. The JSON carries
 explicit labels and retired duplicate units. A coverage guest retires all GitHub
-runner services as well; reconciliation refuses while a GitHub worker is active.
+runner services as well; reconciliation refuses to run while one is
+to be retired and a GitHub worker is active.
 Ansible skips GitHub registration for this guest so a later registration run
 cannot restore an old general runner.
 
@@ -327,7 +334,7 @@ directory and loaded it again, and the runner was back `idle` in Forgejo
 twenty seconds later.
 
 One difference there is not cosmetic. `systemctl stop` drains — the Linux
-installer raises `TimeoutStopSec` to thirty minutes so that it can — and
+installer raises `TimeoutStopSec` to 181 minutes so that it can — and
 `launchctl bootout` does not: SIGTERM, then SIGKILL about twenty seconds later,
 which on that runner is a killed Xcode build. So on macOS the idle check is the
 whole safety mechanism rather than a courtesy, and it is stricter: the daemon
@@ -385,7 +392,12 @@ state it decides `within budget` and deletes nothing. Then, only if the Docker
 filesystem is still under its reserve, it prunes stopped containers older than a week, images
 unused for two weeks, and daemon build cache older than a week. If still short
 and no job container has appeared, it finishes step 2 below (all daemon build
-cache, dangling images). Named `plurx-<runner>` buildx builders are untouched.
+cache, dangling images). If the host is still under its reserve after that,
+it removes idle named `plurx-<runner>` BuildKit state volumes
+(`buildx_buildkit_plurx-<runner>0_state` that no container mounts), oldest
+first, and stops as soon as the reserve is met. A builder in use is never
+touched: Docker refuses to remove a volume a container mounts. The receipt
+counts these as `builder_states`.
 
 On Linux, a cache smaller than 1 GiB is left warm unless deleting it can close
 the measured free-space gap. A Forgejo container in the created, running,
@@ -534,6 +546,33 @@ half a 78 GB guest, so that demand would be reported and ignored. Placement
 must provide the room. `test_no_lane_asks_for_more_disk_than_the_janitor_reserves`
 names and counts these exceptions, and fails if another lane copies the bar.
 
+### Every pruner keeps the job's reserve, not only the janitor
+
+The band above was closed in the janitor in September and left open in the two
+in-job pruners. `scripts/ci-cache-prune` (Cargo) and `scripts/ci-buildkit-prune`
+(the packaging lane's named builder) each kept 20 % of the filesystem free, and
+`ci-buildkit-prune` kept nothing at all when the runner could not enter the
+Docker root (root:root 0710), which is every Linux runner whose jobs run as
+`runner`. On 2026-12-19 `gha-lab1-plurx-heavy-01` showed the result: a 117 GiB
+guest holding a 30 GiB Cargo cache, ~16 GiB of images and a 34 GiB BuildKit
+state, each inside its own budget, with 22 G free. Every Rust job was refused
+(`22G available at /workspace/noirr/plurx, need 25G`), plurx lane runs 17238
+and 17244 among them. The janitor pruned everything it was allowed to and
+reported that pruning could not reach the reserve. The builder's state lived in
+a volume it was not allowed to take, and the in-job pruner that could shrink it
+runs only at the end of a packaging job. That runner was getting no packaging
+jobs.
+
+Now all three use one reserve: `max(their share rule, the job's disk
+requirement)`, with the requirement dropped on a filesystem too small to free
+it (the janitor's `floor_kb_for` rule). `ci-buildkit-prune` measures the space
+from inside the builder container, which is where `--min-free-space` is
+enforced, and falls back to the Docker root. Both in-job pruners report a
+reserve they cannot restore as a warning, not a failed job. What holds the rest
+of the disk is outside their caches, and the next build is guarded by
+`ci-require-disk` anyway. The janitor is the one that reaches the rest,
+including idle BuildKit state, as described above.
+
 ### Two side effects of raising the reserve, stated rather than discovered
 
 - **Docker prunes sooner.** The Docker block calls the same `floor_kb_for`, so
@@ -554,9 +593,43 @@ cat /var/lib/plurx-ci-janitor/last-run.json      # the last pass, in one line
 plurx-ci-janitor --dry-run                       # decide out loud, delete nothing
 ```
 
-The installer also drops `TimeoutStopSec=30min` onto every runner unit. Without
-it systemd kills a running job ninety seconds into a graceful stop, and the
-janitor becomes the thing that breaks CI.
+### A stop waits for the job
+
+The installer also drops `KillMode=mixed` and `TimeoutStopSec=181min` onto every
+runner unit; `plurx-runner-reconcile` writes the same two into its guests.
+Without them systemd signals the job's own processes along with the runner and
+kills whatever is left ninety seconds later, and the janitor becomes the thing
+that breaks CI.
+
+- **`KillMode=mixed`** sends SIGTERM to the runner alone. It stops taking jobs
+  and finishes the one it has, for up to its `runner.shutdown_timeout`.
+- **181 minutes** is the longest job, `runner.timeout` (3h unless set), plus a
+  minute, so systemd never cuts a drain short. It was thirty minutes, which
+  outlasted the ninety-second default but not a long job. The reconciler
+  derives a longer value from a longer `runner.timeout`; on a host with only the
+  janitor installer, such a runner needs one in a later drop-in.
+- **`runner.shutdown_timeout`** must be at least `runner.timeout` too. The
+  reconciler writes `3h`, or more where the config already asks for more. The janitor installer does not edit runner configs:
+  ci-fleet's agent raises the value once the unit leaves room for it, with one
+  drain and restart per runner. A process uses the value it started with, so
+  the old one applies until that restart.
+
+On a reconciled guest, run the reconciler too: its `20-resource-budget.conf`
+sorts after the janitor's `10-graceful-stop.conf`, so an old one there wins.
+
+With all three, ci-fleet's Drain stops a busy runner at once, and the runner
+takes no further job. Without them the agent waits for a moment with no job, and
+the runner can take another until then.
+
+An idle runner still stops at once. With all three in effect, `systemctl stop` or
+`restart` on a busy one blocks for as long as the job runs, so use `--no-block` or drain it first.
+**Drain before a reboot as well**: systemd forces a reboot or power-off through
+after 30 minutes (`JobTimeoutSec` on `reboot.target`) whatever a unit asks for,
+so the longer value neither delays a reboot further nor protects a job past it.
+
+The janitor's own cache reset is stricter than this and unchanged: it needs a
+drain longer than the job limit that also fits its 20-minute stop budget
+(`PLURX_JANITOR_STOP_TIMEOUT`), so a runner with a 3h limit defers the reset.
 
 ## What this deliberately does not do
 
@@ -585,9 +658,11 @@ janitor becomes the thing that breaks CI.
 
 `tests/operations/test_ci_cache.py` — that the runner-local path is what a
 self-hosted runner takes, that no rollout input can move it, that the floor
-stays satisfiable on a 78 GiB volume, and that the audit reports and never
-deletes. `tests/operations/test_ci_janitor.py` — that the janitor leaves a
+stays satisfiable on a 78 GiB volume and keeps a job's 25 GiB on one, that the
+BuildKit reserve is measured in the builder and is never below a job's, and
+that the audit reports and never deletes. `tests/operations/test_ci_janitor.py` — that the janitor leaves a
 cache inside its budget completely alone, resets an over-budget one whole,
-never touches a working runner, never leaves a runner stopped, and refuses a
-`cache.dir` that is not one. `tests/operations/test_contracts.py` pins the same
+never touches a working runner, never leaves a runner stopped, refuses a
+`cache.dir` that is not one, and takes idle BuildKit state only below the
+reserve, oldest first, never a builder in use or one that is not plurx's. `tests/operations/test_contracts.py` pins the same
 shape per lane.

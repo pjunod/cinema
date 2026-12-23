@@ -5332,6 +5332,175 @@ async fn live_hevc_copy_preserves_leading_picture_timestamps() {
     }
 }
 
+/// A copied broadcast sets its own rate. Once the split is published, a second
+/// above the peak its master declared keeps playing; a pair whose clocks
+/// disagree still ends it.
+#[tokio::test]
+async fn a_busy_copied_second_keeps_a_published_live_split() {
+    let root = crate::test_tempdir().expect("live split fixture");
+    let input = root.path().join("tuner.ts");
+    let system = SystemInfo {
+        ffmpeg: plurx_core::testfixtures::ffmpeg(),
+        ..SystemInfo::default()
+    };
+    // Quiet for five seconds, then noise.
+    let source = tokio::process::Command::new(&system.ffmpeg)
+        .args([
+            "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=30",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", "8.1",
+            "-vf", "noise=alls=100:allf=t:enable='gte(t,5)'",
+            "-c:v", "libx265", "-preset", "ultrafast", "-x265-params",
+            "pools=1:frame-threads=1:keyint=30:min-keyint=30:scenecut=0:open-gop=0:bframes=0:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            "-c:a", "ac3", "-f", "mpegts",
+        ])
+        .arg(&input)
+        .output()
+        .await
+        .expect("create synthetic broadcast");
+    assert!(
+        source.status.success(),
+        "{}",
+        String::from_utf8_lossy(&source.stderr)
+    );
+
+    let mut delivery = test_encode_delivery(96);
+    delivery.source.video_codec = Some("hevc".into());
+    delivery.source.width = Some(160);
+    delivery.source.height = Some(96);
+    delivery.output.width = 160;
+    delivery.output.video_codec = "hevc".into();
+    delivery.output.container = "fmp4".into();
+    delivery.video_action = LiveTrackAction::Copy;
+    delivery.packaging = LivePackaging::Fmp4;
+    let mut plan =
+        LiveTvTranscodePlan::new(&system, delivery.clone(), None, None).expect("copy plan");
+    plan.split_av = true;
+    let written = crate::test_tempdir().expect("live HLS output");
+    let encoded = live_ffmpeg_command(&system, &plan, written.path())
+        .expect("live HEVC copy command")
+        .stdin(std::process::Stdio::from(
+            std::fs::File::open(&input).expect("reopen tuner input"),
+        ))
+        .output()
+        .await
+        .expect("run live HEVC copy");
+    assert!(
+        encoded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&encoded.stderr)
+    );
+    let inventory = inspect_scratch(written.path())
+        .await
+        .expect("inspect live output")
+        .expect("published playlist");
+    let playlist = std::fs::read_to_string(written.path().join("index.m3u8")).expect("playlist");
+    let names = (inventory.media_sequence..=inventory.newest_listed().expect("listed media"))
+        .map(|sequence| inventory.segments[&sequence].0.clone())
+        .collect::<Vec<_>>();
+    assert!(names.len() >= 8, "{names:?}");
+    let bits = |name: &String| {
+        8 * std::fs::metadata(written.path().join(name))
+            .expect("segment size")
+            .len()
+    };
+    let quiet = names[..4].iter().map(bits).max().expect("quiet seconds");
+    let busy = bits(&names[6]);
+    delivery.max_bitrate_bps = Some(quiet * 3 / 2);
+    assert!(
+        busy > 2 * (quiet * 3 / 2 + 192_000),
+        "the fixture's busy second must exceed the peak: {busy} against {quiet}"
+    );
+
+    let (opening, _) = playlist
+        .split_once(names[3].as_str())
+        .expect("fourth segment is listed");
+    let opening = format!("{opening}{}\n", names[3]);
+    for skewed in [false, true] {
+        let served = crate::test_tempdir().expect("served live output");
+        let publish = |name: &str| {
+            std::fs::copy(written.path().join(name), served.path().join(name))
+                .expect("publish live object");
+        };
+        let (init, _) = inventory.init.as_ref().expect("fMP4 init");
+        publish(init);
+        names[..4].iter().for_each(|name| publish(name));
+        std::fs::write(served.path().join("index.m3u8"), &opening).expect("opening playlist");
+        let mut projection = split::Projection::default();
+        let opened = inspect_scratch(served.path())
+            .await
+            .expect("inspect opening")
+            .expect("opening playlist");
+        projection
+            .observe(served.path(), &delivery, &opened, true)
+            .await
+            .expect("inspect the opening pairs")
+            .expect("the quiet opening publishes a split");
+
+        names[4..].iter().for_each(|name| publish(name));
+        if skewed {
+            delay_audio(&served.path().join(&names[6]), 9_600);
+        }
+        std::fs::write(served.path().join("index.m3u8"), &playlist).expect("next playlist");
+        let next = inspect_scratch(served.path())
+            .await
+            .expect("inspect the busy seconds")
+            .expect("next playlist");
+        let observed = projection
+            .observe(served.path(), &delivery, &next, true)
+            .await;
+        if skewed {
+            assert!(
+                matches!(&observed, Err(LiveTvError::StreamFailed(reason)) if reason.contains("clocks do not prove")),
+                "{observed:?}"
+            );
+        } else {
+            let window = observed
+                .expect("a busy second is not a stream failure")
+                .expect("the split stays published");
+            let master = window.master();
+            let (_, video) = master.split_once("video/").expect("video rendition");
+            let (id, _) = video.split_once('/').expect("video rendition ID");
+            assert!(window
+                .object(split::Role::Video, id, next.newest_listed())
+                .is_some());
+
+            let mut busy_opening = split::Projection::default();
+            assert!(
+                busy_opening
+                    .observe(served.path(), &delivery, &next, true)
+                    .await
+                    .expect("a busy opening is not a stream failure")
+                    .is_none(),
+                "nothing is published yet, so the muxed output takes over"
+            );
+        }
+    }
+}
+
+/// Move the audio track (ID 2) of one fMP4 segment later by `ticks`.
+fn delay_audio(path: &Path, ticks: u64) {
+    let mut bytes = std::fs::read(path).expect("read segment");
+    let mut moved = 0;
+    let mut audio = false;
+    for at in 0..bytes.len().saturating_sub(16) {
+        match &bytes[at..at + 4] {
+            // Type, version and flags, then the track ID.
+            b"tfhd" => audio = bytes[at + 8..at + 12] == 2_u32.to_be_bytes(),
+            b"tfdt" if audio => {
+                assert_eq!(bytes[at + 4], 1, "64-bit decode time");
+                let field = at + 8..at + 16;
+                let time = u64::from_be_bytes(bytes[field.clone()].try_into().expect("tfdt"));
+                bytes[field].copy_from_slice(&(time + ticks).to_be_bytes());
+                moved += 1;
+                audio = false;
+            }
+            _ => {}
+        }
+    }
+    assert!(moved > 0, "the segment carries an audio fragment");
+    std::fs::write(path, bytes).expect("write skewed segment");
+}
+
 /// Live TV has no pre-body codec facts, so its plan freezes the explicit
 /// software-auto input contract instead of reusing a movie cache plan.
 #[test]
@@ -7953,6 +8122,110 @@ async fn a_refresh_with_no_cached_lineup_refuses_rather_than_storing_an_empty_gu
     let served = manager.guide_cache.read(&config, window).await;
     assert_eq!(served.channels.len(), 2);
     assert_eq!(served.matched_channels, 2);
+}
+
+/// A manager whose saved settings name an XMLTV source and whose lineup
+/// cache is warm: everything a refresh needs short of the source itself.
+async fn xmltv_refresh_manager(root: &Path) -> (Arc<LiveTvManager>, LiveTvConfig) {
+    let manager = test_manager(root);
+    seed_test_config(manager.as_ref()).await;
+    manager
+        .store
+        .put_settings(&[
+            (keys::LIVE_TV_GUIDE_SOURCE, "xmltv"),
+            (keys::LIVE_TV_XMLTV_URL, "http://10.42.4.7/guide.xml"),
+        ])
+        .await
+        .expect("seed the guide source");
+    let config = manager.config().await.expect("config");
+    assert_eq!(config.guide_source, GuideSource::Xmltv);
+    let mut snapshot = cache_test_snapshot(config.generation);
+    snapshot.channels = guide_lineup();
+    manager.cache.state.lock().await.snapshot = Some(CachedSnapshot {
+        generation: config.generation,
+        observed: tokio::time::Instant::now(),
+        snapshot,
+    });
+    (manager, config)
+}
+
+#[tokio::test]
+async fn a_refresh_from_a_source_that_answers_at_once_publishes_the_guide() {
+    // A guide server on the same machine answers in milliseconds, so the
+    // fetch, the parse and the renewal before publication all happen within
+    // one wall-clock second. The Live TV clock used to tick in whole seconds:
+    // the renewal then asked for the expiry the lease already had, the store
+    // refused it, and the refresh reported an expired authority every time.
+    let root = crate::test_tempdir().expect("scratch root");
+    let (manager, config) = xmltv_refresh_manager(root.path()).await;
+    *manager
+        .instant_xmltv_document
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+        br#"<tv>
+              <channel id="c1"><display-name>7.1</display-name></channel>
+              <programme channel="c1" start="20260913120000 +0000" stop="20260913123000 +0000">
+                <title>Kitchen Table</title>
+              </programme>
+            </tv>"#
+            .to_vec(),
+    );
+
+    // Several in a row: one refresh could straddle a second boundary by
+    // luck, and each of these must also leave the lease free for the next.
+    for attempt in 0..5 {
+        let guide = manager
+            .refresh_guide(&config, true)
+            .await
+            .unwrap_or_else(|error| panic!("refresh {attempt} failed: {error}"));
+        assert_eq!(guide.matched_channels, 1);
+    }
+    assert!(
+        manager.local_guide_view(&config).await.is_some(),
+        "the refreshed guide is the one served"
+    );
+}
+
+#[tokio::test]
+async fn a_refresh_whose_source_fails_at_once_reports_the_source_not_the_lease() {
+    // A source that is refused straight away fails inside the same second
+    // too. The operator needs that failure, not a claim about authority.
+    let root = crate::test_tempdir().expect("scratch root");
+    let (manager, _) = xmltv_refresh_manager(root.path()).await;
+    manager
+        .store
+        .put_settings(&[(keys::LIVE_TV_XMLTV_URL, "http://localhost:9/guide.xml")])
+        .await
+        .expect("point the guide at a refused source");
+    let config = manager.config().await.expect("config");
+
+    let error = manager
+        .refresh_guide(&config, true)
+        .await
+        .expect_err("a loopback source is refused");
+    let message = format!("{error}");
+    assert!(
+        matches!(error, LiveTvError::InvalidConfig(_)),
+        "the source's own failure is reported: {message}"
+    );
+    assert!(!message.contains("authority"), "{message}");
+}
+
+#[test]
+fn the_live_tv_clock_ticks_in_milliseconds() {
+    // Eight distinct readings. A clock that ticks in whole seconds takes
+    // seven seconds to produce them, and every one is a multiple of 1000.
+    let mut readings = vec![resource::now_ms()];
+    while readings.len() < 8 {
+        let reading = resource::now_ms();
+        if Some(&reading) != readings.last() {
+            readings.push(reading);
+        }
+    }
+    assert!(
+        readings.iter().any(|reading| reading % 1000 != 0),
+        "{readings:?}"
+    );
 }
 
 #[tokio::test]

@@ -19,11 +19,14 @@ systemctl daemon-reload
 systemctl enable --now plurx-ci-janitor.timer
 
 # A graceful stop must outlive a running job, or systemd kills the job at its
-# default 90 seconds and the janitor becomes the thing that breaks CI.
-for unit in $(systemctl list-units --type=service --no-legend --all 'forgejo-runner*' | awk '{ print $1 }'); do
+# default 90 seconds and the janitor becomes the thing that breaks CI. A job may
+# run for `runner.timeout` (3h unless set), so systemd waits a minute longer.
+# KillMode=mixed sends SIGTERM to the runner alone: it stops taking jobs and
+# finishes the one it has, whose processes the default would signal as well.
+for unit in $(systemctl list-units --type=service --no-legend --plain --all 'forgejo-runner*' | awk '{ print $1 }'); do
   dropin="/etc/systemd/system/${unit}.d"
   mkdir -p "$dropin"
-  printf '[Service]\n# A runner must finish the job it is running before it stops.\nTimeoutStopSec=30min\n' \
+  printf '[Service]\n# A runner must finish the job it is running before it stops.\nKillMode=mixed\nTimeoutStopSec=181min\n' \
     > "$dropin/10-graceful-stop.conf"
 done
 systemctl daemon-reload

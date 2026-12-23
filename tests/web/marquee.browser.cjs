@@ -50,6 +50,8 @@ async function fixture(browser,options={}){
   else if(/^\/items\/\d+$/.test(key)){const item=items.find(i=>i.id===Number(key.split("/")[2]));data={item,files:files(item.id),ancestors:[],children:[]};}
   else if(key==="/search")data={items,total:items.length};
   else if(key==="/dvr/reminders/due")data=[];
+  else if(options.liveTv&&key==="/live-tv/channels")data={channels:options.liveTv.channels,protocols:[1,2],freshness:"fresh"};
+  else if(options.liveTv&&key==="/live-tv/guide")data={source:"xmltv",freshness:"fresh",channels:options.liveTv.guide};
   else if(key==="/dvr/overview")data={counts:{},active:[],availability:"complete"};
   else if(key==="/activity")data={streams:2,scanning:0};
   else if(key==="/cluster/nodes")data=cluster;
@@ -289,5 +291,73 @@ test("TV focus is white in the player and Live TV hosts; the tab pill never runs
   await page.evaluate(()=>{document.getElementById("mq-test-card").remove();document.getElementById("modal").classList.remove("open");setLayout("classic");});
   assert.equal(await page.evaluate(()=>document.documentElement.dataset.marqueeSurface),undefined,"the root surface leaves with Marquee");
   assertClean(errors);
+ }finally{await browser.close();}
+});
+const liveTv=()=>{
+ const now=Math.floor(Date.now()/1000),stations=["Coastline","Harbor News","Northfield 24","Public Television of the Greater Bay","Kids","Films","Sport"];
+ return {channels:stations.map((name,i)=>({id:"c"+i,guide_number:String(203+i),guide_name:name,support:"ready",drm:false})),
+  guide:stations.map((name,i)=>({id:"c"+i,programmes:[{title:i===1?"An evening report whose title is far too long for one narrow line":"Programme "+(i+1),start:now-600,end:now+2400},{title:"Weather at seven, with the long-range outlook",start:now+2400,end:now+6000}]}))};
+};
+async function miniGuide(browser,{width,height,tv,mode}){
+ const run=await fixture(browser,{viewport:{width,height},tv,mode,liveTv:liveTv()}),{page}=run;
+ await page.goto("http://marquee.test/#/live-tv");await page.waitForFunction(()=>typeof LIVE_TV!=="undefined"&&LIVE_TV.guide&&LIVE_TV.channels.length===7);
+ // The shipped overlay painter over a selected channel; no tuner is opened.
+ await page.evaluate(()=>{LIVE_TV.selected="c1";const host=liveTvHost();host.hidden=false;document.getElementById("live-tv-status").hidden=true;liveTvSetMode("full");document.getElementById("live-tv-video").addTextTrack("captions","English CC1","en");liveTvRefreshCaptionControls();liveTvReveal();liveTvPaint();});
+ return run;
+}
+// Paint, add the technical line (a real one needs a tuner's status) and
+// measure in one turn, so a repaint cannot drop the line in between.
+const measureMiniGuide=page=>page.evaluate(()=>{
+ liveTvPaint();document.querySelector(".lth-tech").textContent="1080i · H.264 · AAC stereo · 6.4 Mbps";
+ const all=s=>Array.from(document.querySelectorAll("#live-tv-overlay "+s)),shown=e=>e.getClientRects().length>0,box=e=>e.getBoundingClientRect();
+ const hit=(a,b)=>a.left<b.right-1&&b.left<a.right-1&&a.top<b.bottom-1&&b.top<a.bottom-1;
+ const top=box(all(".lth-top")[0]),bottom=box(all(".lth-bottom")[0]),caption=document.querySelector(".lth-captions"),c=box(caption);
+ const text=all("*").filter(e=>shown(e)&&Array.from(e.childNodes).some(n=>n.nodeType===3&&n.textContent.trim()));
+ return {rows:all(".lth-card").filter(shown).map(e=>({id:e.dataset.channel,programme:box(e.querySelector("small")).width})),
+  outside:all("*").filter(e=>shown(e)&&(box(e).left<-1||box(e).right>innerWidth+1)).map(e=>e.className||e.tagName),
+  covered:all(".lth-acts button").some(a=>hit(box(a),box(all(".lth-now")[0]))),panels:hit(top,bottom),
+  captions:shown(caption),captionHit:hit(c,top)||hit(c,bottom),smallest:Math.min(...text.map(e=>parseFloat(getComputedStyle(e).fontSize)))};
+});
+test("Live TV mini-guide keeps every row's programme, actions and type readable on TV, desktop and phone",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  for(const [width,height,tv,mode] of [[1920,1080,true,"dark"],[1920,1080,true,"light"],[1280,720,true,"dark"],[1440,900,false,"dark"],[1440,900,false,"light"],[1024,768,false,"dark"],[840,900,false,"dark"],[700,900,false,"dark"],[390,844,false,"dark"],[390,844,false,"light"],[320,700,false,"dark"],[844,390,false,"dark"],[667,375,false,"dark"]]){
+   const where=`${tv?"TV":"web"} ${width}x${height} ${mode}`,{page,errors}=await miniGuide(browser,{width,height,tv,mode});
+   for(const preview of [false,true]){
+    if(preview)await page.evaluate(()=>{liveTvPreviewChannel(1);liveTvPreviewChannel(1);});
+    const state=await measureMiniGuide(page),at=where+(preview?" with a preview":"");
+    assert.deepEqual(state.rows.map(r=>r.id),preview?["c0","c1","c2","c3"]:["c0","c1","c2"],at+": the channel, its neighbours and any preview");
+    assert.ok(state.rows.every(r=>r.programme>=120),at+": every row shows its programme "+JSON.stringify(state.rows));
+    assert.deepEqual(state.outside,[],at+": nothing runs off the screen");
+    assert.equal(state.covered,false,at+": actions do not cover the channel banner");
+    assert.equal(state.panels,false,at+": banner and rows stay apart");
+    assert.equal(state.captions,true,at+": captions are offered");assert.equal(state.captionHit,false,at+": captions sit clear of the banner and rows");
+    if(tv)assert.ok(state.smallest>=24,at+": smallest text "+state.smallest);
+   }
+   assert.deepEqual(await page.evaluate(()=>({preview:LIVE_TV.preview,selected:LIVE_TV.selected})),{preview:"c3",selected:"c1"},where+": a preview does not tune");
+   const id=`${tv?"tv-":""}${mode}-${width}x${height}`;
+   await capture(page,"mini-guide-"+id,{layout:"marquee",theme:"marquee",appearance:mode,rendering:"tv-live"});
+   await page.evaluate(()=>liveTvGuideSheet());
+   const sheet=await page.evaluate(()=>{const e=document.getElementById("live-tv-sheet"),probe=document.createElement("i");probe.style.cssText="color:var(--text);background:var(--panel)";e.append(probe);const p=getComputedStyle(probe),s=getComputedStyle(e),want=[p.backgroundColor,p.color],got=[s.backgroundColor,getComputedStyle(e.querySelector(".section")).color];probe.remove();const sizes=Array.from(e.querySelectorAll("*")).filter(n=>n.textContent.trim()).map(n=>parseFloat(getComputedStyle(n).fontSize));return {want,got,smallest:Math.min(...sizes),solid:!/rgba|\//.test(s.backgroundColor),captions:document.querySelector(".lth-captions").getClientRects().length};});
+   if(tv)assert.ok(sheet.smallest>=24,where+": smallest sheet text "+sheet.smallest);
+   assert.deepEqual(sheet.got,sheet.want,where+": the sheet takes the palette");assert.equal(sheet.solid,true,where+": the sheet is solid");assert.equal(sheet.captions,0,where+": captions do not sit on the sheet");
+   await capture(page,"mini-guide-sheet-"+id,{layout:"marquee",theme:"marquee",appearance:mode,rendering:"tv-live, On now sheet"});
+   await page.evaluate(()=>liveTvGuideSheet());
+   assert.equal(await page.evaluate(()=>document.querySelector(".lth-captions").getClientRects().length),1,where+": captions return with the picture");
+   assertClean(errors);await page.close();
+  }
+ }finally{await browser.close();}
+});
+test("Live TV captions keep their place in the dock and beside Playback info on the TV surface",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  for(const [width,height] of [[1920,1080],[1280,720]]){
+   const {page,errors}=await miniGuide(browser,{width,height,tv:true,mode:"dark"});
+   const right=await page.evaluate(()=>{const host=liveTvHost();host.classList.add("pi-docked");const r=document.querySelector(".lth-captions").getBoundingClientRect().right,o=document.getElementById("live-tv-overlay").getBoundingClientRect().right;host.classList.remove("pi-docked");return {captions:r,overlay:o};});
+   assert.ok(right.overlay<width&&right.captions<=right.overlay,width+": clear of the docked panel "+JSON.stringify(right));
+   const dock=await page.evaluate(()=>{liveTvSetMode("dock");const layout=document.documentElement.dataset.layout,place=()=>{const c=document.querySelector(".lth-captions"),b=c.getBoundingClientRect(),v=document.getElementById("live-tv-video").getBoundingClientRect();return {top:b.top-v.top,right:v.right-b.right,font:getComputedStyle(c).fontSize,inside:b.bottom<=v.bottom};};const marquee=place();document.documentElement.dataset.layout="classic";const classic=place();document.documentElement.dataset.layout=layout;return {marquee,classic};});
+   assert.equal(dock.marquee.inside,true,width+": captions stay on the docked picture");assert.deepEqual(dock.marquee,dock.classic,width+": the dock's selector is the shared one");
+   assertClean(errors);await page.close();
+  }
  }finally{await browser.close();}
 });

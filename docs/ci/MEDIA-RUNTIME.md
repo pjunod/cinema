@@ -17,7 +17,7 @@ dependency closure contains no APT installs, FFmpeg compilation or subtitle
 engine compilation. A cold application build downloads image layers and Rust
 crates; it does not contact the Debian snapshot service.
 
-`Dockerfile.media-runtime` owns the Debian snapshot, FFmpeg and driver packages,
+`docker/Dockerfile.media-runtime` owns the Debian snapshot, FFmpeg and driver packages,
 static probe, VMAF scorer, subtitle recognizer, the service account, and the
 DV helper *dependencies*: FFmpeg, libplacebo and libdovi built from pinned
 sources, published with the compiler and headers the helpers need. It also
@@ -51,7 +51,8 @@ The dependency image records the files it was built from
 (`/opt/dv-dependencies/build-inputs.sha256`, printed by
 `tools/dv_processing/dependency-inputs.sh`): the dependency recipe, the decoder
 patch, the Python build requirements, the renderer source fetcher (libplacebo
-7.387 and its Vulkan headers), the parser preparation script and its lock
+7.387 and its Vulkan headers, and glslang 16.6.0 with the SPIRV-Tools and
+SPIRV-Headers revisions it names), the parser preparation script and its lock
 (`tools/dv_processing/prepare-dovi-source.sh`, `dovi_tool.Cargo.lock`) and
 every file but the Markdown of the vendored `dolby_vision` and
 `bitvec_helpers` crates libdovi is built from. `Dockerfile` records the same
@@ -125,6 +126,30 @@ always requires the same digest to be available anonymously from the canonical
 public repository before updating source. Publish publicly first, then commit
 the source update. A missing base fails at image resolution; application builds
 never fall back to rebuilding it.
+
+## glslang 16.6.0 for the DV dependencies — 2026-12-20
+
+The dependency image now builds glslang 16.6.0 and SPIRV-Tools from pinned
+sources rather than Debian's glslang 12. glslang 12 cannot target Vulkan 1.4,
+so SPIRV-Tools rejected every shader and libplacebo handed the driver
+unoptimized SPIR-V. Forgejo run 17648 built both platforms from `5ee22cdeb`
+with `audited_amd64` enabled. Only the dependency image changed; the runtime
+pin stays as it was on 2026-12-13.
+
+| Image | Index | linux/amd64 | linux/arm64 |
+|---|---|---|---|
+| DV build dependencies | `sha256:b272a13b6e345c496cf9b3943eefdb11bf5cab99c6fc99bcc99d1508c1a3263e` | `sha256:285581e018d7394a88acf435f5c28602f2b40cdc2e634cdcdbd29425dee0d8e0` | `sha256:18973bc5a641f9474c03e6260f35cd8ae3ed28691e4ee1f526584dcd72dba9fd` |
+
+This time `media-runtime-public.yml` did the public copy (GitHub run
+50575990546), with the owner's approval. A single-job GitHub runner was
+registered on a claimed lab host, ran that one job, and removed itself. No
+Forgejo credential went to GitHub. The index was first copied into a temporary
+registry on that host, listening only on 127.0.0.1, which has no
+authentication. The workflow read from that registry with
+`source_insecure=true`, so `MEDIA_RUNTIME_SOURCE_TOKEN` held only a random
+placeholder, and it was deleted after the run. `pin-dv-dependencies` ran on a
+host with Docker; this Mac has none. It verified the index anonymously and
+read the input record from both platform images.
 
 ## Jellyfin FFmpeg 8.1.3-2 with Dolby feature flags — 2026-12-13
 

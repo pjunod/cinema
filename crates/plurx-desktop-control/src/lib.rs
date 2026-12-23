@@ -33,6 +33,8 @@ pub mod supervisor;
 #[cfg(unix)]
 pub mod transaction;
 #[cfg(unix)]
+pub mod uninstall;
+#[cfg(unix)]
 pub mod update;
 
 pub fn unsupported_entry() -> i32 {
@@ -71,6 +73,9 @@ pub struct Error {
     pub code: ErrorCode,
     pub message: String,
     pub os_error: Option<i32>,
+    /// The daemon log's last lines when a start failed. Entry points print them
+    /// to the operator's terminal; the wire form and journal never carry them.
+    pub log_tail: Vec<String>,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
@@ -79,6 +84,7 @@ impl Error {
             code,
             message: message.into(),
             os_error: None,
+            log_tail: Vec::new(),
         }
     }
     pub fn wire(self) -> ControlErrorV1 {
@@ -99,6 +105,7 @@ impl From<std::io::Error> for Error {
             code: ErrorCode::Io,
             message: e.to_string(),
             os_error: e.raw_os_error(),
+            log_tail: Vec::new(),
         }
     }
 }

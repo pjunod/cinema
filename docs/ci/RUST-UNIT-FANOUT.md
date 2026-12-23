@@ -180,9 +180,10 @@ The stage is six jobs (names are part of receipt authentication):
    shard for a small change, about 15 for the whole suite; §8 says why shards are
    this small).
 3. **`Rust units shard i`** (matrix from the plan, each in a fresh one-job
-   CI Fleet Firecracker VM of 3 vCPU and 9 GiB on the non-voter slots the
+   CI Fleet Firecracker VM of 2 vCPU and 6 GiB on the non-voter slots the
    `ci-fleet-plurx-shards-v1` policy lists, the same `plurx-ci` image in a
-   container of 3 CPUs and 7 GiB without swap, which a first step checks).
+   container of 2 CPUs and 4 GiB without swap, which a first step checks;
+   sized from measured shard VMs, see the workflow).
    Runs `cargo-nextest nextest run --archive-file …
    --partition slice:i/N --profile ci --test-threads 2` with the plan's
    filtersets. Shard 1 also runs `make vodencode-restart-check`'s two ignored
@@ -247,48 +248,10 @@ Local runs do not read or write receipts. Install nextest with
 
 ## 3. How a crate's content key is computed
 
-`Keys.key(crate)` is SHA-256 over `rust-units-key-v1`, the crate name, and the
-sorted `mode blob path` lines of its input set, all read from git objects of
-one commit (no checkout). The input set
-([`rust-unit-inputs.toml`](../../validation/rust-unit-inputs.toml) explains it
-in place) is:
-
-1. every tracked file outside `crates/` that no `exempt` glob matches — so
-   `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`,
-   `vendor/**` and anything new at the top level re-key **every** crate;
-2. every workspace member manifest (Cargo unifies features across the whole
-   workspace archive build), plus the `harness`: this workflow (which pins the CI image digest and the
-   nextest release), `compile.yml` (§4a), `.config/nextest.toml`, the FFmpeg,
-   native-deps and Cargo cache actions, the scripts the build runs,
-   `validation/rust_units.py` and the inputs file itself;
-3. the directories of the crate and of every workspace crate in its closure:
-   its normal, build and dev dependencies, then their normal and build
-   dependencies (a dependency's dev-dependencies are not part of your test
-   binary), plus external path dependencies;
-4. every tracked path a closure crate names through `../` in a string literal
-   (`include_str!`, `include!`, `concat!(env!("CARGO_MANIFEST_DIR"), "/../..")`,
-   `Path::join("../../scripts/mkpgs")`), resolved against the file's and the
-   manifest's directory — this is how `plurxd` picks up `scripts/mkpgs`,
-   `docs/CLIENTS.md` and the `tests/playback` fixtures although those trees are
-   exempt;
-5. the declared `reads` of the crate's own `[[dynamic]]` sites: a test that
-   finds the workspace at run time (`CARGO_MANIFEST_DIR` then `.parent()`/
-   `.ancestors()`/`.pop()`) can read anything, so each such site is declared
-   with what it reads and which tests read it. These key only the declaring
-   crate (no other crate links its tests), and when they are the only inputs
-   that changed, only those named tests are due — the rest of the crate's
-   inputs are unchanged. `tests/validation/test_rust_units.py` fails when a
-   site appears, moves function, or disappears without the declaration
-   changing; the archive job fails when a named test does not exist.
-
-Consequences worth knowing: a change under `crates/plurxd/src` also makes
-plurx-core's three census tests due (they read plurxd's sources), and any
-crate's `src` change makes plurxd's seam census test due, but not the rest of
-either crate; a `plurxd/build.rs` change re-keys plurxd and nothing else; `git describe`
-(embedded by plurxd's build script) is deliberately not an input — it is the
-commit's identity, not its content. Exempting a tree is a claim that no Rust
-test reads it except as items 4 and 5 find; keep that list to documentation,
-clients, CI configuration and non-Rust test suites.
+[Rust unit test inputs and reuse](RUST-UNIT-KEYS.md) describes how the selector
+hashes each crate's dependencies and test inputs. It also covers the two cases
+where an unrelated test can retain a pass after a manifest edit or a change
+to files read by source-scanning tests.
 
 ## 4. Receipts — how a pass is reused, and when it is not
 
@@ -299,7 +262,11 @@ evidence, the crate's full test listing digest, and the passed and failed
 test ids (`<binary-id> <test name>`). The name is content-addressed, so
 `select` finds every earlier result for exactly these inputs with one
 `GET /actions/artifacts?name=…` per due crate, whatever branch, PR or session
-produced it.
+produced it. While earlier first parents differ only in dynamic reads, the
+selector also queries their keys for non-reader passes from lane runs
+([rules](RUST-UNIT-KEYS.md)). Both lookups use the
+same authentication checks. Updating the selector itself changes a harness
+input, so the first run after rollout cannot reuse earlier selector results.
 
 A receipt is adopted only when all of these hold (`Authenticator`):
 the run exists in this repository and its commit is the receipt's commit; the
@@ -498,7 +465,7 @@ reclaimed VMs replaced without a lost batch.
 - `hiqlite-store`: kept by building the whole unit workspace (§1).
   `plurx-cluster-check`, `cluster-integration-tests` and `hiqlite-contract-tests`
   stay in their ci.yml lanes.
-- Memory: two test threads per shard inside the shard VM's 7 GiB container; the
+- Memory: two test threads per shard inside the shard VM's 4 GiB container; the
   `unit-memory-*` labels remain reserved for coverage.
 - Pre-existing failures: the merge-base check diagnoses their origin; it never
   authorizes promotion. Every failing case remains due until a valid positive
@@ -599,7 +566,7 @@ a session asks for it with the `lane` label
 
 ## 10. Proposed: a faster archive and a wider fan-out
 
-[RUST-UNIT-BURST.md](RUST-UNIT-BURST.md); the VM build is §5c.
+[RUST-UNIT-BURST.md](RUST-UNIT-BURST.md); the VM build is §5c. After a loss: its §7.
 
 ## Execution log
 

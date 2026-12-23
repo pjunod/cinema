@@ -2680,7 +2680,7 @@ fn require_direct_probe_executable(file: &std::fs::File) -> Result<(), DecodeFac
         if magic == *b"\0asm\x01\0\0\0" {
             Ok(())
         } else {
-            Err(DecodeFactError::ProbeIdentity(
+            Err(DecodeFactError::ProbeImage(
                 "source parser must be a capability-bound WebAssembly image".into(),
             ))
         }
@@ -2700,7 +2700,7 @@ fn require_direct_probe_executable(file: &std::fs::File) -> Result<(), DecodeFac
         .metadata()
         .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?;
     if !metadata.is_file() || metadata.len() < 64 || metadata.len() > MAX_PROBE_EXECUTABLE_BYTES {
-        return Err(DecodeFactError::ProbeIdentity(
+        return Err(DecodeFactError::ProbeImage(
             "configured FFprobe is not a bounded PE executable".to_owned(),
         ));
     }
@@ -2708,13 +2708,13 @@ fn require_direct_probe_executable(file: &std::fs::File) -> Result<(), DecodeFac
     file.seek_read(&mut dos, 0)
         .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?;
     if dos[..2] != *b"MZ" {
-        return Err(DecodeFactError::ProbeIdentity(
+        return Err(DecodeFactError::ProbeImage(
             "configured FFprobe does not have a PE DOS header".to_owned(),
         ));
     }
     let pe_offset = u32::from_le_bytes(dos[0x3c..0x40].try_into().expect("four bytes")) as u64;
     if pe_offset.saturating_add(6) > metadata.len() {
-        return Err(DecodeFactError::ProbeIdentity(
+        return Err(DecodeFactError::ProbeImage(
             "configured FFprobe has a truncated PE header".to_owned(),
         ));
     }
@@ -2722,7 +2722,7 @@ fn require_direct_probe_executable(file: &std::fs::File) -> Result<(), DecodeFac
     file.seek_read(&mut pe, pe_offset)
         .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?;
     if pe[..4] != *b"PE\0\0" || u16::from_le_bytes([pe[4], pe[5]]) != 0x8664 {
-        return Err(DecodeFactError::ProbeIdentity(
+        return Err(DecodeFactError::ProbeImage(
             "configured FFprobe must be an x64 PE executable".to_owned(),
         ));
     }
@@ -2755,10 +2755,18 @@ fn require_self_contained_linux_elf(file: &std::fs::File) -> Result<(), DecodeFa
 
     let mut header = [0_u8; 64];
     file.read_exact_at(&mut header, 0).map_err(|error| {
-        DecodeFactError::ProbeIdentity(format!("FFprobe is not a complete ELF executable: {error}"))
+        // A file shorter than an ELF header is a refused image; any other read
+        // failure is an I/O fault in identifying the probe, not its shape.
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            DecodeFactError::ProbeImage(format!(
+                "FFprobe is not a complete ELF executable: {error}"
+            ))
+        } else {
+            DecodeFactError::ProbeIdentity(format!("reading the FFprobe ELF header: {error}"))
+        }
     })?;
     if header[..4] != *b"\x7fELF" {
-        return Err(DecodeFactError::ProbeIdentity(
+        return Err(DecodeFactError::ProbeImage(
             "configured FFprobe must be a self-contained Linux ELF; wrappers are not build-bound"
                 .to_owned(),
         ));
@@ -2767,7 +2775,7 @@ fn require_self_contained_linux_elf(file: &std::fs::File) -> Result<(), DecodeFa
         1 => true,
         2 => false,
         _ => {
-            return Err(DecodeFactError::ProbeIdentity(
+            return Err(DecodeFactError::ProbeImage(
                 "configured FFprobe has an unsupported ELF byte order".to_owned(),
             ));
         }
@@ -2784,13 +2792,13 @@ fn require_self_contained_linux_elf(file: &std::fs::File) -> Result<(), DecodeFa
             value(&header[56..58], little_endian),
         ),
         _ => {
-            return Err(DecodeFactError::ProbeIdentity(
+            return Err(DecodeFactError::ProbeImage(
                 "configured FFprobe has an unsupported ELF class".to_owned(),
             ));
         }
     };
     if entry_size < 4 || entry_count == 0 || entry_count > 1_024 {
-        return Err(DecodeFactError::ProbeIdentity(
+        return Err(DecodeFactError::ProbeImage(
             "configured FFprobe has an invalid ELF program table".to_owned(),
         ));
     }
@@ -2798,7 +2806,7 @@ fn require_self_contained_linux_elf(file: &std::fs::File) -> Result<(), DecodeFa
         .checked_mul(entry_count)
         .and_then(|bytes| program_offset.checked_add(bytes))
         .ok_or_else(|| {
-            DecodeFactError::ProbeIdentity("FFprobe ELF program table overflowed".to_owned())
+            DecodeFactError::ProbeImage("FFprobe ELF program table overflowed".to_owned())
         })?;
     if table_bytes
         > file
@@ -2806,7 +2814,7 @@ fn require_self_contained_linux_elf(file: &std::fs::File) -> Result<(), DecodeFa
             .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?
             .len()
     {
-        return Err(DecodeFactError::ProbeIdentity(
+        return Err(DecodeFactError::ProbeImage(
             "configured FFprobe has a truncated ELF program table".to_owned(),
         ));
     }
@@ -2816,7 +2824,7 @@ fn require_self_contained_linux_elf(file: &std::fs::File) -> Result<(), DecodeFa
             .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?;
         let program_type = value(&program_type, little_endian);
         if program_type == 2 || program_type == 3 {
-            return Err(DecodeFactError::ProbeIdentity(
+            return Err(DecodeFactError::ProbeImage(
                 "configured FFprobe must be statically linked with no interpreter or dynamic dependency closure"
                     .to_owned(),
             ));
@@ -6332,10 +6340,12 @@ async fn probe_version(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let (mut child, _child_job) =
-        crate::process::spawn_job_owned(&mut command, DECODE_FACT_VERSION_PROBE)
-            .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
-    let stdout = child.stdout.take().ok_or(DecodeFactError::MissingPipe)?;
+    let mut child = crate::process::spawn_job_reaped(&mut command, DECODE_FACT_VERSION_PROBE)
+        .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
+    // The version gate is held until the probe is reaped, also when this
+    // future is dropped mid-probe.
+    child.hold_until_reaped(permit);
+    let stdout = child.take_stdout().ok_or(DecodeFactError::MissingPipe)?;
     let outcome = tokio::time::timeout(VERSION_DEADLINE, async {
         tokio::join!(read_bounded(stdout, MAX_VERSION_BYTES), child.wait())
     })
@@ -6344,11 +6354,10 @@ async fn probe_version(
         Ok(outcome) => outcome,
         Err(_) => {
             let _ = child.kill().await;
-            let _ = child.wait().await;
             return Err(DecodeFactError::Deadline);
         }
     };
-    drop(permit);
+    drop(child);
     let stdout = stdout?;
     let status = status.map_err(|error| DecodeFactError::Read(error.to_string()))?;
     let after = probe_file_identity_from_file(executable.as_file())?;
@@ -7424,7 +7433,13 @@ async fn wait_for_cancellation(cancelled: Option<&tokio_util::sync::Cancellation
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeFactError {
+    /// The probe could not be identified: an I/O or OS fault opening,
+    /// stating, resolving or snapshotting it. Possibly transient.
     ProbeIdentity(String),
+    /// The probe was read and its image refused: a wrapper, a dynamically
+    /// linked ELF or another shape the facts collector never admits. A
+    /// node-wide configuration fact that no retry changes.
+    ProbeImage(String),
     ProbeChanged,
     SourceMetadata(String),
     SourceChanged,
@@ -7457,9 +7472,10 @@ impl DecodeFactError {
             | Self::Failed(_, _)
             | Self::InvalidJson(_)
             | Self::InvalidFacts(_) => DecodePlanFallbackReason::ProbeFailed,
-            Self::ProbeIdentity(_) | Self::SourceMetadata(_) | Self::SourceService(_) => {
-                DecodePlanFallbackReason::IdentityIo
-            }
+            Self::ProbeIdentity(_)
+            | Self::ProbeImage(_)
+            | Self::SourceMetadata(_)
+            | Self::SourceService(_) => DecodePlanFallbackReason::IdentityIo,
             Self::CacheInvariant => DecodePlanFallbackReason::Invariant,
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             Self::UnsupportedPlatform => DecodePlanFallbackReason::Invariant,
@@ -7471,6 +7487,7 @@ impl std::fmt::Display for DecodeFactError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ProbeIdentity(error) => write!(formatter, "identifying FFprobe: {error}"),
+            Self::ProbeImage(reason) => write!(formatter, "refusing the FFprobe image: {reason}"),
             Self::ProbeChanged => formatter.write_str("FFprobe changed after startup identity"),
             Self::SourceMetadata(error) => {
                 write!(formatter, "reading bound source metadata: {error}")
@@ -8865,10 +8882,13 @@ async fn collect_platform(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let (mut child, _child_job) = crate::process::spawn_job_owned(&mut command, work)
+    let mut child = crate::process::spawn_job_reaped(&mut command, work)
         .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
-    let stdout = child.stdout.take().ok_or(DecodeFactError::MissingPipe)?;
-    let stderr = child.stderr.take().ok_or(DecodeFactError::MissingPipe)?;
+    // The offset permit is held until the probe is reaped, also when this
+    // future is dropped mid-probe.
+    child.hold_until_reaped(offset_permit);
+    let stdout = child.take_stdout().ok_or(DecodeFactError::MissingPipe)?;
+    let stderr = child.take_stderr().ok_or(DecodeFactError::MissingPipe)?;
     let remaining =
         probe_source_deadline(launch_deadline).saturating_duration_since(std::time::Instant::now());
     if remaining.is_zero() {
@@ -8896,7 +8916,7 @@ async fn collect_platform(
             return Err(DecodeFactError::Deadline);
         }
     };
-    drop(offset_permit);
+    drop(child);
     let mut stdout = stdout?;
     let stderr = stderr?;
     if input_url.is_some() {
@@ -8949,7 +8969,7 @@ async fn collect_platform(
 }
 
 #[cfg(windows)]
-async fn terminate_windows_probe(child: &mut tokio::process::Child) {
+async fn terminate_windows_probe(child: &mut crate::process::ReapedChild) {
     if let Some(pid) = child.id() {
         let _ = crate::process::signal(pid, crate::process::ProcessSignal::Terminate);
     }

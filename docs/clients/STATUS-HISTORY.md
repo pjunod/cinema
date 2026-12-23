@@ -2,7 +2,7 @@
 
 **Status:** done · records moved verbatim from `STATUS.md` on 2026-09-24
 
-**Moved here from [STATUS.md](../../STATUS.md) on 2026-09-24**, verbatim, by
+**Moved here from [STATUS.md](../status/STATUS.md) on 2026-09-24**, verbatim, by
 [LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md](../ci/LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md)
 M6. Each section keeps its original heading under the date it was first
 recorded in `STATUS.md`; relative links are re-based to this folder and

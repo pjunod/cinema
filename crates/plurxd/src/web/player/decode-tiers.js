@@ -82,9 +82,16 @@ async function hlsHevcSampleEntries(claimedTiers, claimedPqTiers, injected){
     try{
       const ua=probe.userAgent===undefined?navigator.userAgent:probe.userAgent;
       const touchPoints=probe.maxTouchPoints===undefined?navigator.maxTouchPoints:probe.maxTouchPoints;
-      const qualified=/Macintosh/.test(ua)&&!(touchPoints>1)&&/Version\/27\.2(?:[. ]|$)/.test(ua)&&/Safari\//.test(ua);
-      // The qualified Safari build played the actual in-band HEVC HLS splice
-      // while reporting no support for standalone hev1 MP4.
+      // Safari 27.2 is the qualified floor: it played the actual in-band
+      // HEVC HLS splice while reporting no support for standalone hev1 MP4,
+      // so on native HLS neither canPlayType nor decodingInfo can authorize
+      // this claim and the observed release stands in for a probe. Later
+      // releases are claimed too. An exact pin silently withdrew HEVC HLS
+      // (and every processed Dolby Vision output) from each point update;
+      // a release that regresses the path now fails visibly instead.
+      const version=/(?:^|[\s(;])Version\/(\d+)(?:\.(\d+))?/.exec(ua);
+      const major=version?parseInt(version[1],10):0, minor=version&&version[2]!==undefined?parseInt(version[2],10):0;
+      const qualified=/Macintosh/.test(ua)&&!(touchPoints>1)&&(major>27||(major===27&&minor>=2))&&/Safari\//.test(ua);
       const playable=video&&video.canPlayType("application/vnd.apple.mpegurl");
       return qualified&&summary.pq10&&playable?["hvc1","hev1"]:[];
     }catch(e){ return []; }
@@ -460,7 +467,10 @@ function capsDocument(c, limits){
       ?c.progressiveHevcSampleEntries.slice(0,4):[],
     // Only when this browser has one; absent is not a claim.
     ...(c.dv?{dv_transport:"progressive"}:{}),
-    display:{hdr:!!c.hdrDisplay, dolby_vision:dvProfiles.length>0},
+    // Both are display facts. A DV decoder on an SDR panel is not a DV display:
+    // claiming one hides the panel from the server's targeted SDR render. What
+    // the decoder takes stays in the HEVC entries' `dv_profiles`.
+    display:{hdr:!!c.hdrDisplay, dolby_vision:!!c.hdrDisplay&&dvProfiles.length>0},
     // Absent is the legacy audio contract, so an empty claim is not sent.
     // Every sink carries evidence (browserAudioSinks), so the claim is the
     // versioned one; the server refuses evidence without the version.
@@ -1144,6 +1154,7 @@ async function decideForPlay(attempt){
     } else if(learned.action==='apply'){
       try{
         const ordinaryRange=decision.delivered_dynamic_range;
+        const ordinaryHdr10Plus=decision.delivered_hdr10plus??null;
         // Same selection: this replaces the decision above, so dropping it here
         // would hand the learned-limit transcode the policy default audio and
         // silently discard the viewer's choice on exactly the devices that need
@@ -1159,6 +1170,7 @@ async function decideForPlay(attempt){
         // The replaced decision was sessionless, so its range is the server's
         // answer for the source video that Original plays later.
         d2._sourceVideoRange=ordinaryRange||null;
+        d2._sourceVideoHdr10Plus=ordinaryHdr10Plus;
         decision=d2;
       }catch(e){
         if(!openIsCurrent()) return null;
@@ -1293,7 +1305,11 @@ function buildPlayer(attempt,decided,prepared){
     // grade, so otherwise the source's stays unknown.
     sourceVideoRange:decision._sourceVideoRange
       ??(decision.method!=='transcode'&&decision.delivered_dynamic_range||null),
+    // Its HDR10+ attribute comes from the same answer, so the two always agree.
+    sourceVideoHdr10Plus:decision._sourceVideoRange!=null?decision._sourceVideoHdr10Plus??null
+      :decision.method!=='transcode'?decision.delivered_hdr10plus??null:null,
     deliveredDvProfile:decision.delivered_dolby_vision_profile||null,
+    deliveredHdr10Plus:decision.delivered_hdr10plus??null,
     playStartedAt:clickedAt, ttffMs:null, stalls:0, sessionId:null, streamId:null, health:null,
     attemptId:null, attemptReason:null, bufferLimits:null,
     ladder, priorKbps, autoHeight:autoStartHeight,

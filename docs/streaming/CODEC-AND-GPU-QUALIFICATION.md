@@ -588,6 +588,13 @@ ruling of the startup and tone-map build handoff and would move the CPU
 chain and every GPU graph together; this question no longer applies to
 OpenCL alone.
 
+*Amended 2026-12-19.* The 24-level gate only proves a graph runs; every GPU
+graph now also takes the neutral check of
+[TONE-MAP-NEUTRAL-GATE.md](TONE-MAP-NEUTRAL-GATE.md). A graph that claims the
+CPU chain's Hable curve must match it within 2 levels per panel; Metal
+does (M5 Max, 2026-12-21). OpenCL and CUDA have not been measured against that check on
+hardware.
+
 ## 4. Guardrails (non-goals)
 
 - **No flag ships without a probe on the family that gets it.** Q6's

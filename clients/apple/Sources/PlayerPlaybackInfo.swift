@@ -144,6 +144,7 @@ struct PlayerPlaybackInfoSource {
         let source = PlaybackSourceFacts(
             width: decisionSource?.width, height: decisionSource?.height,
             dynamicRange: decisionSource?.hdr, dolbyVisionProfile: decisionSource?.dvProfile,
+            hdr10Plus: DynamicRange.sourceIsHDR10Plus(hdr: decisionSource?.hdr, hdrFormat: decisionSource?.hdrFormat),
             videoCodec: decisionSource?.videoCodec, videoProfile: decisionSource?.videoProfile,
             bitrateBps: decisionSource?.bitrate, frameRate: nil,
             container: decisionSource?.container,
@@ -261,7 +262,8 @@ struct PlayerPlaybackInfoSource {
         case "dynamic_range":
             guard let range = PlayerView.dynamicRangeSummary(
                 source: source, delivered: controller.deliveredRange, displayHDR: Caps.displayIsHDR,
-                reasons: controller.decision?.reasons, effectiveProcessing: controller.effectiveProcessing,
+                reasons: controller.decision?.reasons, deliveredHDR10Plus: controller.deliveredHDR10Plus,
+                effectiveProcessing: controller.effectiveProcessing,
                 activeGeneration: controller.effectiveProcessingGeneration) else { return nil }
             return PlaybackInfoReading(value: range, note: PlayerView.toneMapPeakSummary(status))
         case "enhancement":
@@ -319,6 +321,8 @@ struct PlayerPlaybackInfoSource {
             return PlaybackInfoReading(value: state.word)
         case "waiting_reason":
             return snapshot.waitingReason.map { PlaybackInfoReading(value: $0) }
+        case "caption_placement":
+            return controller.captionPlacement.map { PlaybackInfoReading(value: $0.value, note: $0.note) }
         case "stalls":
             return PlaybackStatsReadings.interruptionsText(accessLog: snapshot.accessStalls, player: controller.stalls)
                 .map { PlaybackInfoReading(value: $0.text) }

@@ -1927,11 +1927,17 @@ fn dolby_vision_pass_for(
 /// individually correct. The only way to get the argv is to get both.
 struct IndexPass {
     args: Vec<String>,
-    /// Every identity this pass writes, in argv order: `outputs[0]` on stdout
-    /// with the HEVC header trace, `outputs[i]` on inherited fd `3 + i`
+    /// Every identity this pass writes, in argv order: `outputs[0]` on stdout,
+    /// `outputs[i]` on inherited fd `3 + i`
     /// ([`transcode::copy_index_shared_args_with_input`]). One read of the
     /// source, one index per output.
     outputs: Vec<IndexOutput>,
+    /// Whether the child also writes the HEVC source tap, the packets the
+    /// decoder-configuration proof reads: one more output of the same child,
+    /// after every other one, so the pass still reads the source once. Its
+    /// argv is not in `args`: [`with_source_tap`] appends it at the spawn,
+    /// when its [`crate::producer_spawn::ExtraOutput`] names it.
+    source_tap: bool,
     expectation: VideoCompletionExpectation,
     refit_origin: Option<RefitPacketOrigin>,
     /// The PGS tracks this pass also keeps, and the stage it keeps them in.
@@ -2304,14 +2310,15 @@ fn shared_index_pass(
         .iter()
         .map(|output| output.video)
         .collect::<Vec<_>>();
+    let args =
+        crate::subtitle_ride_along::shared_index_argv(file, &videos, input, ride_along.as_ref());
+    // The tap's output is made with the child, so its argv is appended then
+    // ([`with_source_tap`]).
+    let source_tap = matches!(file.video_codec.as_deref(), Some("hevc" | "h265"));
     IndexPass {
-        args: crate::subtitle_ride_along::shared_index_argv(
-            file,
-            &videos,
-            input,
-            ride_along.as_ref(),
-        ),
+        args,
         outputs,
+        source_tap,
         expectation,
         refit_origin: None,
         ride_along,
@@ -2899,24 +2906,19 @@ pub async fn build(
     runtime_cache: &Path,
     budget: Duration,
 ) -> IndexOutcome {
-    first_build(build_shared_fenced(file, &[video], runtime_cache, budget, None, None, None).await)
-        .outcome
+    first_build(build_shared_fenced(file, &[video], runtime_cache, budget).await).outcome
 }
 
 /// [`build`] for several identities from one read of a source this function
-/// holds and fences itself, in `videos` order, also keeping the file's PGS
-/// tracks when `ride_along` allows. Every build carries the same
+/// holds and fences itself, in `videos` order. Every build carries the same
 /// `source_unchanged`: one held source, one fence, the same `fstat` identity
-/// the cluster worker's `source_still_matches` compares.
-#[allow(clippy::too_many_arguments)]
+/// the cluster worker's `source_still_matches` compares. Fixtures and tests
+/// only: no progress, no PGS ride-along, no store, as [`build`] says.
 pub(crate) async fn build_shared_fenced(
     file: &MediaFile,
     videos: &[transcode::CopyVideoOptions],
     runtime_cache: &Path,
     budget: Duration,
-    ride_along: Option<&RideAlongGate>,
-    progress: Option<SharedIndexProgress>,
-    store: Option<&dyn plurx_core::store::Store>,
 ) -> Vec<IndexBuild> {
     let source = match crate::fragment_index_cluster::open_source_fence(file, None).await {
         Ok(source) => source,
@@ -2939,10 +2941,10 @@ pub(crate) async fn build_shared_fenced(
         videos,
         runtime_cache,
         budget,
-        progress,
-        ride_along,
         None,
-        store,
+        None,
+        None,
+        None,
     )
     .await;
     let unchanged = source.unchanged().await;
@@ -3617,6 +3619,7 @@ async fn build_with_args_owned(
     let IndexPass {
         args,
         outputs,
+        source_tap,
         expectation,
         refit_origin,
         ride_along,
@@ -3688,6 +3691,27 @@ async fn build_with_args_owned(
             "this platform builds one identity per index pass".into(),
         ));
     }
+    // The HEVC source tap's output: on Unix the fd after the siblings'.
+    let tap = match source_tap
+        .then(|| crate::producer_spawn::ExtraOutput::create(source_tap_fd(outputs.len())))
+        .transpose()
+    {
+        Ok(tap) => tap,
+        Err(error) => {
+            return all(IndexOutcome::Failed(Box::new(
+                IndexFailure::new(
+                    IndexFailureCode::IndexProcessFailed,
+                    format!("creating the HEVC source tap's output: {error}"),
+                    0,
+                )
+                .transient(true),
+            )));
+        }
+    };
+    let args = match &tap {
+        Some(tap) => with_source_tap(args, tap.url()),
+        None => args,
+    };
     let mut command = tokio::process::Command::new(ffmpeg_bin());
     if ride_along.is_some() {
         if let Err(error) = crate::subtitle_ride_along::configure_stage_limits(&mut command) {
@@ -3713,6 +3737,10 @@ async fn build_with_args_owned(
     let descriptors = {
         let _ = source_fd;
         crate::producer_spawn::Descriptors::default()
+    };
+    let descriptors = match &tap {
+        Some(tap) => descriptors.with_extra_output(tap),
+        None => descriptors,
     };
     command
         .args(&args)
@@ -3846,6 +3874,15 @@ async fn build_with_args_owned(
             tokio::net::unix::pipe::Receiver::from_owned_fd(reader)
         })
         .collect::<Result<Vec<_>, _>>();
+    let tap_reader = tap.map(|tap| tap.into_reader(&child)).transpose();
+    let tap_setup_failure = tap_reader.as_ref().err().map(|error| {
+        IndexFailure::new(
+            IndexFailureCode::IndexProcessFailed,
+            format!("opening the HEVC source tap reader: {error}"),
+            0,
+        )
+        .transient(true)
+    });
     if let Some(execution) = source_owned {
         execution
             .hooks
@@ -3856,13 +3893,18 @@ async fn build_with_args_owned(
     }
     let stdout = child.stdout.take();
     #[cfg(unix)]
-    let sibling_readers = match (stdout.is_some(), sibling_readers) {
-        (true, Ok(readers)) => Some(readers),
-        _ => None,
+    let (sibling_readers, tap_reader) = match (stdout.is_some(), sibling_readers, tap_reader) {
+        (true, Ok(readers), Ok(tap)) => (Some(readers), Some(tap)),
+        _ => (None, None),
     };
     #[cfg(not(unix))]
-    let sibling_readers: Option<Vec<tokio::process::ChildStdout>> = stdout.is_some().then(Vec::new);
-    let (Some(stdout), Some(sibling_readers)) = (stdout, sibling_readers) else {
+    let (sibling_readers, tap_reader) = match (stdout.is_some(), tap_reader) {
+        (true, Ok(tap)) => (Some(Vec::<tokio::process::ChildStdout>::new()), Some(tap)),
+        _ => (None, None),
+    };
+    let (Some(stdout), Some(sibling_readers), Some(tap_reader)) =
+        (stdout, sibling_readers, tap_reader)
+    else {
         if source_owned.is_some() || cancel.is_some() {
             let _ = child.start_kill();
             loop {
@@ -3876,11 +3918,15 @@ async fn build_with_args_owned(
         if let Some(pid) = source_pause_pid {
             settle_original_index_group(pid).await;
         }
-        return all(IndexOutcome::Failed(Box::new(IndexFailure::new(
-            IndexFailureCode::IndexProcessFailed,
-            "the index pipe started without every output it was given",
-            0,
-        ))));
+        return all(IndexOutcome::Failed(Box::new(
+            tap_setup_failure.unwrap_or_else(|| {
+                IndexFailure::new(
+                    IndexFailureCode::IndexProcessFailed,
+                    "the index pipe started without every output it was given",
+                    0,
+                )
+            }),
+        )));
     };
 
     // stderr must be drained on its own task or ffmpeg blocks on a full pipe
@@ -3889,17 +3935,17 @@ async fn build_with_args_owned(
     // diagnostic tail and, when the pass rides along, the full-stream scan
     // for per-slave failures.
     let stderr_scan = ride_along.as_ref().map(RideAlongPlan::stderr_scan);
+    let hevc = matches!(file.video_codec.as_deref(), Some("hevc" | "h265"));
+    // The proof describes the source, which every output copies; the lead's
+    // recipe says whether its copy promotes in-band parameter sets.
+    let promotes_parameter_sets = outputs
+        .first()
+        .is_some_and(|output| output.video.promotes_parameter_sets());
     let stderr_task = child.stderr.take().map(|stderr| {
         tokio::spawn(read_stderr_tail(
             stderr,
             stderr_scan,
-            matches!(file.video_codec.as_deref(), Some("hevc" | "h265")).then(|| {
-                plurx_core::hevc_configuration::Trace::for_copy(
-                    outputs
-                        .first()
-                        .is_some_and(|output| output.video.promotes_parameter_sets()),
-                )
-            }),
+            hevc.then(plurx_core::hevc_configuration::SourceFaults::default),
         ))
     });
     let observed = Arc::new(std::sync::Mutex::new((0_u64, 0_i64, 0_usize)));
@@ -3990,7 +4036,10 @@ async fn build_with_args_owned(
         .map_or(Duration::ZERO, |control| control.paused_duration());
     let active_budget = budget.saturating_sub(started.elapsed().saturating_sub(paused));
     let stream = async {
-        let collecting = futures_util::future::join_all(streams);
+        let collecting = futures_util::future::join(
+            futures_util::future::join_all(streams),
+            read_source_tap(tap_reader, promotes_parameter_sets),
+        );
         match (source_pause_guard.as_ref(), source_pause_pid) {
             (Some(guard), Some(pid)) => {
                 guard
@@ -4034,8 +4083,10 @@ async fn build_with_args_owned(
         };
         observe_index_read_rate(bytes, read_started.elapsed());
     }
+    let mut tap_scan = None;
     let (mut outcomes, deadline_fired) = match result {
-        Some(Ok(answers)) => {
+        Some(Ok((answers, tap))) => {
+            tap_scan = tap;
             let mut outcomes = Vec::with_capacity(answers.len());
             for (at, (outcome, refused_early)) in answers.into_iter().enumerate() {
                 early[at] = refused_early;
@@ -4092,8 +4143,10 @@ async fn build_with_args_owned(
                     .filter(|(outcome, early)| !is_refusal(outcome, **early))
                     .map(|(outcome, _)| outcome)
                 {
-                    *outcome =
-                        IndexOutcome::Failed(Box::new(index_process_exit_failure(status, rows)));
+                    *outcome = IndexOutcome::Failed(Box::new(
+                        tap_read_failure_before_child_exit(tap_scan.as_ref(), rows)
+                            .unwrap_or_else(|| index_process_exit_failure(status, rows)),
+                    ));
                 }
             }
             Some(format!("{status}"))
@@ -4172,9 +4225,9 @@ async fn build_with_args_owned(
     }
     // `scan` is `None` unless the reader ran to the end of the stream: a
     // scan that did not finish cannot vouch that no slave failed.
-    let (stderr_tail, scan, hevc_trace) = match stderr_task {
+    let (stderr_tail, scan, source_faults) = match stderr_task {
         Some(mut task) => match tokio::time::timeout(Duration::from_secs(5), &mut task).await {
-            Ok(Ok((lines, scan, trace))) => (lines, scan, trace),
+            Ok(Ok(read)) => read,
             Ok(Err(error)) => (vec![format!("stderr task failed: {error}")], None, None),
             Err(_) => {
                 task.abort();
@@ -4184,12 +4237,7 @@ async fn build_with_args_owned(
         },
         None => (Vec::new(), None, None),
     };
-    finish_header_scans(
-        &mut outcomes,
-        matches!(file.video_codec.as_deref(), Some("hevc" | "h265")),
-        hevc_trace,
-        &expectation,
-    );
+    finish_header_scans(&mut outcomes, hevc, source_faults, tap_scan, &expectation);
     for outcome in &mut outcomes {
         if let IndexOutcome::Failed(failure) = outcome {
             // The lead's progress stands for the pass: every output is cut
@@ -4316,14 +4364,21 @@ fn sibling_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd
     Ok((reader.into(), writer.into()))
 }
 
-/// Attach the pass's one HEVC header proof to every index it built. The
-/// trace was taken from the lead output, before any other filter in its
-/// chain, so it describes the source's parameter sets — which every output
-/// of the pass copies.
+/// Attach the pass's one HEVC decoder-configuration proof to every index it
+/// built. The proof reads the source tap, the source's packets before any
+/// copy filter, so it describes the parameter sets every output copies.
+///
+/// `faults` is the damaged-read scan of the child's stderr, `None` when that
+/// stream was not read to its end. `evidence` is what the pass's source tap
+/// read, `None` when its reader did not finish: it is `Ok` only when the tap
+/// was read to its end and every unit of it parsed. A short or unreadable reader is no evidence about the source
+/// either way, so it fails the pass as transient and is never stored as a
+/// refusal.
 fn finish_header_scans(
     outcomes: &mut [IndexOutcome],
     hevc: bool,
-    trace: Option<plurx_core::hevc_configuration::Trace>,
+    faults: Option<plurx_core::hevc_configuration::SourceFaults>,
+    evidence: Option<HevcEvidence>,
     expectation: &VideoCompletionExpectation,
 ) {
     if !outcomes
@@ -4335,13 +4390,13 @@ fn finish_header_scans(
     // `-xerror` is not on the index argv (it also aborts on a DTS head the muxer
     // corrects), so a truncated or corrupt source no longer fails the child.
     // FFmpeg's own messages for it are matched in the stderr scan instead.
-    let fault = trace.as_ref().and_then(|trace| trace.source_fault());
-    let proof = trace.map(|trace| {
-        trace.finish(
-            expectation.source_object_version.clone(),
-            expectation.stream_index,
-        )
-    });
+    let fault = faults.as_ref().and_then(|faults| faults.fault());
+    let version = || expectation.source_object_version.clone();
+    let proof = match evidence {
+        Some(Ok(scan)) => Ok(scan.finish(version(), expectation.stream_index)),
+        Some(Err(error)) => Err(error.to_string()),
+        None => Err("the pass ended before its HEVC source tap reader did".to_owned()),
+    };
     for outcome in outcomes {
         if let IndexOutcome::Built(index) = outcome {
             if let Some(fault) = fault {
@@ -4350,30 +4405,213 @@ fn finish_header_scans(
                     format!("ffmpeg reported a damaged source packet ({fault}); the index is incomplete"),
                     index.rows.len(),
                 )));
-            } else if hevc && proof.is_none() {
+            } else if hevc && faults.is_none() {
                 *outcome = IndexOutcome::Failed(Box::new(
                     IndexFailure::new(
                         IndexFailureCode::IndexProcessFailed,
-                        "HEVC header scan did not reach stderr EOF; no proof can be published",
+                        "the damaged-read scan did not reach stderr EOF; no proof can be published",
                         index.rows.len(),
                     )
                     .transient(true),
                 ));
-            } else {
-                index.promotion.hevc_configuration = proof.clone();
+            } else if hevc {
+                match &proof {
+                    Ok(proof) => index.promotion.hevc_configuration = Some(proof.clone()),
+                    Err(reason) => {
+                        *outcome = IndexOutcome::Failed(Box::new(
+                            IndexFailure::new(
+                                IndexFailureCode::IndexProcessFailed,
+                                format!("{reason}; no HEVC proof can be published"),
+                                index.rows.len(),
+                            )
+                            .transient(true),
+                        ));
+                    }
+                }
             }
         }
     }
+}
+
+/// What a pass's HEVC source tap reader read to its end, or why it could
+/// not.
+type HevcEvidence = Result<plurx_core::hevc_configuration::Scan, SourceTapError>;
+
+#[derive(Debug, thiserror::Error)]
+enum SourceTapError {
+    #[error("reading the HEVC source tap: {0}")]
+    Read(std::io::Error),
+    #[error("{0}")]
+    Incomplete(String),
+}
+
+/// A failed read can close the tap and cause the child to exit nonzero.
+/// EOF or a broken pipe can also be a consequence of an independent child
+/// failure, so those conditions leave the child's exit as the diagnosis.
+fn tap_read_failure_before_child_exit(
+    evidence: Option<&HevcEvidence>,
+    rows: usize,
+) -> Option<IndexFailure> {
+    let Some(Err(error @ SourceTapError::Read(cause))) = evidence else {
+        return None;
+    };
+    if matches!(
+        cause.kind(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+    ) {
+        return None;
+    }
+    Some(
+        IndexFailure::new(
+            IndexFailureCode::IndexProcessFailed,
+            error.to_string(),
+            rows,
+        )
+        .transient(true),
+    )
 }
 
 #[cfg(test)]
 fn finish_header_scan(
     outcome: &mut IndexOutcome,
     hevc: bool,
-    trace: Option<plurx_core::hevc_configuration::Trace>,
+    faults: Option<plurx_core::hevc_configuration::SourceFaults>,
+    evidence: Option<HevcEvidence>,
     expectation: &VideoCompletionExpectation,
 ) {
-    finish_header_scans(std::slice::from_mut(outcome), hevc, trace, expectation);
+    finish_header_scans(
+        std::slice::from_mut(outcome),
+        hevc,
+        faults,
+        evidence,
+        expectation,
+    );
+}
+
+/// The fd the HEVC source tap writes to in a pass of `outputs` identities on
+/// Unix: the one after the siblings' (`4 .. 3 + outputs`).
+fn source_tap_fd(outputs: usize) -> SourceFd {
+    3 + outputs as SourceFd
+}
+
+/// A pass's argv with its HEVC source tap written to `url`: the global
+/// options an extra output needs first, the tap as the last output.
+fn with_source_tap(mut args: Vec<String>, url: &str) -> Vec<String> {
+    use crate::producer_spawn::ExtraOutput;
+    args.splice(
+        0..0,
+        ExtraOutput::FFMPEG_GLOBAL_ARGS
+            .iter()
+            .map(|arg| (*arg).to_owned()),
+    );
+    args.extend(source_tap_output_args(url));
+    args
+}
+
+/// The tap's output block: [`transcode::hevc_source_tap_args`] with the
+/// extra output's own options right before its URL.
+fn source_tap_output_args(url: &str) -> Vec<String> {
+    let mut tap = transcode::hevc_source_tap_args(url);
+    let at = tap.len() - 1;
+    tap.splice(
+        at..at,
+        crate::producer_spawn::ExtraOutput::FFMPEG_OUTPUT_ARGS
+            .iter()
+            .map(|arg| (*arg).to_owned()),
+    );
+    tap
+}
+
+/// Bounds of the source tap's reader. `hevc_source_tap_args` cuts a fragment
+/// at two seconds or a keyframe, so one fragment of a 400 Mbit/s source still
+/// fits; anything larger is not the tap that argv describes.
+const SOURCE_TAP_BOUNDS: fmp4::FragmentReaderBounds = fmp4::FragmentReaderBounds {
+    buffer_bytes: 128 * 1024 * 1024,
+    unit_bytes: 128 * 1024 * 1024,
+    max_tracks: 1,
+    max_runs: 64,
+    max_samples: 16 * 1024,
+};
+
+/// Read the HEVC source tap to its end and scan every packet. `None` when
+/// the pass has no tap. Once the scan refuses, the rest is drained unparsed:
+/// ffmpeg writes every output in lockstep, so an unread tap would stall the
+/// pass. `Err` means the tap is no evidence (an I/O error, a malformed or
+/// over-large unit, a missing record, an early end).
+async fn read_source_tap(
+    reader: Option<impl AsyncRead + Unpin>,
+    promotes_parameter_sets: bool,
+) -> Option<HevcEvidence> {
+    let mut scan = plurx_core::hevc_configuration::Scan::for_copy(promotes_parameter_sets);
+    let read = scan_source_tap(reader?, &mut scan).await;
+    Some(read.map(|()| scan))
+}
+
+/// Read the tap to its end. A parse error is kept and the rest of the tap is
+/// drained unread, like after a refusal: dropping the pipe would make FFmpeg
+/// exit on EPIPE, and that exit status would turn a transient tap failure
+/// into a terminal index failure that loses the tap's reason.
+async fn scan_source_tap(
+    mut reader: impl AsyncRead + Unpin,
+    scan: &mut plurx_core::hevc_configuration::Scan,
+) -> Result<(), SourceTapError> {
+    let tap_error =
+        |error: fmp4::Fmp4Error| SourceTapError::Incomplete(format!("HEVC source tap: {error}"));
+    let mut units = fmp4::BoundedFragmentReader::new(SOURCE_TAP_BOUNDS).map_err(tap_error)?;
+    let mut track = None;
+    let mut failed = None;
+    let mut buf = vec![0u8; READ_CHUNK];
+    loop {
+        let read = reader.read(&mut buf).await.map_err(SourceTapError::Read)?;
+        if read == 0 {
+            break;
+        }
+        if failed.is_some() || scan.refusal().is_some() {
+            continue;
+        }
+        if let Err(error) = scan_tap_chunk(&mut units, &mut track, scan, &buf[..read]) {
+            failed = Some(error);
+        }
+    }
+    if let Some(error) = failed {
+        return Err(SourceTapError::Incomplete(error));
+    }
+    if scan.refusal().is_none() && (track.is_none() || units.buffered() > 0) {
+        return Err(SourceTapError::Incomplete(
+            "the HEVC source tap ended mid-unit".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn scan_tap_chunk(
+    units: &mut fmp4::BoundedFragmentReader,
+    track: &mut Option<u32>,
+    scan: &mut plurx_core::hevc_configuration::Scan,
+    chunk: &[u8],
+) -> Result<(), String> {
+    let tap_error = |error: fmp4::Fmp4Error| format!("HEVC source tap: {error}");
+    units.try_push(chunk).map_err(tap_error)?;
+    while let Some(unit) = units.next_unit().map_err(tap_error)? {
+        match unit {
+            Unit::Init(init) => {
+                let video = init.video().ok_or("HEVC source tap has no video track")?;
+                *track = Some(video.id);
+                let record = fmp4::hevc_configuration_record(&init)
+                    .map_err(tap_error)?
+                    .ok_or("HEVC source tap has no hvcC")?;
+                scan.configuration_record(record);
+            }
+            Unit::Fragment(fragment) => {
+                let track = track.ok_or("HEVC source tap fragment before its init")?;
+                for (_, bytes) in fragment.samples_with_bytes(track) {
+                    scan.packet(bytes.ok_or("HEVC source tap sample outside its mdat")?);
+                }
+            }
+            Unit::Trailer => {}
+        }
+    }
+    Ok(())
 }
 
 /// Drain the index child's stderr: a bounded tail for diagnostics and, when
@@ -4382,11 +4620,11 @@ fn finish_header_scan(
 async fn read_stderr_tail(
     mut input: impl AsyncRead + Unpin,
     mut scan: Option<StderrScan>,
-    mut trace: Option<plurx_core::hevc_configuration::Trace>,
+    mut faults: Option<plurx_core::hevc_configuration::SourceFaults>,
 ) -> (
     Vec<String>,
     Option<StderrScan>,
-    Option<plurx_core::hevc_configuration::Trace>,
+    Option<plurx_core::hevc_configuration::SourceFaults>,
 ) {
     use plurx_core::content_analysis::{MAX_INDEX_STDERR_BYTES, MAX_INDEX_STDERR_LINES};
 
@@ -4401,8 +4639,8 @@ async fn read_stderr_tail(
                 break;
             }
             Ok(read) => {
-                if let Some(trace) = trace.as_mut() {
-                    trace.feed(&chunk[..read]);
+                if let Some(faults) = faults.as_mut() {
+                    faults.feed(&chunk[..read]);
                 }
                 if let Some(scan) = scan.as_mut() {
                     scan.feed(&chunk[..read]);
@@ -4429,7 +4667,7 @@ async fn read_stderr_tail(
         scan.finish();
         scan
     });
-    (lines, scan, trace.filter(|_| complete))
+    (lines, scan, faults.filter(|_| complete))
 }
 
 fn hex(bytes: impl AsRef<[u8]>) -> String {

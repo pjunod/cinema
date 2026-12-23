@@ -89,7 +89,21 @@ class CapsPolicyTest {
         val source = java.io.File("src/main/java/tv/plurx/app/data/Caps.kt").readText()
         val limits = source.substringAfter("private fun videoDecoderLimits(").substringBefore("    /**")
         assertTrue(limits.contains("admits(width, height, 30.0)"))
-        assertTrue(limits.contains("supports(it, 30.0)"))
+        // The largest rectangle is chosen by the same check, in the per-level
+        // rule the probe hands its `supports` to.
+        assertTrue(limits.contains("decoderLevelRectangles(sizes, ::supports, ::measuredRate)"))
+        // Asked for every level as it stands, straight after the helpers it
+        // is handed: a profile condition wrapped around the call (the fault
+        // this rule replaced) would sit between these lines.
+        assertTrue(limits.contains(
+            "                        // mapped profile.\n" +
+                "                        decoderLevelRectangles(sizes, ::supports, ::measuredRate)" +
+                ".forEachIndexed { index, (size, rate) ->\n" +
+                "                            add(limitFor(size, rate, faster = index > 0))\n" +
+                "                        }\n",
+        ))
+        assertTrue(source.substringAfter("internal fun decoderLevelRectangles(").substringBefore("    internal fun ")
+            .contains("supports(it, 30.0)"))
         assertTrue(limits.contains("admits(width, height, cadence)"))
         assertTrue(limits.contains("highestAcceptedRate(minOf("))
         assertTrue(limits.contains("supports(size, cadence)"))
@@ -246,7 +260,7 @@ class CapsPolicyTest {
         })
         assertTrue(Caps.fasterConstrainedAvcSizes(sizes, hd, 60.0) { _, _ -> true }.isEmpty())
         val ntsc = 60_000.0 / 1001
-        val exactCadence = Caps.measuredDecoderFrameRate(ntsc, true) { it <= ntsc }
+        val exactCadence = Caps.measuredDecoderFrameRate(ntsc) { it <= ntsc }
         val fastRow = videoCodecCaps(listOf(
             VideoDecoderLimit("h264", fast.second, profiles = listOf("constrainedbaseline"),
                 maxWidth = fast.first, maxFrameRate = exactCadence),
@@ -255,7 +269,63 @@ class CapsPolicyTest {
         assertEquals(1280, fastRow.max_width)
         val roundedLimit = 59.94
         assertEquals(DecoderFrameRate(59_940, 1000),
-            Caps.measuredDecoderFrameRate(roundedLimit, true) { it <= roundedLimit })
+            Caps.measuredDecoderFrameRate(roundedLimit) { it <= roundedLimit })
+    }
+
+    @Test
+    fun aDecoderThatTradesSizeForCadenceClaimsBothRectangles() {
+        // The hardware AVC decoder of a Ugoos AM9 Pro (Android 14) vouches
+        // for 3840x2160 at 30 and 1920x1080 at 60, in every profile. Claiming
+        // only the larger rectangle sent 1080p59.94 High to a transcode. The
+        // rule takes no profile: it holds for High as for a constrained one.
+        val uhd = 3840 to 2160
+        val hd = 1920 to 1080
+        val sizes = listOf(uhd, 2560 to 1440, hd, 1280 to 720, 854 to 480, 640 to 360)
+        fun supports(size: Pair<Int, Int>, rate: Double) =
+            if (size.second > 1080) rate <= 30.0 else rate <= 60.0
+        fun measured(size: Pair<Int, Int>) =
+            Caps.measuredDecoderFrameRate(if (size.second > 1080) 30.0 else 60.0) { supports(size, it) }
+        val rectangles = Caps.decoderLevelRectangles(sizes, ::supports, ::measured)
+        assertEquals(listOf(uhd to DecoderFrameRate(30_000, 1000), hd to DecoderFrameRate(60_000, 1000)), rectangles)
+        val wire = videoCodecCaps(rectangles.mapIndexed { index, (size, rate) ->
+            VideoDecoderLimit("h264", size.second, hardwareAccelerated = true, profiles = listOf("high"),
+                maxWidth = size.first, maxFrameRate = rate, fasterRaster = index > 0)
+        }).videoEntries(emptyList(), emptyList())
+        // Neither rectangle covers the other, so both survive to the wire.
+        assertEquals(
+            listOf(Triple(3840, 2160, DecoderFrameRate(30, 1)), Triple(1920, 1080, DecoderFrameRate(60, 1))),
+            wire.map { Triple(it.max_width, it.max_height, it.max_frame_rate) },
+        )
+        // A decoder whose largest rectangle already carries 60 adds nothing,
+        // and neither does a level with no measured rate (an unmapped profile):
+        // its one rectangle admits any rate.
+        assertEquals(listOf(uhd to DecoderFrameRate(60_000, 1000)),
+            Caps.decoderLevelRectangles(sizes, { _, rate -> rate <= 60.0 }) { DecoderFrameRate(60_000, 1000) })
+        assertEquals(listOf(uhd to null), Caps.decoderLevelRectangles(sizes, ::supports) { null })
+        assertEquals(emptyList<Any>(), Caps.decoderLevelRectangles(sizes, { _, _ -> false }) { null })
+        // The exact broadcast cadence is kept for every profile, not rounded
+        // down to 59.940, which would refuse a 60000/1001 source.
+        val ntsc = 60_000.0 / 1001
+        assertEquals(DecoderFrameRate(60_000, 1001), Caps.measuredDecoderFrameRate(ntsc) { it <= ntsc })
+    }
+
+    @Test
+    fun fasterRectanglesNeverPushTheDocumentPastTheEntryContract() {
+        // One level per profile name: distinct rows that compaction cannot merge.
+        fun levels(count: Int) = (0 until count).flatMap { index ->
+            listOf(
+                VideoDecoderLimit("h264", 2160, profiles = listOf("p$index"), maxWidth = 3840,
+                    maxFrameRate = DecoderFrameRate(30, 1)),
+                VideoDecoderLimit("h264", 1080, profiles = listOf("p$index"), maxWidth = 1920,
+                    maxFrameRate = DecoderFrameRate(60, 1), fasterRaster = true),
+            )
+        }
+        val within = videoCodecCaps(levels(MAX_CLIENT_DECODER_ENTRIES / 2)).videoEntries(emptyList(), emptyList())
+        assertEquals(MAX_CLIENT_DECODER_ENTRIES, within.size)
+        // One level more would be 66 rows: the additions go, every level's own claim stays.
+        val over = videoCodecCaps(levels(MAX_CLIENT_DECODER_ENTRIES / 2 + 1)).videoEntries(emptyList(), emptyList())
+        assertEquals(MAX_CLIENT_DECODER_ENTRIES / 2 + 1, over.size)
+        assertTrue(over.all { it.max_height == 2160 })
     }
 
     @Test
@@ -278,14 +348,27 @@ class CapsPolicyTest {
     }
 
     @Test
+    fun socNameJoinsWhatThePlatformSaysAndLeavesOutPlaceholders() {
+        assertEquals("Amlogic S905X5", socName("Amlogic", "S905X5"))
+        assertEquals("S905X5", socName("unknown", " S905X5 "))
+        assertEquals("", socName("unknown", "UNKNOWN"))
+        assertEquals("", socName(null, ""))
+        assertEquals(64, socName("V".repeat(60), "M".repeat(60)).length)
+    }
+
+    @Test
     fun capabilityDiagnosticsExplainWhyDolbyVisionWasNotClaimed() {
+        fun decoder(name: String) = DolbyVisionDecoderFacts(
+            name = name,
+            levels = mapOf(DolbyVisionCodecProfile.DVHE_STN to 0x100),
+            tunneling = false,
+        )
         assertEquals(
             "display-no-dv",
             capabilityDiagnostics(
                 "0.2.7(28)",
                 setOf(HdrType.HDR10),
-                listOf("dv.decoder"),
-                listOf(DolbyVisionCodecProfile.DVHE_STN),
+                listOf(decoder("dv.decoder")),
                 listOf(5),
             )["dvstatus"],
         )
@@ -296,19 +379,124 @@ class CapsPolicyTest {
                 setOf(HdrType.DOLBY_VISION),
                 emptyList(),
                 emptyList(),
+            )["dvstatus"],
+        )
+        assertEquals(
+            "decoder-no-profiles",
+            capabilityDiagnostics(
+                "0.2.7(28)",
+                setOf(HdrType.DOLBY_VISION),
+                listOf(DolbyVisionDecoderFacts("dv.decoder", emptyMap(), tunneling = false)),
                 emptyList(),
             )["dvstatus"],
         )
         val ready = capabilityDiagnostics(
             "0.2.7(28)",
             setOf(HdrType.DOLBY_VISION, HdrType.HDR10),
-            listOf("c2.vendor.dv.decoder"),
-            listOf(DolbyVisionCodecProfile.DVHE_STN),
+            listOf(decoder("c2.vendor.dv.decoder")),
             listOf(5),
         )
         assertEquals("ready", ready["dvstatus"])
         assertEquals("1,2", ready["hdrtypes"])
         assertEquals("32", ready["dvraw"])
+        assertEquals("c2.vendor.dv.decoder", ready["dvdecoders"])
+        assertEquals("32:256", ready["dvlevels"])
+    }
+
+    @Test
+    fun dolbyVisionFactsStayPerDecoderWithEachProfilesHighestLevel() {
+        // Three decoders with different ceilings, as a television SoC ships
+        // them. Flattened, the HEVC decoder's UHD60 would read as the AVC
+        // decoder's ceiling too.
+        val facts = dolbyVisionDecoderFacts(
+            listOf(
+                DolbyVisionDecoderRow(
+                    "c2.vendor.dvhe",
+                    listOf(0x20 to 0x20, 0x20 to 0x100, 0x100 to 0x40),
+                    tunneling = true,
+                ),
+                DolbyVisionDecoderRow("c2.vendor.dvav", listOf(0x200 to 0x10), tunneling = false),
+                // The selector lists a component again under an alias.
+                DolbyVisionDecoderRow("c2.vendor.dvhe", listOf(0x100 to 0x100), tunneling = false),
+            ),
+        )
+        assertEquals(listOf("c2.vendor.dvhe", "c2.vendor.dvav"), facts.map { it.name })
+        assertEquals(mapOf(0x20 to 0x100, 0x100 to 0x100), facts[0].levels)
+        assertEquals(true, facts[0].tunneling)
+        assertEquals(mapOf(0x200 to 0x10), facts[1].levels)
+        assertEquals(false, facts[1].tunneling)
+
+        val diagnostics = capabilityDiagnostics("1(1)", setOf(HdrType.DOLBY_VISION), facts, listOf(5, 8))
+        assertEquals("c2.vendor.dvhe,c2.vendor.dvav", diagnostics["dvdecoders"])
+        assertEquals("32:256,256:256|t;512:16", diagnostics["dvlevels"])
+        assertEquals("32,256,512", diagnostics["dvraw"])
+    }
+
+    @Test
+    fun dolbyVisionDiagnosticsDropWholeDecodersAtTheValueLimit() {
+        // `dvlevels` is read by position against `dvdecoders`; a value cut in
+        // the middle of an entry would be rejected by the file-context check
+        // or, worse, describe the wrong decoder.
+        val decoders = (1..12).map { index ->
+            DolbyVisionDecoderFacts(
+                name = "c2.vendor.dolby-vision.decoder.number-$index",
+                levels = mapOf(0x20 to 0x100, 0x100 to 0x100),
+                tunneling = false,
+            )
+        }
+        val diagnostics = capabilityDiagnostics("1(1)", setOf(HdrType.DOLBY_VISION), decoders, listOf(5))
+        val names = diagnostics.getValue("dvdecoders").split(",")
+        val levels = diagnostics.getValue("dvlevels").split(";")
+        assertEquals(names.size, levels.size)
+        assertEquals(decoders.take(names.size).map { it.name }, names)
+        assertEquals(true, names.size in 1 until decoders.size)
+        assertEquals(true, diagnostics.getValue("dvdecoders").length <= DIAGNOSTIC_VALUE_LIMIT)
+        assertEquals(true, diagnostics.getValue("dvlevels").length <= DIAGNOSTIC_VALUE_LIMIT)
+        assertEquals(true, levels.all { it == "32:256,256:256" })
+    }
+
+    @Test
+    fun aLongLevelListAloneAlsoDropsWholeDecoders() {
+        // Short names, many profiles: the names fit many times over, so the
+        // levels value is what reaches the limit here.
+        val decoders = (1..12).map { index ->
+            DolbyVisionDecoderFacts(
+                name = "d$index",
+                levels = (0..9).associate { (1 shl it) to 65536 },
+                tunneling = true,
+            )
+        }
+        val diagnostics = capabilityDiagnostics("1(1)", setOf(HdrType.DOLBY_VISION), decoders, listOf(5))
+        val names = diagnostics.getValue("dvdecoders").split(",")
+        val levels = diagnostics.getValue("dvlevels").split(";")
+        assertEquals(names.size, levels.size)
+        assertEquals(decoders.take(names.size).map { it.name }, names)
+        assertEquals(true, names.size in 1 until decoders.size)
+        assertEquals(true, diagnostics.getValue("dvdecoders").length < DIAGNOSTIC_VALUE_LIMIT / 4)
+        assertEquals(true, diagnostics.getValue("dvlevels").length <= DIAGNOSTIC_VALUE_LIMIT)
+        assertEquals(true, levels.all { it.endsWith("|t") && it.split(",").size == 10 })
+    }
+
+    @Test
+    fun aDocumentDecisionCarriesTheProbeEvidenceInItsQuery() {
+        // The abilities are the request body. Without these on the query a
+        // current server logged every Android decision with empty evidence.
+        val diagnostics = capabilityDiagnostics(
+            "1(1)",
+            setOf(HdrType.DOLBY_VISION),
+            listOf(DolbyVisionDecoderFacts("c2.vendor.dolby-vision.decoder", mapOf(0x20 to 0x100), tunneling = false)),
+            listOf(5),
+        )
+        val query = decisionDocumentQuery(mapOf("force" to "auto", "audio" to "2"), diagnostics)
+        assertEquals("auto", query["force"])
+        assertEquals("2", query["audio"])
+        for (key in listOf("capver", "hdrtypes", "dvdecoders", "dvraw", "dvlevels", "dvstatus")) {
+            assertEquals(key, diagnostics.getValue(key), query[key])
+        }
+        // An empty value says nothing and is left off; the request's own keys
+        // are never displaced.
+        val bare = decisionDocumentQuery(mapOf("force" to "original"), mapOf("dvraw" to "", "force" to "auto"))
+        assertEquals(mapOf("force" to "original"), bare)
     }
 
     @Test
@@ -627,5 +815,104 @@ class CapsPolicyTest {
         ))
         assertEquals(listOf("h264", "mpeg2video"), hardware.codecs)
         assertEquals(1080, hardware.maxHeights["mpeg2video"])
+    }
+
+    @Test fun mpeg4IsClaimedFromAHardwareDecoderWithThePackagingsThePlayerReads() {
+        val software = videoCodecCaps(listOf(
+            VideoDecoderLimit("h264", 1080),
+            VideoDecoderLimit("mpeg4", 288, hardwareAccelerated = false),
+        ))
+        assertEquals(listOf("h264"), software.codecs)
+        val hardware = videoCodecCaps(listOf(
+            VideoDecoderLimit("h264", 1080),
+            VideoDecoderLimit("mpeg4", 1080, hardwareAccelerated = true),
+        ))
+        assertEquals(listOf("h264", "mpeg4"), hardware.codecs)
+        // The flat form cannot say where a codec is read from, so it leaves
+        // this one out; named there it would be claimed for every container.
+        assertEquals("h264", hardware.queryParams()["vcodec"])
+        assertEquals("h264:1080", hardware.queryParams()["vmaxheight"])
+
+        val entries = hardware.videoEntries(present = listOf("sdr"), dvProfiles = emptyList())
+        val plain = entries.single { it.codec == "h264" }
+        val packaged = entries.single { it.codec == "mpeg4" }
+        assertNull(plain.packaging)
+        assertEquals(
+            listOf(VideoPackaging("mp4"), VideoPackaging("mov"), VideoPackaging("mkv")),
+            packaged.packaging,
+        )
+        val wire = Json { explicitNulls = false }
+        assertFalse(wire.encodeToString(plain).contains("packaging"))
+        assertTrue(
+            wire.encodeToString(packaged)
+                .contains(
+                    """"packaging":[{"container":"mp4"},{"container":"mov"},{"container":"mkv"}]""",
+                ),
+        )
+    }
+
+    @Test
+    fun aPackagingBoundCodecIsClaimedOnlyToAServerThatReadsPackaging() {
+        val limits = listOf(VideoDecoderLimit("h264", 1080), VideoDecoderLimit("mpeg4", 360))
+        // A server that predates the field ignores it on `/decision` and
+        // would take MPEG-4 as claimed for every container, including the
+        // Matroska Video-for-Windows tracks that play with no picture.
+        assertEquals(listOf("h264"), claimableDecoderLimits(limits, emptyList()).map { it.codec })
+        assertEquals(listOf("h264"), claimableDecoderLimits(limits, listOf("video_packaging_v2")).map { it.codec })
+        assertEquals(limits, claimableDecoderLimits(limits, listOf("other", VIDEO_PACKAGING_FEATURE)))
+        // The token covers the track kinds: this client sends only `native`.
+        assertTrue(PACKAGED_VIDEO.values.flatten().all { it.track == "native" })
+        assertTrue(Server().capability_features.isEmpty())
+    }
+
+    @Test
+    fun aSharedPlayRequestCarriesNoFieldAnOlderServerWouldRefuse() {
+        // Both servers of a shared start close every provided field against
+        // their own types; the chip name is one a server before 2026-12 lacks.
+        // So is `packaging`, and without it a packaging-bound codec would be
+        // claimed for every container, so the codec goes with the field.
+        val document = capsDocument(
+            videoCodecCaps(listOf(VideoDecoderLimit("h264", 1080), VideoDecoderLimit("mpeg4", 360))),
+            listOf("aac"), emptySet(), emptyList(),
+            ClientInfo("android", "fixture", "fixture", soc = "Amlogic S905X5"),
+        )
+        val wire = Json.encodeToString(document)
+        assertTrue(wire.contains("\"soc\":\"Amlogic S905X5\""))
+        assertTrue(wire.contains("\"packaging\""))
+        val shared = document.forSharedPlay()
+        val sharedWire = Json.encodeToString(shared)
+        assertFalse(sharedWire.contains("soc"))
+        assertFalse(sharedWire.contains("packaging"))
+        assertEquals(listOf("h264"), shared.video.map { it.codec })
+        assertEquals(
+            document.copy(
+                client = document.client.copy(soc = ""),
+                video = document.video.filter { it.codec == "h264" },
+            ),
+            shared,
+        )
+        // Nothing else changes, and a document without the fields is itself.
+        assertTrue(shared.forSharedPlay() === shared)
+    }
+
+    @Test
+    fun thePackagingRulesAreWiredWhereTheDocumentIsBuiltAndSent() {
+        // The rules above are pure; these are the three places that use them.
+        val data = "src/main/java/tv/plurx/app/data"
+        assertTrue(
+            java.io.File("$data/Caps.kt").readText()
+                .contains("videoCodecCaps(claimableDecoderLimits(videoLimits, Session.capabilityFeatures))"),
+        )
+        assertTrue(
+            java.io.File("$data/SharedDecisionClient.kt").readText()
+                .contains("Caps.snapshot(device).document.forSharedPlay()"),
+        )
+        // The no-picture rescue is spent only once the error handler is past
+        // the exits that decline it.
+        val handler = java.io.File("src/main/java/tv/plurx/app/player/Controller.kt").readText()
+            .substringAfter("private suspend fun handlePlayerError(")
+            .substringBefore("reportControlEvidence(")
+        assertTrue(handler.contains("paused error parked"))
+        assertTrue(handler.substringAfter("paused error parked").contains("unreadablePictureEpoch = failureEpoch"))
     }
 }

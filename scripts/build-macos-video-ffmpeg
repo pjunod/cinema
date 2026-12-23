@@ -171,6 +171,7 @@ def retain_compiled_source(prepared, evidence, historical_lineage=None):
         loader = importlib.machinery.SourceFileLoader("dependency_offers", str(helper))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         module = importlib.util.module_from_spec(spec)
+        sys.modules[module.__name__] = module
         loader.exec_module(module)
         closure = (module.retain_historical_build(prepared, evidence, historical_lineage)
                    if historical_lineage is not None else module.retain_archive_build(prepared, evidence))

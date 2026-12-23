@@ -609,6 +609,10 @@ pub(crate) const FEL_STALE_PASS_INTERVAL: std::time::Duration =
 /// How long a live reconstructed 8.1 waits for a FEL qualification it has
 /// asked to yield the worker's reconstruction slot. The qualification kills
 /// and reaps its window children on the signal; that is well under a second.
+/// The slot comes back only once those children are reaped, also when the
+/// measurement was abandoned (its reaper releases it), so a child that will
+/// not die costs the play its reconstructed start rather than running a
+/// second graph beside it.
 #[cfg(target_os = "linux")]
 pub(crate) const QUALIFICATION_SLOT_YIELD: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -617,6 +621,11 @@ pub(crate) const QUALIFICATION_SLOT_YIELD: std::time::Duration = std::time::Dura
 /// own cancellation) and waits for the permit. The permit is released before
 /// the registration is cleared, so a racing play never sees a taken slot
 /// with no one to ask.
+///
+/// A FEL qualification holds it until every child of the measurement is
+/// reaped: the stage groups carry it, and an abandoned measurement's detached
+/// reaper releases it only after the reap. The native FEL head render
+/// (`native_fel.rs`) still releases it when its future is dropped.
 #[cfg(target_os = "linux")]
 pub(crate) struct QualificationSlot {
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -864,6 +873,9 @@ pub struct TranscodeManager {
     decode_facts: Arc<crate::decode_facts::DecodeFactCache>,
     decode_probe_identity: Option<crate::decode_facts::DecodeProbeIdentity>,
     candidate_production_proofs: Arc<crate::vodencode::CandidateProductionProofs>,
+    /// Whole-track packet censuses this process has already proved.
+    #[cfg(unix)]
+    pub(crate) proven_packets: crate::copy_analysis::packet_work::ProvenPackets,
     #[cfg(any(target_os = "linux", test))]
     processed_candidate_hints: manager_candidates::ProcessedCandidateHints,
     #[cfg(target_os = "linux")]
@@ -1037,7 +1049,7 @@ pub struct TranscodeManager {
     /// Scheduled and user-requested cache producers share one writer. A queued
     /// offline request asks speculative work to stop at its next published
     /// segment boundary, then takes this gate before resuming its own claim.
-    background_producer: Mutex<()>,
+    background_producer: Arc<Mutex<()>>,
     /// Shared by every heavy durable worker, independently of CPU/GPU cost.
     /// The owned guard follows the physical child through cancellation/join.
     background_heavy: Arc<tokio::sync::Semaphore>,

@@ -1,5 +1,7 @@
 //! Node-local host reconciliation. Host facts are observations, never authority
-//! to disable Sharing or admit a peer. Docker receives no privileged socket.
+//! to disable Sharing or admit a peer. A native install uses its host's
+//! Tailscale; a container runs its own node ([`crate::sharing_node`]) and needs
+//! nothing from its host.
 use crate::clock::clock_ms;
 use crate::state::AppState;
 use plurx_core::{
@@ -23,12 +25,12 @@ const POLL: Duration = Duration::from_secs(5);
 enum HostMode {
     ManagedNative,
     UnmanagedNative,
-    ExternalContainer,
+    OwnNode,
 }
 impl HostMode {
     fn select(managed: bool, container: bool) -> Self {
         if container {
-            Self::ExternalContainer
+            Self::OwnNode
         } else if managed {
             Self::ManagedNative
         } else {
@@ -148,9 +150,12 @@ pub(crate) enum SetupState {
     SignInRequired,
     PermissionRequired,
     PortConflict,
-    HostHelperRequired,
     NativeSetupRequired,
-    DeploymentRequired,
+    /// Cinema's own node has no Tailscale sign-in yet: no API key is saved and
+    /// the sign-in link has not been used.
+    NodeSignInRequired,
+    /// Tailnet Lock is on and Cinema's own node is not yet signed.
+    TailnetLocked,
     Unavailable,
 }
 #[derive(Clone, Default, Serialize)]
@@ -170,6 +175,22 @@ pub(crate) struct SetupStatus {
     /// accepted with this account for this Cinema to reach their server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<TailscaleIdentity>,
+    /// Cinema's own node only: the link that signs it in, while a sign-in
+    /// started without an API key is waiting. Shown to administrators on the
+    /// Sharing page; never logged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_url: Option<String>,
+    /// Cinema's own node only: when its node key expires, or `None` once
+    /// expiry is disabled for its device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_expiry: Option<String>,
+    /// This Cinema runs its own Tailscale node (a container).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_node: bool,
+    /// A host sharing component from an earlier release is still installed or
+    /// configured; `scripts/uninstall-sharing-host` removes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_host_component: bool,
 }
 /// This host's own Tailscale identity, as reported by its local CLI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,17 +260,17 @@ fn bounded_label(value: Option<&str>) -> Option<String> {
 }
 impl SetupState {
     fn status(self) -> SetupStatus {
-        SetupStatus { state: self, detail: String::new(), checked_at_ms: Some(clock_ms()), tailscale_online: None, tailscale: None, message: match self {
+        SetupStatus { state: self, detail: String::new(), checked_at_ms: Some(clock_ms()), tailscale_online: None, tailscale: None, sign_in_url: None, key_expiry: None, own_node: false, legacy_host_component: false, message: match self {
             Self::Pending => "Setting up the private connection…",
             Self::Disabled => "Sharing is disabled.",
             Self::Ready => "Private host setup is configured. Pair another Cinema to verify the connection.",
             Self::TailscaleMissing => "Install Tailscale on this Cinema's host, then sign in. Cinema will retry automatically.",
             Self::SignInRequired => "Open Tailscale on this Cinema's host and sign in. Cinema will retry automatically.",
-            Self::PermissionRequired => "Allow Cinema's host setup component to configure Tailscale, then retry.",
+            Self::PermissionRequired => "Allow Cinema to configure Tailscale on this host, then retry.",
             Self::PortConflict => "Another Tailscale rule uses Cinema's private port. Cinema has preserved that rule; resolve the conflict on this host.",
-            Self::HostHelperRequired => "Cinema runs in a container and cannot see this host's Tailscale. Install Cinema's sharing host component on the Docker host for automatic setup and status; forwarding you configured by hand may still work, and other Cinemas' connection checks show whether it does.",
             Self::NativeSetupRequired => "Native sharing needs Cinema's listener at 127.0.0.1:32444 and private TCP forwarding from port 32443. Start the installed Cinema service for automatic setup, or configure this forwarding on the host.",
-            Self::DeploymentRequired => "The Docker host setup must publish Cinema's sharing listener on host loopback and select its private bridge.",
+            Self::NodeSignInRequired => "Cinema joins Tailscale as its own device. Save a Tailscale API key under Private network, or open the sign-in link, and Cinema finishes by itself.",
+            Self::TailnetLocked => "Tailnet Lock is on for this tailnet. Sign Cinema's device from one of your trusted devices; Cinema retries automatically.",
             Self::Unavailable => "Private host setup could not be verified. Check Tailscale on this host; Cinema will retry automatically.",
         }.into() }
     }
@@ -290,30 +311,6 @@ impl HostAddress {
         Ok(endpoint)
     }
 }
-#[derive(Serialize)]
-struct HostRequest<'a> {
-    schema_version: u8,
-    generation: &'a str,
-    node_id: &'a str,
-    enabled: bool,
-    checked_at_ms: i64,
-    listener_profile: &'static str,
-    listener_address: String,
-    container_egress: Option<IpAddr>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostReport {
-    schema_version: u8,
-    generation: String,
-    node_id: String,
-    enabled: bool,
-    checked_at_ms: i64,
-    state: SetupState,
-    address: Option<HostAddress>,
-    egress_guard: bool,
-}
-
 pub(crate) fn private_directory(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -360,22 +357,8 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result
     }
     result
 }
+/// A small private JSON file this process (or root) wrote.
 pub(crate) fn read_json(path: &Path) -> Result<serde_json::Value, SetupState> {
-    read_json_owned(path, false)
-}
-#[cfg(unix)]
-fn owner_allowed(owner: u32, daemon: u32, host_report: bool) -> bool {
-    if host_report {
-        owner == 0
-    } else {
-        owner == 0 || owner == daemon
-    }
-}
-fn read_json_owned(path: &Path, host_report: bool) -> Result<serde_json::Value, SetupState> {
-    #[cfg(not(unix))]
-    if host_report {
-        return Err(SetupState::HostHelperRequired);
-    }
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -392,8 +375,9 @@ fn read_json_owned(path: &Path, host_report: bool) -> Result<serde_json::Value, 
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no pointer arguments or side effects.
         if metadata.mode() & 0o022 != 0
-            || !owner_allowed(metadata.uid(), unsafe { libc::geteuid() }, host_report)
+            || ![0, unsafe { libc::geteuid() }].contains(&metadata.uid())
         {
             return Err(SetupState::Unavailable);
         }
@@ -419,26 +403,79 @@ fn tailscale_program() -> Result<PathBuf, SetupState> {
     let paths = [r"C:\Program Files\Tailscale\tailscale.exe"];
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let paths = ["/usr/bin/tailscale", "/usr/local/bin/tailscale"];
-    for path in paths {
-        let Ok(path) = std::fs::canonicalize(path) else {
-            continue;
-        };
-        let Ok(m) = std::fs::metadata(&path) else {
-            continue;
-        };
-        if !m.is_file() {
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if m.mode() & 0o022 != 0 || ![0, unsafe { libc::geteuid() }].contains(&m.uid()) {
-                continue;
-            }
-        }
-        return Ok(path);
+    paths
+        .into_iter()
+        .find_map(|path| trusted_file(Path::new(path)))
+        .ok_or(SetupState::TailscaleMissing)
+}
+/// `path` resolved, if it is a regular file owned by root or this process and
+/// writable by nobody else.
+pub(crate) fn trusted_file(path: &Path) -> Option<PathBuf> {
+    let path = std::fs::canonicalize(path).ok()?;
+    let m = std::fs::metadata(&path).ok()?;
+    if !m.is_file() {
+        return None;
     }
-    Err(SetupState::TailscaleMissing)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no pointer arguments or side effects.
+        if m.mode() & 0o022 != 0 || ![0, unsafe { libc::geteuid() }].contains(&m.uid()) {
+            return None;
+        }
+    }
+    Some(path)
+}
+/// The Tailscale CLI, and for Cinema's own node the control socket of that
+/// node, which every invocation then names.
+pub(crate) struct Cli {
+    program: PathBuf,
+    socket: Option<PathBuf>,
+}
+impl Cli {
+    pub(crate) fn host(program: &Path) -> Self {
+        Self {
+            program: program.to_path_buf(),
+            socket: None,
+        }
+    }
+    pub(crate) fn own(program: &Path, socket: PathBuf) -> Self {
+        Self {
+            program: program.to_path_buf(),
+            socket: Some(socket),
+        }
+    }
+    fn args(&self, args: &[&str]) -> Vec<String> {
+        self.socket
+            .iter()
+            .map(|socket| format!("--socket={}", socket.display()))
+            .chain(args.iter().map(|arg| (*arg).to_owned()))
+            .collect()
+    }
+    async fn run(&self, args: &[&str]) -> Setup<Vec<u8>> {
+        let full = self.args(args);
+        command(
+            &self.program,
+            &full.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await
+    }
+    async fn mutate(&self, args: &[&str]) -> Setup<Vec<u8>> {
+        let full = self.args(args);
+        command_mutation(
+            &self.program,
+            &full.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await
+    }
+    async fn json(&self, args: &[&str]) -> Setup<serde_json::Value> {
+        let full = self.args(args);
+        command_json(
+            &self.program,
+            &full.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await
+    }
 }
 /// Run the host's Tailscale CLI.
 ///
@@ -709,14 +746,22 @@ pub(crate) struct VisiblePeer {
     /// as `device-of-shared-to-user` with `ShareeNode: true`).
     pub dialable: bool,
 }
-/// The peers this native host's Tailscale can see, keyed by Tailscale IP.
-/// `None` means the host could not be observed (a container, a missing CLI,
-/// or Tailscale not running), never that no peer is visible.
-pub(crate) async fn visible_peers() -> Option<std::collections::HashMap<IpAddr, VisiblePeer>> {
+/// The peers this Cinema's Tailscale can see, keyed by Tailscale IP: the
+/// host's, or with `own_node` that node's control socket. `None` means
+/// nothing could be observed (a missing CLI, or Tailscale not running), never
+/// that no peer is visible.
+pub(crate) async fn visible_peers(
+    own_node: Option<PathBuf>,
+) -> Option<std::collections::HashMap<IpAddr, VisiblePeer>> {
     let program = tailscale_program().ok()?;
+    let cli = match own_node {
+        Some(socket) => Cli::own(&program, socket),
+        None => Cli::host(&program),
+    };
+    let args = cli.args(&["status", "--json"]);
     let output = command_with_env(
-        &program,
-        &["status", "--json"],
+        &cli.program,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
         Duration::from_secs(3),
         TAILSCALE_CLI,
         // A full netmap runs to about 1.5 KiB a peer; large tailnets must
@@ -820,7 +865,7 @@ async fn native_setup(
         state.store.as_ref(),
         discovered,
         managed,
-        &program,
+        &Cli::host(&program),
     )
     .await
 }
@@ -831,7 +876,7 @@ async fn native_setup_with_program(
     store: &dyn plurx_core::store::Store,
     discovered: &mut Option<HostAddress>,
     managed: bool,
-    program: &Path,
+    cli: &Cli,
 ) -> Setup<Option<HostAddress>> {
     let marker = directory.join("serve-owned.json");
     if !enabled && (!managed || !marker.exists()) {
@@ -839,13 +884,13 @@ async fn native_setup_with_program(
     }
     let address = if enabled {
         Some(host_address(
-            &command_json(program, &["status", "--json", "--peers=false"]).await?,
+            &cli.json(&["status", "--json", "--peers=false"]).await?,
         )?)
     } else {
         None
     };
     discovered.clone_from(&address);
-    let config = command_json(program, &["serve", "status", "--json"]).await?;
+    let config = cli.json(&["serve", "status", "--json"]).await?;
     if !managed {
         return match serve_rule(&config) {
             ServeRule::Ours => Ok(address),
@@ -871,14 +916,9 @@ async fn native_setup_with_program(
             // boundary so a restart can finish or clean up this exact rule.
             write_json(&marker, &serde_json::json!({"port":PORT,"target":TARGET}))
                 .map_err(|_| Failure::new(SetupState::Unavailable, MARKER_UNWRITABLE))?;
-            command_mutation(
-                program,
-                &["serve", "--bg", "--tcp=32443", "tcp://127.0.0.1:32444"],
-            )
-            .await?;
-            if serve_rule(&command_json(program, &["serve", "status", "--json"]).await?)
-                != ServeRule::Ours
-            {
+            cli.mutate(&["serve", "--bg", "--tcp=32443", "tcp://127.0.0.1:32444"])
+                .await?;
+            if serve_rule(&cli.json(&["serve", "status", "--json"]).await?) != ServeRule::Ours {
                 return Err(Failure::new(
                     SetupState::Unavailable,
                     format!("Tailscale accepted the private forward for port {PORT}, but its Serve status does not show it."),
@@ -896,7 +936,7 @@ async fn native_setup_with_program(
             {
                 return Err(SetupState::Pending.into());
             }
-            command_mutation(program, &["serve", "--tcp=32443", "off"]).await?;
+            cli.mutate(&["serve", "--tcp=32443", "off"]).await?;
             std::fs::remove_file(marker)
                 .map_err(|_| Failure::new(SetupState::Unavailable, MARKER_UNWRITABLE))?;
         }
@@ -907,82 +947,6 @@ async fn native_setup_with_program(
         _ => {}
     }
     Ok(address)
-}
-fn external_report(
-    directory: &Path,
-    generation: &str,
-    node: &str,
-    enabled: bool,
-    now: i64,
-    guard: &mut bool,
-) -> Setup<Option<HostAddress>> {
-    *guard = false;
-    let raw = read_json_owned(&directory.join("report.json"), true).map_err(|_| {
-        Failure::new(
-            SetupState::HostHelperRequired,
-            "There is no current report from Cinema's sharing host component (sharing-host/report.json in Cinema's data directory).",
-        )
-    })?;
-    validate_external_report(raw, generation, node, enabled, now, guard)
-}
-fn validate_external_report(
-    raw: serde_json::Value,
-    generation: &str,
-    node: &str,
-    enabled: bool,
-    now: i64,
-    guard: &mut bool,
-) -> Setup<Option<HostAddress>> {
-    *guard = false;
-    let helper = |detail: &str| Failure::new(SetupState::HostHelperRequired, detail);
-    let report: HostReport = serde_json::from_value(raw).map_err(|_| {
-        helper("The sharing host component's report could not be read; update the component.")
-    })?;
-    if report.schema_version != 1 {
-        return Err(helper("The sharing host component writes a report version this Cinema does not read; update the component."));
-    }
-    if report.generation != generation || report.node_id != node {
-        return Err(helper("The sharing host component has not yet answered this Cinema process; it answers within a few seconds of a restart."));
-    }
-    if report.enabled != enabled {
-        return Err(helper(
-            "The sharing host component has not yet seen the current sharing switch.",
-        ));
-    }
-    if report.checked_at_ms > now.saturating_add(5000)
-        || now.saturating_sub(report.checked_at_ms) > 30_000
-    {
-        return Err(helper("The sharing host component's last report is more than 30 seconds old; check that its service is running on the host."));
-    }
-    if let Some(address) = &report.address {
-        address.endpoint("0".repeat(64))?;
-    }
-    *guard = enabled && report.egress_guard;
-    if report.state
-        != if enabled {
-            SetupState::Ready
-        } else {
-            SetupState::Disabled
-        }
-    {
-        return Err(Failure::new(
-            report.state,
-            "Reported by Cinema's sharing host component.",
-        ));
-    }
-    if enabled && report.address.is_none() {
-        return Err(Failure::new(
-            SetupState::Unavailable,
-            "The sharing host component reported no Tailscale address for this host.",
-        ));
-    }
-    if enabled && !report.egress_guard {
-        return Err(Failure::new(
-            SetupState::DeploymentRequired,
-            "The sharing host component has not established the private outbound guard for this container.",
-        ));
-    }
-    Ok(report.address)
 }
 fn merge_endpoint(
     mut endpoints: Vec<Endpoint>,
@@ -1055,12 +1019,307 @@ async fn publish_endpoint(state: &AppState, address: &HostAddress) -> Setup<()> 
         )),
     }
 }
+/// What one own-node pass observed, beyond the setup result itself.
+#[derive(Default)]
+struct NodeSeen {
+    sign_in_url: Option<String>,
+    key_expiry: Option<String>,
+    socks: Option<std::net::SocketAddr>,
+}
+/// How long a freshly started node may take to answer its control socket
+/// before that counts as a failure rather than as starting.
+const NODE_STARTUP: Duration = Duration::from_secs(20);
+const EXPIRY_RETRY: Duration = Duration::from_secs(3600);
+/// One reconciliation of Cinema's own node with the saved switch: run it, join
+/// it, keep its Serve rule, and confirm its outbound port is its own.
+async fn own_node_setup(
+    state: &AppState,
+    node: &mut crate::sharing_node::OwnNode,
+    enabled: bool,
+    discovered: &mut Option<HostAddress>,
+    seen: &mut NodeSeen,
+) -> Setup<Option<HostAddress>> {
+    use crate::sharing_node::Running;
+    if !enabled {
+        // Offline while sharing is off; the device and its Serve rule stay
+        // in the node's state for the next enable.
+        node.stop();
+        return Ok(None);
+    }
+    let running = node
+        .ensure_running()
+        .await
+        .map_err(|detail| Failure::new(SetupState::Unavailable, detail))?;
+    let program = tailscale_program().map_err(|state| {
+        Failure::new(
+            state,
+            "This Cinema image does not include the Tailscale command-line tool. Update the image.",
+        )
+    })?;
+    let cli = Cli::own(&program, node.socket());
+    let status = match cli.json(&["status", "--json", "--peers=false"]).await {
+        Ok(status) => status,
+        Err(_)
+            if running == Running::Started
+                || matches!(running, Running::Already { since } if since < NODE_STARTUP) =>
+        {
+            return Err(Failure::new(
+                SetupState::Pending,
+                "Cinema's own Tailscale node is starting.",
+            ))
+        }
+        Err(error) => return Err(error),
+    };
+    match status["BackendState"].as_str() {
+        Some("Running") => {}
+        // A node restarted from saved state reports NoState briefly before
+        // it reconnects as itself: joining then would waste an auth key.
+        Some("NoState")
+            if running == Running::Started
+                || matches!(running, Running::Already { since } if since < NODE_STARTUP) =>
+        {
+            return Err(Failure::new(
+                SetupState::Pending,
+                "Cinema's own Tailscale node is starting.",
+            ))
+        }
+        Some("NeedsLogin" | "NoState") => return join(state, node, &cli, &status, seen).await,
+        Some("NeedsMachineAuth") => {
+            return Err(Failure::new(
+                SetupState::NodeSignInRequired,
+                "A tailnet admin must approve Cinema's device in the Tailscale admin console.",
+            ))
+        }
+        Some("Starting") => {
+            return Err(Failure::new(
+                SetupState::Pending,
+                "Cinema's own Tailscale node is connecting.",
+            ))
+        }
+        other => {
+            return Err(Failure::new(
+                SetupState::Unavailable,
+                format!(
+                    "Cinema's own Tailscale node reports its state as {}.",
+                    bounded_label(other).unwrap_or_else(|| "unknown".into())
+                ),
+            ))
+        }
+    }
+    if let Some(health) = locked_out(&status) {
+        return Err(Failure::new(SetupState::TailnetLocked, health));
+    }
+    seen.key_expiry = bounded_label(status["Self"]["KeyExpiry"].as_str());
+    remember_device(state, node, &status, seen).await;
+    let address = native_setup_with_program(
+        node.directory(),
+        true,
+        state.store.as_ref(),
+        discovered,
+        true,
+        &cli,
+    )
+    .await?;
+    if !node.owns_socks() {
+        return Err(Failure::new(
+            SetupState::Unavailable,
+            format!("Cinema's own Tailscale node is not the only process listening on its private outbound port {}.", crate::sharing_node::SOCKS),
+        ));
+    }
+    seen.socks = Some(crate::sharing_node::SOCKS);
+    Ok(address)
+}
+/// Tailnet Lock refuses an unsigned node; tailscaled says so in its health.
+fn locked_out(status: &serde_json::Value) -> Option<String> {
+    status["Health"]
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .find(|message| message.to_ascii_lowercase().contains("locked out"))
+        .map(|message| excerpt(message.as_bytes()))
+}
+/// Sign the node in: with a single-use key minted from the saved API key (on
+/// this node, or by the cluster node that holds it), or, with no key anywhere
+/// in the cluster, by starting an interactive sign-in whose link is shown to
+/// administrators.
+async fn join(
+    state: &AppState,
+    node: &mut crate::sharing_node::OwnNode,
+    cli: &Cli,
+    status: &serde_json::Value,
+    seen: &mut NodeSeen,
+) -> Setup<Option<HostAddress>> {
+    let hostname = format!(
+        "--hostname={}",
+        crate::sharing_node::hostname(&state.server_name, &state.node_id)
+    );
+    if node
+        .join_after
+        .is_some_and(|after| std::time::Instant::now() < after)
+    {
+        return Err(Failure::new(
+            SetupState::Pending,
+            "Cinema's own Tailscale node could not join; it tries again shortly.",
+        ));
+    }
+    match crate::sharing_handoff::join_key(state).await {
+        Ok(key) => {
+            let path = node.directory().join("join-key");
+            // A key left by an interrupted join is single-use and expired.
+            let _ = std::fs::remove_file(&path);
+            write_secret(&path, key.expose()).map_err(|_| {
+                Failure::new(
+                    SetupState::Unavailable,
+                    "Cinema could not hand its sign-in key to its own Tailscale node.",
+                )
+            })?;
+            let result = cli
+                .mutate(&[
+                    "up",
+                    &format!("--auth-key=file:{}", path.display()),
+                    &hostname,
+                    "--timeout=6s",
+                ])
+                .await;
+            let removed = std::fs::remove_file(&path);
+            if result.is_err() {
+                node.join_after = Some(std::time::Instant::now() + node.join_backoff);
+                node.join_backoff = (node.join_backoff * 2).min(crate::sharing_node::JOIN_RETRY_MAX);
+            } else {
+                node.join_after = None;
+                node.join_backoff = crate::sharing_node::JOIN_RETRY_MIN;
+            }
+            result?;
+            removed.map_err(|_| {
+                Failure::new(
+                    SetupState::Unavailable,
+                    "Cinema could not remove its used sign-in key.",
+                )
+            })?;
+            tracing::info!("Cinema's own Tailscale node joined the tailnet");
+            Err(Failure::new(
+                SetupState::Pending,
+                "Cinema's own Tailscale node joined; finishing setup.",
+            ))
+        }
+        Err("sharing_network_authorization_required") => {
+            let mut link = sign_in_link(status);
+            if link.is_none() {
+                // Waits at most two seconds: long enough for tailscaled to
+                // start the login and publish its link, which status reads.
+                let _ = cli.run(&["up", &hostname, "--timeout=2s"]).await;
+                link = sign_in_link(&cli.json(&["status", "--json", "--peers=false"]).await?);
+            }
+            seen.sign_in_url = link;
+            Err(SetupState::NodeSignInRequired.into())
+        }
+        Err(code) => Err(Failure::new(
+            SetupState::NodeSignInRequired,
+            format!("Tailscale did not issue a sign-in key for Cinema's device ({code}). Check the API key saved under Private network."),
+        )),
+    }
+}
+fn sign_in_link(status: &serde_json::Value) -> Option<String> {
+    status["AuthURL"]
+        .as_str()
+        .filter(|url| url.starts_with("https://login.tailscale.com/") && url.len() <= 512)
+        .filter(|url| !url.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .map(str::to_owned)
+}
+/// A private file that exists only for one `tailscale up`.
+fn write_secret(path: &Path, value: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let _ = std::fs::remove_file(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(value.as_bytes())?;
+    file.sync_all()
+}
+/// Record the device ID (removal needs it) and, once, disable key expiry for
+/// this device so it outlives the saved API key. A refusal is retried hourly;
+/// the expiry date stays visible meanwhile.
+async fn remember_device(
+    state: &AppState,
+    node: &mut crate::sharing_node::OwnNode,
+    status: &serde_json::Value,
+    seen: &NodeSeen,
+) {
+    let Some(device) = status["Self"]["ID"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let path = node.directory().join("device.json");
+    let recorded = read_json(&path).ok();
+    if recorded.as_ref().and_then(|v| v["device"].as_str()) != Some(device.as_str()) {
+        // A different device ID under the same state means this data
+        // directory was restored or copied: report it once.
+        if let Some(previous) = recorded.as_ref().and_then(|v| v["device"].as_str()) {
+            tracing::warn!(%previous, %device, "Cinema's own Tailscale node now has a different device ID; was its data directory restored elsewhere?");
+        }
+        if write_json(
+            &path,
+            &serde_json::json!({"device": device, "expiry_disabled": false}),
+        )
+        .is_err()
+        {
+            return;
+        }
+    }
+    // Tailscale reports an expiry only while one is set, so an expiry an
+    // admin turned back on is turned off again (at most hourly).
+    let disabled = seen.key_expiry.is_none();
+    if disabled
+        || node
+            .expiry_attempt
+            .is_some_and(|at| at.elapsed() < EXPIRY_RETRY)
+    {
+        return;
+    }
+    node.expiry_attempt = Some(std::time::Instant::now());
+    match crate::sharing_handoff::keep_device(state, &device).await {
+        Ok(()) => {
+            tracing::info!("key expiry disabled for Cinema's own Tailscale device");
+            let _ = write_json(
+                &path,
+                &serde_json::json!({"device": device, "expiry_disabled": true}),
+            );
+        }
+        Err(code) => {
+            tracing::warn!(%code, "could not disable key expiry for Cinema's own Tailscale device; it must be signed in again when its key expires")
+        }
+    }
+}
+/// Whether an earlier release's host sharing component is still in place.
+/// Only its own traces count: the guard setting its installer wrote, or its
+/// worker's report. The bridge profile alone does not, because administrators
+/// also set it by hand and `scripts/uninstall-sharing-host` cannot remove that.
+fn legacy_host_component(
+    network: &plurx_core::config::SharingNetworkConfig,
+    host_directory: &Path,
+) -> bool {
+    network.require_host_egress_guard || host_directory.join("report.json").exists()
+}
+fn in_container(state: &AppState) -> bool {
+    state.sharing.network.listener_profile == SharingListenerProfile::DockerBridge
+        || Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists()
+}
+/// Before any sharing dial can happen, mark a container's egress as its own
+/// node's, so nothing leaves through the container network meanwhile.
+pub(crate) fn claim_own_node_egress(state: &AppState) {
+    if in_container(state) {
+        let node = crate::sharing_node::OwnNode::new(state.sharing.own_node_directory());
+        state.sharing.observe_own_node(node.socket());
+    }
+}
 pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_managed: bool) {
     let directory = state.sharing.host_directory();
-    let generation = uuid::Uuid::new_v4().to_string();
-    let container = state.sharing.network.listener_profile == SharingListenerProfile::DockerBridge
-        || Path::new("/.dockerenv").exists()
-        || Path::new("/run/.containerenv").exists();
+    let container = in_container(&state);
     #[cfg(target_os = "macos")]
     let native_managed = native_managed
         || (!container
@@ -1071,64 +1330,62 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
             .unwrap_or(false));
     let mode = HostMode::select(native_managed, container);
     tracing::info!(?mode, "sharing host setup mode selected");
-    state
-        .sharing
-        .observe_native_host(mode != HostMode::ExternalContainer);
+    let mut node = (mode == HostMode::OwnNode).then(|| {
+        let node = crate::sharing_node::OwnNode::new(state.sharing.own_node_directory());
+        state.sharing.observe_own_node(node.socket());
+        // An earlier release's host worker acts only on a fresh request from
+        // this directory; with none, it stops changing anything.
+        let _ = std::fs::remove_file(directory.join("request.json"));
+        node
+    });
+    state.sharing.observe_native_host(mode != HostMode::OwnNode);
+    let legacy = node.is_some() && legacy_host_component(&state.sharing.network, &directory);
+    if legacy {
+        tracing::warn!("an earlier release's sharing host component is still installed; run scripts/uninstall-sharing-host on the Docker host");
+    }
     let mut last_setup: Option<(SetupState, String)> = None;
     loop {
         if shutdown.is_cancelled() {
+            if let Some(node) = node.as_mut() {
+                node.stop();
+            }
             return;
         }
         if let Ok(enabled) = crate::sharing::enabled(state.store.as_ref()).await {
             let mut discovered = None;
-            let mut guard = false;
+            let mut seen = NodeSeen::default();
             let result: Setup<Option<HostAddress>> = if private_directory(&directory).is_err() {
                 Err(Failure::new(
                     SetupState::Unavailable,
                     "Cinema's private sharing-host directory is missing or has unsafe permissions.",
                 ))
-            } else if mode == HostMode::ExternalContainer {
-                let request = HostRequest {
-                    schema_version: 1,
-                    generation: &generation,
-                    node_id: &state.node_id,
-                    enabled,
-                    checked_at_ms: clock_ms(),
-                    listener_profile: if state.sharing.network.listener_profile
-                        == SharingListenerProfile::DockerBridge
-                    {
-                        "docker_bridge"
-                    } else {
-                        "host_loopback"
-                    },
-                    listener_address: state.sharing.network.bind.to_string(),
-                    container_egress: match state.sharing.network.egress {
-                        plurx_core::config::SharingEgressConfig::LocalAddress { address } => {
-                            Some(address)
-                        }
-                        _ => None,
-                    },
+            } else if let Some(node) = node.as_mut() {
+                let _owner = state.sharing.own_node_lock.lock().await;
+                // The removal route may have run while this waited: act on
+                // the switch as it is now, under the lock.
+                let enabled = match crate::sharing::enabled(state.store.as_ref()).await {
+                    Ok(now) => now,
+                    Err(_) => enabled,
                 };
-                if write_json(&directory.join("request.json"), &request).is_err() {
+                if enabled
+                    && !matches!(
+                        state.sharing.network.bind.to_string().as_str(),
+                        TARGET | "0.0.0.0:32444"
+                    )
+                {
                     Err(Failure::new(
-                        SetupState::Unavailable,
-                        "Cinema could not write its request for the sharing host component.",
+                        SetupState::NativeSetupRequired,
+                        format!(
+                            "Cinema's sharing listener is configured at {}; its own Tailscale node forwards only to {TARGET}.",
+                            state.sharing.network.bind
+                        ),
                     ))
                 } else {
-                    match external_report(
-                        &directory,
-                        &generation,
-                        &state.node_id,
-                        enabled,
-                        clock_ms(),
-                        &mut guard,
-                    ) {
-                        Err(Failure {
-                            state: SetupState::HostHelperRequired,
-                            ..
-                        }) if !enabled => Ok(None),
-                        result => result,
-                    }
+                    plurx_core::process::bounded::cancellable(
+                        shutdown.clone(),
+                        own_node_setup(&state, node, enabled, &mut discovered, &mut seen),
+                    )
+                    .await
                 }
             } else if enabled && state.sharing.network.bind.to_string() != TARGET {
                 Err(Failure::new(
@@ -1173,8 +1430,11 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
                     .as_ref()
                     .and_then(|a| a.identity().login_name)
                     .unwrap_or_default();
-                if matches!(setup, SetupState::Ready | SetupState::Disabled) {
-                    tracing::info!(?mode, ?setup, %account, "sharing host setup changed");
+                if matches!(
+                    setup,
+                    SetupState::Ready | SetupState::Disabled | SetupState::Pending
+                ) {
+                    tracing::info!(?mode, ?setup, %detail, %account, "sharing host setup changed");
                 } else {
                     tracing::warn!(?mode, ?setup, %detail, %account, "sharing host setup needs attention");
                 }
@@ -1184,28 +1444,43 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
             observation.detail = detail;
             observation.tailscale_online = observed.as_ref().and_then(|a| a.tailscale_online);
             observation.tailscale = observed.as_ref().map(HostAddress::identity);
+            observation.own_node = node.is_some();
+            observation.legacy_host_component = legacy;
+            observation.sign_in_url = seen.sign_in_url;
+            observation.key_expiry = seen.key_expiry;
+            // Cinema's own node is the only route its sharing sockets have:
+            // it is published only after the node is ready and its port checked.
+            let route = if setup == SetupState::Ready {
+                seen.socks
+            } else {
+                None
+            };
             state.sharing.observe_host_setup(
                 observation,
                 address.map(|address| IpAddr::V4(address.ipv4)),
-                guard,
+                route,
             );
         } else {
             let mut observation = SetupState::Unavailable.status();
             observation.detail = SWITCH_UNREADABLE.into();
-            state.sharing.observe_host_setup(observation, None, false);
+            state.sharing.observe_host_setup(observation, None, None);
         }
-        tokio::select! { () = shutdown.cancelled() => return, () = tokio::time::sleep(POLL) => {} }
+        tokio::select! { () = shutdown.cancelled() => {
+            if let Some(node) = node.as_mut() {
+                node.stop();
+            }
+            return;
+        }, () = tokio::time::sleep(POLL) => {} }
     }
 }
-
 #[cfg(test)]
 mod tests {
     #[test]
     fn native_host_mode_keeps_unmanaged_hosts_out_of_container_handoff() {
         assert_eq!(HostMode::select(false, false), HostMode::UnmanagedNative);
         assert_eq!(HostMode::select(true, false), HostMode::ManagedNative);
-        assert_eq!(HostMode::select(false, true), HostMode::ExternalContainer);
-        assert_eq!(HostMode::select(true, true), HostMode::ExternalContainer);
+        assert_eq!(HostMode::select(false, true), HostMode::OwnNode);
+        assert_eq!(HostMode::select(true, true), HostMode::OwnNode);
         assert!(!SetupState::NativeSetupRequired
             .status()
             .message
@@ -1318,7 +1593,7 @@ esac
             &store,
             &mut discovered,
             true,
-            &program,
+            &Cli::host(&program),
         )
         .await
         .expect("automatic private forwarding")
@@ -1350,7 +1625,7 @@ esac
             &store,
             &mut discovered,
             true,
-            &program,
+            &Cli::host(&program),
         )
         .await
         .expect("owned forwarding cleanup");
@@ -1384,7 +1659,7 @@ esac
                 &store,
                 &mut discovered,
                 false,
-                &program,
+                &Cli::host(&program),
             )
             .await;
             assert_eq!(
@@ -1403,9 +1678,16 @@ esac
         assert!(calls
             .lines()
             .all(|line| matches!(line, "status --json --peers=false" | "serve status --json")));
-        native_setup_with_program(directory.path(), false, &store, &mut None, false, &program)
-            .await
-            .expect("disabled observation");
+        native_setup_with_program(
+            directory.path(),
+            false,
+            &store,
+            &mut None,
+            false,
+            &Cli::host(&program),
+        )
+        .await
+        .expect("disabled observation");
         assert_eq!(
             std::fs::read_to_string(directory.path().join("calls")).expect("calls"),
             calls
@@ -1579,21 +1861,6 @@ esac
 
     use super::*;
     use serde_json::json;
-    #[cfg(unix)]
-    #[test]
-    fn daemon_owned_reports_cannot_authorize_a_host_guard() {
-        assert!(owner_allowed(0, 1000, true));
-        assert!(!owner_allowed(1000, 1000, true));
-        assert!(owner_allowed(1000, 1000, false));
-        // SAFETY: geteuid has no pointer arguments or side effects.
-        if unsafe { libc::geteuid() } != 0 {
-            let directory = tempfile::tempdir().expect("synthetic sharing host fixture");
-            let path = directory.path().join("forged-report.json");
-            write_json(&path, &json!({"egress_guard":true}))
-                .expect("synthetic sharing host fixture");
-            assert!(read_json_owned(&path, true).is_err());
-        }
-    }
     fn endpoint(index: u8) -> Endpoint {
         HostAddress {
             ipv4: Ipv4Addr::new(100, 80, 1, index),
@@ -1631,41 +1898,98 @@ esac
             .is_none());
     }
     #[test]
-    fn managed_bridge_has_no_socket_source_before_its_host_guard_receipt() {
+    fn only_the_installed_host_component_is_reported_as_legacy() {
+        use plurx_core::config::{SharingEgressConfig, SharingNetworkConfig};
+        let directory = tempfile::tempdir().expect("synthetic sharing host fixture");
+        // A bridge config written by hand never installed anything on the host.
+        let mut network = SharingNetworkConfig {
+            listener_profile: SharingListenerProfile::DockerBridge,
+            bind: "0.0.0.0:32444"
+                .parse()
+                .expect("synthetic sharing host fixture"),
+            egress: SharingEgressConfig::LocalAddress {
+                address: "172.30.44.2".parse().expect("bridge address"),
+            },
+            require_host_egress_guard: false,
+        };
+        assert!(!legacy_host_component(&network, directory.path()));
+        // The installer's generated node config always set the guard.
+        network.require_host_egress_guard = true;
+        assert!(legacy_host_component(&network, directory.path()));
+        // Only the root worker wrote a report.
+        network.require_host_egress_guard = false;
+        std::fs::write(directory.path().join("report.json"), "{}")
+            .expect("synthetic sharing host fixture");
+        assert!(legacy_host_component(&network, directory.path()));
+    }
+    #[test]
+    fn own_node_is_the_only_route_and_only_once_ready() {
         use plurx_core::{
             config::{SharingEgressConfig, SharingNetworkConfig},
             secrets::CredentialKey,
             sharing_tls::PinnedEgress,
         };
         use std::sync::Arc;
-        let source: IpAddr = "172.30.44.2"
-            .parse()
-            .expect("synthetic sharing host fixture");
+        // An earlier release's bridge config is still parsed, and ignored.
         let config = SharingNetworkConfig {
             listener_profile: SharingListenerProfile::DockerBridge,
             bind: "0.0.0.0:32444"
                 .parse()
                 .expect("synthetic sharing host fixture"),
-            egress: SharingEgressConfig::LocalAddress { address: source },
+            egress: SharingEgressConfig::LocalAddress {
+                address: "172.30.44.2".parse().expect("bridge address"),
+            },
             require_host_egress_guard: true,
         };
         let manager = crate::sharing::SharingManager::new(
             Arc::new(CredentialKey::from_bytes([19; 32])),
-            PathBuf::from("unused-managed-sharing-fixture"),
+            PathBuf::from("unused-own-node-sharing-fixture"),
             config,
         );
+        manager.observe_own_node(PathBuf::from("unused-own-node.sock"));
         assert!(matches!(manager.egress(), PinnedEgress::LocalAddress(ip) if ip.is_unspecified()));
-        manager.observe_host_setup(SetupState::PortConflict.status(), None, true);
-        #[cfg(unix)]
-        // SAFETY: geteuid has no pointer arguments or side effects.
-        let unprivileged = unsafe { libc::geteuid() } != 0;
-        #[cfg(not(unix))]
-        let unprivileged = false;
-        assert!(
-            matches!(manager.egress(), PinnedEgress::LocalAddress(ip) if if unprivileged { ip == source } else { ip.is_unspecified() })
+        let proxy = crate::sharing_node::SOCKS;
+        manager.observe_host_setup(SetupState::Ready.status(), None, Some(proxy));
+        assert!(matches!(manager.egress(), PinnedEgress::OwnNode(route) if route == proxy));
+        manager.observe_host_setup(SetupState::Pending.status(), None, None);
+        assert!(matches!(manager.egress(), PinnedEgress::LocalAddress(ip) if ip.is_unspecified()));
+    }
+    #[test]
+    fn own_node_cli_names_its_socket_before_every_command() {
+        let cli = Cli::own(
+            Path::new("/usr/local/bin/tailscale"),
+            PathBuf::from("/data/sharing-node/tailscaled.sock"),
         );
-        manager.observe_host_setup(SetupState::HostHelperRequired.status(), None, false);
-        assert!(matches!(manager.egress(), PinnedEgress::LocalAddress(ip) if ip.is_unspecified()));
+        assert_eq!(
+            cli.args(&["serve", "status", "--json"]),
+            [
+                "--socket=/data/sharing-node/tailscaled.sock",
+                "serve",
+                "status",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            Cli::host(Path::new("/usr/bin/tailscale")).args(&["status"]),
+            ["status"]
+        );
+    }
+    #[test]
+    fn own_node_sign_in_links_and_lock_state_are_read_narrowly() {
+        assert_eq!(
+            sign_in_link(&json!({"AuthURL":"https://login.tailscale.com/a/abc123"})).as_deref(),
+            Some("https://login.tailscale.com/a/abc123")
+        );
+        for url in [
+            "https://evil.example/a/x",
+            "https://login.tailscale.com/a/x y",
+            "",
+        ] {
+            assert!(sign_in_link(&json!({"AuthURL":url})).is_none());
+        }
+        assert!(locked_out(&json!({"Health":["this node is locked out; it will not have connectivity until it is signed"]})).is_some());
+        assert!(locked_out(&json!({"Health":["some other warning"]})).is_none());
+        assert!(locked_out(&json!({})).is_none());
     }
     #[cfg(not(target_os = "linux"))]
     #[test]
@@ -1685,7 +2009,7 @@ esac
         manager.observe_host_setup(
             SetupState::PermissionRequired.status(),
             Some(discovered),
-            false,
+            None,
         );
         assert!(matches!(manager.egress(), PinnedEgress::LocalAddress(ip) if ip == discovered));
         let explicit = IpAddr::V4(Ipv4Addr::new(100, 80, 1, 3));
@@ -1698,7 +2022,7 @@ esac
             PathBuf::from("unused-native-sharing-fixture"),
             config,
         );
-        manager.observe_host_setup(SetupState::Ready.status(), Some(discovered), false);
+        manager.observe_host_setup(SetupState::Ready.status(), Some(discovered), None);
         assert!(matches!(manager.egress(), PinnedEgress::LocalAddress(ip) if ip == explicit));
     }
     #[test]
@@ -1796,72 +2120,5 @@ esac
             ),
             ServeRule::Conflict
         );
-    }
-    #[test]
-    fn docker_observations_are_fresh_and_bound_to_the_addressed_process() {
-        let directory = tempfile::tempdir().expect("synthetic sharing host fixture");
-        let path = directory.path().join("report.json");
-        let mut report = json!({"schema_version":1,"generation":"current","node_id":"node","enabled":true,"checked_at_ms":100000,"state":"ready","egress_guard":true,"address":{"ipv4":"100.80.1.2","ipv6":null,"ts_fqdn":"cinema.tail123.ts.net"}});
-        write_json(&path, &report).expect("synthetic sharing host fixture");
-        let mut guard = false;
-        assert!(validate_external_report(
-            read_json(&path).expect("synthetic sharing host fixture"),
-            "current",
-            "node",
-            true,
-            100001,
-            &mut guard
-        )
-        .is_ok());
-        assert!(guard);
-        assert!(validate_external_report(
-            read_json(&path).expect("synthetic sharing host fixture"),
-            "old",
-            "node",
-            true,
-            100001,
-            &mut guard
-        )
-        .is_err());
-        assert!(!guard);
-        assert!(validate_external_report(
-            read_json(&path).expect("synthetic sharing host fixture"),
-            "current",
-            "other",
-            true,
-            100001,
-            &mut guard
-        )
-        .is_err());
-        assert!(validate_external_report(
-            read_json(&path).expect("synthetic sharing host fixture"),
-            "current",
-            "node",
-            false,
-            100001,
-            &mut guard
-        )
-        .is_err());
-        assert!(validate_external_report(
-            read_json(&path).expect("synthetic sharing host fixture"),
-            "current",
-            "node",
-            true,
-            130001,
-            &mut guard
-        )
-        .is_err());
-        report["address"]["ipv4"] = json!("1.1.1.1");
-        write_json(&path, &report).expect("synthetic sharing host fixture");
-        assert!(validate_external_report(
-            read_json(&path).expect("synthetic sharing host fixture"),
-            "current",
-            "node",
-            true,
-            100001,
-            &mut guard
-        )
-        .is_err());
-        assert!(!guard);
     }
 }

@@ -44,6 +44,9 @@ pub(super) use qualification::tests::pending_qualification_fixture;
 /// not appeared by then is not one an upgrade should be spent on; the entry is
 /// dropped at the next registration, not by a timer.
 const FIRST_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+/// Longer than any staged successor's own deadline, whose settlement is the
+/// last thing that can still decline it.
+const STAGED_RETENTION: std::time::Duration = std::time::Duration::from_secs(900);
 /// Bounds the registry against a node that starts many sessions no client
 /// ever reports a frame for.
 const MAX_INTENTS: usize = 512;
@@ -196,6 +199,17 @@ enum Entry {
         cancelled: tokio_util::sync::CancellationToken,
         report: Option<ProcessingSkip>,
     },
+    /// The upgrade's successor is staged and the session still plays the
+    /// ordinary picture. Kept so that a successor this server takes back
+    /// becomes a decline ([`report_withdrawn_successor`]). A release or a
+    /// newer session removes it like any other entry; after a commit it says
+    /// nothing until then.
+    Staged {
+        playback_id: String,
+        incarnation_id: String,
+        report: Option<ProcessingSkip>,
+        recorded: std::time::Instant,
+    },
 }
 
 impl Entry {
@@ -211,6 +225,11 @@ impl Entry {
                 ..
             } => (playback_id, &report.generation),
             Self::Running {
+                playback_id,
+                incarnation_id,
+                ..
+            }
+            | Self::Staged {
                 playback_id,
                 incarnation_id,
                 ..
@@ -239,6 +258,10 @@ pub(in crate::http) fn processing_skip(session: &str, generation: &str) -> Optio
             | Entry::Running {
                 report: Some(report),
                 ..
+            }
+            | Entry::Staged {
+                report: Some(report),
+                ..
             },
         ) if report.generation == generation => Some(report.clone()),
         Some(Entry::AwaitingQualification(wait)) if wait.report.generation == generation => {
@@ -257,7 +280,8 @@ fn declined_refusal(reason: &str) -> Option<(&str, &str)> {
 }
 
 /// The session's upgrade stage for `generation`; `None` once nothing is
-/// pending (no upgrade registered, or it was staged and replaced).
+/// pending (no upgrade registered, or its successor is staged: the `prepare`
+/// action says that).
 pub(in crate::http) fn enhancement_status(
     session: &str,
     generation: &str,
@@ -314,7 +338,54 @@ pub(in crate::http) fn enhancement_status(
             Some((code, message)) => status("declined", Some(code), Some(message), None),
             None => status("declined", Some("declined"), Some(&report.reason), None),
         },
+        Entry::Staged { .. } => return None,
     })
+}
+
+/// The server took back a staged upgrade successor of `predecessor` (its
+/// incarnation) without the viewer's session ending. The client may never
+/// have been offered it, so nothing else can tell the viewer how the upgrade
+/// they were shown as preparing ended.
+///
+/// Only a staged upgrade is declined. While its run is still finishing the
+/// entry is `Running`, and [`UpgradeRun::staged`] looks for the successor
+/// itself; a stage cancelled earlier waits again instead. A successor still
+/// registered for `predecessor` belongs to a later attempt.
+pub(super) fn report_withdrawn_successor(predecessor: &str, reason: &str) {
+    if super::preparation::upgrade_successor_registered(predecessor) {
+        return;
+    }
+    let mut entries = lock();
+    let Some(entry) = entries.values_mut().find(|entry| {
+        matches!(entry, Entry::Staged { incarnation_id, .. } if incarnation_id == predecessor)
+    }) else {
+        return;
+    };
+    let playback_id = entry.playback_and_incarnation().0.to_owned();
+    *entry = Entry::Skipped {
+        playback_id,
+        report: ProcessingSkip {
+            generation: predecessor.to_owned(),
+            reason: withdrawn_reason(reason).to_owned(),
+        },
+        recorded: std::time::Instant::now(),
+    };
+}
+
+/// What a viewer reads for one of the settlement reasons
+/// `preparation::settle_cancelled_preparation` is given.
+fn withdrawn_reason(reason: &str) -> &'static str {
+    match crate::playback_control::preparation_cancelled_label(reason) {
+        "foreground_claimed" => {
+            "the prepared enhanced stream was stopped because another play needed its capacity"
+        }
+        "incumbent_waiting" => {
+            "the prepared enhanced stream was stopped because the current stream was waiting for video"
+        }
+        "expired" => "the prepared enhanced stream expired before playback switched to it",
+        "disabled" => "prepared stream switching was turned off before the switch",
+        _ => "the prepared enhanced stream was withdrawn before playback switched to it",
+    }
 }
 
 static NEXT_CLAIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -360,6 +431,13 @@ fn register_waiting(intent: UpgradeIntent, remote_owner_epoch: Option<i64>) {
         Entry::Skipped { recorded, .. } => {
             now.duration_since(*recorded) < std::time::Duration::from_secs(86_400)
         }
+        // A resumed run's explanation is kept as long as a skip's.
+        Entry::Staged {
+            report: Some(_),
+            recorded,
+            ..
+        } => now.duration_since(*recorded) < std::time::Duration::from_secs(86_400),
+        Entry::Staged { recorded, .. } => now.duration_since(*recorded) < STAGED_RETENTION,
         Entry::Running { .. } => true,
     });
     if remote_owner_epoch.is_some() && entries.contains_key(&intent.session_id) {
@@ -538,6 +616,40 @@ impl UpgradeRun {
                 "declined"
             }
         }
+    }
+
+    /// The run staged its successor: keep the entry for whatever takes that
+    /// successor back. One already taken back before this run finished found
+    /// the entry still `Running`, so its absence is checked here.
+    fn staged(&self) {
+        let predecessor = {
+            let mut entries = lock();
+            let Some(entry) = entries.get_mut(&self.session_id) else {
+                return;
+            };
+            let Entry::Running {
+                playback_id,
+                incarnation_id,
+                claim,
+                report,
+                ..
+            } = entry
+            else {
+                return;
+            };
+            if *claim != self.claim {
+                return;
+            }
+            let incarnation_id = incarnation_id.clone();
+            *entry = Entry::Staged {
+                playback_id: playback_id.clone(),
+                incarnation_id: incarnation_id.clone(),
+                report: report.take(),
+                recorded: std::time::Instant::now(),
+            };
+            incarnation_id
+        };
+        report_withdrawn_successor(&predecessor, "");
     }
 
     /// Put the upgrade back to wait for the session's next rendering exchange,
@@ -781,6 +893,8 @@ pub(super) fn finish_upgrade_run(
         // Report the end of this trial while its claim still owns the exact
         // session. A moved or cancelled claim cannot publish a refusal.
         run.skipped("the current play did not produce an eligible enhancement stream");
+    } else if outcome == "staged" {
+        run.staged();
     }
     crate::playback_control::record_processed_upgrade(outcome);
     drop(run);
@@ -921,6 +1035,12 @@ pub(in crate::http) fn projected_processed_candidate(
 /// overlap bound. Four seconds at staging leaves both room after priming.
 pub(super) const SUCCESSOR_MAX_HEAD_START_MS: i64 = 4_000;
 
+const ANDROID_SWITCH_RUNWAY_MS: i64 = 3_000;
+
+pub(super) fn android_fel_minimum_runway(floor_ms: i64) -> std::ops::Range<i64> {
+    floor_ms..floor_ms.saturating_add(ANDROID_SWITCH_RUNWAY_MS)
+}
+
 /// Delay the offer until the private Android rendition covers acquisition
 /// and a full switch runway. Keep the floor from the exact trial so the
 /// worker fills a fixed interval even before the viewer is close to it.
@@ -928,7 +1048,6 @@ pub(super) fn android_fel_offer_interval(
     viewer_ms: i64,
     floor_ms: i64,
 ) -> Option<std::ops::Range<i64>> {
-    const ANDROID_SWITCH_RUNWAY_MS: i64 = 3_000;
     let target = viewer_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS);
     (floor_ms <= target && viewer_ms <= floor_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS))
         .then(|| floor_ms..target.saturating_add(ANDROID_SWITCH_RUNWAY_MS))

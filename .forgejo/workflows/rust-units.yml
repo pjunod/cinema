@@ -75,10 +75,10 @@ jobs:
   select:
     if: github.server_url != 'https://github.com'
     name: "Rust units: select"
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -250,7 +250,16 @@ jobs:
           cargo-nextest nextest list --archive-file target/rust-units/archive.tar.zst \
             --workspace-remap . --profile ci --run-ignored all --message-format json \
             > target/rust-units/listing.json
-          python3 -m validation.rust_units plan --listing target/rust-units/listing.json $FANOUT
+          python3 -m validation.rust_units plan --listing target/rust-units/listing.json \
+            --archive target/rust-units/archive.tar.zst $FANOUT
+      # Only this run's shards read its archive. A passing verdict drops it at
+      # once; this drops the rest once they are two hours old and their run has
+      # finished (never while shards are queued or a failed one is rerun).
+      - name: Drop Rust unit archives older than two hours
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m validation.rust_unit_archives sweep
       - name: Hand the archive to the shards
         if: steps.plan.outputs.shards != '[]'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -263,6 +272,7 @@ jobs:
           if-no-files-found: error
           overwrite: true
           # Forgejo rounds down the remaining time. Request two days to retain one.
+          # validation/rust_unit_archives.py drops it far sooner (two hours at most).
           retention-days: 2
           compression-level: 0
       - name: Keep the plan for the verdict
@@ -291,23 +301,27 @@ jobs:
     name: "Rust units shard ${{ matrix.shard }}"
     needs: rust_units_archive
     if: github.server_url != 'https://github.com' && (needs.rust_units_archive.outputs.shards != '[]')
-    # Each shard in a fresh one-job CI Fleet Firecracker VM (3 vCPU, 9 GiB)
+    # Each shard in a fresh one-job CI Fleet Firecracker VM (2 vCPU, 6 GiB)
     # on the non-voter slots the shards policy lists, not on the shared
     # `general` pool: sixteen shards a lane there queued behind every other
     # general job and ran up to 55 minutes on its slowest hosts. The guest
     # gives the container the VM's vCPUs and its memory less 2 GiB, which the
-    # options and the bounds check below say again.
+    # options and the bounds check below say again. Sized from 755 shard VM
+    # receipts (2026-12-17): two test threads used 1.06 cores on average
+    # (p95 1.75) of the 3 vCPU granted, and the guest's peak use was at most
+    # 2.3 GiB of 9 GiB. The grant is charged whole against the worker's
+    # budget, so the old size held a third of the shards a worker could run.
     runs-on: [ci-fleet-plurx-shards-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7168m --memory-swap 7168m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096
+      options: --memory 4096m --memory-swap 4096m --cpus 2 --cpuset-cpus 0-1 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     defaults:
       run:
         shell: bash
-    # About 700 tests: 10 to 16 minutes of tests on 3 whole vCPUs, plus two
+    # About 700 tests: 10 to 16 minutes of tests on two threads, plus two
     # minutes to fetch the archive. The rest is room for one hung test,
     # which nextest ends after 20 minutes (docs/ci/RUST-UNIT-FANOUT.md §8).
     timeout-minutes: 90
@@ -335,7 +349,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=7516192768 memory.swap.max=0 'cpu.max=300000 100000' cpuset.cpus.effective=0-2 pids.max=4096; do
+          for limit in memory.max=4294967296 memory.swap.max=0 'cpu.max=200000 100000' cpuset.cpus.effective=0-1 pids.max=4096; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
@@ -421,10 +435,10 @@ jobs:
     if: >-
       github.server_url != 'https://github.com' && (
       always() && needs.rust_units_archive.result == 'success' && needs.rust_units_archive.outputs.shards != '[]' )
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -667,6 +681,17 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 7
+      # Every shard job succeeded, every planned test ran and none failed: no
+      # shard is rerun and the merge-base check builds its own, so nothing
+      # reads the archive again.
+      - name: Drop this run's archive
+        if: >-
+          always() && needs.shard.result == 'success' && steps.verdict.outcome == 'success' &&
+          steps.verdict.outputs.complete == 'true' && steps.verdict.outputs.failures != 'true'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m validation.rust_unit_archives drop --run-id "$GITHUB_RUN_ID"
       - name: Fail when a shard's partition is missing
         if: always() && steps.verdict.outputs.complete != 'true'
         run: exit 1
@@ -857,10 +882,10 @@ jobs:
     name: "Rust unit verdict"
     needs: [select, rust_units_archive, shard, verdict, rust_units_baseline]
     if: github.server_url != 'https://github.com' && (always())
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -909,7 +934,7 @@ jobs:
           if [ "$shard_count" = 0 ]; then
             [ "$SHARD" = skipped ] && [ "$VERDICT" = skipped ] || { echo "unexpected jobs after an all-adopted plan"; exit 1; }
             [ -z "$COMPLETE$FAILURES" ] || { echo "unexpected outputs after an all-adopted plan"; exit 1; }
-            echo "Every due test already passed under the same keys."
+            echo "Every due test already passed with matching test inputs."
             exit 0
           fi
           [ "$SHARD" = success ] || { echo "a shard could not run its partition ($SHARD)"; exit 1; }

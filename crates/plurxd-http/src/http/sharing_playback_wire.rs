@@ -167,6 +167,11 @@ pub(crate) fn project_shared_decision(
             *sessions_url = file_url(sessions_url, file, &base, SharingFileResourceKind::Start)?;
         }
     }
+    // The shared decision keeps its closed engine shape (an older receiver
+    // decodes it with `deny_unknown_fields`). HDR10+ still travels in the
+    // samples, as on Shared Start.
+    decision.decision.delivered_hdr10plus = None;
+    decision.source.hdr10plus_authored = None;
     let mut payload = serde_json::to_value(decision).map_err(|_| SharingResourceUnsupported)?;
     payload["file_id"] = json!(reference.file_id);
     payload["reference"] = json!({"item":reference.item,"file_id":reference.file_id,"revision":reference.revision,"lifecycle_generation":reference.lifecycle_generation});
@@ -468,6 +473,7 @@ mod tests {
                 container: "mp4",
                 delivered_dynamic_range: "dolby_vision",
                 delivered_dolby_vision_profile: Some(8),
+                delivered_hdr10plus: None,
                 transcode_grade: OutputGrade::Sdr,
             },
             play_url: if method == PlaybackMethod::DirectPlay {
@@ -487,6 +493,7 @@ mod tests {
                 hdr_format: Some("Dolby Vision P7".into()),
                 dv_profile: Some(7),
                 dv_el_present: Some(true),
+                hdr10plus_authored: None,
                 bitrate: Some(30_000_000),
                 duration_ms: Some(100_000),
                 frame_rate: Some("24000/1001".into()),
@@ -540,8 +547,11 @@ mod tests {
         ] {
             let mut expected =
                 serde_json::to_value(decision(method)).expect("actual typed engine serializer");
+            // The authored-HDR10+ source fact never reaches the closed wire.
+            let mut authored = decision(method);
+            authored.source.hdr10plus_authored = Some(true);
             let projected =
-                project_shared_decision(decision(method), &reference, &key).expect("projection");
+                project_shared_decision(authored, &reference, &key).expect("projection");
             let actual = serde_json::to_value(projected).expect("wire");
             expected["file_id"] = json!(reference.file_id);
             expected["reference"] = json!({"item":reference.item,"file_id":reference.file_id,"revision":reference.revision,"lifecycle_generation":reference.lifecycle_generation});
@@ -676,6 +686,31 @@ mod tests {
         )
         .expect("wire");
         assert!(!projected.contains("source-private"));
+    }
+
+    #[test]
+    fn sharing_source_decision_omits_the_hdr10plus_attribute_before_peer_decode() {
+        use super::super::sharing_decision_decode::DecodedDecision;
+        use plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered;
+        for method in [PlaybackMethod::DirectPlay, PlaybackMethod::Remux] {
+            let mut engine = decision(method);
+            engine.prior_kbps = None;
+            engine.decision.delivered_hdr10plus = Some(Hdr10PlusDelivered::Copied);
+            engine.source.hdr10plus_authored = Some(true);
+            let public = serde_json::to_value(&engine).expect("public decision");
+            assert_eq!(public["delivered_hdr10plus"], json!("copied"));
+            assert_eq!(public["source"]["hdr10plus_authored"], json!(true));
+            assert!(DecodedDecision::parse(public, i64::MAX).is_err());
+            let peer = super::super::shared_playback::source_decision_payload(engine);
+            assert!(peer.get("delivered_hdr10plus").is_none());
+            assert!(peer["source"].get("hdr10plus_authored").is_none());
+            // The source fact alone, on a payload that otherwise decodes, is
+            // refused: clearing it is what keeps older receivers decoding.
+            let mut source_only = peer.clone();
+            source_only["source"]["hdr10plus_authored"] = json!(true);
+            assert!(DecodedDecision::parse(source_only, i64::MAX).is_err());
+            DecodedDecision::parse(peer, i64::MAX).expect("closed peer decision");
+        }
     }
 
     #[test]

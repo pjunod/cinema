@@ -1600,6 +1600,7 @@ impl NodeResourceRuntime {
                                 &mut finite.entered,
                                 #[cfg(target_os = "linux")]
                                 native,
+                                false,
                             )
                             .await
                     }
@@ -1621,6 +1622,7 @@ impl NodeResourceRuntime {
                             }),
                             None => None,
                         };
+                        let process_creation_denied = copy.root_process_creation_denied;
                         graph
                             .spawn_selected_durable_root(
                                 command,
@@ -1628,6 +1630,7 @@ impl NodeResourceRuntime {
                                 arm,
                                 &mut copy.entered,
                                 native,
+                                process_creation_denied,
                             )
                             .await
                     }

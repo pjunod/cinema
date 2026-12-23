@@ -216,6 +216,26 @@ runs:
         target_dir=${cache_paths[1]}
         cargo_home=${cache_paths[2]}
         last_used=${cache_paths[3]}
+        # A CI Fleet Firecracker VM holds its owner's cache disk alone: the disk
+        # is this cache and nothing else. Keep as much on it as still leaves a
+        # cold lane its full disk requirement after pruning, instead of the
+        # shared-runner default that kept about one lane and made every other
+        # lane on the disk start cold.
+        # Whatever else the disk holds (tool installs, filesystem overhead) is
+        # charged too, so a pruned disk always has the cold lane's room free.
+        if [ "${RUNNER_NAME:-}" = ci-fleet-firecracker ]; then
+          read -r disk_total_kib disk_used_kib < <(df -Pk "$RUNNER_TOOL_CACHE" | awk 'NR == 2 { print $2, $3 }')
+          cargo_roots_kib=$(du -sk -- "$(dirname -- "$cache_root")" 2>/dev/null | awk '{ print $1 }')
+          if [[ "$disk_total_kib" =~ ^[0-9]+$ && "$disk_used_kib" =~ ^[0-9]+$ && "$cargo_roots_kib" =~ ^[0-9]+$ ]]; then
+            other_gb=$(( (disk_used_kib - cargo_roots_kib + 1048575) / 1048576 ))
+            (( other_gb >= 0 )) || other_gb=0
+            disk_budget_gb=$(( disk_total_kib / 1048576 - required_disk_gb - other_gb - 1 ))
+            if (( disk_budget_gb > CACHE_BUDGET_GB )); then
+              CACHE_BUDGET_GB=$disk_budget_gb
+              echo "Cargo cache budget: ${CACHE_BUDGET_GB} GiB of the $(( disk_total_kib / 1048576 )) GiB CI Fleet cache disk (${other_gb} GiB other content)"
+            fi
+          fi
+        fi
         "$GITHUB_WORKSPACE/scripts/ci-cache-prune" \
           "$cache_root" "$CACHE_BUDGET_GB"
         # A separate tool-cache disk can be smaller than the job's workspace.
@@ -294,12 +314,19 @@ runs:
             disk_free_kib=0
           }
           # scripts/ci-cache-prune's floor: 20% of the filesystem, at least
-          # min(10 GiB, 25%), at most 40 GiB.
+          # min(10 GiB, 25%), at most 40 GiB, and at least the 25 GiB a job
+          # is refused for not having unless that is over half the filesystem.
+          # The host-wide number, not this lane's `disk-gb`: the pruner keeps
+          # room for the next job, and this job's own need is subtracted below.
           floor_kib=$(( (disk_total_kib + 4) / 5 ))
           minimum_floor_kib=$(( 10 * gib_kib ))
           (( minimum_floor_kib <= (disk_total_kib + 3) / 4 )) || minimum_floor_kib=$(( (disk_total_kib + 3) / 4 ))
           (( floor_kib >= minimum_floor_kib )) || floor_kib=$minimum_floor_kib
           (( floor_kib <= 40 * gib_kib )) || floor_kib=$(( 40 * gib_kib ))
+          required_floor_kib=$(( ${PLURX_CI_REQUIRED_DISK_GB:-25} * gib_kib ))
+          if (( required_floor_kib <= disk_total_kib / 2 && required_floor_kib > floor_kib )); then
+            floor_kib=$required_floor_kib
+          fi
           by_disk_kib=$(( disk_free_kib + compiler_used_kib - floor_kib ))
           if [ "$target_persistent" = true ]; then
             by_disk_kib=$(( by_disk_kib - required_disk_gb * gib_kib ))
@@ -324,6 +351,42 @@ runs:
         echo "cache_root=$cache_root" >> "$GITHUB_OUTPUT"
         echo "budget_gb=$CACHE_BUDGET_GB" >> "$GITHUB_OUTPUT"
         echo "last_used=$last_used" >> "$GITHUB_OUTPUT"
+
+    # Cargo judges a workspace or vendored crate by file times alone, and a
+    # fresh checkout makes every file new, so a populated target used to save
+    # only the registry crates: every plurx crate was rebuilt in every job.
+    # scripts/ci-source-times gives a file whose content this target has
+    # already seen the time it had then. It never fails the job; the finalizer
+    # seals what it recorded.
+    - name: Give unchanged sources the times this target last saw
+      if: steps.configure.outputs.local == 'true'
+      shell: bash
+      env:
+        TARGET_DIR: ${{ steps.configure.outputs.target_dir }}
+      run: |
+        "$GITHUB_WORKSPACE/scripts/ci-source-times" restore \
+          --root "$GITHUB_WORKSPACE" --target "$TARGET_DIR" || true
+
+    # plurxd-version stamps the commit into the daemon and watches `.git` to
+    # stay current, so its build script re-ran in every job, and Cargo then
+    # rebuilt plurxd-app, plurxd-http and plurxd whatever the commit changed.
+    # The lanes below only lint or run unit tests: they ship nothing, and no
+    # test needs the commit it was built from. They build unstamped (see
+    # `unstamped` in crates/plurxd-version/build.rs). A lane named here must
+    # not set PLURX_BUILD_REF, PLURX_BUILD_SHA or SOURCE_DATE_EPOCH: the build
+    # script refuses the combination. Lanes that package, publish or run the
+    # daemon as a product are deliberately absent and keep the real stamp.
+    - name: Leave lint and unit-test builds unstamped
+      shell: bash
+      env:
+        CACHE_LANE: ${{ inputs.lane }}
+      run: |
+        case "$CACHE_LANE" in
+          main-fast-rust|rust-gate|rust-compile|rust-units|effort-rust)
+            echo "PLURX_BUILD_UNSTAMPED=1" >> "$GITHUB_ENV"
+            echo "Build stamp: none (lint and unit-test lane)"
+            ;;
+        esac
 
     - name: Restore the hosted Cargo cache
       if: steps.configure.outputs.local != 'true'

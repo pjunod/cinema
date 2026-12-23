@@ -2521,6 +2521,8 @@ impl HiqliteAuthStore {
         store.install_playback_input_keys_schema(None).await?;
         store.install_playback_device_caps_schema(None).await?;
         store.install_hdr10plus_generated_schema(None).await?;
+        store.install_hdr10plus_authored_schema(None).await?;
+        store.install_fragment_index_fresh_schema(None).await?;
         store.install_subtitle_managed_schema(None).await?;
         store.install_subtitle_translation_schema(None).await?;
         store.install_subtitle_text_translation_schema(None).await?;
@@ -2560,6 +2562,9 @@ impl HiqliteAuthStore {
         store.install_source_leases_schema(None, true).await?;
         store.install_background_job_dispatch(None).await?;
         store.install_dvr_recording_airing_index(None).await?;
+        store.install_subtitle_translation_indexes(None).await?;
+        store.install_waiter_consumer_index(None).await?;
+        store.install_dv_active_area_schema(None).await?;
         Ok(store)
     }
 
@@ -2639,6 +2644,13 @@ impl HiqliteAuthStore {
             .verify_compatibility(ClusterCompatibility::CURRENT)
             .await?;
         store.require_background_job_dispatch().await?;
+        // Every file read projects the authored-HDR10+ fact, so a learner
+        // waits for a voter to commit its extension rather than failing reads.
+        if store.hdr10plus_authored_shape().await? != Some(true) {
+            return Err(StoreError::Migration(
+                "authored HDR10+ extension has not been committed by a voter".into(),
+            ));
+        }
         Ok(store)
     }
 
@@ -2762,6 +2774,8 @@ impl HiqliteAuthStore {
                     self.install_playback_input_keys_schema(admission).await?;
                     self.install_playback_device_caps_schema(admission).await?;
                     self.install_hdr10plus_generated_schema(admission).await?;
+                    self.install_hdr10plus_authored_schema(admission).await?;
+                    self.install_fragment_index_fresh_schema(admission).await?;
                     self.install_subtitle_managed_schema(admission).await?;
                     self.install_subtitle_translation_schema(admission).await?;
                     self.install_subtitle_text_translation_schema(admission)
@@ -2801,7 +2815,10 @@ impl HiqliteAuthStore {
                     self.install_later_run_indexes(admission).await?;
                     self.install_source_leases_schema(admission, false).await?;
                     self.install_background_job_dispatch(admission).await?;
-                    return self.install_dvr_recording_airing_index(admission).await;
+                    self.install_dvr_recording_airing_index(admission).await?;
+                    self.install_subtitle_translation_indexes(admission).await?;
+                    self.install_waiter_consumer_index(admission).await?;
+                    return self.install_dv_active_area_schema(admission).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -4799,6 +4816,115 @@ impl HiqliteAuthStore {
         ))
     }
 
+    /// The authored-HDR10+ extension: its table and marker. `None` when
+    /// none exist, `Some(true)` when all match exactly and the marker is
+    /// committed; a partial shape is refused.
+    async fn hdr10plus_authored_shape(&self) -> Result<Option<bool>, StoreError> {
+        let expected = super::hdr10plus_authored::schema_objects()?;
+        let names = super::hdr10plus_authored::object_name_list();
+        // authority: the authored-HDR10+ objects must match the committed extension exactly before the shape is trusted.
+        let installed=self.client().query_consistent_map::<RemoteShapeRow,_>("hdr10plus_authored_shape", format!("SELECT name,COALESCE(sql,'') AS sql FROM sqlite_master WHERE name IN ({names}) ORDER BY name"),params!()).await?;
+        if installed.is_empty() {
+            return Ok(None);
+        }
+        if installed.len() != expected.len()
+            || installed
+                .iter()
+                .zip(&expected)
+                .any(|(row, (name, sql))| row.name != *name || row.sql != *sql)
+        {
+            return Err(StoreError::Migration(
+                "authored HDR10+ extension has incompatible shape".into(),
+            ));
+        }
+        // authority: the committed marker closes the extension; shape alone is not admission.
+        let marker=self.client().query_consistent_map::<CountRow,_>("hdr10plus_authored_shape", "SELECT count(*) AS count FROM hdr10plus_authored_schema WHERE singleton=1 AND version>=1",params!()).await?;
+        Ok(Some(matches!(marker.as_slice(),[row] if row.count==1)))
+    }
+
+    async fn install_hdr10plus_authored_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        match self.hdr10plus_authored_shape().await? {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                return Err(StoreError::Migration(
+                    "authored HDR10+ marker missing".into(),
+                ))
+            }
+            None => {}
+        }
+        let raced=format!("SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ({})) THEN 1 ELSE json('authored HDR10+ extension raced') END",super::hdr10plus_authored::object_name_list());
+        let mut statements = vec![(raced, params!())];
+        statements
+            .extend(super::hdr10plus_authored::statements().map(|sql| (sql.to_owned(), params!())));
+        admit_schema_migration(admission)?;
+        let attempt = self.schema_migration_transaction(statements).await;
+        if self.hdr10plus_authored_shape().await? == Some(true) {
+            return Ok(());
+        }
+        attempt?;
+        Err(StoreError::Migration(
+            "authored HDR10+ extension did not settle".into(),
+        ))
+    }
+
+    /// The fresh-index-files extension: its table, index, triggers and
+    /// marker. `None` when none exist, `Some(true)` when all match exactly
+    /// and the marker is committed; a partial shape is refused.
+    async fn fragment_index_fresh_shape(&self) -> Result<Option<bool>, StoreError> {
+        let expected = super::fragment_index_fresh::schema_objects()?;
+        let names = super::fragment_index_fresh::object_name_list();
+        // authority: the fresh-index-files objects must match the committed extension exactly before the shape is trusted.
+        let installed=self.client().query_consistent_map::<RemoteShapeRow,_>("fragment_index_fresh_shape", format!("SELECT name,COALESCE(sql,'') AS sql FROM sqlite_master WHERE name IN ({names}) ORDER BY name"),params!()).await?;
+        if installed.is_empty() {
+            return Ok(None);
+        }
+        if installed.len() != expected.len()
+            || installed
+                .iter()
+                .zip(&expected)
+                .any(|(row, (name, sql))| row.name != *name || row.sql != *sql)
+        {
+            return Err(StoreError::Migration(
+                "fresh index files extension has incompatible shape".into(),
+            ));
+        }
+        // authority: the committed marker closes the extension; shape alone is not admission.
+        let marker=self.client().query_consistent_map::<CountRow,_>("fragment_index_fresh_shape", "SELECT count(*) AS count FROM fragment_index_fresh_schema WHERE singleton=1 AND version>=1",params!()).await?;
+        Ok(Some(matches!(marker.as_slice(),[row] if row.count==1)))
+    }
+
+    async fn install_fragment_index_fresh_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        match self.fragment_index_fresh_shape().await? {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                return Err(StoreError::Migration(
+                    "fresh index files marker missing".into(),
+                ))
+            }
+            None => {}
+        }
+        let raced=format!("SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ({})) THEN 1 ELSE json('fresh index files extension raced') END",super::fragment_index_fresh::object_name_list());
+        let mut statements = vec![(raced, params!())];
+        statements.extend(
+            super::fragment_index_fresh::statements().map(|sql| (sql.to_owned(), params!())),
+        );
+        admit_schema_migration(admission)?;
+        let attempt = self.schema_migration_transaction(statements).await;
+        if self.fragment_index_fresh_shape().await? == Some(true) {
+            return Ok(());
+        }
+        attempt?;
+        Err(StoreError::Migration(
+            "fresh index files extension did not settle".into(),
+        ))
+    }
+
     async fn install_playback_input_keys_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
@@ -5117,11 +5243,14 @@ impl HiqliteAuthStore {
         admit_schema_migration(admission)?;
         let bridge = self.ai_subtitle_compat_installed().await?;
         let current = self.subtitle_translation_schema_version().await?;
-        if current == Some(5) && bridge {
+        if current == Some(6) && bridge {
             return Ok(());
         }
         let finish = super::subtitle_translation_schema::finish_statements;
-        let provisional = super::subtitle_translation_schema::provisional_statements;
+        let provisional = || {
+            super::subtitle_translation_schema::provisional_statements()
+                .chain(super::subtitle_translation_schema::unconfirmed_statements())
+        };
         let mut statements = if bridge {
             Vec::new()
         } else {
@@ -5149,11 +5278,12 @@ impl HiqliteAuthStore {
             Some(3) => finish().chain(provisional()).collect(),
             // The finish shape already superseded the legacy jobs.
             Some(4) => provisional().collect(),
-            Some(5) => Vec::new(),
+            Some(5) => super::subtitle_translation_schema::unconfirmed_statements().collect(),
+            Some(6) => Vec::new(),
             _ => super::subtitle_translation_schema::statements(),
         };
         if !migration.is_empty() {
-            let finished = current == Some(4);
+            let finished = matches!(current, Some(4 | 5));
             statements.extend(migration);
             if !finished {
                 statements
@@ -5164,7 +5294,7 @@ impl HiqliteAuthStore {
         let result = self
             .schema_migration_transaction(statements.into_iter().map(|sql| (sql, params!())))
             .await;
-        if self.subtitle_translation_schema_version().await? == Some(5)
+        if self.subtitle_translation_schema_version().await? == Some(6)
             && self.ai_subtitle_compat_installed().await?
         {
             return Ok(());
@@ -5990,6 +6120,101 @@ impl HiqliteAuthStore {
         ))
     }
 
+    async fn subtitle_translation_index_count(&self) -> Result<i64, StoreError> {
+        let [live, jobs] = super::subtitle_translation_indexes::INDEXES;
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the indexes must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "subtitle_translation_index_count",
+                "SELECT count(*) AS count FROM sqlite_master WHERE type='index' AND sql IN ($1,$2)",
+                params!(live, jobs),
+            )
+            .await?;
+        Ok(rows.first().map_or(0, |row| row.count))
+    }
+
+    /// The subtitle scheduling indexes standalone SQLite adds as v163 and
+    /// v164. Indexes change no rows and no query names them, so a voter that
+    /// has not installed them reads the same results, only more slowly.
+    async fn install_subtitle_translation_indexes(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        let wanted = super::subtitle_translation_indexes::INDEXES.len() as i64;
+        admit_schema_migration(admission)?;
+        if self.subtitle_translation_index_count().await? == wanted {
+            return Ok(());
+        }
+        // A half-installed pair, or an index of the same name with other text,
+        // is replaced in the same transaction.
+        let statements = [
+            "DROP INDEX IF EXISTS live_subtitle_translation_operations",
+            "DROP INDEX IF EXISTS background_jobs_subtitle_operation",
+        ]
+        .into_iter()
+        .chain(super::subtitle_translation_indexes::INDEXES)
+        .map(|sql| validate_sql(sql).map(|()| (sql, params!())))
+        .collect::<Result<Vec<_>, _>>()?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction(statements).await;
+        if self.subtitle_translation_index_count().await? == wanted {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "subtitle translation indexes install did not settle".into(),
+        ))
+    }
+
+    async fn has_waiter_consumer_index(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the index must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "has_waiter_consumer_index",
+                "SELECT count(*) AS count FROM sqlite_master WHERE type='index' AND sql=$1",
+                params!(super::background_job_waiter_indexes::CONSUMER_INDEX),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == 1))
+    }
+
+    /// The waiter consumer index standalone SQLite adds as v165. An index
+    /// changes no rows and no query names it, so a voter that has not
+    /// installed it reads the same results, only more slowly.
+    async fn install_waiter_consumer_index(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_waiter_consumer_index().await? {
+            return Ok(());
+        }
+        // An index of the same name with other text is replaced in the same
+        // transaction.
+        let drop = format!(
+            "DROP INDEX IF EXISTS {}",
+            super::background_job_waiter_indexes::CONSUMER_INDEX_NAME
+        );
+        let statements = [
+            drop.as_str(),
+            super::background_job_waiter_indexes::CONSUMER_INDEX,
+        ]
+        .into_iter()
+        .map(|sql| validate_sql(sql).map(|()| (sql.to_owned(), params!())))
+        .collect::<Result<Vec<_>, _>>()?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction(statements).await;
+        if self.has_waiter_consumer_index().await? {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "waiter consumer index install did not settle".into(),
+        ))
+    }
+
     async fn install_dv_m7_attempt_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
@@ -6088,6 +6313,48 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "M7 title outcome schema install did not settle".into(),
+        ))
+    }
+
+    async fn has_dv_active_area_schema(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: verify the committed outcome table and file trigger before levels publications write it.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "dv_active_area_schema",
+                super::dv_active_area::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|row| (row.name, row.sql))
+            .collect::<Vec<_>>();
+        super::dv_active_area::has_schema(&shape)
+    }
+
+    /// Each Dolby Vision title's Level 5 active-area outcome: an additive
+    /// table and its file-delete trigger.
+    async fn install_dv_active_area_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_dv_active_area_schema().await? {
+            return Ok(());
+        }
+        let statements = super::dv_active_area::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.has_dv_active_area_schema().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "DV active-area schema install did not settle".into(),
         ))
     }
 

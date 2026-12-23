@@ -62,10 +62,35 @@ and `transcode/mod.rs` tracks its digest separately from preserved DV.
 `tools/dv_processing/segment_decode_render.c` discards other streams and
 seeks the selected one. Its single-stream contract cannot consume a second
 track by changing the seek time alone. The diagnostic leaves that reader,
-the catalog and strict kept-encode checks unchanged. Production adoption
-requires a bounded scanner path with source identity and separate provenance,
-a two-track demux consumer with independently established layer associations,
-and proof of post-seek picture pairing. No hardware result is claimed.
+the catalog and strict kept-encode checks unchanged.
+
+The scanner now applies the packet-sample rules above natively
+(`crates/plurx-core/src/scan/probe/dv_sample.rs`). When the first-frame read
+of a record-less HEVC stream shows RPU side data, the scan reads the same
+bounded sample through its prepared input and grafts a verified result as
+`plurx_dv_packet_sample_v1`. Every reparse of the stored document derives
+the profile and RPU presence from that graft. Compatibility ID and EL
+presence stay unknown. The label's compatibility wording comes from the
+measured base transfer. The portable leaf probe identity is `leaf-probe-v3`.
+
+A scan is incremental on size and mtime, so titles catalogued before
+`leaf-probe-v3` would keep their HDR10 or HLG verdict. The catalogue walk
+`catalogue:dv-packet-sample` (`JobManager::backfill_dv_packet_sample`) gives
+each of them the scanner's reads, once per pipeline digest. It reads at most
+16 rows a tick. A promotion is stored with the frame's luminance, as a scan
+would store it. The graft is set beside the document's other grafts, and the
+write is fenced to the row's source identity and probe publication. That
+write is an ordinary probe publication, so the title pass picks the row up as
+it would after a rescan. A row that holds the graft is never read again.
+
+Unlike a scan, the walk stores nothing for a verified sample that earns no
+promotion, such as a Profile 8 SDR base. Those rows are re-read only when the
+pipeline digest changes.
+
+The [two-track reader](../two_track_reader/README.md) consumes both tracks,
+establishes their association and checks picture pairing after a seek. It is
+offline too.
+No hardware result is claimed.
 
 ## Reproduce
 
@@ -112,18 +137,10 @@ composed pixel fidelity or behavior on commercial titles.
 
 ```sh
 python3 -B -m unittest -v tools.dv_processing.diagnostics.source_evidence.test_fel_seek
-cargo test --locked -p plurx-core --example dv_source_catalog
-cargo run --locked -p plurx-core --example dv_source_catalog
+cargo test --locked -p plurx-core --lib scan::probe::dv_sample
 ```
 
-The Rust catalog example runs the single-threaded probe on four fixtures.
-Only the two raw HEVC files need the bounded Python verifier. Both MP4
-files already declare their profile and skip that step. A separate
-`plurx_dv_packet_sample_v1` observation applies only to the selected stream
-of a source lacking a configuration record. The example
-checks reporter and stream identity, preserves all source measurements,
-and verifies the stored document still yields the original DV facts and no
-title-wide evidence. It never writes to a library. The Python child is a lab
-adapter only. Before deployment, a native sample read must share the
-scanner's prepared input and publication fence. Changing catalog conclusions
-would also require updating the portable leaf probe identity.
+The scanner tests probe the four synthetic fixtures. Each raw HEVC file is
+promoted from its own pictures. Each MP4 already declares its profile and is
+never sampled. With an FFprobe that cannot parse the RPU header, the scan
+fails closed and keeps its stream verdict.

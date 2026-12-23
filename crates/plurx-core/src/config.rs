@@ -148,8 +148,9 @@ pub struct SharingNetworkConfig {
     pub listener_profile: SharingListenerProfile,
     pub bind: SocketAddr,
     pub egress: SharingEgressConfig,
-    /// Installer-managed Docker transport needs a fresh host guard receipt
-    /// before making private connections, including during host startup.
+    /// Written by an earlier release's host sharing installer. Ignored: a
+    /// container now dials only through its own Tailscale node. Still parsed
+    /// so those node configs start; Settings reports the leftover component.
     pub require_host_egress_guard: bool,
 }
 impl Default for SharingNetworkConfig {

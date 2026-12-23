@@ -24,7 +24,14 @@ head you mean to land, when you ask for it.
    PR by hand). That label event starts one **full run** for that head:
    preflight, the worker controller proof, the Rust unit fan-out, the Apple
    compile and native TV journeys, the Node unit suite, every cheap job again,
-   and the `Main promotion gate`.
+   and the `Main promotion gate`. The worker controller proof runs only when
+   the PR's diff touches one of its inputs
+   (`validation/worker_control_scope.py` lists them; a missing base or head
+   SHA or an unreadable diff counts as touching them). Scope decides this, so
+   an unaffected PR never queues on the two-slot heavy pool, and the gate
+   requires the proof to pass when scope selected it and to be skipped when
+   scope did not. A source-gate landing accepts a proof its origin's lane
+   skipped for that reason on the origin's authenticated identity alone.
 3. **Wait for it:** `ci-fleet lane wait --pr N --head SHA`.
 4. **Land it:** `scripts/land <pr> --head <sha>`, never the raw merge API. The
    script requires a green `Main promotion gate` on that exact head; one green
@@ -34,8 +41,8 @@ head you mean to land, when you ask for it.
    the landing commit back. An `effort/` or `integration/*-into-main`
    promotion needs more than the green lane: it lands only with
    `--qualification-run <run>` naming the `ci.yml` qualification whose
-   `effort-qualification-<pr>` receipt binds this head and the current `main`
-   ("Effort promotions" below).
+   `effort-qualification-<pr>` receipt binds this head and a base the current
+   `main` contains ("Effort promotions" below).
 
 **After a failure**, fix it, push, and request again on the new head. To rerun
 the same head (a flake, a runner outage), request again on that head: ci-fleet
@@ -59,9 +66,9 @@ then request the lane once on the new head, only in these cases:
   assertion);
 - the head is red from a defect, or lacks a CI change, that is already on
   `main`;
-- you are using an exact-tree proof: the manual source gate below, an
-  effort's `ci.yml` qualification, or `publish-qualified-main`. These are the
-  only paths that a moved `main` voids.
+- you are using the manual source gate below, an exact-tree proof and the
+  only path that a moved `main` voids. An effort's `ci.yml` qualification
+  keeps its receipt while `main` contains the base it ran against.
 
 Integrate when you land, not while the PR waits: each early merge is another
 full lane, and it copies any breakage on `main` into the PR. AGENTS.md
@@ -158,19 +165,20 @@ An `effort/<project>` (or `integration/<project>-into-main`) pull request into
 `ci.yml` qualification ([DEVELOPMENT_PIPELINE.md §5](../DEVELOPMENT_PIPELINE.md)).
 A green lane on such a head is therefore not "merge it": `scripts/land`
 refuses the head until `--qualification-run <run>` names a successful
-first-attempt `ci.yml` promotion dispatch for this pull request, this head
-and the current `main`, whose `Main promotion gate` job uploaded a matching
-`effort-qualification-<pr>` receipt
-(`validation/effort_qualification_landing.py`).
-That receipt is one of the exact-tree proofs a moved `main` voids.
+first-attempt `ci.yml` promotion dispatch for this pull request and this
+head, against a base that both the head and the current `main` contain, whose
+`Main promotion gate` job uploaded a matching `effort-qualification-<pr>`
+receipt (`validation/effort_qualification_landing.py`). A `main` that moved
+past that base does not void it: the head lands on the later `main` through a
+conflict-free merge, with no re-merge or new run (since 2026-12-20).
 
 Take the lane last. While the promotion still waits on anything other than
-CI (a review, the owner's sign-off, device QA), do not request the lane: the
-qualification must bind the `main` of the moment you land, so `main` moving
-during the wait means merging it into the effort, and that new head needs the
-lane again. When nothing but CI is left, freeze the effort, merge `main`,
-request the lane and dispatch the qualification on that one head, and land
-as soon as both are green.
+CI (a review, the owner's sign-off, device QA), do not request the lane: a
+change made for that review is a new head, and a new head needs the lane
+again. When nothing but CI is left, freeze the effort, merge `main`, request
+the lane and dispatch the qualification on that one head, and land as soon as
+both are green, merging nothing more unless `scripts/land` reports a
+conflict.
 
 ## Manual source gate
 

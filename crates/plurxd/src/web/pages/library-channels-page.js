@@ -588,6 +588,8 @@ async function libraryChannelReconcile(intent){
   context.ends_at_ms=fresh.ends_at_ms;setTimeout(()=>libraryChannelReconcile(intent).catch(()=>{}),30000);
 }
 function libraryChannelWatchProgramme(channelId,fileId,itemId,titleOverride){
+  // This explicit choice supersedes any scheduled tune that is still resolving.
+  LIBRARY_CHANNEL_TUNE.stop();
   const scheduled=(LIBRARY_CHANNELS.guide||[]).find(row=>row.channel_id===channelId&&Number(row.file_id)===Number(fileId));
   const title=titleOverride||(scheduled&&scheduled.title)||(LIBRARY_CHANNELS.channels.find(row=>row.id===channelId)||{}).name||"Library channel";
   LIBRARY_CHANNEL_RETURN={channelId};ITEM_FOR_FILE[fileId]=itemId;

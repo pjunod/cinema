@@ -156,6 +156,25 @@ internal fun nodeFailoverEligible(errorCode: Int, responseCode: Int?): Boolean =
     else -> false
 }
 
+/**
+ * A source file whose picture the player cannot read does not fail. Media3
+ * drops a track its demuxer does not know and leaves one no decoder takes
+ * unselected, then plays the sound: no error is raised, and the viewer gets a
+ * black screen that looks like playback. When the plan says the file has a
+ * picture and the player's tracks hold none it could ever show, that is the
+ * same compatibility failure a decoder error is, and it takes the same rescue.
+ *
+ * Only a direct play hands Media3 the source file. [playableVideoGroups]
+ * counts groups with a track the player supports even beyond its declared
+ * limits, so a deliberately unselected or oversized picture is not a failure.
+ */
+internal fun pictureUnreadable(
+    deliveryMode: String,
+    planHasPicture: Boolean,
+    trackGroups: Int,
+    playableVideoGroups: Int,
+): Boolean = deliveryMode == "direct" && planHasPicture && trackGroups > 0 && playableVideoGroups == 0
+
 internal fun isCompatibilityPlaybackError(errorCode: Int): Boolean = errorCode in setOf(
     3001, // ERROR_CODE_PARSING_CONTAINER_MALFORMED
     3003, // ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
@@ -169,7 +188,7 @@ internal fun isCompatibilityPlaybackError(errorCode: Int): Boolean = errorCode i
 /** AudioTrack errors are sink failures, not proof that the media codec is unsupported. */
 internal enum class AudioSinkFailure { InitFailed, WriteFailed, OffloadInitFailed, None }
 
-internal enum class AudioSinkRecovery { ReSnapshotAndRetry, TranscodeRescue, FailDisconnected, Fail }
+internal enum class AudioSinkRecovery { ReSnapshotAndRetry, UntunneledRetry, TranscodeRescue, FailDisconnected, Fail }
 
 internal fun audioSinkFailure(errorCode: Int): AudioSinkFailure = when (errorCode) {
     5001 -> AudioSinkFailure.InitFailed
@@ -178,21 +197,69 @@ internal fun audioSinkFailure(errorCode: Int): AudioSinkFailure = when (errorCod
     else -> AudioSinkFailure.None
 }
 
-/** One route refresh and the existing one-shot transcode rescue are the whole budget. */
+/**
+ * One route refresh, one untunnelled retry and the existing one-shot transcode
+ * rescue are the whole budget.
+ *
+ * [untunneledRetryAvailable] is [TunnelingRecovery.blamesSinkFailure]: the
+ * track failed to open or write while its selection ran tunnelled and
+ * tunnelling has not been shown to work for that kind of sound, or the open
+ * began tunnelled before a known refusal was applied. The same media
+ * untunnelled comes before a transcode,
+ * which would replace sound the device can play. The retry turns tunnelling
+ * off, so the failure that follows it takes the rest of the ladder; it can
+ * come again only after a track of the other kind has turned tunnelling back
+ * on.
+ */
 internal fun audioSinkAction(
     failure: AudioSinkFailure,
     outputDevicePresent: Boolean,
     routeChangedSinceSnapshot: Boolean,
     sinkRetryUsed: Boolean,
     transcodeRescueAlreadyUsed: Boolean,
+    untunneledRetryAvailable: Boolean = false,
 ): AudioSinkRecovery = when {
     failure == AudioSinkFailure.None -> AudioSinkRecovery.Fail
     !outputDevicePresent -> AudioSinkRecovery.FailDisconnected
     routeChangedSinceSnapshot && !sinkRetryUsed -> AudioSinkRecovery.ReSnapshotAndRetry
+    untunneledRetryAvailable && failure in setOf(AudioSinkFailure.InitFailed, AudioSinkFailure.WriteFailed) ->
+        AudioSinkRecovery.UntunneledRetry
     failure in setOf(AudioSinkFailure.InitFailed, AudioSinkFailure.OffloadInitFailed) &&
         !transcodeRescueAlreadyUsed -> AudioSinkRecovery.TranscodeRescue
     else -> AudioSinkRecovery.Fail
 }
+
+/**
+ * The Auto candidates a playback may still choose and name.
+ *
+ * A compatibility transcode exists because this device refused the source's
+ * own bytes, and it lasts for the rest of the playback. `original` and `remux`
+ * rows deliver exactly those bytes, so from then on they are not candidates:
+ * Auto must not move back to one, and no create may name one. The server
+ * refuses a create whose transcode carrier names a copy-route identity
+ * (`candidate_copy_no_longer_compatible`), which ended the rescue the device
+ * needed.
+ */
+internal fun autoCandidatesFor(
+    candidates: List<tv.plurx.app.data.QualityCandidate>,
+    compatibilityTranscode: Boolean,
+): List<tv.plurx.app.data.QualityCandidate> =
+    if (compatibilityTranscode) candidates.filter { it.route == "encode" } else candidates
+
+/**
+ * [quality] as a create or control exchange may carry it. An Auto identity
+ * that [candidates] no longer holds (see [autoCandidatesFor]) describes a
+ * route this playback gave up, so it is sent as plain Auto and the server
+ * picks among the routes the request can execute.
+ */
+internal fun executableQuality(
+    quality: QualitySelection,
+    candidates: List<tv.plurx.app.data.QualityCandidate>,
+    compatibilityTranscode: Boolean,
+): QualitySelection =
+    if (compatibilityTranscode && quality is QualitySelection.AutoCandidate &&
+        candidates.none { it.id == quality.candidateId && it.route == "encode" }
+    ) QualitySelection.Auto else quality
 
 // ---- M5: the two bounded recovery additions this client owns ----------------
 

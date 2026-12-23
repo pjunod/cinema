@@ -379,6 +379,9 @@ struct State {
     epoch: u64,
     cap: ResourceCapacity,
     capacity_observed_at: Option<std::time::Instant>,
+    /// See `ResourceLedger::pin_evidence_clock`.
+    #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+    pinned_evidence_clock: Option<std::time::Instant>,
     used: ResourceVector,
     next_reservation: u64,
     next_family: u64,
@@ -506,6 +509,81 @@ impl State {
                 entry.state = ReservationState::UnknownHeld;
             }
         }
+    }
+
+    /// Spend only the extinct-copy charge for an uncontained rolling copy
+    /// whose process tree the caller has shown extinct live: the root was
+    /// launched with kernel-denied process creation (the `no_fork_root`
+    /// seccomp filter), was waited with exit status, its parser joined and
+    /// both its pipes closed (the matched original `CopyProcessClosure` with
+    /// an entered terminal, completed or killed), its closed source facts are
+    /// held, its own process group is empty and no hold remains. Memory, handles
+    /// and scratch stay charged while the output remains protected; the
+    /// process, its CPU and its unknown peak no longer serialize admission.
+    /// The charge is the one restart projects, but restart rests on a
+    /// different proof (the PID-namespace `RollingCopyReadersExtinctV1`).
+    /// The durable record keeps full R until settlement, so recovery derives
+    /// its charge from its own proof exactly as before. Any other shape keeps
+    /// full R and returns false; a second call returns true unchanged.
+    #[cfg(any(test, target_os = "linux"))]
+    fn demote_extinct_copy(&mut self, binding: ReservationBinding) -> bool {
+        const EXTINCT: MemoryClaim = MemoryClaim::KnownBounded {
+            active_producer: false,
+        };
+        if self.invalid || self.native_overage_fenced {
+            return false;
+        }
+        if self
+            .trial
+            .as_ref()
+            .is_some_and(|members| members.contains(&binding.reservation))
+        {
+            return false;
+        }
+        let Some(entry) = self.entries.get(&binding.reservation) else {
+            return false;
+        };
+        if entry.binding != binding || entry.contained.is_some() {
+            return false;
+        }
+        if entry.memory_claim == EXTINCT && entry.task_claim == TaskClaim::NoProducer {
+            return true;
+        }
+        // A rolling copy is its own one-role Video family. Any other role
+        // shape (a companion, a successor rebinding, a shared family) keeps
+        // full R until settlement.
+        let sole_video = match entry.family_role {
+            None => true,
+            Some((family, role)) => {
+                role == FamilyRole::Video
+                    && self.entries.values().all(|other| {
+                        other.binding == binding
+                            || other.family_role.map(|(id, _)| id) != Some(family)
+                    })
+            }
+        };
+        if !sole_video || entry.memory_claim != MemoryClaim::UnknownProducerPeak {
+            return false;
+        }
+        let Some(charge) = crate::resource_custody::extinct_rolling_copy_capacity(entry.resources)
+        else {
+            return false;
+        };
+        let Some(refund) = entry.resources.checked_sub(charge) else {
+            return false;
+        };
+        let Some(used) = self.used.checked_sub(refund) else {
+            return false;
+        };
+        self.used = used;
+        let entry = self
+            .entries
+            .get_mut(&binding.reservation)
+            .expect("selected entry");
+        entry.resources = charge;
+        entry.memory_claim = EXTINCT;
+        entry.task_claim = TaskClaim::NoProducer;
+        true
     }
 
     /// Every producer claim of this ledger, and candidate claims, as pairs.
@@ -702,6 +780,19 @@ impl State {
             || (pair == serialized && entry.contained.is_none())
     }
 
+    /// The one clock every check of this ledger's capacity evidence reads.
+    fn evidence_now(&self) -> std::time::Instant {
+        #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+        if let Some(pinned) = self.pinned_evidence_clock {
+            return pinned;
+        }
+        std::time::Instant::now()
+    }
+    /// Age of a capacity observation; zero if it is later than the clock.
+    fn evidence_age(&self, observed_at: std::time::Instant) -> std::time::Duration {
+        self.evidence_now().saturating_duration_since(observed_at)
+    }
+
     fn assess(&self, demand: WorkloadDemand) -> Result<ResourceVector, AdmissionRefusal> {
         let tasks = match demand.resources {
             Metric::Known(resources) => TaskClaim::from_processes(resources.processes),
@@ -727,7 +818,7 @@ impl State {
         }
         if self
             .capacity_observed_at
-            .is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(1))
+            .is_some_and(|at| self.evidence_age(at) > finalization_support::FRESH_FOR)
         {
             return Err(AdmissionRefusal::InsufficientEvidence);
         }
@@ -805,6 +896,8 @@ impl ResourceLedger {
                 epoch: limit_epoch,
                 cap: hard_cap,
                 capacity_observed_at: None,
+                #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+                pinned_evidence_clock: None,
                 used: ResourceVector::default(),
                 next_reservation: 1,
                 next_family: 1,
@@ -1255,6 +1348,42 @@ impl ResourceLedger {
         Ok(state.epoch)
     }
 
+    /// Hold this ledger's evidence clock at `now`. A fixture's observation then
+    /// ages only when the test moves the clock, never while a loaded host has
+    /// the test descheduled. A runtime that refreshes real capacity must not be
+    /// pinned: its samples would be later than the clock.
+    #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+    fn pin_evidence_clock(&self, now: std::time::Instant) {
+        self.inner.lock().expect("state").pinned_evidence_clock = Some(now);
+    }
+
+    /// Observe `cap` as a fixture and pin the evidence clock to that moment.
+    /// The Linux attempt-root fixture is built for other crates' tests, hence
+    /// the `fixtures` gate; no shipping build enables it.
+    #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+    fn observe_pinned_capacity(&self, cap: ResourceCapacity) -> Result<u64, AdmissionRefusal> {
+        let now = std::time::Instant::now();
+        self.pin_evidence_clock(now);
+        self.observe_capacity(cap, now)
+    }
+
+    /// Ledger-only demotion of a joined rolling copy to its extinct-copy
+    /// charge; see `State::demote_extinct_copy`. The caller must hold the
+    /// role's matched original `CopyProcessClosure` and have established
+    /// kernel-denied process creation, an entered terminal, an empty process
+    /// group and no hold (`runtime::operations::copy_vod::joined_copy_extinct`).
+    #[cfg(target_os = "linux")]
+    pub(in crate::adaptive_resources) fn demote_extinct_copy(
+        &self,
+        binding: ReservationBinding,
+    ) -> bool {
+        binding.ledger == self.id
+            && self
+                .inner
+                .lock()
+                .is_ok_and(|mut state| state.demote_extinct_copy(binding))
+    }
+
     /// Record a monotonically observed native resource overage against the
     /// reservation that owns the I/O operation. This can only add charge; it
     /// cannot authorize settlement or physical-close refunds. `observed_extra`
@@ -1381,13 +1510,19 @@ impl ResourceLedger {
             .inner
             .lock()
             .map_err(|_| AdmissionRefusal::Unavailable)?;
-        Ok(LedgerSnapshot {
+        Ok(self.snapshot_locked(&state))
+    }
+
+    fn snapshot_locked(&self, state: &State) -> LedgerSnapshot {
+        LedgerSnapshot {
             limit_epoch: state.epoch,
             capacity: state.cap,
             capacity_observation_age_ms: state
                 .capacity_observed_at
                 .map(|at| {
-                    Metric::Known(u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))
+                    Metric::Known(
+                        u64::try_from(state.evidence_age(at).as_millis()).unwrap_or(u64::MAX),
+                    )
                 })
                 .unwrap_or(Metric::Unknown(UnknownReason::InsufficientEvidence)),
             managed_memory_peak_bytes: if state.any_support()
@@ -1472,7 +1607,7 @@ impl ResourceLedger {
                 Metric::Known(state.native_overage_debt)
             },
             native_overage_fenced: state.native_overage_fenced,
-        })
+        }
     }
 }
 

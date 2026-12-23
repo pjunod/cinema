@@ -1,10 +1,17 @@
 //! One-input observed copy runtime shared by Source playback, Analysis gap
 //! fills and later local playback. Whole-source attestation and publication
 //! remain Analysis work.
+
+/// Where a range child writes its HEVC source tap: descriptor 8, after the
+/// canonical (6) and clock (7) outputs. An argv that names it gets the pipe.
+pub(crate) const SOURCE_TAP_URL: &str = "pipe:8";
 #[cfg(unix)]
 mod census;
 #[cfg(unix)]
 pub(crate) mod truehd;
+/// The copy clock's projection, for tests that tie another timeline to it.
+#[cfg(all(test, unix))]
+pub(crate) use census::project_media_origin_ms;
 #[cfg(unix)]
 pub(crate) use census::{run_source_census, CopyClockCensus};
 #[cfg(unix)]

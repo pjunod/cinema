@@ -53,6 +53,12 @@ pub enum ControlCommand {
         lines: u16,
     },
     ValidateInstallation,
+    /// Stop the server cleanly and remove a native macOS installation.
+    /// The library, configuration and logs stay.
+    Uninstall {
+        #[arg(long)]
+        confirm_interruption: bool,
+    },
     /// Explicit root-authorized local source packages, independently of signed releases.
     SourceInstall {
         #[arg(long)]
@@ -270,6 +276,12 @@ pub fn control_entry() -> i32 {
         Ok(i) => i,
         Err(e) => return emit(Err(e)),
     };
+    if cli.installation.is_some() && matches!(cli.command, ControlCommand::Uninstall { .. }) {
+        return emit(Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "uninstall removes only the default installation record",
+        )));
+    }
     if needs_authority(&cli.command) && installation::native_uid() != i.owner_uid {
         if cli.installation.is_some() {
             return emit(Err(Error::new(
@@ -376,6 +388,7 @@ pub fn helper_entry() -> i32 {
         ControlCommand::Bootstrap { .. }
             | ControlCommand::ValidateInstallation
             | ControlCommand::SourceInstall { .. }
+            | ControlCommand::Uninstall { .. }
     ) {
         return emit(Err(Error::new(
             ErrorCode::AuthorizationDenied,
@@ -501,6 +514,15 @@ pub fn execute(i: &InstallationV1, command: ControlCommand) -> Result<ControlRes
             let (lines, truncated) = supervisor::logs(i, lines as usize)?;
             Ok(ControlResultV1::Logs { lines, truncated })
         }
+        ControlCommand::Uninstall {
+            confirm_interruption: false,
+        } => Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "explicit --confirm-interruption required",
+        )),
+        ControlCommand::Uninstall { .. } => {
+            crate::uninstall::uninstall(i, &installation::default_record()?)
+        }
         ControlCommand::ValidateInstallation => {
             i.validate()?;
             Ok(ControlResultV1::Update {
@@ -551,6 +573,22 @@ fn recovery_hint() -> Option<String> {
     ))
 }
 
+/// Show why a daemon failed to start. Log text is untrusted: control
+/// characters are dropped so it cannot drive the terminal.
+fn print_log_tail(error: &Error) {
+    if error.log_tail.is_empty() {
+        return;
+    }
+    eprintln!("Last lines of the daemon log:");
+    for line in &error.log_tail {
+        let line: String = line
+            .chars()
+            .filter(|c| *c == '\t' || !c.is_control())
+            .collect();
+        eprintln!("  {line}");
+    }
+}
+
 pub fn emit(result: Result<ControlResultV1>) -> i32 {
     emit_response(result, false)
 }
@@ -559,6 +597,9 @@ fn emit_with_recovery(result: Result<ControlResultV1>) -> i32 {
 }
 fn emit_response(result: Result<ControlResultV1>, canonical_recovery: bool) -> i32 {
     let ok = result.is_ok();
+    if let Err(e) = &result {
+        print_log_tail(e);
+    }
     let recovery = if !ok && canonical_recovery {
         recovery_hint()
     } else {
@@ -643,6 +684,7 @@ pub fn recovery_entry() -> i32 {
     match result {
         Ok(()) => 0,
         Err(e) => {
+            print_log_tail(&e);
             eprintln!("{}", e.message);
             1
         }

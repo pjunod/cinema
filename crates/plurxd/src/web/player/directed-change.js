@@ -1326,6 +1326,9 @@ function attachSession(v, t, info, wantSec){
   // so it is written unconditionally where the range beside it is not: a
   // session that stripped must clear a profile an earlier decision reported.
   if(info.delivered_dynamic_range) t.deliveredDvProfile=info.delivered_dolby_vision_profile||null;
+  // HDR10+ follows the session the same way, and its absence is no answer
+  // (a re-encode owned by another node), so it never keeps a predecessor's.
+  if(info.delivered_dynamic_range) t.deliveredHdr10Plus=info.delivered_hdr10plus??null;
   // The enhancement belongs to this session, so a replacement never inherits
   // its predecessor's: absent is "no Dolby Vision enhancement here".
   t.enhancement=playbackEnhancementFromWire(info.enhancement);
@@ -1345,7 +1348,10 @@ function attachSession(v, t, info, wantSec){
   attachHls(v, info.playlist_url, into);
   // The legacy range hint can survive a response that omits its grade.
   // The quality control uses only this attachment's reported range.
-  if(t.mediaAttachment) t.mediaAttachment.qualityRange=info.delivered_dynamic_range||null;
+  if(t.mediaAttachment){
+    t.mediaAttachment.qualityRange=info.delivered_dynamic_range||null;
+    t.mediaAttachment.qualityHdr10Plus=info.delivered_dynamic_range?info.delivered_hdr10plus??null:null;
+  }
   startPlaybackControl(v,t,info.control||null);
   t.effectiveProcessing=effectiveHdrProcessing(info.effective_processing,
     t.controlReporter?.bootstrap?.generation,info.delivered_dynamic_range);

@@ -19,6 +19,8 @@ pub mod adaptive_resource_attempts;
 pub mod analysis_coordination;
 mod analysis_source_scope;
 mod copy_index_v3;
+pub mod fragment_index_fresh;
+pub mod hdr10plus_authored;
 pub mod hdr10plus_generated;
 pub mod playback_device_caps;
 pub use playback_device_caps::PlaybackDeviceCaps;
@@ -108,6 +110,7 @@ pub use access_tokens::AccessTokenStore;
 pub(crate) mod analysis_history_sweep;
 pub(crate) mod apply_indexes;
 mod background_job_dispatch;
+mod background_job_waiter_indexes;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
@@ -312,6 +315,7 @@ pub mod classification_schedule;
 mod copy_index_v3_tests;
 pub(crate) mod curation_sql;
 mod custody_retention;
+pub mod dv_active_area;
 mod dv_levels_jobs;
 pub mod dv_m7_attempts;
 pub mod dv_m7_outcomes;
@@ -320,6 +324,7 @@ pub mod dv_refit_jobs;
 pub mod dv_title_jobs;
 mod dv_title_jobs_schema;
 mod fragment_publication;
+mod hdr10plus_generation_jobs;
 mod library_annotations_schema;
 mod library_curation_schema;
 pub mod offline_claim;
@@ -337,6 +342,7 @@ pub(crate) mod storage_domain_pending_api;
 mod subtitle_managed_schema;
 pub mod subtitle_text_translation;
 mod subtitle_text_translation_schema;
+mod subtitle_translation_indexes;
 mod subtitle_translation_schema;
 mod subtitle_translation_tracks;
 pub mod watched_drain;
@@ -360,6 +366,7 @@ pub fn validation_expanded_source_lease_fixture(
         conn.execute_batch(subtitle_translation_schema::AUTHORITY_MIGRATION)?;
         conn.execute_batch(subtitle_translation_schema::FINISH_MIGRATION)?;
         conn.execute_batch(subtitle_translation_schema::PROVISIONAL_MIGRATION)?;
+        conn.execute_batch(subtitle_translation_schema::UNCONFIRMED_MIGRATION)?;
         conn.execute_batch(source_leases::EXPANDED_AI_AUTHORITY_MIGRATION)?;
         conn.execute_batch(source_leases::JOB_RESOURCES_MIGRATION)?;
     }
@@ -1483,33 +1490,35 @@ pub use fragment_index_cluster::{
     cluster_fragment_index_pipeline_digest, cluster_fragment_index_v3_key,
     decode_cluster_fragment_index_blob, decode_cluster_fragment_index_blob_v3,
     decode_cluster_fragment_index_blob_with_provenance, encode_cluster_fragment_index_blob,
-    encode_cluster_fragment_index_blob_v3, stored_switch, AnalysisAttempt, AnalysisClaimMode,
-    AnalysisFileLabel, AnalysisHistoryCursor, AnalysisHistoryFilter, AnalysisHistoryPage,
-    AnalysisHistoryQuery, AnalysisHistoryRow, AnalysisIndexRepairCandidate,
-    AnalysisIndexRepairResult, AnalysisRequest, AnalysisStatusSummary,
-    ClusterFragmentIndexArtifact, ClusterFragmentIndexJob, ClusterFragmentIndexLocation,
-    ClusterFragmentIndexStore, ClusterIndexAvailabilityProbe, DecodedFragmentIndex,
-    FragmentIndexBlobExpectations, FragmentIndexEngineProvenance, FragmentIndexOutputIdentity,
-    FragmentIndexProvenance, FragmentIndexSourceObservation, LiveAnalysisEngines,
-    NewAnalysisRequest, NewClusterFragmentIndexJob, StrandedRemedy, SubtitleBackfillCandidate,
-    SubtitleBackfillDiagnostics, SubtitleSourcePublication, SubtitleSourceStamp,
-    CONTENT_ANALYSIS_REPAIR_HEADROOM, CONTENT_ANALYSIS_REPAIR_MAX_CANDIDATES,
+    encode_cluster_fragment_index_blob_v3, stored_switch, subtitle_source_pipeline_version,
+    AnalysisAttempt, AnalysisClaimMode, AnalysisFileLabel, AnalysisHistoryCursor,
+    AnalysisHistoryFilter, AnalysisHistoryPage, AnalysisHistoryQuery, AnalysisHistoryRow,
+    AnalysisIndexRepairCandidate, AnalysisIndexRepairResult, AnalysisRequest,
+    AnalysisStatusSummary, ClusterFragmentIndexArtifact, ClusterFragmentIndexJob,
+    ClusterFragmentIndexLocation, ClusterFragmentIndexStore, ClusterIndexAvailabilityProbe,
+    DecodedFragmentIndex, FragmentIndexBlobExpectations, FragmentIndexEngineProvenance,
+    FragmentIndexOutputIdentity, FragmentIndexProvenance, FragmentIndexSourceObservation,
+    LiveAnalysisEngines, NewAnalysisRequest, NewClusterFragmentIndexJob, StrandedRemedy,
+    SubtitleBackfillCandidate, SubtitleBackfillDiagnostics, SubtitleSourcePublication,
+    SubtitleSourceStamp, CONTENT_ANALYSIS_REPAIR_HEADROOM, CONTENT_ANALYSIS_REPAIR_MAX_CANDIDATES,
     CONTENT_ANALYSIS_REPAIR_REVISION, DEFAULT_ANALYSIS_BACKOFF_BASE_SECS,
     DEFAULT_ANALYSIS_BACKOFF_MAX_SECS, DEFAULT_ANALYSIS_LEASE_SECS, DEFAULT_ANALYSIS_MAX_ATTEMPTS,
     DEFAULT_SUBTITLE_WINDOW_SECS, FRAGMENT_INDEX_CONTRACT, FRAGMENT_PRUNE_CANDIDATES,
     FRAGMENT_PRUNE_TERMINAL_JOBS, MAX_ACTIVE_ANALYSIS_REQUESTS, MAX_ANALYSIS_BACKOFF_BASE_SECS,
     MAX_ANALYSIS_BACKOFF_MAX_SECS, MAX_ANALYSIS_CLAIM_EXCLUDED_IDENTITIES, MAX_ANALYSIS_LEASE_SECS,
     MAX_ANALYSIS_MAX_ATTEMPTS, MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES, MAX_FILE_REQUEST_LOOKUP,
-    MAX_SUBTITLE_WINDOW_SECS, MIN_SUBTITLE_WINDOW_SECS, SUBTITLE_SOURCE_REPAIR_LIMIT,
+    MAX_STRANDED_SUBTITLE_RETIREMENTS, MAX_SUBTITLE_WINDOW_SECS, MIN_SUBTITLE_WINDOW_SECS,
+    SUBTITLE_SOURCE_MANIFEST_VERSION, SUBTITLE_SOURCE_REPAIR_LIMIT,
     SUBTITLE_SOURCE_REPAIR_WINDOW_MS,
 };
 pub use publication::{PublicationFence, PublicationStore};
 pub use sqlite::{prometheus_sqlite_health, SqliteStore, SQLITE_SCHEMA_VERSION};
 pub(crate) use sqlite::{
-    PRE_PROMOTION_NATIVE_AUTHORITY_VERSION, PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION,
-    PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION, PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION,
-    PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION, PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION,
-    PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION, PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
+    NATIVE_AUTHORITY_VERSION, PRE_PROMOTION_NATIVE_AUTHORITY_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION, PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION, PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION, PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
 };
 
 use async_trait::async_trait;
@@ -1554,6 +1563,18 @@ pub struct MissingVideoCodecTag {
     pub path: String,
     pub size: i64,
     pub mtime: i64,
+    pub probe_json: String,
+}
+
+/// One row the Dolby Vision packet-sample walk may read, with the probe
+/// publication (`scanned_at`) its promotion is fenced to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DvPacketSampleCandidate {
+    pub id: i64,
+    pub path: String,
+    pub size: i64,
+    pub mtime: i64,
+    pub scanned_at: i64,
     pub probe_json: String,
 }
 
@@ -1747,7 +1768,7 @@ pub const ANALYSIS_LIFECYCLE_METRICS: [(&str, &str); 27] = [
 /// the failure codes Activity → Analysis explains
 /// (`crates/plurxd/src/web/pages/analysis.js`, `analysisErrorInfo`), with
 /// every other code — including none — counted as the final `other`.
-pub const ANALYSIS_FAILURE_CODES: [&str; 33] = [
+pub const ANALYSIS_FAILURE_CODES: [&str; 42] = [
     "foreground_preempted",
     "request_reconciled",
     "source_unavailable",
@@ -1780,6 +1801,15 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 33] = [
     "encode_failed",
     "pipeline_version_unavailable",
     "local_publish_failed",
+    "hevc_census_pending",
+    "hevc_census_source_unreadable",
+    "hevc_census_interrupted",
+    "hevc_census_inconclusive",
+    "copy_index_busy",
+    "copy_quarantine_retry",
+    "copy_gap_fill_retry",
+    "copy_publication_retry",
+    "copy_observation_refused",
     "other",
 ];
 pub const ANALYSIS_FAILURE_CODE_SLOTS: usize = ANALYSIS_FAILURE_CODES.len();
@@ -2821,6 +2851,11 @@ pub mod keys {
     pub const JOB_HDR10PLUS_FRAME_BACKFILL_DONE: &str = "jobs.hdr10plus_frame_backfilled";
     /// Node-local `<digest>:<id>` strictly-after cursor for that walk.
     pub const JOB_HDR10PLUS_FRAME_BACKFILL_CURSOR: &str = "jobs.hdr10plus_frame_backfill_cursor";
+    /// The leaf probe pipeline digest the Dolby Vision packet-sample walk
+    /// last completed for; the same rerun rule as the unsignalled-transfer walk.
+    pub const JOB_DV_PACKET_SAMPLE_BACKFILL_DONE: &str = "jobs.dv_packet_sample_backfilled";
+    /// Node-local `<digest>:<id>` strictly-after cursor for that walk.
+    pub const JOB_DV_PACKET_SAMPLE_BACKFILL_CURSOR: &str = "jobs.dv_packet_sample_backfill_cursor";
     /// Per-library permanent Profile 7 conversion policy, encoded as a JSON
     /// object from decimal library id to `off`, `manual`, or `auto`. Missing
     /// libraries are always off: an upgrade must never rewrite media by
@@ -4145,6 +4180,54 @@ pub trait MediaStore: Send + Sync + 'static {
         &self,
         candidate: &MissingVideoCodecTag,
     ) -> Result<bool, StoreError>;
+    /// Dolby Vision titles with an HDR10 base (Profile 7, or 8 with
+    /// compatibility 1 or 6), HEVC, with no authored-HDR10+
+    /// observation for their current identity, strictly after `after_id` in
+    /// ascending id order. The identity projection fences the write below.
+    async fn hdr10plus_authored_candidates(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError>;
+    /// Record whether the title's first frame carried authored HDR10+, only
+    /// while the row is still the exact source and probe snapshot
+    /// `hdr10plus_authored_candidates` returned. Answers whether it was
+    /// written. File reads carry it as [`MediaFile::hdr10plus_authored`].
+    async fn put_hdr10plus_authored(
+        &self,
+        candidate: &MissingVideoCodecTag,
+        authored: bool,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// Rows that may be record-less in-band Dolby Vision: HEVC, 10-bit or
+    /// deeper (or of unknown depth), no Dolby Vision columns or label, a
+    /// stored probe that holds no `plurx_dv_packet_sample_v1` graft, strictly
+    /// after `after_id` in ascending id order. A coarse superset: the caller
+    /// applies `scan::probe::stored_document_may_carry_in_band_dolby_vision`.
+    async fn files_awaiting_dv_packet_sample(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<DvPacketSampleCandidate>, StoreError>;
+    /// Store a verified packet sample's promotion: graft it beside the
+    /// document's other grafts and write the Dolby Vision and frame columns.
+    /// Fenced to the candidate's source identity and probe publication
+    /// (`scanned_at`), to the document still holding no graft, and to the row
+    /// still carrying no Dolby Vision. Grafts written since the page was read
+    /// (levels, audio equivalence, encoding) do not fence it: they never
+    /// change the stream facts the promotion was derived from, and fencing on
+    /// them would let the walk's cursor pass the row for a whole digest.
+    ///
+    /// Writes `scanned_at` as an ordinary probe publication does: this is the
+    /// one backfill that re-classifies a row, so the promoted row gets the
+    /// title demand (`dv_title_jobs_probe_published`) a v3 rescan of the
+    /// same bytes would create.
+    async fn set_file_packet_sample_dolby_vision(
+        &self,
+        candidate: &DvPacketSampleCandidate,
+        promotion: &crate::scan::probe::PacketSamplePromotion,
+        scanned_at: i64,
+    ) -> Result<bool, StoreError>;
     /// Dolby Vision titles with an HDR10 base, not already HDR10+, that have
     /// no generated-HDR10+ row for their current identity and `version`,
     /// strictly after `after_id` in ascending id order. The identity
@@ -4168,6 +4251,19 @@ pub trait MediaStore: Send + Sync + 'static {
         file_id: i64,
         version: &str,
     ) -> Result<Option<hdr10plus_generated::Hdr10PlusGeneration>, StoreError>;
+    /// Up to `limit` files a scan added or changed that fragment-index
+    /// discovery has not examined since, oldest publication first.
+    async fn fragment_index_fresh(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<fragment_index_fresh::FreshIndexFile>, StoreError>;
+    /// Discovery has examined `fresh`: it no longer goes ahead of the
+    /// backlog, unless the file was published again since it was read.
+    /// Answers whether the row was settled.
+    async fn settle_fragment_index_fresh(
+        &self,
+        fresh: fragment_index_fresh::FreshIndexFile,
+    ) -> Result<bool, StoreError>;
     /// Write one file's Dolby Vision columns, and the display label derived
     /// from them.
     ///

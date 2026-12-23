@@ -1833,6 +1833,13 @@ fn install_default_crypto_provider() {
 /// it, so the discarded log tail holds nothing a client was told was durable.
 /// A node with peers is left to Hiqlite, whose catch-up from the leader is the
 /// correct recovery there and does not fork membership.
+///
+/// **Missing state machine.** If the database is already gone (auto-heal
+/// deleted it and a crash landed before the rebuild wrote it back), there is
+/// nothing to preserve and the peer count is unknown. With the address
+/// unchanged and a local snapshot present, recovery is left to Hiqlite's
+/// start-up restore; with no snapshot, or with an address change, startup
+/// refuses and says why.
 #[cfg(feature = "hiqlite-store")]
 fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
     let active = config.storage.data_dir.join(HIQLITE_ACTIVE_DIRNAME);
@@ -1886,7 +1893,60 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
     // the bootstrap list once and is never refreshed, so a coordinator that has
     // since admitted a peer still reads as a lone voter and would rebuild
     // one-node Raft metadata that silently ejects it.
-    let admitted_peers = admitted_peer_count(&active, identity.raft_id)?;
+    //
+    // A missing state machine says nothing about peers, and leaves nothing for
+    // this rebuild to preserve. Hiqlite's auto-heal deletes the database when
+    // it finds its own lock and a crash can land before the rebuild writes it
+    // back, so the next boot finds the lock and no database. Reading that as
+    // "no admitted peers" sent a voter of a live cluster down the sole-voter
+    // snapshot below, which cannot open the missing file and failed every boot.
+    // Hiqlite's own recovery for an absent database restores the latest local
+    // snapshot and catches up from the cluster; that is the only recovery
+    // there is, for a sole voter as much as for a voter with peers.
+    let Some(admitted_peers) = admitted_peer_count(&active, identity.raft_id)? else {
+        let database = active
+            .join("state_machine")
+            .join("db")
+            .join(HIQLITE_DATABASE_FILENAME);
+        if address_changed {
+            return Err(StoreError::Migration(match existing_membership {
+                Some(_) => format!(
+                    "cluster.advertise_host changed, but the state machine database {} is \
+                     missing, so there is no committed membership to carry to the new address; \
+                     start once with the previous advertise_host so the node restores its state \
+                     machine, then change the address",
+                    database.display()
+                ),
+                None => format!(
+                    "cluster.advertise_host is set on a node with no recorded membership, and \
+                     the state machine database {} is missing, so there is nothing to advertise; \
+                     start once without advertise_host so the node restores its state machine, \
+                     then set it",
+                    database.display()
+                ),
+            }));
+        }
+        // Activation imports the operator's data straight into the state
+        // machine rather than through Raft, so replaying the log rebuilds none
+        // of it, and a node whose own log is intact is never sent a snapshot by
+        // a leader. Without a local snapshot to restore, Hiqlite would open an
+        // empty database; refuse here, where the cause can still be named.
+        if !has_local_state_machine_snapshot(&active)? {
+            return Err(StoreError::Migration(format!(
+                "the state machine database {} is missing and there is no local snapshot to \
+                 restore it from; starting would bring the node up without its activated data. \
+                 Restore this node from a backup, or remove it from the cluster and join it again",
+                database.display()
+            )));
+        }
+        tracing::warn!(
+            database = %database.display(),
+            "the state machine database is missing after an ungraceful shutdown; Hiqlite \
+             restores it from the latest local snapshot, replays the local Raft log, and catches \
+             up from the leader if this node has peers"
+        );
+        return Ok(());
+    };
     if admitted_peers > 0 {
         if address_changed {
             return Err(StoreError::Migration(format!(
@@ -1991,14 +2051,17 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
 /// before answering the joining node, and `remove_voter` tombstones it with
 /// `removed_at`. A store activated before the membership schema existed has no
 /// such table, which means no peer was ever admitted.
+///
+/// `None` means the state machine database is absent: the count is unknown,
+/// not zero, and the caller must not treat the node as a sole voter.
 #[cfg(feature = "hiqlite-store")]
-fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<u64, StoreError> {
+fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<Option<u64>, StoreError> {
     let database = active
         .join("state_machine")
         .join("db")
         .join(HIQLITE_DATABASE_FILENAME);
     if !path_exists(&database)? {
-        return Ok(0);
+        return Ok(None);
     }
     let connection = Connection::open_with_flags(
         &database,
@@ -2020,7 +2083,7 @@ fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<u64, StoreError> {
             StoreError::Migration(format!("inspecting replicated membership schema: {error}"))
         })?;
     if table_exists == 0 {
-        return Ok(0);
+        return Ok(Some(0));
     }
     let peers = connection
         .query_row(
@@ -2031,7 +2094,30 @@ fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<u64, StoreError> {
         .map_err(|error| {
             StoreError::Migration(format!("reading replicated cluster node records: {error}"))
         })?;
-    Ok(peers.max(0) as u64)
+    Ok(Some(peers.max(0) as u64))
+}
+
+/// Whether Hiqlite can rebuild a missing state machine database at startup
+/// from a local image: a pending snapshot it will recover, or a `current`
+/// pointer naming a snapshot file that exists. Mirrors the order
+/// `StateMachineSqlite::new` in vendor/hiqlite follows; a pointer of `none`
+/// means no snapshot has been taken yet.
+#[cfg(feature = "hiqlite-store")]
+fn has_local_state_machine_snapshot(active: &Path) -> Result<bool, StoreError> {
+    let snapshots = active.join("state_machine").join("snapshots");
+    if path_exists(&snapshots.join("pending"))? {
+        return Ok(true);
+    }
+    let pointer = snapshots.join("current");
+    let value = match std::fs::read_to_string(&pointer) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(migration_io("reading", &pointer, error)),
+    };
+    let Ok(id) = uuid::Uuid::parse_str(value.trim()) else {
+        return Ok(false);
+    };
+    path_exists(&snapshots.join(id.to_string()))
 }
 
 #[cfg(feature = "hiqlite-store")]
@@ -2853,6 +2939,94 @@ fn verify_backup_key(
     Ok(())
 }
 
+/// Empty the tables that fence or coordinate work between the nodes of the
+/// cluster the archive came from: its members, their lifecycle operations,
+/// the join tokens it issued, and its playback and job leases.
+///
+/// Replicated delete guards protect some of these rows from old coordinators
+/// by silently ignoring the delete, so the order matters and every table is
+/// checked afterwards: a row that survives here would outlive the node it
+/// names and fence the restored cluster for good.
+#[cfg(feature = "hiqlite-store")]
+fn clear_restored_coordination(transaction: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    let exists = |table: &str| {
+        transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| {
+                StoreError::Migration(format!("checking restore table {table}: {error}"))
+            })
+    };
+    // `cluster_operation_lease_delete_intent_guard` accepts a delete only with
+    // the claim's transaction-local intent; the loop clears both.
+    if exists("cluster_operation_leases")? && exists("cluster_operation_lease_intents")? {
+        transaction
+            .execute(
+                "INSERT INTO cluster_operation_lease_intents(claim_id)
+                 SELECT claim_id FROM cluster_operation_leases WHERE 1
+                 ON CONFLICT(claim_id) DO NOTHING",
+                (),
+            )
+            .map_err(|error| {
+                StoreError::Migration(format!("releasing restored operation lease: {error}"))
+            })?;
+    }
+    for table in [
+        "media_session_requests",
+        "media_session_preparations",
+        "media_session_terminal_acks",
+        "quality_cancellation_receipts",
+        "continuous_quality_ledgers",
+        "quality_preparation_owners",
+        "media_session_producer_recovery",
+        "media_playback_pointers",
+        "media_sessions",
+        "job_leases",
+        "cluster_operation_leases",
+        "cluster_operation_lease_intents",
+        // Attempts before removals: `cluster_node_removal_attempt_delete_guard`
+        // ignores the delete of a removal while an attempt references it. The
+        // same references arm `cluster_node_removal_owner_delete_guard` on
+        // `settings`; those owner fences are kept, because restored work rows
+        // can still name the dead owner.
+        "cluster_node_removal_attempts",
+        "cluster_node_removals",
+        "cluster_node_removal_intents",
+        // Each of these also refuses lifecycle work until its node finishes
+        // or leaves, which a node of the source cluster never can.
+        "cluster_node_maintenance",
+        "cluster_node_promotions",
+        "cluster_node_join_staging",
+        "cluster_join_tokens",
+        "cluster_node_capabilities",
+        "cluster_nodes",
+    ] {
+        if !exists(table)? {
+            continue;
+        }
+        transaction
+            .execute(&format!("DELETE FROM {table}"), ())
+            .map_err(|error| {
+                StoreError::Migration(format!("clearing restored {table}: {error}"))
+            })?;
+        let kept: i64 = transaction
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), (), |row| {
+                row.get(0)
+            })
+            .map_err(|error| StoreError::Migration(format!("checking cleared {table}: {error}")))?;
+        if kept != 0 {
+            return Err(StoreError::Migration(format!(
+                "clearing restored {table}: {table} still holds {kept} row(s) of the source \
+                 cluster after the delete"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "hiqlite-store")]
 fn apply_restore_image_changes(
     connection: &mut Connection,
@@ -2985,41 +3159,7 @@ fn apply_restore_image_changes(
             }
         }
     }
-    for table in [
-        "media_session_requests",
-        "media_session_preparations",
-        "media_session_terminal_acks",
-        "quality_cancellation_receipts",
-        "continuous_quality_ledgers",
-        "quality_preparation_owners",
-        "media_session_producer_recovery",
-        "media_playback_pointers",
-        "media_sessions",
-        "job_leases",
-        "cluster_operation_leases",
-        "cluster_node_removals",
-        "cluster_node_removal_attempts",
-        "cluster_node_removal_intents",
-        "cluster_node_capabilities",
-        "cluster_nodes",
-    ] {
-        let exists: i64 = transaction
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-                [table],
-                |row| row.get(0),
-            )
-            .map_err(|error| {
-                StoreError::Migration(format!("checking restore table {table}: {error}"))
-            })?;
-        if exists != 0 {
-            transaction
-                .execute(&format!("DELETE FROM {table}"), ())
-                .map_err(|error| {
-                    StoreError::Migration(format!("clearing restored {table}: {error}"))
-                })?;
-        }
-    }
+    clear_restored_coordination(&transaction)?;
     // Published DVR paths and their manifest must move together. An unchanged
     // old absolute manifest path would hide a valid restored recording.
     let has_tuner_authority: i64 = transaction.query_row(

@@ -75,6 +75,68 @@ class Presentation(unittest.TestCase):
         native.update(active=True, generation=True)
         self.assertIsNone(probe.observations(props)["el_composed"])
 
+    def test_reconstruction_without_physical_mapping(self):
+        native = {"active": False, "generation": 0, "enhancement-layer-composed": True,
+                  "enhancement-layer-nlq-active": True, "physical-mapped": False}
+        props = {"native-dovi-target-state": native}
+        result = probe.observations(props)
+        self.assertIs(result["physical_mapped"], False)
+        self.assertIs(result["el_composed"], True)
+        self.assertIs(result["el_nlq_active"], True)
+        for invalid in (0, None, "false", True):
+            native["physical-mapped"] = invalid
+            self.assertIsNone(probe.observations(props)["el_composed"])
+        native.update({"physical-mapped": True, "active": True, "enhancement-layer-composed": False})
+        result = probe.observations(props)
+        self.assertIs(result["physical_mapped"], True)
+        self.assertIs(result["el_composed"], False)
+        self.assertIsNone(result["el_nlq_active"])
+
+    def test_renderer_import_paths_and_counters_are_reported_as_read(self):
+        state = {"generation": 3, "renders": 900, "composed-fresh": 400, "composed-reused": 380,
+                 "base-path": "hwdec", "base-hwdec": "vaapi", "base-source-format": "vaapi",
+                 "base-source-subformat": "p010", "base-acquired": True,
+                 "base-mapped-format": "p010", "base-width": 3840, "base-height": 2160,
+                 "enhancement-path": "upload", "enhancement-source-format": "yuv420p10",
+                 "enhancement-mapped-format": "yuv420p10", "enhancement-width": 1920,
+                 "enhancement-height": 1080, "enhancement-hwdec": "vaapi"}
+        result = probe.observations({"native-dovi-import-state": state})
+        layers = result["renderer_import"]
+        self.assertEqual((layers["generation"], layers["renders"], layers["composed_fresh"],
+                          layers["composed_reused"]), (3, 900, 400, 380))
+        self.assertEqual(layers["base"], {"path": "hwdec", "hwdec": "vaapi", "acquired": True, "source_format": "vaapi",
+                                          "source_subformat": "p010", "mapped_format": "p010", "width": 3840, "height": 2160})
+        self.assertIsNone(layers["enhancement"]["hwdec"])  # only a hwdec path names an interop
+        # An attached hwdec enhancement layer the renderer never acquired says so.
+        unused = dict(state, **{"enhancement-path": "hwdec", "enhancement-acquired": False})
+        unused = probe.observations({"native-dovi-import-state": unused})["renderer_import"]
+        self.assertIs(unused["enhancement"]["acquired"], False)
+        # A failed enhancement-layer setup keeps what the decoder delivered, nothing mapped.
+        state.update({"enhancement-path": "failed", "enhancement-source-format": "vaapi"})
+        failed = probe.observations({"native-dovi-import-state": state})["renderer_import"]["enhancement"]
+        self.assertEqual(failed, {"path": "failed", "hwdec": None, "acquired": None, "source_format": "vaapi",
+                                  "source_subformat": None, "mapped_format": None,
+                                  "width": None, "height": None})
+        self.assertNotIn("composition_count", result["unmeasured"])
+        # A mapping path never stands in for a direct import.
+        self.assertTrue({"base_direct_import", "enhancement_direct_import", "plane_layouts",
+                         "modifiers"}.issubset(result["unmeasured"]))
+
+    def test_missing_renderer_import_evidence_stays_unmeasured(self):
+        for state in (None, {}, {"generation": -1}, {"generation": True, "renders": 1}):
+            result = probe.observations({"native-dovi-import-state": state})
+            self.assertIsNone(result["renderer_import"])
+            self.assertIn("composition_count", result["unmeasured"])
+        layers = probe.observations({"native-dovi-import-state": {
+            "generation": 1, "renders": 5, "composed-fresh": -1, "base-path": "copy",
+            "enhancement-path": "none", "enhancement-width": 1920}})
+        imported = layers["renderer_import"]
+        self.assertIsNone(imported["composed_fresh"])
+        self.assertIsNone(imported["base"])
+        self.assertEqual(imported["enhancement"], {"path": "none", "hwdec": None, "acquired": None, "source_format": None,
+                                                   "source_subformat": None, "mapped_format": None, "width": None, "height": None})
+        self.assertIn("composition_count", layers["unmeasured"])
+
     def test_read_only_batch_with_no_session_or_media_metadata(self):
         state = {"shown": False, "transition": 2}
         sock = mock.Mock()

@@ -487,7 +487,7 @@ private fun CompactContinueHero(
                 compactHomeFacts(item).forEach { fact ->
                     Text(fact, color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.labelSmall)
                 }
-                itemResolutionFact(item.resolution)?.let { MediaFactChip(it) }
+                itemResolutionFact(item.resolution)?.let { MediaFactChip(it, ground = Color.Black) }
             }
             if (progress > 0f) {
                 Box(Modifier.fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = 0.2f))) {

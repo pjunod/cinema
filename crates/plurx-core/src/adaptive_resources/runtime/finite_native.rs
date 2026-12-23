@@ -147,20 +147,12 @@ impl NodeResourceRuntime {
             }
             Some(PathBuf::from("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
         });
+        let candidate_path = candidate.clone();
         let inspected = candidate
-            .filter(|_| crate::process::contained_launch::finite_native_startup_available())
-            .ok_or_else(|| std::io::Error::other("native Linux delegation unavailable"))
+            .ok_or_else(|| std::io::Error::other("the daemon has no usable cgroup v2 membership"))
             .and_then(|path| {
-                let (identity, limits) = NativeDomainRoot::probe_finite_startup(&path)
-                    .inspect_err(|error| {
-                        if leaf_limits.is_none() {
-                            tracing::info!(
-                                path = %path.display(),
-                                %error,
-                                "no delegated native root; finite producers run uncontained"
-                            );
-                        }
-                    })?;
+                crate::process::contained_launch::finite_native_startup_available()?;
+                let (identity, limits) = NativeDomainRoot::probe_finite_startup(&path)?;
                 if let Some(leaf) = leaf_limits {
                     NativeDomainRoot::verify_finite_leaf_limits(limits, leaf)?;
                 }
@@ -175,7 +167,11 @@ impl NodeResourceRuntime {
         match inspected {
             Ok(root) => self.native_root = Some(root),
             Err(error) if leaf_limits.is_some() => return Err(error),
-            Err(_) => {}
+            Err(error) => tracing::info!(
+                path = ?candidate_path,
+                %error,
+                "no delegated native root; finite producers run uncontained"
+            ),
         }
         Ok(())
     }
@@ -215,6 +211,14 @@ impl NodeResourceRuntime {
         let parent = self.native_root.as_ref()?.limits;
         NativeDomainRoot::verify_finite_leaf_limits(parent, limits).ok()?;
         Some(crate::adaptive_resources::ContainedProducerBound::for_fixed_planning(limits, parent))
+    }
+
+    /// Whether this node has the contained finite producer root every
+    /// [`Self::finite_native_plan`] needs. Without it no finite command can
+    /// be planned here, so a caller can choose another producer before it
+    /// captures or compiles anything.
+    pub fn has_finite_native_root(&self) -> bool {
+        self.native_root.is_some()
     }
 
     /// Pure structural projection from immutable startup metadata and the

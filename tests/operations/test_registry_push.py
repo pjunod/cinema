@@ -55,6 +55,7 @@ class RegistryPushCase(unittest.TestCase):
             (root / "scripts/docker-hardware").write_text('print("docker-compose.yml")\n')
             # Unconfigured image sharing: no verdict, so docker-up builds.
             (root / "scripts/shared-image").write_text("pass\n")
+            (root / "scripts/plurxd-variant").write_text('print("standalone")\n')
             docker = root / "docker"
             docker.write_text('#!/bin/sh\nprintf "%s\\n" "$PLURX_MEDIA_RUNTIME_REPOSITORY_DEFAULT" "$*"\n')
             docker.chmod(0o755)
@@ -133,7 +134,7 @@ class RegistryPushCase(unittest.TestCase):
                     self.assertIn("--build-arg PLURX_MEDIA_RUNTIME_REPOSITORY=" + (override or "ghcr.io/pjunod/cinema-media-runtime"), builds[0])
                     self.assertIn("--build-arg PLURX_BUILD_SHA=" + sha, builds[0])
                     self.assertNotIn("PLURX_MEDIA_RUNTIME_DIGEST=", builds[0])
-                    self.assertFalse(any("Dockerfile.media-runtime" in call for call in calls))
+                    self.assertFalse(any("docker/Dockerfile.media-runtime" in call for call in calls))
                     self.assertFalse(any("linux-dolby-package" in call for call in calls))
                     image = repository or "registry.invalid:3000/noirr/plurxd"
                     smoke_index = calls.index("smoke " + image + ":sha-" + sha[:12])

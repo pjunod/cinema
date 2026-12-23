@@ -248,6 +248,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 Session.autoAbr = recovered.info.playback_auto_abr
                                 Session.displayAwareAutoProtocol = recovered.info.display_aware_auto_protocol
                                 Session.decoderCompactionContract = recovered.info.decoder_compaction_contract
+                                Session.capabilityFeatures = recovered.info.capability_features
                                 settings.saveServerIdentity(
                                     recovered.origin,
                                     recovered.info.instance_id,
@@ -561,6 +562,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         Session.autoAbr = false
         Session.displayAwareAutoProtocol = null
         Session.decoderCompactionContract = null
+        Session.capabilityFeatures = emptyList()
         currentUser = null
         currentUserId = null
         serverInstanceId = null
@@ -602,6 +604,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setPlaybackInfoMode(mode: String) = updatePreferences { copy(playbackInfoMode = mode) }
     fun setPlayerCompanion(shown: Boolean) = updatePreferences { copy(playerCompanion = shown) }
+    fun setPlayerTouchpad(on: Boolean) = updatePreferences { copy(playerTouchpad = on) }
+    fun setCloseBehaviour(behaviour: tv.plurx.app.data.CloseBehaviour) = updatePreferences { copy(closeBehaviour = behaviour) }
+    fun setBedsideOnTent(remember: Boolean) = updatePreferences { copy(bedsideOnTent = remember) }
 
     /**
      * Settings → Playback → "Prepared replacement".
@@ -902,7 +907,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             preplayQueryParams(tracks) + if (Session.displayAwareAuto && Session.displayAwareAutoProtocol == "route-v1")
                 mapOf("audio_offset_ms" to audioOffsetMs.toString()) else emptyMap()
         val decision = try {
-            api().decisionV2ForContext(fileContext, request, DecisionCapsReq(snapshot.document), validLinkReceipt(linkReceipt))
+            api().decisionV2ForContext(
+                fileContext,
+                tv.plurx.app.data.decisionDocumentQuery(request, snapshot.diagnostics),
+                DecisionCapsReq(snapshot.document),
+                validLinkReceipt(linkReceipt),
+            )
         } catch (error: HttpException) {
             if (!shouldFallBackToLegacyDecision(error.code(), snapshot.document)) throw error
             api().decisionForContext(fileContext, snapshot.legacyQuery + request)
@@ -1188,6 +1198,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         Session.autoAbr = info.playback_auto_abr
         Session.displayAwareAutoProtocol = info.display_aware_auto_protocol
         Session.decoderCompactionContract = info.decoder_compaction_contract
+        Session.capabilityFeatures = info.capability_features
         settings.saveOrigin(normalized, info.instance_id)
         _phase.value = Phase.NeedLogin
     }
@@ -1245,6 +1256,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 Session.autoAbr = info.playback_auto_abr
                 Session.displayAwareAutoProtocol = info.display_aware_auto_protocol
                 Session.decoderCompactionContract = info.decoder_compaction_contract
+                Session.capabilityFeatures = info.capability_features
                 settings.saveServerIdentity(expectedOrigin, info.instance_id, expectedOrigin = expectedOrigin)
                 refreshClusterIngress()
             },

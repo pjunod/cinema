@@ -6,6 +6,8 @@
 #[cfg(all(test, target_os = "linux"))]
 mod gap_fill_tests;
 mod lease;
+#[cfg(unix)]
+pub(crate) mod packet_work;
 mod physical;
 #[cfg(test)]
 mod quarantine_tests;
@@ -95,14 +97,15 @@ pub(crate) struct CopyRecipe {
     pub(crate) audio_delivery: Option<plurx_core::playback::audio::AudioDelivery>,
 }
 impl CopyRecipe {
-    /// Triple-output arguments: AV on stdout, canonical MP4 on descriptor 6
-    /// and the packet clock on descriptor 7.
+    /// The range child's arguments: AV on stdout, canonical MP4 on
+    /// descriptor 6, the packet clock on descriptor 7 and, for HEVC, the
+    /// source tap on [`crate::copyrange::SOURCE_TAP_URL`].
     pub(crate) fn args(
         &self,
         file: &plurx_core::domain::MediaFile,
         start_seconds: f64,
     ) -> Result<Vec<String>, &'static str> {
-        plurx_core::transcode::copy_pipe_args_with_index_and_packet_clock(
+        plurx_core::transcode::copy_pipe_args_with_index_packet_clock_and_source_tap(
             file,
             start_seconds,
             self.audio_index,
@@ -112,6 +115,7 @@ impl CopyRecipe {
             self.audio_delivery.as_ref(),
             "pipe:6",
             "pipe:7",
+            crate::copyrange::SOURCE_TAP_URL,
         )
     }
     /// The planner reserves conservative audio headroom; actual AV bytes and

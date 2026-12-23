@@ -23,9 +23,11 @@
 //!    fifty);
 //! 4. it is meaningfully faster than that reference.
 //!
-//! Metal also passes a separate neutral, non-round-peak PQ correctness check.
-//! The colored motion fixture alone masked the former explicit peak-unit bug;
-//! the neutral check never contributes to the 4K throughput measurement.
+//! Every GPU candidate also passes a separate neutral, non-round-peak PQ
+//! exposure check ([`neutral`]): the colored motion fixture's broad tolerance
+//! admitted Metal's former peak-unit bug and Intel's `vpp_qsv` driver curve,
+//! a stop dark. The neutral check never contributes to the 4K throughput
+//! measurement.
 //!
 //! Point 4 is a *comparison*, not an absolute threshold, which is what makes
 //! it honest on hardware nobody has measured. Both runs pay the same process
@@ -46,6 +48,7 @@ use plurx_core::transcode::{zscale_tone_map_filter, Encoder, Pipeline, PIPELINE_
 
 use crate::media_tools::{ffmpeg_bin, ffprobe_bin};
 
+mod neutral;
 mod report;
 pub mod signal;
 
@@ -65,9 +68,6 @@ const MIN_SPEEDUP: f64 = 1.2;
 /// on every channel, a clipped one near 0 or 255, and either is tens of levels
 /// away from a real image.
 const MAX_CHANNEL_DELTA: f64 = 24.0;
-// Separate neutral correctness contract: a 203-nit Hable white differs by
-// 10.23 levels despite passing the unchanged broad motion tolerance.
-const MAX_NEUTRAL_WHITE_DELTA: f64 = 2.0;
 
 /// Fixture geometry. 4K because the question is about 4K: a 1080p probe would
 /// pass on hardware that cannot hold realtime at the resolution that actually
@@ -781,53 +781,88 @@ async fn run<T: Tools>(
     encoder: Encoder,
 ) -> Result<Sample, String> {
     let sample = run_clip(tools, fixture, out, candidate, encoder, PROBE_HEIGHT).await?;
-    if candidate == Pipeline::VtToneMapMetal {
-        // Preserve the motion fixture's encode clock. The small neutral clip
-        // tests explicit peak correctness, not throughput or an artistic grade.
-        check_neutral_peak(tools, out, encoder)
+    if candidate != Pipeline::Cpu {
+        // Every tone-map graph, whatever its operator. Preserve the motion
+        // fixture's encode clock: the small neutral clip tests exposure, not
+        // throughput or an artistic grade.
+        check_neutral(tools, out, candidate, encoder)
             .await
-            .map_err(|why| format!("neutral PQ peak check failed: {why}"))?;
+            .map_err(|why| format!("neutral PQ check failed: {why}"))?;
     }
     Ok(sample)
 }
 
-async fn check_neutral_peak<T: Tools>(
+/// Render the neutral 1,179-nit clip through `candidate` and through the CPU
+/// chain, and hold the candidate to [`neutral::judge`].
+async fn check_neutral<T: Tools>(
     tools: &T,
     out: &Path,
+    candidate: Pipeline,
     encoder: Encoder,
 ) -> Result<(), String> {
     let work_dir = out.parent().ok_or("probe output has no parent")?;
     let fixture = neutral_peak_fixture(tools, work_dir).await?;
     let neutral_out = work_dir.join("pipeprobe-neutral-out.mp4");
     let result = async {
-        let reference =
-            run_clip(tools, &fixture, &neutral_out, Pipeline::Cpu, encoder, 128).await?;
-        let sample = run_clip(
-            tools,
-            &fixture,
-            &neutral_out,
-            Pipeline::VtToneMapMetal,
-            encoder,
-            128,
-        )
-        .await?;
-        let delta = sample.max_delta(&reference);
-        if delta > MAX_NEUTRAL_WHITE_DELTA {
-            return Err(format!(
-                "output differs from the CPU reference by {delta:.2} levels \
-                 (limit {MAX_NEUTRAL_WHITE_DELTA:.0}, peak {PROBE_PEAK_NITS} nits)"
-            ));
-        }
+        let reference = neutral_clip(tools, &fixture, &neutral_out, Pipeline::Cpu, encoder).await?;
+        let sample = neutral_clip(tools, &fixture, &neutral_out, candidate, encoder).await?;
+        let summary = neutral::judge(candidate, &sample, &reference)?;
         tracing::info!(target: "plurxd::pipeprobe",
-            delta,
+            pipeline = candidate.name(),
             peak_nits = PROBE_PEAK_NITS,
-            "Metal neutral PQ peak check passed"
+            %summary,
+            "neutral PQ check passed"
         );
         Ok(())
     }
     .await;
     let _ = tokio::fs::remove_file(neutral_out).await;
     result
+}
+
+/// Encode the neutral clip through `candidate` at its own raster, then decode
+/// the result to raw 8-bit frames and measure its panels.
+async fn neutral_clip<T: Tools>(
+    tools: &T,
+    fixture: &Path,
+    out: &Path,
+    candidate: Pipeline,
+    encoder: Encoder,
+) -> Result<neutral::Measure, String> {
+    let height = i64::try_from(neutral::HEIGHT).expect("small raster");
+    encode_clip(tools, fixture, out, candidate, encoder, height).await?;
+    let decoded = tools
+        .ffmpeg(neutral_decode_args(out), Stdout::Capture)
+        .await?;
+    check_exit(&decoded)?;
+    neutral::measure(&decoded.stdout)
+}
+
+/// Decode a neutral render to raw `yuv420p` at the measurement raster. Every
+/// graph already renders 512 × 128; the explicit size makes a graph that
+/// rounds differently a measurable picture instead of a ragged buffer.
+fn neutral_decode_args(path: &Path) -> Vec<String> {
+    [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        &path.to_string_lossy(),
+        "-vf",
+        &format!(
+            "scale={}:{}:flags=neighbor",
+            neutral::WIDTH,
+            neutral::HEIGHT
+        ),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p",
+        "-",
+    ]
+    .iter()
+    .map(|a| (*a).to_owned())
+    .collect()
 }
 
 /// Encode one clip and measure its output. Only the motion clip's elapsed
@@ -840,6 +875,21 @@ async fn run_clip<T: Tools>(
     encoder: Encoder,
     height: i64,
 ) -> Result<Sample, String> {
+    let elapsed = encode_clip(tools, fixture, out, candidate, encoder, height).await?;
+    let (y, u, v) = signal_stats(tools, out).await?;
+    Ok(Sample { y, u, v, elapsed })
+}
+
+/// Encode one clip through `candidate` and prove its output is tagged BT.709.
+/// Returns the encode's wall time.
+async fn encode_clip<T: Tools>(
+    tools: &T,
+    fixture: &Path,
+    out: &Path,
+    candidate: Pipeline,
+    encoder: Encoder,
+    height: i64,
+) -> Result<Duration, String> {
     let args = probe_args_at_height(fixture, out, candidate, encoder, height);
 
     if candidate == Pipeline::TonemapCuda {
@@ -866,9 +916,7 @@ async fn run_clip<T: Tools>(
     // all in a log.
     let tags = probe_stream(tools, out, "color_transfer,color_primaries,color_space").await?;
     check_bt709(&tags)?;
-
-    let (y, u, v) = signal_stats(tools, out).await?;
-    Ok(Sample { y, u, v, elapsed })
+    Ok(elapsed)
 }
 
 fn check_software_vulkan_device(stderr: &[u8]) -> Result<(), String> {
@@ -998,8 +1046,8 @@ fn probe_args_at_height(
     };
     // The CPU path uploads for a hardware encoder; the vendor graphs already
     // hand over surfaces of the right family. Same rule the real builder uses.
-    let vendor_gpu = candidate.keeps_frames_off_the_cpu();
-    if let Some(suffix) = candidate.encoder_upload(encoder).filter(|_| !vendor_gpu) {
+    let downloaded = !candidate.keeps_frames_off_the_cpu();
+    if let Some(suffix) = candidate.encoder_handoff(encoder, downloaded) {
         vf.push(',');
         vf.push_str(suffix);
     }
@@ -1667,6 +1715,26 @@ mod tests {
         })
     }
 
+    /// A raw-video decode of a neutral render whose bins read `table`.
+    fn neutral_decode(table: [[u8; 4]; 3]) -> Result<std::process::Output, String> {
+        Ok(std::process::Output {
+            status: exit_status(0),
+            stdout: neutral::decoded(table),
+            stderr: Vec::new(),
+        })
+    }
+
+    /// A work dir with the neutral clip already cached, as after first boot.
+    fn neutral_workdir() -> tempfile::TempDir {
+        let dir = test_tempdir().expect("workdir");
+        std::fs::write(
+            dir.path().join("hdr10-neutral-1179-v1.mkv"),
+            b"cached fixture",
+        )
+        .expect("cached neutral fixture");
+        dir
+    }
+
     fn failed_output(stderr: &str) -> Result<std::process::Output, String> {
         Ok(std::process::Output {
             status: exit_status(1),
@@ -1855,29 +1923,36 @@ mod tests {
         );
     }
 
-    /// The colored motion fixture passed the former explicit Metal peak units.
-    /// A separate neutral 1179-nit sample must veto that apparent capability.
-    #[tokio::test]
-    async fn neutral_peak_mismatch_prevents_metal_qualification() {
-        let dir = test_tempdir().expect("workdir");
-        std::fs::write(
-            dir.path().join("hdr10-neutral-1179-v1.mkv"),
-            b"cached fixture",
-        )
-        .expect("cached neutral fixture");
-        let tools = Recorded {
-            // Motion encode, then neutral CPU and Metal encodes.
-            ffmpeg: vec![ok_output(""), ok_output(""), ok_output("")],
+    /// Recorded tools for one candidate's `run`: the motion encode and its
+    /// tags and stats, then the neutral CPU reference and candidate renders,
+    /// each encoded, tag-checked and decoded raw.
+    fn neutral_run(reference: [[u8; 4]; 3], sample: [[u8; 4]; 3]) -> Recorded {
+        Recorded {
+            ffmpeg: vec![
+                ok_output(""),
+                ok_output(""),
+                neutral_decode(reference),
+                ok_output(""),
+                neutral_decode(sample),
+            ],
             ffprobe: vec![
                 ok_output(BT709_TAGS),
                 ok_output("110,128,128\n"),
                 ok_output(BT709_TAGS),
-                ok_output("117,128,128\n"),
                 ok_output(BT709_TAGS),
-                ok_output("143,128,128\n"),
             ],
             ..Recorded::default()
-        };
+        }
+    }
+
+    /// The colored motion fixture passed the former explicit Metal peak units.
+    /// The neutral 1179-nit render must veto that apparent capability: the
+    /// factor-of-ten peak lifts every midtone well over a stop.
+    #[tokio::test]
+    async fn neutral_peak_mismatch_prevents_metal_qualification() {
+        let dir = neutral_workdir();
+        let bright = neutral::LAB3_HABLE.map(|panel| panel.map(|y| y.saturating_add(26)));
+        let tools = neutral_run(neutral::LAB3_HABLE, bright);
         let result = run(
             &tools,
             &dir.path().join("hdr.mkv"),
@@ -1889,30 +1964,16 @@ mod tests {
         let verdict = judge_sample(Pipeline::VtToneMapMetal, result, &sample(119.0, 100.0));
         assert!(!verdict.passed, "the old graph must not earn Metal parity");
         let reason = verdict.rejected.expect("a correctness reason");
-        assert!(reason.contains("neutral PQ peak"), "{reason}");
-        assert!(reason.contains("26"), "{reason}");
+        assert!(
+            reason.starts_with("neutral PQ check failed: midtones"),
+            "{reason}"
+        );
     }
 
     #[tokio::test]
     async fn corrected_neutral_peak_keeps_the_motion_encode_clock() {
-        let dir = test_tempdir().expect("workdir");
-        std::fs::write(
-            dir.path().join("hdr10-neutral-1179-v1.mkv"),
-            b"cached fixture",
-        )
-        .expect("cached neutral fixture");
-        let tools = Recorded {
-            ffmpeg: vec![ok_output(""), ok_output(""), ok_output("")],
-            ffprobe: vec![
-                ok_output(BT709_TAGS),
-                ok_output("110,128,128\n"),
-                ok_output(BT709_TAGS),
-                ok_output("117,128,128\n"),
-                ok_output(BT709_TAGS),
-                ok_output("117,128,128\n"),
-            ],
-            ..Recorded::default()
-        };
+        let dir = neutral_workdir();
+        let tools = neutral_run(neutral::LAB3_HABLE, neutral::LAB3_HABLE);
         let result = run(
             &tools,
             &dir.path().join("hdr.mkv"),
@@ -1927,32 +1988,36 @@ mod tests {
             "the primary motion measurement is retained"
         );
         let calls = tools.ffmpeg_args.borrow();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 5);
         assert!(calls[0].iter().any(|arg| arg.contains("h=1080:")));
-        assert!(calls[2].iter().any(|arg| arg.contains("h=128:")));
+        // The CPU reference renders the neutral clip at its own raster...
+        assert!(calls[1].iter().any(|arg| arg.contains("min(128,ih)")));
+        // ...each render is decoded raw at the measurement raster...
+        for decode in [&calls[2], &calls[4]] {
+            assert!(
+                decode.ends_with(&["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"].map(String::from)),
+                "{decode:?}"
+            );
+            assert!(decode
+                .iter()
+                .any(|arg| arg == "scale=512:128:flags=neighbor"));
+        }
+        // ...and the candidate renders it through its own graph.
+        assert!(calls[3].iter().any(|arg| arg.contains("h=128:")));
+        assert!(calls[3]
+            .iter()
+            .any(|arg| arg.contains("tonemap_videotoolbox=")));
         assert!(judge_sample(Pipeline::VtToneMapMetal, Ok(result), &sample(119.0, 100.0)).passed);
     }
 
+    /// Metal claims the CPU chain's Hable, so a few levels' difference that
+    /// would be a fine picture from another operator is a broken claim here:
+    /// the former 203-nit reference white fails it.
     #[tokio::test]
     async fn neutral_reference_white_mismatch_prevents_metal_qualification() {
-        let dir = test_tempdir().expect("workdir");
-        std::fs::write(
-            dir.path().join("hdr10-neutral-1179-v1.mkv"),
-            b"cached fixture",
-        )
-        .expect("cached neutral fixture");
-        let tools = Recorded {
-            ffmpeg: vec![ok_output(""), ok_output(""), ok_output("")],
-            ffprobe: vec![
-                ok_output(BT709_TAGS),
-                ok_output("110,128,128\n"),
-                ok_output(BT709_TAGS),
-                ok_output("117,128,128\n"),
-                ok_output(BT709_TAGS),
-                ok_output("106.78,128,128\n"),
-            ],
-            ..Recorded::default()
-        };
+        let dir = neutral_workdir();
+        let dim = neutral::LAB3_HABLE.map(|panel| panel.map(|y| y - 3));
+        let tools = neutral_run(neutral::LAB3_HABLE, dim);
         let result = run(
             &tools,
             &dir.path().join("hdr.mkv"),
@@ -1962,8 +2027,61 @@ mod tests {
         )
         .await;
         let why = result.expect_err("the old 203-nit white must not pass");
-        assert!(why.contains("neutral PQ peak"), "{why}");
-        assert!(why.contains("limit 2"), "{why}");
+        assert!(why.starts_with("neutral PQ check failed:"), "{why}");
+        assert!(why.contains("claims the CPU chain's curve"), "{why}");
+    }
+
+    /// Every tone-map graph takes the neutral check, not only Metal: the
+    /// shipped `vpp_qsv` driver curve passed the broad motion check a stop
+    /// dark. The CPU chain is the reference and is never checked against
+    /// itself.
+    #[tokio::test]
+    async fn every_gpu_graph_takes_the_neutral_check() {
+        let dir = neutral_workdir();
+        let tools = neutral_run(neutral::LAB3_HABLE, neutral::LAB3_VPP_QSV);
+        let why = run(
+            &tools,
+            &dir.path().join("hdr.mkv"),
+            &dir.path().join("out.mp4"),
+            Pipeline::VppQsv,
+            Encoder::Qsv,
+        )
+        .await
+        .expect_err("a stop dark");
+        assert!(
+            why.starts_with("neutral PQ check failed: midtones -1."),
+            "{why}"
+        );
+        assert!(tools.ffmpeg_args.borrow()[3]
+            .iter()
+            .any(|arg| arg.contains("vpp_qsv=w=-1:h=128:tonemap=1")));
+
+        let tools = neutral_run(neutral::LAB3_HABLE, neutral::LAB3_BT2390);
+        run(
+            &tools,
+            &dir.path().join("hdr.mkv"),
+            &dir.path().join("out.mp4"),
+            Pipeline::LibplaceboVaapi,
+            Encoder::Qsv,
+        )
+        .await
+        .expect("BT.2390 is a correctly exposed picture");
+
+        let reference = Recorded {
+            ffmpeg: vec![ok_output("")],
+            ffprobe: vec![ok_output(BT709_TAGS), ok_output(SIGNALSTATS)],
+            ..Recorded::default()
+        };
+        run(
+            &reference,
+            &dir.path().join("hdr.mkv"),
+            &dir.path().join("out.mp4"),
+            Pipeline::Cpu,
+            Encoder::Qsv,
+        )
+        .await
+        .expect("the reference");
+        assert_eq!(reference.ffmpeg_args.borrow().len(), 1);
     }
 
     #[test]
@@ -2057,7 +2175,7 @@ mod tests {
         )
         .await
         .expect_err("the old explicit units must fail the neutral gate");
-        assert!(why.contains("neutral PQ peak"), "{why}");
+        assert!(why.contains("neutral PQ check"), "{why}");
         eprintln!("old graph refused: {why}");
         let corrected = run(
             &tools,
@@ -2075,6 +2193,26 @@ mod tests {
             corrected.max_delta(&reference)
         );
         let neutral = dir.path().join("hdr10-neutral-1179-v1.mkv");
+        let neutral_out = dir.path().join("neutral-measured.mp4");
+        let mut measured = Vec::new();
+        for pipeline in [Pipeline::Cpu, Pipeline::VtToneMapMetal] {
+            measured.push(
+                neutral_clip(
+                    &tools,
+                    &neutral,
+                    &neutral_out,
+                    pipeline,
+                    Encoder::VideoToolbox,
+                )
+                .await
+                .expect("neutral render"),
+            );
+        }
+        eprintln!(
+            "Metal neutral measurement: {}",
+            neutral::judge(Pipeline::VtToneMapMetal, &measured[1], &measured[0])
+                .expect("the corrected graph passes every rule")
+        );
         // Matroska can omit container transfer/primaries even though decoded
         // HEVC frames carry the authored VUI and content-light metadata.
         let proof = tools.ffprobe([
@@ -2441,15 +2579,32 @@ mod tests {
 
     #[tokio::test]
     async fn cuda_warms_its_shader_cache_before_the_measured_encode() {
+        let dir = neutral_workdir();
+        let table = neutral::LAB3_HABLE;
         let tools = Recorded {
-            ffmpeg: vec![ok_output(""), ok_output("")],
-            ffprobe: vec![ok_output(BT709_TAGS), ok_output(SIGNALSTATS)],
+            // Motion warm-up and encode; neutral CPU encode and decode; neutral
+            // CUDA warm-up, encode and decode.
+            ffmpeg: vec![
+                ok_output(""),
+                ok_output(""),
+                ok_output(""),
+                neutral_decode(table),
+                ok_output(""),
+                ok_output(""),
+                neutral_decode(table),
+            ],
+            ffprobe: vec![
+                ok_output(BT709_TAGS),
+                ok_output(SIGNALSTATS),
+                ok_output(BT709_TAGS),
+                ok_output(BT709_TAGS),
+            ],
             ..Recorded::default()
         };
         let result = run(
             &tools,
-            Path::new("hdr.mkv"),
-            Path::new("out.mp4"),
+            &dir.path().join("hdr.mkv"),
+            &dir.path().join("out.mp4"),
             Pipeline::TonemapCuda,
             Encoder::Nvenc,
         )
@@ -2457,10 +2612,12 @@ mod tests {
         .expect("measured CUDA sample");
         assert!(result.y > 0.0);
         let calls = tools.ffmpeg_args.borrow();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 7);
         assert!(calls[0].windows(2).any(|pair| pair == ["-frames:v", "1"]));
         assert!(!calls[1].contains(&"-frames:v".to_owned()));
-        for args in calls.iter() {
+        assert!(calls[4].windows(2).any(|pair| pair == ["-frames:v", "1"]));
+        assert!(!calls[5].contains(&"-frames:v".to_owned()));
+        for args in [&calls[0], &calls[1], &calls[4], &calls[5]] {
             assert!(args
                 .windows(2)
                 .any(|pair| pair == ["-hwaccel_output_format", "cuda"]));
@@ -2622,15 +2779,30 @@ mod tests {
     /// times faster takes the job.
     #[tokio::test]
     async fn a_candidate_that_is_the_same_picture_and_faster_wins_the_probe() {
-        let dir = test_tempdir().expect("workdir");
+        let dir = neutral_workdir();
+        let table = neutral::LAB3_HABLE;
         let tools = Recorded {
-            // fixture, reference, CUDA warm-up and measured encode
-            ffmpeg: vec![ok_output(""), ok_output(""), ok_output(""), ok_output("")],
+            // fixture, reference, CUDA warm-up and measured encode, then the
+            // neutral CPU render and decode and the neutral CUDA warm-up,
+            // render and decode
+            ffmpeg: vec![
+                ok_output(""),
+                ok_output(""),
+                ok_output(""),
+                ok_output(""),
+                ok_output(""),
+                neutral_decode(table),
+                ok_output(""),
+                ok_output(""),
+                neutral_decode(table),
+            ],
             ffprobe: vec![
                 ok_output(BT709_TAGS),
                 ok_output(SIGNALSTATS),
                 ok_output(BT709_TAGS),
                 ok_output(SIGNALSTATS),
+                ok_output(BT709_TAGS),
+                ok_output(BT709_TAGS),
             ],
             ..Recorded::default()
         };
@@ -2997,13 +3169,58 @@ mod tests {
             .windows(2)
             .any(|p| p == ["-init_hw_device", "vulkan=vk@hw"]));
         let graph = &args[args.iter().position(|a| a == "-vf").expect("graph") + 1];
-        assert!(graph.starts_with("libplacebo="), "{graph}");
+        assert!(
+            graph.starts_with("scale_vaapi=w=-1:h=1080:format=p010,libplacebo="),
+            "{graph}"
+        );
         assert!(
             graph.ends_with("hwmap=derive_device=vaapi,format=vaapi"),
             "{graph}"
         );
         assert!(!graph.contains("hwupload"), "{graph}");
         assert!(!graph.contains("hwdownload"), "{graph}");
+    }
+
+    /// The Intel graph: VA-API decode and prescale, Vulkan tone map, and a
+    /// zero-copy map into QSV for the encoder — the same spelling the session
+    /// builder emits through `Pipeline::encoder_handoff`.
+    #[test]
+    fn vulkan_vaapi_probe_maps_frames_into_the_qsv_encoder() {
+        let args = probe_args(
+            Path::new("/f.mkv"),
+            Path::new("/o.mp4"),
+            Pipeline::LibplaceboVaapi,
+            Encoder::Qsv,
+        );
+        let joined = args.join(" ");
+        assert_eq!(
+            args.iter().filter(|a| *a == "-filter_hw_device").count(),
+            1,
+            "{joined}"
+        );
+        assert!(joined.contains("-init_hw_device vaapi=va:"), "{joined}");
+        assert!(joined.contains("-init_hw_device qsv=hw@va"), "{joined}");
+        assert!(joined.contains("-init_hw_device vulkan=vk@va"), "{joined}");
+        assert!(
+            joined.contains("-hwaccel vaapi -hwaccel_output_format vaapi"),
+            "{joined}"
+        );
+        let vf = &args[args.iter().position(|a| a == "-vf").expect("graph") + 1];
+        assert!(
+            vf.starts_with("scale_vaapi=w=-1:h=1080:format=p010,libplacebo="),
+            "{vf}"
+        );
+        assert!(
+            vf.ends_with(
+                "hwmap=derive_device=vaapi,format=vaapi,hwmap=derive_device=qsv,format=qsv"
+            ),
+            "{vf}"
+        );
+        assert!(
+            !vf.contains("hwupload") && !vf.contains("hwdownload"),
+            "{vf}"
+        );
+        assert!(joined.contains("h264_qsv"), "{joined}");
     }
 
     #[test]

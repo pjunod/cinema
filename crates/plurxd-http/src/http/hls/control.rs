@@ -1970,6 +1970,27 @@ async fn settle_preparation_control(
                 {
                     Ok(aborted) => {
                         if aborted {
+                            // A client that failed or aborted its successor
+                            // reports its own reason. Every other abort is
+                            // this server's, of a successor the client may
+                            // never have been offered.
+                            let client_ended =
+                                request.acknowledgement.as_ref().is_some_and(|ack| {
+                                    matches!(
+                                    ack.state,
+                                    crate::playback_control::AcknowledgementState::Failed
+                                        | crate::playback_control::AcknowledgementState::Aborted
+                                )
+                                });
+                            if let Some(active) = active_preparation
+                                .as_ref()
+                                .filter(|active| active.processed_upgrade && !client_ended)
+                            {
+                                super::processed_upgrade::report_withdrawn_successor(
+                                    &active.preparation.expected_predecessor_incarnation_id,
+                                    "prepared successor aborted",
+                                );
+                            }
                             if let Some(active) = active_preparation.as_ref() {
                                 retire_prepared_worker(
                                     state,
@@ -3143,11 +3164,11 @@ async fn candidate_snapshot_current(
     }
     let Some(latest) = latest else { return false };
     if latest.presentation_target != recipe.presentation_target
-        || latest.decoder_caps != recipe.decoder_caps
+        || !crate::playback_control::same_decoder_constraints(
+            latest.decoder_caps.as_ref(),
+            recipe.decoder_caps.as_ref(),
+        )
     {
-        return false;
-    }
-    if latest.decoder_caps.is_none() {
         return false;
     }
     let Some(catalog) = recipe.candidate_catalog.as_ref() else {
@@ -3365,7 +3386,7 @@ async fn staged_successor_action(
         start.delivered_dynamic_range,
     )
     .started_as(&start.playlist_url);
-    let processed_transition = active
+    let verified_fel_stage = active
         .filter(|stage| {
             stage.matches_verified_fel_upgrade(&successor)
                 && stage.preparation.expected_predecessor_incarnation_id
@@ -3373,7 +3394,10 @@ async fn staged_successor_action(
                 && stage.preparation.expected_predecessor_owner_node_id == predecessor.owner_node_id
                 && stage.preparation.expected_predecessor_owner_epoch == predecessor.owner_epoch
         })
-        .and_then(|_| serde_json::from_str::<RemoteStartRequest>(&predecessor.recipe_json).ok())
+        .is_some();
+    let processed_transition = verified_fel_stage
+        .then(|| serde_json::from_str::<RemoteStartRequest>(&predecessor.recipe_json).ok())
+        .flatten()
         .and_then(|predecessor| {
             processed_candidate_transition(
                 &predecessor,
@@ -3383,6 +3407,15 @@ async fn staged_successor_action(
                 enhancement.as_ref(),
             )
         });
+    if verified_fel_stage && processed_transition.is_none() {
+        // The fenced verified stage is this successor, yet no transition was
+        // built: the client will decline it and the FEL upgrade is lost.
+        tracing::warn!(
+            target: "plurxd::http::hls",
+            session = %successor.session_id,
+            "verified FEL successor offered without its processed transition"
+        );
+    }
     let prepared = crate::playback_control::PreparedSuccessorAction {
         staged_incarnation_id: staged.staged_incarnation_id,
         deadline_ms: staged.deadline_ms,
@@ -3393,6 +3426,7 @@ async fn staged_successor_action(
         effective_selection,
         enhancement,
         delivered_dolby_vision_profile: start.delivered_dolby_vision_profile,
+        delivered_hdr10plus: start.delivered_hdr10plus,
         processed_transition,
     };
     if !crate::playback_control::prepared_payload_is_valid(

@@ -1424,10 +1424,8 @@ def discover_issues(
     for sha in needs_patch:
         evidence[sha] = bool(TEST_ADDITION_RE.search(patches[sha]))
 
-    # Each catalog pattern compiled once for the whole audit. Going through
-    # `matches` per path leaned on `glob_regex`'s bounded cache, which a
-    # cyclic scan of a catalog larger than the bound (1,165 patterns against
-    # 1,024 on 2026-12-06) misses every time: minutes of recompiling.
+    # Each catalog pattern resolved once for the whole audit, not looked up
+    # again for every path.
     compiled = [
         (point.id, tuple(glob_regex(pattern) for pattern in point.paths)) for point in catalog.points
     ]
@@ -2385,7 +2383,9 @@ def authenticated_history_baseline(environment: dict[str, str], root: Path) -> s
                 raise QualificationError("ambiguous history context")
             binding = resolve_effort_history_binding(environment, root)
         else:
-            binding = resolve_manual_binding(environment, root)
+            # Preflight may start after main moved past the dispatched base; an
+            # effort promotion keeps that base while main contains it.
+            binding = resolve_manual_binding(environment, root, main_may_move=True)
     except QualificationError as exc:
         raise HistoryError("authenticated promotion history binding refused") from exc
     return str(binding["base_sha"])

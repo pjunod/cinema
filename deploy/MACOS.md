@@ -226,7 +226,7 @@ or a plain folder elsewhere on the internal disk does not need it.
 | Restart | **Restart** in the tray (confirmed, drained shutdown) |
 | Stop | **Stop** in the tray; **Start server automatically** controls future logins separately |
 | Upgrade | `git pull && make install-macos` |
-| Uninstall a legacy server-only install | `make uninstall` (native runtime removal is a separate operation) |
+| Uninstall | `make uninstall`: stops the server cleanly and removes the launchd job, `~/Applications/Plurx Server.app` and the runtime; keeps the library in `~/Library/Application Support/plurx`, its config and the log |
 
 **Upgrading** prepares the complete new runtime first, then uses the native
 controller to drain and replace a managed service. It preserves stopped/running
@@ -295,6 +295,7 @@ awake. For a Mac that is mainly a server:
 | Every transcode fails with `no bound FFprobe identity`; the log says `packaged capability-bound source parser is unavailable` | The engine directory has no `plurx-source-parser.wasm` (an install from before 2026-10-11 lacks it). Rerun `make install-macos`, or `./install` from a current release archive. |
 | `make install-macos` says `cargo is not on PATH` | Run `source "$HOME/.cargo/env"` (or open a new terminal) after installing Rust, or pass `--binary`. |
 | `make install-macos` times out waiting for `/readyz` | `tail -100 ~/Library/Logs/plurxd.log`. A port already in use on `32400` is the usual cause. |
+| `make install-macos` or `plurx-recovery` says `could not verify the daemon` | The new daemon did not come up. The error ends with launchd's state and last exit code, and the daemon log's last 40 lines are printed with it; the reason is usually there. Fix it and rerun `make install-macos`. |
 | Agent is loaded but `state` is not `running` | `launchctl print gui/$(id -u)/com.plurx.plurxd` shows `last exit code`; the log shows why. |
 | Works on this Mac, not from other devices | The incoming-connections prompt was denied. Allow `plurxd` in **System Settings → Network → Firewall → Options**. |
 | A library scans zero files | [Media folders macOS protects](#media-folders-macos-protects). |

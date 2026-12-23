@@ -156,6 +156,7 @@ let applePlaybackInfoFields: [ApplePlaybackInfoField] = [
     .init("frame_rate", "Frame rate", .picture, kinds: "DRTCL", measuredHere: false),
     .init("player_state", "Player state", .overview, kinds: "DRTCLO"),
     .init("waiting_reason", "Waiting reason", .diagnostics, .player, kinds: "DRTCLO"),
+    .init("caption_placement", "Caption placement", .diagnostics, .player, kinds: "DRTC"),
     .init("decoder", "Decoder", .diagnostics, .player, kinds: "DRTCLO", measuredHere: false),
     .init("stalls", "Buffering interruptions", .health, kinds: "DRTCL", summary: [.overview]),
     .init("subtitles", "Subtitles", .audio, kinds: "DRTCLO", summary: [.overview]),

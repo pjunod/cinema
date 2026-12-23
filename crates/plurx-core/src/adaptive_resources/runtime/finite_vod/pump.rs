@@ -46,6 +46,9 @@ pub struct SoftwareAvcPumpPlan {
 
 enum PumpMode {
     Encoded(EncodedPumpPlan),
+    // Only the Linux finite command (`compile_indexed_one_entry`) builds the
+    // indexed mode; other targets keep the type for the shared match arms.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Indexed(IndexedAvc),
 }
 
@@ -150,6 +153,7 @@ impl SoftwareAvcPumpPlan {
         Ok(result)
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn new_indexed(
         indexed: IndexedAvc,
         diagnostic_bytes: usize,
@@ -181,6 +185,7 @@ impl SoftwareAvcPumpPlan {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn matches_indexed_command(&self, binding: [u8; 32]) -> bool {
         matches!(&self.mode, PumpMode::Indexed(indexed) if indexed.matches_command(binding))
     }

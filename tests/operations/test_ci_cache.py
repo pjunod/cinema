@@ -395,7 +395,11 @@ class CiCacheContractCase(unittest.TestCase):
                 )
                 self.assertEqual(list(victim_directory.iterdir()), [])
 
-    def test_cache_pruner_fails_when_pressure_cannot_be_restored(self):
+    def test_cache_pruner_reports_a_reserve_it_cannot_restore(self):
+        """Every Cargo byte this root may delete goes, and the shortfall that
+        remains is reported, not made a red job: what holds the rest of the
+        disk is outside this cache, and the build is guarded by
+        `ci-require-disk` before it starts."""
         script = ROOT / "scripts/ci-cache-prune"
         with tempfile.TemporaryDirectory() as raw_directory:
             tool_cache = Path(raw_directory) / "tool"
@@ -433,8 +437,9 @@ class CiCacheContractCase(unittest.TestCase):
                 text=True,
             )
 
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("below reserve", result.stderr)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("::warning::", result.stdout)
+            self.assertIn("reserve after the Cargo cache gave up everything it may", result.stdout)
             self.assertFalse((runner_root / "rust-1.96.0").exists())
             self.assertFalse(target.exists())
 
@@ -766,12 +771,14 @@ class CiCacheContractCase(unittest.TestCase):
                 str(50 * 1024**3),
             )
             self.assertIn("--min-free-space", arguments)
+            # 20 % of this 1 TiB disk would be 205 GiB, more than a builder
+            # cache can free; capped at 40 GiB as `ci-cache-prune` caps it.
             self.assertEqual(
                 arguments[arguments.index("--min-free-space") + 1],
-                str(((1073741824 + 4) // 5) * 1024),
+                str(40 * 1024**3),
             )
             self.assertIn(
-                "filesystem floor: 214748365 KiB", summary.read_text()
+                "filesystem floor: 41943040 KiB", summary.read_text()
             )
 
             # A small host can lower the lane limit, and a larger setting
@@ -903,6 +910,88 @@ class CiCacheContractCase(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("remains over", failed.stderr)
 
+    def test_buildkit_reserve_is_measured_in_the_builder_and_never_below_a_job(self):
+        """`gha-lab1-plurx-heavy-01`, 2026-12-19: the runner could not enter
+        the Docker root, so the builder was held to its 50 GiB budget with no
+        reserve at all, and on a 117 GiB guest it left 22G free. Every Rust
+        job after it was refused for want of 25. The reserve is read where
+        BuildKit writes -- inside its own container -- and is at least the 25
+        GiB a job needs; a shortfall left after pruning is a warning about the
+        host, never a red packaging job."""
+        script = ROOT / "scripts/ci-buildkit-prune"
+        with tempfile.TemporaryDirectory() as raw_directory:
+            fixture = Path(raw_directory)
+            fake_bin = fixture / "bin"
+            fake_bin.mkdir()
+            marker = fixture / "pruned"
+            log = fixture / "docker.log"
+            fake_docker = fake_bin / "docker"
+            fake_docker.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = info ]; then\n"
+                "  printf '%s\\n' \"$DOCKER_ROOT_FIXTURE\"\n"
+                "elif [ \"$1 $2\" = 'exec buildx_buildkit_plurx-runner-010' ]; then\n"
+                "  [ \"$3 $4 $5\" = 'df -Pk /var/lib/buildkit' ] || exit 96\n"
+                "  if [ -f \"$DOCKER_PRUNED\" ]; then available=$AFTER_AVAILABLE_KB; "
+                "else available=23068672; fi\n"
+                "  printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n"
+                "  printf '/dev/sda2 122683392 1 %s 80%% /etc/resolv.conf\\n' \"$available\"\n"
+                "elif [ \"$1 $2\" = 'buildx du' ]; then\n"
+                "  if [ -f \"$DOCKER_PRUNED\" ]; then size=$DU_AFTER_BYTES; "
+                "else size=$DU_BEFORE_BYTES; fi\n"
+                "  printf '{\"Size\":\"%s\"}\\n' \"$size\"\n"
+                "elif [ \"$1 $2\" = 'buildx prune' ]; then\n"
+                "  printf '%s\\n' \"$@\" > \"$DOCKER_LOG\"\n"
+                "  touch \"$DOCKER_PRUNED\"\n"
+                "else\n"
+                "  exit 97\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            fake_docker.chmod(0o755)
+            summary = fixture / "summary.md"
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "AFTER_AVAILABLE_KB": str(30 * 1024 * 1024),
+                    "DOCKER_LOG": str(log),
+                    "DOCKER_PRUNED": str(marker),
+                    # Not enterable, as on every runner whose jobs run as `runner`.
+                    "DOCKER_ROOT_FIXTURE": str(fixture / "unreadable/docker"),
+                    "DU_AFTER_BYTES": str(20 * 1024**3),
+                    "DU_BEFORE_BYTES": str(34 * 1024**3),
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                    "PATH": f"{fake_bin}{os.pathsep}{environment['PATH']}",
+                }
+            )
+
+            result = subprocess.run(
+                [str(script), "plurx-runner-01", "50"],
+                env=environment, capture_output=True, text=True,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            arguments = log.read_text(encoding="utf-8").splitlines()
+            # 20 % of 117 GiB is 23.4; the reserve is the job's 25 instead.
+            self.assertEqual(
+                arguments[arguments.index("--min-free-space") + 1],
+                str(25 * 1024**3),
+            )
+            self.assertIn("space measured from: builder", summary.read_text())
+            self.assertNotIn("::warning::", result.stdout)
+
+            # Pruned to the reserve and still short: the rest of the disk is
+            # held elsewhere. Reported; the packaging job stays green.
+            marker.unlink()
+            environment["AFTER_AVAILABLE_KB"] = str(22 * 1024 * 1024)
+            short = subprocess.run(
+                [str(script), "plurx-runner-01", "50"],
+                env=environment, capture_output=True, text=True,
+            )
+            self.assertEqual(short.returncode, 0, short.stderr)
+            self.assertIn("::warning::", short.stdout)
+            self.assertIn("22 GiB free against a 25 GiB reserve", short.stdout)
+
     def test_buildkit_budget_holds_when_the_docker_root_is_unreadable(self):
         """The runner can talk to the daemon and still not enter its directory.
 
@@ -975,7 +1064,7 @@ class CiCacheContractCase(unittest.TestCase):
             self.assertNotIn("--min-free-space", arguments)
             report = summary.read_text()
             self.assertIn("not enforced", report)
-            self.assertIn("not readable by this user", report)
+            self.assertIn("neither the builder nor the Docker root could be measured", report)
 
             # The budget still discriminates: a builder that stays over it
             # fails, unreadable filesystem or not.
@@ -1160,8 +1249,29 @@ class CiCacheContractCase(unittest.TestCase):
             self.assertTrue(target.is_dir())
             report = summary.read_text()
             self.assertIn("prune decision: `within-budget`", report)
-            # 20 % of 78 GiB, and demonstrably less than the whole filesystem.
-            self.assertIn("filesystem floor: 15 GiB", report)
+            # 20 % of 78 GiB is 15.6, under the 25 GiB a job is refused for
+            # not having, so the reserve is the 25 -- still demonstrably less
+            # than the whole filesystem, and under half of it.
+            self.assertIn("filesystem floor: 25 GiB", report)
+
+            # On a disk too small to free a job's 25 GiB the demand is dropped,
+            # not chased: 20 % of 40 GiB is 8, floored at the 10 GiB minimum.
+            fake_df.write_text(
+                "#!/bin/sh\n"
+                "printf '%s\\n' "
+                "'Filesystem 1024-blocks Used Available Capacity Mounted' "
+                "'fixture 41943040 20971520 20971520 50% /fixture'\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [str(script), str(cache_root), "30"],
+                env=environment,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(target.is_dir())
+            self.assertIn("filesystem floor: 10 GiB", summary.read_text().split("### Cargo cache")[-1])
 
     def test_cache_floor_is_satisfiable_on_the_largest_runner_disk(self):
         """The mirror image: a share of a large filesystem is also unmeetable.
@@ -1420,6 +1530,34 @@ class CiCacheContractCase(unittest.TestCase):
         (fixture / "output").unlink()
         return result, outputs
 
+    def test_a_firecracker_cache_disk_keeps_all_but_a_cold_lane_s_room(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture, _, environment = self._runner_fixture(directory)
+            du = fixture / "bin" / "du"
+            du.write_text("#!/bin/sh\necho \"${FAKE_DU_KIB:-0} $2\"\n", encoding="utf-8")
+            du.chmod(0o755)
+            # A shared runner keeps the configured budget.
+            result, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["budget_gb"], "30")
+            self.assertNotIn("CI Fleet cache disk", result.stdout)
+            # The fixture disk is 78 GiB with 20 GiB used. When all 20 GiB is
+            # Cargo, the VM's own cache disk keeps everything but the 25 GiB a
+            # cold lane needs and a 1 GiB margin.
+            environment["RUNNER_NAME"] = "ci-fleet-firecracker"
+            environment["FAKE_DU_KIB"] = str(20 * 1024 * 1024)
+            result, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["budget_gb"], "52")
+            self.assertIn("Cargo cache budget: 52 GiB of the 78 GiB CI Fleet cache disk (0 GiB other content)",
+                          result.stdout)
+            # Content outside the Cargo roots is charged, so pruning still frees the room.
+            environment["FAKE_DU_KIB"] = str(12 * 1024 * 1024)
+            _, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["budget_gb"], "44")
+            # A disk too small to beat the configured budget leaves it alone.
+            environment["DISK_GB"] = "55"
+            _, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["budget_gb"], "30")
+
     def test_the_compiler_cache_is_opt_in_and_shared_by_every_lane(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture, _, environment = self._runner_fixture(directory)
@@ -1442,9 +1580,10 @@ class CiCacheContractCase(unittest.TestCase):
                     Path(outputs["cache_root"]) / "sccache",
                 )
                 self.assertTrue(Path(outputs["compiler_cache_dir"]).is_dir())
-                # The 30 GiB budget less room for the empty lane target to
-                # grow into a full 21 GiB debug tree.
-                self.assertEqual(outputs["compiler_cache_gb"], "9")
+                # 58 GiB free less the pruner's 25 GiB reserve and this job's
+                # own 25: tighter than the 30 GiB budget less a full 21 GiB
+                # debug tree for the empty lane target.
+                self.assertEqual(outputs["compiler_cache_gb"], "8")
                 seen.add(outputs["compiler_cache_dir"])
             self.assertEqual(len(seen), 1)
 
@@ -1452,10 +1591,10 @@ class CiCacheContractCase(unittest.TestCase):
         gib = 1024 * 1024
         # (free GiB, lane target KiB, runner root KiB, expected bound)
         cases = (
-            (58, 0, 0, "9"),               # budget: 30 - 21 reserved for the target
-            (58, 21 * gib, 25 * gib, "5"),  # budget: 30 - 25 already used
-            (45, 0, 0, "4"),               # disk: 45 - 15 floor - 25 for the job
-            (40, 0, 0, None),              # disk: nothing left after floor and job
+            (60, 0, 0, "9"),               # budget: 30 - 21 reserved for the target
+            (60, 21 * gib, 25 * gib, "5"),  # budget: 30 - 25 already used
+            (55, 0, 0, "5"),               # disk: 55 - 25 floor - 25 for the job
+            (50, 0, 0, None),              # disk: nothing left after floor and job
         )
         for free_gib, target_kib, root_kib, expected in cases:
             with self.subTest(free_gib=free_gib, target_kib=target_kib, root_kib=root_kib):

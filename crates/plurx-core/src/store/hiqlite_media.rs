@@ -14,12 +14,13 @@ use super::offload::MARK_KEPT_PREDICATE;
 use super::{
     directory_family_identity, directory_family_path_bounds, directory_matches_movie_path,
     directory_matches_show_path, item_sort_order_by, normalized_directory, ArtworkInventoryItem,
-    ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, IdentityRepairBlocker, IdentityRepairFile,
-    IdentityRepairItem, IdentityRepairSnapshot, IdentityRepairWatch, MediaStore, MissingFieldOrder,
-    MissingVideoCodecTag, ProgressRails, ReconcileOutcome, RootFingerprintStatus,
-    RootRemovalOutcome, SeriesHintOutcome, WatchStore, WatchSummary, IDENTITY_REPAIR_EPISODES_MAX,
-    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
-    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
+    ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, DvPacketSampleCandidate,
+    IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
+    IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ProgressRails,
+    ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, WatchStore,
+    WatchSummary, IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX,
+    IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN,
+    IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
 };
 use crate::domain::DolbyVisionFacts;
 use crate::domain::{
@@ -466,7 +467,11 @@ const FILE_COLS: &str = concat!(
      max_cll, max_fall, mastering_max_luminance, luminance_source, ",
     crate::scan::audio_equivalence::file_graft_projection!(),
     ", ",
-    super::downloaded_subtitles::file_track_projection!()
+    super::downloaded_subtitles::file_track_projection!(),
+    ", ",
+    crate::scan::probe::file_in_band_projection!(),
+    ", ",
+    super::hdr10plus_authored::hdr10plus_authored_projection!()
 );
 
 fn planning_snapshot_from_rows(
@@ -561,6 +566,8 @@ struct FileRow {
     mastering_max_luminance: Option<i64>,
     luminance_source: Option<String>,
     audio_equivalence: Option<String>,
+    dv_in_band_only: Option<i64>,
+    hdr10plus_authored: Option<i64>,
 }
 
 impl From<&mut Row<'_>> for FileRow {
@@ -599,6 +606,8 @@ impl From<&mut Row<'_>> for FileRow {
             mastering_max_luminance: row.get("mastering_max_luminance"),
             luminance_source: row.get("luminance_source"),
             audio_equivalence: row.get("audio_equivalence"),
+            dv_in_band_only: row.get("dv_in_band_only"),
+            hdr10plus_authored: row.get("hdr10plus_authored"),
         }
     }
 }
@@ -639,11 +648,13 @@ impl TryFrom<FileRow> for MediaFile {
                 bl_compat_id: row.dv_bl_compat_id,
                 el_present: row.dv_el_present.map(|value| value != 0),
                 rpu_present: row.dv_rpu_present.map(|value| value != 0),
+                in_band_only: row.dv_in_band_only.unwrap_or(0) != 0,
             },
             max_cll: row.max_cll,
             max_fall: row.max_fall,
             mastering_max_luminance: row.mastering_max_luminance,
             luminance_source: row.luminance_source,
+            hdr10plus_authored: row.hdr10plus_authored.map(|value| value != 0),
             audio_equivalence: Vec::new(),
         }
         .with_audio_equivalence(row.audio_equivalence.as_deref())
@@ -1686,6 +1697,25 @@ impl HiqliteAuthStore {
         })
     }
 }
+
+/// The packet-sample walk's candidate page (`files_awaiting_dv_packet_sample`):
+/// `$1` is the strictly-after id, `$2` the limit.
+/// `instr` skips the documents that already hold the graft without parsing
+/// any document.
+const DV_PACKET_SAMPLE_CANDIDATES: &str =
+    "SELECT id, path, size, mtime, scanned_at, probe_json FROM files \
+      WHERE video_codec = 'hevc' AND (bit_depth IS NULL OR bit_depth >= 10) \
+        AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision') \
+        AND probe_json IS NOT NULL \
+        AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 \
+        AND id > $1 \
+      ORDER BY id LIMIT $2";
+
+/// The packet-sample promotion (`set_file_packet_sample_dolby_vision`): the
+/// graft (`$1`), the Dolby Vision and frame columns (`$2`..`$11`) and
+/// `scanned_at` (`$12`), fenced to the source identity and probe publication
+/// (`$13`..`$17`), to a document with no graft and to a row with no Dolby Vision.
+const DV_PACKET_SAMPLE_PROMOTION: &str = "UPDATE files SET probe_json = json_set(probe_json, '$.plurx_dv_packet_sample_v1', json($1)), hdr = 'dolby_vision', hdr_format = $2, dv_profile = $3, dv_level = $4, dv_bl_compat_id = $5, dv_el_present = $6, dv_rpu_present = $7, max_cll = $8, max_fall = $9, mastering_max_luminance = $10, luminance_source = $11, scanned_at = $12 WHERE id = $13 AND path = $14 AND size = $15 AND mtime = $16 AND scanned_at = $17 AND json_valid(probe_json) AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision')";
 
 #[async_trait]
 impl MediaStore for HiqliteAuthStore {
@@ -4110,6 +4140,164 @@ impl MediaStore for HiqliteAuthStore {
         Ok(changed == 1)
     }
 
+    async fn hdr10plus_authored_candidates(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError> {
+        #[derive(Debug)]
+        struct CandidateRow {
+            id: i64,
+            path: String,
+            size: i64,
+            mtime: i64,
+            probe_json: String,
+        }
+        impl From<&mut Row<'_>> for CandidateRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    id: row.get("id"),
+                    path: row.get("path"),
+                    size: row.get("size"),
+                    mtime: row.get("mtime"),
+                    probe_json: row.get("probe_json"),
+                }
+            }
+        }
+        Ok(self
+            .client()
+            // authority: the cursor never revisits an id it has passed.
+            .query_consistent_map::<CandidateRow, _>(
+                "hdr10plus_authored_candidates",
+                crate::store::hdr10plus_authored::CANDIDATES,
+                params!(after_id, limit.max(0)),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|row| MissingVideoCodecTag {
+                id: row.id,
+                path: row.path,
+                size: row.size,
+                mtime: row.mtime,
+                probe_json: row.probe_json,
+            })
+            .collect())
+    }
+
+    async fn put_hdr10plus_authored(
+        &self,
+        candidate: &MissingVideoCodecTag,
+        authored: bool,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let changed = self
+            .client()
+            .execute(
+                "put_hdr10plus_authored",
+                crate::store::hdr10plus_authored::UPSERT,
+                params!(
+                    i64::from(authored),
+                    now,
+                    candidate.id,
+                    candidate.path.as_str(),
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.probe_json.as_str()
+                ),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
+    }
+
+    async fn files_awaiting_dv_packet_sample(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<DvPacketSampleCandidate>, StoreError> {
+        #[derive(Debug)]
+        struct CandidateRow {
+            id: i64,
+            path: String,
+            size: i64,
+            mtime: i64,
+            scanned_at: i64,
+            probe_json: String,
+        }
+        impl From<&mut Row<'_>> for CandidateRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    id: row.get("id"),
+                    path: row.get("path"),
+                    size: row.get("size"),
+                    mtime: row.get("mtime"),
+                    scanned_at: row.get("scanned_at"),
+                    probe_json: row.get("probe_json"),
+                }
+            }
+        }
+        // The walk's cursor passes ids for good, so a page read from a
+        // lagging replica could skip a committed candidate forever.
+        Ok(self
+            .client()
+            // authority: the cursor never revisits an id it has passed.
+            .query_consistent_map::<CandidateRow, _>(
+                "files_awaiting_dv_packet_sample",
+                DV_PACKET_SAMPLE_CANDIDATES,
+                params!(after_id, limit.max(0)),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|row| DvPacketSampleCandidate {
+                id: row.id,
+                path: row.path,
+                size: row.size,
+                mtime: row.mtime,
+                scanned_at: row.scanned_at,
+                probe_json: row.probe_json,
+            })
+            .collect())
+    }
+
+    async fn set_file_packet_sample_dolby_vision(
+        &self,
+        candidate: &DvPacketSampleCandidate,
+        promotion: &crate::scan::probe::PacketSamplePromotion,
+        scanned_at: i64,
+    ) -> Result<bool, StoreError> {
+        let facts = promotion.dolby_vision;
+        let changed = self
+            .client()
+            .execute(
+                "set_file_packet_sample_dolby_vision",
+                DV_PACKET_SAMPLE_PROMOTION,
+                params!(
+                    promotion.graft.as_str(),
+                    promotion.hdr_format.as_str(),
+                    facts.profile,
+                    facts.level,
+                    facts.bl_compat_id,
+                    facts.el_present.map(i64::from),
+                    facts.rpu_present.map(i64::from),
+                    promotion.max_cll,
+                    promotion.max_fall,
+                    promotion.mastering_max_luminance,
+                    promotion.luminance_source.as_deref(),
+                    scanned_at,
+                    candidate.id,
+                    candidate.path.as_str(),
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.scanned_at,
+                ),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
+    }
+
     async fn hdr10plus_generation_candidates(
         &self,
         after_id: i64,
@@ -4239,6 +4427,56 @@ impl MediaStore for HiqliteAuthStore {
                 )
             })
             .transpose()
+    }
+
+    async fn fragment_index_fresh(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<crate::store::fragment_index_fresh::FreshIndexFile>, StoreError> {
+        struct FreshRow {
+            file_id: i64,
+            revision: i64,
+        }
+        impl From<&mut Row<'_>> for FreshRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    file_id: row.get("file_id"),
+                    revision: row.get("revision"),
+                }
+            }
+        }
+        Ok(self
+            .client()
+            // authority: discovery orders by the committed fresh list; a lagging replica would re-walk files a peer has just settled.
+            .query_consistent_map::<FreshRow, _>(
+                "fragment_index_fresh",
+                crate::store::fragment_index_fresh::OLDEST,
+                params!(limit.max(0)),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|row| crate::store::fragment_index_fresh::FreshIndexFile {
+                file_id: row.file_id,
+                revision: row.revision,
+            })
+            .collect())
+    }
+
+    async fn settle_fragment_index_fresh(
+        &self,
+        fresh: crate::store::fragment_index_fresh::FreshIndexFile,
+    ) -> Result<bool, StoreError> {
+        let changed = self
+            .client()
+            .execute(
+                "settle_fragment_index_fresh",
+                crate::store::fragment_index_fresh::SETTLE,
+                params!(fresh.file_id, fresh.revision),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
     }
 
     async fn set_file_frame_luminance(

@@ -255,7 +255,7 @@ async fn save(root: &Path, result: &CensusResult) -> Result<(), String> {
 /// it back. A trait so the queueing and yielding rules are tested against the
 /// real [`crate::admission::Admissions`] without a GPU.
 trait CensusSlot {
-    type Permit;
+    type Permit: Send + Sync + 'static;
     fn try_admit(&self) -> Option<Self::Permit>;
     fn must_yield(&self) -> bool;
     /// Why no permit can ever be granted on this node as configured, so a
@@ -353,8 +353,9 @@ pub async fn run_on_node(
 }
 
 /// Run one census from the queue to a stored result, reporting every step on
-/// `census`. Returns when it has finished, failed, stopped or yielded; in each
-/// case no child it started is still running and its permit is released.
+/// `census`. Returns when it has finished, failed, stopped or yielded. A child
+/// of a step dropped by a stop or yield may still be dying: the permit stays
+/// charged until that child is reaped.
 async fn drive<T: Tools, S: CensusSlot>(
     census: &ToneMapCensus,
     generation: u64,
@@ -389,8 +390,14 @@ async fn drive<T: Tools, S: CensusSlot>(
     census.running(generation, "preparing the signals".to_owned(), None);
     let work = plan.root.join("work");
     let _ = tokio::fs::remove_dir_all(&work).await;
-    let outcome = run(census, generation, &stop, slot, tools, &plan, &work).await;
-    drop(permit);
+    // The permit is the run's original-work keeper: a step dropped when the
+    // census stops or yields leaves its child to be reaped, and the permit is
+    // handed back only after that, not when the step's future is dropped.
+    let outcome = plurxd_admission::request_helpers::PermitKeeper::scope(
+        permit,
+        run(census, generation, &stop, slot, tools, &plan, &work),
+    )
+    .await;
     let outcome = match outcome {
         Ok(result) => match publish(&plan.root, &work.join("stills"), &result).await {
             Ok(()) => Ok(result),
@@ -850,6 +857,8 @@ mod tests {
         hang_from: Option<usize>,
         dropped: Arc<AtomicBool>,
         luma: fn(&[String]) -> u8,
+        /// A hanging call runs a real child that writes its pid here.
+        child_pid: Option<std::path::PathBuf>,
     }
 
     impl FakeTools {
@@ -860,6 +869,7 @@ mod tests {
                 hang_from: None,
                 dropped: Arc::new(AtomicBool::new(false)),
                 luma,
+                child_pid: None,
             }
         }
     }
@@ -880,6 +890,20 @@ mod tests {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if self.hang || self.hang_from.is_some_and(|from| call >= from) {
                 let _flag = DropFlag(Arc::clone(&self.dropped));
+                if let Some(pid_file) = &self.child_pid {
+                    let mut command = tokio::process::Command::new("/bin/sh");
+                    command
+                        .args([
+                            "-c",
+                            &format!("echo $$ > {}; exec sleep 30", pid_file.display()),
+                        ])
+                        .kill_on_drop(true);
+                    let _ = plurx_core::process::output_job_owned(
+                        &mut command,
+                        plurx_core::process::ChildWork::background("census test child"),
+                    )
+                    .await;
+                }
                 std::future::pending::<()>().await;
             }
             let mut out = Vec::new();
@@ -1330,6 +1354,110 @@ mod tests {
         );
         assert!(!admissions.background_is_active(), "the permit is released");
         assert!(!census.stop(), "nothing left to stop");
+    }
+
+    /// Records, as the census releases it, whether the step's child was
+    /// already reaped: an unreaped child (even a zombie) answers signal 0.
+    #[cfg(unix)]
+    struct ReapRecorder {
+        pid: Arc<std::sync::atomic::AtomicI32>,
+        released_after_reap: Arc<AtomicBool>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for ReapRecorder {
+        fn drop(&mut self) {
+            let pid = self.pid.load(Ordering::SeqCst);
+            // SAFETY: signal 0 only probes whether the pid exists.
+            let gone = pid > 0 && unsafe { libc::kill(pid, 0) } != 0;
+            self.released_after_reap.store(gone, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(unix)]
+    struct RecordingSlot {
+        pid: Arc<std::sync::atomic::AtomicI32>,
+        released_after_reap: Arc<AtomicBool>,
+        admitted: AtomicBool,
+    }
+
+    #[cfg(unix)]
+    impl CensusSlot for RecordingSlot {
+        type Permit = ReapRecorder;
+        fn try_admit(&self) -> Option<ReapRecorder> {
+            (!self.admitted.swap(true, Ordering::SeqCst)).then(|| ReapRecorder {
+                pid: Arc::clone(&self.pid),
+                released_after_reap: Arc::clone(&self.released_after_reap),
+            })
+        }
+        fn must_yield(&self) -> bool {
+            false
+        }
+    }
+
+    /// A step dropped when the census stops leaves its child to be reaped;
+    /// the permit is handed back only once that child is gone.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_stopped_census_keeps_its_permit_until_the_dropped_child_is_reaped() {
+        let root = crate::test_tempdir().expect("test fixture");
+        let pid_file = root.path().join("child.pid");
+        let census = Arc::new(ToneMapCensus::default());
+        let mut fake = FakeTools::new(|_| 100);
+        fake.hang = true;
+        fake.child_pid = Some(pid_file.clone());
+        let tools = Arc::new(fake);
+        let pid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let released_after_reap = Arc::new(AtomicBool::new(false));
+        let slot = RecordingSlot {
+            pid: Arc::clone(&pid),
+            released_after_reap: Arc::clone(&released_after_reap),
+            admitted: AtomicBool::new(false),
+        };
+        let (generation, stop) = census.begin().expect("test fixture");
+        let task = {
+            let (census, tools, plan) = (
+                Arc::clone(&census),
+                Arc::clone(&tools),
+                plan(root.path(), Encoder::Vaapi),
+            );
+            tokio::spawn(
+                async move { drive(&census, generation, stop, &slot, &*tools, plan).await },
+            )
+        };
+        let child = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<i32>().ok())
+                {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the step's child started");
+        pid.store(child, Ordering::SeqCst);
+        assert!(census.stop());
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("stops promptly")
+            .expect("test fixture");
+        assert_eq!(census.current().state, CensusState::Stopped);
+        // The recorder is the permit inside the keeper (the slot's own clone
+        // went with the task): it is released when this is the last clone.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&pid) > 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the permit is released once the child is reaped");
+        assert!(
+            released_after_reap.load(Ordering::SeqCst),
+            "the permit was released while its child was not yet reaped"
+        );
     }
 
     /// A run that does not finish never touches the stored result: its

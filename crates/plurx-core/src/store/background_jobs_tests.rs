@@ -56,6 +56,13 @@ async fn claimed(store: &SqliteStore, request: ClaimJob) -> BackgroundJob {
 
 #[tokio::test]
 async fn split_truehd_publication_commits_only_the_matching_live_attempt() {
+    check_soundtrack_publication(SoundtrackProof::TrueHd).await;
+}
+#[tokio::test]
+async fn audio_packet_publication_commits_only_the_matching_live_attempt() {
+    check_soundtrack_publication(SoundtrackProof::Packets).await;
+}
+async fn check_soundtrack_publication(proof: SoundtrackProof) {
     let dir = tempfile::tempdir().expect("owned database directory");
     let path = dir.path().join("jobs.db");
     let store = SqliteStore::open(&path).expect("store");
@@ -78,34 +85,58 @@ async fn split_truehd_publication_commits_only_the_matching_live_attempt() {
         demand_key: key.clone(),
         target_node_id: "node-a".into(),
     };
+    if proof == SoundtrackProof::Packets {
+        request.payload = JobPayload::AudioPacketPrepare {
+            file_id: 1,
+            source_size: 100,
+            source_mtime: 1,
+            source_object_version: "object-v1".into(),
+            demand_key: key.clone(),
+            target_node_id: "node-a".into(),
+            contract: "sample".into(),
+        };
+    }
     request.request.target_node_id = Some("node-a".into());
-    request.dedupe_key = split_truehd_job_key(&key, "node-a");
+    request.dedupe_key = proof.key(&key, "node-a");
     let id = request.id.clone();
     store.enqueue_job(request).await.expect("enqueue");
     let mut admission = claim(&id, 0, 1001);
-    admission.kind = JobKind::SplitTrueHdPrepare;
+    admission.kind = if proof == SoundtrackProof::Packets {
+        JobKind::AudioPacketPrepare
+    } else {
+        JobKind::SplitTrueHdPrepare
+    };
     let token = claimed(&store, admission).await.token.expect("owned job");
 
+    let other = if proof == SoundtrackProof::Packets {
+        SoundtrackProof::TrueHd
+    } else {
+        SoundtrackProof::Packets
+    };
     assert!(!store
-        .publish_split_truehd(&token, "object-v2", &key, &witness, 1002)
+        .publish_soundtrack(other, &token, "object-v1", &key, &witness, 1002)
+        .await
+        .expect("wrong proof rejected"));
+    assert!(!store
+        .publish_soundtrack(proof, &token, "object-v2", &key, &witness, 1002)
         .await
         .expect("unrelated source must be refused"));
     let mut stale = token.clone();
     stale.revision += 1;
     assert!(!store
-        .publish_split_truehd(&stale, "object-v1", &key, &witness, 1002)
+        .publish_soundtrack(proof, &stale, "object-v1", &key, &witness, 1002)
         .await
         .expect("unrelated revision must be refused"));
     assert!(store
-        .publish_split_truehd(&token, "object-v1", &key, &witness, 1002)
+        .publish_soundtrack(proof, &token, "object-v1", &key, &witness, 1002)
         .await
         .expect("exact publication"));
     assert!(store
-        .publish_split_truehd(&token, "object-v1", &key, &witness, 1003)
+        .publish_soundtrack(proof, &token, "object-v1", &key, &witness, 1003)
         .await
         .expect("lost acknowledgement can be resolved"));
     assert!(!store
-        .publish_split_truehd(&token, "object-v1", &key, &"c".repeat(64), 1003)
+        .publish_soundtrack(proof, &token, "object-v1", &key, &"c".repeat(64), 1003)
         .await
         .expect("succeeded attempt cannot change its witness"));
     let job = store
@@ -115,7 +146,7 @@ async fn split_truehd_publication_commits_only_the_matching_live_attempt() {
         .expect("job");
     assert_eq!(
         store
-            .latest_split_truehd_job(&key, "node-a")
+            .latest_soundtrack_job(proof, &key, "node-a")
             .await
             .expect("placement lookup")
             .expect("node soundtrack")
@@ -123,12 +154,22 @@ async fn split_truehd_publication_commits_only_the_matching_live_attempt() {
         id,
     );
     assert!(store
-        .latest_split_truehd_job(&key, "node-b")
+        .latest_soundtrack_job(proof, &key, "node-b")
         .await
         .expect("other placement")
         .is_none());
     assert_eq!(job.state, JobState::Succeeded);
-    assert_eq!(job.result_ref, Some(format!("thd1:{key}:{witness}")));
+    assert_eq!(
+        job.result_ref,
+        Some(format!(
+            "{}:{key}:{witness}",
+            if proof == SoundtrackProof::Packets {
+                "pkt1"
+            } else {
+                "thd1"
+            }
+        ))
+    );
     let (state, result): (String, Option<String>) = db
         .query_row(
             "SELECT state,result_ref FROM background_job_waiters WHERE job_id=?1",
@@ -2817,6 +2858,88 @@ async fn a_waiting_viewer_attaches_and_renews_its_demand_on_the_title_scan() {
         )
         .expect("unchanged terminal");
     assert_eq!(terminal, 1, "read-only live discovery never reopens demand");
+    // The recipe can be measured, and so stop being wanted, after an attach
+    // has read the title and before it writes. The scan and the waiter that
+    // justifies it are one commit: neither may land without the other.
+    struct MeasuredAfterRead<'a> {
+        store: &'a SqliteStore,
+        db: &'a std::sync::Mutex<rusqlite::Connection>,
+        calls: std::sync::atomic::AtomicUsize,
+        file: i64,
+        identity: &'a str,
+    }
+    #[async_trait::async_trait]
+    impl QueueSql for MeasuredAfterRead<'_> {
+        async fn queue_transaction(
+            &self,
+            statements: Vec<(String, String)>,
+        ) -> Result<(), crate::error::StoreError> {
+            self.store.queue_transaction(statements).await
+        }
+        async fn queue_sql(
+            &self,
+            sql: String,
+            request: String,
+            mutation: bool,
+            authoritative: bool,
+        ) -> Result<Vec<String>, crate::error::StoreError> {
+            let rows = self
+                .store
+                .queue_sql(sql, request, mutation, authoritative)
+                .await?;
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert_eq!(rows.len(), 1, "the title was attachable when read");
+                self.db.lock().expect("fixture").execute(
+                    "UPDATE files SET probe_json=json_remove(probe_json,'$.plurx_dv_fel_requests_v3.'||?1) WHERE id=?2",
+                    rusqlite::params![self.identity, self.file],
+                ).expect("recipe measured");
+            }
+            Ok(rows)
+        }
+    }
+    let race_db = std::sync::Mutex::new(
+        rusqlite::Connection::open(dir.path().join("jobs.db")).expect("race connection"),
+    );
+    let racing = MeasuredAfterRead {
+        store: &store,
+        db: &race_db,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        file,
+        identity: &recipe.identity,
+    };
+    assert!(
+        !super::dv_title_jobs::attach_viewer(&racing, viewer(60_000, 1_000))
+            .await
+            .expect("the recipe is no longer wanted")
+    );
+    let left: (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM background_jobs WHERE kind='dv_title_scan'),
+              (SELECT count(*) FROM background_job_waiters)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("nothing admitted");
+    assert_eq!(left, (0, 0), "no scan is queued without its viewer");
+    assert!(store
+        .request_dv_fel_variant(file, &recipe)
+        .await
+        .expect("recipe wanted again"));
+    // Draining declines new background work, never a waiting viewer: the
+    // viewer's attach queues the title scan even while dv work drains.
+    let scans: i64 = db
+        .query_row(
+            "SELECT count(*) FROM background_jobs WHERE kind='dv_title_scan'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("scan count");
+    assert_eq!(scans, 0, "the viewer's attach is what queues the scan");
+    db.execute(
+        "INSERT INTO settings(key,value) VALUES('jobs.draining.dv','true')",
+        [],
+    )
+    .expect("dv drains");
     assert!(store
         .attach_dv_title_viewer(viewer(60_000, 1_000))
         .await

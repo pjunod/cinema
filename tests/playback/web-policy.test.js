@@ -4303,6 +4303,8 @@ test("range badges use the attached frozen output without asserting display outp
     ${shippedSource("sourceDynamicRange")}
     ${shippedSource("sourceDolbyVisionProfile")}
     ${shippedSource("dynamicRangeReason")}
+    ${shippedSource("hdr10PlusAttribute")}
+    ${shippedSource("hdr10PlusLabelRange")}
     ${shippedSource("dynamicRangeBadge")}
     ${shippedSource("effectiveHdrProcessing")}
     ${shippedSource("statsStreamFormat")}
@@ -5870,6 +5872,8 @@ test("a converted Dolby Vision stream names its delivered profile", () => {
       shippedSource("sourceDynamicRange"),
       shippedSource("sourceDolbyVisionProfile"),
       shippedSource("dynamicRangeReason"),
+      shippedSource("hdr10PlusAttribute"),
+      shippedSource("hdr10PlusLabelRange"),
       shippedSource("dynamicRangeBadge"),
       "return {dynamicRangeBadge};",
     ].join("\n"),
@@ -5936,6 +5940,7 @@ test("browser_hdr_capability_never_claims_observed_display_output", () => {
   const build=new PlaybackContextFunction("RANGE_SHORT","RANGE_LONG",[
     shippedSource("hdrChip"),shippedSource("sourceDynamicRange"),
     shippedSource("sourceDolbyVisionProfile"),shippedSource("dynamicRangeReason"),
+    shippedSource("hdr10PlusAttribute"),shippedSource("hdr10PlusLabelRange"),
     shippedSource("dynamicRangeBadge"),"return dynamicRangeBadge;"].join("\n"));
   const badge=build({dolby_vision:"DV",hdr10:"HDR10",hlg:"HLG",sdr:"SDR"},
     {dolby_vision:"Dolby Vision",hdr10:"HDR10",hlg:"HLG",sdr:"SDR"});
@@ -5996,6 +6001,8 @@ test("every surface paints the badge from the same four answers", () => {
       shippedSource("sourceDynamicRange"),
       shippedSource("sourceDolbyVisionProfile"),
       shippedSource("dynamicRangeReason"),
+      shippedSource("hdr10PlusAttribute"),
+      shippedSource("hdr10PlusLabelRange"),
       shippedSource("dynamicRangeBadge"),
       shippedSource("effectiveHdrProcessing"),
       shippedSource("effectiveProcessingDetail"),
@@ -6320,6 +6327,7 @@ test("the caps document says the two things the flat query could not", () => {
 
   // `hdr` is a DISPLAY fact, kept separate from what any codec can emit.
   assert.equal(both.display.hdr, true);
+  assert.equal(both.display.dolby_vision, true);
   assert.deepEqual(hevc[0].dv_profiles, [5, 8]);
   assert.deepEqual(both.progressive_hevc_sample_entries, ["hvc1"]);
 
@@ -6342,6 +6350,29 @@ test("the caps document says the two things the flat query could not", () => {
   // There is no way to spell the blanket Dolby Vision claim in this shape.
   assert.deepEqual(plain.video[0].dv_profiles, undefined);
   assert.equal(plain.display.dolby_vision, false);
+});
+
+test("a Dolby Vision decoder on an SDR panel does not claim a Dolby Vision display", () => {
+  const build = new PlaybackContextFunction(
+    "SERVER",
+    "navigator",
+    `${shippedSource("capsDocument")}\n; return capsDocument;`,
+  )({ build: "test" }, { userAgent: "Mozilla/5.0 (Test)" });
+  const caps = {
+    vcodec: "h264,hevc,hevc10", acodec: "aac", container: "mp4", hdr: 0,
+    hdrDisplay: false, dv: 1, dvprofile: "5,8", maxheight: 2160, hdr10t: 0,
+  };
+  const sdr = build(caps, {});
+  assert.deepEqual(sdr.display, { hdr: false, dolby_vision: false });
+  // The decoder claim is a separate fact and keeps its place.
+  for (const entry of sdr.video.filter((v) => v.codec === "hevc")) {
+    assert.deepEqual(entry.dv_profiles, [5, 8]);
+  }
+  const hdr = build({ ...caps, hdrDisplay: true }, {});
+  assert.deepEqual(hdr.display, { hdr: true, dolby_vision: true });
+  // An HDR panel without a Dolby Vision decoder is not a DV display either.
+  const plain = build({ ...caps, hdrDisplay: true, dv: 0, dvprofile: "" }, {});
+  assert.deepEqual(plain.display, { hdr: true, dolby_vision: false });
 });
 
 test("a learned limit reaches the server with the identity it was keyed by", () => {

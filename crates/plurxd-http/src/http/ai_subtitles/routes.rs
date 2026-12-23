@@ -183,20 +183,35 @@ pub(crate) async fn start(
             for choice in choices {
                 match choice {
                     selection::Source::Text(track, language) if text_ready => {
-                        if let Ok(bytes) = crate::subtitle_text_translation::input_bytes(
+                        match crate::subtitle_text_translation::input_bytes(
                             &crate::subtitle_translation_app::text_worker(&state),
                             &file,
                             track.index,
                         )
                         .await
                         {
-                            chosen = Some((
-                                IntentRoute::Text,
-                                track.index,
-                                Some(language),
-                                Some(hex::encode(Sha256::digest(bytes))),
-                            ));
-                            break;
+                            Ok(bytes) => {
+                                chosen = Some((
+                                    IntentRoute::Text,
+                                    track.index,
+                                    Some(language),
+                                    Some(hex::encode(Sha256::digest(bytes))),
+                                ));
+                                break;
+                            }
+                            // The text track is fine but no CPU thread came
+                            // free to read it: ask again rather than falling
+                            // through to a far costlier route.
+                            Err(why) if crate::subtitles::is_sidecar_pending_error(&why) => {
+                                return Err(ApiError::TypedRetry {
+                                    status: StatusCode::SERVICE_UNAVAILABLE,
+                                    code: "subtitle_pending",
+                                    message: why,
+                                    retry_after_seconds:
+                                        crate::http::hls::SIDECAR_PENDING_RETRY_AFTER_SECS,
+                                });
+                            }
+                            Err(_) => {}
                         }
                     }
                     selection::Source::Audio(track, _) if options.from_audio => {
@@ -646,6 +661,8 @@ async fn operation_with_text_payload(
             "reason":reason, "track_index":track,
             "track_id":track.and_then(|index| file.downloaded_subtitle(index)).map(|caption| caption.stable_id()),
             "spoken_language":language,
+            // This node's own observation, when it produced the first cue.
+            "ttfc_ms": intent.producer_id.as_deref().and_then(|producer| state.subtitle_models.translation.ttfc.latest(producer)),
         }),
         text_payload,
     ))

@@ -1094,6 +1094,26 @@ const MEMBERSHIP_SCHEMA: &[&str] = &[
     MARK_LEGACY_NODE_FINALIZE_DURING_REMOVAL_SQL,
 ];
 
+/// The membership schema a voter installs at boot, for offline restore
+/// fixtures that need the production tables and triggers without a cluster.
+#[cfg(test)]
+pub(super) fn membership_schema_for_restore_fixture() -> Vec<&'static str> {
+    MEMBERSHIP_SCHEMA
+        .iter()
+        .copied()
+        .chain(
+            MEMBERSHIP_ADDITIVE_COLUMNS
+                .iter()
+                .map(|column| column.statement),
+        )
+        .chain([
+            REQUIRE_REMOVAL_INTENT_SQL,
+            REQUIRE_OPERATION_LEASE_INSERT_INTENT_SQL,
+            REQUIRE_OPERATION_LEASE_DELETE_INTENT_SQL,
+        ])
+        .collect()
+}
+
 const ACTIVITY_AUTH_WINDOW_MS: i64 = crate::cluster::timing::proofs::ACTIVITY_AUTH_WINDOW_MS;
 /// Exact existing membership objects needed by the adaptive outage boundary.
 /// Reuse their owning definitions; do not infer this capability from a table
@@ -2505,6 +2525,31 @@ const BACKFILL_REMOVAL_ATTEMPT_REFS_SQL: &str =
      WHERE NOT EXISTS (SELECT 1 FROM cluster_node_removal_attempts AS attempt \
        WHERE attempt.node_id = cluster_node_removals.node_id) \
      ON CONFLICT(node_id, attempt_id) DO NOTHING";
+/// Retire removals that belong to the cluster a restored archive came from.
+///
+/// Restores before the clearing order was corrected dropped every
+/// `cluster_nodes` tombstone but kept the removal rows, which
+/// [`removal_in_flight_predicate`] then reads as in flight for good, and no
+/// coordinator can finish a removal whose node is unknown. The archive's build
+/// time is the proof: a removal that started no later, of a node this cluster
+/// has no row for, was made by the cluster the restore replaced. Any other
+/// orphan keeps failing closed. Attempts go first because they guard the
+/// removal rows, and both precede [`BACKFILL_REMOVAL_ATTEMPT_REFS_SQL`], which
+/// would otherwise reference the orphans again.
+const RETIRE_RESTORED_REMOVAL_ATTEMPTS_SQL: &str = "DELETE FROM cluster_node_removal_attempts \
+     WHERE EXISTS (SELECT 1 FROM cluster_node_removals AS removal \
+       JOIN settings AS restored ON restored.key = 'cluster.restore_generation' \
+       WHERE removal.node_id = cluster_node_removal_attempts.node_id \
+         AND removal.started_at <= CAST(restored.value AS INTEGER) \
+         AND NOT EXISTS (SELECT 1 FROM cluster_nodes AS node \
+           WHERE node.node_id = removal.node_id))";
+const RETIRE_RESTORED_REMOVALS_SQL: &str = "DELETE FROM cluster_node_removals \
+     WHERE EXISTS (SELECT 1 FROM cluster_node_removals AS removal \
+       JOIN settings AS restored ON restored.key = 'cluster.restore_generation' \
+       WHERE removal.node_id = cluster_node_removals.node_id \
+         AND removal.started_at <= CAST(restored.value AS INTEGER) \
+         AND NOT EXISTS (SELECT 1 FROM cluster_nodes AS node \
+           WHERE node.node_id = removal.node_id))";
 const REQUIRE_REMOVAL_INTENT_SQL: &str =
     "CREATE TRIGGER IF NOT EXISTS cluster_node_removal_insert_guard \
      BEFORE INSERT ON cluster_node_removals \
@@ -4096,11 +4141,11 @@ fn removal_in_flight_predicate(table: &str, alias: &str) -> String {
     // Written as "not known to be finished" rather than "joins a live node",
     // because a fence must fail closed on a target it cannot resolve. Nothing
     // requires a `cluster_nodes` row to exist for a removal row — the fence is
-    // inserted without a foreign key, and node rows are hard-deleted elsewhere
-    // (a rejoining node's row is) — so an inner join would read an orphaned
-    // fence as "clear", which is the one direction this predicate must never
-    // guess in. Only a target this cluster has positively tombstoned counts as
-    // finished.
+    // inserted without a foreign key, and restores before their clearing order
+    // was corrected left fences whose node row was gone — so an inner join
+    // would read an orphaned fence as "clear", which is the one direction this
+    // predicate must never guess in. Only a target this cluster has positively
+    // tombstoned counts as finished.
     format!(
         "EXISTS (SELECT 1 FROM {table} AS {alias} \
           WHERE NOT EXISTS (SELECT 1 FROM cluster_nodes AS removal_target \
@@ -5822,6 +5867,8 @@ impl MembershipManager {
             .txn(
                 "install_membership_schema_only_admitted",
                 vec![
+                    (RETIRE_RESTORED_REMOVAL_ATTEMPTS_SQL.to_owned(), params!()),
+                    (RETIRE_RESTORED_REMOVALS_SQL.to_owned(), params!()),
                     (BACKFILL_REMOVAL_ATTEMPT_REFS_SQL.to_owned(), params!()),
                     (REQUIRE_REMOVAL_INTENT_SQL.to_owned(), params!()),
                     (REQUIRE_LEARNER_JOIN_INTENT_SQL.to_owned(), params!()),
@@ -8461,7 +8508,7 @@ impl MembershipManager {
             Err(error) => return Err(error.into()),
         }
         if node_id == inner.identity.node_id {
-            self.refresh_local_maintenance(inner).await?;
+            self.publish_own_maintenance_transition(inner).await?;
             self.heartbeat().await?;
         }
         self.status().await
@@ -8512,9 +8559,60 @@ impl MembershipManager {
             return Err(MembershipError::MaintenanceResumeUnsafe(node_id.to_owned()));
         }
         if node_id == inner.identity.node_id {
-            self.refresh_local_maintenance(inner).await?;
+            self.publish_own_maintenance_transition(inner).await?;
         }
         self.status().await
+    }
+
+    /// Publish this node's maintenance fence after its own committed
+    /// transition, as this replica will report it from now on.
+    ///
+    /// The transition is committed when `execute` returns, but a follower may
+    /// not have applied it yet. Refreshing from local applied state at once
+    /// republished the old fence: a node that had just resumed answered
+    /// "resumed" and kept refusing every non-allow-listed route with 503
+    /// `node_maintenance` until a later heartbeat, and the heartbeat that
+    /// follows an entry could still read the row from before it. So wait for
+    /// this replica to apply through the commit, then use the same local read
+    /// as the heartbeat, under the heartbeat's own gate so a heartbeat that
+    /// read the old row cannot publish after it. A replica that cannot catch
+    /// up within one heartbeat interval, or a watermark that cannot be proved,
+    /// publishes the committed row from a linearizable read instead (which
+    /// fails closed like every other maintenance publication).
+    async fn publish_own_maintenance_transition(
+        &self,
+        inner: &ReplicatedMembership,
+    ) -> Result<bool, MembershipError> {
+        let through = match inner
+            .client
+            .db_quorum_watermark("publish_own_maintenance_transition")
+            .await
+        {
+            Ok(watermark) => watermark.committed_index,
+            Err(_) => return self.reconcile_local_maintenance_commit().await,
+        };
+        let mut metrics = inner.local_metrics.clone();
+        let deadline = tokio::time::Instant::now() + HEARTBEAT_INTERVAL;
+        let applied = tokio::time::timeout_at(deadline, async {
+            while metrics
+                .snapshot()
+                .last_applied_index
+                .is_none_or(|applied| applied < through)
+            {
+                if !metrics.wait_for_change().await {
+                    return false;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(false);
+        if applied {
+            let _heartbeats = inner.heartbeat_writes.last_committed.lock().await;
+            self.refresh_local_maintenance(inner).await
+        } else {
+            self.reconcile_local_maintenance_commit().await
+        }
     }
 
     /// Ask one healthy caught-up follower to campaign, then require a stable

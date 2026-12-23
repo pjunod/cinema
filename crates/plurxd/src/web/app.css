@@ -1448,41 +1448,13 @@
   .clactitem>button{flex:0 0 auto}
   .cldraweract .clpush{margin-left:auto}
   .cldraweract .clexpansion{flex-basis:100%;border:1px solid var(--line);border-radius:8px}
-  /* Two-up: settings beside the store, maintenance beside backup. */
-  .cltwo{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,.75fr);gap:18px;align-items:start}
-  .clstack{display:grid;gap:18px;min-width:0}
-  .clstack:empty{display:none}
-  .clledger{display:grid;grid-template-columns:max-content minmax(0,1fr);margin:0;font-size:13px}
-  .clledger dt,.clledger dd{padding:7px 18px;border-top:1px solid color-mix(in srgb,var(--line) 60%,transparent);margin:0}
-  .clledger dt:first-of-type,.clledger dt:first-of-type+dd{border-top:0}
-  .clledger dt{color:var(--muted);padding-right:8px}
-  .clledger dd{text-align:right;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-  .clact{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:14px;align-items:center;padding:12px 18px;border-top:1px solid var(--line)}
-  .clact:first-of-type{border-top:0}
-  .clact .t{font-size:13.5px;font-weight:600}
-  .clact .d{font-size:12px;color:var(--muted);line-height:1.4;margin-top:1px}
-  .clact .clopsblockers{margin:6px 0 0;font-size:12px}
-  .clact .row{flex-wrap:nowrap;gap:8px}
-  .cllog{margin:0;border:0;border-radius:0;height:176px;overflow:auto;padding:12px 18px;font-size:12px;line-height:1.6}
-  /* The settings list: one line per choice, its readiness chip, its switch,
-     and the long text one click away. One Save for the whole list. */
-  .clset{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(34px,auto);gap:4px 14px;align-items:center;padding:11px 18px;border-top:1px solid var(--line)}
-  .clset:first-of-type{border-top:0}
-  .clset label{display:block;margin:0;cursor:pointer;color:var(--text)}
-  .clset .t{display:block;font-size:13.5px;font-weight:600}
-  .clset .d{display:block;font-size:12px;color:var(--muted);line-height:1.4;margin-top:1px}
-  .clset input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:var(--accent);justify-self:end}
-  .clset.child{padding-left:38px}
+  /* A readiness chip and the checks it counts; the rows that carry them are
+     with the page's other full-width cards, at the end of the System styles. */
   .clauto{font-size:11px;color:var(--muted);justify-self:end;white-space:nowrap}
-  .clchipbtn{all:unset;cursor:pointer;border-radius:999px}
-  .clchipbtn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
   .clchip{display:inline-block;font-size:11px;font-weight:500;padding:2px 9px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);white-space:nowrap}
   .clchip.ok{color:var(--good);border-color:color-mix(in srgb,var(--good) 45%,var(--line))}
   .clchip.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,var(--line))}
   .clchip::after{content:" ▸";opacity:.7}
-  .clchipbtn[aria-expanded=true] .clchip::after{content:" ▾"}
-  .clmore{background:var(--panel2);border-top:1px solid var(--line);padding:12px 18px 14px;font-size:12.5px;line-height:1.55}
-  .clmore p{margin:0 0 8px;color:var(--muted);max-width:80ch}
   .clcheck{display:grid;grid-template-columns:16px minmax(0,1fr);gap:2px 8px;padding:4px 0}
   .clcheck i{font-style:normal;font-weight:700}
   .clcheck b{font-weight:600}
@@ -1532,13 +1504,8 @@
     .clfeattable th[scope=row]{display:block;width:auto;border:0;padding:8px 0 4px}
     .clfdetail{grid-template-columns:minmax(0,1fr)}
   }
-  .clcard .setfoot{margin:0;padding:12px 18px;border-top:1px solid var(--line)}
   .clcard .err:empty{display:none}
   .clcard .err{padding:8px 18px 0}
-  .clfields{display:grid;grid-template-columns:minmax(0,1fr) 84px 64px;gap:12px;padding:14px 18px 10px}
-  .clfields .setfield{margin:0}
-  .clfields .setfield>span{display:block;font-size:11.5px;color:var(--muted);margin-bottom:4px}
-  .clfields input{padding:7px 10px;font-size:13px}
   .clnote{padding:12px 18px;font-size:12.5px;color:var(--muted)}
   .clfoot{padding:0 18px 14px}
   @media(max-width:1100px){
@@ -1547,7 +1514,6 @@
     .clstrip>div:nth-child(2),.clstrip>div:nth-child(5){border-left:0}
     .clstrip>div:nth-child(n+5){border-top:1px solid var(--line)}
   }
-  @media(max-width:1180px){ .cltwo{grid-template-columns:minmax(0,1fr)} }
   @container clnodes (max-width:980px){
     .clnodetable,.clnodetable tbody,.clnodetable tr,.clnodetable td{display:block;width:auto}
     .clnodetable thead{display:none}
@@ -1571,15 +1537,6 @@
     .clstrip>div:nth-child(n+5){border-top:1px solid var(--line)}
     .clcardhead{flex-wrap:wrap}
     .clcardhead .row{flex-wrap:wrap}
-    .clact{grid-template-columns:minmax(0,1fr)}
-    .clact .row{flex-wrap:wrap}
-    .clledger dd{text-align:left}
-    .clset{grid-template-columns:minmax(0,1fr) auto}
-    .clset>.clchipbtn{grid-row:2;grid-column:1;justify-self:start}
-    .clset>span:empty{display:none}
-    .clset>input,.clset>.clauto{grid-row:1;grid-column:2}
-    .clfields{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
-    .clfields>.setfield:first-child{grid-column:1/-1}
   }
   /* Trakt device-link code: big, mono, unmissable — you type it on another screen */
   .traktcode{font-family:var(--font-mono);font-size:34px;font-weight:700;letter-spacing:.18em;color:var(--accent);margin:10px 0 2px;user-select:all}
@@ -1873,7 +1830,7 @@
   [data-theme=terminal][data-mode=dark] .logo{text-shadow:0 0 8px color-mix(in srgb,var(--accent) 40%,transparent)}
   [data-theme=terminal][data-mode=dark] button:not(.ghost):hover{box-shadow:0 0 10px color-mix(in srgb,var(--accent) 45%,transparent) !important}
 
-  /* ================= noirr — the brand theme (brand/BRAND.md, tokens.css) ==
+  /* ================= noirr — the brand theme (docs/brand/BRAND.md, tokens.css) ==
      midnight (dark) + matinee (light). The wordmark is `noirr_`: mono 700 ink
      letters, accent cursor. The cursor is the status light — it blinks while
      the server works (html.working, set by pollActivity) and holds solid when
@@ -2864,6 +2821,13 @@
   content:""; display:block; width:5px; height:5px; margin:3px auto -6px;
   border-radius:50%; background:var(--accent)}
 [data-layout=theater] .th-top .spacer{flex:1}
+/* The status pill may shrink, as in the classic header: at its full text
+   width it took the search field's room and then pushed the account controls
+   off this fixed bar (a long title did so at any desktop width). The text
+   stays whole in the DOM; only its paint is ellipsized. The navigation is left
+   to wrap as before: holding it rigid overflowed the bar at tablet widths. */
+[data-layout=theater] .th-top .activity,[data-layout=meridian] .md-top .activity{min-width:0;overflow:hidden}
+[data-layout=theater] .th-top .activity .activitytext,[data-layout=meridian] .md-top .activity .activitytext{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 [data-layout=theater] .th-top .search{
   max-width:210px;
   background:color-mix(in srgb, var(--panel2) 72%, transparent);
@@ -3271,7 +3235,7 @@
    The same test surfaceClass() uses for "tv": no pointing device at all, or a
    coarse hoverless pointer on a very wide screen (a remote driving a cursor).
 
-   Per plan §2.5 and brand/NOIRR_PLAYER.md: one quiet nav row, the focused
+   Per plan §2.5 and docs/brand/NOIRR_PLAYER.md: one quiet nav row, the focused
    title owns the upper half, no admin surfaces on the television, and focus
    is ALWAYS scale + ring + depth together — never colour alone, so Silver
    (whose accent is near-white at night) keeps a visible focus. */
@@ -4414,6 +4378,50 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
 .system-https-config{padding-bottom:4px}.system-https-save{margin-top:11px}.system-https-actions{display:flex;gap:8px}
 .system-compact .system-https-config:not([hidden]),.system-compact .system-https-save:not([hidden]),.system-compact>.system-pref-status{padding-bottom:15px}
 .system-compact>.system-pref-status{margin:0}
+/* Settings > Cluster below the node table: the System page's cards, each the
+   full width of the page, with one-line rows that open for their detail. */
+.clrows{display:grid;gap:14px}.system-settings.clrows .system-card{margin:0;width:auto;max-width:none}
+.system-rowline{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:14px;align-items:center;min-height:44px}
+.system-rowbtn{all:unset;box-sizing:border-box;cursor:pointer;display:grid;grid-template-columns:12px 210px minmax(0,1fr);gap:9px;align-items:center;padding:10px 0;font-size:13px;font-weight:500}
+.system-rowbtn::before{content:'›';color:var(--muted)}.system-rowbtn[aria-expanded=true]::before{content:'⌄'}
+.system-rowbtn:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;border-radius:4px}
+.system-rowbtn.plain{cursor:default}.system-rowbtn.plain::before{content:''}
+.system-setting.child .system-rowbtn{padding-left:21px;grid-template-columns:12px 189px minmax(0,1fr)}
+.system-rowdesc{color:var(--muted);font-weight:400;font-size:12.5px}.system-rowdesc-inner{display:none}
+.system-rowside,.system-actions{display:flex;gap:12px;align-items:center;justify-content:flex-end}.system-actions{gap:8px}
+.system-actions:empty{display:none}.system-actions button{white-space:nowrap}
+.system-setting input[type=checkbox]{width:18px;height:18px;min-width:0;margin:0;flex:none;accent-color:var(--accent);cursor:pointer}
+.system-setting .clauto{font-size:12px}.system-setting .clopsblockers{font-size:12px}
+.system-setting .system-state .clchip{background:none;border:0;padding:0;font-size:12px;font-weight:500}
+.system-setting .system-state .clchip.ok{color:var(--text)}.system-setting .system-state .clchip::after{content:none}
+.system-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin:13px 0 0;border-top:1px solid var(--line)}
+.system-detail>.system-stats{margin:0;border:0}.system-detail .system-stat dd{color:var(--text)}
+.system-stat{padding:11px 14px 11px 0;font-size:13px;min-width:0}
+.system-stat dt{color:var(--muted);font-size:11.5px}.system-stat dd{margin:3px 0 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.system-stats+.system-resource-rows{margin-top:0}
+.clrows .system-attention{margin:13px 0 0;border-left-color:var(--warn)}
+.clrows .err:empty{display:none}.clrows .err{margin:9px 0 0}
+.clrows .setcard:not(.dirty) .setfoot{display:none}
+.clrows .setfoot{margin:11px 0 0;padding:0;border:0;justify-content:space-between}.clrows .setfoot .setstate{order:-1;margin:0}
+.system-backup-fields>label:first-child{flex:1 1 260px}.system-preference .system-field-time{flex:0 0 118px}
+.clrows .system-compact .system-flatrow h2{flex:1;font-size:13px;font-weight:400}
+.cllogtools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-end}
+.cllogtools input[type=search],.cllogtools select{width:auto;font-size:12px;padding:5px 9px;margin:0}.cllogtools input[type=search]{width:170px}
+.cllogtools .chk{display:inline-flex;align-items:center;gap:6px;margin:0;padding:0;font-size:12px;color:var(--muted)}.cllogtools .chk input{width:15px;height:15px;margin:0}
+.cllogsizes{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.cllogsizes button{background:var(--panel2);color:var(--muted);border:0;border-radius:0;padding:5px 9px;font-size:12px}
+.cllogsizes button+button{border-left:1px solid var(--line)}
+.cllogsizes button[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 18%,var(--panel2));color:var(--text)}
+.cllog{background:var(--panel2);height:260px;min-height:96px;max-height:none;margin:13px 0 0;padding:8px 0;resize:vertical;white-space:normal}
+.cllogcard[data-size=s] .cllog{height:140px}.cllogcard[data-size=l] .cllog{height:560px}
+.cllogcard #cllogfoot{margin:9px 0 0}
+.cllogline{display:grid;grid-template-columns:max-content 44px 215px minmax(0,1fr);gap:12px;padding:0 12px;white-space:pre-wrap;overflow-wrap:anywhere}
+.cllogline>span:first-child,.cllogline .cltarget{color:var(--muted)}.cllogline .cllevel{text-transform:lowercase}
+.system-settings.clrows .cllogcard.full{position:fixed;inset:16px;z-index:50;display:flex;flex-direction:column;box-shadow:0 20px 80px #000a}
+.cllogcard.full .cllog{flex:1;height:auto!important;resize:none}.cllogcard.full .cllogsizes{display:none}
+@media(max-width:760px){.system-rowbtn,.system-setting.child .system-rowbtn{grid-template-columns:12px minmax(0,1fr)}.system-rowbtn:not(.plain) .system-rowdesc{display:none}.system-rowbtn.plain .system-rowdesc{grid-column:2}.system-rowdesc-inner{display:block}
+  .system-rowside{gap:8px}.cllogtools{justify-content:flex-start}.cllogline{grid-template-columns:max-content 40px minmax(0,1fr)}.cllogline .cltarget{display:none}}
+@media(max-width:450px){.system-setting[data-row] .system-rowline{grid-template-columns:minmax(0,1fr);gap:0;padding-bottom:10px}.system-setting[data-row] .system-rowside{justify-content:flex-start;flex-wrap:wrap;padding-left:21px}}
 /* ---- custom tags, rows and Home order (pages/curation.js) ---------------- */
 .tag-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:13px;line-height:1.4;
   color:var(--text);background:color-mix(in srgb,var(--tag,#94a3b8) 16%,transparent);border:1px solid color-mix(in srgb,var(--tag,#94a3b8) 45%,transparent)}
@@ -4587,6 +4595,30 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
 .act-attn .act-dot{margin-top:7px}
 .act-attn .b{flex:1;min-width:0}.act-attn .b b{display:block}.act-attn .b span{font-size:12.5px;color:var(--muted)}
 .act-attn .acts{display:flex;gap:6px;flex-wrap:wrap}
+/* background disk reads (Work) and Activity › Disks */
+.act-dr,.act-dk{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);margin:12px 0 16px;overflow:hidden}
+.act-dr-row,.act-dk-row{display:grid;gap:10px;align-items:center;padding:10px 14px;border-top:1px solid var(--line)}
+.act-dr-row:first-child,.act-dk-row:first-child{border-top:0}
+.act-dr-row{grid-template-columns:18px minmax(0,1fr) auto}
+.act-dr-row>svg,.act-dk-row>svg{width:16px;height:16px;color:var(--muted)}
+.act-dr-row .b{min-width:0}
+.act-dr-row .h{display:flex;gap:8px;align-items:baseline}.act-dr-row .h b{font-weight:600}
+.act-dr-row .l{margin-top:4px}
+.act-dr-row .act-bar{height:4px;margin-top:6px}
+.act-dr-row .f{display:flex;justify-content:space-between;gap:10px;margin-top:6px;font-size:12.5px}
+.act-dr-row .dk{display:inline-flex;gap:5px;align-items:center}.act-dr-row .dk svg{width:14px;height:14px}
+.act-dr-row .acts{display:flex;gap:6px;align-items:center}
+.act-dr-row .acts button,.act-dr-row .acts button svg{display:inline-flex;gap:5px;align-items:center}.act-dr-row .acts svg{width:12px;height:12px}
+.act-dk-row{grid-template-columns:18px 160px minmax(0,1fr) 92px}
+.act-dk-row.hd{font-size:12.5px}
+.act-dk-row .n,.act-dk-row .r{min-width:0}.act-dk-row .n b{display:block;font-weight:600}
+.act-dk-row .muted{font-size:12.5px}
+.act-dk-row .u{text-align:right}.act-dk-row .u .act-bar{height:4px}
+.act-dr .el,.act-dk .el{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.act-dr .sm{font-size:12.5px}
+.act-dr .warn-t,.act-dk .warn-t{color:var(--warn)}.act-dk .bad-t{color:var(--bad)}
+.act-dk-note{font-size:12.5px;margin:8px 2px 0}
+@media (max-width:640px){.act-dk-row{grid-template-columns:18px minmax(0,1fr) 72px}.act-dk-row .r{display:none}}
 .act-new{margin:6px 14px}
 .act-newtag{font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;border:1px dashed var(--accent2);color:var(--accent2);border-radius:5px;padding:0 5px;margin-left:6px}
 /* Work */
@@ -4918,3 +4950,66 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 [data-layout=marquee] .lth-card small{font-size:14px;opacity:1;margin:0;color:var(--muted)}
 [data-layout=marquee] .lth-card .lth-bar{margin:0!important}
 [data-layout=marquee] .lth-hints{opacity:1;color:var(--muted);font-size:12px}
+[data-layout=marquee] .lth-card b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* The On now sheet covers the rows, so it is solid in both appearances. Its
+   heading and rules are inline white for the other layouts' dark sheet. */
+[data-layout=marquee] .lth-sheet{background:var(--panel);color:var(--text);border-top:1px solid var(--line)}
+[data-layout=marquee] .lth-sheet .section{color:var(--text)!important}
+[data-layout=marquee] .lth-sheet>div{border-color:var(--line)!important}
+/* One line each, so the banner's height is known and the caption selector,
+   which sits outside the overlay, can be placed clear of it. The LIVE badge
+   stays beside a title that truncates. */
+[data-layout=marquee] .lth-now>span:last-child{min-width:0}
+[data-layout=marquee] :is(.lth-title,.lth-sub,.lth-tech){display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+[data-layout=marquee] .lth-title{position:relative;width:fit-content;max-width:100%;box-sizing:border-box;padding-right:72px}
+[data-layout=marquee] .lth-live{position:absolute;right:0;top:3px}
+[data-layout=marquee] .lth[data-mode="full"] .lth-captions{top:120px}
+[data-layout=marquee] .lth:has(.lth-sheet:not([hidden])) .lth-captions{display:none}
+/* Ten-foot type (contract §3): 28 px body, nothing under 24 px. */
+[data-layout=marquee][data-marquee-surface=tv] .lth-top{padding:32px 64px 24px;gap:32px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-chip{width:auto;min-width:88px;height:56px;padding:0 12px;font-size:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-now{gap:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-title{padding-right:132px;font-size:32px;line-height:40px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-live{top:0;line-height:36px}
+[data-layout=marquee][data-marquee-surface=tv] :is(.lth-sub,.lth-tech,.lth-live,.lth-left,.lth-hints,.lth-card small){font-size:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-acts button{min-height:56px;padding:0 20px;font-size:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-bottom{padding:24px 64px 32px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-card{min-height:72px;padding:8px 24px}
+[data-layout=marquee][data-marquee-surface=tv] :is(.lth-card.on,.lth-card.prev,.lth-card:has(+ .lth-card.on),.lth-card.on + .lth-card){grid-template-columns:minmax(0,480px) minmax(0,1fr) minmax(0,200px);gap:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-card b{font-size:28px}
+[data-layout=marquee][data-marquee-surface=tv] .lth[data-mode="full"] .lth-captions{top:192px;right:64px;font-size:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth[data-mode="full"].pi-docked .lth-captions{right:520px}
+[data-layout=marquee][data-marquee-surface=tv] .lth[data-mode="full"] .lth-captions select{max-width:320px;font-size:24px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-sheet{padding:32px 64px;font-size:28px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-sheet .section{font-size:32px}
+[data-layout=marquee][data-marquee-surface=tv] .lth-sheet>div>b{width:480px!important}
+[data-layout=marquee][data-marquee-surface=tv] .lth-sheet :is(button,p){font-size:24px}
+@media (max-height:800px){
+ [data-layout=marquee][data-marquee-surface=tv] .lth-hints{display:none}
+ [data-layout=marquee][data-marquee-surface=tv] .lth-top{padding-top:24px}
+ [data-layout=marquee][data-marquee-surface=tv] .lth-bottom{padding:16px 64px 24px}
+ [data-layout=marquee][data-marquee-surface=tv] .lth-card{min-height:64px}
+}
+/* Narrow or upright: the actions stack under the title, and a row puts its
+   programme under the channel instead of losing it. */
+@media (max-width:559px),(max-width:839px) and (orientation:portrait){
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-top{flex-direction:column;align-items:stretch;gap:12px;padding:12px 16px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-acts button{min-height:44px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-bottom{padding:12px 16px 16px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) :is(.lth-card.on,.lth-card.prev,.lth-card:has(+ .lth-card.on),.lth-card.on + .lth-card){grid-template-columns:minmax(0,1fr) 72px;gap:2px 12px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-card small{grid-row:2;grid-column:1 / -1}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-hints{display:none}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth[data-mode="full"] .lth-captions{top:160px;right:16px}
+}
+@media (max-width:480px){
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-acts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth[data-mode="full"] .lth-captions{top:216px}
+}
+/* A phone on its side: one short banner line and single-line rows. */
+@media (max-height:500px) and (min-width:560px) and (orientation:landscape){
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-top{padding:8px 16px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) :is(.lth-chip,.lth-tech,.lth-left,.lth-hints){display:none}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-bottom{padding:8px 16px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-card{min-height:36px;padding:4px 12px}
+ [data-layout=marquee]:not([data-marquee-surface=tv]) .lth[data-mode="full"] .lth-captions{top:68px;right:16px}
+}

@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch, call
 import support
 from plurx_player import launcher, setup_check as checks, setup_guide as guide
 from plurx_player.audio_route import Route
-from plurx_player.mpv import MpvError
+from plurx_player.mpv import MpvError, MpvTooOld
 
 
 class Setup(unittest.TestCase):
@@ -40,6 +40,14 @@ class Setup(unittest.TestCase):
 
     def play(self, check=checks.CHECKS[1], trace=False):
         return checks.play(check, None, self.root, str(self.root), self.deps, trace)
+
+    def test_setup_opens_audio_on_the_driver_playback_uses(self):
+        from plurx_player.mpv import audio_driver_for
+        with patch.object(checks, "pipewire_output", return_value=True) as probe:
+            self.play()
+        probe.assert_called_once_with("cinema")
+        self.assertEqual(self.mpv_type.call_args.kwargs["audio_driver"],
+                         audio_driver_for(self.routes.current, True))
 
     def test_setup_plays_known_clip_without_handoff_or_implicit_confirmation(self):
         # Select surround, play, skip viewer answer, close results and exit.
@@ -140,6 +148,14 @@ class Setup(unittest.TestCase):
         self.assertTrue(self.routes.stopped)
         self.mpv.quit.assert_called_once()
 
+    def test_an_mpv_too_old_says_its_release_but_not_its_path(self):
+        self.mpv.start.side_effect = MpvTooOld("/home/private-name/bin/mpv is mpv 0.35.1; ...", (0, 35))
+        result = self.play()
+        self.assertIn("This mpv is 0.35; Cinema needs mpv 0.36 or newer", result.failure)
+        self.assertNotIn("private-name", result.summary())
+        self.assertTrue(self.routes.stopped)
+        self.mpv.quit.assert_called_once()
+
     def test_native_metadata_and_layer_facts_do_not_answer_the_pattern(self):
         native = {"active": True, "enhancement-layer-composed": True, "enhancement-layer-nlq-active": True}
         self.props.update({"current-vo": "gpu-next", "native-dovi-target-state": native,
@@ -153,6 +169,14 @@ class Setup(unittest.TestCase):
         self.assertEqual(result.viewer, "unanswered")
         self.assertEqual(result.transmitted, "unmeasured")
         native["active"] = False
+        self.assertNotIn("layer composed", checks.output(self.mpv, False))
+        native["physical-mapped"] = False
+        details = checks.output(self.mpv, False)
+        self.assertIn("physical mapping skipped", details)
+        self.assertIn("layer composed", details)
+        self.assertIn("residual enabled", details)
+        self.assertNotIn("native DV active", details)
+        self.props["video-params"] = {}
         self.assertNotIn("layer composed", checks.output(self.mpv, False))
 
     def test_trace_is_opt_in_and_preview_export_uses_only_redacted_fields(self):

@@ -43,6 +43,59 @@ async fn seal_metadata_receiver_ingress(store: &HiqliteAuthStore, incarnation: &
     assert!(stored.state.settled());
 }
 
+fn wall_clock_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64
+}
+
+/// Prove the login and restamp the owner for the next guarded operation, as
+/// the daemon does. The Store refuses a proof or an owner observation older
+/// than five seconds, and this scenario's Raft round trips add up to more than
+/// that on a busy runner, so one proof cannot serve the whole scenario. Before
+/// a refusal, take it ahead of the authority change: the refusal then answers
+/// the change, not the proof's age.
+async fn prove_owner(
+    store: &HiqliteAuthStore,
+    intent: &ReceiverSessionIntent,
+    owner: &mut plurx_core::sharing_receiver_sessions::ReceiverSourceOwner,
+) -> plurx_core::sharing_receiver_sessions::ReceiverSessionWriteAuthority {
+    owner.now_ms = wall_clock_ms();
+    store
+        .prepare_receiver_session_authority(intent.clone())
+        .await
+        .expect("current owner proof")
+        .expect("original login")
+}
+
+/// [`prove_owner`], then the owner's ordinary 30-second lease renewal, which
+/// extends its active delivery grants to the same deadline.
+async fn renew_owner(
+    store: &HiqliteAuthStore,
+    intent: &ReceiverSessionIntent,
+    attachment: &mut plurx_core::sharing_receiver_sessions::ReceiverSourceAttachment,
+) -> plurx_core::sharing_receiver_sessions::ReceiverSessionWriteAuthority {
+    use plurx_core::sharing_receiver_sessions::{ReceiverSourceRenewal, ReceiverSourceWrite};
+    let proof = prove_owner(store, intent, &mut attachment.owner).await;
+    let lease_expires_at_ms = wall_clock_ms() + 30_000;
+    assert_eq!(
+        store
+            .renew_receiver_source_session(
+                &proof,
+                &ReceiverSourceRenewal {
+                    attachment: attachment.clone(),
+                    lease_expires_at_ms,
+                },
+            )
+            .await
+            .expect("owner lease renewal"),
+        ReceiverSourceWrite::Applied
+    );
+    attachment.owner.lease_expires_at_ms = lease_expires_at_ms;
+    proof
+}
+
 #[test]
 fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresolved_retention() {
     startup_observer::run_full_hiqlite_fixture(
@@ -155,16 +208,11 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 .is_err(),
             "same user cannot adopt parent login"
         );
-        let authority = store
-            .prepare_receiver_session_authority(intent.clone())
-            .await
-            .expect("proof")
-            .expect("current proof");
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_millis() as i64;
-        let activation = MediaSessionActivation {
+        let mut activation = MediaSessionActivation {
             incarnation_id: recipe.source_request_id.to_string(),
             session_id: Uuid::new_v4().to_string(),
             principal: PlaybackPrincipal::LocalUser { user_id: user.id },
@@ -209,6 +257,14 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
             .await
             .expect("owner"));
         assert!(store.activate_media_session(&activation).await.is_err());
+        // Proved and stamped before the change below, so that a refusal answers
+        // the change and not the age of either.
+        activation.now_ms = wall_clock_ms();
+        let authority = store
+            .prepare_receiver_session_authority(intent.clone())
+            .await
+            .expect("proof")
+            .expect("current proof");
         match refusal {
             "assignment" => {
                 client
@@ -291,7 +347,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 .duration_since(UNIX_EPOCH)
                 .expect("clock")
                 .as_millis() as i64;
-            let renewal = plurx_core::sharing_receiver_sessions::ReceiverPendingRenewal {
+            let mut renewal = plurx_core::sharing_receiver_sessions::ReceiverPendingRenewal {
                 incarnation_id: activation.incarnation_id.clone(),
                 owner_node_id: activation.owner_node_id.clone(),
                 owner_epoch: route.owner_epoch,
@@ -317,6 +373,12 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                     .lease_expires_at_ms,
                 renewal.lease_expires_at_ms
             );
+            renewal.now_ms = wall_clock_ms();
+            let fresh = store
+                .prepare_receiver_session_authority(intent.clone())
+                .await
+                .expect("proof before the race")
+                .expect("original login");
             client
                 .execute(
                     "UPDATE sharing_assignments SET enabled=0 WHERE import_id=$1",
@@ -402,11 +464,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                     capability_envelope: envelope,
                 },
             };
-            let fresh = store
-                .prepare_receiver_session_authority(intent.clone())
-                .await
-                .expect("current binding proof")
-                .expect("original login");
+            let fresh = prove_owner(&store, &intent, &mut attachment.owner).await;
             assert!(store
                 .receiver_source_binding(&fresh, &attachment.owner)
                 .await
@@ -428,6 +486,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                     "UPDATE sharing_relay_upstream SET source_incarnation_id=NULL",
                 ),
             ] {
+                let fresh = prove_owner(&store, &intent, &mut attachment.owner).await;
                 client
                     .execute(change, hiqlite::params!())
                     .await
@@ -460,6 +519,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                     .await
                     .expect("restore fixture");
             }
+            let fresh = prove_owner(&store, &intent, &mut attachment.owner).await;
             client.execute("CREATE TRIGGER receiver_ignored_assertion BEFORE INSERT ON sharing_relay_upstream BEGIN SELECT RAISE(IGNORE); END",hiqlite::params!()).await.expect("actual ignored assertion fixture");
             client
                 .execute(
@@ -504,6 +564,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 )
                 .await
                 .expect("restore fixture");
+            let fresh = prove_owner(&store, &intent, &mut attachment.owner).await;
             assert_eq!(
                 store
                     .attach_receiver_source(&fresh, &attachment)
@@ -533,6 +594,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                     .expect("envelope")
             );
             assert!(snapshot.response_json.is_none());
+            let fresh = prove_owner(&store, &intent, &mut attachment.owner).await;
             client
                 .execute(
                     "UPDATE sharing_assignments SET enabled=0",
@@ -558,6 +620,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 .pop()
                 .expect("row")
                 .value;
+            let fresh = prove_owner(&store, &intent, &mut attachment.owner).await;
             assert_eq!(
                 store
                     .attach_receiver_source(&fresh, &attachment)
@@ -574,6 +637,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                     .value,
                 before
             );
+            let fresh = prove_owner(&store, &intent, &mut attachment.owner).await;
             let mut wrong = attachment.clone();
             wrong.binding.source_session_id = Uuid::new_v4();
             assert_eq!(
@@ -583,6 +647,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                     .expect("no Source rebind"),
                 ReceiverSourceWrite::Refused
             );
+            let fresh = prove_owner(&store, &intent, &mut attachment.owner).await;
             let target = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("clock")
@@ -607,7 +672,8 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 ReceiverSourceWrite::Replay
             );
             attachment.owner.lease_expires_at_ms = target;
-            let publication=ReceiverSourcePublication {attachment:attachment.clone(),response_json:serde_json::json!({"session_id":attachment.owner.session_id.to_string(),"file_id":"0"}).to_string()};
+            let fresh = prove_owner(&store, &intent, &mut attachment.owner).await;
+            let mut publication=ReceiverSourcePublication {attachment:attachment.clone(),response_json:serde_json::json!({"session_id":attachment.owner.session_id.to_string(),"file_id":"0"}).to_string()};
             client
                 .execute(
                     "UPDATE sharing_assignments SET enabled=0",
@@ -644,6 +710,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 )
                 .await
                 .expect("restore fixture");
+            let fresh = prove_owner(&store, &intent, &mut publication.attachment.owner).await;
             assert_eq!(
                 store
                     .publish_receiver_source(&fresh, &publication)
@@ -651,6 +718,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                     .expect("actual publication"),
                 ReceiverSourceWrite::Applied
             );
+            let fresh = prove_owner(&store, &intent, &mut attachment.owner).await;
             let snapshot = store
                 .receiver_source_binding(&fresh, &attachment.owner)
                 .await
@@ -671,6 +739,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 .pop()
                 .expect("row")
                 .value;
+            let fresh = prove_owner(&store, &intent, &mut publication.attachment.owner).await;
             assert_eq!(
                 store
                     .publish_receiver_source(&fresh, &publication)
@@ -697,6 +766,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 .await
                 .expect("generic publication excludes remote")
                 .is_none());
+            let fresh = prove_owner(&store, &intent, &mut attachment.owner).await;
             let request_before:SchemaText=client.query_consistent_map("SELECT json_array(state,response_json,claim_expires_at_ms,updated_at_ms) AS value FROM media_session_requests WHERE incarnation_id=$1",hiqlite::params!(activation.incarnation_id.clone())).await.expect("request before renewal").pop().expect("row");
             let target = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -724,22 +794,15 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
             };
             use plurx_core::store::SharingReceiverProgressStore;
             attachment.owner.lease_expires_at_ms = target;
-            attachment.owner.now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock")
-                .as_millis() as i64;
-            let current = store
-                .prepare_receiver_session_authority(intent.clone())
-                .await
-                .expect("fresh progress proof")
-                .expect("original login");
             let mut delivery =
                 plurx_core::sharing_receiver_delivery::assert_receiver_delivery_contract(
                     &store,
-                    &current,
-                    &attachment,
+                    &intent,
+                    &mut attachment,
                 )
                 .await;
+            let current = renew_owner(&store, &intent, &mut attachment).await;
+            delivery.deadline_ms = attachment.owner.lease_expires_at_ms;
             use plurx_core::sharing_receiver_delivery::ReceiverDeliveryWrite;
             use plurx_core::store::SharingReceiverDeliveryStore;
             client.execute("CREATE TRIGGER delivery_ignore_update BEFORE UPDATE ON sharing_delivery_grants BEGIN SELECT RAISE(IGNORE); END",hiqlite::params!()).await.expect("delivery trigger fixture");
@@ -761,11 +824,13 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 .execute("DROP TRIGGER delivery_ignore_update", hiqlite::params!())
                 .await
                 .expect("delivery trigger fixture");
+            let current = prove_owner(&store, &intent, &mut attachment.owner).await;
             client.execute("CREATE TRIGGER delivery_ignore_insert BEFORE INSERT ON sharing_delivery_grants BEGIN SELECT RAISE(IGNORE); END",hiqlite::params!()).await.expect("delivery trigger fixture");
-            let denied_delivery = plurx_core::sharing_receiver_delivery::ReceiverDeliveryGrant {
-                token_hash: "d".repeat(64),
-                deadline_ms: delivery.deadline_ms,
-            };
+            let mut denied_delivery =
+                plurx_core::sharing_receiver_delivery::ReceiverDeliveryGrant {
+                    token_hash: "d".repeat(64),
+                    deadline_ms: delivery.deadline_ms,
+                };
             assert_eq!(
                 store
                     .issue_receiver_delivery(&current, &attachment, &denied_delivery)
@@ -777,14 +842,16 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 .execute("DROP TRIGGER delivery_ignore_insert", hiqlite::params!())
                 .await
                 .expect("delivery trigger fixture");
-            let delivery_renewal = plurx_core::sharing_receiver_sessions::ReceiverSourceRenewal {
-                attachment: attachment.clone(),
-                lease_expires_at_ms: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("clock")
-                    .as_millis() as i64
-                    + 30000,
-            };
+            let current = prove_owner(&store, &intent, &mut attachment.owner).await;
+            let mut delivery_renewal =
+                plurx_core::sharing_receiver_sessions::ReceiverSourceRenewal {
+                    attachment: attachment.clone(),
+                    lease_expires_at_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .expect("clock")
+                        .as_millis() as i64
+                        + 30000,
+                };
             client.execute("CREATE TRIGGER delivery_ignore_deadline BEFORE UPDATE ON sharing_delivery_grants BEGIN SELECT RAISE(IGNORE); END",hiqlite::params!()).await.expect("renewal trigger fixture");
             assert_eq!(
                 store
@@ -804,6 +871,8 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 .execute("DROP TRIGGER delivery_ignore_deadline", hiqlite::params!())
                 .await
                 .expect("renewal trigger fixture");
+            let current =
+                prove_owner(&store, &intent, &mut delivery_renewal.attachment.owner).await;
             assert_eq!(
                 store
                     .renew_receiver_source_session(&current, &delivery_renewal)
@@ -812,10 +881,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 ReceiverSourceWrite::Applied
             );
             attachment.owner.lease_expires_at_ms = delivery_renewal.lease_expires_at_ms;
-            attachment.owner.now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_millis() as i64;
+            let current = prove_owner(&store, &intent, &mut attachment.owner).await;
             delivery.deadline_ms = delivery_renewal.lease_expires_at_ms;
             assert_eq!(
                 store
@@ -829,6 +895,8 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 .await
                 .expect("revoked verifier never resurrects")
                 .is_none());
+            let current =
+                prove_owner(&store, &intent, &mut delivery_renewal.attachment.owner).await;
             assert_eq!(
                 store
                     .renew_receiver_source_session(&current, &delivery_renewal)
@@ -846,6 +914,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
             let watch_census="SELECT json_array((SELECT json_group_array(json_array(source_server_id,catalogue_epoch,remote_library_id,remote_item_id,user_id,position_ms,duration_ms,watched,sequence,updated_at_ms)) FROM sharing_watch),(SELECT count(*) FROM watch_state),(SELECT count(*) FROM watched_outbox)) AS value";
             let watch_read =
                 || client.query_consistent_map::<SchemaText, _>(watch_census, hiqlite::params!());
+            let current = prove_owner(&store, &intent, &mut progress.attachment.owner).await;
             client.execute("CREATE TRIGGER receiver_ignored_history BEFORE INSERT ON sharing_watch BEGIN SELECT RAISE(IGNORE); END",hiqlite::params!()).await.expect("ignored insert fixture");
             assert_eq!(
                 store
@@ -858,6 +927,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 .execute("DROP TRIGGER receiver_ignored_history", hiqlite::params!())
                 .await
                 .expect("remove trigger");
+            let current = prove_owner(&store, &intent, &mut progress.attachment.owner).await;
             client.execute("CREATE TRIGGER receiver_history_revokes_scope AFTER INSERT ON sharing_watch BEGIN UPDATE sharing_assignments SET enabled=0; END",hiqlite::params!()).await.expect("replicated within-write revocation");
             assert_eq!(
                 store
@@ -875,6 +945,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 )
                 .await
                 .expect("remove fixture");
+            let current = prove_owner(&store, &intent, &mut progress.attachment.owner).await;
             assert_eq!(
                 store
                     .save_receiver_progress(&current, &progress)
@@ -888,6 +959,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 .pop()
                 .expect("row")
                 .value;
+            let current = prove_owner(&store, &intent, &mut progress.attachment.owner).await;
             assert_eq!(
                 store
                     .save_receiver_progress(&current, &progress)
@@ -905,6 +977,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 before
             );
             progress.sequence = 9;
+            let current = prove_owner(&store, &intent, &mut progress.attachment.owner).await;
             assert_eq!(
                 store
                     .save_receiver_progress(&current, &progress)
@@ -914,6 +987,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
             );
             progress.sequence = 10;
             progress.position_ms = 5001;
+            let current = prove_owner(&store, &intent, &mut progress.attachment.owner).await;
             assert_eq!(
                 store
                     .save_receiver_progress(&current, &progress)
@@ -931,6 +1005,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 before
             );
             progress.sequence = 11;
+            let current = prove_owner(&store, &intent, &mut progress.attachment.owner).await;
             client.execute("CREATE TRIGGER receiver_ignored_history BEFORE UPDATE ON sharing_watch BEGIN SELECT RAISE(IGNORE); END",hiqlite::params!()).await.expect("ignored update fixture");
             assert_eq!(
                 store
@@ -950,6 +1025,9 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 ("UPDATE sharing_relay_upstream SET source_incarnation_id='00000000-0000-4000-a000-000000000001'".into(),format!("UPDATE sharing_relay_upstream SET source_incarnation_id='{}'",attachment.binding.source_incarnation_id)),
                 ("UPDATE media_sessions SET publication_ready_at_ms=9223372036854775807".into(),"UPDATE media_sessions SET publication_ready_at_ms=0".into()),
             ] {
+                let current = renew_owner(&store, &intent, &mut attachment).await;
+                denied_delivery.deadline_ms = attachment.owner.lease_expires_at_ms;
+                progress.attachment = attachment.clone();
                 client.execute(change,hiqlite::params!()).await.expect("current progress authority loss");
                 client.execute("CREATE TRIGGER receiver_ignored_progress_assertion BEFORE INSERT ON sharing_relay_upstream BEGIN SELECT RAISE(IGNORE); END",hiqlite::params!()).await.expect("ignored assertion fixture");
                 assert!(store.receiver_delivery(&current,&attachment,&delivery.token_hash).await.expect("scope reader refusal").is_none());
@@ -960,6 +1038,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
                 client.execute("DROP TRIGGER receiver_ignored_progress_assertion",hiqlite::params!()).await.expect("remove trigger");
                 client.execute(restore,hiqlite::params!()).await.expect("restore authority");
             }
+            let current = prove_owner(&store, &intent, &mut progress.attachment.owner).await;
             assert_eq!(
                 store
                     .save_receiver_progress(&current, &progress)
