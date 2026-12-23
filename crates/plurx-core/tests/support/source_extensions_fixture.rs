@@ -1901,6 +1901,41 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Step v168 (terminal history sweep version 3) back to the version-2
+/// trigger and marker. Requests and the cursor stay.
+fn rewind_history_sweep_v3_to_v167(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("history sweep v3 ordinal");
+    if version != 168 {
+        return;
+    }
+    let mut plan = history_sweep_v3_rewind();
+    plan.push("PRAGMA user_version=167".to_owned());
+    conn.execute_batch(&plan.join(";\n"))
+        .expect("restore history sweep v2 trigger and marker");
+}
+
+/// The statements that turn history sweep version 3 into version 2.
+pub(crate) fn history_sweep_v3_rewind() -> Vec<String> {
+    const V2: &str = include_str!("../../src/store/analysis_history_sweep_v2.sql");
+    let published = |needle: &str| {
+        V2.split("-- next statement")
+            .find(|sql| sql.contains(needle))
+            .unwrap_or_else(|| panic!("published history sweep statement {needle}"))
+            .trim()
+            .trim_end_matches(';')
+            .to_owned()
+    };
+    vec![
+        "DROP TRIGGER analysis_requests_bound_terminal_history".to_owned(),
+        published("CREATE TRIGGER analysis_requests_bound_terminal_history\n"),
+        "DROP TABLE analysis_history_sweep_schema".to_owned(),
+        published("CREATE TABLE analysis_history_sweep_schema"),
+        "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 2)".to_owned(),
+    ]
+}
+
 /// Step v167 (unconfirmed AI subtitle source bindings) back to v166. Only a
 /// catalogue whose every binding and core is confirmed can rewind: neither an
 /// unconfirmed binding nor an unproved core has a v166 form.
@@ -1996,6 +2031,7 @@ fn rewind_subtitle_indexes_to_v162(conn: &rusqlite::Connection) {
 /// fixture, after the newer unconfirmed binding columns and subtitle indexes.
 pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
     within_fixture_savepoint(conn, || {
+        rewind_history_sweep_v3_to_v167(conn);
         rewind_confirmed_bindings_to_v166(conn);
         rewind_empty_dv_active_area_to_v165(conn);
         rewind_subtitle_indexes_to_v162(conn);
@@ -2022,7 +2058,8 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: unconfirmed bindings
+    // Rewind appended extensions in reverse order: terminal history sweep
+    // version 3 (v168), then unconfirmed bindings
     // (v167), the DV active-area table (v166), the waiter consumer index
     // (v165), the subtitle scheduling indexes (v164, v163), native identity
     // (v162), then DVR paging (v161) and dispatch (v160), the Activity

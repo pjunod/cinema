@@ -1752,8 +1752,13 @@ mod recording_page_tests {
         }).await.expect("seed independent ordering and state fixtures");
         store
             .with_conn(|connection| {
-                // Rewind the subtitle binding and core schema (v167), the empty
-                // DV active-area table (v166), and the indexes through v161.
+                // Rewind the history sweep's version 3 (v168), the subtitle
+                // binding and core schema (v167), the empty DV active-area
+                // table (v166), and the indexes through v161.
+                connection.execute_batch(
+                    &crate::queue_fixture::source_extensions_fixture::history_sweep_v3_rewind()
+                        .join(";\n"),
+                )?;
                 connection.execute_batch(
                     "DROP INDEX subtitle_translation_segments_unproved;
                      ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot;

@@ -14547,7 +14547,8 @@ async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn replicated_dispatch_drops(client: &Client) -> Vec<String> {
     use queue_fixture::source_extensions_fixture::{
-        dispatch_fixture_empty_queries, dispatch_fixture_rewind, DISPATCH_FIXTURE_SHAPE_SQL,
+        dispatch_fixture_empty_queries, dispatch_fixture_rewind, history_sweep_v3_rewind,
+        DISPATCH_FIXTURE_SHAPE_SQL,
     };
     let shape = extension_shape(client, DISPATCH_FIXTURE_SHAPE_SQL).await;
     if !shape.iter().any(|(name, _)| {
@@ -14566,7 +14567,20 @@ async fn replicated_dispatch_drops(client: &Client) -> Vec<String> {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].value, 0, "command family must be empty");
     }
-    drops
+    // History sweep version 3 is installed after dispatch, and installing
+    // dispatch recreates the version 2 trigger. A catalogue without dispatch
+    // is therefore at version 2, unless an earlier step removed the sweep.
+    let sweep = extension_shape(client, HISTORY_SWEEP_SHAPE_SQL).await;
+    if !sweep
+        .iter()
+        .any(|(name, _)| name == "analysis_history_sweep_schema")
+    {
+        return drops;
+    }
+    require_replicated_fixture_marker(client, "analysis_history_sweep_schema", 3).await;
+    let mut rewind = history_sweep_v3_rewind();
+    rewind.extend(drops);
+    rewind
 }
 
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -16535,7 +16549,54 @@ async fn replicated_history_sweep_and_refit_v2_upgrade_in_place() {
         fresh_refit
     );
     require_replicated_fixture_marker(&client, "background_dv_refit_schema", 2).await;
+    require_replicated_fixture_marker(&client, "analysis_history_sweep_schema", 3).await;
+
+    // A version 2 cluster, whose trigger command dispatch recreated, reaches
+    // the same shape and drops its stored repeats of a failed forced run.
+    let mut rewind = queue_fixture::source_extensions_fixture::history_sweep_v3_rewind();
+    for (id, updated) in [("repeat-1", 1), ("repeat-2", 2), ("repeat-3", 3)] {
+        rewind.push(format!(
+            "INSERT INTO analysis_requests(request_id,file_id,source_size,source_mtime,component,pipeline_version,\
+               requested_generation,force_rebuild,target_node_id,state,not_before_ms,created_at_ms,updated_at_ms) \
+             VALUES('{id}',{file_id},10000,1,'fragment_index','repeat','{id}',1,'node-b','failed',1,1,{updated})"
+        ));
+    }
+    client
+        .txn(
+            rewind
+                .into_iter()
+                .map(|sql| (sql, hiqlite::params!()))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("version 2 fixture")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("atomic version 2 fixture");
     require_replicated_fixture_marker(&client, "analysis_history_sweep_schema", 2).await;
+    let (first, second) = tokio::try_join!(
+        HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry),
+        HiqliteAuthStore::open_or_migrate(client.clone(), &peer),
+    )
+    .expect("concurrent starts settle version 3");
+    drop((first, second));
+    assert_eq!(
+        extension_shape(&client, HISTORY_SWEEP_SHAPE_SQL).await,
+        fresh_sweep
+    );
+    require_replicated_fixture_marker(&client, "analysis_history_sweep_schema", 3).await;
+    let repeats: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT count(*) + 10 * sum(request_id = 'repeat-3') AS value FROM analysis_requests WHERE request_id GLOB 'repeat-*'",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("remaining repeats");
+    assert_eq!(
+        repeats.iter().map(|row| row.value).collect::<Vec<_>>(),
+        [11],
+        "only the newest repeat is left"
+    );
 
     // The upgraded trigger sweeps: the older of two ready requests with one
     // identity goes when the newer one, 30 days on, transitions.
@@ -31998,6 +32059,101 @@ async fn requeue_through_the_no_holder_arm_preserves_exhausted_lease_terminality
             1,
             "backend {backend}"
         );
+    })
+    .await;
+}
+
+/// Two copy-video recipes of one file fail for good. Repeated admin retries
+/// leave one failed retry each, and discovery still gets each recipe's own
+/// failed request back instead of queueing it again.
+#[tokio::test]
+async fn failed_analysis_retries_leave_every_recipe_marker_through_dyn_store() {
+    for_each_backend(|store, backend| async move {
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "16")
+            .await
+            .expect("source readers per root");
+        let (_, file_id) = seed_file(&store, "analysis-retry-markers").await;
+        let request = |recipe: &str, pass: i64| NewAnalysisRequest {
+            request_id: format!("marker-{recipe}-{pass}"),
+            file_id,
+            source_size: 10_000,
+            source_mtime: 1,
+            component: "fragment_index".to_owned(),
+            pipeline_version: "analysis-pipeline-v1".to_owned(),
+            video_identity: format!("recipe-{recipe}"),
+            requested_generation: format!("generation-{recipe}"),
+            priority: "normal".to_owned(),
+            trigger: "background".to_owned(),
+            force_rebuild: false,
+            target_node_id: "analysis-node".to_owned(),
+            not_before_ms: 10,
+            created_at_ms: 10,
+        };
+        let fail_next = |expected: String, now: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                let claim = store
+                    .claim_analysis_request("analysis-node", now, now + 5)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: claim: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: nothing to claim for {expected}"));
+                assert_eq!(claim.request_id, expected, "{backend}");
+                assert!(store
+                    .fail_analysis_request(
+                        &claim.request_id,
+                        &claim.owner_node_id,
+                        claim.fence,
+                        "unsupported",
+                        now + 1,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: fail: {error}")));
+            }
+        };
+        let mut now = 10;
+        for recipe in ["x", "y"] {
+            store
+                .enqueue_analysis_request(&request(recipe, 0))
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: enqueue {recipe}: {error}"));
+            fail_next(format!("marker-{recipe}-0"), now).await;
+            now += 10;
+        }
+        for pass in 1..=3_i64 {
+            for recipe in ["x", "y"] {
+                let retry = format!("retry-{recipe}-{pass}");
+                store
+                    .retry_analysis_request_admin(&format!("marker-{recipe}-0"), &retry, now, None)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: retry: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: {retry} was refused"));
+                fail_next(retry, now).await;
+                now += 10;
+            }
+        }
+        for recipe in ["x", "y"] {
+            for pass in 1..=3_i64 {
+                assert_eq!(
+                    store
+                        .analysis_request(&format!("retry-{recipe}-{pass}"))
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: read retry: {error}"))
+                        .is_some(),
+                    pass == 3,
+                    "{backend}: retry {recipe}-{pass}"
+                );
+            }
+            let found = store
+                .enqueue_analysis_request(&request(recipe, 9))
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: rediscover {recipe}: {error}"));
+            assert_eq!(
+                (found.request_id, found.state),
+                (format!("marker-{recipe}-0"), "failed".to_owned()),
+                "{backend}: the surviving failure answers discovery"
+            );
+        }
     })
     .await;
 }

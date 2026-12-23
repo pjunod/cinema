@@ -1,9 +1,14 @@
 //! Terminal analysis-request history, swept a window at a time
 //! (`analysis_history_sweep.sql` says what it replaces and why). Version 2
 //! (`analysis_history_sweep_v2.sql`) carries the whole retention rule, so the
-//! hourly prune command it replaces is gone.
+//! hourly prune command it replaces is gone. Version 3
+//! (`analysis_history_sweep_v3.sql`) drops repeats of a failed forced rebuild
+//! at its next run and stops protecting history for removed nodes.
 //!
-//! SQLite installs version 1 as v155 and version 2 as v158. Hiqlite's
+//! SQLite installs version 1 as v155, version 2 as v158 and version 3 as v168.
+//! The command dispatch extension (v160) recreates the version 2 trigger, so
+//! version 3 follows it: hiqlite reaches [`BEFORE_DISPATCH`] first and
+//! [`VERSION`] once dispatch is installed. Hiqlite's
 //! version ladder is frozen, so it arrives there as a guarded extension with
 //! its own marker, recognized only in the exact shape of a version. Before it
 //! is installed the shape is the trigger the v47 step published under the
@@ -13,8 +18,11 @@ use std::sync::LazyLock;
 
 pub(crate) const SCHEMA: &str = include_str!("analysis_history_sweep.sql");
 pub(crate) const MIGRATION_V2: &str = include_str!("analysis_history_sweep_v2.sql");
+pub(crate) const MIGRATION_V3: &str = include_str!("analysis_history_sweep_v3.sql");
+/// The generation command dispatch expects to find, and recreates.
+pub(crate) const BEFORE_DISPATCH: i64 = 2;
 /// The generation every install reaches.
-pub(crate) const VERSION: i64 = 2;
+pub(crate) const VERSION: i64 = 3;
 pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_history_sweep_schema','analysis_history_sweep','analysis_requests_bound_terminal_history','analysis_requests_bound_terminal_generations','analysis_requests_terminal_generation') AND sql IS NOT NULL ORDER BY name";
 /// The marker's version when the one cursor row stands beside it, else 0:
 /// without the cursor the sweep would silently examine nothing.
@@ -25,10 +33,12 @@ pub(crate) const MARKER_SQL: &str =
 #[cfg(test)]
 pub(crate) const WINDOW: usize = 64;
 const TRIGGER: &str = "analysis_requests_bound_terminal_history";
-/// The tables the trigger reads; trigger text does not depend on the rest.
+/// The tables the migrations read; trigger text does not depend on the rest.
 const DEPENDENCIES: &str = "CREATE TABLE files(id INTEGER PRIMARY KEY, size, mtime); \
      CREATE TABLE analysis_requests(request_id TEXT PRIMARY KEY, file_id, source_size, source_mtime, \
-       component, pipeline_version, requested_generation, target_node_id, force_rebuild, state, updated_at_ms);";
+       component, pipeline_version, video_identity, requested_generation, target_node_id, force_rebuild, state, \
+       result_cache_key, updated_at_ms); \
+     CREATE TABLE cluster_fragment_index_jobs(cache_key, target_node_id);";
 
 /// The trigger the v47 step published, which this extension replaces.
 pub(crate) fn legacy_trigger() -> &'static str {
@@ -43,15 +53,12 @@ pub(crate) fn legacy_trigger() -> &'static str {
     *LEGACY
 }
 
-/// The statements that bring a catalogue at `version` to [`VERSION`].
+/// The statements that bring a catalogue at `version` to `target`.
 #[cfg(feature = "hiqlite-store")]
-pub(crate) fn migration_statements(version: Option<i64>) -> Vec<String> {
-    let migrations: &[&str] = match version {
-        None => &[SCHEMA, MIGRATION_V2],
-        Some(1) => &[MIGRATION_V2],
-        _ => unreachable!("validated terminal history sweep version"),
-    };
-    migrations
+pub(crate) fn migration_statements(version: Option<i64>, target: i64) -> Vec<String> {
+    let installed = usize::try_from(version.unwrap_or(0)).expect("validated sweep version");
+    let target = usize::try_from(target).expect("published sweep version");
+    [SCHEMA, MIGRATION_V2, MIGRATION_V3][installed..target]
         .iter()
         .flat_map(|migration| migration.split("-- next statement"))
         .map(str::trim)
@@ -79,7 +86,10 @@ fn shape_of(migrations: &[&str]) -> Vec<(String, String)> {
     rows(&conn).expect("history sweep shape")
 }
 
-static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(&[SCHEMA, MIGRATION_V2]));
+static SHAPE: LazyLock<Vec<(String, String)>> =
+    LazyLock::new(|| shape_of(&[SCHEMA, MIGRATION_V2, MIGRATION_V3]));
+static V2_SHAPE: LazyLock<Vec<(String, String)>> =
+    LazyLock::new(|| shape_of(&[SCHEMA, MIGRATION_V2]));
 static V1_SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(&[SCHEMA]));
 static LEGACY_SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(&[]));
 
@@ -101,6 +111,8 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
         Ok(None)
     } else if canonical(shape) == canonical(&SHAPE) {
         Ok(Some(VERSION))
+    } else if canonical(shape) == canonical(&V2_SHAPE) {
+        Ok(Some(2))
     } else if canonical(shape) == canonical(&V1_SHAPE) {
         Ok(Some(1))
     } else {
@@ -127,13 +139,22 @@ pub(crate) fn sqlite_version(conn: &rusqlite::Connection) -> Result<Option<i64>,
 }
 
 pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreError> {
-    if version(&rows(conn)?)? != Some(VERSION) {
+    verify_sqlite_at(conn, VERSION)
+}
+
+/// Requires exactly `expected`: a migration step checks the version that
+/// stood at its own ordinal.
+pub(crate) fn verify_sqlite_at(
+    conn: &rusqlite::Connection,
+    expected: i64,
+) -> Result<(), StoreError> {
+    if version(&rows(conn)?)? != Some(expected) {
         return Err(StoreError::Migration(
             "terminal history sweep schema missing".into(),
         ));
     }
     let count: i64 = conn.query_row(MARKER_SQL, [], |row| row.get(0))?;
-    if count != VERSION {
+    if count != expected {
         return Err(StoreError::Migration(
             "terminal history sweep marker or cursor missing".into(),
         ));

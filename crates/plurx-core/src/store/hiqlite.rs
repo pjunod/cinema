@@ -2555,12 +2555,21 @@ impl HiqliteAuthStore {
         store.install_dv_m7_outcome_schema(None).await?;
         store.install_dv_m7_supersession_schema(None).await?;
         store.install_apply_indexes_schema(None).await?;
-        store.install_analysis_history_sweep_schema(None).await?;
+        store
+            .install_analysis_history_sweep_schema(
+                None,
+                super::analysis_history_sweep::BEFORE_DISPATCH,
+            )
+            .await?;
         store.install_later_run_indexes(None).await?;
         // Last: the lease expand replaces the resource views the managed v7
         // step and the analysis source scope just installed.
         store.install_source_leases_schema(None, true).await?;
         store.install_background_job_dispatch(None).await?;
+        // Dispatch recreates the version 2 sweep trigger, so version 3 follows.
+        store
+            .install_analysis_history_sweep_schema(None, super::analysis_history_sweep::VERSION)
+            .await?;
         store.install_dvr_recording_airing_index(None).await?;
         store.install_subtitle_translation_indexes(None).await?;
         store.install_waiter_consumer_index(None).await?;
@@ -2810,11 +2819,20 @@ impl HiqliteAuthStore {
                     self.install_dv_m7_outcome_schema(admission).await?;
                     self.install_dv_m7_supersession_schema(admission).await?;
                     self.install_apply_indexes_schema(admission).await?;
-                    self.install_analysis_history_sweep_schema(admission)
-                        .await?;
+                    self.install_analysis_history_sweep_schema(
+                        admission,
+                        super::analysis_history_sweep::BEFORE_DISPATCH,
+                    )
+                    .await?;
                     self.install_later_run_indexes(admission).await?;
                     self.install_source_leases_schema(admission, false).await?;
                     self.install_background_job_dispatch(admission).await?;
+                    // Dispatch recreates the version 2 sweep trigger.
+                    self.install_analysis_history_sweep_schema(
+                        admission,
+                        super::analysis_history_sweep::VERSION,
+                    )
+                    .await?;
                     self.install_dvr_recording_airing_index(admission).await?;
                     self.install_subtitle_translation_indexes(admission).await?;
                     self.install_waiter_consumer_index(admission).await?;
@@ -5684,25 +5702,25 @@ impl HiqliteAuthStore {
 
     /// Terminal analysis history swept behind a replicated cursor. It
     /// replaces the trigger the frozen ladder's v47 step published, under
-    /// the same name; version 2 carries the whole retention rule.
+    /// the same name; version 2 carries the whole retention rule, and version
+    /// 3 installs only once command dispatch has recreated version 2.
     async fn install_analysis_history_sweep_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
+        target: i64,
     ) -> Result<(), StoreError> {
         admit_schema_migration(admission)?;
         let current = self.analysis_history_sweep_schema_version().await?;
-        if current == Some(super::analysis_history_sweep::VERSION) {
+        if current >= Some(target) {
             return Ok(());
         }
-        let statements = super::analysis_history_sweep::migration_statements(current)
+        let statements = super::analysis_history_sweep::migration_statements(current, target)
             .into_iter()
             .map(|sql| (sql, params!()))
             .collect::<Vec<_>>();
         admit_schema_migration(admission)?;
         let result = self.schema_migration_transaction(statements).await;
-        if self.analysis_history_sweep_schema_version().await?
-            == Some(super::analysis_history_sweep::VERSION)
-        {
+        if self.analysis_history_sweep_schema_version().await? >= Some(target) {
             return Ok(());
         }
         result?;

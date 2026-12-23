@@ -1861,6 +1861,9 @@ mod tests {
             // v167 adds the unconfirmed binding and unproved core columns;
             // the source-tail rewind drops them while nothing is unproved.
             "ADD COLUMN unconfirmed",
+            // v168 adds the history sweep's version 3 rules; the source-tail
+            // rewind restores the version-2 trigger and marker.
+            "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 3)",
         ];
 
         assert!(
