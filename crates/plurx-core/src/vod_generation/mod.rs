@@ -847,7 +847,39 @@ impl<S: Sink> GenerationRun<'_, S> {
         }
     }
 
+    /// Hand the generation one fragment per GOP, as its index counts them.
+    ///
+    /// A copy generation is placed and verified by weighing each fragment
+    /// against one index row, and the index pipe carries video alone, so its
+    /// fragments are single GOPs. This pipe's muxer also waits for audio
+    /// before it writes anything (`delay_moov`), and a keyframe that arrives
+    /// while it waits starts no fragment: a landing GOP shorter than the
+    /// audio's lag behind the seek is written together with the next one.
+    /// Such a fragment weighs two rows and matches neither, so it is cut back
+    /// into the fragments the index describes before anything measures it.
     async fn on_fragment(&mut self, fragment: Fragment) -> Result<(), Outcome> {
+        let (Some(_), Some(served), Some(video_id), None) = (
+            self.generation.index.as_ref(),
+            self.served.as_ref(),
+            self.video_id,
+            self.audio_segmenter.as_ref(),
+        ) else {
+            return self.on_gop_fragment(fragment).await;
+        };
+        let pieces = crate::fmp4::split_merged_gops(fragment, &served.tracks, video_id).map_err(
+            |error| {
+                Outcome::Failed(Failure::Stream(format!(
+                    "a fragment holding several GOPs could not be separated: {error}"
+                )))
+            },
+        )?;
+        for piece in pieces {
+            self.on_gop_fragment(piece).await?;
+        }
+        Ok(())
+    }
+
+    async fn on_gop_fragment(&mut self, fragment: Fragment) -> Result<(), Outcome> {
         self.check_fragment_retention(&fragment)?;
         // Before anything measures it. The landing matcher compares video
         // byte counts against the index, and the index for a converting

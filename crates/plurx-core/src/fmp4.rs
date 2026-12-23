@@ -7185,6 +7185,10 @@ impl PlannedAudioSegmenter {
 
 mod copied_audio;
 mod finish_budget;
+mod gop_split;
+#[cfg(any(test, feature = "fixtures"))]
+pub use gop_split::regrouped_fragment;
+pub use gop_split::split_merged_gops;
 mod finite_segmenter;
 mod prefix_budget;
 pub use copied_audio::{
