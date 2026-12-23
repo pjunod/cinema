@@ -5534,8 +5534,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/source_custody.rs" = 6
 "crates/plurxd-media-core/src/source_fence.rs" = 1
 "crates/plurxd-media-core/src/source_input.rs" = 2
-# PR2852 read-ahead bound: one test-only 50 ms poll, awaited in the test body,
-# waits for the charged bytes to settle. It owns no task or process.
 "crates/plurxd-media-core/src/source_input/tests.rs" = 15
 "crates/plurxd-media-core/src/source_probe.rs" = 18
 "crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 26
