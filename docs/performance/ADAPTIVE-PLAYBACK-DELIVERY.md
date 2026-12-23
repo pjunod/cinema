@@ -305,9 +305,7 @@ ordinary and trial producers. Both values must be positive and fit inside the
 parent. The memory value must be a host page multiple. Use an explicit
 `PLURX_NATIVE_CGROUP_ROOT` dedicated to this daemon. The factory must find
 its originally pinned parent clean at first use, and this daemon needs exclusive
-controller and task migration authority throughout the factory lifetime. Never
-give one delegated root to two installations: each start removes the empty
-`plurx-<UUID>` cgroups that it finds there. With
+controller and task migration authority throughout the factory lifetime. With
 the override absent, each leaf still takes the parent's entire ceiling and
 producers serialize. The override carries no automatic sizing or qualification
 claim. Actual entry, cleanup, and node and parent capacity checks still apply.
