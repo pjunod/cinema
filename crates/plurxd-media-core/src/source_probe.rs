@@ -430,7 +430,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut refit: Option<refit_work::RefitTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut refit_turns = refit_work::RefitTurns::default();
+    let mut refit_turns = refit_work::MethodTurns::default();
     // The DV levels pass is the lowest-priority occupant of the same lane: it
     // starts only when neither a title scan nor an F+ fit does, and yields to
     // all of them and to ordinary probes. The audio equivalence read runs in

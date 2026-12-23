@@ -494,6 +494,15 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 90
+      - name: Publish the plurx-object-render receipt
+        if: always() && steps.verdict.outputs.key_plurx_object_render != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurx-object-render-${{ steps.verdict.outputs.key_plurx_object_render }}
+          path: target/rust-units/receipts/plurx-object-render/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
       - name: Publish the plurx-pgs receipt
         if: always() && steps.verdict.outputs.key_plurx_pgs != ''
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -671,7 +680,7 @@ jobs:
     name: "Rust units: merge-base check of failures"
     needs: verdict
     if: github.server_url != 'https://github.com' && (always() && needs.verdict.outputs.failures == 'true')
-    runs-on: [ci-nonvoter-compile-amd64]
+    runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
       options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096

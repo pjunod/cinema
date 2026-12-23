@@ -459,6 +459,22 @@ impl OwnedPhysicalGraph {
         }
     }
 
+    /// Observe whether the original root has exited, without reaping it. This
+    /// grants no root, pipe or job closure: the original wait still owns them.
+    #[cfg(target_os = "linux")]
+    pub(in crate::adaptive_resources) async fn peek_root_exit(
+        &self,
+        root: GraphRoot,
+    ) -> io::Result<Option<std::process::ExitStatus>> {
+        let custody = self.custody();
+        let mut members = custody.members.lock().await;
+        let member = root_member(custody, &mut members, root)?;
+        match member.exit_status {
+            Some(status) => Ok(Some(status)),
+            None => member.child.peek_exit(),
+        }
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "Original root/task/acquisition IDs, durable arm, parser work and fixed image are validated and transferred atomically; retain the explicit original owners instead of an additional staged owner."

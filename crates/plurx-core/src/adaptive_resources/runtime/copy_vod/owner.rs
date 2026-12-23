@@ -154,6 +154,18 @@ fn known_copy_memory(
     Ok((task, total))
 }
 
+/// How much media the original copy parser has received, and whether it is
+/// holding its pipe because the bounded resident window has no room. A held
+/// parser makes no progress on purpose, so an observer must not time it.
+///
+/// Media arrives one keyframe interval at a time, so a healthy copy can be
+/// silent for as long as the longest interval its segment contract admits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopyProducerProgress {
+    pub received_ms: i64,
+    pub waiting_for_room: bool,
+}
+
 /// The original producer selector. Dropping it cannot refund the journaled
 /// role; the runtime retains native cells and transition IDs across waits.
 pub struct CopyVodOwner {
@@ -171,6 +183,7 @@ pub struct CopyVodOwner {
     app_state: Arc<super::super::finite_lifetime::FiniteAppState>,
     cleanup_custody: Arc<CopyCleanupCustody>,
     progress: Arc<tokio::sync::Notify>,
+    producer_progress: tokio::sync::watch::Receiver<CopyProducerProgress>,
     // Last: this guard observes destruction of the rich owner fields above.
     _app_guard: Arc<super::super::finite_lifetime::FiniteAppGuard>,
 }
@@ -325,6 +338,7 @@ pub struct CopyOutput {
     playlist_commit: Arc<tokio::sync::Mutex<()>>,
     playlist_capacity: usize,
     target_seconds: u32,
+    producer_progress: tokio::sync::watch::Receiver<CopyProducerProgress>,
     _app_guard: Arc<super::super::finite_lifetime::FiniteAppGuard>,
 }
 /// Journal-known but not yet visible through HTTP. The rolling actor must
@@ -342,6 +356,11 @@ impl CopyOutput {
     pub fn directory_path(&self) -> &Path {
         &self.directory_path
     }
+    /// Follow the original parser's production. The channel closes when the
+    /// parser's sink is gone; its result is a separate observation.
+    pub fn producer_progress(&self) -> tokio::sync::watch::Receiver<CopyProducerProgress> {
+        self.producer_progress.clone()
+    }
     /// Observe only the original registered parser result. The owner retains
     /// actual root, pipe, native jobs and typed retirement separately.
     pub async fn wait_producer_result(
@@ -354,6 +373,20 @@ impl CopyOutput {
             .await
             .map_err(FiniteVodError::from)?;
         Ok(CopyProductionResult::from_terminal(summary))
+    }
+    /// Observe the original root's real exit status without reaping it, so
+    /// the owner's join and closure checks are unchanged. `None` when it has
+    /// not exited by `deadline` or its owner has begun closing it.
+    pub async fn wait_producer_exit(&self, deadline: Instant) -> Option<std::process::ExitStatus> {
+        loop {
+            match self.runtime.peek_copy_root_exit(&self.preparation, 0).await {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Ok(None) | Err(_) => return None,
+            }
+        }
     }
     /// A scratch object can exist before the bounded copy sink commits the
     /// playlist that names it. Only a journal-known playlist revision makes
@@ -720,6 +753,7 @@ impl CopyVodOwner {
             playlist_commit: Arc::clone(&self.playlist_commit),
             playlist_capacity: self.playlist_capacity,
             target_seconds: self.target_seconds,
+            producer_progress: self.producer_progress.clone(),
             _app_guard: Arc::clone(&self._app_guard),
         }
     }
@@ -1351,6 +1385,7 @@ impl NodeResourceRuntime {
             let produced_playlist = sink.produced_playlist_handle();
             let served_playlist = sink.served_playlist_handle();
             let playlist_commit = sink.publication_gate_handle();
+            let producer_progress = sink.progress_handle();
             let work = CopyWork {
                 sink,
                 source: parser_source,
@@ -1391,6 +1426,7 @@ impl NodeResourceRuntime {
                 app_state: Arc::clone(&app_state),
                 cleanup_custody,
                 progress,
+                producer_progress,
                 _app_guard: app_guard,
             })
         })();

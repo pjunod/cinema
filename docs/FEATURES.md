@@ -710,6 +710,8 @@ and [PLAYBACK.md](PLAYBACK.md).
   disk conversion asks for it; it shows as "Dolby Vision F+ curve fit" in
   Activity, resumes after a preemption, and a failed or cancelled title is not
   refit again until its file changes or you retry.
+  Recently played or added titles go first. While a switch is on, a quick fit
+  from a sample of the title's pictures serves until the full fit replaces it.
 - **Permanent conversion** (Profile 7 to 8.1 on disk) is the admin-only
   library action described in §12; it waits for a current fit or recorded
   refusal before dropping an enhancement layer.
@@ -778,6 +780,12 @@ Android and Linux players follow the same decisions.
   last 30% as the last chapter; skipping a tail region finishes the item.
 - **Auto-skip** (opt-in, per user, default off) skips intros and credits, never
   previews.
+- **Pictures on the seek bar.** Moving along the bar shows a small picture of
+  the target next to its time, in ordinary colours for HDR and Dolby Vision too.
+  An idle server makes them ahead of time, newest titles first and sooner for a
+  title someone opened; until then, and for offline downloads and Live TV, the
+  time shows alone. Settings → Playback → **Show pictures on the seek bar**
+  ([SCRUB-PREVIEWS.md](server/SCRUB-PREVIEWS.md)).
 - **Seek** is native for direct play; remux and transcode restart the server
   stream at the offset. On foldable Android the player uses the hinge, and
   folding does not restart playback.

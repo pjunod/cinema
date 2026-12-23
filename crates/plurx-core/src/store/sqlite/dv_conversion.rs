@@ -1861,6 +1861,9 @@ mod tests {
             // v167 adds the unconfirmed binding and unproved core columns;
             // the source-tail rewind drops them while nothing is unproved.
             "ADD COLUMN unconfirmed",
+            // v168 adds only the maintenance indexes; the source-tail rewind
+            // drops them first.
+            "CREATE INDEX background_job_waiters_retry_due",
         ];
 
         assert!(

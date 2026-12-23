@@ -22,6 +22,7 @@ package.preload['mp'] = function() return {
         return P[n]
     end,
     set_property_native=function(n,v)
+        if n=='input-builtin-dragging' then P[n]=v; return end
         assert(n=='user-data/cinema-controls')
         assert(v.shown==not overlay.removed)
         visibility_writes=visibility_writes+1
@@ -65,23 +66,47 @@ local function down(x,y) move(x,y); assert(bindings['cinema-click'],'click targe
 local function up(x,y) move(x,y); assert(bindings['cinema-click'],'release capture')( {event='up'} ) end
 local function click(x,y) down(x,y);up(x,y) end
 local function reset() commands={}; events['file-loaded']() end
-local function last() return commands[#commands] end
+-- Letting go of a scrub tells the launcher to stop fetching for it; that word
+-- is counted only where it is the subject.
+local function let_go(c) return c[2]=='cinema-scrub' and c[3]=='none' end
+local function last() for i=#commands,1,-1 do if not let_go(commands[i]) then return commands[i] end end end
 local function eq(a,b) assert(a==b,tostring(a)..' ~= '..tostring(b)) end
+-- What a scrub sent besides asking for its picture, which is no part of a seek.
+local function acted() local n=0; for _,c in ipairs(commands) do if not (c[2]=='cinema-scrub' or c[1]:find('^overlay%-')) then n=n+1 end end; return n end
 -- A live film position uses origin + time; duration stays the full two hours.
 assert(overlay.data:find('1:05',1,true)); assert(overlay.data:find('2:00:00',1,true))
 -- Scrubbing previews only, then delegates an unavailable film position on release.
-down(640,634); eq(#commands,0); assert(overlay.data:find('Enter to seek',1,true))
+down(640,634); eq(acted(),0); assert(overlay.data:find('Enter to seek',1,true))
 up(640,634); eq(last()[1],'script-message'); eq(last()[2],'osc-film-seek'); eq(tonumber(last()[3]),3600)
 -- A target inside the held range seeks on the local stream, without adding origin twice.
 reset(); local x=90+1100*72/7200; down(x,634);up(x,634)
 eq(last()[1],'seek'); assert(math.abs(last()[2]-12)<0.001);eq(last()[3],'absolute+exact')
+-- A scrub asks for its sheet once, draws its tile from the sheet's file, and
+-- takes the picture down with the preview. It is never part of the seek.
+local function sent(name) local n,found=0; for _,c in ipairs(commands) do if c[1]==name and not let_go(c) then n=n+1;found=c end end; return n,found end
+local SCRUB='user-data/cinema-scrub'
+reset();down(640,634);local n,ask=sent('script-message');eq(n,1);eq(ask[2],'cinema-scrub');eq(ask[3],'-1');press('escape');up(640,634)
+n=0; for _,c in ipairs(commands) do if let_go(c) then n=n+1 end end; eq(n,1)
+P[SCRUB]={interval_ms=10000,tile_width=320,tile_height=180,columns=5,rows=5,tile_count=720,ready_tiles=720,sheets={}}
+reset();down(640,634);move(641,634);n,ask=sent('script-message');eq(n,1);eq(ask[3],'14');eq((sent('overlay-add')),0)
+P[SCRUB].sheets['14']='/run/sheet.bgra';for _,f in ipairs(watchers[SCRUB]) do f() end;drain()
+-- 1:00:06 is tile 360: sheet 14, column 0, row 2, centred on the pointer.
+local _,add=sent('overlay-add');eq(add[3],math.floor(641-160));eq(add[4],720-132-180);eq(add[5],'/run/sheet.bgra')
+eq(add[6],2*180*1600*4);eq(add[7],'bgra');eq(add[8],320);eq(add[9],180);eq(add[10],6400)
+n=sent('overlay-add');P['time-pos']=6;watchers['time-pos'][1]();drain();eq((sent('overlay-add')),n)
+up(641,634);n,ask=sent('script-message');eq(ask[2],'osc-film-seek');eq((sent('overlay-remove')),1);P['time-pos']=5
+-- At the ends the picture stays in the window; one too small shows the time alone.
+reset();down(91,634);_,add=sent('overlay-add');eq(add,nil);P[SCRUB].sheets['0']='/run/zero.bgra';move(90,634);_,add=sent('overlay-add');eq(add[3],8);eq(add[6],0);press('escape');up(90,634)
+eq((sent('overlay-remove')),1)
+width,height=640,200;reset();mx,my=25,176;down(25,176);assert(overlay.data:find('Enter to seek',1,true));eq((sent('overlay-add')),0);press('escape');up(25,176)
+width,height=1280,720;P[SCRUB]=nil
 -- Cancel an unfinished scrub without issuing a seek.
-reset();down(640,634);press('escape');up(640,634);eq(#commands,0)
+reset();down(640,634);press('escape');up(640,634);eq(acted(),0)
 -- Relative transport buttons also cross the live stream's origin via the launcher.
 reset();click(98,681);eq(last()[1],'script-message');eq(tonumber(last()[3]),55)
 -- Keyboard seeking previews until Enter. Escape discards it.
 reset();press('tab');press('tab');press('tab'); -- timeline is third after header buttons
-press('right');eq(#commands,0);press('escape');eq(#commands,0)
+press('right');eq(acted(),0);press('escape');eq(acted(),0)
 press('right');press('enter');eq(last()[1],'seek');eq(last()[2],15)
 -- Without timeline focus, arrows seek immediately, even when chrome was hidden.
 reset();press('right');eq(last()[1],'seek');eq(last()[2],15)
@@ -609,6 +634,10 @@ test('renders_coalesce_so_a_slow_render_cannot_starve_the_hide_timer',function()
     drain();eq(overlay.renders,before+1)
     -- The click binding a frame adds or removes reaches mpv in that same pass.
     move(0,360);assert(not bindings['cinema-click'])
+    -- Over a control mpv must not take the drag to move the window with.
+    eq(P['input-builtin-dragging'],true)
+    move(640,634);assert(bindings['cinema-click']);eq(P['input-builtin-dragging'],false)
+    move(0,360);eq(P['input-builtin-dragging'],true)
     local flushed=flushes;move(780,681);assert(bindings['cinema-click']);assert(flushes>flushed,'binding flushed')
     flushed=flushes;move(0,360);assert(not bindings['cinema-click']);assert(flushes>flushed,'unbinding flushed')
     -- mpv's loop at 24 fps with two property changes per frame, each render
