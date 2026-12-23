@@ -1,0 +1,9 @@
+# A recognizer that ignored the supplied audio listened to the room, and its
+# silence or speech was taken as the film's captions.
+[[fixes]]
+id = "android.device-captions-unread-audio"
+commits = ["a03ff2fcb521e0cbe87617c3df3a4083cbbaaa0f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/DeviceRecognition.kt"
+source_anchor = "internal suspend fun deviceRecognition("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DeviceRecognitionTest.kt"
+test_anchor = "fun anyAnswerWithoutReadingTheAudioRefusesTheRecognizer()"
