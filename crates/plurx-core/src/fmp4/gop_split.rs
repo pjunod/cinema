@@ -476,4 +476,299 @@ mod tests {
         );
         assert_eq!(bytes_of(last, 2), payload[28..]);
     }
+
+    /// A box around `body`.
+    fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// One video sample as FFmpeg's `trun` states it: size, composition
+    /// offset, and whether it is a keyframe. Duration is the `tfhd` default.
+    #[derive(Clone, Copy)]
+    struct Picture {
+        size: u32,
+        cto: i32,
+        key: bool,
+    }
+
+    /// How FFmpeg's mov muxer says which samples of a run are keyframes.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Shape {
+        /// One `trun` with a flags field per sample (`0x000e01`): what the
+        /// muxer writes when a run's samples do not share their flags.
+        PerSampleFlags,
+        /// A `trun` per GOP, each naming only its first sample's flags
+        /// (`0x000a05`) over the `tfhd` default.
+        RunPerGop,
+    }
+
+    /// A multi-GOP fragment serialised the way FFmpeg writes one under
+    /// `default_base_moof+delay_moov`: a `tfhd` carrying the default
+    /// duration, size and (non-sync) flags, version-1 `trun`s with signed
+    /// composition offsets, and the audio `traf` last. Parsed by the reader's
+    /// own `parse_moof`, with nothing taken from `build`.
+    fn ffmpeg_shaped(shape: Shape) -> (Fragment, Vec<u8>, Vec<u8>) {
+        let pictures = [
+            Picture {
+                size: 5,
+                cto: 2002,
+                key: true,
+            },
+            Picture {
+                size: 3,
+                cto: 2002,
+                key: true,
+            },
+            Picture {
+                size: 2,
+                cto: 3003,
+                key: false,
+            },
+            Picture {
+                size: 4,
+                cto: -1001,
+                key: false,
+            },
+        ];
+        let audio = [(6432u32, 3u32), (1024, 2)];
+        let video_payload: Vec<u8> = (0..14u8).collect();
+        let audio_payload: Vec<u8> = (100..105u8).collect();
+
+        let runs: Vec<&[Picture]> = match shape {
+            Shape::PerSampleFlags => vec![&pictures[..]],
+            Shape::RunPerGop => vec![&pictures[..1], &pictures[1..]],
+        };
+        // Serialise twice: the second pass knows where the payload starts.
+        let mut bytes = Vec::new();
+        let mut moof_len = 0usize;
+        for _ in 0..2 {
+            let mut video_traf = Vec::new();
+            let mut tfhd = 0x0002_0038u32.to_be_bytes().to_vec();
+            tfhd.extend_from_slice(&1u32.to_be_bytes());
+            tfhd.extend_from_slice(&1001u32.to_be_bytes());
+            tfhd.extend_from_slice(&5u32.to_be_bytes());
+            tfhd.extend_from_slice(&DELTA.to_be_bytes());
+            video_traf.extend(boxed(b"tfhd", &tfhd));
+            let mut tfdt = 0x0100_0000u32.to_be_bytes().to_vec();
+            tfdt.extend_from_slice(&10_000u64.to_be_bytes());
+            video_traf.extend(boxed(b"tfdt", &tfdt));
+            let mut at = moof_len + 8;
+            for run in &runs {
+                let flags: u32 = match shape {
+                    Shape::PerSampleFlags => 0x0100_0e01,
+                    Shape::RunPerGop => 0x0100_0a05,
+                };
+                let mut trun = flags.to_be_bytes().to_vec();
+                trun.extend_from_slice(&(run.len() as u32).to_be_bytes());
+                trun.extend_from_slice(&(at as i32).to_be_bytes());
+                if shape == Shape::RunPerGop {
+                    assert!(run[0].key && run[1..].iter().all(|picture| !picture.key));
+                    trun.extend_from_slice(&KEY.to_be_bytes());
+                }
+                for picture in run.iter() {
+                    trun.extend_from_slice(&picture.size.to_be_bytes());
+                    if shape == Shape::PerSampleFlags {
+                        let flags = if picture.key { KEY } else { DELTA };
+                        trun.extend_from_slice(&flags.to_be_bytes());
+                    }
+                    trun.extend_from_slice(&picture.cto.to_be_bytes());
+                    at += picture.size as usize;
+                }
+                video_traf.extend(boxed(b"trun", &trun));
+            }
+            let mut audio_traf = Vec::new();
+            let mut tfhd = 0x0002_0038u32.to_be_bytes().to_vec();
+            tfhd.extend_from_slice(&2u32.to_be_bytes());
+            tfhd.extend_from_slice(&1024u32.to_be_bytes());
+            tfhd.extend_from_slice(&3u32.to_be_bytes());
+            tfhd.extend_from_slice(&KEY.to_be_bytes());
+            audio_traf.extend(boxed(b"tfhd", &tfhd));
+            let mut tfdt = 0x0100_0000u32.to_be_bytes().to_vec();
+            tfdt.extend_from_slice(&20_000u64.to_be_bytes());
+            audio_traf.extend(boxed(b"tfdt", &tfdt));
+            let mut trun = 0x0000_0301u32.to_be_bytes().to_vec();
+            trun.extend_from_slice(&(audio.len() as u32).to_be_bytes());
+            trun.extend_from_slice(&(at as i32).to_be_bytes());
+            for (duration, size) in audio {
+                trun.extend_from_slice(&duration.to_be_bytes());
+                trun.extend_from_slice(&size.to_be_bytes());
+            }
+            audio_traf.extend(boxed(b"trun", &trun));
+
+            let mut moof = boxed(b"mfhd", &[0, 0, 0, 0, 0, 0, 0, 7]);
+            moof.extend(boxed(b"traf", &video_traf));
+            moof.extend(boxed(b"traf", &audio_traf));
+            bytes = boxed(b"moof", &moof);
+            moof_len = bytes.len();
+        }
+        let mut payload = video_payload.clone();
+        payload.extend_from_slice(&audio_payload);
+        bytes.extend(boxed(b"mdat", &payload));
+        let parsed = parse_moof(&bytes[..moof_len], 8, &tracks()).expect("an FFmpeg-shaped moof");
+        let fragment = Fragment {
+            mdat_payload: moof_len + 8..bytes.len(),
+            bytes,
+            tracks: parsed,
+        };
+        (fragment, video_payload, audio_payload)
+    }
+
+    #[test]
+    fn a_fragment_as_ffmpeg_writes_it_is_separated_in_either_trun_shape() {
+        for shape in [Shape::PerSampleFlags, Shape::RunPerGop] {
+            let (merged, video_payload, audio_payload) = ffmpeg_shaped(shape);
+            let parsed = merged.track(1).expect("video");
+            assert_eq!(
+                parsed.runs.len(),
+                if shape == Shape::RunPerGop { 2 } else { 1 }
+            );
+            assert!(parsed.runs.iter().all(|run| run.version == 1));
+            let pieces = split_merged_gops(merged, &tracks(), 1).expect("splitting");
+            assert_eq!(pieces.len(), 2);
+
+            let first = pieces[0].track(1).expect("video");
+            assert_eq!(first.base_decode_time, 10_000);
+            let seen: Vec<(u32, u32, u32, i64)> = first
+                .samples()
+                .map(|s| (s.duration, s.size, s.flags, s.cto))
+                .collect();
+            assert_eq!(seen, vec![(1001, 5, KEY, 2002)]);
+            assert_eq!(bytes_of(&pieces[0], 1), video_payload[..5]);
+            assert!(pieces[0].track(2).is_none());
+
+            let second = pieces[1].track(1).expect("video");
+            assert_eq!(second.base_decode_time, 11_001);
+            let seen: Vec<(u32, u32, u32, i64)> = second
+                .samples()
+                .map(|s| (s.duration, s.size, s.flags, s.cto))
+                .collect();
+            assert_eq!(
+                seen,
+                vec![
+                    (1001, 3, KEY, 2002),
+                    (1001, 2, DELTA, 3003),
+                    (1001, 4, DELTA, -1001)
+                ],
+                "the second piece starts on the sync sample and keeps signed offsets"
+            );
+            assert!(second.runs.iter().all(|run| run.version == 1));
+            assert_eq!(bytes_of(&pieces[1], 1), video_payload[5..]);
+
+            let audio = pieces[1]
+                .track(2)
+                .expect("the audio stays with the last GOP");
+            assert_eq!(audio.base_decode_time, 20_000);
+            let seen: Vec<(u32, u32, u32)> = audio
+                .samples()
+                .map(|s| (s.duration, s.size, s.flags))
+                .collect();
+            assert_eq!(seen, vec![(6432, 3, KEY), (1024, 2, KEY)]);
+            assert_eq!(bytes_of(&pieces[1], 2), audio_payload);
+        }
+    }
+
+    /// Every unit of a pipe: its init's tracks and its fragments.
+    fn read_pipe(feed: &[u8]) -> (Vec<Track>, Vec<Fragment>) {
+        let mut reader = crate::fmp4::FragmentReader::new();
+        reader.push(feed);
+        let mut tracks = Vec::new();
+        let mut fragments = Vec::new();
+        while let Some(unit) = reader.next_unit().expect("parsing the pipe") {
+            match unit {
+                crate::fmp4::Unit::Init(init) => tracks = init.tracks.clone(),
+                crate::fmp4::Unit::Fragment(fragment) => fragments.push(fragment),
+                crate::fmp4::Unit::Trailer => {}
+            }
+        }
+        (tracks, fragments)
+    }
+
+    /// The real thing. The copy pipe's own muxer flags over `short-gop`, with
+    /// the audio input held back 3.6 s: four keyframes, one of them a GOP of a
+    /// single picture, reach the muxer while its audio track is empty, and it
+    /// writes all four GOPs as its first fragment. Separated, they are the
+    /// fragments the same muxer writes when the audio is there from the start.
+    #[test]
+    fn ffmpegs_own_merged_first_fragment_separates_into_its_ordinary_fragments() {
+        use crate::testfixtures;
+        let source = testfixtures::source("short-gop");
+        let mut command = std::process::Command::new(testfixtures::ffmpeg());
+        command
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&source)
+            .args(["-itsoffset", "3.6", "-i"])
+            .arg(&source)
+            .args(["-map", "0:v:0", "-map", "1:a:0", "-sn", "-c:v", "copy"])
+            .args(["-tag:v", "hvc1"])
+            .args(["-bsf:v", "filter_units=remove_types=32-34"])
+            .args(["-c:a", "aac", "-b:a", "256k"])
+            .args(["-avoid_negative_ts", "make_zero"])
+            .args([
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+            ])
+            .args(["-use_editlist", "0", "-f", "mp4", "pipe:1"]);
+        let (tracks, delayed) = read_pipe(&testfixtures::run(&mut command));
+        let (_, ordinary) = read_pipe(&testfixtures::pipe("short-gop"));
+        let video = tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Video)
+            .expect("a video track")
+            .id;
+        let audio = tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Audio)
+            .expect("an audio track")
+            .id;
+
+        let merged = delayed[0].clone();
+        let merged_video = merged.track(video).expect("video");
+        let gops = merged_video.samples().filter(|s| s.is_sync()).count();
+        assert_eq!(
+            gops, 4,
+            "this ffmpeg did not hold its first fragment back for the audio"
+        );
+        let merged_audio = merged.track(audio).expect("audio").clone();
+
+        let pieces = split_merged_gops(merged.clone(), &tracks, video).expect("splitting");
+        assert_eq!(pieces.len(), 4);
+        let mut decode = merged_video.base_decode_time;
+        for (at, piece) in pieces.iter().enumerate() {
+            let ours = piece.track(video).expect("every piece carries video");
+            let theirs = ordinary[at].track(video).expect("an ordinary fragment");
+            assert_eq!(ours.base_decode_time, decode, "piece {at}");
+            decode += ours.duration();
+            let shape = |track: &crate::fmp4::TrackFragment| -> Vec<(u32, bool, i64)> {
+                track
+                    .samples()
+                    .map(|s| (s.size, s.is_sync(), s.cto))
+                    .collect()
+            };
+            assert_eq!(shape(ours), shape(theirs), "piece {at}");
+            assert_eq!(bytes_of(piece, video), bytes_of(&ordinary[at], video));
+            assert_eq!(piece.track(audio).is_some(), at == 3, "piece {at}");
+        }
+        assert_eq!(
+            pieces
+                .iter()
+                .map(|p| p.track(video).expect("video").sample_count())
+                .collect::<Vec<_>>(),
+            vec![42, 42, 1, 42]
+        );
+        let kept = pieces[3].track(audio).expect("audio");
+        assert_eq!(kept.base_decode_time, merged_audio.base_decode_time);
+        assert_eq!(
+            kept.samples()
+                .map(|s| (s.duration, s.size))
+                .collect::<Vec<_>>(),
+            merged_audio
+                .samples()
+                .map(|s| (s.duration, s.size))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(bytes_of(&pieces[3], audio), bytes_of(&merged, audio));
+    }
 }

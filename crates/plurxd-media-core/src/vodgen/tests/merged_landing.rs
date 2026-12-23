@@ -51,14 +51,19 @@ async fn short_gop_film() -> ShortGopFilm {
         .iter()
         .position(|row| row.duration * 2 < film.index.rows[0].duration / 10)
         .expect("the fixture has a one-picture GOP");
-    for row in short_row..short_row + LANDING_WINDOW + 1 {
+    for (fragment, row) in fragments
+        .iter()
+        .zip(&film.index.rows)
+        .skip(short_row)
+        .take(LANDING_WINDOW + 1)
+    {
         assert_eq!(
-            fragments[row]
+            fragment
                 .track(film.video_id)
                 .expect("a video fragment")
                 .byte_len(),
-            film.index.rows[row].video_bytes as usize,
-            "pipe fragment {row} is index row {row}"
+            row.video_bytes as usize,
+            "each pipe fragment is its index row"
         );
     }
     let (start_entry, target_row) = film
@@ -208,4 +213,103 @@ async fn a_separated_landing_gop_serves_what_separate_fragments_serve() {
             separate.0
         );
     }
+}
+
+/// The seek's own entry begins at the one-picture GOP: nothing is discarded,
+/// the separated GOP opens the segment and its audio follows in the next.
+#[tokio::test]
+async fn an_entry_that_begins_at_the_short_landing_gop_is_served() {
+    let mut short = short_gop_film().await;
+    // The fixture's three-second floor plans no cut at the one-picture GOP;
+    // a one-second floor cuts in front of it.
+    short.film.policy = CutPolicy::new(1, 1, 48_000_000, 15, short.film.index.timescale);
+    short.film.plan = plurx_core::segplan::plan_copy(
+        &short.film.index,
+        &short.film.policy,
+        &TrackDurations {
+            video_ms: 12_000,
+            audio_ms: 12_000,
+            audio_bits_per_second: 256_000,
+        },
+    );
+    let film = &short.film;
+    let start_entry = film
+        .plan
+        .entries
+        .iter()
+        .position(|entry| {
+            entry.kind == PlanEntryKind::Video
+                && entry_row(&film.index, entry) == Some(short.short_row)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "no entry begins at row {}: {:?}",
+                short.short_row,
+                film.plan
+                    .entries
+                    .iter()
+                    .map(|entry| entry_row(&film.index, entry))
+                    .collect::<Vec<_>>()
+            )
+        }) as u32;
+    assert!(start_entry > 0);
+    let full = MemSink::default();
+    let outcome = run(&film.feed[..], generation(film, 0), &full, "full").await;
+    assert!(matches!(outcome, Outcome::Ran { .. }), "{outcome:?}");
+    let full = full.taken();
+
+    let mut served = Vec::new();
+    for (name, feed) in [
+        ("separate", short.separate_pipe()),
+        ("merged", short.merged_pipe()),
+    ] {
+        let sink = MemSink::default();
+        let outcome = run(&feed[..], generation(film, start_entry), &sink, name).await;
+        assert!(
+            matches!(outcome, Outcome::Ran { .. }),
+            "{name}: {outcome:?}"
+        );
+        served.push(sink.taken());
+    }
+    let writes = &served[1];
+    assert_eq!(writes[0].0, start_entry);
+    let entry = film.plan.entry(start_entry).expect("the entry");
+    assert_eq!(video_tfdt(&writes[0].1, film.video_id), entry.start_ticks);
+    let payload = video_payload_len(film, start_entry);
+    assert_eq!(
+        mdat_payload(&writes[0].1)[..payload],
+        mdat_payload(&full[start_entry as usize].1)[..payload]
+    );
+    assert!(served[0] == served[1], "merged and separate pipes differ");
+}
+
+/// Only the landing is separated. A fragment holding two GOPs after the
+/// generation has landed is not something the waiting muxer writes; it is
+/// passed through as it came and answers to its one index row, typed.
+#[tokio::test]
+async fn a_fragment_behind_the_landing_is_passed_through_untouched() {
+    let short = short_gop_film().await;
+    let film = &short.film;
+    let at = LANDING_WINDOW + 1;
+    assert!(short.fragments.len() > at + 2);
+    let all: Vec<u32> = short.tracks.iter().map(|track| track.id).collect();
+    let late = regrouped_fragment(
+        &short.tracks,
+        &[
+            (&short.fragments[at], &all[..]),
+            (&short.fragments[at + 1], &all[..]),
+        ],
+    )
+    .expect("writing a late two-GOP fragment");
+    let mut feed = film.feed[..fragment_boundary_cut(&film.feed, at)].to_vec();
+    feed.extend_from_slice(&late.bytes);
+    feed.extend_from_slice(&film.feed[fragment_boundary_cut(&film.feed, at + 2)..]);
+
+    let sink = MemSink::default();
+    let outcome = run(&feed[..], generation(film, 0), &sink, "late").await;
+    assert!(
+        matches!(outcome, Outcome::Failed(Failure::Landing(_))),
+        "{outcome:?}"
+    );
+    assert!(sink.taken().len() < film.plan.len());
 }

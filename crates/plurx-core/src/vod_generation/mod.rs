@@ -858,6 +858,11 @@ impl<S: Sink> GenerationRun<'_, S> {
     /// Such a fragment weighs two rows and matches neither, so it is cut back
     /// into the fragments the index describes before anything measures it.
     async fn on_fragment(&mut self, fragment: Fragment) -> Result<(), Outcome> {
+        // Only until the generation has landed: the muxer then holds a sample
+        // of every track, and each fragment answers to its own index row.
+        if self.segmenter.is_some() {
+            return self.on_gop_fragment(fragment).await;
+        }
         let (Some(_), Some(served), Some(video_id), None) = (
             self.generation.index.as_ref(),
             self.served.as_ref(),
