@@ -43,7 +43,8 @@ baseline does, so it carries old passes across the change.
 - The change alters an image, a limit, the environment or a command: leave it
   out. The continuation then refuses old passes until someone reviews a new
   baseline and `CURRENT_JOB` in `workspace_rust_continuation.py`.
-  `--write` drops the line unless you ask for it.
+  `--write` drops the line, and says so, unless you ask for it. The pin tests
+  stay red until that new baseline is in the same change.
 
 ## What needs a pin
 

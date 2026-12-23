@@ -54,7 +54,7 @@ PINNED_JOBS = {
 FULLY_PINNED = frozenset({'rust-units.yml'})
 # Artifacts a pinned job reads as evidence. An independent job may not upload one.
 EVIDENCE_ARTIFACTS = re.compile(r'official-rust|source-gate|effort-qualification|rust-units-'
-                                r'|native-adoption|web-unit-adoption|tv-navigation|formal-model')
+                                r'|rust-gate-|native-adoption|web-unit-adoption|tv-navigation|formal-model')
 _JOB_TITLE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_ ,/().-]*(?:\$\{\{ matrix\.[a-z_]+ \}\}\)?)?')
 _ARTIFACT = re.compile(r'[a-z][a-z0-9-]*(?:\$\{\{ (?:matrix|github)\.[a-z_]+ \}\}-?)*')
 WHOLE_FILES = ('.config/nextest.toml', 'rust-toolchain.toml', 'validation/evidence.py',
@@ -255,7 +255,7 @@ def workflow_slices(raw):
             roots.append(root)
             if root == 'jobs':
                 require(line == 'jobs:', 'workflow jobs are not a plain block')
-                in_jobs = True
+                in_jobs, scalar = True, None
                 continue
         elif in_jobs and indent < 4:
             job = re.fullmatch(r'  ([a-z][a-z0-9_]*):', line)
@@ -457,6 +457,9 @@ def main(argv=None):
         owner, name, raw = found[key]
         path = ROOT / pin_path(owner, name)
         path.parent.mkdir(parents=True, exist_ok=True)
+        before = path.read_text(encoding='ascii') if path.is_file() else ''
+        if 'stands-for' in before and not baseline:
+            print(f'{key} no longer stands for the reviewed baseline; see docs/ci/RECIPE-PINS.md')
         path.write_text(digest(raw) + '\n' + (f'stands-for {baseline}\n' if baseline else ''), encoding='ascii')
     remaining = problems()
     for problem in remaining:

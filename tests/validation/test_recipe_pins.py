@@ -293,6 +293,7 @@ class WorkflowTests(unittest.TestCase):
         step = '      - uses: https://data.forgejo.org/forgejo/upload-artifact@x\n        with:\n          name: {}\n'
         pins.check_job_edges('ci.yml', {**slices, 'badge': body + step.format('plain-${{ github.run_id }}').encode()})
         for upload in (step.format('${{ env.X }}'), step.format("a-${{ format('x') }}"), step.format('native-adoption-1'),
+                       step.format('rust-gate-${{ github.sha }}'),
                        step.format('tv-navigation-1'), step.replace('name: {}', 'path: x')):
             with self.subTest(upload=upload), self.assertRaises(ReceiptError):
                 pins.check_job_edges('ci.yml', {**slices, 'badge': body + upload.encode()})
@@ -389,11 +390,18 @@ class MergeTests(unittest.TestCase):
             [(ci, b'\n  cluster_wal:\n', b'\n  cluster_wal:\n    continue-on-error: false\n'),
              (fast, b'\n  android_compile:\n', b'\n  android_compile:\n    continue-on-error: false\n')])
 
+    def test_a_one_line_root_key_may_stand_above_the_jobs(self):
+        slices = pins.workflow_slices(b'name: ci\npermissions: read-all\njobs:\n  a:\n    name: x\n')
+        self.assertEqual(slices['a'], b'  a:\n    name: x\n')
+        with self.assertRaisesRegex(ReceiptError, 'continues a value'):
+            pins.workflow_slices(b'permissions: read-all\n  more\njobs:\n  a:\n    name: x\n')
+
     def test_a_review_claims_the_baseline_only_when_asked(self):
         path, base = self.repo / pins.pin_path('ci.yml', 'check'), workspace.DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE
         before = path.read_bytes()
-        with patch.object(pins, 'ROOT', self.repo), patch('builtins.print'):
+        with patch.object(pins, 'ROOT', self.repo), patch('builtins.print') as printed:
             self.assertEqual(pins.main(['--write', 'ci.yml/check']), 0)
+            self.assertIn('ci.yml/check no longer stands for', printed.call_args_list[0][0][0])
             self.assertEqual(path.read_bytes(), before[:65])
             self.assertEqual(pins.main(['--stands-for', base, '--write', 'ci.yml/check']), 0)
             self.assertEqual(path.read_bytes(), before)
