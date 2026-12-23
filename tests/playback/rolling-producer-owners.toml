@@ -5604,7 +5604,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 4
 "crates/plurxd-media-core/src/transcode/manager/produce.rs" = 7
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 40
-"crates/plurxd-media-core/src/transcode/manager/start.rs" = 12
+# The probe-graft regression bounds its wait for the refused planning owner to be refunded. Test only.
+"crates/plurxd-media-core/src/transcode/manager/start.rs" = 13
 "crates/plurxd-media-core/src/transcode/media_origin.rs" = 1
 "crates/plurxd-media-core/src/transcode/producer/attempt_child/settlement_tests.rs" = 1
 "crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs" = 5
