@@ -2183,6 +2183,16 @@ function cdpBrowserArgs(options, baseUrl, profile) {
   ].filter(Boolean);
 }
 
+// Heavy CI jobs share the runner's network namespace, where Chromium aborts its
+// open requests whenever another job's container adds or removes an interface.
+// On Linux it therefore starts without netlink. The filter is installed in the
+// browser's own process, which exec keeps as this spawn's child: plurxd lists
+// interfaces for itself and must not inherit it.
+function cdpBrowserCommand(executable, args) {
+  if (process.platform !== "linux") return [executable, args];
+  return ["python3", [path.join(ROOT, "scripts/playwright-node"), "--exec", executable, ...args]];
+}
+
 async function findOrCreateCdpPageTarget(jsonBase, baseUrl, request = fetch) {
   const response = await request(`${jsonBase}/json/list`, {
     signal: AbortSignal.timeout(CDP_JSON_TIMEOUT_MS),
@@ -2228,7 +2238,7 @@ class CdpDriver {
     const args = cdpBrowserArgs(this.options, this.baseUrl, profile);
     const logPath = path.join(this.runtime, "browser.log");
     this.log = fs.createWriteStream(logPath, { flags: "a" });
-    this.child = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"] });
+    this.child = spawn(...cdpBrowserCommand(executable, args), { stdio: ["ignore", "pipe", "pipe"] });
     this.child.stdout.pipe(this.log);
     let stderr = "";
     this.child.stderr.on("data", (chunk) => {
