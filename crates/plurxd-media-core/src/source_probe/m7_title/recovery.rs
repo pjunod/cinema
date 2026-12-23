@@ -195,7 +195,7 @@ impl NativeCompletion {
         {
             return Ok(());
         }
-        let probe = M7SourceProbe::from_probe_json(&context.demand.probe_json).map_err(string)?;
+        let probe = M7SourceProbe::from_probe_json(&context.demand.probe_json)?;
         if let Some(stored) = context
             .store
             .dv_m7_receipt(&self.binding, &probe)
