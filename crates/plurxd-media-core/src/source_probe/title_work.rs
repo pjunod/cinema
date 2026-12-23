@@ -72,6 +72,53 @@ fn ordinary_turn_may_take(demand: &TitleDemand, node_id: &str) -> bool {
             .is_none_or(|node| node == node_id)
 }
 
+/// Whether this node's `Requalify` turn may claim the title as it stands: its
+/// own reopen, or a queued job for no node in particular (an M7 reopen) over a
+/// current aggregate. That job holds the title's only job slot, so nothing
+/// else can be requested beside it: the turn measures this node's verdict
+/// under it and hands it back for its own work ([`verdict_only_yield`]).
+#[cfg(target_os = "linux")]
+fn requalify_turn_may_take(demand: &TitleDemand, node_id: &str) -> bool {
+    match demand.fel_head_target.as_deref() {
+        Some(node) => node == node_id,
+        None => {
+            !demand.playback_requested && demand.aggregate_current && demand.queued_job_id.is_some()
+        }
+    }
+}
+
+/// How a `Requalify` turn that borrowed an untargeted job ends: the verdict
+/// is measured, and the job goes back to the queue with its aggregate, for
+/// another node's verdict or the maintenance walk. Its own work (M7 hashes
+/// the whole source and may encode) must not run ahead of titles still
+/// waiting for a verdict.
+#[cfg(target_os = "linux")]
+fn verdict_only_yield(output: &TitleOutput, now: i64) -> JobSettlement {
+    JobSettlement::Yield {
+        error_code: Some("title_qualification_continuation".into()),
+        not_before_ms: now.saturating_add(1000),
+        checkpoint: Some(serde_json::json!({"fel_title_aggregate": output})),
+    }
+}
+
+/// The recipe a maintenance title job measures. A head's or the sweep's
+/// target measures its native recipe: the exact one a viewer's head names, or
+/// for the sweep's reopen whatever this node runs now. The reopen can wait
+/// days, over a deploy that changes the recipe; held to the recipe of the day
+/// it was queued, it ended with no verdict (file 5420, 2026-12-20).
+#[cfg(target_os = "linux")]
+fn maintenance_recipe(
+    demand: &TitleDemand,
+    prewarm_target: bool,
+) -> super::fel_qualification::MaintenanceRecipe<'_> {
+    use super::fel_qualification::MaintenanceRecipe;
+    if prewarm_target || demand.fel_head_target.is_some() {
+        MaintenanceRecipe::Native(demand.fel_head_recipe.as_deref())
+    } else {
+        MaintenanceRecipe::PendingOrNative
+    }
+}
+
 /// How long this node leaves a requested title it could not start alone.
 const PREPARED_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -311,23 +358,20 @@ impl TitleTask {
             // node's maintenance work (a `fel_requalification` waiter, no
             // deadline) and only this node claims it, so a claim refused for
             // a source reader stays queued and the stale pass keeps listing
-            // it for this node's later turns. A turn that finds it already
-            // reopened here claims it without requesting again: a refused
+            // it for this node's later turns. A turn that finds the title
+            // already open never requests again: a refused
             // claim retries every backoff, and the request is a replicated
             // write. The measurement only, on the existing aggregate (a
-            // non-prewarm target renders no head and runs no M7).
+            // non-prewarm target renders no head and runs no M7). A title
+            // whose one job is already queued for any node (an M7 reopen) is
+            // measured under that job: no reopen can be queued beside it.
             #[cfg(target_os = "linux")]
             TitleDispatch::Requalify(file_id) => {
-                let ours_now = |demand: &Option<plurx_core::store::dv_title_jobs::TitleDemand>| {
-                    demand.as_ref().is_some_and(|demand| {
-                        demand.fel_head_target.as_deref() == Some(state.node_id.as_str())
-                    })
-                };
                 let mut open = state
                     .store
                     .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
                     .await?;
-                if !ours_now(&open) {
+                if open.is_none() {
                     match state
                         .transcode
                         .request_native_fel_measurement(
@@ -352,18 +396,16 @@ impl TitleTask {
                         .store
                         .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
                         .await?;
+                    if open.is_none() {
+                        // Still settled: the request's own preconditions rule
+                        // the title out for now, so it waits the long retry.
+                        state.transcode.fel_requalification_unrequestable(file_id);
+                    }
                 }
-                let ours = open.filter(|demand| {
-                    demand.fel_head_target.as_deref() == Some(state.node_id.as_str())
-                });
-                if ours.is_none() {
-                    // Nothing reopened for this node: the request's own
-                    // preconditions rule the title out for now, or other
-                    // work (another node's reopen, an ordinary title scan)
-                    // holds its job until it settles. Either waits the long
-                    // retry, not the turn backoff.
-                    state.transcode.fel_requalification_unrequestable(file_id);
-                }
+                // Open for other work (another node measures it, a viewer
+                // waits on it): only the turn backoff, since that node's
+                // verdict may leave this one's still to be measured.
+                let ours = open.filter(|demand| requalify_turn_may_take(demand, &state.node_id));
                 (ours.into_iter().collect(), None)
             }
             // Targeted like the prewarm, without its FEL head request.
@@ -404,8 +446,8 @@ impl TitleTask {
                 (demands, Some(after))
             }
         };
-        // Not gated on an empty page: a helper-bundle change rebuilds the
-        // title backlog, so an idle-only pass would never run while it drains.
+        // Not gated on an empty page: a scanner change rebuilds the title
+        // backlog, so an idle-only pass would never run while it drains.
         #[cfg(target_os = "linux")]
         if dispatch == TitleDispatch::Maintenance && state.transcode.fel_stale_pass_due() {
             stale_fel_pass(state, &tools, &scanner).await;
@@ -657,6 +699,11 @@ impl TitleTask {
             let probe_revision = demand.probe_revision;
             #[cfg(target_os = "linux")]
             let playback_requested = demand.playback_requested;
+            // A borrowed job: this turn wants only its verdict.
+            #[cfg(target_os = "linux")]
+            let verdict_only = requalify && demand.fel_head_target.is_none();
+            #[cfg(not(target_os = "linux"))]
+            let verdict_only = false;
             #[cfg(target_os = "linux")]
             let task_tools = Arc::clone(&tools);
             // Idle admission also pays for stack slots in this branch. Keep
@@ -673,6 +720,7 @@ impl TitleTask {
                     active,
                     cancel.clone(),
                     Arc::clone(&yield_reason),
+                    verdict_only,
                 )
             });
             return Ok(Some(Self {
@@ -952,10 +1000,12 @@ async fn eligible_file(
 /// sources this daemon was built from and the tools it runs) and the fitted
 /// F+ table it saw. While no title work waits, reopen a bounded batch of
 /// titles with no recorded outcome, or refused (`unsupported`) under another
-/// identity or table, each with a queued title job; the next maintenance turn
+/// identity or table, each with a queued title job; a later maintenance turn
 /// runs them from their stored aggregate, without rescanning the title. The
 /// store marks each reopen so a title reopens at most once per identity and
-/// table.
+/// table. Only on an empty page, unlike the stale-FEL pass: an M7 outcome is
+/// a record of the experiment that no playback decision waits for, so it
+/// yields to every title still to be scanned or measured.
 async fn reopen_stale_m7_titles(state: &ProbeDeps, tools: &ToolSet) {
     if state.m7_experiment_dir.is_none() {
         return;
@@ -989,7 +1039,9 @@ async fn reopen_stale_m7_titles(state: &ProbeDeps, tools: &ToolSet) {
 /// first, read from their durable waiters, so a refused claim or a restart
 /// does not drop them. With FEL re-encoding off, or no FEL backend, the
 /// listing is emptied and this node's queued sweep reopens are ended: only
-/// this node may claim them, and it can no longer measure.
+/// this node may claim them, and while it cannot measure they would hold each
+/// title's one job from the nodes that can. Nothing is lost with them: the
+/// title stays stale, so the first pass that can measure lists it again.
 #[cfg(target_os = "linux")]
 async fn stale_fel_pass(state: &ProbeDeps, tools: &ToolSet, scanner: &str) {
     const STALE_LISTING: u32 = 128;
@@ -1197,7 +1249,10 @@ async fn execute(
     active: ActiveBackgroundJob,
     shutdown: CancellationToken,
     yield_reason: YieldReason,
+    verdict_only: bool,
 ) -> bool {
+    #[cfg(not(target_os = "linux"))]
+    let _ = verdict_only;
     // One new Arc allocation shares this SAME moved original admission with
     // its native/pipe cleanup. This lifetime carrier is no finite peak bound.
     let admission = Arc::new(admission);
@@ -1383,7 +1438,14 @@ async fn execute(
                     };
                 #[cfg(not(target_os = "linux"))]
                 let pending_here = false;
-                if pending_here {
+                #[cfg(target_os = "linux")]
+                let handed_back =
+                    (verdict_only && !pending_here).then(|| verdict_only_yield(&output, now_ms()));
+                #[cfg(not(target_os = "linux"))]
+                let handed_back: Option<JobSettlement> = None;
+                if handed_back.is_some() {
+                    handed_back
+                } else if pending_here {
                     Some(JobSettlement::Yield {
                         error_code: Some("fel_recipe_pending".into()),
                         not_before_ms: now_ms().saturating_add(5000),
@@ -1505,14 +1567,10 @@ async fn qualify_owned(
                 )
                 .await
             } else {
-                use super::fel_qualification::MaintenanceRecipe;
-                let recipe = if state.transcode.native_fel_head_target_file() == Some(file.id)
-                    || demand.fel_head_recipe.is_some()
-                {
-                    MaintenanceRecipe::Native(demand.fel_head_recipe.as_deref())
-                } else {
-                    MaintenanceRecipe::PendingOrNative
-                };
+                let recipe = maintenance_recipe(
+                    demand,
+                    state.transcode.native_fel_head_target_file() == Some(file.id),
+                );
                 let verdict = super::fel_qualification::qualify_maintenance_if_due(
                     deps,
                     file,

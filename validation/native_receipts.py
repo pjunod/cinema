@@ -164,11 +164,11 @@ BUILD_SPECS = {
     # The root layout cleanup moves the isolated Cargo workspaces from spikes/
     # to tests/workspaces/ (manifest paths and comments only); no native
     # recipe changes.
-    # Season air dates add their Node test to web-unit-check; no native recipe
-    # changes.
+    # Season air dates add their Node test to web-unit-check, and the slow-apply
+    # stage tests join cluster-wal-check; no native recipe changes.
     # cluster-daemon-check also runs the two-node adaptive test; no
     # native recipe changes.
-    'Makefile': 'f8006e4fc14642966dd1b1fc692a60981045dc9c0b771d8eea75e531d330772d',
+    'Makefile': '24949d6cfe7caa400d16e50dab09a5df1b012f09a482b177b8a69cdc5629d011',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -597,7 +597,8 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # Reviewed required-journey addition: Playback info topics, paging and Back
 # keep native focus. Selection, parsing and simulator are unchanged; the
 # Makefile pin already separates receipts from before this runner.
-CASE_RUNNER_SHA256 = 'b679c8b7d78055ffa6fcb88bb3aeb2680f7f2e32730a0934607dc6ebf567136a'
+# The hold menu journey is the same kind of addition.
+CASE_RUNNER_SHA256 = 'bb13b03b1dd893e0a069e0aa542678d944761fd585ae6c206cc54214af5050eb'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing

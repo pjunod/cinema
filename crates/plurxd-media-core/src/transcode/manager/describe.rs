@@ -1340,7 +1340,7 @@ impl TranscodeManager {
                 }
                 (Some(plurx_core::playback::HdrRoute::DolbyVisionRpu), Encoder::Vaapi) => {
                     self.dovi_passthrough
-                        && self.hdr10_passthrough_vaapi
+                        && self.hdr10_passthrough_vaapi()
                         && self
                             .vaapi_hdr10_source_fits(
                                 file.expect("the matched route has a file"),
@@ -1352,7 +1352,7 @@ impl TranscodeManager {
                     self.hdr10_passthrough && self.hdr10_passthrough_qsv
                 }
                 (Some(plurx_core::playback::HdrRoute::Passthrough), Encoder::Vaapi) => {
-                    self.hdr10_passthrough_vaapi
+                    self.hdr10_passthrough_vaapi()
                         && self
                             .vaapi_hdr10_source_fits(
                                 file.expect("the matched route has a file"),

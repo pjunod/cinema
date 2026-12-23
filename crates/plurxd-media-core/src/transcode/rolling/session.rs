@@ -992,6 +992,40 @@ impl Session {
         });
     }
 
+    /// The writer's own playlist, from the output that owns it: a selected
+    /// core copy keeps its playlist in core and never writes it to `dir`.
+    /// Reading that one charges a response buffer, which clients can briefly
+    /// use up, so it is retried: this answer decides whether a film finished.
+    pub(super) async fn produced_playlist(&self, deadline: Instant) -> Option<Vec<u8>> {
+        #[cfg(target_os = "linux")]
+        if self.selected_core_copy {
+            loop {
+                let output = self
+                    .core_copy
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|owner| owner.output())?;
+                match output.produced_playlist_buffer(deadline).await {
+                    Ok(bytes) => return bytes.map(|bytes| bytes.to_vec()),
+                    Err(_) if self.control.is_retired() || Instant::now() >= deadline => {
+                        return None;
+                    }
+                    Err(_) => {}
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if self.selected_core_copy || Instant::now() >= deadline {
+            return None;
+        }
+        plurx_core::transcode::manifest::read_bounded_playlist(&self.dir, "index.m3u8")
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub(super) async fn publication_cycle(&self, session_id: &str) -> Result<(), String> {
         self.publication_cycle_at(session_id, Instant::now()).await
     }

@@ -162,8 +162,9 @@ async fn actual_processed_hdr_windows_verify_audio_cadence_native_shapes_and_see
     );
     manager.dovi_passthrough = crate::ffmpeg::has_dovi_passthrough().await;
     manager.hdr10_passthrough = crate::ffmpeg::has_hdr10_passthrough().await;
-    manager.hdr10_passthrough_vaapi =
+    let vaapi_proved =
         crate::ffmpeg::has_hdr10_passthrough_vaapi(manager.caps.vaapi_hdr_policy).await;
+    manager = manager.with_hdr10_passthrough_vaapi(vaapi_proved);
     let actual_encoder = manager
         .fel_qualification_encoder()
         .await
@@ -2668,9 +2669,14 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
             .put_fragment_index(file_id, &index)
             .await
             .expect("copy index");
+        manager.vod.prepare_copied_audio_fixture(&file).await;
+        let cold = (codec == "aac" && rate == 48_000).then(|| new_manager("muxed-cold"));
+        if let Some(cold) = &cold {
+            cold.vod.prepare_copied_audio_fixture(&file).await;
+        }
         Box::pin(assert_muxed_audio_packets(
             &manager,
-            (codec == "aac" && rate == 48_000).then(|| new_manager("muxed-cold")),
+            cold,
             &req,
             &file,
             start.audio_delivery.as_ref().expect("published delivery"),
@@ -5376,6 +5382,49 @@ async fn split_copy_admission_prepares_every_soundtrack_only_for_an_eligible_cop
         assert_eq!(soundtrack.options.audio_index, Some(index as i64));
     }
 
+    // Recovery reproduces a session's issued soundtrack identities, and the
+    // FFprobe image is part of them. A split start made while discovery is
+    // still running therefore waits, and is issued the same identities as any
+    // later one.
+    let (binding, discoverer) = crate::system_info::DecodeProbeBinding::discovering();
+    let late = TranscodeManager::new(
+        Arc::clone(&store),
+        base.path().join("late-manager"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    )
+    .with_decode_probe_binding(binding);
+    let issued = |soundtracks: &[(SessionRequest, Arc<crate::vodencode::Encoding>)]| {
+        soundtracks
+            .iter()
+            .map(|(_, soundtrack)| soundtrack.identity(&file, 6.0))
+            .collect::<Vec<_>>()
+    };
+    {
+        let start = Box::pin(late.prepare_vod_split_soundtracks(&req, &file, None));
+        tokio::pin!(start);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut start)
+                .await
+                .is_err(),
+            "a split start was keyed before FFprobe discovery settled"
+        );
+        discoverer.complete(Ok(
+            crate::decode_facts::DecodeProbeIdentity::discover_fixture(
+                &crate::ffmpeg::bound_ffprobe_bin(),
+            )
+            .await
+            .expect("bound FFprobe identity"),
+        ));
+        let first = start.await.expect("the waiting start prepares");
+        assert_eq!(first.len(), 2);
+        let later = late
+            .prepare_vod_split_soundtracks(&req, &file, None)
+            .await
+            .expect("a later start prepares");
+        assert_eq!(issued(&first), issued(&later));
+    }
+
     let refused = |label: &str, req: &SessionRequest, file: &plurx_core::domain::MediaFile| {
         let label = label.to_owned();
         let req = req.clone();
@@ -5500,6 +5549,7 @@ async fn split_copy_admission_prepares_every_soundtrack_only_for_an_eligible_cop
         .put_fragment_index(file_id, &index)
         .await
         .expect("copy index");
+    manager.vod.prepare_copied_audio_fixture(&actual_file).await;
     let mut current = SessionRequest {
         vod_copy_layout: Some(crate::transcode::VodCopyLayout::PendingV1),
         rolling_hls_layout: None,
@@ -5740,6 +5790,9 @@ async fn start_delayed_split(codec: &str, channels: u8, tracks: usize) -> Delaye
         .expect("split soundtracks prepare");
     assert_eq!(soundtracks.len(), tracks);
     assert!(soundtracks.iter().all(|(_, track)| !track.is_source_copy()));
+    // A muxed copy publishes only once its copied-audio evidence exists. Run
+    // the real pass, so a late soundtrack it could not prove fails the start.
+    manager.vod.prepare_copied_audio_fixture(&file).await;
     let started = create_local_vod(&manager, &request, "test")
         .await
         .expect("VOD start");
