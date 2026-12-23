@@ -2097,22 +2097,8 @@ requested mount capability is unavailable; they do not silently count a skip as
 evidence. The P5 implementation run is retained in
 [`benchmarks/evidence/p5-storage-pressure-838f20cc.json`](../benchmarks/evidence/p5-storage-pressure-838f20cc.json).
 
-The tests that kill a daemon inside a container of its own are opt-in too. No CI
-job runs them, because the containers of the CI hosts refuse PID and mount
-namespaces. Run them before shipping a change to how a restarted daemon clears
-what an ended container left behind:
-
-```bash
-make container-restart-check
-```
-
-It needs Linux and either root or a user who may create user namespaces, and
-FFmpeg with libx264. The tests of contained jobs also need x86_64, a user other
-than root, and a delegated cgroup v2 directory that nothing else uses, named in
-`PLURX_TEST_FINITE_NATIVE_ROOT`. Without that variable they are listed as not
-selected. The target prints one line per test and fails when a selected test
-did not run. `BINARY` takes a prebuilt `plurx-core` test binary instead of
-building one; the source path that it was built from must exist on that host.
+The container restart tests are opt-in too: see
+[running them](performance/ADAPTIVE-RESOURCE-CUSTODY.md#container-restart-tests).
 
 Setting `storage.cache_dir` migrates nothing. The legacy trees stay where they
 are; the daemon logs a warning while they still hold bytes and starts anyway.

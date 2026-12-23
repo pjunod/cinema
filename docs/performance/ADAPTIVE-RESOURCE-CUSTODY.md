@@ -339,6 +339,25 @@ keeps ordinary legacy behavior and has NO physical ledger; that is not zero
 usage or permission for adaptive expansion. Existing authority there refuses.
 There is no fallback from a failed Unix journal open to empty accounting.
 
+## Container restart tests
+
+The tests that kill a daemon inside a container of its own are opt-in. No CI
+job runs them, because the containers of the CI hosts refuse PID and mount
+namespaces. Run them before shipping a change to how a restarted daemon clears
+what an ended container left behind:
+
+```bash
+make container-restart-check
+```
+
+It needs Linux and either root or a user who may create user namespaces, and
+FFmpeg with libx264. The tests of contained jobs also need x86_64, a user other
+than root, and a delegated cgroup v2 directory that nothing else uses, named in
+`PLURX_TEST_FINITE_NATIVE_ROOT`. Without that variable they are listed as not
+selected. The target prints one line per test and fails when a selected test
+did not run. `BINARY` takes a prebuilt `plurx-core` test binary instead of
+building one; the source path that it was built from must exist on that host.
+
 ## Backup, copies and moves
 
 This local authority is not part of logical cluster snapshots or peer state
