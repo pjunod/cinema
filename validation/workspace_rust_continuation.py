@@ -539,12 +539,18 @@ COVERAGE_WORKFLOW_BASES = {
     '234a909788dc7657eda142a46091ac4561480b6b34589327d4bc0884c0d40686': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Workspace coverage uploads the failed campaign log and host receipt from
+    # its separate qualification job. The continued preflight and Rust check
+    # jobs have the same recipe as 234a9097 above.
+    'aec888f25e9066fcebd982512aa6d21bbb9bdf5ceb73696bb32946a5a3a10e6e': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     # The TV diagnostics workflow (234a9097 above) plus one real-browser step
     # for the binge screens in the web browser lane (effort/binge-mode).
     '0ad8ff4a7fb0ff6e6afad5d7d57c33351ce6bf5bc7d7641eda3eb8dd00c7be6b': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
-    # The binge step on the coverage diagnostics workflow (aec888f2 below).
+    # The binge step on the coverage diagnostics workflow (aec888f2 above).
     'fdc7a0da0421340f2612bfe7e8df2a02f1083aaf7b13c48e73b310eb627ef5b6': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
@@ -552,10 +558,9 @@ COVERAGE_WORKFLOW_BASES = {
     '1c84bb738a072456178f0dd772aa4bb8a0d3034e69c14c9105ca8649662b2454': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
-    # Workspace coverage uploads the failed campaign log and host receipt from
-    # its separate qualification job. The continued preflight and Rust check
-    # jobs have the same recipe as 234a9097 above.
-    'aec888f25e9066fcebd982512aa6d21bbb9bdf5ceb73696bb32946a5a3a10e6e': (
+    # The binge step on the light-class workflow with the VOD browser job's
+    # longer deadline (92d2954c, noirr/plurx#2639), so either may land first.
+    '73ed4d5a6b802358d8c17b567c1bd6b428530f14f80552ae9cefe296176ba106': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     # The light class changes runner placement and container limits for
