@@ -350,7 +350,9 @@ impl crate::transcode::TranscodeManager {
                     .media_session_route_by_incarnation(&key.route_incarnation_id.to_string())
                     .await
                     .map_err(|error| format!("reading an adopted attempt's route: {error}"))?;
-                // `ended` is final, and the Close asserts it again.
+                // `ended` is final, and the Close asserts it again. The route
+                // outlives retention while an attempt names it, so an absent
+                // one is an unknown state and holds the row.
                 match route {
                     Some(route) if route.state == "ended" => ended_at_ms = route.updated_at_ms,
                     _ => return Ok(false),
@@ -403,8 +405,15 @@ impl crate::transcode::TranscodeManager {
             };
             // Read again after every answer. A refusal means that another
             // operation won, and only the durable phase says which.
+            let refused = matches!(answer, Ok(AttemptMutation::Refused(_)));
             definite(answer)?;
-            status = self.ownerless_status(binding).await?;
+            let read = self.ownerless_status(binding).await?;
+            if adopted && refused && read == status {
+                // No other operation won. The ended route does not meet the
+                // Close's other conditions yet, for example its job lease.
+                return Ok(false);
+            }
+            status = read;
         }
         Err("ownerless adaptive attempt did not settle; the row stays held".into())
     }

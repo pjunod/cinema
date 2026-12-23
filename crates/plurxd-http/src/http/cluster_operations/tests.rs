@@ -3087,6 +3087,10 @@ pub(crate) mod adaptive_outage_http_regressions {
     /// A container crashes while it plays an adopted attempt, and restarts by
     /// itself. The viewer is gone, so another node's maintenance ends the
     /// route. The attempt then stops no planned restart.
+    ///
+    /// The earlier run is only an owner record that left no custody. A real
+    /// FEL run can leave its fixed planning graphs. That their restart closure
+    /// settles them is shown by the `planning_exit` tests, not here.
     #[test]
     fn http_outage_passes_after_a_crashed_container_lost_its_adopted_attempt() {
         run_owned(|fixture| {
