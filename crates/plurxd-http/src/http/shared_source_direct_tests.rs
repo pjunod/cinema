@@ -7,8 +7,9 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
 use super::super::{
-    real_source_start_fixture_with, tests::actual_resource_request, RealSourceStartFixture,
-    SourceFixtureMode,
+    real_source_start_fixture_with,
+    tests::{actual_resource_request, live_source_owner},
+    RealSourceStartFixture, SourceFixtureMode,
 };
 
 async fn direct_start(
@@ -377,6 +378,171 @@ fn get_all() -> DirectByteRequest {
         range: Vec::new(),
         if_range: false,
     }
+}
+
+/// One raw H2 connection, kept open and reused for every request, as the
+/// pooled client of the Source's own cluster nodes holds one to the owner. A
+/// pooled client could reconnect here and hide a closed one.
+struct KeepAlive {
+    sender: hyper::client::conn::http2::SendRequest<axum::body::Body>,
+    driver: tokio::task::JoinHandle<()>,
+}
+impl KeepAlive {
+    async fn open(address: std::net::SocketAddr) -> Self {
+        let socket = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("H2 socket");
+        let (sender, driver) =
+            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .handshake(hyper_util::rt::TokioIo::new(socket))
+                .await
+                .expect("H2 handshake");
+        Self {
+            sender,
+            driver: tokio::spawn(async move { drop(driver.await) }),
+        }
+    }
+    async fn send(
+        &mut self,
+        url: String,
+        headers: &axum::http::HeaderMap,
+        body: Vec<u8>,
+    ) -> hyper::Response<hyper::body::Incoming> {
+        let mut request = axum::http::Request::post(url)
+            .body(axum::body::Body::from(body))
+            .expect("peer request");
+        *request.headers_mut() = headers.clone();
+        self.sender.ready().await.expect("the connection is open");
+        let response = self
+            .sender
+            .send_request(request)
+            .await
+            .expect("response on the kept connection");
+        assert_eq!(response.status(), StatusCode::OK);
+        response
+    }
+}
+async fn whole(response: hyper::Response<hyper::body::Incoming>) -> axum::body::Bytes {
+    axum::body::to_bytes(
+        axum::body::Body::new(response.into_body()),
+        64 * 1024 * 1024,
+    )
+    .await
+    .expect("whole body")
+}
+
+/// Wait until every body has ended and only the kept connection is owed.
+async fn only_the_connection_remains(actor: &crate::transcode::source_actor::SourceViewerActor) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while (
+            actor.source_body_count_for_test(),
+            actor.source_writer_count_for_test(),
+        ) != (0, 1)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the body ended and its connection stayed open");
+}
+
+/// A connection can outlive the play it carried: Source nodes forward to the
+/// owner over pooled ones. A direct play abandoned on it is idle by its own
+/// bodies; the open connection is no activity on that play.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_abandoned_play_retires_while_its_connection_stays_open() {
+    let fixture = stable_direct_fixture().await;
+    let session = started(&fixture).await;
+    let actor = live_source_owner(&fixture).await.actor.clone();
+    let peer = peer(&fixture.state, None).await;
+    let mut connection = KeepAlive::open(peer.address).await;
+    let response = connection
+        .send(
+            direct_url(peer.address, &fixture, &session, "direct"),
+            &fixture.headers,
+            direct_body(&session, &get_all()),
+        )
+        .await;
+    let bytes = whole(response).await;
+    assert_eq!(bytes.len() as u64, session.length);
+    only_the_connection_remains(&actor).await;
+    assert!(!actor.direct_idle_for_test(), "the play was just used");
+
+    // The same connection goes on being used, for something else.
+    let status = connection
+        .send(
+            direct_url(peer.address, &fixture, &session, "status"),
+            &fixture.headers,
+            serde_json::to_vec(&session.known).expect("known lineage"),
+        )
+        .await;
+    whole(status).await;
+    only_the_connection_remains(&actor).await;
+
+    // Nothing is sent once the bound has passed: the owner looks at its next
+    // 10 s heartbeat, which may come at any moment.
+    actor.expire_direct_activity_for_test();
+    tokio::time::timeout(
+        Duration::from_secs(25),
+        actor.retirement_requested_wait_for_test(),
+    )
+    .await
+    .expect("an abandoned direct play retires while its connection stays open");
+    tokio::time::timeout(Duration::from_secs(20), actor.final_settlement_for_test())
+        .await
+        .expect("settlement closes the connection it waits for")
+        .expect("settled retirement");
+    assert_eq!(actor.source_writer_count_for_test(), 0);
+    tokio::time::timeout(Duration::from_secs(5), connection.driver)
+        .await
+        .expect("retirement closed the kept connection")
+        .expect("client driver");
+    peer.stop().await;
+    fixture.shutdown().await;
+}
+
+/// The idle bound runs from the end of the play's last byte body, not from its
+/// open: one body can carry a whole film.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_idle_runs_from_the_end_of_a_long_body() {
+    let fixture = stable_direct_fixture().await;
+    let session = started(&fixture).await;
+    let actor = live_source_owner(&fixture).await.actor.clone();
+    let gate = Arc::new(SourceReadJobGate::default());
+    let peer = peer(&fixture.state, Some(Arc::clone(&gate))).await;
+    let mut connection = KeepAlive::open(peer.address).await;
+    let response = connection
+        .send(
+            direct_url(peer.address, &fixture, &session, "direct"),
+            &fixture.headers,
+            direct_body(&session, &get_all()),
+        )
+        .await;
+    // Opened longer ago than the idle bound, and still sending.
+    actor.expire_direct_activity_for_test();
+    assert!(!actor.direct_idle_for_test(), "an open body is activity");
+    gate.release();
+    whole(response).await;
+    only_the_connection_remains(&actor).await;
+    assert!(
+        !actor.direct_idle_for_test(),
+        "the bound starts when the body ends"
+    );
+
+    // A finished Status starts nothing. Its guard is held here, so no
+    // heartbeat can retire the play in between.
+    let (_, status) = actor
+        .open_direct_start(std::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("live Status");
+    actor.expire_direct_activity_for_test();
+    drop(status);
+    assert!(actor.direct_idle_for_test(), "Status is never activity");
+    let KeepAlive { sender, driver } = connection;
+    drop(sender);
+    driver.await.expect("client driver");
+    peer.stop().await;
+    fixture.shutdown().await;
 }
 
 async fn parked_body(
