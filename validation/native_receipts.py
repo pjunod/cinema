@@ -520,7 +520,8 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # Reviewed required-journey addition: Playback info topics, paging and Back
 # keep native focus. Selection, parsing and simulator are unchanged; the
 # Makefile pin already separates receipts from before this runner.
-CASE_RUNNER_SHA256 = 'b679c8b7d78055ffa6fcb88bb3aeb2680f7f2e32730a0934607dc6ebf567136a'
+# The hold menu journey is the same kind of addition.
+CASE_RUNNER_SHA256 = 'bb13b03b1dd893e0a069e0aa542678d944761fd585ae6c206cc54214af5050eb'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing

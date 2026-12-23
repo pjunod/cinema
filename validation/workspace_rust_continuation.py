@@ -554,6 +554,11 @@ COVERAGE_WORKFLOW_BASES = {
     'fa94008112857a9b7269658d449cfbb8eb075b916d6f185bfcd6e55af32f0f63': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # The same workflow with rust_compile's image re-pinned to the build that adds
+    # the macOS standard library. No other line of ci.yml changes.
+    'df3a63961e642410c481713585db8ed22911210e1b2a4b6279079752eac44848': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 
