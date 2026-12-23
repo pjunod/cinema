@@ -11,12 +11,17 @@
 //! the spool without decoding it again. The spool is keyed by the source
 //! identity and the helper's refit identity; it is listed and deleted from
 //! the Developer card (`GET`/`DELETE /api/v1/admin/dv-refit/spool`).
+//!
+//! The quick fit's sparse pass (`--sparse`) runs under the same owner
+//! ([`run_quick`]). It takes minutes, so nothing of it is kept or resumed.
 use crate::dv_tools::ToolSet;
 use plurx_core::{
     domain::MediaFile,
+    store::dv_refit_jobs::{RefitSceneRow, RefitTitle},
     transcode::{
         dv_refit::RefitScene,
-        dv_refit_title::{self, HelperOutput, ResumePoint},
+        dv_refit_quick,
+        dv_refit_title::{self, HelperOutput, RefitSource, ResumePoint},
     },
 };
 use std::{
@@ -30,6 +35,9 @@ pub(super) const WALL_TIME: Duration = Duration::from_secs(12 * 60 * 60);
 /// Bound on one spool file, raw: a feature's scene lines with their
 /// statistics are about 80 KB a scene.
 pub(crate) const MAX_SPOOL_BYTES: u64 = 384 * 1024 * 1024;
+/// Bound on a sparse run's output, which is read a line at a time and never
+/// held whole: about 45 KB a scene and 17 KB a sampled picture.
+const MAX_SPARSE_BYTES: u64 = 1024 * 1024 * 1024;
 /// What is kept of the helper's stderr: its last line is the reason.
 const MAX_STDERR_BYTES: usize = 16 * 1024;
 /// The helper's exit status for a refusal of the title's content
@@ -48,6 +56,7 @@ pub(super) const HELPER_THREADS: usize = 2;
 /// 2.2 cores, rounded up for the composing main thread's peaks.
 pub(crate) const RESERVED_THREADS: usize = 3;
 pub(super) const ACTIVITY: &str = "Dolby Vision F+ curve fit";
+pub(super) const QUICK_ACTIVITY: &str = "Dolby Vision F+ quick curve fit";
 /// The spool directory under the node's runtime cache.
 pub(crate) const SPOOL_DIR: &str = super::REFIT_SPOOL_DIR;
 
@@ -59,6 +68,24 @@ pub(super) enum HelperRun {
     /// A content refusal (exit 3): recorded, so the title is not decoded
     /// again until its identity changes.
     Refused(String),
+    /// A quick fit's rows, solved from a sparse run as it was read.
+    Quick(Box<(RefitTitle, Vec<RefitSceneRow>)>),
+}
+
+/// What the helper is asked to decode.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Pass {
+    /// Every picture, from the title's start or a resume point.
+    Full { resume: Option<ResumePoint> },
+    /// The quick fit's sample.
+    Sparse,
+}
+
+/// How a run over the held source ended.
+enum Held {
+    Exited(Exit),
+    /// The source input could not be joined; the output's lines are whole.
+    InputLost(String),
 }
 
 /// Why a run produced no answer.
@@ -434,7 +461,7 @@ pub(super) async fn spawn(
     environment: &[(String, std::ffi::OsString)],
     source: &str,
     index: u8,
-    resume: Option<ResumePoint>,
+    pass: Pass,
     stdout: std::fs::File,
     setup: impl FnOnce(
         &mut tokio::process::Command,
@@ -450,20 +477,29 @@ pub(super) async fn spawn(
         "--threads",
         &HELPER_THREADS.to_string(),
     ]);
-    if let Some(at) = resume {
-        command.args([
-            "--resume",
-            &at.first_frame.to_string(),
-            &at.first_pts.to_string(),
-        ]);
-    }
+    let (max_bytes, activity) = match pass {
+        Pass::Full { resume } => {
+            if let Some(at) = resume {
+                command.args([
+                    "--resume",
+                    &at.first_frame.to_string(),
+                    &at.first_pts.to_string(),
+                ]);
+            }
+            (MAX_SPOOL_BYTES, ACTIVITY)
+        }
+        Pass::Sparse => {
+            command.arg("--sparse");
+            (MAX_SPARSE_BYTES, QUICK_ACTIVITY)
+        }
+    };
     let manifest = setup(&mut command, &stdout)?;
     plurx_core::process::bounded::output_command_bundle_env_to_file(
         &mut command,
         WALL_TIME,
         MAX_STDERR_BYTES,
-        (MAX_SPOOL_BYTES + 1) as usize,
-        plurx_core::process::ChildWork::background(ACTIVITY),
+        (max_bytes + 1) as usize,
+        plurx_core::process::ChildWork::background(activity),
         environment,
         stdout,
         Some(manifest),
@@ -581,17 +617,13 @@ fn register_spool_output(
 
 /// The whole run over the held source, as the title scan reads it: a
 /// complete spool re-solves without decoding; otherwise the helper resumes
-/// from the spool's whole scene lines (or starts), reading the source
-/// fence, the budgeted background input when one is configured (the held
-/// descriptor otherwise), and the helper and source are checked unchanged
-/// after the child is reaped.
+/// from the spool's whole scene lines (or starts).
 pub(super) async fn run(
     file: &MediaFile,
     index: u8,
     tools: &ToolSet,
     spool: &Spool,
 ) -> Result<HelperRun, RunError> {
-    let transient = RunError::Transient;
     if let Some(bytes) = spool.complete().await {
         match off_runtime(move || dv_refit_title::parse(&bytes)).await {
             Ok(output) => return Ok(HelperRun::Stats(output)),
@@ -601,16 +633,86 @@ pub(super) async fn run(
             }
         }
     }
-    spool.recover_interrupted().await.map_err(transient)?;
+    spool
+        .recover_interrupted()
+        .await
+        .map_err(RunError::Transient)?;
+    let kept = spool.partial().await;
+    let scenes: Vec<RefitScene> = kept.iter().map(|(_, s)| s.clone()).collect();
+    let resume = dv_refit_title::resume_point(&scenes);
+    let pass = Pass::Full {
+        resume: resume.map(|(_, at)| at),
+    };
+    match held(file, index, tools, spool, pass).await? {
+        Held::Exited(exit) => settle_child(spool, kept, resume, exit).await,
+        Held::InputLost(error) => {
+            // The run's lines are still whole; keep them for the next attempt.
+            let _ = settle_child(spool, kept, resume, Exit::Failed(String::new())).await;
+            Err(RunError::Transient(error))
+        }
+    }
+}
+
+/// The quick fit over the held source: one sparse run, solved as its output
+/// is read. A title the pass refuses is declined, never recorded as refused.
+pub(super) async fn run_quick(
+    file: &MediaFile,
+    index: u8,
+    tools: &ToolSet,
+    spool: &Spool,
+    source: &RefitSource,
+) -> Result<HelperRun, RunError> {
+    match held(file, index, tools, spool, Pass::Sparse).await? {
+        Held::Exited(exit) => settle_quick(spool, source, exit).await,
+        Held::InputLost(error) => Err(RunError::Transient(error)),
+    }
+}
+
+/// A sparse run's answer once the child has been reaped.
+pub(super) async fn settle_quick(
+    spool: &Spool,
+    source: &RefitSource,
+    exit: Exit,
+) -> Result<HelperRun, RunError> {
+    match exit {
+        Exit::Success => {
+            let file = spool
+                .blocking(|spool| std::fs::File::open(spool.path(".run")))
+                .await
+                .and_then(|file| file.map_err(|error| format!("reading F+ output: {error}")))
+                .map_err(RunError::Transient)?;
+            let source = source.clone();
+            off_runtime(move || dv_refit_quick::fit(std::io::BufReader::new(file), &source))
+                .await
+                .map(|rows| HelperRun::Quick(Box::new(rows)))
+                .map_err(RunError::Malformed)
+        }
+        Exit::Refused(reason) => Ok(HelperRun::Quick(Box::new((
+            dv_refit_quick::declined(source, &reason),
+            Vec::new(),
+        )))),
+        Exit::Failed(reason) => Err(RunError::Transient(reason)),
+    }
+}
+
+/// Runs the helper over the held source into the spool's run file: through
+/// the source fence, reading the budgeted background input when one is
+/// configured (the held descriptor otherwise). The helper and source are
+/// checked unchanged after the child is reaped.
+async fn held(
+    file: &MediaFile,
+    index: u8,
+    tools: &ToolSet,
+    spool: &Spool,
+    pass: Pass,
+) -> Result<Held, RunError> {
+    let transient = RunError::Transient;
     let source = crate::fragment_index_cluster::open_source_playback_fence(file, None)
         .await
         .map_err(transient)?;
     if !tools.is_current().await {
         return Err(transient("DV helper identity changed".into()));
     }
-    let kept = spool.partial().await;
-    let scenes: Vec<RefitScene> = kept.iter().map(|(_, s)| s.clone()).collect();
-    let resume = dv_refit_title::resume_point(&scenes);
     let stdout = spool.open_run().await.map_err(transient)?;
     // The spool is a freshly created file inside the daemon-owned cache. Keep
     // its exact registration alive through every child write and the reap.
@@ -642,7 +744,7 @@ pub(super) async fn run(
         &tools.renderer_env,
         input.as_ref().map_or(descriptor, |input| input.url()),
         index,
-        resume.map(|(_, at)| at),
+        pass,
         stdout,
         |command, stdout| {
             command.current_dir(&spool.root);
@@ -664,9 +766,7 @@ pub(super) async fn run(
     };
     if let Some(input) = input {
         if let Err(error) = input.close_and_wait().await {
-            // The run's lines are still whole; keep them for the next attempt.
-            let _ = settle_child(spool, kept, resume, Exit::Failed(String::new())).await;
-            return Err(transient(format!("joining F+ source input: {error}")));
+            return Ok(Held::InputLost(format!("joining F+ source input: {error}")));
         }
     }
     if !source.unchanged().await || source.reopen(file).await.is_err() {
@@ -676,7 +776,7 @@ pub(super) async fn run(
     }
     let exit = classify(&output);
     let tools_current = tools.is_current().await;
-    let exit = match exit {
+    Ok(Held::Exited(match exit {
         // Another helper binary with the same refit identity prints the
         // same lines (decision G), so the run's progress is kept, but its
         // verdict is not taken from a binary that changed under it.
@@ -684,8 +784,7 @@ pub(super) async fn run(
             Exit::Failed("DV helper identity changed".into())
         }
         exit => exit,
-    };
-    settle_child(spool, kept, resume, exit).await
+    }))
 }
 
 #[cfg(test)]
@@ -780,7 +879,7 @@ mod tests {
             &[],
             url,
             0,
-            None,
+            Pass::Full { resume: None },
             stdout,
             |command, stdout| {
                 command.current_dir(root.path());

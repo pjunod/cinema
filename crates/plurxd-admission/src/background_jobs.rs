@@ -354,6 +354,9 @@ pub enum RefitPublication {
     /// The attempt no longer owns the title (cancelled, superseded, lease
     /// lost): nothing was written and nothing is left to settle.
     Fenced,
+    /// The title already has a table this one never replaces. The attempt
+    /// still owns its job, to settle.
+    Outranked,
     /// The rows fail their own check (a non-finite number, a table over the
     /// one-write bound, rows that disagree with their digest): the same rows
     /// fail again, so the attempt fails.
@@ -2259,6 +2262,10 @@ impl JobFence {
                     metrics::event(self.0.kind, Event::Published);
                     state.token = None;
                     return Ok(RefitPublication::Published);
+                }
+                Ok(JobPublishOutcome::ArtifactConflict) => {
+                    metrics::event(self.0.kind, Event::FencedPublication);
+                    return Ok(RefitPublication::Outranked);
                 }
                 Ok(_) => {
                     metrics::event(self.0.kind, Event::FencedPublication);

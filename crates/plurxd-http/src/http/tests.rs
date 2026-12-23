@@ -10500,7 +10500,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
     for (id, evidence) in [
         (
             "refit_coverage",
-            "0 of 0 Profile 7 FEL titles fitted for their current source (0 keep identity curves, 0 refused by the helper). Fits run in the background while a switch is on.".to_owned(),
+            "0 of 0 Profile 7 FEL titles fitted for their current source (0 keep identity curves, 0 refused by the helper). 0 more serve quick curves until their full fit. Fits run in the background while a switch is on.".to_owned(),
         ),
         (
             "refit_spool",
@@ -22230,6 +22230,7 @@ async fn store_current_fragment_index(state: &AppState, file_id: i64) {
         .put_fragment_index(file_id, &index)
         .await
         .expect("store fixture fragment index");
+    state.transcode.prepare_copied_audio_fixture(&file).await;
 }
 
 /// The §3.3 contract: the first request extracts and files the VTT under
@@ -23056,9 +23057,23 @@ async fn seed_mixed_subtitles(state: &AppState, hdr: Option<&str>) -> i64 {
         ],
         ..Default::default()
     };
+    // The file's own identity: a source read refuses one the scan disagrees with.
+    let metadata = std::fs::metadata(&path).expect("fixture metadata");
+    let mtime = metadata
+        .modified()
+        .expect("fixture mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("mtime after the epoch")
+        .as_secs() as i64;
     state
         .store
-        .upsert_file(movie, &path.to_string_lossy(), 8_888, 3, &probe)
+        .upsert_file(
+            movie,
+            &path.to_string_lossy(),
+            metadata.len() as i64,
+            mtime,
+            &probe,
+        )
         .await
         .expect("file")
 }
