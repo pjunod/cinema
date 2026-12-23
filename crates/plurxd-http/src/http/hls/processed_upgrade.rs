@@ -1159,6 +1159,59 @@ pub(super) async fn await_successor_start(
     }
 }
 
+/// Resolves with `floor_ms` once an accepted exchange has named a client whose
+/// offer waits for a private runway and the viewer is playing toward that
+/// floor: rendering then starts now, as for a client named before the trial,
+/// instead of when the viewer is close.
+///
+/// Staging has a fixed budget and its refusal is final, so a paused viewer, or
+/// one a seek took far back, is left to [`await_successor_start`], which waits
+/// without a limit. Never resolves for any other client.
+pub(super) async fn await_named_runway_client(
+    state: &AppState,
+    intent: &UpgradeIntent,
+    route: &MediaSessionRoute,
+    floor_ms: i64,
+) -> i64 {
+    let trial_ms = i64::try_from(crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET.as_millis())
+        .unwrap_or(i64::MAX);
+    let reach_ms = trial_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS);
+    let mut previous = None;
+    loop {
+        let named = match state
+            .transcode
+            .session_preparation_gate(&intent.session_id)
+            .await
+        {
+            Some(gate) => {
+                gate.accepted_client_platform(route.incarnation_id.clone(), route.owner_epoch)
+                    .await
+            }
+            None => None,
+        };
+        if named.is_some() {
+            if !renders_private_runway_early(
+                named,
+                intent.request.presentation,
+                state.hls_route_hooks.get().primes_prepared_successor(),
+            ) {
+                return std::future::pending().await;
+            }
+            let viewer = state
+                .transcode
+                .session_playhead_estimate_ms(&intent.session_id)
+                .await;
+            // The estimate moves only while the viewer renders.
+            let playing = viewer.zip(previous).is_some_and(|(now, then)| now > then);
+            if playing && viewer.is_some_and(|ms| floor_ms <= ms.saturating_add(reach_ms)) {
+                return floor_ms;
+            }
+            previous = viewer;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
 /// [`run_upgrade`] with its trial supplied: production passes
 /// `prepare_processed_upgrade`, and tests pass a trial of their own, so the
 /// upgrade's decisions around the trial are exercised without a renderer.
@@ -1657,30 +1710,16 @@ where
             }
         };
         // An exchange accepted since the trial began may name a client that
-        // waits for a private runway: start rendering it now, as for a client
-        // already named, instead of when the viewer is close.
+        // waits for a private runway.
         let runway_client_named = async {
-            let Some(window) = prepared_window
+            match prepared_window
                 .as_ref()
                 .filter(|_| platform.is_none() && may_wait_for_private_runway)
-            else {
-                return std::future::pending().await;
-            };
-            loop {
-                let named = gate
-                    .accepted_client_platform(route.incarnation_id.clone(), route.owner_epoch)
-                    .await;
-                if named.is_some() {
-                    if renders_private_runway_early(
-                        named,
-                        intent.request.presentation,
-                        state.hls_route_hooks.get().primes_prepared_successor(),
-                    ) {
-                        return window.start;
-                    }
-                    return std::future::pending().await;
+            {
+                Some(window) => {
+                    await_named_runway_client(state, intent, &route, window.start).await
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                None => std::future::pending().await,
             }
         };
         match tokio::select! {

@@ -399,6 +399,78 @@ async fn an_upgrade_started_before_the_first_exchange_leaves_the_runway_lead() {
     );
 }
 
+/// The exchange that names the client also decides whether its runway may be
+/// rendered now. Staging's budget is fixed and its refusal final, so a paused
+/// viewer, a far one and a client that never waits keep the ordinary wait.
+#[tokio::test]
+async fn a_client_named_after_the_trial_starts_its_runway_only_while_playing_toward_it() {
+    use crate::playback_control::{ClientPlatform, PlaybackDemand, RenderState};
+    let playing = (PlaybackDemand::Active, RenderState::Rendering);
+    let paused = (PlaybackDemand::Hold, RenderState::Rendering);
+    for (case, platform, (demand, render_state), floor_ms, starts) in [
+        ("apple", ClientPlatform::Apple, playing, 40_000, true),
+        ("android", ClientPlatform::Android, playing, 40_000, true),
+        ("web", ClientPlatform::Web, playing, 40_000, false),
+        ("paused", ClientPlatform::Apple, paused, 40_000, false),
+        ("far", ClientPlatform::Apple, playing, 90_000, false),
+    ] {
+        let dir = crate::test_tempdir().expect("state dir");
+        let playback = unique_playback_id("upgrade-named-late");
+        let (fixture, session_id, route) =
+            staging_fixture_for_playback(dir.path(), &playback).await;
+        super::hooks::prime_prepared_successors(&fixture.state, true);
+        let mut request = control_request(route.incarnation_id.clone());
+        request.position_ms = 30_000;
+        request.buffered_from_ms = Some(28_000);
+        request.buffered_through_ms = 50_000;
+        request.demand = demand;
+        request.render_state = render_state;
+        request
+            .capabilities
+            .as_mut()
+            .expect("the exchange's capabilities")
+            .platform = platform;
+        let (status, body) = control_body(
+            control_local_inner(
+                &fixture.state,
+                &route,
+                request,
+                unix_ms().saturating_add(4_000),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        let recipe: RemoteStartRequest =
+            serde_json::from_str(&route.recipe_json).expect("the route's recipe");
+        let intent = super::processed_upgrade::UpgradeIntent {
+            user_id: route.principal.local_user_id().expect("a local viewer"),
+            playback_id: route.playback_id.clone(),
+            session_id,
+            incarnation_id: route.incarnation_id.clone(),
+            request: recipe.request,
+            hdr10_intent: false,
+            auto_policy: false,
+            network: None,
+            network_prior: None,
+            incumbent_receipt: None,
+        };
+        let limit = std::time::Duration::from_secs(if starts { 20 } else { 1 });
+        let started = tokio::time::timeout(
+            limit,
+            super::processed_upgrade::await_named_runway_client(
+                &fixture.state,
+                &intent,
+                &route,
+                floor_ms,
+            ),
+        )
+        .await
+        .ok();
+        assert_eq!(started, starts.then_some(floor_ms), "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_trial_without_an_eligible_stream_reports_its_decline() {
     let dir = crate::test_tempdir().expect("state dir");
