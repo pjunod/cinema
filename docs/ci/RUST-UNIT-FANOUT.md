@@ -146,7 +146,8 @@ preparation instead of crediting a skip. Default unenrolled execution is unchang
 
 The source-gate provider uses unchanged `rust_units.Keys` with one closed
 metadata projection: only the scope step's API-token env plumbing is removed.
-Original compile/test recipe bytes must match their reviewed digest. Actual
+Original compile/test recipe bytes must match their
+[reviewed pins](RECIPE-PINS.md). Actual
 workflow hashes and projected recipe hashes are both retained in the completion
 witness. Standard Rust selector/cache keys and ordinary branch behavior are
 unchanged; no projected key is published as a standard crate receipt.

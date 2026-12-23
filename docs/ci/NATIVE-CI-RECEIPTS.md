@@ -32,7 +32,8 @@ another job does not erase a successful native job.
 
 Each family compares a conservative source closure, including paths, modes,
 blob identities, additions and removals. Reviewed build specifications define
-the dependency boundary. Unknown specifications or nonregular source entries
+the dependency boundary; the Makefile's are pinned per rule
+([RECIPE-PINS.md](RECIPE-PINS.md)). Unknown specifications or nonregular source entries
 withhold reuse until their dependency boundary is reviewed. Mobile closure
 includes the Apple project and its explicit external bundled resources;
 desktop closure includes its package, build script and packaging inputs.

@@ -1349,6 +1349,12 @@ paths = [
   # cache, counted for the Developer card. Runtime work with no producer.
   "crates/plurxd-http/src/http/chapter_thumbs.rs",
   "crates/plurxd-media-core/src/playback_cache/chapter_thumbs.rs",
+  "crates/plurxd-http/src/http/scrub_previews.rs",
+  "crates/plurxd-http/src/http/scrub_previews/tests.rs",
+  "crates/plurxd-media-core/src/scrub_previews.rs",
+  "crates/plurxd-media-core/src/scrub_previews/sweep.rs",
+  "crates/plurxd-media-core/src/scrub_previews/sweep_tests.rs",
+  "crates/plurxd-media-core/src/still_picture.rs",
   "crates/plurxd-http/src/http/{cluster,background_jobs,internal_media_sessions,peer_transport}.rs",
   "deploy/plurx.example.toml",
 ]

@@ -4865,6 +4865,29 @@ impl MediaStore for HiqliteAuthStore {
         )
     }
 
+    async fn video_files_before(
+        &self,
+        before_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError> {
+        // A local replica read: it only picks candidates, and the source is
+        // checked again before anything is read or published.
+        files(
+            self.client()
+                .query_map::<FileRow, _>(
+                    "video_files_before",
+                    format!(
+                        "SELECT {FILE_COLS} FROM files \
+                          WHERE video_codec IS NOT NULL AND duration_ms > 0 AND id < $1 \
+                          ORDER BY id DESC LIMIT $2"
+                    ),
+                    params!(before_id, limit.max(0)),
+                )
+                .await
+                .map_err(database_error)?,
+        )
+    }
+
     async fn files_missing_dv_levels(
         &self,
         after_id: i64,

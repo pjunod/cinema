@@ -2299,6 +2299,23 @@ impl MediaStore for SqliteStore {
         .await
     }
 
+    async fn video_files_before(
+        &self,
+        before_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {FILE_COLS} FROM files
+                  WHERE video_codec IS NOT NULL AND duration_ms > 0 AND id < ?1
+                  ORDER BY id DESC LIMIT ?2"
+            ))?;
+            let rows = stmt.query_map(params![before_id, limit.max(0)], file_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
     async fn files_missing_dv_levels(
         &self,
         after_id: i64,

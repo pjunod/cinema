@@ -789,6 +789,12 @@ Android and Linux players follow the same decisions.
   last 30% as the last chapter; skipping a tail region finishes the item.
 - **Auto-skip** (opt-in, per user, default off) skips intros and credits, never
   previews.
+- **Pictures on the seek bar.** Moving along the bar shows a small picture of
+  the target next to its time, in ordinary colours for HDR and Dolby Vision too.
+  An idle server makes them ahead of time, newest titles first and sooner for a
+  title someone opened; until then, and for offline downloads and Live TV, the
+  time shows alone. Settings → Playback → **Show pictures on the seek bar**
+  ([SCRUB-PREVIEWS.md](server/SCRUB-PREVIEWS.md)).
 - **Seek** is native for direct play; remux and transcode restart the server
   stream at the offset. On foldable Android the player uses the hinge, and
   folding does not restart playback.

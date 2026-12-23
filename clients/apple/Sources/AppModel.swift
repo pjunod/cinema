@@ -1478,6 +1478,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // Previews are decoration: a refusal here says nothing about the login.
+    func scrubManifest(context: PlaybackFileContext) async throws -> ScrubManifest {
+        try await requireAPI().scrubManifest(context: context)
+    }
+
+    func scrubSheet(context: PlaybackFileContext, generation: String, index: Int) async throws -> Data {
+        try await requireAPI().scrubSheet(context: context, generation: generation, index: index)
+    }
+
     func dvActiveArea(
         fileId: Int,
         fileContext: PlaybackFileContext?,
