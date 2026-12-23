@@ -21,8 +21,10 @@ registry.
 4. **Sizes Cargo from the container.** `scripts/ci-cargo-jobs --profile check`
    reads the job's own `cpu.max` and `memory.max` and sets
    `CARGO_BUILD_JOBS`. Where the container has at least 90% of the machine's
-   memory, as in a leased VM, that is up to 4 jobs in 20 GiB, the point
-   measured for the unit archive build of the same split workspace
+   memory, as in a leased VM, that is up to 4 jobs in 20 GiB: the gates'
+   four jobs peaked at 13.7 to 18.1 GiB with page cache and never reclaimed
+   at the limit. The unit archive build of the same workspace gets 2 there,
+   because it also builds the test binaries
    ([RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md)). On a runner that
    shares its machine or slice it stays at one job per 12 GiB, so one:
    concurrent Clippy drivers have exhausted a shared carrier's memory. A step
