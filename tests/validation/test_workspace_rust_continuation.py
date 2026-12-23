@@ -1,5 +1,5 @@
 """Only actual, applicable target-qualified passes can skip a Rust body."""
-from validation import mirror_guard
+from validation import mirror_guard, recipe_pins
 from hashlib import sha256
 import json
 from types import SimpleNamespace
@@ -233,7 +233,7 @@ test deliberately_skipped ... ignored
         self.assertEqual(proof.selected_preflight_projection(current),
                          proof.selected_preflight_projection(previous))
         guard = b'/(?:var/lib/docker|docker)/volumes/'
-        self.assertEqual(current.count(guard), 4)
+        self.assertEqual(recipe_pins.workflow_slices(current)['check'].count(guard), 1)
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
             proof.selected_preflight_projection(
                 current.replace(guard, b'/(?:var/lib/docker|another-disk)/volumes/', 1),

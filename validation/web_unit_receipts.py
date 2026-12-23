@@ -82,8 +82,12 @@ def producer(commit, current):
     now = mirror_guard.strip(read_workflow(current, WORKFLOW, git))
     block = job_block(old, 'web_compile')
     digest = hashlib.sha256(block.encode()).hexdigest()
+    own = hashlib.sha256(recipe_pins.without_next_comment(block).encode()).hexdigest()
+    if own == CURRENT_JOB_SHA256:
+        digest = own
     require(digest in (LEGACY_JOB_SHA256, WRAPPED_JOB_SHA256, CURRENT_JOB_SHA256), 'Unknown web command producer')
-    require(hashlib.sha256(job_block(now, 'web_compile').encode()).hexdigest() == CURRENT_JOB_SHA256,
+    current_block = recipe_pins.without_next_comment(job_block(now, 'web_compile'))
+    require(hashlib.sha256(current_block.encode()).hexdigest() == CURRENT_JOB_SHA256,
             'Current web command environment/control flow changed')
     # Global env, defaults, permissions and the other producer jobs cannot
     # drift unnoticed while the workflow file is outside the unit closure.

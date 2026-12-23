@@ -346,6 +346,15 @@ def require_real(path):
         path = path.parent
 
 
+def without_next_comment(block):
+    """A job's text ends with one blank line; a comment below it is about the next job.
+
+    A comment holding a character some YAML parsers end a line at is kept, because
+    a key could follow it.
+    """
+    return re.sub(r'\n(?:[ \t]*\n| {0,2}#[^\n\r\x85\u2028\u2029]*(?:\n|\Z))*\Z', '\n\n', block)
+
+
 def pin_path(owner, name):
     return f'{DIRECTORY}/{owner}/{name}.sha256'
 

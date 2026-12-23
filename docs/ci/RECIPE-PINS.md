@@ -32,17 +32,23 @@ Without `--write` the command only lists the pins that do not match.
 
 ### A `ci.yml` pin says one thing more
 
-The Rust continuation does not compare a candidate's `ci.yml` with the run that
-passed. It reads a fixed baseline commit in place of any `ci.yml` whose pins
-all say `stands-for <commit>`. That line claims the recipe still does what the
-baseline does, so it carries old passes across the change.
+The Rust continuation reads a fixed baseline commit in place of a `ci.yml` whose
+pins all say `stands-for <commit>`. That line claims the recipe still does what
+the baseline does. Without it, the Rust continuation reuses no earlier pass.
 
-- The change is inert to the Rust, Apple and preflight receipts: add
+It does not carry a pass across an edit to `ci.yml`. The nextest and Python
+*continuations* refuse a run whose `ci.yml` differs from the candidate's,
+whichever job changed, so the first `ci.yml` qualification after an edit runs
+those tests in full. The main fast lane's own receipts do not read `ci.yml`.
+
+- An earlier pass still proves the same thing: add
   `--stands-for <DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE>` to the command and
-  say why in the commit message.
-- The change alters an image, a limit, the environment or a command: leave it
-  out. The continuation then refuses old passes until someone reviews a new
-  baseline and `CURRENT_JOB` in `workspace_rust_continuation.py`.
+  say why in the commit message. A runner, deadline or limit change may qualify
+  when the job itself verifies its new limit.
+- The change alters an image, a command, the environment, a thread count or a
+  compiler flag: leave it out. The continuation then refuses old passes until
+  someone reviews a new baseline and `CURRENT_JOB` in
+  `workspace_rust_continuation.py`.
   `--write` drops the line, and says so, unless you ask for it. The pin tests
   stay red until that new baseline is in the same change.
 
@@ -83,8 +89,8 @@ gate's pin, and the merged gate needs a review.
 - **Outside `ci.yml`, a pin never carries a pass across a change.** The
   Makefile, the harness files and the projected main lane must also be
   byte-identical between the run that passed and the candidate. The pin adds
-  that a person reviewed them. For `ci.yml` the `stands-for` line carries
-  passes, and only a reviewer adds it.
+  that a person reviewed them. For `ci.yml` the `stands-for` line admits
+  the baseline's reviewed recipe, and only a reviewer adds it.
 - **The split subtracts.** A line is left out of every hash only when it has a
   known inert form. Anything else is hashed or refused, so an unusual construct
   costs a review and does not slip past one.

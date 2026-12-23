@@ -96,6 +96,14 @@ class CheckoutPinTests(unittest.TestCase):
                     path.write_bytes(kept)
                 pins.require_reviewed_workflow('ci.yml', raw, baseline=base)
 
+    def test_a_comment_that_a_parser_may_end_early_is_kept(self):
+        job = '  a:\n    name: x\n'
+        for tail in ('', '\n', '  # Next.\n', '\n# Next.\n  # More.\n\n', '  # Next.'):
+            self.assertEqual(pins.without_next_comment(job + tail), job + '\n')
+        for tail in ('    continue-on-error: true\n', *(f'  # Next.{end}    continue-on-error: true\n' for end in '\r\x85\u2028\u2029')):
+            with self.subTest(tail=tail):
+                self.assertIn('continue-on-error', pins.without_next_comment(job + tail))
+
     def test_no_node_test_names_a_path_the_web_receipt_leaves_out(self):
         names = {Path(path).name for path in web_unit_receipts.EXEMPT} | {'client-fixes.d', 'recipe-pins'}
         for folder in ('tests/web', 'tests/playback'):
@@ -103,6 +111,16 @@ class CheckoutPinTests(unittest.TestCase):
                 text = path.read_text(encoding='utf-8')
                 with self.subTest(path=path.name):
                     self.assertEqual([name for name in names if name in text], [])
+
+
+def rule_header(name):
+    """A rule's own first line, whatever its help text says."""
+    return re.search(rb'(?m)^' + name.encode() + rb':(?!:).*\n', MAKEFILE)[0]
+
+
+def node_line():
+    """The first test line of web-unit-check, whichever test that is."""
+    return re.search(rb'(?m)^\t@node --test \S+\n', MAKEFILE[MAKEFILE.index(rule_header('web-unit-check')):])[0]
 
 
 class MakefileTests(unittest.TestCase):
@@ -120,20 +138,20 @@ class MakefileTests(unittest.TestCase):
 
     def test_unrelated_edits_keep_the_reviewed_pins(self):
         self.check(MAKEFILE)
-        test = b'\t@node --test tests/web/section-nav.test.js\n'
+        test, header = node_line(), rule_header('apple-build')
         for raw in (
             MAKEFILE + b'\n.PHONY: new-check\nnew-check: fmt-check # Help\n\t@$(MAKE) lint && FOO=$$BAR ./x \\\n\t  --y\n',
             self.swap(test, test + b'\t# Why this one exists.\n\t@node --test tests/web/new.test.js tests/playback/b-2.test.js\n'),
             self.swap(test, b''),
             MAKEFILE + b'\n# A comment about apple-build:\n',
-            self.swap(b'apple-build: ## Compile iOS', b'apple-build: ## Now compile iOS'),
+            self.swap(header, header[:-1] + b' # reworded\n'),
         ):
             self.assertNotEqual(raw, MAKEFILE)
             self.check(raw)
 
     def test_each_protected_recipe_change_is_refused(self):
         for name in sorted(pins.MAKE_RULES):
-            header = re.search(rb'(?m)^' + name.encode() + rb':.*\n', MAKEFILE)[0]
+            header = rule_header(name)
             with self.subTest(rule=name):
                 self.refused(self.swap(header, header + b'\t@true\n'))
                 self.refused(self.swap(header, header.replace(b':', b': fmt-check', 1)))
@@ -144,18 +162,19 @@ class MakefileTests(unittest.TestCase):
                 self.refused(self.swap(header, b'other ' + header))
 
     def test_each_receipt_family_names_its_own_rules(self):
-        header = b'\nweb-unit-check: ## Run every Node web and playback test (no browser)\n'
+        header = rule_header('web-unit-check')
         web = self.swap(header, header + b'\t@node scripts/unreviewed.js\n')
         self.assertTrue(native_receipts.reviewed_build_spec('Makefile', web))
         with self.assertRaises(ReceiptError):
             pins.require_reviewed_makefile(web, pins.WEB_RULES)
-        native = self.swap(b'\tcd clients/apple && xcodegen generate\n\tcd clients/apple && xcodebuild -project plurx.xcodeproj -scheme plurx-iOS \\\n\t  -destination "generic/platform=iOS Simulator" \\\n\t  ARCHS=arm64',
-                           b'\tcd clients/apple && xcodegen generate\n\tcd clients/apple && xcodebuild -project plurx.xcodeproj -scheme plurx-iOS \\\n\t  -destination "generic/platform=iOS Simulator" \\\n\t  ARCHS=x86_64')
+        header = rule_header('apple-build')
+        native = self.swap(header, header + b'\t@true\n')
         self.assertFalse(native_receipts.reviewed_build_spec('Makefile', native))
         pins.require_reviewed_makefile(native, pins.WEB_RULES)
 
     def test_what_a_protected_rule_depends_on_is_protected(self):
-        raw = self.swap(b'\nweb-unit-check: ##', b'\nweb-unit-check: helper ##') + b'\nhelper: deeper\n\t@true\n\ndeeper:\n\t@true\n'
+        header = rule_header('web-unit-check')
+        raw = self.swap(header, header.replace(b':', b': helper', 1)) + b'\nhelper: deeper\n\t@true\n\ndeeper:\n\t@true\n'
         slices = pins.makefile_slices(raw)
         self.assertLessEqual({'helper', 'deeper'}, set(slices))
         self.assertNotEqual(slices['deeper'], pins.makefile_slices(raw.replace(b'deeper:\n\t@true', b'deeper:\n\t@false'))['deeper'])
@@ -176,9 +195,9 @@ class MakefileTests(unittest.TestCase):
                     self.refused(raw)
 
     def test_line_structure_cannot_hide_a_recipe_line(self):
-        header = b'\nweb-unit-check: ## Run every Node web and playback test (no browser)\n'
+        header = rule_header('web-unit-check')
         for raw in (
-            self.swap(header, b'\n# comment \\' + header),
+            self.swap(header, b'# comment \\\n' + header),
             self.swap(header, header + b'inert:\n'),
             self.swap(header, header + b'\n# comment\n\t@true\n'),
             self.swap(header, header + b'ifdef X\n\t@true\nendif\n'),
@@ -200,11 +219,12 @@ class MakefileTests(unittest.TestCase):
                 pins.makefile_slices(MAKEFILE + b'\n' + line + b'\n')
 
     def test_a_protected_rule_moved_across_a_global_line_is_refused(self):
-        rule = MAKEFILE[MAKEFILE.index(b'\napple-build: ##'):MAKEFILE.index(b'\n.PHONY: apple-test\n')]
+        start = MAKEFILE.index(rule_header('apple-build'))
+        rule = MAKEFILE[start:MAKEFILE.index(b'\n.PHONY: ', start)]
         self.refused(rule + MAKEFILE.replace(rule, b'', 1))
 
     def test_only_plain_node_test_lines_are_free(self):
-        anchor = b'\t@node --test tests/web/section-nav.test.js\n'
+        anchor = node_line()
         for line in (
             b'\tnode --test tests/web/a.test.js', b'\t-@node --test tests/web/a.test.js', b'\t+@node tests/web/a.test.js',
             b'\t@node --test tests/web/a.test.js || true', b'\t@node --test tests/web/a.test.js; true',
@@ -340,7 +360,7 @@ class MergeTests(unittest.TestCase):
 
     def git(self, *args, check=True):
         return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false',
-                               '-c', 'core.hooksPath=/dev/null', *args],
+                               '-c', 'core.hooksPath=/dev/null', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', *args],
                               cwd=self.repo, check=check, capture_output=True, text=True)
 
     def commit(self, message):
@@ -376,11 +396,15 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(self.problems(), [])
 
     def test_unrelated_makefile_edits_merge_and_validate(self):
+        # Free rules of the test's own, so rewording a real one cannot fail this.
+        makefile = self.repo / 'Makefile'
+        gap = ''.join(f'\n.PHONY: free-{n}\nfree-{n}: # Free\n\t@true\n' for n in range(4)).encode()
+        makefile.write_bytes(makefile.read_bytes().rstrip(b'\n') + b'\n' + gap)
+        self.commit('free rules')
         self.assert_merges(
-            [('Makefile', b'\t@node --test tests/web/section-nav.test.js\n',
-              b'\t@node --test tests/web/section-nav.test.js\n\t@node --test tests/web/left.test.js\n')],
-            [('Makefile', b'\n.PHONY: clean\n', b'\n.PHONY: right-check\nright-check: fmt-check # Right\n\t@true\n\n.PHONY: clean\n'),
-             ('Makefile', b'\nweb-check: web-unit-check ## Test', b'\nweb-check: web-unit-check fmt-check ## Test')])
+            [('Makefile', b'\nfree-0: # Free\n\t@true\n', b'\nfree-0: # Free\n\t@true\n\t@echo left\n')],
+            [('Makefile', b'\nfree-3: # Free\n', b'\nfree-3: fmt-check # Right\n'),
+             ('Makefile', b'\n.PHONY: free-3\n', b'\n.PHONY: right-check\nright-check: # Right\n\t@true\n\n.PHONY: free-3\n')])
 
     def test_edits_to_different_independent_jobs_merge_and_validate(self):
         ci, fast = WORKFLOWS + 'ci.yml', WORKFLOWS + 'main-fast-lane.yml'

@@ -81,7 +81,7 @@ class WebUnitReceiptTests(unittest.TestCase):
             web.producer('old', 'current')
 
         legacy = '  web_compile:\n    run: legacy\n'
-        wrapped = '  web_compile:\n    run: wrapped\n'
+        wrapped = '  web_compile:\n    run: wrapped\n\n'
         apple = '  apple_compile:\n    run: true\n'
         with patch.object(web, 'LEGACY_JOB_SHA256', hashlib.sha256(legacy.encode()).hexdigest()), \
                 patch.object(web, 'WRAPPED_JOB_SHA256', hashlib.sha256(wrapped.encode()).hexdigest()), \
@@ -98,6 +98,26 @@ class WebUnitReceiptTests(unittest.TestCase):
         inputs = web.unchanged_inputs(current, current)
         self.assertEqual(inputs['original_input_digest'], inputs['current_input_digest'])
         self.assertEqual(inputs['reviewed_transitions'], [])
+
+    def test_a_comment_above_the_next_job_is_not_the_producers(self):
+        current = web.git('rev-parse', 'HEAD')
+        original_git = web.git
+        read = []
+        for note, accepted in (('  # About the next job.\n', True), ('    continue-on-error: true\n', False)):
+            def altered(*args):
+                raw = original_git(*args)
+                if args[0] != 'show' or not args[1].endswith('/main-fast-lane.yml'):
+                    return raw
+                read.append(args[1])
+                block = web.job_block(raw, 'web_compile')
+                return raw.replace(block, block.rstrip('\n') + '\n' + note)
+            with self.subTest(note=note), patch.object(web, 'git', side_effect=altered):
+                if accepted:
+                    self.assertEqual(web.producer(current, current), 'wrapped')
+                else:
+                    with self.assertRaises(ReceiptError):
+                        web.producer(current, current)
+        self.assertEqual(len(read), 4)
 
     def test_environment_contract_names_the_producer_jobs_runs_on(self):
         # The origin job must have run where web_compile is declared to run, or every

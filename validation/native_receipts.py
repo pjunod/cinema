@@ -122,18 +122,19 @@ INPUTS = {
 }
 
 
-def native_block(workflow):
+def native_block(workflow, raw=False):
     matches = list(re.finditer(r'(?ms)^  apple_compile:\n.*?(?=^  [A-Za-z0-9_]+:|\Z)', workflow))
     require(len(matches) == 1, 'Ambiguous Apple workflow producer')
-    return matches[0].group()
+    return matches[0].group() if raw else recipe_pins.without_next_comment(matches[0].group())
 
 
 def producer(commit, current):
-    old = native_block(mirror_guard.strip(read_workflow(commit, WORKFLOW, git)))
+    origin = mirror_guard.strip(read_workflow(commit, WORKFLOW, git))
+    old, original = native_block(origin), native_block(origin, raw=True)
     now = native_block(mirror_guard.strip(read_workflow(current, WORKFLOW, git)))
-    require(hashlib.sha256(old.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
-                                                         RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256,
-                                                         COMBINED_TV_JOB_SHA256)
+    require(hashlib.sha256(original.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
+                                                              RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256,
+                                                              COMBINED_TV_JOB_SHA256)
             or old == now,
             'Unknown native workflow producer')
     # The adapter's own adoption records are deliberately never accepted as
