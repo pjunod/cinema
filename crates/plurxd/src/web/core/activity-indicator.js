@@ -29,7 +29,7 @@ function paintActivity(acts,unknown=false){
   // the cursor is the status light: blinking = working, solid = idle (noirr)
   document.documentElement.classList.toggle("working", acts.length>0);
   const chip=(document.getElementById("dvr-global")?.className||"").split(" "),recordingsShown=chip.includes("on");
-  unknown=unknown||chip.includes("unavailable");
+  unknown=unknown||chip.includes("unread");
   const {text,more}=activityPillText(acts,recordingsShown),idle=!text&&!acts.length&&!recordingsShown&&!unknown;
   ACT_SHOWN=acts; // rows that could be painted
   if(!text&&!idle){ el.className="activity"; el.innerHTML=""; el.title=""; return; }

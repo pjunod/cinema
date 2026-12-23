@@ -972,7 +972,8 @@ GROUP BY job.kind ORDER BY job.kind LIMIT 128
 /// for another path, or scanned again later, holds its own. Changes add up
 /// across scans, but unchanged files are a state: scanning a library twice
 /// does not double them, so each path counts its newest result, and a full
-/// scan's stands for every path in its library.
+/// scan's stands for every path in its library. Overlapping targeted paths
+/// (a show and one of its seasons, or a symlink) still count separately.
 pub(super) const SCAN_TOTALS_SQL: &str = r#"
 WITH finished AS (
   SELECT attempt.job_id FROM background_job_attempts attempt JOIN background_jobs job ON job.id = attempt.job_id

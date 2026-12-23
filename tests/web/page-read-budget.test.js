@@ -317,8 +317,10 @@ test("The header pill leaves recordings to the chip beside it and never calls th
   activityUnread();
   assert.match(nodes.activity.innerHTML, /2 watching/, "the last counts stand");
   text([]);
-  nodes["dvr-global"].className = "dvr-global unavailable";
+  nodes["dvr-global"].className = "dvr-global unavailable unread";
   assert.equal(text([]), "", "an unread recorder is not Idle");
+  nodes["dvr-global"].className = "dvr-global unavailable";
+  assert.equal(text([]), "Idle", "an old answer that said nothing records still stands");
 });
 
 test("Activity calls the header Idle only when it could read the queue and the recorder", () => {

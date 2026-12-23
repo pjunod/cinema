@@ -185,3 +185,14 @@ test("the DVR header indicator stays dark while Recordings is off", () => {
   assert.equal(mount.className, "dvr-global on");
   assert.match(mount.innerHTML, /1 recording/);
 });
+
+test("the DVR header indicator tells an unread recorder from an old answer", () => {
+  const mount = {className: "", innerHTML: "", title: ""};
+  const {context} = harness({...ALL_OFF, recordings: true}, {nodes: {"dvr-global": mount}});
+  Object.assign(context, {dvrOverviewFresh: () => false, dvrIndicatorText: () => ""});
+  const paint = (shared) => { Object.assign(context.DVR_SHARED, shared); context.dvrPaintGlobal(); return mount.className; };
+  assert.equal(paint({overview: {counts: {}}, failures: 0}), "dvr-global unavailable", "old, but it was answered");
+  assert.equal(paint({failures: 1}), "dvr-global unavailable unread");
+  assert.equal(paint({overview: null, failures: 0}), "dvr-global unavailable unread");
+  assert.equal(paint({overview: {counts: {}, availability: "unavailable"}}), "dvr-global unavailable unread");
+});

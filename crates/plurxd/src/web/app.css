@@ -3480,7 +3480,7 @@
 /* Phones keep the recording chip and the Activity tab. */
 @media(max-width:640px){#activity.on{display:none}}
 @media(min-width:641px) and (max-width:899px){
-  [data-layout=theater] .th-top .activity{order:2}
+  [data-layout=theater] .th-top .activity{order:2;max-width:200px}
   [data-layout=catalog] .px-foot .activity{order:1;flex-basis:auto;margin-left:auto}
   [data-layout=catalog] .px-ctl{margin-left:0}
 }
@@ -3522,6 +3522,7 @@
   [data-layout=theater] .th-top{flex-wrap:wrap;align-content:center;row-gap:4px}
   [data-layout=theater] .th-top .th-nav{order:9;flex-basis:100%}
   [data-layout=theater] .th-top .search{flex:1 1 0;min-width:120px}
+  [data-layout=theater] .th-top .activity{max-width:200px}
 }
 
 /* Playback info (docs/clients/PLAYBACK-INFO-DESIGN.md §3, §3.1). One panel for
