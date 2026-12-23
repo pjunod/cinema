@@ -449,7 +449,8 @@ test deliberately_skipped ... ignored
         for old, new in (
             (b'TMPDIR="$scratch" make cluster-daemon-check\n', b'make cluster-daemon-check\n'),
             (b'export TMPDIR="$scratch"\n', b'export TMPDIR="$RUNNER_TEMP"\n'),
-            (b'      RUST_TEST_THREADS: "2"\n', b'      RUST_TEST_THREADS: "4"\n'),
+            (b'      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "2"\n',
+             b'      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "4"\n'),
         ):
             self.assertEqual(raw.count(old), 1)
             with self.subTest(old=old), self.assertRaises(receipts.ReceiptError):
