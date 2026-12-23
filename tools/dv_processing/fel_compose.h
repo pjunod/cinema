@@ -267,7 +267,9 @@ static inline void fel_compose_pack(const struct fel_compose_params *p, int el_s
       pc[k] = p->map[c].mapping_idc[k] << 8 | p->map[c].order[k];
     for (int k = 0; k < FEL_COMPOSE_PIECES; k++)
       for (int t = 0; t < FEL_COMPOSE_TERMS; t++) {
-        uint64_t bits = (uint64_t)p->map[c].coef[k][t];
+        // The MMR shader adds terms past an order-2 piece's; zero them here.
+        bool used = t < (p->map[c].mapping_idc[k] ? 1 + 7 * p->map[c].order[k] : 1 + p->map[c].order[k]);
+        uint64_t bits = used ? (uint64_t)p->map[c].coef[k][t] : 0;
         int32_t *slot = ints + 4 * FC_U_COEF + 2 * ((c * FEL_COMPOSE_PIECES + k) * FEL_COMPOSE_TERMS + t);
         slot[0] = (int32_t)(uint32_t)bits;
         slot[1] = (int32_t)(uint32_t)(bits >> 32);
@@ -337,11 +339,6 @@ static const char fel_compose_glsl_header[] =
   "int fc_npiv(int c) { return fc_int(c, 0); }\n"
   "int fc_piv(int c, int i) { return fc_int(c, 1 + i); }\n"
   "int fc_piece_word(int c, int k) { return fc[13 + 2 * c + (k >> 2)][k & 3]; }\n"
-  "ivec2 fc_coef(int c, int k, int t) {\n"
-  "  int e = (c * 8 + k) * 22 + t;\n"
-  "  ivec4 s = fc[19 + (e >> 1)];\n"
-  "  return (e & 1) == 0 ? s.xy : s.zw;\n"
-  "}\n"
   "int fc_clamp_piv(int c, int s) { return clamp(s, fc_piv(c, 0), fc_piv(c, fc_npiv(c) - 1)); }\n"
   // a (96-bit two's complement, x lowest) += coefficient * t, t < 2^21.
   "void fc_madd(inout uvec3 a, ivec2 coef, uint t) {\n"
@@ -368,28 +365,49 @@ static const char fel_compose_glsl_header[] =
   "}\n"
   // (a * b) >> 20 for a, b < 2^21.
   "uint fc_mul20(uint a, uint b) { uint m, l; umulExtended(a, b, m, l); return (m << 12) | (l >> 20); }\n"
-  // Clause 5.4.2.3.3; s0 is the down-sampled BL luma.
-  "int fc_mmr(int c, int k, int s0, int s1, int s2) {\n"
-  "  int bd = fc[0].y, order = fc_piece_word(c, k) & 255;\n"
+  // Clause 5.4.2.3.3's terms, which Cb and Cr share: one evaluation per
+  // pixel. s0 is the down-sampled BL luma. Constant indices keep the terms
+  // in registers; indexing them in a loop puts them in memory on some GPUs.
+  "uint fc_t[22];\n"
+  "void fc_mmr_terms(int s0, int s1, int s2) {\n"
+  "  int bd = fc[0].y;\n"
   "  uint a0 = uint(fc_clamp_piv(0, s0)), a1 = uint(fc_clamp_piv(1, s1)), a2 = uint(fc_clamp_piv(2, s2));\n"
-  "  uint t[22];\n"
-  "  for (int i = 0; i < 22; i++) t[i] = 0u;\n"
-  "  t[0] = 1u << 20;\n"
   "  uint b1 = uint(20 - bd), b2 = uint(20 - 2 * bd);\n"
-  "  t[1] = a0 << b1; t[2] = a1 << b1; t[3] = a2 << b1;\n"
-  "  t[4] = (a0 * a1) << b2; t[5] = (a0 * a2) << b2; t[6] = (a1 * a2) << b2;\n"
-  "  t[7] = fc_mul20(t[4], t[3]);\n"
-  "  if (order >= 2) {\n"
-  "    t[8] = (a0 * a0) << b2; t[9] = (a1 * a1) << b2; t[10] = (a2 * a2) << b2;\n"
-  "    t[11] = fc_mul20(t[4], t[4]); t[12] = fc_mul20(t[5], t[5]); t[13] = fc_mul20(t[6], t[6]); t[14] = fc_mul20(t[7], t[7]);\n"
-  "  }\n"
-  "  if (order >= 3) {\n"
-  "    t[15] = fc_mul20(t[1], t[8]); t[16] = fc_mul20(t[2], t[9]); t[17] = fc_mul20(t[3], t[10]);\n"
-  "    t[18] = fc_mul20(t[4], t[11]); t[19] = fc_mul20(t[5], t[12]); t[20] = fc_mul20(t[6], t[13]); t[21] = fc_mul20(t[7], t[14]);\n"
-  "  }\n"
+  "  fc_t[0] = 1u << 20;\n"
+  "  fc_t[1] = a0 << b1; fc_t[2] = a1 << b1; fc_t[3] = a2 << b1;\n"
+  "  fc_t[4] = (a0 * a1) << b2; fc_t[5] = (a0 * a2) << b2; fc_t[6] = (a1 * a2) << b2;\n"
+  "  fc_t[7] = fc_mul20(fc_t[4], fc_t[3]);\n"
+  "  fc_t[8] = (a0 * a0) << b2; fc_t[9] = (a1 * a1) << b2; fc_t[10] = (a2 * a2) << b2;\n"
+  "  fc_t[11] = fc_mul20(fc_t[4], fc_t[4]); fc_t[12] = fc_mul20(fc_t[5], fc_t[5]);\n"
+  "  fc_t[13] = fc_mul20(fc_t[6], fc_t[6]); fc_t[14] = fc_mul20(fc_t[7], fc_t[7]);\n"
+  "  fc_t[15] = fc_mul20(fc_t[1], fc_t[8]); fc_t[16] = fc_mul20(fc_t[2], fc_t[9]); fc_t[17] = fc_mul20(fc_t[3], fc_t[10]);\n"
+  "  fc_t[18] = fc_mul20(fc_t[4], fc_t[11]); fc_t[19] = fc_mul20(fc_t[5], fc_t[12]);\n"
+  "  fc_t[20] = fc_mul20(fc_t[6], fc_t[13]); fc_t[21] = fc_mul20(fc_t[7], fc_t[14]);\n"
+  "}\n"
+  // One uniform slot holds two coefficients.
+  "void fc_madd2(inout uvec3 a, int e, uint t0, uint t1) {\n"
+  "  ivec4 s = fc[e];\n"
+  "  fc_madd(a, s.xy, t0);\n"
+  "  fc_madd(a, s.zw, t1);\n"
+  "}\n"
+  // The coefficients past a piece's order are zero (fel_compose_pack), so
+  // order 2 may add order 3's terms.
+  "int fc_mmr(int c, int k) {\n"
+  "  int e = 19 + (c * 8 + k) * 11;\n"
   "  uvec3 a = uvec3(0u);\n"
-  "  int n = 1 + 7 * order;\n"
-  "  for (int i = 0; i < n; i++) fc_madd(a, fc_coef(c, k, i), t[i]);\n"
+  "  fc_madd2(a, e + 0, fc_t[0], fc_t[1]);\n"
+  "  fc_madd2(a, e + 1, fc_t[2], fc_t[3]);\n"
+  "  fc_madd2(a, e + 2, fc_t[4], fc_t[5]);\n"
+  "  fc_madd2(a, e + 3, fc_t[6], fc_t[7]);\n"
+  "  if ((fc_piece_word(c, k) & 255) > 1) {\n"
+  "    fc_madd2(a, e + 4, fc_t[8], fc_t[9]);\n"
+  "    fc_madd2(a, e + 5, fc_t[10], fc_t[11]);\n"
+  "    fc_madd2(a, e + 6, fc_t[12], fc_t[13]);\n"
+  "    fc_madd2(a, e + 7, fc_t[14], fc_t[15]);\n"
+  "    fc_madd2(a, e + 8, fc_t[16], fc_t[17]);\n"
+  "    fc_madd2(a, e + 9, fc_t[18], fc_t[19]);\n"
+  "    fc_madd2(a, e + 10, fc_t[20], fc_t[21]);\n"
+  "  }\n"
   "  return fc_mapped(a, 4 + fc[0].x);\n"
   "}\n"
   // Clause 5.4.2.3.3's BL luma at chroma position q: [1 2 1] on two rows.
@@ -413,14 +431,9 @@ static const char fel_compose_glsl_header[] =
   "}\n"
   // The frame's table (fel_compose_table): the mapped value of a
   // polynomial piece, or the negative of 1 + the MMR piece index. MMR needs
-  // the three BL samples and is computed here.
+  // the three BL samples, so the chroma pass computes it.
   "int fc_map_poly(int c, int s) {\n"
   "  return texelFetch(lut, ivec2(s, c), 0).r;\n"
-  "}\n"
-  "int fc_map(int c, ivec2 q, int s) {\n"
-  "  int value = texelFetch(lut, ivec2(s, c), 0).r;\n"
-  "  if (value >= 0) return value;\n"
-  "  return fc_mmr(c, -value - 1, fc_down(q), fc_bl(1, q), fc_bl(2, q));\n"
   "}\n";
 
 // Annex B.3's vertical EL filters: EL width x BL height (Y) or half of each
@@ -445,7 +458,13 @@ static const char fel_compose_glsl_chroma_poly[] =
 
 static const char fel_compose_glsl_chroma[] =
   "ivec2 q = ivec2(gl_FragCoord.xy);\n"
-  "int vb = fc_map(1, q, fc_bl(1, q)), vr = fc_map(2, q, fc_bl(2, q));\n"
+  "int cb = fc_bl(1, q), cr = fc_bl(2, q);\n"
+  "int vb = fc_map_poly(1, cb), vr = fc_map_poly(2, cr);\n"
+  "if (vb < 0 || vr < 0) {\n"
+  "  fc_mmr_terms(fc_down(q), cb, cr);\n"
+  "  if (vb < 0) vb = fc_mmr(1, -vb - 1);\n"
+  "  if (vr < 0) vr = fc_mmr(2, -vr - 1);\n"
+  "}\n"
   "color = vec4(fc_out(vb, fc_nlq(1, fc_el_at(1, q))), fc_out(vr, fc_nlq(2, fc_el_at(2, q))), 0.0, 1.0);\n";
 
 #ifndef FEL_COMPOSE_CPU_ONLY
