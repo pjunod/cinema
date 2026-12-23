@@ -2427,8 +2427,9 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
 - hls.js instead calls the earliest packet zero. That is usually sound kept
   from just before the first picture. The media playlist then carries the
   difference as a comment, `#PLURX-PICTURE-LEAD-MS:<ms>`, and a client built
-  on hls.js subtracts it from `media_origin_ms`. No comment means no
-  difference. Other players ignore the line.
+  on hls.js subtracts it from `media_origin_ms`. The comment is absent when
+  there is no difference, and on a session from 0:00, where it is not
+  measured. Other players ignore the line.
 - `vod` means the whole stream already exists on disk (a pre-transcode cache
   hit), so the player treats it like direct play and does not arm the stall
   watchdog's restart.
