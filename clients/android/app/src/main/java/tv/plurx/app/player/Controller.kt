@@ -1503,8 +1503,7 @@ class Controller internal constructor(
         val session = deviceCaptions ?: return
         val track = plan.audio.firstOrNull { it.index == selectedAudio }
             ?: plan.audio.firstOrNull { it.default } ?: plan.audio.firstOrNull()
-        // Only this account's own files: a shared library's audio is not offered.
-        if (track == null || fileContext.reference != null) {
+        if (track == null || !deviceCaptionsEligible(true, fileContext.reference != null)) {
             session.retire()
             return
         }
@@ -1526,19 +1525,17 @@ class Controller internal constructor(
         ))
     }
 
-    /**
-     * Device captions are offered only when no stored or server-generated track
-     * serves this viewer; those are always preferred.
-     */
+    /** Whether the menu offers captioning on this device. */
     internal val offersDeviceCaptions: Boolean
         get() {
             val session = deviceCaptions ?: return false
-            if (session.selected) return true
-            if (session.source == null || progressiveCaptions.selected != null || progressiveCaptions.aiSelected ||
-                progressiveCaptions.aiOptions?.existing_index != null
-            ) return false
-            val usable = plan.subtitles.filterNot { subtitleBurnWouldDiscardHdr(it, deliveredRange) }
-            return !DeviceCaptionLanguage.storedTrackFits(usable, session.language, vm.subLang)
+            return offersDeviceCaptions(
+                selected = session.selected, hasSource = session.source != null, support = session.support,
+                serverCaptions = progressiveCaptions.selected != null || progressiveCaptions.aiSelected,
+                storedAiTrack = progressiveCaptions.aiOptions?.existing_index != null,
+                tracks = plan.subtitles, deliveredRange = deliveredRange,
+                spoken = session.language, preferred = vm.subLang,
+            )
         }
 
     /** The viewer's own choice: turn the current subtitle off, then caption here. */

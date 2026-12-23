@@ -15,12 +15,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import tv.plurx.app.player.DeviceCaptionAudio
 import tv.plurx.app.player.DeviceCaptionPressure
 import tv.plurx.app.player.DeviceCaptionStats
+import tv.plurx.app.player.DeviceRecognizerVerdict
 import tv.plurx.app.player.DeviceSpeechEngine
 import tv.plurx.app.player.DeviceSpeechInventory
 import tv.plurx.app.player.DeviceSpeechSupport
@@ -58,10 +57,12 @@ internal fun DeviceCaptionDeveloperRows() {
                 else -> return@launch
             }
             result = "Transcribing"
-            val wav = withContext(Dispatchers.IO) { context.assets.open("self-test.wav").use { it.readBytes() } }
+            val wav = DeviceSpeechEngine.clip(context)
             val audioMs = DeviceCaptionAudio.samples(wav).size / DeviceCaptionAudio.BYTES_PER_MS
             val began = System.nanoTime()
-            val words = DeviceSpeechEngine.transcribe(context, wav, tag)
+            // The same check captions require, so a failure here is remembered.
+            val words = DeviceSpeechEngine.proof(context)
+                .prove(again = true) { DeviceSpeechEngine.transcribe(context, wav, tag) }
             val elapsedMs = (System.nanoTime() - began) / 1_000_000
             DeviceCaptionStats.record(audioMs, elapsedMs)
             result = String.format(Locale.US, "%.1f s of audio in %.2f s: ", audioMs / 1000.0, elapsedMs / 1000.0) +
@@ -81,6 +82,11 @@ internal fun DeviceCaptionDeveloperRows() {
 
     Fact("Android API level (34 needed)", Build.VERSION.SDK_INT.toString())
     Fact("On-device recognizer", inventory?.let { if (it.recognizerPresent) "Present" else "Not present" })
+    Fact("Recognizer check", when (DeviceSpeechEngine.proof(context).verdict()) {
+        DeviceRecognizerVerdict.Proven -> "Transcribed the supplied clip"
+        DeviceRecognizerVerdict.Refused -> "Failed; not offered on this recognizer version"
+        null -> "Not run"
+    })
     Fact("Microphone permission", if (DeviceSpeechEngine.permitted(context)) "Granted" else "Not granted")
     Fact("Thermal and power", when (devicePressure(context)) {
         DeviceCaptionPressure.Normal -> "Normal"

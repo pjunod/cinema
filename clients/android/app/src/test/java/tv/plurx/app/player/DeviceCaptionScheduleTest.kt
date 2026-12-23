@@ -107,7 +107,7 @@ class DeviceCaptionScheduleTest {
             collector.segment("again", listOf(DeviceRecognizedPart(100, "again")))
         }
         assertThrows(DeviceSpeechRefused::class.java) { collector.unsegmented("only the first words") }
-        assertNull(DeviceSpeechEngine.recognitionFailure(android.speech.SpeechRecognizer.ERROR_NO_MATCH))
+        assertNull(recognitionRefusal(android.speech.SpeechRecognizer.ERROR_NO_MATCH))
     }
 
     @Test

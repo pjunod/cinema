@@ -1,6 +1,7 @@
 package tv.plurx.app.player
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -16,14 +17,17 @@ import android.speech.RecognitionSupport
 import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.system.Os
+import android.system.OsConstants
 import androidx.annotation.RequiresApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import tv.plurx.app.data.PlurxApi
+import java.io.File
 import java.io.IOException
+import java.nio.channels.WritableByteChannel
 import java.util.Locale
-import kotlin.concurrent.thread
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -33,15 +37,20 @@ internal data class DeviceSpeechInventory(
     val installed: List<String> = emptyList(),
     val pending: List<String> = emptyList(),
     val supported: List<String> = emptyList(),
-    /** Why the recognizer could not be asked, or null. */
+    /** Why the recognizer could not be asked or used, or null. */
     val problem: String? = null,
+    /** False once this recognizer version has failed the check: not offered again. */
+    val offered: Boolean = true,
 )
 
 /**
  * The platform's on-device recognizer (`createOnDeviceSpeechRecognizer`), fed
  * the server's audio window through `EXTRA_AUDIO_SOURCE`. There is deliberately
  * no `createSpeechRecognizer` path: that one may send audio off the device, and
- * these captions never leave it. The microphone is never opened.
+ * these captions never leave it. The app always supplies the film's audio and
+ * never names the microphone as a source. A recognizer that ignored the
+ * supplied audio could listen through the microphone instead; [deviceRecognition]
+ * and [DeviceRecognizerProof] detect that and refuse the recognizer.
  *
  * Android 14 (API 34) is the floor: 31 has the on-device recognizer but no
  * supplied audio, and 33 takes supplied audio but reports no word times, so
@@ -57,12 +66,12 @@ internal object DeviceSpeechEngine {
      */
     const val PERMISSION = Manifest.permission.RECORD_AUDIO
     const val PERMISSION_REASON =
-        "Android's speech recognizer requires the microphone permission. plurx does not open the microphone."
+        "Android's speech recognizer requires the microphone permission. plurx gives it the film's audio, not the microphone."
 
     fun permitted(context: Context): Boolean =
         context.checkSelfPermission(PERMISSION) == PackageManager.PERMISSION_GRANTED
 
-    private fun intent(tag: String?): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    fun intent(tag: String?): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         if (tag != null) putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag)
     }
@@ -73,6 +82,9 @@ internal object DeviceSpeechEngine {
         }
         if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
             return DeviceSpeechInventory(apiPresent = true, recognizerPresent = false, problem = NO_RECOGNIZER)
+        }
+        if (proof(context).verdict() == DeviceRecognizerVerdict.Refused) {
+            return DeviceSpeechInventory(true, true, problem = DeviceSpeechNotRead.REFUSED_BEFORE, offered = false)
         }
         return try {
             val value = query(context)
@@ -87,7 +99,7 @@ internal object DeviceSpeechEngine {
         choose(inventory(context), language, Locale.getDefault().country)
 
     fun choose(inventory: DeviceSpeechInventory, language: String, region: String): DeviceSpeechSupport {
-        inventory.problem?.let { return DeviceSpeechSupport.Unavailable(it) }
+        inventory.problem?.let { return DeviceSpeechSupport.Unavailable(it, inventory.offered) }
         DeviceCaptionLanguage.tag(inventory.installed, language, region)?.let { return DeviceSpeechSupport.Installed(it) }
         DeviceCaptionLanguage.tag(inventory.pending + inventory.supported, language, region)
             ?.let { return DeviceSpeechSupport.Downloadable(it) }
@@ -154,101 +166,96 @@ internal object DeviceSpeechEngine {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) throw DeviceSpeechRefused(OS_REQUIREMENT)
         val pcm = DeviceCaptionAudio.samples(wav)
         if (pcm.isEmpty()) return emptyList()
-        return recognize(context, pcm, tag)
+        return withContext(Dispatchers.Main.immediate) {
+            deviceRecognition(PlatformRecognizerPort(context), pcm, tag)
+        }
     }
 
-    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    private suspend fun recognize(context: Context, pcm: ByteArray, tag: String): List<DeviceWord> =
-        withContext(Dispatchers.Main.immediate) {
-            val (read, write) = ParcelFileDescriptor.createPipe()
-            val recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
-            var feeding = false
-            try {
-                suspendCancellableCoroutine { waiting ->
-                    val collector = DeviceRecognitionCollector(tag, pcm.size / DeviceCaptionAudio.BYTES_PER_MS)
-                    fun settle(result: () -> List<DeviceWord>) {
-                        if (!waiting.isActive) return
-                        try {
-                            waiting.resume(result())
-                        } catch (error: DeviceSpeechRefused) {
-                            waiting.resumeWithException(error)
-                        }
-                    }
-                    recognizer.setRecognitionListener(object : RecognitionListener {
-                        override fun onSegmentResults(segmentResults: Bundle) {
-                            try {
-                                collector.segment(texts(segmentResults), parts(segmentResults))
-                            } catch (error: DeviceSpeechRefused) {
-                                if (waiting.isActive) waiting.resumeWithException(error)
-                            }
-                        }
+    /** The bundled speech clip the recognizer is checked and timed with. */
+    suspend fun clip(context: Context): ByteArray =
+        withContext(Dispatchers.IO) { context.assets.open("self-test.wav").use { it.readBytes() } }
 
-                        override fun onEndOfSegmentedSession() = settle { collector.words() }
+    fun proof(context: Context): DeviceRecognizerProof = DeviceRecognizerProof(
+        DeviceRecognizerFile(File(context.noBackupFilesDir, "device-caption-recognizers")),
+    ) { recognizerIdentity(context) }
 
-                        // A recognizer that ignores the segmented session answers
-                        // once, for the first utterance only.
-                        override fun onResults(results: Bundle) = settle { collector.unsegmented(texts(results)) }
+    /**
+     * The system's on-device recognizer and its version, so a verdict is not
+     * carried over to an updated one. Null when the device will not say.
+     */
+    private fun recognizerIdentity(context: Context): String? {
+        val id = context.resources.getIdentifier("config_defaultOnDeviceSpeechRecognitionService", "string", "android")
+        if (id == 0) return null
+        val component = ComponentName.unflattenFromString(context.getString(id)) ?: return null
+        val version = try {
+            context.packageManager.getPackageInfo(component.packageName, 0).longVersionCode
+        } catch (_: PackageManager.NameNotFoundException) {
+            return null
+        }
+        return component.flattenToString() + "@" + version
+    }
+}
 
-                        override fun onError(error: Int) {
-                            if (!waiting.isActive) return
-                            val failure = recognitionFailure(error)
-                            if (failure == null) settle { collector.words() } else waiting.resumeWithException(failure)
-                        }
+/** One platform recognizer fed through one pipe. Main thread only. */
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+private class PlatformRecognizerPort(private val context: Context) : DeviceRecognizerPort {
+    // A Linux pipe holds sixteen pages unless someone enlarges it.
+    override val pipeBytes: Int = 16 * Os.sysconf(OsConstants._SC_PAGESIZE).toInt()
 
-                        override fun onReadyForSpeech(params: Bundle?) = Unit
-                        override fun onBeginningOfSpeech() = Unit
-                        override fun onRmsChanged(rmsdB: Float) = Unit
-                        override fun onBufferReceived(buffer: ByteArray?) = Unit
-                        override fun onEndOfSpeech() = Unit
-                        override fun onPartialResults(partialResults: Bundle?) = Unit
-                        override fun onEvent(eventType: Int, params: Bundle?) = Unit
-                    })
-                    recognizer.startListening(intent(tag).apply {
-                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, read)
-                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
-                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, DeviceCaptionAudio.SAMPLE_RATE)
-                        putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
-                        putExtra(RecognizerIntent.EXTRA_REQUEST_WORD_TIMING, true)
-                        putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING, RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY)
-                        // Stored captions are not censored; neither are these.
-                        putExtra(RecognizerIntent.EXTRA_MASK_OFFENSIVE_WORDS, false)
-                    })
-                    // Closing the write end is what ends the session. A plain
-                    // thread: a cancelled window must not wait for a full pipe,
-                    // and destroying the recognizer breaks the pipe under it.
-                    feeding = true
-                    thread(name = "plurx-caption-audio", isDaemon = true) {
-                        try {
-                            ParcelFileDescriptor.AutoCloseOutputStream(write).use { it.write(pcm) }
-                        } catch (_: IOException) {
-                            // The recognizer stopped reading; its callback says why.
-                        }
-                    }
-                }
-            } finally {
+    override fun open(): DeviceRecognizerCall {
+        val (read, write) = ParcelFileDescriptor.createPipe()
+        val recognizer = try {
+            SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+        } catch (error: RuntimeException) {
+            read.close()
+            write.close()
+            throw error
+        }
+        return object : DeviceRecognizerCall {
+            override val audio: WritableByteChannel = ParcelFileDescriptor.AutoCloseOutputStream(write).channel
+
+            override fun start(tag: String, events: DeviceRecognizerEvents) {
+                recognizer.setRecognitionListener(object : RecognitionListener {
+                    override fun onSegmentResults(segmentResults: Bundle) =
+                        events.segment(texts(segmentResults), parts(segmentResults))
+                    override fun onEndOfSegmentedSession() = events.end()
+                    override fun onResults(results: Bundle) = events.results(texts(results))
+                    override fun onError(error: Int) = events.error(error)
+                    override fun onReadyForSpeech(params: Bundle?) = Unit
+                    override fun onBeginningOfSpeech() = Unit
+                    override fun onRmsChanged(rmsdB: Float) = Unit
+                    override fun onBufferReceived(buffer: ByteArray?) = Unit
+                    override fun onEndOfSpeech() = Unit
+                    override fun onPartialResults(partialResults: Bundle?) = Unit
+                    override fun onEvent(eventType: Int, params: Bundle?) = Unit
+                })
+                recognizer.startListening(DeviceSpeechEngine.intent(tag).apply {
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, read)
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, DeviceCaptionAudio.SAMPLE_RATE)
+                    putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+                    putExtra(RecognizerIntent.EXTRA_REQUEST_WORD_TIMING, true)
+                    putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING, RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY)
+                    // Stored captions are not censored; neither are these.
+                    putExtra(RecognizerIntent.EXTRA_MASK_OFFENSIVE_WORDS, false)
+                })
+            }
+
+            override fun destroy() {
                 recognizer.destroy()
                 read.close()
-                if (!feeding) write.close()
+                write.close()
             }
         }
+    }
 
     private fun texts(results: Bundle): String =
         results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
 
-    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     private fun parts(results: Bundle): List<DeviceRecognizedPart> =
         results.getParcelableArrayList(SpeechRecognizer.RECOGNITION_PARTS, RecognitionPart::class.java)
             .orEmpty().map { DeviceRecognizedPart(it.timestampMillis, it.formattedText ?: it.rawText) }
-
-    /** Null when the error only means this window held no speech. */
-    fun recognitionFailure(error: Int): Exception? = when (error) {
-        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> null
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> DeviceSpeechRefused(PERMISSION_REASON)
-        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
-            DeviceSpeechRefused("the recognizer no longer offers this language.")
-        else -> IOException("the recognizer failed (error $error)")
-    }
 }
 
 internal data class DeviceRecognizedPart(val startMs: Long, val text: String)
@@ -268,9 +275,15 @@ internal class DeviceRecognitionCollector(tag: String, private val audioMs: Long
             if (text.isNotBlank()) throw DeviceSpeechRefused(NO_TIMES)
             return
         }
-        // Times are promised from the start of the session. All zero, past the
-        // audio or going backwards means they are something else.
-        if (timed.size > 1 && timed.all { it.startMs == 0L }) throw DeviceSpeechRefused(NO_TIMES)
+        // A segment with no times of its own would stack on the window's start.
+        // As on Apple, untimed words are not placed: a later such segment is
+        // dropped, and a first one of several words means no times at all.
+        if (timed.all { it.startMs == 0L }) {
+            if (heard.isNotEmpty()) return
+            if (timed.size > 1) throw DeviceSpeechRefused(NO_TIMES)
+        }
+        // Times are promised from the start of the session. Past the audio or
+        // going backwards means they are something else.
         var last = heard.lastOrNull()?.startMs ?: 0L
         for (part in timed) {
             if (part.startMs < last || part.startMs > audioMs) throw DeviceSpeechRefused(NO_TIMES)
@@ -342,10 +355,25 @@ internal class LiveDeviceCaptionBackend(
 
     override suspend fun install(tag: String, progress: (Int) -> Unit) = DeviceSpeechEngine.install(app, tag, progress)
 
+    private val proof = DeviceSpeechEngine.proof(app)
+
+    override suspend fun prepareProof(mayDownload: Boolean, progress: (Int) -> Unit) =
+        prepareDeviceProof(proof.verdict(), mayDownload,
+            { DeviceSpeechEngine.support(app, "en") }, { DeviceSpeechEngine.install(app, it, progress) })
+
+    override suspend fun prove() {
+        if (proof.verdict() == DeviceRecognizerVerdict.Proven) return
+        val english = DeviceSpeechEngine.support(app, "en") as? DeviceSpeechSupport.Installed
+            ?: throw DeviceSpeechRefused("the recognizer cannot be checked without its English model.")
+        val clip = DeviceSpeechEngine.clip(app)
+        proof.prove { DeviceSpeechEngine.transcribe(app, clip, english.tag) }
+    }
+
     override suspend fun fetch(fileId: Long, audioIndex: Long, window: DeviceCaptionWindow): ByteArray =
         deviceCaptionAudio(api().audioWindow(fileId, audioIndex, window.fromMs, window.durationMs), window)
 
-    override suspend fun transcribe(wav: ByteArray, tag: String) = DeviceSpeechEngine.transcribe(app, wav, tag)
+    override suspend fun transcribe(wav: ByteArray, tag: String) =
+        proof.checked { DeviceSpeechEngine.transcribe(app, wav, tag) }
 
     override fun pressure(): DeviceCaptionPressure = devicePressure(app)
 

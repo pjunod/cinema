@@ -1,5 +1,6 @@
 package tv.plurx.app.player
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -21,15 +22,23 @@ class DeviceCaptionSessionTest {
         var pressure = DeviceCaptionPressure.Normal
         val fetched = mutableListOf<DeviceCaptionWindow>()
         val installed = mutableListOf<String>()
+        val order = mutableListOf<String>()
+        var proofFailure: Exception? = null
+        var transcribing: CompletableDeferred<Unit>? = null
+        override suspend fun prepareProof(mayDownload: Boolean, progress: (Int) -> Unit) { order += "prepare" }
+        override suspend fun prove() { order += "prove"; proofFailure?.let { throw it } }
         override suspend fun support(language: String) = support
         override suspend fun install(tag: String, progress: (Int) -> Unit) { progress(50); installed += tag }
         override suspend fun fetch(fileId: Long, audioIndex: Long, window: DeviceCaptionWindow): ByteArray {
             fetched += window
+            order += "fetch"
             failure?.let { throw it }
             return ByteArray(0)
         }
-        override suspend fun transcribe(wav: ByteArray, tag: String) =
-            listOf(DeviceWord(6_000, 6_500, " Window ${fetched.size}."))
+        override suspend fun transcribe(wav: ByteArray, tag: String): List<DeviceWord> {
+            transcribing?.await()
+            return listOf(DeviceWord(6_000, 6_500, " Window ${fetched.size}."))
+        }
         override fun pressure() = pressure
         override suspend fun languages() = listOf("de", "en")
     }
@@ -155,6 +164,43 @@ class DeviceCaptionSessionTest {
         runCurrent()
         assertTrue(backend.fetched.isEmpty())
         assertEquals("Captions paused while this device cools.", player.notices.last())
+        captions.retire()
+    }
+
+    @Test
+    fun noFilmAudioIsReadBeforeTheRecognizerIsProven() = runTest {
+        val backend = Backend().apply { proofFailure = DeviceSpeechNotRead() }
+        val player = Player(); val captions = session()
+        captions.configure(source(backend, player))
+        captions.start()
+        runCurrent()
+        assertEquals(listOf("prepare", "prove"), backend.order)
+        assertFalse(captions.selected)
+        assertEquals(DeviceSpeechSupport.Unavailable(DeviceSpeechNotRead.NOT_READ, offered = false), captions.support)
+        captions.retire()
+    }
+
+    @Test
+    fun nothingIsFetchedOrRecognizedWhileCaptionsCannotBeDrawn() = runTest {
+        val backend = Backend().apply { transcribing = CompletableDeferred() }
+        val player = Player(); val captions = session()
+        captions.configure(source(backend, player))
+        captions.setStarted(false)
+        captions.start()
+        advanceTimeBy(10_000); runCurrent()
+        assertTrue(backend.order.isEmpty())
+        captions.setStarted(true)
+        runCurrent()
+        assertEquals(1, backend.fetched.size)
+        // The window in flight is cancelled by picture-in-picture, and asked for again on return.
+        captions.setPictureInPicture(true)
+        backend.transcribing?.complete(Unit)
+        advanceTimeBy(10_000); runCurrent()
+        assertEquals(1, backend.fetched.size)
+        captions.setPictureInPicture(false)
+        runCurrent()
+        assertEquals(backend.fetched[0], backend.fetched[1])
+        assertTrue(backend.fetched.size > 2)
         captions.retire()
     }
 }

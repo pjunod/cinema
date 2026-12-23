@@ -888,7 +888,16 @@ private fun PlayerContent(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) controller.startDeviceCaptions(deviceCaptionRequest, onSubtitleChanged)
-        else controller.showCaptionNotice(DeviceSpeechEngine.PERMISSION_REASON)
+        else controller.showCaptionNotice(deviceCaptionPermissionNotice(
+            activity?.shouldShowRequestPermissionRationale(DeviceSpeechEngine.PERMISSION) != false))
+    }
+    // Captions are fetched and recognized only while they can be drawn.
+    DisposableEffect(playbackLifecycleOwner, deviceCaptions) {
+        val observer = LifecycleEventObserver { owner, _ ->
+            deviceCaptions.setStarted(owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        }
+        playbackLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { playbackLifecycleOwner.lifecycle.removeObserver(observer) }
     }
     // The one surface, projected from the player by the presenter.
     val collectedSurface by controller.surface.collectAsStateWithLifecycle()
@@ -1799,6 +1808,7 @@ private fun PlayerContent(
             modifier = Modifier.fillMaxSize().padding(pictureInsets),
         )
 
+        SideEffect { deviceCaptions.setPictureInPicture(isInPip) }
         val drawnCaption = deviceCaptions.text.ifEmpty { controller.progressiveCaptions.text }
         if (!isInPip && drawnCaption.isNotEmpty()) {
             Box(Modifier.fillMaxSize().padding(pictureInsets).padding(captionInsets).padding(horizontal = 24.dp, vertical = 48.dp)) {
@@ -2074,22 +2084,27 @@ private fun PlayerContent(
                 progressiveCaptions = controller.progressiveCaptions,
                 deviceCaptions = deviceCaptions,
                 offersDeviceCaptions = controller.offersDeviceCaptions,
-                onDeviceCaptions = { language ->
-                    val unavailable = deviceCaptions.support as? DeviceSpeechSupport.Unavailable
-                    when {
-                        deviceCaptions.selected && language == null -> { deviceCaptions.deselect(); true }
-                        unavailable != null -> { controller.showCaptionNotice(unavailable.reason); true }
-                        language == null && deviceCaptions.language == null -> {
+                onDeviceCaptions = { picked ->
+                    val tap = deviceCaptionTap(deviceCaptions.selected, deviceCaptions.probed, deviceCaptions.support,
+                        picked, deviceCaptions.language, DeviceSpeechEngine.permitted(context))
+                    when (tap) {
+                        DeviceCaptionTap.Stop -> { deviceCaptions.deselect(); true }
+                        DeviceCaptionTap.Wait -> {
+                            controller.showCaptionNotice("Still checking what this device can do. Try again in a moment.")
+                            true
+                        }
+                        is DeviceCaptionTap.Explain -> { controller.showCaptionNotice(tap.reason); true }
+                        DeviceCaptionTap.AskLanguage -> {
                             deviceCaptions.choosingLanguage = !deviceCaptions.choosingLanguage
                             if (deviceCaptions.choosingLanguage) deviceCaptions.start()
                             false
                         }
-                        else -> {
+                        DeviceCaptionTap.RequestPermission, DeviceCaptionTap.Start -> {
                             deviceCaptions.choosingLanguage = false
-                            if (DeviceSpeechEngine.permitted(context)) {
-                                controller.startDeviceCaptions(language, onSubtitleChanged)
+                            if (tap == DeviceCaptionTap.Start) {
+                                controller.startDeviceCaptions(picked, onSubtitleChanged)
                             } else {
-                                deviceCaptionRequest = language
+                                deviceCaptionRequest = picked
                                 microphonePermission.launch(DeviceSpeechEngine.PERMISSION)
                             }
                             true

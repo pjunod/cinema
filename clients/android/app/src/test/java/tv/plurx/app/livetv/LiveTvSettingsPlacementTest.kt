@@ -10,8 +10,8 @@ import org.junit.Test
  * Where Android draws the server's Live TV settings. The web moved the Live TV
  * enable switch and the tuner, guide, recording and Library channel cards from
  * Developer to Settings → Live TV; Paul's Developer rule is that a finished
- * setting does not wait in Developer. Android has nothing still in development,
- * so there is no Developer screen: the Live TV screen draws the five cards and
+ * setting does not wait in Developer. There is no Developer screen (only one
+ * advisory heading for a feature still being built): the Live TV screen draws the five cards and
  * their saves, enable first, and the display-cadence switch lives in Playback.
  */
 class LiveTvSettingsPlacementTest {
@@ -97,7 +97,10 @@ class LiveTvSettingsPlacementTest {
         val settings = source("ui/SettingsScreen.kt")
         // A Developer heading returned for on-device captions, which are still
         // being built: one advisory entry, and no switch.
+        // substringAfter answers the whole file when the heading is missing.
+        assertTrue(settings.contains("SettingsSection(\"Developer\""))
         val developer = settings.substringAfter("SettingsSection(\"Developer\"")
+            .substringBefore("private fun ")
         assertTrue(developer.contains("DeviceCaptionDeveloperRows()"))
         assertFalse(source("ui/DeviceCaptionSettings.kt").contains("Switch("))
         assertFalse(settings.contains("onOpenDeveloper"))

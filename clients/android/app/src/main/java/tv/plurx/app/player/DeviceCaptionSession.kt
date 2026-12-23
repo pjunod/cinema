@@ -7,7 +7,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import tv.plurx.app.data.SubTrack
 
 /** What this device can do for one spoken language. */
 internal sealed interface DeviceSpeechSupport {
@@ -16,7 +19,8 @@ internal sealed interface DeviceSpeechSupport {
     /** Supported, but the system language model has to be downloaded first. */
     data class Downloadable(val tag: String) : DeviceSpeechSupport
 
-    data class Unavailable(val reason: String) : DeviceSpeechSupport
+    /** [offered] false hides the menu entry: the recognizer failed its check. */
+    data class Unavailable(val reason: String, val offered: Boolean = true) : DeviceSpeechSupport
 }
 
 /** The server has no CPU thread free; ask again. */
@@ -28,12 +32,22 @@ internal class DeviceCaptionUnauthorized : Exception("Sign in again to use capti
 internal class DeviceCaptionFetchFailed(status: Int) : Exception("The server refused the caption audio ($status).")
 
 /** The recognizer cannot do this; asking again would answer the same. */
-internal class DeviceSpeechRefused(message: String) : Exception(message)
+internal open class DeviceSpeechRefused(message: String) : Exception(message)
 
 /** What the session needs from the outside, so tests can stand in for the recognizer and the server. */
 internal interface DeviceCaptionBackend {
     suspend fun support(language: String): DeviceSpeechSupport
     suspend fun install(tag: String, progress: (Int) -> Unit)
+
+    /** Whatever the recognizer check needs downloaded, before any recognition. */
+    suspend fun prepareProof(mayDownload: Boolean, progress: (Int) -> Unit)
+
+    /**
+     * Check that the recognizer transcribes audio it is given, on the bundled
+     * clip, unless this recognizer version already has. No film audio is
+     * recognized before this returns.
+     */
+    suspend fun prove()
     suspend fun fetch(fileId: Long, audioIndex: Long, window: DeviceCaptionWindow): ByteArray
     suspend fun transcribe(wav: ByteArray, tag: String): List<DeviceWord>
     fun pressure(): DeviceCaptionPressure
@@ -110,6 +124,16 @@ internal class DeviceCaptionSession(
     var source by mutableStateOf<Source?>(null)
         private set
 
+    /** The first answer about this soundtrack has arrived. */
+    var probed by mutableStateOf(false)
+        private set
+
+    private var started = true
+    private var pictureInPicture = false
+
+    /** Whether captions can be drawn: nothing is fetched or recognized while they cannot. */
+    private val drawn = MutableStateFlow(true)
+
     private var schedule = DeviceCaptionSchedule()
     private var inFlight: DeviceCaptionWindow? = null
     private var cues: List<DeviceCaptionCue> = emptyList()
@@ -140,6 +164,7 @@ internal class DeviceCaptionSession(
             // With no language tag only a device-wide refusal is worth showing.
             val value = next.backend.support(next.language ?: "en")
             if (source?.audioIndex != next.audioIndex) return@launch
+            probed = true
             if (next.language != null || value is DeviceSpeechSupport.Unavailable) support = value
             if (next.language != null) return@launch
             val offered = next.backend.languages()
@@ -174,6 +199,7 @@ internal class DeviceCaptionSession(
         ticker?.cancel()
         ticker = scope.launch {
             while (true) {
+                drawn.first { it }
                 render()
                 delay(RENDER_MS)
             }
@@ -185,6 +211,13 @@ internal class DeviceCaptionSession(
     private fun stop(reason: String) {
         deselect()
         say(reason)
+    }
+
+    private fun refuse(error: Exception) {
+        if (error is DeviceSpeechNotRead) {
+            support = DeviceSpeechSupport.Unavailable(error.message.orEmpty(), offered = false)
+        }
+        stop("Captions on this device stopped: ${error.message}")
     }
 
     fun deselect() {
@@ -199,7 +232,30 @@ internal class DeviceCaptionSession(
         deselect()
         probe?.cancel(); probe = null
         source = null; support = null; chosenLanguage = null; choosingLanguage = false
-        languages = emptyList(); mayDownload = false
+        languages = emptyList(); mayDownload = false; probed = false
+    }
+
+    /** The activity is started (visible). */
+    fun setStarted(value: Boolean) {
+        started = value
+        presentationChanged()
+    }
+
+    /** Captions are not drawn over a picture-in-picture window. */
+    fun setPictureInPicture(value: Boolean) {
+        pictureInPicture = value
+        presentationChanged()
+    }
+
+    private fun presentationChanged() {
+        val next = started && !pictureInPicture
+        if (next == drawn.value) return
+        drawn.value = next
+        if (next) return
+        text = ""
+        // Cancel the window in flight; the new loop waits to be drawn. A model
+        // download has none, and is left to finish.
+        if (selected && inFlight != null) restart()
     }
 
     /** A viewer seek drops work that no longer reaches the destination. */
@@ -237,6 +293,7 @@ internal class DeviceCaptionSession(
     private suspend fun run(captured: Int) {
         val bound = source ?: return
         val spoken = language ?: return
+        drawn.first { it }
         say("Preparing captions on this device")
         var value = bound.backend.support(spoken)
         if (!current(captured)) return
@@ -266,8 +323,21 @@ internal class DeviceCaptionSession(
             if (value is DeviceSpeechSupport.Unavailable) stop(value.reason)
             return
         }
+        drawn.first { it }
+        if (!current(captured)) return
+        try {
+            bound.backend.prepareProof(mayDownload) { percent ->
+                if (generation == captured) say("Downloading the English model to check the recognizer ($percent%)")
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (current(captured)) refuse(error)
+            return
+        }
         var failures = 0
         while (current(captured)) {
+            drawn.first { it }
             val sample = bound.sample()
             val pressure = bound.backend.pressure()
             val horizon = DeviceCaptionSchedule.horizonMs(sample.rate, pressure)
@@ -280,6 +350,8 @@ internal class DeviceCaptionSession(
             inFlight = next
             if (schedule.covered?.contains(sample.positionMs) == false) say("Catching up on this device")
             try {
+                bound.backend.prove()
+                if (!current(captured)) return
                 val audio = bound.backend.fetch(bound.fileId, bound.audioIndex, next)
                 if (!current(captured)) return
                 val began = now()
@@ -309,7 +381,7 @@ internal class DeviceCaptionSession(
                         return
                     }
                     is DeviceSpeechRefused -> {
-                        stop("Captions on this device stopped: ${error.message}")
+                        refuse(error)
                         return
                     }
                     else -> {
@@ -330,4 +402,62 @@ internal class DeviceCaptionSession(
         const val RENDER_MS = 100L
         val RETRY_MS = longArrayOf(1_000, 2_000, 4_000)
     }
+}
+
+/** What a tap on the caption entry does. */
+internal sealed interface DeviceCaptionTap {
+    data object Stop : DeviceCaptionTap
+    /** The device has not answered yet; in particular, ask for no permission. */
+    data object Wait : DeviceCaptionTap
+    data class Explain(val reason: String) : DeviceCaptionTap
+    data object AskLanguage : DeviceCaptionTap
+    data object RequestPermission : DeviceCaptionTap
+    data object Start : DeviceCaptionTap
+}
+
+internal fun deviceCaptionTap(
+    selected: Boolean,
+    probed: Boolean,
+    support: DeviceSpeechSupport?,
+    /** The language picked in this tap, or null for the entry itself. */
+    picked: String?,
+    language: String?,
+    permitted: Boolean,
+): DeviceCaptionTap = when {
+    selected && picked == null -> DeviceCaptionTap.Stop
+    support is DeviceSpeechSupport.Unavailable -> DeviceCaptionTap.Explain(support.reason)
+    !probed -> DeviceCaptionTap.Wait
+    picked == null && language == null -> DeviceCaptionTap.AskLanguage
+    !permitted -> DeviceCaptionTap.RequestPermission
+    else -> DeviceCaptionTap.Start
+}
+
+/** After a refused permission request: "don't ask again" leaves only system settings. */
+internal fun deviceCaptionPermissionNotice(canAskAgain: Boolean): String =
+    if (canAskAgain) DeviceSpeechEngine.PERMISSION_REASON
+    else "Allow the microphone permission for plurx in Android Settings, under Apps, to use device captions."
+
+/** Only this account's own files with a soundtrack: a shared library's audio is not offered. */
+internal fun deviceCaptionsEligible(hasSoundtrack: Boolean, shared: Boolean): Boolean = hasSoundtrack && !shared
+
+/**
+ * Device captions are offered only when no stored or server-generated track
+ * serves this viewer; those are always preferred.
+ */
+internal fun offersDeviceCaptions(
+    selected: Boolean,
+    hasSource: Boolean,
+    support: DeviceSpeechSupport?,
+    serverCaptions: Boolean,
+    storedAiTrack: Boolean,
+    tracks: List<SubTrack>,
+    deliveredRange: String?,
+    spoken: String?,
+    preferred: String?,
+): Boolean {
+    if (selected) return true
+    if (!hasSource || serverCaptions || storedAiTrack) return false
+    if ((support as? DeviceSpeechSupport.Unavailable)?.offered == false) return false
+    val usable = tracks.filterNot { subtitleBurnWouldDiscardHdr(it, deliveredRange) }
+    return !DeviceCaptionLanguage.storedTrackFits(usable, spoken, preferred)
 }
