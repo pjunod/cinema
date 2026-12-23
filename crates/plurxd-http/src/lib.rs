@@ -133,6 +133,7 @@ pub(crate) use plurxd_media_core::producer_spawn;
 pub(crate) use plurxd_media_core::progressive;
 pub(crate) use plurxd_media_core::renditiondir;
 pub(crate) use plurxd_media_core::scratch_put;
+pub(crate) use plurxd_media_core::scrub_previews;
 pub(crate) use plurxd_media_core::shared_cache;
 pub(crate) use plurxd_playback::playback_control;
 pub(crate) use plurxd_telemetry::playstart;
@@ -161,6 +162,7 @@ pub(crate) use plurxd_media_core::source_input;
 pub(crate) use plurxd_media_core::source_probe;
 mod state;
 pub(crate) use plurxd_base::store_result;
+pub(crate) use plurxd_media_core::still_picture;
 pub(crate) use plurxd_media_core::storeprobe;
 mod subtitle_downloads;
 pub(crate) use plurxd_media::subtitle_names;
@@ -841,6 +843,10 @@ fn spawn_background_loops(
     ));
     tokio::spawn(crate::source_probe::run(
         state.probe_deps(),
+        background_shutdown.clone(),
+    ));
+    tokio::spawn(crate::scrub_previews::sweep::run(
+        crate::http::scrub_previews::sweep_deps(state),
         background_shutdown.clone(),
     ));
     tokio::spawn(crate::library_search::semantic::worker(

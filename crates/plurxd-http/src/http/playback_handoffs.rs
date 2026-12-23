@@ -602,6 +602,26 @@ pub async fn scoped_progress(
     super::watch::progress(AuthUser(principal.user), State(state), AxPath(id), body).await
 }
 
+/// GET /api/v1/files/{id}/scrub-previews
+pub async fn scoped_scrub_manifest(
+    principal: PlaybackPrincipal,
+    state: State<AppState>,
+    AxPath(id): AxPath<i64>,
+) -> Result<Response, ApiError> {
+    principal.require_file(id)?;
+    super::scrub_previews::manifest(AuthUser(principal.user), state, AxPath(id)).await
+}
+
+/// GET /api/v1/files/{id}/scrub-previews/{generation}/{sheet}
+pub async fn scoped_scrub_sheet(
+    principal: PlaybackPrincipal,
+    state: State<AppState>,
+    AxPath(address): AxPath<(i64, String, u32)>,
+) -> Result<Response, ApiError> {
+    principal.require_file(address.0)?;
+    super::scrub_previews::sheet(AuthUser(principal.user), state, AxPath(address)).await
+}
+
 /// POST /api/v1/client-log — a handoff token may report for its user.
 pub async fn scoped_client_log(
     principal: PlaybackPrincipal,

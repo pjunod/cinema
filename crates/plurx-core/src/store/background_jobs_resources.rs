@@ -148,6 +148,17 @@ pub enum BackgroundSourceOwner {
         source_size: i64,
         source_mtime: i64,
     },
+    /// The lowest class: a library sweep nobody asked for (scrub previews).
+    /// It reads only a root nothing else reads. Its lease is stored `paused`,
+    /// so it is listed with the other readers but never fills a slot and never
+    /// blocks an admission; it stops as soon as a reader joins its root or
+    /// durable work is queued ([`idle_blocks`]).
+    IdleReader {
+        lease: crate::cluster::coordination::Lease,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+    },
     Offline {
         package_id: String,
         node_id: String,
@@ -248,10 +259,40 @@ pub(crate) fn analysis_blocks(resource: &str, now: &str) -> String {
         preparation_blocks(resource, now)
     )
 }
+/// Work queued longer ago than this is waiting for something other than an
+/// idle reader (a capability no node has, a long retry), so it does not keep
+/// one away.
+const IDLE_READER_QUEUE_AGE_MS: i64 = 600_000;
+/// What keeps an idle reader away: playback, viewer preparation, any reader
+/// that holds a slot of the same root, and durable work queued recently
+/// anywhere in the cluster. Another idle reader is refused at registration
+/// only ([`idle_reader_present`]), so two of them never stop each other.
+fn idle_blocks(resource: &str, now: &str) -> String {
+    format!(
+        "({resource} LIKE 'source_io%' AND ({} OR EXISTS(SELECT 1 FROM source_leases held
+           JOIN source_lease_effective_resources held_key ON held_key.lease_id=held.lease_id
+           WHERE {} AND (held_key.resource_key={resource} OR held_key.resource_key='source_io' OR {resource}='source_io'))
+         OR EXISTS(SELECT 1 FROM background_jobs queued WHERE queued.state='queued' AND queued.updated_at_ms>{now}-{IDLE_READER_QUEUE_AGE_MS})
+         OR EXISTS(SELECT 1 FROM analysis_requests queued WHERE queued.state='queued' AND queued.updated_at_ms>{now}-{IDLE_READER_QUEUE_AGE_MS})))",
+        analysis_blocks(resource, now),
+        super::source_leases::counted(now),
+    )
+}
+/// Another live idle reader is on this root: one per root across the cluster.
+fn idle_reader_present(resource: &str, now: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM source_leases idle JOIN source_lease_effective_resources idle_key ON idle_key.lease_id=idle.lease_id
+           WHERE idle.owner_kind='lease' AND idle.phase='paused' AND idle.expires_at_ms>{now}
+             AND (idle_key.resource_key={resource} OR idle_key.resource_key='source_io' OR {resource}='source_io'))"
+    )
+}
 /// What stops this background owner's source service: foreground playback
-/// for every owner, and live viewer preparation for analysis and jobs.
+/// for every owner, live viewer preparation for analysis and jobs, and
+/// everything else for an idle reader.
 fn background_blocks(owner: &BackgroundSourceOwner, resource: &str, now: &str) -> String {
-    if matches!(
+    if matches!(owner, BackgroundSourceOwner::IdleReader { .. }) {
+        idle_blocks(resource, now)
+    } else if matches!(
         owner,
         BackgroundSourceOwner::Analysis { .. } | BackgroundSourceOwner::Job { .. }
     ) {
@@ -2427,6 +2468,10 @@ mod source_tests {
             .await
             .expect("finite transfer")
             .expect("token");
+        // An idle reader is on its way out and shares nobody's allowance.
+        store.0.lock().expect("connection").execute(
+            "INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,started_at_ms,renewed_at_ms,expires_at_ms) \
+             VALUES('idle','lease','idle-read:worker:0',1,'worker','{}','[\"source_io\"]','paused',1000,1000,30000)", []).expect("idle reader");
         let capped = claim_background_service(&store, background.clone(), 1005)
             .await
             .expect("resume revalidates old receipt")
@@ -2602,6 +2647,125 @@ mod source_tests {
                 .expect("resume admitted"),
             "an expired preparation cannot hold the job back"
         );
+    }
+    fn idle_reader(store: &SourceSql, slot: u8) -> BackgroundSourceOwner {
+        let lease = crate::cluster::coordination::Lease {
+            resource: format!("idle-read:worker:{slot}"),
+            owner_node_id: "worker".into(),
+            fence: 1,
+            revision: 1,
+            expires_at_unix_ms: 60_000,
+        };
+        store
+            .0
+            .lock()
+            .expect("connection")
+            .execute(
+                "INSERT INTO job_leases VALUES(?1,'worker',1,1,60000,1000)",
+                [&lease.resource],
+            )
+            .expect("idle reader lease");
+        BackgroundSourceOwner::IdleReader {
+            lease,
+            file_id: 1,
+            source_size: 100,
+            source_mtime: 1,
+        }
+    }
+    #[tokio::test]
+    async fn an_idle_reader_takes_no_slot_and_leaves_for_any_other_reader() {
+        let store = fixture();
+        let idle = idle_reader(&store, 0);
+        let receipt = register_background_custody(&store, idle.clone(), 1000)
+            .await
+            .expect("idle admission")
+            .expect("nothing else reads the root");
+        assert!(background_may_continue(&store, idle.clone(), 1001)
+            .await
+            .expect("idle authority"));
+        assert!(
+            register_background_custody(&store, idle_reader(&store, 1), 1001)
+                .await
+                .expect("second idle reader")
+                .is_none(),
+            "one idle reader per root"
+        );
+        // Analysis runs on beside it, and its lease sends the idle reader away.
+        let analysis = BackgroundSourceOwner::Analysis {
+            request_id: "index".into(),
+            node_id: "worker".into(),
+            fence: 1,
+        };
+        store.0.lock().expect("connection").execute_batch("INSERT INTO analysis_requests(request_id,owner_node_id,fence,state,cancel_requested,lease_expires_ms,requested_generation,file_id,source_size,source_mtime,priority,trigger,updated_at_ms,force_rebuild,component) VALUES('index','worker',1,'running',0,30000,'generation',1,100,1,'normal','admin',1000,0,'fragment_index');
+            INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,started_at_ms,renewed_at_ms,expires_at_ms)
+              VALUES('analysis:index:1','analysis','index',1,'worker','{}','[\"source_io\"]','active',1000,1000,30000);").expect("running analysis");
+        assert!(
+            background_may_continue(&store, analysis, 1002)
+                .await
+                .expect("analysis authority"),
+            "an idle reader never blocks analysis"
+        );
+        assert!(!background_may_continue(&store, idle.clone(), 1002)
+            .await
+            .expect("idle authority"));
+        close_read_attestation_lease(&store, idle.clone(), 1003)
+            .await
+            .expect("idle close");
+        assert!(release_background_custody(&store, receipt, 1003)
+            .await
+            .expect("idle release"));
+        assert!(!background_may_continue(&store, idle, 1004)
+            .await
+            .expect("closed authority"));
+    }
+    #[tokio::test]
+    async fn an_idle_reader_yields_to_playback_and_to_freshly_queued_work() {
+        let store = fixture();
+        let idle = idle_reader(&store, 0);
+        store.0.lock().expect("connection").execute_batch("INSERT INTO background_jobs(id,kind,state,fence,updated_at_ms) VALUES('stuck','media_probe','queued',0,1000);").expect("queued job");
+        assert!(
+            register_background_custody(&store, idle.clone(), 2000)
+                .await
+                .expect("queued work")
+                .is_none(),
+            "queued work goes first"
+        );
+        let later = 1000 + IDLE_READER_QUEUE_AGE_MS + 1;
+        store
+            .0
+            .lock()
+            .expect("connection")
+            .execute("UPDATE job_leases SET expires_at_ms=?1", [later + 60_000])
+            .expect("later lease");
+        let BackgroundSourceOwner::IdleReader { mut lease, .. } = idle else {
+            unreachable!()
+        };
+        lease.expires_at_unix_ms = later + 60_000;
+        let idle = BackgroundSourceOwner::IdleReader {
+            lease,
+            file_id: 1,
+            source_size: 100,
+            source_mtime: 1,
+        };
+        assert!(
+            register_background_custody(&store, idle.clone(), later)
+                .await
+                .expect("stale queue")
+                .is_some(),
+            "work nothing can run does not hold the sweep back"
+        );
+        register_foreground(
+            &store,
+            owner(ForegroundSourcePolicy::Transfer),
+            later,
+            later + 10_000,
+        )
+        .await
+        .expect("foreground")
+        .expect("token");
+        assert!(!background_may_continue(&store, idle, later)
+            .await
+            .expect("idle authority"));
     }
     #[tokio::test]
     async fn read_attestation_lease_yields_to_foreground_and_close_fences_delayed_registration() {
@@ -3390,8 +3554,19 @@ pub fn background_owner_key(owner: &BackgroundSourceOwner) -> Result<String, Sto
             file_id,
             source_size,
             source_mtime,
+        }
+        | BackgroundSourceOwner::IdleReader {
+            lease,
+            file_id,
+            source_size,
+            source_mtime,
         } => {
-            let prefix = format!("subtitle-read-attest:{}:", lease.owner_node_id);
+            let class = if matches!(owner, BackgroundSourceOwner::IdleReader { .. }) {
+                "idle-read"
+            } else {
+                "subtitle-read-attest"
+            };
+            let prefix = format!("{class}:{}:", lease.owner_node_id);
             if !identifier(&lease.owner_node_id)
                 || !lease
                     .resource
@@ -3465,7 +3640,9 @@ pub(super) async fn register_background_custody<T: QueueSql>(
             let rows = store.queue_sql(format!("SELECT 'true' AS result_json FROM source_leases WHERE lease_id=json_extract($1,'$.lease_id') AND {identity}"),encode(&body)?,false,true).await?;
             return Ok(token(rows));
         }
-        BackgroundSourceOwner::ReadAttestation { .. } | BackgroundSourceOwner::Offline { .. } => {}
+        BackgroundSourceOwner::ReadAttestation { .. }
+        | BackgroundSourceOwner::IdleReader { .. }
+        | BackgroundSourceOwner::Offline { .. } => {}
     }
     // A lost acknowledgement resolves by primary key, even after the owner's
     // authority lapsed; the row never authorizes new input on its own.
@@ -3474,7 +3651,8 @@ pub(super) async fn register_background_custody<T: QueueSql>(
         return Ok(token(existing));
     }
     let (kind, work, fence, node, expiry) = match &owner {
-        BackgroundSourceOwner::ReadAttestation { .. } => {
+        BackgroundSourceOwner::ReadAttestation { .. }
+        | BackgroundSourceOwner::IdleReader { .. } => {
             identity=format!("{identity} AND EXISTS(SELECT 1 FROM job_leases exact WHERE exact.resource=json_extract($1,'$.lease.resource') AND exact.revision=json_extract($1,'$.lease.revision') AND exact.expires_at_ms=json_extract($1,'$.lease.expires_at_unix_ms'))");
             (
                 "lease",
@@ -3496,7 +3674,20 @@ pub(super) async fn register_background_custody<T: QueueSql>(
         ),
     };
     let now = "json_extract($1,'$.now_ms')";
-    let blocked = foreground_blocks("required.resource_key", now);
+    // An idle reader is admitted only to a root nothing reads, and its row
+    // takes no slot, so jobs and analysis are admitted beside it and it leaves.
+    let (blocked, phase) = if matches!(owner, BackgroundSourceOwner::IdleReader { .. }) {
+        (
+            format!(
+                "({} OR {})",
+                idle_blocks("required.resource_key", now),
+                idle_reader_present("required.resource_key", now)
+            ),
+            "paused",
+        )
+    } else {
+        (foreground_blocks("required.resource_key", now), "active")
+    };
     // Viewer preparation outranks analysis and jobs: those holders yield to
     // it (see `preparation_blocks`) instead of refusing it. Offline packages
     // keep their ordinary admission.
@@ -3515,7 +3706,7 @@ pub(super) async fn register_background_custody<T: QueueSql>(
         super::source_leases::source_holders_except("required.resource_key", node, now, outranked);
     let rows=store.queue_sql(format!(r#"INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,started_at_ms,renewed_at_ms,expires_at_ms)
       SELECT json_extract($1,'$.lease_id'),'{kind}',{work},{fence},{node},json_extract($1,'$.owner'),
-        (SELECT json_group_array(resource_key) FROM ({resources})),'active',{now},{now},{expiry}
+        (SELECT json_group_array(resource_key) FROM ({resources})),'{phase}',{now},{now},{expiry}
       WHERE {identity} AND EXISTS(SELECT 1 FROM ({resources}))
         AND NOT EXISTS(SELECT 1 FROM ({resources}) required WHERE {blocked} OR {holders} OR {maintenance})
       ON CONFLICT(lease_id) DO NOTHING
@@ -3666,7 +3857,7 @@ fn background_service_sql(
           + (SELECT COUNT(*) FROM source_leases peer WHERE peer.owner_kind='playback' AND peer.phase='transfer_service' AND json_extract(peer.owner_json,'$.policy')='companion' AND peer.expires_at_ms>json_extract($1,'$.now_ms')
             AND EXISTS(SELECT 1 FROM source_lease_effective_resources a,custody,json_each(custody.resource_keys_json) b
               WHERE a.lease_id=peer.lease_id AND (a.resource_key=b.value OR a.resource_key='source_io' OR b.value='source_io'))))
-          FROM source_leases peer WHERE peer.owner_kind!='playback' AND peer.expires_at_ms>json_extract($1,'$.now_ms')
+          FROM source_leases peer WHERE peer.owner_kind!='playback' AND NOT (peer.owner_kind='lease' AND peer.phase='paused') AND peer.expires_at_ms>json_extract($1,'$.now_ms')
           AND EXISTS(SELECT 1 FROM source_lease_effective_resources a,custody,json_each(custody.resource_keys_json) b
             WHERE a.lease_id=peer.lease_id AND (a.resource_key=b.value OR a.resource_key='source_io' OR b.value='source_io'))) AS readers,
         COALESCE((SELECT SUM(grant_row.allocated_bytes) FROM background_source_service_grants grant_row
@@ -3743,7 +3934,7 @@ fn background_owner_identity(owner: &BackgroundSourceOwner) -> String {
         BackgroundSourceOwner::Companion{..}=>"EXISTS(SELECT 1 FROM source_leases fg WHERE fg.lease_id=json_extract($1,'$.token.owner.owner_id') AND fg.owner_kind='playback' AND fg.owner_json=json_extract($1,'$.token.owner') AND json_extract(fg.owner_json,'$.policy')='companion' AND fg.expires_at_ms>json_extract($1,'$.now_ms') AND fg.phase='transfer_service' AND json_extract(fg.projection_json,'$.transfer_grant.expires_at_ms')>json_extract($1,'$.now_ms'))".to_owned(),
         BackgroundSourceOwner::Job{..}=>format!("EXISTS(SELECT 1 FROM background_jobs job WHERE {})",background_identity_sql()),
         BackgroundSourceOwner::Analysis{..}=>"EXISTS(SELECT 1 FROM analysis_requests request WHERE request.request_id=json_extract($1,'$.request_id') AND request.owner_node_id=json_extract($1,'$.node_id') AND request.fence=json_extract($1,'$.fence') AND request.state='running' AND request.cancel_requested=0 AND request.lease_expires_ms>json_extract($1,'$.now_ms') AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||request.owner_node_id))".to_owned(),
-        BackgroundSourceOwner::ReadAttestation{..}=>"EXISTS(SELECT 1 FROM job_leases lease JOIN files file ON file.id=json_extract($1,'$.file_id') AND file.size=json_extract($1,'$.source_size') AND file.mtime=json_extract($1,'$.source_mtime') WHERE lease.resource=json_extract($1,'$.lease.resource') AND lease.owner_node_id=json_extract($1,'$.lease.owner_node_id') AND lease.fence=json_extract($1,'$.lease.fence') AND lease.expires_at_ms>json_extract($1,'$.now_ms') AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||lease.owner_node_id))".to_owned(),
+        BackgroundSourceOwner::ReadAttestation{..}|BackgroundSourceOwner::IdleReader{..}=>"EXISTS(SELECT 1 FROM job_leases lease JOIN files file ON file.id=json_extract($1,'$.file_id') AND file.size=json_extract($1,'$.source_size') AND file.mtime=json_extract($1,'$.source_mtime') WHERE lease.resource=json_extract($1,'$.lease.resource') AND lease.owner_node_id=json_extract($1,'$.lease.owner_node_id') AND lease.fence=json_extract($1,'$.lease.fence') AND lease.expires_at_ms>json_extract($1,'$.now_ms') AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||lease.owner_node_id))".to_owned(),
         BackgroundSourceOwner::Offline{..}=>"EXISTS(SELECT 1 FROM offline_packages package JOIN files file ON file.id=package.file_id AND file.size=package.source_size AND file.mtime=package.source_mtime WHERE package.id=json_extract($1,'$.package_id') AND package.node_id=json_extract($1,'$.node_id') AND package.claim_generation=json_extract($1,'$.claim_generation') AND package.state='preparing' AND package.expires_at*1000>json_extract($1,'$.now_ms') AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||package.node_id))".to_owned(),
     }
 }
@@ -3752,7 +3943,7 @@ fn background_owner_resources(owner: &BackgroundSourceOwner) -> String {
         BackgroundSourceOwner::Companion{..}=>"SELECT resource.resource_key FROM source_leases fg JOIN source_lease_effective_resources resource ON resource.lease_id=fg.lease_id WHERE fg.lease_id=json_extract($1,'$.token.owner.owner_id') AND fg.owner_kind='playback' AND fg.owner_json=json_extract($1,'$.token.owner')".to_owned(),
         BackgroundSourceOwner::Job{..}=>"SELECT resource_key FROM background_job_required_resources WHERE job_id=json_extract($1,'$.token.job_id') AND resource_key LIKE 'source_io%'".to_owned(),
         BackgroundSourceOwner::Analysis{..}=>"SELECT resource_key FROM analysis_required_resources WHERE request_id=json_extract($1,'$.request_id')".to_owned(),
-        BackgroundSourceOwner::ReadAttestation{..}|BackgroundSourceOwner::Offline{..}=>{
+        BackgroundSourceOwner::ReadAttestation{..}|BackgroundSourceOwner::IdleReader{..}|BackgroundSourceOwner::Offline{..}=>{
             let file=if matches!(owner,BackgroundSourceOwner::Offline{..}){"(SELECT file_id FROM offline_packages WHERE id=json_extract($1,'$.package_id'))"}else{"json_extract($1,'$.file_id')"};
             format!(source_file_resources!("{file}"), file=file)
         },
@@ -3806,7 +3997,11 @@ pub(super) async fn close_read_attestation_lease<T: QueueSql>(
     now_ms: i64,
 ) -> Result<bool, StoreError> {
     background_owner_key(&owner)?;
-    if !matches!(owner, BackgroundSourceOwner::ReadAttestation { .. }) || now_ms < 0 {
+    if !matches!(
+        owner,
+        BackgroundSourceOwner::ReadAttestation { .. } | BackgroundSourceOwner::IdleReader { .. }
+    ) || now_ms < 0
+    {
         return Err(StoreError::Task(
             "invalid read-preparation settlement".into(),
         ));

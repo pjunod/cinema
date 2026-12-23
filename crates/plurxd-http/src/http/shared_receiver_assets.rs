@@ -51,6 +51,14 @@ pub(crate) fn viewer_router(state: AppState) -> Router<AppState> {
             get(chapter_thumb),
         )
         .route(
+            "/shared/imports/{import}/files/{locator}/scrub-previews",
+            get(scrub_preview_manifest),
+        )
+        .route(
+            "/shared/imports/{import}/files/{locator}/scrub-previews/{generation}/{sheet}",
+            get(scrub_preview_sheet),
+        )
+        .route(
             "/shared/imports/{import}/files/{locator}/dv/active-area.json",
             get(dv_active_area_timeline),
         )
@@ -246,6 +254,21 @@ async fn dv_active_area_timeline(
 ) -> Result<Response, ApiError> {
     serve(state, parts, &import, &locator, "dv/active-area.json").await
 }
+async fn scrub_preview_manifest(
+    State(state): State<AppState>,
+    Path((import, locator)): Path<(String, String)>,
+    parts: Parts,
+) -> Result<Response, ApiError> {
+    serve(state, parts, &import, &locator, "scrub-previews").await
+}
+async fn scrub_preview_sheet(
+    State(state): State<AppState>,
+    Path((import, locator, generation, sheet)): Path<(String, String, String, String)>,
+    parts: Parts,
+) -> Result<Response, ApiError> {
+    let suffix = format!("scrub-previews/{generation}/{sheet}");
+    serve(state, parts, &import, &locator, &suffix).await
+}
 async fn chapter_thumb(
     State(state): State<AppState>,
     Path((import, locator, index)): Path<(String, String, String)>,
@@ -369,6 +392,8 @@ async fn serve(
         SharingFileResourceKind::Subtitle { .. }
         | SharingFileResourceKind::SubtitleObject { .. }
         | SharingFileResourceKind::ChapterThumbnail { .. }
+        | SharingFileResourceKind::ScrubPreviews
+        | SharingFileResourceKind::ScrubPreviewSheet { .. }
         | SharingFileResourceKind::Captions
         | SharingFileResourceKind::CaptionManifest
         | SharingFileResourceKind::CaptionSegment

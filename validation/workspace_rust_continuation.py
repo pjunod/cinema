@@ -566,6 +566,16 @@ COVERAGE_WORKFLOW_BASES = {
     '038d0eb82ba5f47335e812693be8cc6745e1970e431dafabcdc9a7d597cdf014': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # First, only scheduling changes: container jobs move to the CI Fleet label classes
+    # (ci-fleet-plurx-light-v1, ci-fleet-plurx-heavy-v1). The check job's
+    # partitions all select the heavy class; web_layout and vod_web stay, and
+    # preflight returns to a high-cpu general runner. That move keeps every
+    # compile and test step and image.
+    # Then `check` and `cluster_daemon` take a 16 GiB container and end by
+    # printing the job's memory use. Every compile and test step is unchanged.
+    '19c58f0b1781da8b64aa7ecfa1df1d363be887466ab8ff722a9d857a794c4d6c': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 

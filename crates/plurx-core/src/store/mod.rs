@@ -110,6 +110,7 @@ pub use access_tokens::AccessTokenStore;
 pub(crate) mod analysis_history_sweep;
 pub(crate) mod apply_indexes;
 mod background_job_dispatch;
+mod background_job_maintenance_indexes;
 mod background_job_waiter_indexes;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
@@ -2603,6 +2604,10 @@ pub mod keys {
     /// Make a chapter thumbnail on request and keep it in the runtime
     /// cache. On by default; off answers the route 404 and extracts nothing.
     pub const CHAPTER_THUMBNAILS: &str = "playback.chapter_thumbnails";
+    /// Make scrub preview sets while the node is idle and show them on seek
+    /// bars. On by default; off makes none and the manifest says there are
+    /// none.
+    pub const SCRUB_PREVIEWS: &str = "playback.scrub_previews";
     /// VOD availability kill switch. Absent/on accepts immutable VOD session
     /// creation; `0` refuses it. It never selects the removed live HLS path.
     pub const VOD_PRESENTATION: &str = "playback.vod_presentation";
@@ -4362,6 +4367,13 @@ pub trait MediaStore: Send + Sync + 'static {
     async fn files_missing_audio_equivalence(
         &self,
         after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError>;
+    /// One page of probed video files with a known duration, newest id first:
+    /// what the scrub preview sweep walks. `before_id` is exclusive.
+    async fn video_files_before(
+        &self,
+        before_id: i64,
         limit: i64,
     ) -> Result<Vec<MediaFile>, StoreError>;
     /// One page, by id, of Dolby Vision HEVC sources (the title-scan

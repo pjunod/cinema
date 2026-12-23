@@ -278,7 +278,7 @@ jobs:
           # official images and PR-bound promotion qualifications use the
           # bounded official partitions. A continuation, which executes just
           # its missing outcomes, stays whole.
-          # Promotion partitions keep the stock-Docker label pair in `check`.
+          # `check` runs every partition in a heavy label class VM.
           if [ "$MEASURE_COVERAGE" != true ] && { [ "$mode" = official-image ] ||
                { [ "$mode" = promotion ] && [ -z "$WORKSPACE_RUST_EVIDENCE" ]; }; }; then
             echo 'rust_matrix={"partition":["core","store","daemon-0","daemon-1","daemon-2"]}' >> "$GITHUB_OUTPUT"
@@ -364,11 +364,13 @@ jobs:
     if: github.server_url != 'https://github.com'
     name: fast policy and contract preflight
     needs: scope
-    # History and bounded TLC share the light class's largest container tier.
-    runs-on: [ci-fleet-plurx-light-v1]
+    # History and bounded TLC share this job; use high-cpu general workers. Not
+    # in the light label class: a selected Python run can stage NumPy from
+    # files.pythonhosted.org, which a guest's egress proxy refuses.
+    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --cpus 3 --pids-limit 4096
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -543,9 +545,9 @@ jobs:
     # The full unit and SQLite suite continues below; contributors may merge
     # after this compile gate and policy pass, then watch that suite on main.
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true')
-    # Use the approved fleet image and nonvoter pool from the main fast
+    # Use the approved fleet image and heavy label class from the main fast
     # lane. Fresh Firecracker workers pull this pinned image from the fleet registry.
-    runs-on: [ci-nonvoter-compile-amd64]
+    runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:6c84c1b2165eeefc84dd3b69414db6f04a0f3c59ab578943c26dc64364471bbb
       options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
@@ -631,15 +633,15 @@ jobs:
     # only runs when the diff can reach it; qualification and queue runs force
     # the complete fan-out.
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true' && needs.scope.outputs.retain_rust != 'true')
-    # The bounded daemon suite joins an IPv4 multicast group. Stock Docker
-    # carriers advertise both roles, while Firecracker advertises one per lease.
-    # Only uninstrumented official-image defines a partition. Guard that
-    # lookup before routing core and Store to the heavy-only runner.
-    runs-on: ${{ fromJSON(needs.scope.outputs.execution_mode == 'official-image' && needs.scope.outputs.measure_coverage != 'true' && (matrix.partition == 'core' || matrix.partition == 'store') && '["ci-nonvoter-heavy-amd64"]' || '["ci-nonvoter-heavy-amd64","ci-nonvoter-compile-amd64"]') }}
+    # Every partition runs in a one-job CI Fleet VM of the heavy label class.
+    # The daemon suite's GDM test joins its multicast group on loopback, which
+    # a Firecracker guest without a multicast interface allows (bc2f4f4878),
+    # so it no longer needs a stock Docker carrier.
+    runs-on: [ci-fleet-plurx-heavy-v1]
     # Private, smoke-tested CI target; never expose the management credential.
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      options: --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -674,7 +676,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+          for limit in memory.max=17179869184 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
@@ -842,6 +844,9 @@ jobs:
           if [ "${PLURX_WORKSPACE_MODE:-}" = persistent-bind ] && [ -n "${HOST_WORKSPACE_OWNER:-}" ]; then
             chown -R "$HOST_WORKSPACE_OWNER" "$GITHUB_WORKSPACE"
           fi
+      - name: Report the job's memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
 
   cluster_store_legacy:
     name: replicated Store contracts (legacy)
@@ -1531,12 +1536,12 @@ jobs:
     name: cluster daemon contracts
     needs: [scope, structure]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
-    runs-on: [ci-nonvoter-compile-amd64]
+    runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
       # Activation runs the real Linux daemon, including source recovery admission.
       options: >-
-        --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+        --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
         --mount type=bind,src=/etc/machine-id,dst=/run/plurx-host-machine-id,readonly
         --mount type=bind,src=/proc/sys/kernel/random/boot_id,dst=/run/plurx-host-boot-id,readonly
       credentials:
@@ -1568,7 +1573,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+          for limit in memory.max=17179869184 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
@@ -1719,6 +1724,9 @@ jobs:
           if [ "${PLURX_WORKSPACE_MODE:-}" = persistent-bind ] && [ -n "${HOST_WORKSPACE_OWNER:-}" ]; then
             chown -R "$HOST_WORKSPACE_OWNER" "$GITHUB_WORKSPACE"
           fi
+      - name: Report the job's memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
 
   web_layout:
     name: web layout and accessibility
@@ -1726,6 +1734,8 @@ jobs:
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.web_layout == 'true')
     # Pinned for the same reason as `check`: a browser sweep still plays media
     # through ffmpeg. See .github/actions/ffmpeg.
+    # Not in the heavy label class yet: the image lacks xvfb, and a guest's
+    # egress proxy refuses the Debian snapshot mirror it installs from.
     runs-on: [ci-nonvoter-heavy-amd64]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d

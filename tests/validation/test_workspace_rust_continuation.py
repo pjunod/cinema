@@ -108,7 +108,7 @@ test deliberately_skipped ... ignored
                         current.replace('RUST_TEST_THREADS: "2"','RUST_TEST_THREADS: "4"'),
                         current.replace('      RUST_MIN_STACK: "8388608"\n', ''),
                         current.replace('RUST_MIN_STACK: "8388608"', 'RUST_MIN_STACK: "16777216"'),
-                        current.replace('--memory 20g', '--memory 21g'),
+                        current.replace('--memory 16g', '--memory 17g'),
                         current.replace('--cpus 4', '--cpus 5')):
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(changed,proof.CURRENT_JOB)
@@ -464,7 +464,8 @@ test deliberately_skipped ... ignored
         for old, new in (
             (b'TMPDIR="$scratch" make cluster-daemon-check\n', b'make cluster-daemon-check\n'),
             (b'export TMPDIR="$scratch"\n', b'export TMPDIR="$RUNNER_TEMP"\n'),
-            (b"matrix.partition == 'store'", b"matrix.partition == 'daemon'"),
+            (b'      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "2"\n',
+             b'      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "4"\n'),
         ):
             self.assertEqual(raw.count(old), 1)
             with self.subTest(old=old), self.assertRaises(receipts.ReceiptError):

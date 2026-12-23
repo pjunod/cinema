@@ -265,7 +265,8 @@ class Controller internal constructor(
      * The three rows the info panel shows, computed on demand. A closed panel
      * costs nothing, and the panel cannot change what it is reading.
      */
-    internal val preparedSwitchReading: PreparedSwitchReading get() = preparedSwitch.reading()
+    internal val preparedSwitchReading: PreparedSwitchReading?
+        get() = preparedSwitch.reading(monotonicNowMs())
 
     /**
      * The analytics listener each pipeline gets, tagged with that pipeline's
@@ -944,10 +945,11 @@ class Controller internal constructor(
     // Playback info can outlive a route switch that changes no codec claim.
     private val audioTrackOutputs = AudioTrackOutputs<ExoPlayer>()
     private var activeRouteSummary by mutableStateOf(tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context)))
-    val currentDeviceAudio: String? get() = listOfNotNull(
-        audioTrackOutputs.summary(player, activeRouteSummary),
-        "tunnelling off: it could not start this sound on this device".takeIf { tunnelingWithheldOn === player },
-    ).joinToString(" · ").ifEmpty { null }
+    val currentDeviceAudio: String? get() = audioTrackOutputs.summary(player, activeRouteSummary)
+
+    /** What this app decided about that output; the device did not report it. */
+    val currentDeviceAudioNote: String?
+        get() = "Tunnelling off: it could not start this sound on this device".takeIf { tunnelingWithheldOn === player }
 
     /** Tunnelled playback that cannot start falls back to ordinary playback ([TunnelingRecovery]). */
     private val tunneling = TunnelingRecovery(
@@ -1360,6 +1362,9 @@ class Controller internal constructor(
     private var surfaceEvidenceSampledAtMs: Long? = null
     private var surfaceIntentSequence: Long? = null
 
+    /** Where the ledger counts its fault times from: the start of this player. */
+    internal val surfaceEpochMs = monotonicNowMs()
+
     /** Last 16 faults, for the ledger's SURFACE section. */
     internal val surfaceHistory: List<SurfaceLedgerRow> get() = surfaceOwner.history
 
@@ -1374,6 +1379,8 @@ class Controller internal constructor(
         get() = firstFrame.timeToFirstFrameMs
     val presentedFirstFrame: Boolean
         get() = firstFrame.presented
+    val startingElapsedMs: Long?
+        get() = firstFrame.startingElapsedMs(monotonicNowMs())
 
     /**
      * This player's passive control reporting. Nothing about playback depends
@@ -1991,8 +1998,10 @@ class Controller internal constructor(
             establishedPlayback = true
             openingDestinationMs = null
             openStallTracker.reset()
-            // A seek's first frame is unmeasured and must not read as not started.
-            firstFrame.rendered(playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs)
+            // The telemetry times each attempt; the panel times the opening.
+            val renderedAtMs = monotonicNowMs()
+            playbackTelemetry.firstFrame(renderedAtMs)
+            firstFrame.rendered(renderedAtMs)
             // The client's own presentation proof: an actual frame on the
             // surface, on the generation that is attached, foreground, with
             // playback requested (contract §3.4).
@@ -2308,6 +2317,8 @@ class Controller internal constructor(
         if (displayModeStartRequested) return
         displayModeStartRequested = true
         openingDestinationMs = position
+        // The wait starts here; a display-mode match is part of it.
+        firstFrame.opened(observedAtMs)
         val matcher = displayModeMatcher
         val owner = displayModeOwner
         if (matcher == null || owner == null) {
@@ -2426,6 +2437,7 @@ class Controller internal constructor(
         // route change). Only the untunnelled retry's own attempt may go on to
         // prove that tunnelling was the fault.
         tunneling.reopened(untunneledRetry = reason == UNTUNNELED_RETRY)
+        firstFrame.attempt(observedAtMs, seekPending = playbackIntent.pendingSeek != null)
         return playbackTelemetry.begin(reason, observedAtMs, playbackIntent.pendingSeek?.sequence)
             .also { latestAttempt = it }
     }
@@ -2803,7 +2815,7 @@ class Controller internal constructor(
         )
         // M3. The switch's own measurements, for the developer screen, which
         // is not inside a playback session and so cannot ask this controller.
-        PreparedReplacementAdvisory.recordSwitch(preparedSwitch.reading())
+        preparedSwitch.reading(monotonicNowMs())?.let(PreparedReplacementAdvisory::recordSwitch)
         playbackTelemetry.report(
             event = "quality_switch",
             level = if (via == "prepared") "info" else "warn",
