@@ -164,6 +164,7 @@ WEB_LAYOUT_PATHS = (
     "scripts/contrast-*",
     "scripts/control-reporter-browser-check",
     "scripts/js-check",
+    "scripts/playwright-node",
     "scripts/themes-proposed.json",
     "scripts/web-jsconfig",
     "scripts/web-types",
