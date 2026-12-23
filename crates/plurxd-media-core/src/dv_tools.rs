@@ -132,11 +132,12 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// `pq-ccm001-*` exports (the layers composed as ETSI GS CCM 001 specifies)
 /// instead of `pq-bilinear-*`, and those admit a `vdr_in_max` that binds. Both
 /// the measured picture and what is refused changed, so every title is
-/// measured again. Re-pinned within v4 for a faster MMR chroma shader: its
-/// integers are the same (`run_fel_compose_parity.py` on a GPU: 188 pictures equal, 12 refused by both).
+/// measured again. Re-pinned within v4 for faster MMR chroma, shared terms and
+/// then the tiled passes: the integers are the same (`run_fel_compose_parity.py`
+/// on an Apple and an Intel GPU: 188 pictures equal, 12 refused by both).
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "84464e249430717bb3d44dc2c876e67fb81bad3262059ec7646c2ace96ea4984";
+    "a64267a5e89833f867b0b01d520901f72fc44396a965150fc8d07c339bd9aa1c";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the

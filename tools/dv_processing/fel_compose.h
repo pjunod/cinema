@@ -2,7 +2,9 @@
 // Dual-layer (FEL) composition on the GPU as ETSI GS CCM 001 V1.1.1 specifies
 // it, for the pq-ccm001-* representation identities.
 //
-// Fragment passes, each in exact integer arithmetic:
+// Where the GPU has compute and storable targets and the EL is half size, two
+// tiled compute passes (luma, chroma) do all of it, sharing the EL samples in
+// workgroup memory. Otherwise these fragment passes give the same integers:
 //   EL vertical (half-size EL only): Annex B.3's vertical filters, once per
 //           EL column and output row, into R16 (Y) and RG16 (Cb, Cr);
 //   luma:   W x H        BL Y, EL Y          -> R16  holding h << (16 - hdr)
@@ -434,6 +436,19 @@ static const char fel_compose_glsl_header[] =
   // the three BL samples, so the chroma pass computes it.
   "int fc_map_poly(int c, int s) {\n"
   "  return texelFetch(lut, ivec2(s, c), 0).r;\n"
+  "}\n"
+  "ivec2 fc_chroma_poly(ivec2 q) {\n"
+  "  return ivec2(fc_map_poly(1, fc_bl(1, q)), fc_map_poly(2, fc_bl(2, q)));\n"
+  "}\n"
+  "ivec2 fc_chroma_mmr(ivec2 q) {\n"
+  "  int cb = fc_bl(1, q), cr = fc_bl(2, q);\n"
+  "  ivec2 v = ivec2(fc_map_poly(1, cb), fc_map_poly(2, cr));\n"
+  "  if (v.x < 0 || v.y < 0) {\n"
+  "    fc_mmr_terms(fc_down(q), cb, cr);\n"
+  "    if (v.x < 0) v.x = fc_mmr(1, -v.x - 1);\n"
+  "    if (v.y < 0) v.y = fc_mmr(2, -v.y - 1);\n"
+  "  }\n"
+  "  return v;\n"
   "}\n";
 
 // Annex B.3's vertical EL filters: EL width x BL height (Y) or half of each
@@ -453,19 +468,13 @@ static const char fel_compose_glsl_luma[] =
 
 static const char fel_compose_glsl_chroma_poly[] =
   "ivec2 q = ivec2(gl_FragCoord.xy);\n"
-  "int vb = fc_map_poly(1, fc_bl(1, q)), vr = fc_map_poly(2, fc_bl(2, q));\n"
-  "color = vec4(fc_out(vb, fc_nlq(1, fc_el_at(1, q))), fc_out(vr, fc_nlq(2, fc_el_at(2, q))), 0.0, 1.0);\n";
+  "ivec2 v = fc_chroma_poly(q);\n"
+  "color = vec4(fc_out(v.x, fc_nlq(1, fc_el_at(1, q))), fc_out(v.y, fc_nlq(2, fc_el_at(2, q))), 0.0, 1.0);\n";
 
 static const char fel_compose_glsl_chroma[] =
   "ivec2 q = ivec2(gl_FragCoord.xy);\n"
-  "int cb = fc_bl(1, q), cr = fc_bl(2, q);\n"
-  "int vb = fc_map_poly(1, cb), vr = fc_map_poly(2, cr);\n"
-  "if (vb < 0 || vr < 0) {\n"
-  "  fc_mmr_terms(fc_down(q), cb, cr);\n"
-  "  if (vb < 0) vb = fc_mmr(1, -vb - 1);\n"
-  "  if (vr < 0) vr = fc_mmr(2, -vr - 1);\n"
-  "}\n"
-  "color = vec4(fc_out(vb, fc_nlq(1, fc_el_at(1, q))), fc_out(vr, fc_nlq(2, fc_el_at(2, q))), 0.0, 1.0);\n";
+  "ivec2 v = fc_chroma_mmr(q);\n"
+  "color = vec4(fc_out(v.x, fc_nlq(1, fc_el_at(1, q))), fc_out(v.y, fc_nlq(2, fc_el_at(2, q))), 0.0, 1.0);\n";
 
 #ifndef FEL_COMPOSE_CPU_ONLY
 // Each workgroup writes 64 by 8 pixels. Its 32 EL columns and seven halo
@@ -529,29 +538,34 @@ static const char fel_compose_glsl_tile_luma[] =
   "  imageStore(fc_target, q, vec4(y, 0.0, 0.0, 1.0));\n"
   "}\n";
 
-static const char fel_compose_glsl_tile_chroma[] =
-  "ivec2 g = ivec2(gl_GlobalInvocationID.xy);\n"
-  "ivec2 local = ivec2(gl_LocalInvocationID.xy);\n"
-  "int last = imageSize(fc_target).x / 2 - 1;\n"
-  "int x = g.x - 3;\n"
-  "int y0 = int(gl_WorkGroupID.y) * 4 + local.y - 2;\n"
-  "raw_tile[local.y][local.x] = fc_tile_chroma_in(clamp(x, 0, last), y0);\n"
-  "if (local.x < 7) raw_tile[local.y][local.x + 32] = fc_tile_chroma_in(clamp(x + 32, 0, last), y0);\n"
-  "barrier();\n"
-  "tile[local.y][local.x] = fc_tile_chroma_v(local.x, local.y);\n"
-  "if (local.x < 7) tile[local.y][local.x + 32] = fc_tile_chroma_v(local.x + 32, local.y);\n"
-  "barrier();\n"
-  "ivec2 q = ivec2(2 * g.x, g.y);\n"
-  "if (all(lessThan(q, imageSize(fc_target)))) {\n"
-  "  uint even_el = tile[local.y][local.x + 3];\n"
-  "  float cb = fc_out(fc_map_poly(1, fc_bl(1, q)), fc_nlq(1, int(even_el & 65535u)));\n"
-  "  float cr = fc_out(fc_map_poly(2, fc_bl(2, q)), fc_nlq(2, int(even_el >> 16)));\n"
-  "  imageStore(fc_target, q, vec4(cb, cr, 0.0, 1.0));\n"
-  "  q.x++;\n"
-  "  cb = fc_out(fc_map_poly(1, fc_bl(1, q)), fc_nlq(1, fc_tile_odd(1, local)));\n"
-  "  cr = fc_out(fc_map_poly(2, fc_bl(2, q)), fc_nlq(2, fc_tile_odd(2, local)));\n"
-  "  imageStore(fc_target, q, vec4(cb, cr, 0.0, 1.0));\n"
-  "}\n";
+// MAP is fc_chroma_poly, or fc_chroma_mmr when a chroma piece is MMR.
+#define FC_TILE_CHROMA_BODY(MAP) \
+  "ivec2 g = ivec2(gl_GlobalInvocationID.xy);\n" \
+  "ivec2 local = ivec2(gl_LocalInvocationID.xy);\n" \
+  "int last = imageSize(fc_target).x / 2 - 1;\n" \
+  "int x = g.x - 3;\n" \
+  "int y0 = int(gl_WorkGroupID.y) * 4 + local.y - 2;\n" \
+  "raw_tile[local.y][local.x] = fc_tile_chroma_in(clamp(x, 0, last), y0);\n" \
+  "if (local.x < 7) raw_tile[local.y][local.x + 32] = fc_tile_chroma_in(clamp(x + 32, 0, last), y0);\n" \
+  "barrier();\n" \
+  "tile[local.y][local.x] = fc_tile_chroma_v(local.x, local.y);\n" \
+  "if (local.x < 7) tile[local.y][local.x + 32] = fc_tile_chroma_v(local.x + 32, local.y);\n" \
+  "barrier();\n" \
+  "ivec2 q = ivec2(2 * g.x, g.y);\n" \
+  "if (all(lessThan(q, imageSize(fc_target)))) {\n" \
+  "  uint even_el = tile[local.y][local.x + 3];\n" \
+  "  ivec2 v = " MAP "(q);\n" \
+  "  float cb = fc_out(v.x, fc_nlq(1, int(even_el & 65535u)));\n" \
+  "  float cr = fc_out(v.y, fc_nlq(2, int(even_el >> 16)));\n" \
+  "  imageStore(fc_target, q, vec4(cb, cr, 0.0, 1.0));\n" \
+  "  q.x++;\n" \
+  "  v = " MAP "(q);\n" \
+  "  cb = fc_out(v.x, fc_nlq(1, fc_tile_odd(1, local)));\n" \
+  "  cr = fc_out(v.y, fc_nlq(2, fc_tile_odd(2, local)));\n" \
+  "  imageStore(fc_target, q, vec4(cb, cr, 0.0, 1.0));\n" \
+  "}\n"
+static const char fel_compose_glsl_tile_chroma_poly[] = FC_TILE_CHROMA_BODY("fc_chroma_poly");
+static const char fel_compose_glsl_tile_chroma[] = FC_TILE_CHROMA_BODY("fc_chroma_mmr");
 
 // One layer's planes: the texture and channel holding each component, as
 // UNORM16 with the code in the top bits (code << (16 - bit depth)).
@@ -616,7 +630,8 @@ static inline bool fel_compose_pass(int index, pl_tex target, const struct fel_c
                              fel_compose_gpu.table};
   struct pl_shader_desc d[10];
   int count = 0;
-  bool tiled = body == fel_compose_glsl_tile_luma || body == fel_compose_glsl_tile_chroma;
+  bool tiled = body == fel_compose_glsl_tile_luma || body == fel_compose_glsl_tile_chroma_poly ||
+               body == fel_compose_glsl_tile_chroma;
   char header[sizeof(fel_compose_glsl_header) + sizeof(fel_compose_glsl_tile_header) + 9 * 24];
   int used = 0;
   for (int i = 0; i < 9; i++) {
@@ -713,7 +728,7 @@ static inline const char *fel_compose_render(pl_log log, pl_gpu gpu,
   fel_compose_pack(p, scale, bl->channel, el->channel, fel_compose_gpu.u);
   bool mmr = fel_compose_chroma_has_mmr(p);
   // Both output planes must have an even width for adjacent-pixel writes.
-  bool tiled = scale == 2 && width % 4 == 0 && !mmr && gpu->glsl.compute &&
+  bool tiled = scale == 2 && width % 4 == 0 && gpu->glsl.compute &&
                gpu->glsl.max_shmem_size >= FC_TILE_SHARED_BYTES &&
                gpu->glsl.max_group_threads >= FC_TILE_X * FC_TILE_Y &&
                gpu->glsl.max_group_size[0] >= FC_TILE_X && gpu->glsl.max_group_size[1] >= FC_TILE_Y &&
@@ -728,7 +743,7 @@ static inline const char *fel_compose_render(pl_log log, pl_gpu gpu,
       return "CCM 001 composition shader dispatch";
   }
   const char *luma_body = tiled ? fel_compose_glsl_tile_luma : fel_compose_glsl_luma;
-  const char *chroma_body = tiled ? fel_compose_glsl_tile_chroma :
+  const char *chroma_body = tiled ? (mmr ? fel_compose_glsl_tile_chroma : fel_compose_glsl_tile_chroma_poly) :
                             mmr ? fel_compose_glsl_chroma : fel_compose_glsl_chroma_poly;
   if (!fel_compose_pass(2, fel_compose_gpu.luma, bl, el, ev0, ev1, luma_body) ||
       !fel_compose_pass(3, fel_compose_gpu.chroma, bl, el, ev0, ev1, chroma_body))
