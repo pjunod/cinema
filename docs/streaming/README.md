@@ -206,7 +206,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [DISPLAY-TARGETED-DV-BUILD.md](DISPLAY-TARGETED-DV-BUILD.md) | A–F implementation, source-pinned qualification matrix, checkpoint history, promotion and physical accuracy acceptance. | in progress |
 | [DISPLAY-TARGETED-DV-QUALIFICATION-HISTORY.md](DISPLAY-TARGETED-DV-QUALIFICATION-HISTORY.md) | Historical display-target source checkpoints and qualification records, retained verbatim with original attribution. | historical |
 | [DISPLAY-TARGETED-DV-TRIM-CONTRACT.md](DISPLAY-TARGETED-DV-TRIM-CONTRACT.md) | Superseded stub: the never-merged Annex B.3 RGB trim candidate, replaced by the closed-form display management of the build plan's phase 2. | superseded |
-| [DV-ENHANCEMENTS-NOT-YET-BUILT.md](DV-ENHANCEMENTS-NOT-YET-BUILT.md) | Unbuilt Dolby Vision enhancements (HDR10+ from L1, DV→SDR trims, MEL, P5, more routes) and their cost. | open |
+| [DV-ENHANCEMENTS-NOT-YET-BUILT.md](DV-ENHANCEMENTS-NOT-YET-BUILT.md) | Unbuilt Dolby Vision enhancements (DV→SDR trims, P5, more routes) and their cost. | open |
 | [DV_HDR_REPAIR_LOG.md](DV_HDR_REPAIR_LOG.md) | Running log of the fleet HDR repair (`effort/dv-hdr-repair`): reproduced failures, repair rounds R1 onward, acceptance still owed. | open |
 | [DV fixture recipes](../evidence/dv-processing-2026-10-09/dv-fixture-reproduction.tar.gz) · [archive receipt](../evidence/dv-processing-2026-10-09/fixture-archive-receipt.json) | Reproduce the synthetic acceptance sources (no private media). | built |
 | [DV_HDR_BACKEND_CONTROLS.md](DV_HDR_BACKEND_CONTROLS.md) | Reproduce reviewed synthetic libplacebo and DoViBaker pixel controls; exact build evidence and limits. | open |

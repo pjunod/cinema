@@ -17,7 +17,7 @@ fn runtime() -> (tempfile::TempDir, Arc<NodeResourceRuntime>) {
     );
     runtime
         .ledger
-        .observe_capacity(
+        .observe_pinned_capacity(
             Metric::Known(ResourceVector {
                 cpu_ns_per_second: 1_000_000,
                 peak_memory_bytes: 1_000_000,
@@ -28,7 +28,6 @@ fn runtime() -> (tempfile::TempDir, Arc<NodeResourceRuntime>) {
                 scratch_bytes: 1_000_000,
             })
             .into(),
-            std::time::Instant::now(),
         )
         .expect("fresh known RAM");
     (root, runtime)

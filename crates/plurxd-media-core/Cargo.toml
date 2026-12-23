@@ -32,6 +32,7 @@ flate2 = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
 libc = { workspace = true }
+socket2 = { workspace = true }
 plurx-core = { path = "../plurx-core" }
 plurx-pgs = { path = "../plurx-pgs" }
 plurxd-admission = { path = "../plurxd-admission" }

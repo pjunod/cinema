@@ -3038,6 +3038,8 @@ assert.equal(context.ACT_TIMER, null);
                 "Install the pinned FFmpeg",
                 "Restore the main fast Rust cache",
                 "Run the Rust gate",
+                "Record the pass for reuse",
+                "Publish the pass for reuse",
                 "Report the build's memory use",
                 "Enforce persistent Cargo bounds",
                 "Restore persistent runner workspace ownership",
@@ -6042,7 +6044,7 @@ assert.equal(context.ACT_TIMER, null);
         # for the rest. Never swap: the VM has none, and ci-fleet's catalog
         # refuses it.
         self.assertEqual(
-            "--memory 4096m --memory-swap 4096m --cpus 2 --cpuset-cpus 0-1 --pids-limit 4096",
+            "--memory 4096m --memory-swap 4096m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096",
             expected.group(2),
         )
         general_container = expected.group(0).replace(
