@@ -608,10 +608,12 @@ jobs:
       !cancelled() && needs.scope.result == 'success' &&
       needs.structure.result == 'success' &&
       (needs.scope.outputs.web_layout == 'true') )
-    runs-on: [ci-fleet-plurx-light-v1]
+    # Not in the light label class: scripts/web-types installs the pinned tsc from
+    # registry.npmjs.org, which a guest's egress proxy refuses and the image lacks.
+    runs-on: [self-hosted, Linux, X64, lab, general]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 4g --cpus 3 --pids-limit 4096
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}

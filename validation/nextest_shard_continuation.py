@@ -251,6 +251,14 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # `ci-cargo-jobs --profile check` and a new always() step prints the build's memory use. It is
 # the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
 # bound changes.
+# rust_units.py and rust-unit-inputs.toml re-reviewed for reuse across manifest edits
+# (#2546): an unrelated crate's key omits a feature forward its owner's unconditional
+# dev-dependency already turns on, and `adopt` may credit authenticated passes from up to
+# eight first parents to tests that read none of the changed run-time inputs. Such passes
+# appear only as a plan's `adopted` cases, or drop their crate from the plan, and
+# authenticate_observed refuses both, so a continuation never inherits one. The inputs
+# file changes only its comment; rust-units.yml only one summary line. No archive, shard, verdict
+# or merge-base command, filter, image, bound or outcome schema changes.
 # main-fast-lane.yml re-reviewed for the macOS type-check: rust_compile gains one step,
 # `scripts/check-macos-cross`, after the Clippy gate, and its image is re-pinned to the build
 # that adds that target's rust-std. No unit select, build, shard, verdict or
@@ -261,15 +269,17 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # promotion gate; rust-units select, verdict and gate) run on ci-fleet-plurx-light-v1, whose
  # VM has no swap, so --memory-swap goes and --memory/--cpus shrink. Every compile and test
  # command, filter, image, needs edge and shard step is unchanged.
- '.github/workflows/main-fast-lane.yml': 'cff8714dff15c204e5de8763c6acaa5e55666d06572628c68f2fd3c8dddccf54',
+ # Then web_compile alone went back to `general` and its earlier container
+ # options: a guest cannot download its pinned tsc. No step changed.
+ '.github/workflows/main-fast-lane.yml': 'e0e3139ae8d746fb98e7a67b5ccf46815971f9370e1b08a6734862d50bdeab28',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '44c410deeb7be0f0d59acf2c8e45192f836b34fcdb2a8f249845105cc4bbac2f',
+ '.github/workflows/rust-units.yml': 'c37d8813b64cf8599aa1ea47d9bab8f2ab727c51331c548e062379588caa0c4c',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': 'f335495c825af9b50978baec0267d7f48915513eac48002e76ec3d4c61c9ca30'}
+ 'validation/rust_units.py': '21db17ec90eb5de50afb48cdfcc349420228b0041b0b85f28273ff226f476826'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
@@ -292,7 +302,7 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # The root layout cleanup renames exempt globs only (docker/, formal/,
 # tests/workspaces/; brand/, swarm/ and the root example config are gone):
 # no unit input or harness file changes.
-RELOCATED_RUST_INPUTS_SHA256 = 'd8032edf7f1f8973026b1ec23b828f7be775dc341a5424ca5d6bac016a9c8a47'
+RELOCATED_RUST_INPUTS_SHA256 = '0bef529dfc25bd2d23e299f327b7cd6f33835df7b7fd79d65b082100bd9c0b76'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
