@@ -6841,8 +6841,8 @@ impl JobManager {
             .await
             .ok()
             .flatten()
-            .and_then(|value| value.trim().parse::<i64>().ok())
-            .unwrap_or(0);
+            .map(|value| plurx_core::store::AudioSampleEntryBackfillCursor::parse(&value))
+            .unwrap_or_default();
         let page = match plurx_core::store::audio_sample_entry_backfill_page(
             self.store.as_ref(),
             cursor,
@@ -6863,20 +6863,21 @@ impl JobManager {
         if let Some((file_id, error)) = &page.write_error {
             tracing::warn!(file_id, %error, "writing backfilled audio sample entries");
         }
-        if page.cursor > cursor {
+        // The cursor also moves back: a pass that met work starts over.
+        if page.cursor != cursor {
             if let Err(error) = self
                 .store
                 .put_setting(&cursor_key, &page.cursor.to_string())
                 .await
             {
-                tracing::warn!(%error, "advancing the audio sample-entry backfill cursor");
+                tracing::warn!(%error, "moving the audio sample-entry backfill cursor");
             }
         }
         tracing::info!(
             updated = page.updated,
             unchanged = page.unchanged,
             fenced = page.fenced,
-            cursor = page.cursor,
+            cursor = %page.cursor,
             "audio sample-entry backfill: considered stored probe rows"
         );
     }

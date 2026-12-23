@@ -54,32 +54,80 @@ impl<S: Store + ?Sized> AudioSampleEntryBackfillPort for S {
     }
 }
 
-/// What one page did. `cursor` is the highest id this page may be resumed
-/// strictly after: on a write failure it stops just before the failed row so
-/// the next tick retries it.
+/// Where a pass stands: the id it resumes strictly after, and whether it has
+/// met a row it could label. Stored as one setting value, `"<id>"` or
+/// `"<id>:pending"`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioSampleEntryBackfillCursor {
+    pub after: i64,
+    /// This pass labelled a row, lost a fenced write, or failed one. The
+    /// library is then walked once more before the stamp.
+    pub pending: bool,
+}
+
+impl AudioSampleEntryBackfillCursor {
+    /// Read a stored value; anything unreadable starts a fresh pass.
+    pub fn parse(value: &str) -> Self {
+        let value = value.trim();
+        let (after, pending) = match value.strip_suffix(":pending") {
+            Some(after) => (after, true),
+            None => (value, false),
+        };
+        after
+            .parse::<i64>()
+            .map(|after| Self { after, pending })
+            .unwrap_or_default()
+    }
+}
+
+impl std::fmt::Display for AudioSampleEntryBackfillCursor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.after)?;
+        if self.pending {
+            formatter.write_str(":pending")?;
+        }
+        Ok(())
+    }
+}
+
+/// What one page did. `cursor` is where the next page resumes: on a write
+/// failure it stops just before the failed row so the next tick retries it,
+/// and at the end of a pass that found work it returns to the start.
 #[derive(Debug, Default)]
 pub struct AudioSampleEntryBackfillPage {
     /// Rows that gained at least one label.
     pub updated: usize,
-    /// Rows whose document has no label to give, or that already carry it.
+    /// Candidates whose saved probe has no label to give. The pass steps
+    /// over them; they never keep the job alive.
     pub unchanged: usize,
     /// Rows a concurrent writer changed between the read and the write.
     pub fenced: usize,
-    pub cursor: i64,
+    pub cursor: AudioSampleEntryBackfillCursor,
     pub complete: bool,
     pub write_error: Option<(i64, StoreError)>,
 }
 
-/// Walk at most `limit` probed rows strictly after `cursor`.
+/// Walk at most `limit` candidate rows strictly after `cursor.after`.
 ///
-/// An empty page stamps [`keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE`].
+/// The store lists only rows that still lack the label (ISO-BMFF, no
+/// `sample_entry` in the stored audio document), so a labelled row leaves
+/// the list and a row that lost its label to a fenced write, or to a rescan
+/// by a node that predates the field, is found again by the next pass. Some
+/// candidates can never be labelled, because their saved probe carries no
+/// usable tag; a pass steps over those by id. The pass that reaches the end
+/// having met nothing it could label stamps
+/// [`keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE`]; any other pass starts
+/// over, which costs one listing of the unlabellable rows.
 pub async fn audio_sample_entry_backfill_page<S: AudioSampleEntryBackfillPort + ?Sized>(
     store: &S,
-    cursor: i64,
+    cursor: AudioSampleEntryBackfillCursor,
     limit: i64,
 ) -> Result<AudioSampleEntryBackfillPage, StoreError> {
-    let pending = store.stored_audio_streams(cursor, limit).await?;
+    let pending = store.stored_audio_streams(cursor.after, limit).await?;
     if pending.is_empty() {
+        if cursor.pending {
+            return Ok(AudioSampleEntryBackfillPage::default());
+        }
         store.stamp_audio_sample_entry_backfill_done().await?;
         return Ok(AudioSampleEntryBackfillPage {
             cursor,
@@ -92,7 +140,7 @@ pub async fn audio_sample_entry_backfill_page<S: AudioSampleEntryBackfillPort + 
         ..AudioSampleEntryBackfillPage::default()
     };
     for candidate in pending {
-        page.cursor = page.cursor.max(candidate.id);
+        page.cursor.after = page.cursor.after.max(candidate.id);
         let Some(labelled) = crate::scan::probe::audio_streams_with_stored_sample_entries(
             &candidate.probe_json,
             &candidate.audio_streams,
@@ -100,11 +148,12 @@ pub async fn audio_sample_entry_backfill_page<S: AudioSampleEntryBackfillPort + 
             page.unchanged += 1;
             continue;
         };
+        page.cursor.pending = true;
         match store.write_audio_streams(&candidate, &labelled).await {
             Ok(true) => page.updated += 1,
             Ok(false) => page.fenced += 1,
             Err(error) => {
-                page.cursor = page.cursor.min(candidate.id.saturating_sub(1));
+                page.cursor.after = page.cursor.after.min(candidate.id.saturating_sub(1));
                 page.write_error = Some((candidate.id, error));
                 break;
             }
@@ -118,6 +167,14 @@ mod tests {
     use super::*;
     use crate::domain::AudioStream;
     use std::sync::Mutex;
+
+    const START: AudioSampleEntryBackfillCursor = AudioSampleEntryBackfillCursor {
+        after: 0,
+        pending: false,
+    };
+    const fn at(after: i64, pending: bool) -> AudioSampleEntryBackfillCursor {
+        AudioSampleEntryBackfillCursor { after, pending }
+    }
 
     /// Scripted port: the rows a page lists, and what each write answers.
     struct Scripted {
@@ -219,11 +276,11 @@ mod tests {
             ],
             vec![Ok(true)],
         );
-        let page = audio_sample_entry_backfill_page(&port, 0, 256)
+        let page = audio_sample_entry_backfill_page(&port, START, 256)
             .await
             .expect("page");
         assert_eq!((page.updated, page.unchanged, page.fenced), (1, 2, 0));
-        assert_eq!(page.cursor, 9);
+        assert_eq!(page.cursor, at(9, true));
         assert!(!page.complete);
         let written = port.written();
         let [(5, streams)] = written.as_slice() else {
@@ -244,15 +301,18 @@ mod tests {
         assert!(!*port.stamped.lock().expect("scripted port lock"));
     }
 
+    /// A row the listing should not have offered (its label is already
+    /// there) is stepped over and does not keep the pass alive.
     #[tokio::test]
     async fn a_row_that_already_carries_its_label_is_not_rewritten() {
         let labelled = r#"[{"index":0,"codec":"eac3","channels":8,"sample_rate":48000,
             "language":"eng","title":null,"default":true,"sample_entry":"ac-3"}]"#;
         let port = Scripted::new(&[(5, MISLABELLED_PROBE, labelled)], vec![]);
-        let page = audio_sample_entry_backfill_page(&port, 0, 256)
+        let page = audio_sample_entry_backfill_page(&port, START, 256)
             .await
             .expect("page");
         assert_eq!((page.updated, page.unchanged), (0, 1));
+        assert_eq!(page.cursor, at(5, false));
         assert!(port.written().is_empty());
     }
 
@@ -267,25 +327,67 @@ mod tests {
             &rows,
             vec![Ok(false), Err(StoreError::Database("disk".to_owned()))],
         );
-        let page = audio_sample_entry_backfill_page(&port, 0, 256)
+        let page = audio_sample_entry_backfill_page(&port, START, 256)
             .await
             .expect("page");
         assert_eq!((page.updated, page.fenced), (0, 1));
-        // Resumed strictly after 4, the next tick retries row 5 first.
-        assert_eq!(page.cursor, 4);
+        // Resumed strictly after 4, the next tick retries row 5 first; the
+        // fenced row 3 is behind the cursor and is what the next pass is for.
+        assert_eq!(page.cursor, at(4, true));
         assert_eq!(page.write_error.as_ref().map(|(id, _)| *id), Some(5));
         assert_eq!(port.written().len(), 2, "row 9 is not attempted");
     }
 
+    /// The end of a pass that met work starts another instead of stamping:
+    /// a fenced row, or one an older node rewrote unlabelled behind the
+    /// cursor, is still a candidate and is found again from the start.
     #[tokio::test]
-    async fn an_empty_page_stamps_the_pass_and_keeps_the_cursor() {
-        let port = Scripted::new(&[(3, MISLABELLED_PROBE, MISLABELLED_AUDIO)], vec![]);
-        let page = audio_sample_entry_backfill_page(&port, 3, 256)
+    async fn a_pass_that_found_work_starts_over_and_only_a_clean_pass_stamps() {
+        let port = Scripted::new(
+            &[(3, MISLABELLED_PROBE, MISLABELLED_AUDIO)],
+            vec![Ok(false)],
+        );
+        let first = audio_sample_entry_backfill_page(&port, START, 256)
             .await
             .expect("page");
-        assert!(page.complete);
-        assert_eq!(page.cursor, 3);
-        assert!(*port.stamped.lock().expect("scripted port lock"));
-        assert!(port.written().is_empty());
+        assert_eq!((first.fenced, first.cursor), (1, at(3, true)));
+
+        let end = audio_sample_entry_backfill_page(&port, first.cursor, 256)
+            .await
+            .expect("end of the first pass");
+        assert!(!end.complete);
+        assert_eq!(end.cursor, START);
+        assert!(!*port.stamped.lock().expect("scripted port lock"));
+
+        // Candidates no saved probe can label do not keep the job alive.
+        let unlabellable = Scripted::new(
+            &[(3, MKV_PROBE, MKV_AUDIO), (9, "not json", MKV_AUDIO)],
+            vec![],
+        );
+        let walked = audio_sample_entry_backfill_page(&unlabellable, START, 256)
+            .await
+            .expect("page");
+        assert_eq!((walked.unchanged, walked.cursor), (2, at(9, false)));
+        let done = audio_sample_entry_backfill_page(&unlabellable, walked.cursor, 256)
+            .await
+            .expect("end of a clean pass");
+        assert!(done.complete);
+        assert_eq!(done.cursor, at(9, false));
+        assert!(*unlabellable.stamped.lock().expect("scripted port lock"));
+        assert!(unlabellable.written().is_empty());
+    }
+
+    #[test]
+    fn the_cursor_round_trips_and_an_unreadable_value_starts_a_fresh_pass() {
+        for cursor in [START, at(41, false), at(41, true)] {
+            assert_eq!(
+                AudioSampleEntryBackfillCursor::parse(&cursor.to_string()),
+                cursor
+            );
+        }
+        assert_eq!(at(41, true).to_string(), "41:pending");
+        // The value an earlier build of this pass stored.
+        assert_eq!(AudioSampleEntryBackfillCursor::parse(" 7 "), at(7, false));
+        assert_eq!(AudioSampleEntryBackfillCursor::parse("x:pending"), START);
     }
 }

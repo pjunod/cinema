@@ -81,7 +81,8 @@ mod audio_sample_entry_backfill;
 mod downloaded_subtitles;
 mod dv_conversion;
 pub use audio_sample_entry_backfill::{
-    audio_sample_entry_backfill_page, AudioSampleEntryBackfillPage, AudioSampleEntryBackfillPort,
+    audio_sample_entry_backfill_page, AudioSampleEntryBackfillCursor, AudioSampleEntryBackfillPage,
+    AudioSampleEntryBackfillPort,
 };
 mod field_order_backfill;
 pub use field_order_backfill::{
@@ -4137,10 +4138,11 @@ pub trait MediaStore: Send + Sync + 'static {
         candidate: &MissingFieldOrder,
         field_order: &str,
     ) -> Result<bool, StoreError>;
-    /// Probed rows with audio streams, strictly after `after_id` in
-    /// ascending id order, for the bounded audio sample-entry backfill. Every
-    /// such row is listed once: whether its document carries a label is
-    /// decided by the parser, not by the query.
+    /// Probed ISO-BMFF rows whose stored audio document carries no
+    /// `sample_entry` yet, strictly after `after_id` in ascending id order,
+    /// for the bounded audio sample-entry backfill. A labelled row leaves the
+    /// list, so walking it again is cheap; a row whose saved probe has no
+    /// usable tag stays in it, and the page steps over it by id.
     async fn files_with_stored_audio_streams(
         &self,
         after_id: i64,

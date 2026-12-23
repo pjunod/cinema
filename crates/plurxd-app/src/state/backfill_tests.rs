@@ -440,8 +440,27 @@ async fn legacy_audio_sample_entry_backfill_labels_stored_rows_without_opening_m
                     .local_job_key(keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_CURSOR)
             )
             .await,
-        Some(matroska.max(broken).to_string()),
-        "rows with nothing to give must not starve the walk"
+        Some(format!("{correct}:pending")),
+        "only unlabelled ISO-BMFF rows are listed, not {matroska} or {broken}"
+    );
+    assert_eq!(
+        fixture
+            .setting(keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE)
+            .await,
+        None
+    );
+    // The pass that labelled rows ends by starting over, unstamped; the
+    // next finds nothing left to label and completes.
+    fixture.jobs.clone().backfill_audio_sample_entries().await;
+    assert_eq!(
+        fixture
+            .setting(
+                &fixture
+                    .jobs
+                    .local_job_key(keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_CURSOR)
+            )
+            .await,
+        Some("0".into())
     );
     assert_eq!(
         fixture
@@ -455,6 +474,6 @@ async fn legacy_audio_sample_entry_backfill_labels_stored_rows_without_opening_m
             .setting(keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE)
             .await,
         Some("1".into()),
-        "the page after the last row completes the pass"
+        "a pass that finds nothing it could label completes the job"
     );
 }

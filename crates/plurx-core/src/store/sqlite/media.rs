@@ -2347,6 +2347,13 @@ impl MediaStore for SqliteStore {
                     "SELECT id, path, size, mtime, probe_json, audio_streams FROM files
                       WHERE probe_json IS NOT NULL
                         AND audio_streams IS NOT NULL AND audio_streams != '[]'
+                        AND instr(audio_streams, '\"sample_entry\":') = 0
+                        AND EXISTS (
+                              SELECT 1 FROM (
+                                SELECT ',' || CASE WHEN json_valid(files.probe_json)
+                                    THEN json_extract(files.probe_json, '$.format.format_name')
+                                    END || ',' AS names)
+                               WHERE instr(names, ',mp4,') > 0 OR instr(names, ',mov,') > 0)
                         AND id > ?1
                       ORDER BY id
                       LIMIT ?2",

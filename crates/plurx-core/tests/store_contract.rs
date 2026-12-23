@@ -25050,11 +25050,12 @@ async fn audio_sample_entry_backfill_writes_are_exactly_fenced() {
             })
             .await
             .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
-        let probe = |tag: &str| {
+        let probe_as = |format: &str, tag: &str| {
             format!(
-                r#"{{"format":{{"format_name":"mov,mp4,m4a,3gp,3g2,mj2"}},"streams":[{{"codec_type":"audio","codec_name":"eac3","channels":8,"codec_tag_string":"{tag}"}}]}}"#
+                r#"{{"format":{{"format_name":"{format}"}},"streams":[{{"codec_type":"audio","codec_name":"eac3","channels":8,"codec_tag_string":"{tag}"}}]}}"#
             )
         };
+        let probe = |tag: &str| probe_as("mov,mp4,m4a,3gp,3g2,mj2", tag);
         let unlabelled = || AudioStream {
             index: 0,
             codec: "eac3".into(),
@@ -25062,9 +25063,8 @@ async fn audio_sample_entry_backfill_writes_are_exactly_fenced() {
             default: true,
             ..AudioStream::default()
         };
-        let legacy = |path: &'static str, tag: &'static str| {
+        let legacy_raw = |path: &'static str, raw: String| {
             let store = Arc::clone(&store);
-            let raw = probe(tag);
             async move {
                 store
                     .upsert_file(
@@ -25083,8 +25083,18 @@ async fn audio_sample_entry_backfill_writes_are_exactly_fenced() {
                     .unwrap_or_else(|error| panic!("{backend}: {path}: {error}"))
             }
         };
+        let legacy = |path: &'static str, tag: &'static str| legacy_raw(path, probe(tag));
         let first = legacy("/audio-entry/first.mp4", "ac-3").await;
         let replaced = legacy("/audio-entry/replaced.mp4", "ac-3").await;
+        // Never candidates: another container, and a document that is not one.
+        let matroska = legacy_raw(
+            "/audio-entry/remux.mkv",
+            probe_as("matroska,webm", "[0][0][0][0]"),
+        )
+        .await;
+        let broken = legacy_raw("/audio-entry/broken.mp4", "not JSON".to_owned()).await;
+        // A candidate for ever: ISO-BMFF, and its saved probe has no label.
+        let untagged = legacy("/audio-entry/untagged.mp4", "[0][0][0][0]").await;
         let silent = store
             .upsert_file(
                 item,
@@ -25105,8 +25115,9 @@ async fn audio_sample_entry_backfill_writes_are_exactly_fenced() {
             .unwrap_or_else(|error| panic!("{backend}: list: {error}"));
         assert_eq!(
             pending.iter().map(|row| row.id).collect::<Vec<_>>(),
-            vec![first, replaced],
-            "{backend}: a row with no audio streams ({silent}) is not walked"
+            vec![first, replaced, untagged],
+            "{backend}: only unlabelled ISO-BMFF rows with audio are walked, not {silent}, \
+             {matroska} or {broken}"
         );
         assert_eq!(
             store
@@ -25114,7 +25125,7 @@ async fn audio_sample_entry_backfill_writes_are_exactly_fenced() {
                 .await
                 .unwrap_or_else(|error| panic!("{backend}: second page: {error}"))
                 .len(),
-            1,
+            2,
             "{backend}: strictly after the cursor"
         );
 
@@ -25146,13 +25157,40 @@ async fn audio_sample_entry_backfill_writes_are_exactly_fenced() {
             "{backend}: a stale snapshot cannot overwrite a newer scan"
         );
 
-        let page = plurx_core::store::audio_sample_entry_backfill_page(store.as_ref(), 0, 16)
-            .await
-            .unwrap_or_else(|error| panic!("{backend}: page: {error}"));
+        use plurx_core::store::{audio_sample_entry_backfill_page, AudioSampleEntryBackfillCursor};
+        let start = AudioSampleEntryBackfillCursor::default();
+        let walk = |cursor: AudioSampleEntryBackfillCursor| {
+            let store = Arc::clone(&store);
+            async move {
+                audio_sample_entry_backfill_page(store.as_ref(), cursor, 16)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: page: {error}"))
+            }
+        };
+        let page = walk(start).await;
         assert_eq!(
-            (page.updated, page.unchanged, page.fenced, page.cursor),
-            (1, 1, 0, replaced),
-            "{backend}: the rescanned row already carries its label"
+            (page.updated, page.unchanged, page.fenced),
+            (1, 1, 0),
+            "{backend}: the rescanned row carries its label and is no longer listed"
+        );
+        assert_eq!(
+            page.cursor,
+            AudioSampleEntryBackfillCursor {
+                after: untagged,
+                pending: true
+            },
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .files_with_stored_audio_streams(0, 16)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: relist: {error}"))
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            vec![untagged],
+            "{backend}: a labelled row leaves the list"
         );
         let audio = |id: i64| {
             let store = Arc::clone(&store);
@@ -25187,13 +25225,18 @@ async fn audio_sample_entry_backfill_writes_are_exactly_fenced() {
                 .is_none(),
             "{backend}"
         );
-        let last = plurx_core::store::audio_sample_entry_backfill_page(
-            store.as_ref(),
-            page.cursor,
-            16,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("{backend}: last page: {error}"));
+        // The pass met work, so its end starts another instead of stamping;
+        // the second meets only the row nothing can label, and completes.
+        let restarted = walk(page.cursor).await;
+        assert!(!restarted.complete, "{backend}");
+        assert_eq!(restarted.cursor, start, "{backend}");
+        let second = walk(start).await;
+        assert_eq!(
+            (second.updated, second.unchanged, second.cursor.pending),
+            (0, 1, false),
+            "{backend}"
+        );
+        let last = walk(second.cursor).await;
         assert!(last.complete, "{backend}");
         assert_eq!(
             store
