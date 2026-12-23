@@ -563,10 +563,24 @@ COVERAGE_WORKFLOW_BASES = {
     '73ed4d5a6b802358d8c17b567c1bd6b428530f14f80552ae9cefe296176ba106': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # The binge step on the re-pinned macOS image workflow (df3a6396 below).
+    'a262d86cc6a816729b319b934df5e3a210310dfe17a3d7af040909890e79d140': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # That workflow with the VOD browser job's longer deadline
+    # (noirr/plurx#2874), so either may land first.
+    'b7e5b1a59b48885b0a9d4f56cb15985d9ac296d30bc410bf1e2a90fb4695b5e5': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     # The light class changes runner placement and container limits for
     # existing small jobs. Main's coverage diagnostics and all job steps
     # are retained.
     'fa94008112857a9b7269658d449cfbb8eb075b916d6f185bfcd6e55af32f0f63': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The same workflow with rust_compile's image re-pinned to the build that adds
+    # the macOS standard library. No other line of ci.yml changes.
+    'df3a63961e642410c481713585db8ed22911210e1b2a4b6279079752eac44848': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }

@@ -3,7 +3,8 @@
 **Status:** open · Added 2026-12-22 · Owner: `scripts/ci-source-times`,
 `.github/actions/cargo-cache/`, `crates/plurxd-version/build.rs`
 
-Open until the measurements at the end are filled in from real lane runs.
+Open until the unit archive and the directory fix are measured in real lane
+runs; the fast Rust gate is measured below.
 
 ## What was wrong
 
@@ -13,7 +14,7 @@ read on 2026-12-22, the Rust unit archive took 15.1 min from an empty target
 and 16.1 min from a populated one; the fast Rust gate 12.1 and 11.8 min. The
 populated builds had kept the registry crates and rebuilt all 21 plurx crates.
 
-Two causes, each reproduced with Cargo 1.97.1:
+Three causes, each reproduced with Cargo 1.97.1:
 
 1. **Cargo judges a path crate by file times alone.** A workspace or vendored
    crate is rebuilt when any of its sources is newer than its last build. A CI
@@ -24,6 +25,13 @@ Two causes, each reproduced with Cargo 1.97.1:
    into the daemon and watches `.git/HEAD` so the stamp cannot go stale. A
    checkout rewrites that file, the build script re-ran, and Cargo rebuilt
    `plurxd-version`, then `plurxd-app`, `plurxd-http` and `plurxd`.
+
+3. **A build script that watches a directory reads the directory's own time.**
+   `plurxd-media-core` stamps a digest of the M7 sources and tells Cargo to
+   watch the directories it walked. A checkout makes every directory new, so
+   the script re-ran and Cargo rebuilt `plurxd-media-core`, `plurxd-app`,
+   `plurxd-http` and `plurxd`. Found in run 19300, after the first two causes
+   were fixed.
 
 ## What changed
 
@@ -37,6 +45,17 @@ Two causes, each reproduced with Cargo 1.97.1:
   drops every entry whose file is no longer exactly as `restore` left it,
   records what the target's Cargo fingerprints look like, and marks the
   manifest sealed.
+
+Directories follow the same rule, keyed by what they hold on disk (entry names
+and kinds, tracked or not). A directory that gains, loses or renames an entry
+gets the new time; when only the directory is watched, that is the one sign
+Cargo has of a deleted file. `seal` drops a directory whose listing,
+modification time or change time moved during the job. A file's recorded
+identity is its mode and blob, so a mode change alone is a change.
+
+Known limit, for files and directories alike: moving an *ancestor* directory
+away and back during a job changes nothing this script records. No workflow
+step does that.
 
 A fixed old time for every file would be unsafe: a changed file would look
 untouched and Cargo would keep the stale crate. That is why the time follows
@@ -85,5 +104,16 @@ for each crate it kept and `Dirty <crate>: <reason>` for each it rebuilt.
 
 | Build | Before | After |
 |---|---|---|
-| Unit archive, populated target, no plurx crate changed | 16.1 min, 21 plurx crates rebuilt | pending |
-| Fast Rust gate, populated target, no plurx crate changed | 11.8 min, 40 plurx package lines | pending |
+| Unit archive, populated target, no plurx crate changed | 16.1 min, 21 plurx crates rebuilt | pending: no two archives have yet followed each other on one cache disk |
+| Fast Rust gate, populated target, no plurx crate changed | 11.8 min, 40 plurx package lines | 7.5 min of Cargo, 8 plurx package lines |
+
+The gate pair is run 19287 job 204014 (no manifest: 18 and 22 plurx crates
+checked in its two Clippy passes, 11 min 12 s of Cargo) followed by run 19300
+job 204231 (`9044 of 9054 source files keep the time`: 4 and 4, 7 min 31 s).
+The heads differed in workflow, docs and Python files only. The four crates
+still rebuilt were `plurxd-media-core` and the three above it: cause 3, fixed
+after that run and not yet measured.
+
+A manifest is discarded whenever a branch that predates this script builds on
+the same disk (run 19377: "the target was built on since the manifest was
+sealed"). That fades as open branches merge main.

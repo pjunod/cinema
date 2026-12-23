@@ -374,6 +374,7 @@ struct CustomRowRail: View {
                                 PosterCard(item: item, width: model.posterSize.posterWidth)
                             }
                             .posterButtonStyle()
+                            .titleQuickActions(item)
                         }
                         if body_.total > body_.items.count {
                             NavigationLink {
@@ -433,6 +434,7 @@ struct CustomRowGrid: View {
                         PosterCard(item: item, width: model.posterSize.posterWidth)
                     }
                     .posterButtonStyle()
+                    .titleQuickActions(item)
                     .onAppear { if item.id == items.last?.id { Task { await loadMore() } } }
                 }
             }
@@ -442,6 +444,7 @@ struct CustomRowGrid: View {
         }
         .background(Palette.bg.ignoresSafeArea())
         .navigationTitle(title)
+        .onTitleChange { items = items.applyingReaderState(of: $0) }
         .task { if items.isEmpty { await loadMore() } }
     }
 
