@@ -376,6 +376,14 @@ pub struct Generation {
     pub hdr10plus: Option<Hdr10PlusCarriage>,
 }
 
+impl Generation {
+    /// Whether this generation republishes the source's own video samples.
+    /// Only an encoded generation has a frozen output cadence.
+    pub fn is_copy(&self) -> bool {
+        self.encoded_frame_ticks.is_none()
+    }
+}
+
 /// Where film-indexed segments go. Implemented by the rendition layer
 /// (`RenditionDir::materialize` under its manifest lock); kept as a trait so
 /// this module tests against memory.
@@ -1486,7 +1494,8 @@ impl<S: Sink> GenerationRun<'_, S> {
                     "placing the generation against its plan: {error}"
                 )))
             })?
-            .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets);
+            .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets)
+            .leading_with_soundtrack(self.generation.is_copy());
         self.segmenter = Some(segmenter);
 
         // Drop the first `discards` video-carrying fragments — the index

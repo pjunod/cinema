@@ -3758,24 +3758,35 @@ mod tests {
             .expect("owner-independent durable restore");
         assert_eq!(artifact.facts(), facts);
         drop(artifact);
-        let mut different = serde_json::to_value(&recovered).expect("logical");
-        different["audio_offset_ms"] = serde_json::json!(250);
-        let different = serde_json::from_value(different).expect("different logical");
-        assert!(
-            fresh
-                .shared
-                .retained_artifacts
-                .reacquire_expected_for_request(
-                    &facts,
-                    &fresh.shared,
-                    &rendition,
-                    &Some(different),
-                    Duration::from_secs(5),
-                )
-                .await
-                .is_none(),
-            "a delivery field still refuses"
-        );
+        let sealed = serde_json::to_value(&recovered).expect("logical");
+        let mut shifted = sealed.clone();
+        shifted["audio_offset_ms"] = serde_json::json!(250);
+        // Copies sealed before the layout was recorded lack the field. The
+        // playlist is the same, so only this tells their bytes apart.
+        let mut unrecorded = sealed.clone();
+        unrecorded
+            .as_object_mut()
+            .expect("logical fields")
+            .remove("copy_layout")
+            .expect("a copy records its layout");
+        for (field, different) in [("audio offset", shifted), ("copy layout", unrecorded)] {
+            let different = serde_json::from_value(different).expect("different logical");
+            assert!(
+                fresh
+                    .shared
+                    .retained_artifacts
+                    .reacquire_expected_for_request(
+                        &facts,
+                        &fresh.shared,
+                        &rendition,
+                        &Some(different),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .is_none(),
+                "a different {field} still refuses"
+            );
+        }
     }
 
     #[tokio::test]

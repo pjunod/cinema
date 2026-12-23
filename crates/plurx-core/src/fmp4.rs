@@ -5936,6 +5936,33 @@ impl Plan {
     }
 }
 
+/// Which track's samples come first in a merged segment's `mdat`. The `moof`
+/// keeps its track order either way; only the data offsets differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PayloadOrder {
+    /// The `moof`'s own order, which puts video first.
+    TrackOrder,
+    /// Audio ahead of video. A copied segment can hold tens of megabytes of
+    /// video, and a player reading it in byte order has no sound for any of
+    /// it until that video has arrived.
+    SoundtrackFirst,
+}
+
+impl PayloadOrder {
+    /// Plan indexes in the order their payloads are written.
+    fn indexes<'a>(self, plans: &'a [Plan], init: &'a Init) -> impl Iterator<Item = usize> + 'a {
+        let leads = move |index: &usize| {
+            self == PayloadOrder::SoundtrackFirst
+                && init
+                    .track(plans[*index].track_id)
+                    .is_some_and(|track| track.kind == TrackKind::Audio)
+        };
+        (0..plans.len())
+            .filter(leads)
+            .chain((0..plans.len()).filter(move |index| !leads(index)))
+    }
+}
+
 pub(crate) fn visit_length_prefixed_hevc_nals(
     sample: &[u8],
     length_size: u8,
@@ -6200,6 +6227,7 @@ pub fn merge_retaining_bounded(
         retain_parameter_sets,
         Some(limits),
         None,
+        PayloadOrder::TrackOrder,
     )
 }
 
@@ -6211,7 +6239,15 @@ pub fn merge_retaining(
     sequence: u32,
     retain_parameter_sets: bool,
 ) -> Result<Segment, Fmp4Error> {
-    merge_retaining_inner(fragments, init, sequence, retain_parameter_sets, None, None)
+    merge_retaining_inner(
+        fragments,
+        init,
+        sequence,
+        retain_parameter_sets,
+        None,
+        None,
+        PayloadOrder::TrackOrder,
+    )
 }
 
 /// Exact span from earliest PTS to latest sample end across merged tracks.
@@ -6261,6 +6297,7 @@ pub(crate) fn merge_retaining_measured(
         retain_parameter_sets,
         None,
         Some(&mut duration),
+        PayloadOrder::TrackOrder,
     )
     .map_err(MeasuredMergeError::Media)?;
     Ok((segment, duration.map_err(MeasuredMergeError::Presentation)?))
@@ -6363,6 +6400,7 @@ fn merge_retaining_inner(
     retain_parameter_sets: bool,
     limits: Option<MergeMemoryLimits>,
     measured: Option<&mut Result<PresentationDuration, PresentationError>>,
+    order: PayloadOrder,
 ) -> Result<Segment, Fmp4Error> {
     let bounded = limits
         .map(|limits| merge_budget::preflight(fragments, init, retain_parameter_sets, limits))
@@ -6552,7 +6590,8 @@ fn merge_retaining_inner(
     // Each track's data is contiguous in the merged mdat, which is what lets
     // its whole contribution be one `trun` with one data offset.
     let mut base = 0usize;
-    for (i, plan) in plans.iter().enumerate() {
+    for i in order.indexes(&plans, init) {
+        let plan = &plans[i];
         let offset = moof_size + 8 + base;
         if offset > i32::MAX as usize {
             return Err(Fmp4Error::Unsupported(
@@ -6614,8 +6653,8 @@ fn merge_retaining_inner(
     out.extend_from_slice(&moof);
     out.extend_from_slice(&(mdat_size as u32).to_be_bytes());
     out.extend_from_slice(b"mdat");
-    for plan in &plans {
-        for slice in &plan.slices {
+    for i in order.indexes(&plans, init) {
+        for slice in &plans[i].slices {
             let frag = &fragments[slice.fragment];
             let end = slice.start.saturating_add(slice.source_len);
             if end > frag.bytes.len() {
@@ -7413,6 +7452,7 @@ pub struct Segmenter {
     encoded_audio_boundaries: bool,
     counts: SegmentCounts,
     retain_hevc_parameter_sets: bool,
+    payload_order: PayloadOrder,
 }
 
 impl Segmenter {
@@ -7433,6 +7473,7 @@ impl Segmenter {
             encoded_audio_boundaries: false,
             counts: SegmentCounts::default(),
             retain_hevc_parameter_sets: false,
+            payload_order: PayloadOrder::TrackOrder,
         }
     }
 
@@ -7471,6 +7512,31 @@ impl Segmenter {
     pub fn retaining_hevc_parameter_sets(mut self, retain: bool) -> Segmenter {
         self.retain_hevc_parameter_sets = retain;
         self
+    }
+
+    /// Write each segment's audio ahead of its video. Every muxed copy does.
+    /// Encoded output keeps track order, so its bytes and cache keys stand.
+    pub fn leading_with_soundtrack(mut self, lead: bool) -> Segmenter {
+        self.payload_order = if lead {
+            PayloadOrder::SoundtrackFirst
+        } else {
+            PayloadOrder::TrackOrder
+        };
+        self
+    }
+
+    /// The one merge behind every published segment, so a memory partition or
+    /// the end of the stream cannot change a segment's layout.
+    fn merge_run(&self, fragments: &[Fragment], index: u64) -> Result<Segment, Fmp4Error> {
+        merge_retaining_inner(
+            fragments,
+            &self.init,
+            index as u32 + 1,
+            self.retain_hevc_parameter_sets,
+            self.finite_limits.map(|limits| limits.merge),
+            None,
+            self.payload_order,
+        )
     }
 
     /// A segmenter that cuts where a plan already decided, rather than
@@ -7900,12 +7966,7 @@ impl Segmenter {
                     )));
                 }
             }
-            let segment = merge_retaining(
-                fragments,
-                &self.init,
-                index as u32 + 1,
-                self.retain_hevc_parameter_sets,
-            )?;
+            let segment = self.merge_run(fragments, index)?;
             published.push(Published {
                 index,
                 segment,
@@ -8072,22 +8133,7 @@ impl Segmenter {
     fn flush(&mut self, reason: CutReason) -> Result<Published, Fmp4Error> {
         let index = self.next_index;
         let seconds = self.seconds_for(&self.pending, reason);
-        let segment = if let Some(limits) = self.finite_limits {
-            merge_retaining_bounded(
-                &self.pending,
-                &self.init,
-                index as u32 + 1,
-                self.retain_hevc_parameter_sets,
-                limits.merge,
-            )?
-        } else {
-            merge_retaining(
-                &self.pending,
-                &self.init,
-                index as u32 + 1,
-                self.retain_hevc_parameter_sets,
-            )?
-        };
+        let segment = self.merge_run(&self.pending, index)?;
         self.pending.clear();
         self.pending_bytes = 0;
         self.pending_ticks = 0;
