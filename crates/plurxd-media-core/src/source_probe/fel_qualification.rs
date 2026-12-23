@@ -312,10 +312,10 @@ impl From<&str> for WindowError {
 /// The renderer's refusals of a picture's Dolby Vision content
 /// (`require_content` in `tools/dv_processing/fel_renderer.h`), as its last
 /// `Probe failed: ` line names them. Any other exit-1 line (allocation,
-/// output, GPU) is a failure of the attempt, which is retried; so is a CCM
-/// 001 composition refusal, whose text comes from the composer and is not
-/// listed here. Every literal `require_content` message must be listed (see
-/// the test `every_renderer_content_refusal_is_listed`).
+/// output, GPU) is a failure of the attempt, which is retried. The `CCM 001
+/// composition: ` reasons are the parameter checks in `fel_compose.h`; its GPU
+/// failures begin the same way, so each reason is matched whole. Every such
+/// message must be listed (see `every_renderer_content_refusal_is_listed`).
 pub(crate) const RENDERER_CONTENT_REFUSALS: &[&str] = &[
     "bounded fresh decoder-attached RPU bytes",
     "parsed RPU header",
@@ -342,6 +342,16 @@ pub(crate) const RENDERER_CONTENT_REFUSALS: &[&str] = &[
     "raw and decoded FEL color offsets agree",
     "raw and decoded FEL color matrices agree",
     "unsupported source color matrix/offset subset",
+    "CCM 001 composition: bit depths outside clause 5.3.2",
+    "CCM 001 composition: coefficient_log2_denom outside clause 5.3.2",
+    "CCM 001 composition: pivot count",
+    "CCM 001 composition: pivots outside the BL code range",
+    "CCM 001 composition: decreasing pivots",
+    "CCM 001 composition: mapping method or order",
+    "CCM 001 composition: coefficient outside clause 5.3.3's range",
+    "CCM 001 composition: nlq_offset outside clause 5.3.4",
+    "CCM 001 composition: NLQ parameter range",
+    "CCM 001 composition: LINEAR_DZ with one partition only",
 ];
 const RPU_PARSER_REFUSAL: &str = "RPU parser rejected input";
 
@@ -1699,6 +1709,14 @@ mod tests {
                 Some(exited(1)),
                 "Probe failed: fresh P7 FEL profile with more\n",
             ),
+            (
+                Some(exited(1)),
+                "Probe failed: CCM 001 composition shader dispatch\n",
+            ),
+            (
+                Some(exited(1)),
+                "Probe failed: CCM 001 composition: mapping table upload\n",
+            ),
             (Some(exited(2)), "Probe failed: fresh P7 FEL profile\n"),
             (Some(exited(0)), "Probe failed: fresh P7 FEL profile\n"),
             (
@@ -1717,8 +1735,8 @@ mod tests {
     }
 
     /// The renderer's literal `require_content` messages, each call's last
-    /// argument: every one must be a listed refusal, and every listed refusal
-    /// one of them.
+    /// argument, and the composer's parameter checks, which one call passes on:
+    /// every one must be a listed refusal, and every listed refusal one of them.
     #[test]
     fn every_renderer_content_refusal_is_listed() {
         let header = include_str!("../../../../tools/dv_processing/fel_renderer.h");
@@ -1752,6 +1770,18 @@ mod tests {
         assert_eq!(
             dynamic, 1,
             "only the CCM 001 composer's own reason is dynamic"
+        );
+        let composer = include_str!("../../../../tools/dv_processing/fel_compose.h");
+        let checks = composer
+            .split_once("fel_compose_check(const")
+            .and_then(|(_, rest)| rest.split_once("return fel_compose_check(p);"))
+            .expect("the composer's parameter checks")
+            .0;
+        found.extend(
+            checks
+                .split("return \"")
+                .skip(1)
+                .filter_map(|rest| rest.split('"').next()),
         );
         let listed: std::collections::BTreeSet<&str> =
             RENDERER_CONTENT_REFUSALS.iter().copied().collect();

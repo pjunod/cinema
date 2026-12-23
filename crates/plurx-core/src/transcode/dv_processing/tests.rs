@@ -1978,7 +1978,7 @@ fn fresh_general_fel_metadata_keeps_piecewise_mmr_and_admits_a_binding_clamp() {
             .expect("NLQ");
         nlq.vdr_in_max_int = [maximum.0; 3];
         nlq.vdr_in_max = [maximum.1; 3];
-        nlq.nlq_offset = [offset.into(); 3];
+        nlq.nlq_offset = [offset; 3];
         rpu.write_hevc_unspec62_nalu().expect("NLQ wire control")
     };
     // The composer clamps, so limits that bind are admitted: one that binds

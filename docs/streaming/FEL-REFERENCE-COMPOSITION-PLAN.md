@@ -518,12 +518,14 @@ composes nothing, so it keeps `pq-bilinear-*`, its bytes and its stored output.
 - Every served frame's receipt must name `ccm001-integer-v1`. A frame composed
   any other way fails the window.
 
-**Rollout.** Each title is measured once more per encoder class, in about two
-minutes, by the stale-title pass or when it is played. Until then it plays the
-plain conversion. The new build does not remove the old build's verdicts, so
-upgrade one node of each encoder class first and let its pass finish: the
-other nodes keep serving on their old verdicts, and find the new ones when
-they are upgraded.
+**Rollout.** Each title's native recipe is measured once more per encoder
+class, in about two minutes, by the stale-title pass or when it is played.
+Other output sizes, and rates below the admitted one, are measured when next
+played. Until then the title plays the plain conversion. Old verdicts stay
+beside the new ones, up to eight per title (the oldest go first), so upgrade
+one node of each encoder class first and let its pass finish: the other nodes
+keep serving on their old verdicts, and find the new ones when they are
+upgraded.
 
 **Independent of this.** F+ curve fits and M7 results do not use the identity
 and are not repeated. Both still require a clamp that cannot bind, so a
