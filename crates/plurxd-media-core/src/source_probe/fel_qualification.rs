@@ -24,7 +24,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
-const RGB48_EXPORT: &str = "pq-bilinear-rgb48-v1";
+/// The reconstruction's own picture, before the served encode.
+const FEL_RGB48_EXPORT: &str = plurx_core::transcode::dv_processing::FEL_RGB48_EXPORT;
+/// The EL-dropped picture: base layer plus RPU, nothing composed.
+const BASE_RGB48_EXPORT: &str = plurx_core::transcode::dv_processing::BASE_RGB48_EXPORT;
 const YUV420P10_EXPORT: &str = q::FelRecipeOutput::EXPORT;
 /// One render, encode or decode of one 2 s window. A 4K FEL window renders in
 /// well under 30 s on the measured worker; a stuck child must not hold the
@@ -415,7 +418,15 @@ async fn measure_window(
         .prefix("dv-fel-qualify-")
         .tempdir_in(sample.runtime_cache)
         .map_err(|e| e.to_string())?;
-    let reference = render(sample, window, "fel", RGB48_EXPORT, scratch.path(), None).await?;
+    let reference = render(
+        sample,
+        window,
+        "fel",
+        FEL_RGB48_EXPORT,
+        scratch.path(),
+        None,
+    )
+    .await?;
     // The letterbox of the window's brightest picture: a fade-in's first
     // frame says nothing about it.
     let Some(region) = q::brightest(&reference).and_then(q::active_region) else {
@@ -425,7 +436,7 @@ async fn measure_window(
         sample,
         window,
         "base-rpu",
-        RGB48_EXPORT,
+        BASE_RGB48_EXPORT,
         scratch.path(),
         None,
     )
@@ -2147,7 +2158,7 @@ mod tests {
             &clock,
             ((1001, 24000), (49049, 24000)),
             "base-rpu",
-            RGB48_EXPORT,
+            BASE_RGB48_EXPORT,
         );
         assert_eq!(
             args,
@@ -3723,7 +3734,7 @@ mod tests {
             sample,
             sample.clock.window_at(0)?,
             "fel",
-            RGB48_EXPORT,
+            FEL_RGB48_EXPORT,
             sample.runtime_cache,
             None,
             stage,
@@ -3947,7 +3958,7 @@ while True:
                     dir.path().join("helper.pid").exists(),
                     dir.path().join("reads").exists(),
                     dir.path().join("consumer.pid").exists(),
-                    std::fs::read_to_string(dir.path().join("fel-pq-bilinear-rgb48-v1.log"))
+                    std::fs::read_to_string(dir.path().join("fel-pq-ccm001-rgb48-v1.log"))
                         .unwrap_or_else(|error| format!("unavailable: {error}")),
                 )
             };

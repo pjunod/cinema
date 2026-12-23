@@ -1383,7 +1383,12 @@ pub(crate) fn streaming_helper_args(
         args.extend([
             width.to_string(),
             height.to_string(),
-            "pq-bilinear-yuv420p10-v1".into(),
+            if base_only {
+                plurx_core::transcode::dv_processing::BASE_YUV420P10_EXPORT
+            } else {
+                plurx_core::transcode::dv_processing::FEL_YUV420P10_EXPORT
+            }
+            .into(),
         ]);
     }
     if let Some(target) = display_target {
@@ -3373,6 +3378,12 @@ mod tests {
             &[],
         )
         .expect("FEL argv");
+        // Full FEL is composed as CCM 001 specifies; everything else about
+        // the export is the base-layer picture's.
+        assert_eq!(
+            full[14..18],
+            ["fel", "3840", "2160", "pq-ccm001-yuv420p10-v1"]
+        );
         assert_ne!(
             window_run::helper_key(&single),
             window_run::helper_key(&full)

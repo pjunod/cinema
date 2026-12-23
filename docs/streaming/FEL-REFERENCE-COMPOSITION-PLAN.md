@@ -1,9 +1,9 @@
 # FEL reference composition — build plan
 
 **Status:** open. The composer is built, qualified and landed (#1900,
-#2021), and the packaged Linux player composes with it. **The server still
-requests the older `pq-bilinear` export**, so served FEL pictures are
-unchanged (section 12). · **Written:** 2026-11-23 · **Owner:** Codex ·
+#2021), and the packaged Linux player composes with it. The server requests
+it for every served FEL picture (section 12); each title is measured again
+before it is served that way. · **Written:** 2026-11-23 · **Owner:** Codex ·
 **Source baseline:** `bb2f165`
 
 Companion to [FEL-P81-RECONSTRUCTION.md](FEL-P81-RECONSTRUCTION.md) (the
@@ -345,11 +345,7 @@ as clause 5.4.3.3 does.
 pass set, shared like `dv_dm.h`, selected by the new identities
 `pq-ccm001-rgb48-v1` and `pq-ccm001-yuv420p10-v1`; the existing
 `pq-bilinear-*` identities are untouched (their output is byte-identical to
-the 5.2 build). The server still requests `pq-bilinear-*`, so nothing served
-switches composition until 5.5 requalifies on the new identity. Deploying
-the new helper bundle changes the backend digest used in the per-title
-FEL recipe. Playback uses the existing pending or fallback route until
-a matching verdict is available. Stage qualification before rollout.
+the 5.2 build). The server's move to the new identities is section 12.
 
 **Design.** Exact integers throughout, on the 4:2:0 grids:
 
@@ -448,9 +444,8 @@ cannot bind. `pq-ccm001-*` admits by the first, because
 [`fel_compose.h`](../../tools/dv_processing/fel_compose.h) clamps as clause
 5.4.3.2 does. `pq-bilinear-*` keeps the second, because it has no clamp.
 The helper and `dv_map_metadata` (`DV_FEL_CLAMPED` / `DV_FEL_UNCLAMPED`)
-choose by identity. The server still requests `pq-bilinear-*`, and so does
-its Rust planner's admission (`DvFelMetadata`). Serving these titles waits
-for 5.5's move to the new identity.
+choose by identity. The server's planner admission (`DvFelMetadata`) follows
+the first predicate since 5.5's move (section 12).
 
 **Tests.** `test_nlq_clipping` runs five clamp-binding limits through the
 reference's NLQ_LINEAR_DZ for every 10-bit EL code. `pq-bilinear` refuses
@@ -499,25 +494,37 @@ among 5.3's local runs. The main-bound fast lane would have failed on it.
 
 ## 12. What is served, and what is left
 
-Checked in source on 2026-12-22 at `0f63206c6`.
-
 | Part | State |
 |---|---|
 | Helper | `pq-ccm001-*` is built and admits clamp-binding titles (#2021) |
 | Linux player | The packaged player composes with it (`E-6741B569E7`) |
+| 5.5 server switch | Every FEL render requests `pq-ccm001-*` (`E-8800CCED20`) |
 | 5.5 requalification | Four titles measured under both identities with no changed verdict; the F+ comparison was unchanged (`E-9D8E2CE6D2`) |
-| Server | `FelRecipeOutput::EXPORT` in `dv_fel_qualification.rs` is still `pq-bilinear-yuv420p10-v1`, and so are the held render and the gain measurement |
 
-The 5.5 measurements used a staged server change that moved the held render,
-the gain measurement and the qualification receipts to the new identity. #2021
-did not include it, it was never landed, and its source was not found when
-this was checked, so plan to write it again. Until it lands:
+**What moved.** `FelRecipeOutput::EXPORT` (served and measured picture), the
+gain measurement's reference render, the held render, the allowed renderer
+arguments and `DvFelMetadata`, which now applies `nlq_clip_is_bounded`'s field
+bounds and so admits a `vdr_in_max` that binds. A base-layer-plus-RPU picture
+composes nothing, so it keeps `pq-bilinear-*`, its bytes and its stored output.
 
-- served FEL pictures use the older bilinear composition;
-- a title whose clamp can bind is still refused.
+**What keeps the two apart.**
 
-**To finish:** move the served export and the planner's admission
-(`DvFelMetadata`) to `pq-ccm001-*` in one change. The identity is part of the
-per-title recipe, so stored verdicts need measuring again. Playback uses the
-pending or fallback route for a title until it has a matching verdict, so
-stage the qualification before the rollout.
+- `FEL_RECONSTRUCTION_VERSION` is v4, so no verdict measured on the bilinear
+  picture answers for the new one, and the stale-title pass lists every FEL
+  title. The export name alone would not do that: the pass lists by the
+  reconstruction version.
+- The composition is part of an FEL output's target digest, so output composed
+  the old way is not reused.
+- Every served frame's receipt must name `ccm001-integer-v1`. A frame composed
+  any other way fails the window.
+
+**Rollout.** Each title is measured once more per encoder class, in about two
+minutes, by the stale-title pass or when it is played. Until then it plays the
+plain conversion. The new build does not remove the old build's verdicts, so
+upgrade one node of each encoder class first and let its pass finish: the
+other nodes keep serving on their old verdicts, and find the new ones when
+they are upgraded.
+
+**Independent of this.** F+ curve fits and M7 results do not use the identity
+and are not repeated. Both still require a clamp that cannot bind, so a
+clamp-binding title gets the FEL route without them.

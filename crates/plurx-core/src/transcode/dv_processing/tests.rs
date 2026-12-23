@@ -914,7 +914,7 @@ fn resolved_source_floor_is_the_completed_plan_black_level_and_semantic_identity
         target,
     };
     assert!(
-        completed_target_policy(export(proposal)).is_err(),
+        completed_target_policy(export(proposal), false).is_err(),
         "no unresolved completed plan"
     );
     let source = DvSourceMastering {
@@ -925,10 +925,10 @@ fn resolved_source_floor_is_the_completed_plan_black_level_and_semantic_identity
     let fallback = proposal.resolve_source(None).expect("renderer floor");
     let mut source_plan = plan(DvDestination::Hdr10);
     source_plan.capability.target =
-        completed_target_policy(export(resolved)).expect("completed target");
+        completed_target_policy(export(resolved), false).expect("completed target");
     let mut fallback_plan = source_plan.clone();
     fallback_plan.capability.target =
-        completed_target_policy(export(fallback)).expect("fallback target");
+        completed_target_policy(export(fallback), false).expect("fallback target");
     assert_eq!(source_plan.capability.target.black_1e4_nits, Some(17));
     assert_eq!(source_plan.capability.target.black_millinit, 1);
     assert_eq!(fallback_plan.capability.target.black_1e4_nits, Some(50));
@@ -1952,7 +1952,7 @@ fn general_fel_control_rpu() -> dolby_vision::rpu::dovi_rpu::DoviRpu {
 }
 
 #[test]
-fn fresh_general_fel_metadata_keeps_piecewise_mmr_and_refuses_unsupported_nlq() {
+fn fresh_general_fel_metadata_keeps_piecewise_mmr_and_admits_a_binding_clamp() {
     let raw = general_fel_control_rpu()
         .write_hevc_unspec62_nalu()
         .expect("valid general FEL control");
@@ -1969,19 +1969,37 @@ fn fresh_general_fel_metadata_keeps_piecewise_mmr_and_refuses_unsupported_nlq() 
         DvParsedMetadata::from_raw_rpu(&raw).is_err(),
         "synthetic projection remains narrow"
     );
-    let mut clipped = general_fel_control_rpu();
-    clipped
+    let with_nlq = |maximum: (u64, u64), offset: u16| {
+        let mut rpu = general_fel_control_rpu();
+        let nlq = rpu
+            .rpu_data_mapping
+            .as_mut()
+            .and_then(|mapping| mapping.nlq.as_mut())
+            .expect("NLQ");
+        nlq.vdr_in_max_int = [maximum.0; 3];
+        nlq.vdr_in_max = [maximum.1; 3];
+        nlq.nlq_offset = [offset.into(); 3];
+        rpu.write_hevc_unspec62_nalu().expect("NLQ wire control")
+    };
+    // The composer clamps, so limits that bind are admitted: one that binds
+    // on many codes, the exact-equality limit, and a limit of zero.
+    for maximum in [(0, 16_384), (0, 1_047_552), (0, 0), (1, 8_388_607)] {
+        DvFelMetadata::from_raw_rpu(&with_nlq(maximum, 512), (64, 64))
+            .unwrap_or_else(|error| panic!("vdr_in_max {maximum:?}: {error}"));
+    }
+    // The fields' own bounds still hold.
+    assert!(DvFelMetadata::from_raw_rpu(&with_nlq((2, 0), 512), (64, 64)).is_err());
+    let mut steep = general_fel_control_rpu();
+    steep
         .rpu_data_mapping
         .as_mut()
-        .expect("mapping")
-        .nlq
-        .as_mut()
+        .and_then(|mapping| mapping.nlq.as_mut())
         .expect("NLQ")
-        .vdr_in_max = [16_384; 3];
-    let clipped = clipped
+        .linear_deadzone_slope_int = [1; 3];
+    let steep = steep
         .write_hevc_unspec62_nalu()
-        .expect("valid binding NLQ wire control");
-    assert!(DvFelMetadata::from_raw_rpu(&clipped, (64, 64)).is_err());
+        .expect("slope wire control");
+    assert!(DvFelMetadata::from_raw_rpu(&steep, (64, 64)).is_err());
     let mut reused = general_fel_control_rpu();
     reused.header.use_prev_vdr_rpu_flag = true;
     let reused = reused
@@ -1994,6 +2012,17 @@ fn fresh_general_fel_metadata_keeps_piecewise_mmr_and_refuses_unsupported_nlq() 
         (64, 64)
     )
     .is_err());
+}
+
+#[test]
+fn a_composed_picture_names_its_composition_in_its_output_digest() {
+    let export = DvExportPolicy::PqBilinearYuv420p10V1 { raster: (64, 64) };
+    let base = completed_target_policy(export, false).expect("base policy");
+    let composed = completed_target_policy(export, true).expect("composed policy");
+    // Base-layer output did not change, so its stored output stays valid;
+    // FEL output composed before the change must never be taken for this.
+    assert_eq!(base.parameters, export.target_parameters());
+    assert_ne!(composed.parameters, base.parameters);
 }
 
 fn general_fel_hdr10_control_window() -> Vec<u8> {

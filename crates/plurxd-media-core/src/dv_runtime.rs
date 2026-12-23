@@ -1953,6 +1953,8 @@ struct RenderRow {
     polynomial_segments: Option<u32>,
     mmr_segments: Option<u32>,
     applied_operations: Option<Vec<plurx_core::transcode::dv_processing::DvOperation>>,
+    /// How the layers were composed; absent when nothing was.
+    composition: Option<String>,
 }
 #[cfg(target_os = "linux")]
 impl RenderRow {
@@ -2387,6 +2389,9 @@ impl PrivateWindow {
                 || rendered.el_bound != (mode == DvProcessingMode::Fel)
                 || rendered.nlq_active != (mode == DvProcessingMode::Fel)
                 || rendered.render_errors != 0
+                || rendered.composition.as_deref()
+                    != (mode == DvProcessingMode::Fel)
+                        .then_some(plurx_core::transcode::dv_processing::FEL_COMPOSITION)
                 || pair.bl_width == 0
                 || pair.bl_height == 0
                 || pair.bl_width > 4096

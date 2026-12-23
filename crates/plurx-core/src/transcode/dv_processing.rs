@@ -1739,7 +1739,35 @@ fn completed_window_trailer(init: &crate::fmp4::Init) -> Vec<u8> {
     trailer
 }
 
-fn completed_target_policy(export: DvExportPolicy) -> Result<DvTargetPolicy, DvContractError> {
+/// Helper identities of a composed FEL picture: base and enhancement layers
+/// composed in integers as ETSI GS CCM 001 specifies, `vdr_in_max` clamp
+/// included (`tools/dv_processing/fel_compose.h`).
+pub const FEL_RGB48_EXPORT: &str = "pq-ccm001-rgb48-v1";
+pub const FEL_YUV420P10_EXPORT: &str = "pq-ccm001-yuv420p10-v1";
+/// Helper identities of a base-layer-plus-RPU picture, which composes
+/// nothing: the helper refuses the composed identities for it.
+pub const BASE_RGB48_EXPORT: &str = "pq-bilinear-rgb48-v1";
+pub const BASE_YUV420P10_EXPORT: &str = "pq-bilinear-yuv420p10-v1";
+/// The composition every composed frame's receipt names (`FEL_COMPOSE_METHOD`).
+pub const FEL_COMPOSITION: &str = "ccm001-integer-v1";
+
+/// `composed` marks an FEL picture. Its composition decides the output bytes,
+/// so it is part of the parameters digest; base-layer output keeps its own.
+fn completed_target_policy(
+    export: DvExportPolicy,
+    composed: bool,
+) -> Result<DvTargetPolicy, DvContractError> {
+    let parameters = if composed {
+        let bytes = serde_json::to_vec(&(
+            "fel-composition-export-v1",
+            FEL_COMPOSITION,
+            export.target_parameters(),
+        ))
+        .expect("bounded composed export policy serializes");
+        DvDigest(hex::encode(Sha256::digest(bytes)))
+    } else {
+        export.target_parameters()
+    };
     if let Some(display) = export.display_target() {
         // Refuse an unresolved proposal before it can become a completed plan.
         if display.is_sdr() {
@@ -1748,16 +1776,11 @@ fn completed_target_policy(export: DvExportPolicy) -> Result<DvTargetPolicy, DvC
             display.output_metadata()?;
         }
         let floor = display.mastering().min_1e4_nits;
-        let mut target = DvTargetPolicy::new(
-            2,
-            display.nits() * 1000,
-            floor / 10,
-            export.target_parameters(),
-        )?;
+        let mut target = DvTargetPolicy::new(2, display.nits() * 1000, floor / 10, parameters)?;
         target.black_1e4_nits = Some(floor);
         Ok(target)
     } else {
-        DvTargetPolicy::new(1, 10_000_000, 5, export.target_parameters())
+        DvTargetPolicy::new(1, 10_000_000, 5, parameters)
     }
 }
 
@@ -2121,7 +2144,7 @@ pub fn dv_plan_completed_window(
             },
         );
     }
-    let target = completed_target_policy(input.export_policy)?;
+    let target = completed_target_policy(input.export_policy, full_fel)?;
     if input.destination == DvDestination::Sdr {
         if !input
             .export_policy
@@ -2675,6 +2698,8 @@ impl DvFelMetadata {
             }
         }
         let nlq = mapping.nlq.as_ref().ok_or_else(invalid)?;
+        // The field bounds of `nlq_clip_is_bounded` (nlq_clipping.h). The
+        // composer applies the vdr_in_max clamp, so a limit that binds is fine.
         for comp in 0..3 {
             let offset = u64::from(nlq.nlq_offset[comp]);
             let slope = nlq.linear_deadzone_slope[comp];
@@ -2689,12 +2714,6 @@ impl DvFelMetadata {
                 || maximum_integer > 1
                 || maximum_fraction >= 8_388_608
             {
-                return Err(invalid());
-            }
-            let worst = (2 * offset.max(1023 - offset) - 1) * slope + 2 * threshold;
-            let maximum = maximum_integer * 8_388_608 + maximum_fraction;
-            // Same all-code bound and binary32 rounding reserve as C NLQ.
-            if worst > 2 * 8_388_608 || worst != 0 && worst + 256 > 2 * maximum {
                 return Err(invalid());
             }
         }
