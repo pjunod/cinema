@@ -777,6 +777,7 @@ replacement = "every new sleep requires classification; actor-managed producer v
 "crates/plurxd-media-core/src/transcode/manager/cache.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/construct.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/create.rs" = 1
+"crates/plurxd-media-core/src/transcode/manager/maintenance.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/produce.rs" = 4
 # The early HDR10 renderer rechecks the active attempt while its return segment is pending.
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 6
@@ -5044,6 +5045,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-media/src/decoder_health.rs" = 1
 "crates/plurxd-telemetry/src/telemetry/tests.rs" = 1
 "crates/plurxd/src/lib.rs" = 1
+"crates/plurxd/src/startup_store.rs" = 1
 
 [[module_structures]]
 id = "bare-task-spawn"
@@ -5574,7 +5576,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/manager/control.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/create.rs" = 11
 "crates/plurxd-media-core/src/transcode/manager/describe.rs" = 2
-"crates/plurxd-media-core/src/transcode/manager/maintenance.rs" = 1
+"crates/plurxd-media-core/src/transcode/manager/maintenance.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 3
 "crates/plurxd-media-core/src/transcode/manager/native_fel.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 4
@@ -8433,6 +8435,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-telemetry/src/telemetry/tests.rs" = 1
 "crates/plurxd/src/lib.rs" = 5
 "crates/plurxd/src/shared_start_cli.rs" = 1
+"crates/plurxd/src/startup_store.rs" = 1
 "crates/plurxd/src/startup_tests.rs" = 2
 # DV levels pass: the bounded stream copy and its source-lifetime mediation,
 # both awaited inside read_levels.

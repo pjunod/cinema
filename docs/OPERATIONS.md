@@ -2093,10 +2093,10 @@ make pid-namespace-check
 
 The second target exhausts a bounded tmpfs until the kernel returns `ENOSPC`,
 then proves both cache and scratch startup failures preserve the authority bytes
-and create no database on either failed device. The third ends a daemon that is
-init of one PID namespace before its rolling copy settles, then proves that a
-daemon in a new PID namespace settles it. These targets fail when their
-requested mount or namespace capability is unavailable; they do not silently count a skip as
+and create no database on either failed device. The third stops a daemon before
+its rolling copy settles, then proves a daemon in a new PID namespace settles
+it. These targets fail when their requested mount or namespace capability is
+unavailable; they do not silently count a skip as
 evidence. The P5 implementation run is retained in
 [`benchmarks/evidence/p5-storage-pressure-838f20cc.json`](../benchmarks/evidence/p5-storage-pressure-838f20cc.json).
 
