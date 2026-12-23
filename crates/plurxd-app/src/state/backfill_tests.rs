@@ -100,6 +100,23 @@ impl Fixture {
             .expect("file row")
     }
 
+    /// A pass only drops its job lease, so the store holds the resource until
+    /// the TTL runs out and an immediate second call is refused. Stand in for
+    /// that wait; the row must exist, so the pass did take the lease.
+    fn expire_job_lease(&self, resource: &str) {
+        let connection = rusqlite::Connection::open(self.root.path().join("catalogue.sqlite"))
+            .expect("owned lease fixture connection");
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE job_leases SET expires_at_ms = 0 WHERE resource = ?1",
+                    [resource],
+                )
+                .expect("expired job lease"),
+            1
+        );
+    }
+
     async fn setting(&self, key: &str) -> Option<String> {
         self.store.get_setting(key).await.expect("setting read")
     }
@@ -451,6 +468,7 @@ async fn legacy_audio_sample_entry_backfill_labels_stored_rows_without_opening_m
     );
     // The pass that labelled rows ends by starting over, unstamped; the
     // next finds nothing left to label and completes.
+    fixture.expire_job_lease("catalogue:audio-sample-entry");
     fixture.jobs.clone().backfill_audio_sample_entries().await;
     assert_eq!(
         fixture
@@ -468,6 +486,7 @@ async fn legacy_audio_sample_entry_backfill_labels_stored_rows_without_opening_m
             .await,
         None
     );
+    fixture.expire_job_lease("catalogue:audio-sample-entry");
     fixture.jobs.clone().backfill_audio_sample_entries().await;
     assert_eq!(
         fixture
