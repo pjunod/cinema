@@ -411,8 +411,9 @@ to remove there.
     cache's disk budget may reclaim it. If it cannot be prepared, the run has
     the driver cache disabled. NVIDIA's disk cache stays off
     (`__GL_SHADER_DISK_CACHE=0`), unmeasured. Metal's cache is macOS's own.
-  - This is not a filesystem sandbox. A GPU child that chose to write another
-    path the daemon's account can write would not be stopped by the kernel.
+  - On Linux the kernel confines the Vulkan child's writes with Landlock; the
+    allow-list and its limits are at the end of this section. The macOS Metal
+    child has no such sandbox.
 - **Warm cache.** The GPU proof's first run fills the cache and the timed run
   that follows measures the warm state, which is what later jobs see. After
   the cache is reclaimed or the engine replaced, the first job pays a cold
@@ -478,11 +479,35 @@ needs to expose the device. Captions on standard output, the run without a
 file limit and the shader cache were checked on Iris Xe through a harness
 (§7.5).
 
+**Done, unverified on hardware:**
+
+- The Linux Vulkan child's filesystem writes are confined with Landlock
+  (`confine_writes`, in
+  `crates/plurx-core/src/process/contained_launch/sandbox.rs`), at every GPU
+  spawn: the proof, the timed run, a window, a whole file and language
+  detection. The complete allow-list:
+
+  | Path | Rights | Why |
+  |---|---|---|
+  | the engine's shader cache directory, when there is one | write, truncate, create file and directory, remove file and directory | Mesa creates, renames within one directory and evicts entries there |
+  | each `/dev/dri/renderD*` present at spawn | write | the driver opens it read-write |
+  | `/dev/null` | write | a sink that keeps nothing; not shown to be needed by the driver |
+
+  Anonymous memory files and the inherited output pipes are not filesystem
+  paths and need no rule. Reads, execution, `ioctl`, sockets and syscalls are
+  not restricted, and Landlock does not govern mode, owner, timestamp or
+  extended-attribute changes. Card nodes (`/dev/dri/card*`), `/dev/nvidia*`
+  and `/dev/kfd` are not granted, so the proprietary NVIDIA driver is expected
+  to fail its proof and leave the node on the CPU engine.
+- It needs Landlock ABI 3 (Linux 6.2), the first that handles truncation.
+  Below that, or where Landlock is disabled or blocked by the container's
+  seccomp profile, the node has no GPU engine and readiness says
+  `gpu_write_confinement_unavailable`. A rule or restriction that fails in the
+  child fails the spawn. There is no unconfined GPU run.
+- The kernel tests are Linux-only and have not been run, and no Vulkan driver
+  has run under these rules.
+
 **Open:**
 
-- A Landlock write allow-list for the Vulkan child (its shader cache and the
-  render node), built on
-  `crates/plurx-core/src/process/contained_launch/sandbox.rs`. This is the
-  follow-up that restores the write containment lost with the file-size limit.
 - A child that goes over the caption cap is not killed early: the pipe is
   drained to the end of the run and the result refused then.
