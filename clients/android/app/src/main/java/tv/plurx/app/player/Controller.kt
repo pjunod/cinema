@@ -431,6 +431,19 @@ class Controller internal constructor(
 
     /** Once a real frame rendered, a later fault is transport, not capability. */
     private var establishedPlayback = false
+
+    /**
+     * The attached item had presented when the attempt now pending began.
+     *
+     * An attempt clears [establishedPlayback] before its create is answered.
+     * If nothing is attached in the end, the item it was to replace plays on
+     * and owes no second first frame, so this is what
+     * [settleUnattachedAttempt] goes by. It outlives an attempt begun over
+     * another, and ends when the player is given new media or an in-place
+     * seek, which owe a frame of their own.
+     */
+    private var incumbentPresented = false
+    private var latestAttempt: PlaybackAttempt? = null
     private var openingDestinationMs: Long? = null
 
     /** One reconnect of the exact HDR recipe; a repeated failure is visible. */
@@ -719,6 +732,7 @@ class Controller internal constructor(
         transport: PlaybackMediaTransport = recipe.recipe.desiredTransport,
     ) {
         recipeOwnership.attach(recipe, transport)
+        incumbentPresented = false
         if (transport == PlaybackMediaTransport.Direct || transport == PlaybackMediaTransport.ProgressiveRemux) {
             localAudioRevision = ++localAudioCounter
             sessionAudioClaim = decisionCaps.audio_sinks
@@ -1608,12 +1622,14 @@ class Controller internal constructor(
         val currentRoute = Caps.audioOutputRoute(context)
         val failedKind = failedAudioPathKind(error)
         val blame = tunneling.blamesSinkFailure(player, selectorTunneling(), failedKind)
+        // A failed route query is unknown, not evidence of disconnection.
+        val outputDevicePresent = currentRoute?.present ?: true
+        val routeChangedSinceSnapshot = currentRoute != null && plan.audioOutputRoute != null &&
+            currentRoute != plan.audioOutputRoute
         val action = audioSinkAction(
             failure = failure,
-            // A failed route query is unknown, not evidence of disconnection.
-            outputDevicePresent = currentRoute?.present ?: true,
-            routeChangedSinceSnapshot = currentRoute != null && plan.audioOutputRoute != null &&
-                currentRoute != plan.audioOutputRoute,
+            outputDevicePresent = outputDevicePresent,
+            routeChangedSinceSnapshot = routeChangedSinceSnapshot,
             sinkRetryUsed = sinkRetryUsed,
             // Reopening an existing transcode with the same recipe is not a rescue.
             transcodeRescueAlreadyUsed = compatibilityTranscodeUsed || deliveryMode == "transcode",
@@ -1626,8 +1642,13 @@ class Controller internal constructor(
             code = error.errorCode,
             detail = audioSinkDiagnostic(error, failure, action, currentRoute),
         )
-        // A sound track that fails again after the untunnelled retry proves
-        // nothing about tunnelling, whatever plays afterwards.
+        // A failed route query names no route to remember anything for.
+        if (currentRoute != null) tunneling.retryCouldNotOpen(
+            failure, blame, failedKind, outputDevicePresent, routeChangedSinceSnapshot,
+            route = TunnelingMemory.routeKey(currentRoute.devices.map { it.type }),
+        )
+        // A sound track that fails again after the untunnelled
+        // retry proves nothing about tunnelling, whatever plays afterwards.
         if (action != AudioSinkRecovery.UntunneledRetry) tunneling.abandonProof()
         when (action) {
             AudioSinkRecovery.ReSnapshotAndRetry -> {
@@ -2384,6 +2405,7 @@ class Controller internal constructor(
         observedAtMs: Long = monotonicNowMs(),
     ): PlaybackAttempt {
         autoUpgradeEvidence.reset()
+        incumbentPresented = incumbentPresented || establishedPlayback
         establishedPlayback = false
         openStallTracker.reset()
         // Every open and every seek begins here, including the stream
@@ -2392,6 +2414,7 @@ class Controller internal constructor(
         // prove that tunnelling was the fault.
         tunneling.reopened(untunneledRetry = reason == UNTUNNELED_RETRY)
         return playbackTelemetry.begin(reason, observedAtMs, playbackIntent.pendingSeek?.sequence)
+            .also { latestAttempt = it }
     }
 
     fun seekTo(targetMs: Long) {
@@ -2492,6 +2515,7 @@ class Controller internal constructor(
         when (recipe.recipe.desiredTransport) {
             PlaybackMediaTransport.Direct -> {
                 progressiveCaptions.ownedMediaMutation { player.seekTo(t) }
+                incumbentPresented = false
                 playbackTelemetry.prepared(attempt)
                 markIntentExecuted(sequence)
             }
@@ -2515,6 +2539,7 @@ class Controller internal constructor(
             PlaybackMediaTransport.HlsCopy,
             PlaybackMediaTransport.HlsTranscode -> if (sessionIsVod) {
                 progressiveCaptions.ownedMediaMutation { player.seekTo(t) }
+                incumbentPresented = false
                 playbackTelemetry.prepared(attempt)
                 markIntentExecuted(sequence)
             } else {
@@ -3416,6 +3441,7 @@ class Controller internal constructor(
                     armTrackSelections()
                 }
             } finally {
+                settleUnattachedAttempt(attempt)
                 stallGuard.finishRequest(requestVersion)
                 if (routeTicket != null) settleAudioRouteReopen(routeAttached)
                 if (localRoute != null && audioRouteReopen.inFlight === localRoute.attempt) {
@@ -3506,6 +3532,21 @@ class Controller internal constructor(
         tunnelingClockMs(player.bufferedPosition),
     )
 
+    /**
+     * This stall follows a tunnelled start whose untunnelled retry opened no
+     * sound track, with nothing played since: the start took the output down
+     * ([TunnelingRecovery.outputStayedDown]). The stall's own recovery goes on.
+     */
+    private fun rememberOutputTakenDown() {
+        val (kind, route) = tunneling.outputStayedDown(player.currentPosition, player.bufferedPosition) ?: return
+        if (TunnelingMemory.remember(context, route, kind)) playbackTelemetry.report(
+            event = "playback_tunneling",
+            level = "warn",
+            message = "A tunnelled start left the audio output unable to play; tunnelling stays off for this kind of sound on this output and system build.",
+            detail = "action=remember kind=${kind.wire} evidence=broke_output",
+        )
+    }
+
     private suspend fun onStall(event: OpenPlaybackStallTracker.Event) {
         if (stallGuard.defersPredecessorRecovery(recipeOwnership.needsMediaReplacement(currentRecipe()))) return
         // A tunnelled sound track that opened and never started its clock, with
@@ -3519,6 +3560,7 @@ class Controller internal constructor(
                 return
             }
         }
+        rememberOutputTakenDown()
         val positionMs = event.positionMs
         // The ask goes before the budget is consulted, and before anything
         // else this function does. The evidence is published from INSIDE it,
@@ -3753,6 +3795,7 @@ class Controller internal constructor(
                     armTrackSelections()
                 }
             } finally {
+                settleUnattachedAttempt(attempt)
                 stallGuard.finishRequest(requestVersion)
             }
         }
@@ -3951,8 +3994,10 @@ class Controller internal constructor(
                         progressiveStreamIdState = stream.takeIf { progressive }
                         activeMediaPath = relativeMediaPath(uri)
                         baseMs = origin
+                        // Before the attach: what presented was the player just replaced.
+                        val accepted = beginPlaybackAttempt("route")
                         attachRecipe(currentRecipe())
-                        playbackTelemetry.prepared(beginPlaybackAttempt("route"))
+                        playbackTelemetry.prepared(accepted)
                         applyEffectivePlayWhenReady()
                         armTrackSelections()
                     }
@@ -5621,6 +5666,7 @@ class Controller internal constructor(
         // cannot start it: play the destination untunnelled first, without
         // spending this deadline's one recovery on it.
         val tunneledSound = tunnelingBlamedForStall().takeIf { player.playWhenReady }
+        if (tunneledSound == null) rememberOutputTakenDown()
         if (tunneledSound != null &&
             targetPresentationDeadline.restartWait(event, now, expectedOwner = targetPresentationOwner)
         ) {
@@ -5685,6 +5731,20 @@ class Controller internal constructor(
      */
     private fun predecessorAttached(): Boolean =
         player.currentMediaItem != null && player.playbackState != Player.STATE_IDLE
+
+    /**
+     * An attempt's create is over. If it attached nothing (refused, or dropped
+     * because a viewer action revoked the request) and the item it was to
+     * replace had presented, that item is established again.
+     *
+     * Asked of the newest attempt, not of the current request: a text or
+     * quality choice revokes a request without beginning an attempt, so no
+     * later answer would come. A newer attempt settles for itself.
+     */
+    private fun settleUnattachedAttempt(attempt: PlaybackAttempt?) {
+        if (attempt == null || attempt !== latestAttempt) return
+        if (incumbentPresented && predecessorAttached()) establishedPlayback = true
+    }
 
     /** A generation change: the faults about the old one stop being about anything. */
     private fun attachSurfaceGeneration() {
