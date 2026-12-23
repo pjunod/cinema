@@ -126,6 +126,52 @@ async fn analysis_projections_use_the_result_key_history_index() {
     }
 }
 
+/// The canonical relation covers every retained request, so an attempt lookup
+/// in it runs once per request in history instead of once per returned row.
+#[tokio::test]
+async fn analysis_history_reads_attempts_only_for_the_returned_page() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let relation = explain(
+        &store,
+        format!(
+            "EXPLAIN QUERY PLAN {ANALYSIS_CANONICAL_CTE}
+             SELECT {ANALYSIS_HISTORY_COLS} FROM classified"
+        ),
+    )
+    .await;
+    assert!(
+        relation.iter().any(|detail| detail.contains("request")),
+        "the relation must still read requests: {relation:?}"
+    );
+    assert!(
+        !relation.iter().any(|detail| detail.contains("attempt")),
+        "the unpaged relation must not look up attempts: {relation:?}"
+    );
+    let page = explain(
+        &store,
+        format!(
+            "EXPLAIN QUERY PLAN {ANALYSIS_CANONICAL_CTE}, page AS (
+               SELECT {ANALYSIS_HISTORY_COLS} FROM classified LIMIT 10)
+             SELECT {ANALYSIS_HISTORY_PAGE_COLS} FROM page"
+        ),
+    )
+    .await;
+    let lookups = page
+        .iter()
+        .filter(|detail| detail.contains("attempt"))
+        .collect::<Vec<_>>();
+    assert!(
+        !lookups.is_empty(),
+        "the page must resolve attempts: {page:?}"
+    );
+    assert!(
+        lookups
+            .iter()
+            .all(|detail| detail.contains("SEARCH attempt") && detail.contains("request_id=?")),
+        "each page lookup must seek one request's attempts: {page:?}"
+    );
+}
+
 #[tokio::test]
 async fn analysis_summary_preserves_request_ranking_and_attention_ties() {
     let store = SqliteStore::open_in_memory().expect("store");
@@ -496,6 +542,12 @@ async fn analysis_history_shows_request_attempts_when_no_job_exists() {
             // A history the old sweep overwrote ends in attempt_limit.
             claim(conn, "legacy", 1, "source_unavailable")?;
             claim(conn, "legacy", 2, "attempt_limit")?;
+            conn.execute(
+                "UPDATE analysis_attempts SET phase = 'failed'
+                  WHERE claim_epoch IN (SELECT MAX(claim_epoch) FROM analysis_attempts
+                                         GROUP BY request_id)",
+                [],
+            )?;
             Ok(())
         })
         .await
@@ -527,6 +579,10 @@ async fn analysis_history_shows_request_attempts_when_no_job_exists() {
          hevc_census_interrupted,hevc_census_interrupted"
     );
     assert_eq!(codes("legacy"), "source_unavailable");
+    assert!(
+        page.rows.iter().all(|row| row.phase == "failed"),
+        "a request's phase is its newest attempt's"
+    );
 }
 
 #[tokio::test]
@@ -2678,6 +2734,51 @@ async fn stranded_backlog_does_not_hold_the_ceiling_against_runnable_work() {
         .await
         .expect("deduplicate even at the hard bound");
     assert_eq!(joined.request_id, "runnable");
+}
+
+/// The enqueue cap's half of the rule: a submitted request is backlog while
+/// its build waits for an engine nobody runs, and work once somebody owns it.
+#[tokio::test]
+async fn a_submitted_request_is_stranded_only_while_its_build_is_unclaimed() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    seed_files(&store).await;
+    let stranded = |live: &str| {
+        let sql = format!(
+            "SELECT COUNT(*) FROM analysis_requests WHERE state = 'submitted' AND {}",
+            crate::store::fragment_index_cluster::analysis_request_stranded_sql("?1")
+        );
+        let live = serde_json::json!([live]).to_string();
+        store.with_conn(move |conn| {
+            conn.query_row(&sql, params![live], |row| row.get::<_, i64>(0))
+                .map_err(Into::into)
+        })
+    };
+    store
+        .enqueue_analysis_request(&request("submitted", false, 10))
+        .await
+        .expect("enqueue");
+    let claimed = store
+        .claim_analysis_request("node-a", 10, 1_010)
+        .await
+        .expect("claim")
+        .expect("request");
+    let build = NewClusterFragmentIndexJob {
+        trigger: claimed.trigger.clone(),
+        target_node_id: claimed.target_node_id.clone(),
+        ..job(1, 10, 11)
+    };
+    assert!(store
+        .submit_fragment_index_analysis(&claimed, &build, 11)
+        .await
+        .expect("submit"));
+    assert_eq!(stranded("another-engine").await.expect("count"), 1);
+    assert_eq!(stranded("test-pipeline").await.expect("count"), 0);
+    store
+        .fixture_claim_cluster_fragment_index("node-a", &[], 11, 1_011)
+        .await
+        .expect("claim build")
+        .expect("build");
+    assert_eq!(stranded("another-engine").await.expect("count"), 0);
 }
 
 /// Contract-owned copy work is runnable on its own dispatcher. A full queue

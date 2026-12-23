@@ -21,18 +21,33 @@ way Clippy's does: 16 jobs on 16 CPUs peaked at 23.0 to 25.4 GiB of anonymous
 memory over four builds (2026-12-03, m7a.4xlarge), because the widest part of
 the graph is small crates and the large ones (plurxd's own targets) compile
 almost alone at the end. Measured points: 16 jobs in 56 GiB (monolith) and,
-after the plurxd crate split, 4 jobs in 20 GiB (``ARCHIVE_SPLIT_*``). The profile
+after the plurxd crate split, 2 jobs in 20 GiB (``ARCHIVE_SPLIT_*``). The profile
 does not interpolate: 56 GiB or more uses every CPU up to 16, 20 GiB or more up
-to 4, and anything smaller one job. The default rule would give a 24 GiB container two,
-and two were OOM-killed in 20 GiB on 2026-12-04 (effort E-8982542C21).
+to 2, and anything smaller one job. Two jobs of the monolith were OOM-killed in
+20 GiB on 2026-12-04 (effort E-8982542C21); the split workspace's two largest
+compilers fit together.
 
-Usage: ``scripts/ci-cargo-jobs [--profile archive] [--cgroup DIR] >> "$GITHUB_ENV"``
+``--profile check`` is the fast and effort gates' `cargo clippy` / `cargo check`
+of the same split workspace, which builds no test binaries and so takes more jobs
+in 20 GiB than the archive does (``CHECK_SPLIT_MAX_JOBS``), and two jobs from
+16 GiB (``CHECK_PAIR_*``), but only where the container's memory limit is at least
+``DEDICATED_SHARE`` of the machine's memory, as in the leased VM that runs one job
+(20 GiB of 22, 16 of 18). Some runners with the same
+label share their machine or a parent slice with other work; there the default
+rule still gives one job.
+
+Usage: ``scripts/ci-cargo-jobs [--profile archive|check] [--cgroup DIR] >> "$GITHUB_ENV"``
 prints ``CARGO_BUILD_JOBS=<n>`` on stdout and how it was derived on stderr. Without
 ``--cgroup`` it reads the unified cgroup of this process from /proc/self/cgroup.
 
 ``scripts/ci-cargo-jobs --report SECONDS`` prints one line after a build: how
-long it took, with how many jobs, and the container's peak memory (the
-kernel's ``memory.peak``, page cache included). Every build so re-measures the
+long it took, with how many jobs, the container's peak memory (the kernel's
+``memory.peak``, page cache included), its OOM kills, how long all its tasks
+stood still waiting for memory (``memory.pressure``), how often the kernel had to
+reclaim at the limit (``memory.events`` ``max``) and how long any task waited.
+Page cache fills a container to its limit, so the last two, not the peak, say
+whether a smaller container would do. Without SECONDS, as in a later
+step that also runs after a failed build, it leaves out the time. Every build so re-measures the
 rule that sized it. It is the last command of a finished build, so it prints
 ``unknown`` for what it cannot read and always exits 0.
 """
@@ -41,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -54,11 +70,36 @@ ARCHIVE_MAX_JOBS = 16
 # The split workspace's measured point (2026-12-13, Billy, cold, three builds of
 # `cargo test --no-run --workspace --exclude plurx-cluster-check` at 20f20e17b in
 # --memory=20g --memory-swap=20g --cpus=4): 2 jobs 15m53s, 3 jobs 12m45s, 4 jobs
-# 12m08s, no OOM kill. One job took ~47 minutes. No crate after the plurxd split
-# needs the monolith's single-rustc memory, so a 20 GiB container takes 4 jobs.
+# 12m08s, no OOM kill. One job took ~47 minutes.
+#
+# Four jobs stopped fitting as the crates grew. The job count is how many rustc
+# run at once, and Cargo picks them by the graph, not by their size. Measured
+# compilers (2026-12-22 and -23): plurx-core's test build 9.8 GiB, its library
+# 8.0 GiB, plurxd-media-core's library and test build 4.9 and 4.0 GiB. On
+# 2026-12-23 a cold build with four jobs (run 19218) ran plurx-core's test build
+# beside both plurxd-media-core targets and a fourth crate: 19.7 GiB of
+# anonymous memory in 20 GiB, no room for page cache, and no crate finished in
+# 68 minutes. Three jobs can still run the first three together (18.7 GiB). Any
+# two fit: the largest pair, plurx-core's two targets, is 17.8 GiB and already
+# ran together in every four-job build.
 ARCHIVE_SPLIT_MEMORY_GIB = 20
 ARCHIVE_SPLIT_MEMORY = ARCHIVE_SPLIT_MEMORY_GIB * 1024**3
-ARCHIVE_SPLIT_MAX_JOBS = 4
+ARCHIVE_SPLIT_MAX_JOBS = 2
+# `cargo clippy` and `cargo check` write no machine code: the whole workspace's
+# check peaked at 7.0 GiB in one compiler, and the gates' four jobs peaked at
+# 13.7 to 18.1 GiB with page cache, never reclaiming at the limit.
+CHECK_SPLIT_MAX_JOBS = 4
+# The fast gate's container (2026-12-21). A whole guest running the gate used 7.4 GiB
+# (p95) with one job, so two compilers, each no larger than the largest one, stay
+# under 14.8 GiB. That is an estimate; the one two-job run measured used 11.1. Six gates with four
+# jobs used 13.0 to 15.9 GiB of a 21.5 GiB guest, which leaves 16 GiB no room; three
+# jobs have no bound under 16 GiB and no measurement.
+CHECK_PAIR_MEMORY_GIB = 16
+CHECK_PAIR_MEMORY = CHECK_PAIR_MEMORY_GIB * 1024**3
+CHECK_PAIR_JOBS = 2
+# The leased VM's container has 20 of 22 GiB, or 16 of 18; a 20 GiB slice in a 24 GiB VM
+# also holds its runner.
+DEDICATED_SHARE = 0.9
 
 
 def own_cgroup(membership: str = "/proc/self/cgroup", mount: str = "/sys/fs/cgroup") -> Path:
@@ -91,26 +132,47 @@ def jobs(root: Path) -> tuple[int, str]:
     return count, f"{cpus} CPUs, {shown} memory ({by_memory} jobs at {MEMORY_PER_JOB_GIB} GiB each) -> {count} jobs"
 
 
-def archive_jobs(root: Path) -> tuple[int, str]:
+def archive_jobs(root: Path, split_jobs: int = ARCHIVE_SPLIT_MAX_JOBS) -> tuple[int, str]:
     cpus = cpu_limit(root)
     memory = memory_limit(root)
     if memory is not None and memory < ARCHIVE_SPLIT_MEMORY:
         return 1, (f"archive profile: {cpus} CPUs, {memory / 1024**3:.1f} GiB memory "
                    f"(under the measured {ARCHIVE_SPLIT_MEMORY_GIB} GiB) -> 1 job")
     if memory is not None and memory < ARCHIVE_MEMORY:
-        count = max(1, min(cpus, ARCHIVE_SPLIT_MAX_JOBS))
+        count = max(1, min(cpus, split_jobs))
         return count, (f"archive profile: {cpus} CPUs, {memory / 1024**3:.1f} GiB memory "
-                       f"(at least {ARCHIVE_SPLIT_MEMORY_GIB} GiB, so up to {ARCHIVE_SPLIT_MAX_JOBS}) -> {count} jobs")
+                       f"(at least {ARCHIVE_SPLIT_MEMORY_GIB} GiB, so up to {split_jobs}) -> {count} jobs")
     count = max(1, min(cpus, ARCHIVE_MAX_JOBS))
     shown = "unlimited" if memory is None else f"{memory / 1024**3:.1f} GiB"
     return count, (f"archive profile: {cpus} CPUs, {shown} memory (at least {ARCHIVE_MEMORY_GIB} GiB, "
                    f"so every CPU up to {ARCHIVE_MAX_JOBS}) -> {count} jobs")
 
 
-PROFILES = {"default": jobs, "archive": archive_jobs}
+def machine_memory(meminfo: Path) -> int | None:
+    try:
+        return int(re.search(r"^MemTotal:\s+(\d+) kB$", meminfo.read_text(encoding="utf-8"), re.MULTILINE)[1]) * 1024
+    except (OSError, TypeError):
+        return None
 
 
-def report(root: Path | None, seconds: int) -> str:
+def check_jobs(root: Path, meminfo: Path = Path("/proc/meminfo")) -> tuple[int, str]:
+    memory, machine = memory_limit(root), machine_memory(meminfo)
+    if memory is None or machine is None or memory < DEDICATED_SHARE * machine:
+        count, why = jobs(root)
+        return count, "check profile, machine not dedicated to this container: " + why
+    if CHECK_PAIR_MEMORY <= memory < ARCHIVE_SPLIT_MEMORY:
+        cpus = cpu_limit(root)
+        count = min(cpus, CHECK_PAIR_JOBS)
+        return count, (f"check profile: {cpus} CPUs, {memory / 1024**3:.1f} GiB memory (at least "
+                       f"{CHECK_PAIR_MEMORY_GIB} GiB, so up to {CHECK_PAIR_JOBS}) -> {count} jobs")
+    count, why = archive_jobs(root, CHECK_SPLIT_MAX_JOBS)
+    return count, why.replace("archive profile", "check profile", 1)
+
+
+PROFILES = {"default": jobs, "archive": archive_jobs, "check": check_jobs}
+
+
+def report(root: Path | None, seconds: int | None) -> str:
     """One line a build prints about itself: its time, its jobs and the container's peak memory.
 
     `root` is None when this process's cgroup could not be found. Nothing here may fail the build.
@@ -122,9 +184,28 @@ def report(root: Path | None, seconds: int) -> str:
         except (OSError, ValueError, TypeError):
             return "unknown"
 
+    def field(name: str, pattern: str) -> int | None:
+        try:
+            return int(re.search(pattern, (root / name).read_text(encoding="utf-8"), re.MULTILINE)[1])
+        except (OSError, ValueError, TypeError):
+            return None
+
     peak, limit = gib("memory.peak"), gib("memory.max")
-    return (f"ci-cargo-jobs: build took {seconds} s with CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', 'unset')}; "
-            f"container memory peak {peak} of {limit}")
+    kills = field("memory.events", r"^oom_kill (\d+)$")
+    stalled = field("memory.pressure", r"^full .*\btotal=(\d+)$")
+    # The peak includes page cache, which fills any container to its limit, so
+    # a peak at the limit says nothing by itself. These two say whether the
+    # limit cost anything: how often the kernel had to reclaim at it, and how
+    # long any task (not all of them) waited for memory.
+    reclaims = field("memory.events", r"^max (\d+)$")
+    waited = field("memory.pressure", r"^some .*\btotal=(\d+)$")
+    took = "build ran" if seconds is None else f"build took {seconds} s"
+    return (f"ci-cargo-jobs: {took} with CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', 'unset')}; "
+            f"container memory peak {peak} of {limit}, "
+            f"OOM kills {'unknown' if kills is None else kills}, "
+            f"stalled on memory {'unknown' if stalled is None else f'{stalled / 1e6:.0f} s'}, "
+            f"reclaimed at the limit {'unknown' if reclaims is None else reclaims} times, "
+            f"some task waited {'unknown' if waited is None else f'{waited / 1e6:.0f} s'}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -132,15 +213,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cgroup", type=Path, help="cgroup directory to read (default: this process's)")
     parser.add_argument("--profile", choices=sorted(PROFILES), default="default",
                         help="the build being sized (default: one job per 12 GiB)")
-    parser.add_argument("--report", type=int, metavar="SECONDS",
-                        help="print the finished build's time, jobs and peak memory instead")
+    parser.add_argument("--report", type=int, nargs="?", const=-1, metavar="SECONDS",
+                        help="print the finished build's time (when given), jobs and memory use instead")
     args = parser.parse_args(argv)
     if args.report is not None:
         try:
             root = args.cgroup or own_cgroup()
         except (OSError, SystemExit):
             root = None
-        print(report(root, args.report))
+        print(report(root, None if args.report < 0 else args.report))
         return 0
     root = args.cgroup or own_cgroup()
     count, why = PROFILES[args.profile](root)

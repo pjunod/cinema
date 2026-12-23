@@ -2202,6 +2202,23 @@ impl MediaStore for SqliteStore {
         .await
     }
 
+    async fn video_files_before(
+        &self,
+        before_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {FILE_COLS} FROM files
+                  WHERE video_codec IS NOT NULL AND duration_ms > 0 AND id < ?1
+                  ORDER BY id DESC LIMIT ?2"
+            ))?;
+            let rows = stmt.query_map(params![before_id, limit.max(0)], file_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
     async fn files_missing_dv_levels(
         &self,
         after_id: i64,
@@ -2753,6 +2770,38 @@ impl MediaStore for SqliteStore {
                 },
             )
             .transpose()
+        })
+        .await
+    }
+
+    async fn fragment_index_fresh(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<crate::store::fragment_index_fresh::FreshIndexFile>, StoreError> {
+        self.with_conn(move |conn| {
+            let rows = conn
+                .prepare(crate::store::fragment_index_fresh::OLDEST)?
+                .query_map(params![limit.max(0)], |row| {
+                    Ok(crate::store::fragment_index_fresh::FreshIndexFile {
+                        file_id: row.get(0)?,
+                        revision: row.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn settle_fragment_index_fresh(
+        &self,
+        fresh: crate::store::fragment_index_fresh::FreshIndexFile,
+    ) -> Result<bool, StoreError> {
+        self.with_conn(move |conn| {
+            Ok(conn.execute(
+                crate::store::fragment_index_fresh::SETTLE,
+                params![fresh.file_id, fresh.revision],
+            )? == 1)
         })
         .await
     }

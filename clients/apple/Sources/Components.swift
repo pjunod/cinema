@@ -194,6 +194,9 @@ struct PosterCard: View {
         }
         .frame(width: width, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
+        // A filled picture is wider or taller than its cell. Clipping hides the
+        // rest but leaves it tappable, over the cards on either side.
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder
@@ -271,6 +274,9 @@ struct LandscapeCard: View {
             }
         }
         .frame(width: width, alignment: .leading)
+        // A filled picture is wider or taller than its cell. Clipping hides the
+        // rest but leaves it tappable, over the cards on either side.
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder
@@ -390,17 +396,9 @@ struct EpisodeCard: View {
             .accessibilityValue(tvEpisodeCardAccessibilityValue(item, isStarting: isStarting))
             .accessibilityIdentifier("episode-card:\(item.id)")
             .modifier(RemoteEpisodePlayModifier(shelf: remoteShelf, item: item, onPlay: onPlay))
-            // Select plays; a long press offers the details page. One focus
-            // stop per episode instead of a second button under every card.
-            .contextMenu {
-                Button {
-                    navigation.navigate(to: .item(item.id))
-                } label: {
-                    Label("Episode details", systemImage: "info.circle")
-                }
-                .accessibilityLabel(episodeCardDetailsAccessibilityLabel(item))
-                .accessibilityIdentifier("episode-details:\(item.id)")
-            }
+            // Select plays; a long press offers the details page and the rest.
+            // One focus stop per episode, not a second button under each card.
+            .titleQuickActions(item, pressPlays: true)
         }
         .frame(width: width, alignment: .leading)
         // The phone remote's details key stays registered and still
@@ -440,6 +438,7 @@ struct EpisodeCard: View {
             }
         }
         .frame(width: width, alignment: .leading)
+        .titleQuickActions(item, pressPlays: true)
         #endif
     }
 
@@ -806,6 +805,7 @@ struct MediaRow: View {
                                 }
                                 .id(item.id)
                                 .posterButtonStyle()
+                                .titleQuickActions(item)
                                 .modifier(RemoteShelfItemModifier(shelf: remoteShelf, item: item))
                             case .landscape:
                                 NavigationLink(value: Route.item(item.id)) {
@@ -818,6 +818,7 @@ struct MediaRow: View {
                                 }
                                 .id(item.id)
                                 .posterButtonStyle()
+                                .titleQuickActions(item)
                                 .modifier(RemoteShelfItemModifier(shelf: remoteShelf, item: item))
                             case .episode:
                                 EpisodeCard(
@@ -1035,6 +1036,9 @@ private struct ComingSoonCard: View {
         }
         .frame(width: width, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
+        // A filled picture is wider or taller than its cell. Clipping hides the
+        // rest but leaves it tappable, over the cards on either side.
+        .contentShape(Rectangle())
     }
 }
 

@@ -1752,10 +1752,21 @@ mod recording_page_tests {
         }).await.expect("seed independent ordering and state fixtures");
         store
             .with_conn(|connection| {
-                // v163 to v165 are indexes only, and the v166 DV active-area
-                // table is empty here; rewind them with v161.
+                // Rewind the maintenance indexes (v168), the subtitle binding
+                // and core schema (v167), the empty
+                // DV active-area table (v166), and the indexes through v161.
                 connection.execute_batch(
-                    "DROP TRIGGER dv_active_area_file_delete;
+                    "DROP INDEX background_job_waiters_retry_due;
+                     DROP INDEX background_job_waiters_receipt_due;
+                     DROP INDEX background_job_waiters_settled_at;
+                     DROP INDEX background_job_waiters_delivery;
+                     DROP INDEX background_jobs_retry_due;
+                     DROP INDEX background_jobs_settled_at;
+                     DROP INDEX subtitle_translation_segments_unproved;
+                     ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot;
+                     ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_node;
+                     ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
+                     DROP TRIGGER dv_active_area_file_delete;
                      DROP TABLE dv_active_area;
                      DROP INDEX background_job_waiters_consumer;
                      DROP INDEX background_jobs_subtitle_operation;

@@ -101,7 +101,8 @@ FROM (
     CASE WHEN held.owner_kind='playback' THEN 0 WHEN {live} THEN 1 ELSE 0 END AS live_demand,
     COALESCE(attempt.started_at_ms, analysis_attempt.started_at_ms, held.started_at_ms) AS started_at_ms,
     held.expires_at_ms AS lease_expires_at_ms,
-    CASE WHEN held.phase='paused' THEN 'source_paused'
+    CASE WHEN held.owner_kind='lease' AND held.phase='paused' THEN 'idle_read'
+      WHEN held.phase='paused' THEN 'source_paused'
       WHEN held.expires_at_ms<=json_extract($1,'$.now_ms') THEN 'cleanup_pending'
       WHEN held.owner_kind='playback' THEN held.phase
       WHEN held.owner_kind='analysis' THEN analysis_attempt.phase
@@ -422,9 +423,8 @@ impl GroupState {
 /// or all background work, is draining. Over the admission body `$body`.
 /// Only an admission that would create a job asks (joining live work is not
 /// new work), and a request a viewer waits on (urgent priority, a playback
-/// consumer, or an admission marked `viewer_waited` because a viewer asked
-/// for it and attaches its waiter after) is never declined, as a pause never
-/// holds one up.
+/// consumer, or an admission marked `viewer_waited`, which commits with the
+/// viewer's own waiter) is never declined, as a pause never holds one up.
 macro_rules! job_draining_sql {
     ($body:literal, $kind:literal) => {
         concat!(

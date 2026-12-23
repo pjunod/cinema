@@ -550,6 +550,64 @@ function piCycleTab(root,event){
   event.preventDefault();
   items[at<0?(step>0?0:items.length-1):(at+step+items.length)%items.length].focus();
 }
+// The page is the panel's one scroller, and the header (tabs, back, pin, close)
+// sits beside it, not in it. The browser scrolls whatever contains the focused
+// control, so from the header it would scroll the page behind the player; the
+// panel therefore moves its own page, wherever inside it focus is.
+const PI_LINE_STEP=64;
+function piScrollRoom(body,down){
+  return down?body.scrollHeight-body.clientHeight-body.scrollTop>1:body.scrollTop>0;
+}
+// Page Up, Page Down, Home and End. False when the key is none of them.
+function piPageKey(root,key){
+  const body=root.querySelector(".pi-body");
+  // A screenful less one line, so the last line read stays in view.
+  const screen=body?Math.max(PI_LINE_STEP,body.clientHeight-PI_LINE_STEP):0;
+  switch(key){
+    case "PageDown": if(body) body.scrollTop+=screen; return true;
+    case "PageUp": if(body) body.scrollTop-=screen; return true;
+    case "Home": if(body) body.scrollTop=0; return true;
+    case "End": if(body) body.scrollTop=body.scrollHeight; return true;
+    default: return false;
+  }
+}
+// An arrow inside the panel. Left and Right step through every control, the
+// tabs included. Up and Down treat the tab row as one stop, then read the
+// page: they take the next control once it is at most a line away, and scroll
+// while there is page left before it.
+function piMoveFocus(root,direction){
+  const active=document.activeElement,forward=direction==="down"||direction==="right",step=forward?1:-1;
+  if(direction==="left"||direction==="right"){
+    const items=piFocusables(root);
+    if(!items.length) return false;
+    const at=items.indexOf(active);
+    items[at<0?(forward?0:items.length-1):(at+step+items.length)%items.length].focus();
+    return true;
+  }
+  const stops=piTabbables(root),body=root.querySelector(".pi-body");
+  if(!stops.length) return false;
+  const inPage=node=>!!body&&body.contains(node);
+  const lastHeader=stops.reduce((last,node,index)=>inPage(node)?last:index,0);
+  let at=stops.indexOf(active);
+  // An unselected tab stands for its row; anything else reads from the page.
+  if(at<0) at=active&&active.getAttribute("role")==="tab"?stops.findIndex(node=>node.getAttribute("role")==="tab"):lastHeader;
+  const view=body?body.getBoundingClientRect():null;
+  // How far past the panel's edge a control still is; one the
+  // reading has started to pass is not a destination, or focusing it would
+  // scroll the page back.
+  const beyond=node=>{ const box=node.getBoundingClientRect(); return forward?box.bottom-view.bottom:view.top-box.top; };
+  const passed=node=>{ const box=node.getBoundingClientRect(); return forward?box.top<view.top-1:box.bottom>view.bottom+1; };
+  let next=at;
+  do{ next=(next+step+stops.length)%stops.length; }while(next!==at&&inPage(stops[next])&&passed(stops[next]));
+  const target=stops[next];
+  const reading=inPage(active)||at===lastHeader||inPage(target);
+  if(body&&reading&&piScrollRoom(body,forward)&&!(inPage(target)&&beyond(target)<=PI_LINE_STEP)){
+    body.scrollTop+=step*PI_LINE_STEP;
+    return true;
+  }
+  target.focus();
+  return true;
+}
 function playbackInfoMorph(root,html){
   const active=document.activeElement;
   const inside=!!active&&root.contains(active);
@@ -1451,6 +1509,7 @@ function closePlayer(options={}){
   if(typeof textTranslationRetire==="function")textTranslationRetire(SUBTITLE_TEXT_TRANSLATION);
   if(typeof aiCaptionRetirePlayback==="function")aiCaptionRetirePlayback(options.pageHide===true);
   if(typeof translationRetire==="function")translationRetire("player closed");
+  if(typeof scrubRelease==="function")scrubRelease();
   if(WATCH_CLOSE_PROMISE)return WATCH_CLOSE_PROMISE;
   // Cancellation and first-frame rollback can change the authoritative
   // handle. Capture every bounded owner before any teardown clears it.
@@ -1623,6 +1682,8 @@ function playerHotkey(e,state){
     if(PLAYER) PLAYER._seekPending=e.key==="Home"?0:total;
     commitPendingSeek(); playerActivity(); e.preventDefault(); return true;
   }
+  // Inside Playback info the page keys read its page (contract §7).
+  if(state==="info"&&piPageKey(document.getElementById("statsov"),e.key)){ playerActivity(); e.preventDefault(); return true; }
   if((e.key==="i"||e.key==="I")&&!e.repeat){ toggleStats(); playerActivity(); e.preventDefault(); return true; }
   if(!onButton&&(e.key==="f"||e.key==="F")&&!e.repeat){ toggleFullscreen(); playerActivity(); e.preventDefault(); return true; }
   if(!onButton&&(e.key==="c"||e.key==="C")&&!e.repeat){ cycleSub(); playerActivity(); e.preventDefault(); return true; }
@@ -1699,8 +1760,9 @@ function applyPlayerOutcome(outcome,ctx={}){
       const menu=document.getElementById("pmenu");
       const open=menu&&menu.classList.contains("on")?menu:document.getElementById("statsov");
       if(!open||!open.classList.contains("on")) return false;
-      const items=open===menu?Array.from(new Set(Array.from(
-        open.querySelectorAll('button:not([disabled]),summary')))):piFocusables(open);
+      if(open!==menu) return piMoveFocus(open,direction);
+      const items=/** @type {any[]} */(Array.from(new Set(Array.from(
+        open.querySelectorAll('button:not([disabled]),summary')))));
       if(!items.length) return false;
       const at=items.indexOf(document.activeElement);
       const forward=direction==="down"||direction==="right";

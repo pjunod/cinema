@@ -1,6 +1,6 @@
 # The Rust gate's image, pool and parallelism
 
-**Status:** built · Added 2026-11-12 (PR #1550) · Owner: `Dockerfile.rust-gate`,
+**Status:** built · Added 2026-11-12 (PR #1550) · Owner: `docker/Dockerfile.rust-gate`,
 `.forgejo/workflows/rust-gate-image.yml`, `scripts/rust-gate-image`
 
 The main fast lane, the full CI workflow, and the effort compile lane
@@ -9,29 +9,75 @@ registry.
 
 ## What the job does now
 
-1. **Verifies its container limits** before any tool runs (20 GiB memory, no
-   swap, 4 CPUs on `0-3`, 4096 PIDs), exactly as before.
+1. **Verifies its container limits** before any tool runs: no swap, 4 CPUs on
+   `0-3`, 4096 PIDs, and 16 GiB memory for the fast gate and the image probe,
+   20 GiB for the effort and full CI lanes ([Memory](#memory)).
 2. **Runs in a pinned image**, `noirr/plurx-rust-gate@sha256:…` from the fleet
    registry. The image already holds the Ubuntu 24.04 build packages,
    FFmpeg 6, Node 22.23.4 and Rust 1.97.1 with rustfmt and clippy, so the job
    no longer runs `apt-get` or downloads a toolchain.
 3. **Refuses a stale image.** The image records the sha256 of the
-   `Dockerfile.rust-gate` it was built from; the job compares it with the file
+   `docker/Dockerfile.rust-gate` it was built from; the job compares it with the file
    in the checkout and fails with the bump instructions when they differ.
-4. **Sizes Cargo from the container.** `scripts/ci-cargo-jobs` reads the
-   job's own `cpu.max` and `memory.max` and sets
-   `CARGO_BUILD_JOBS = max(1, min(CPUs, memory / 12 GiB))`. The 20 GiB gate
-   runs one Cargo job at a time. Full CI pins the same single-job limit. On a shared carrier, concurrent Clippy
-   drivers exhausted host memory before reaching the container limit.
-   The Rust unit archive build has its own profile (`--profile archive`,
-   [RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md)): 4 jobs in 20 GiB since
-   the crate split, measured; nothing here uses it.
+4. **Sizes Cargo from the container.** `scripts/ci-cargo-jobs --profile check`
+   reads the job's own `cpu.max` and `memory.max` and sets
+   `CARGO_BUILD_JOBS`. Where the container has at least 90% of the machine's
+   memory, as in a leased VM, that is up to 4 jobs in 20 GiB: the gates'
+   four jobs peaked at 13.7 to 18.1 GiB with page cache and never reclaimed
+   at the limit. The unit archive build of the same workspace gets 2 there,
+   because it also builds the test binaries
+   ([RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md)). The fast gate's
+   16 GiB container gets up to 2. On a runner that
+   shares its machine or slice it stays at one job per 12 GiB, so one:
+   concurrent Clippy drivers have exhausted a shared carrier's memory. A step
+   after the build, failed or not, prints its jobs, peak memory (page cache
+   included), OOM kills and memory stall time. Full CI (`ci.yml`) pins one job.
 5. **Type-checks once.** The fast gate runs `make fast-rust-gate`: format and
    spike-lock checks, one all-target Clippy pass with `-D warnings`, and the
    vendored hiqlite Clippy. It used to run `cargo check --all-targets` first
    and then Clippy over the same targets; Clippy's driver is rustc plus lints,
    so the check pass compiled the workspace a second time for nothing. The
    effort and full CI lanes keep `make effort-rust-check` for their compile stage.
+6. **Type-checks the macOS binaries** with `scripts/check-macos-cross`
+   ([MACOS-CROSS-CHECK.md](MACOS-CROSS-CHECK.md)), main fast lane only.
+
+## Reusing a pass
+
+The gate's verdict depends only on files, so a pass is reused wherever those
+files are the same: a re-push, the lane requested on a head whose push already
+passed, a documentation or web change, another branch or session.
+[`validation/rust_gate.py`](../../validation/rust_gate.py) does it with the
+unit stage's keys and receipt checks
+([RUST-UNIT-FANOUT.md](RUST-UNIT-FANOUT.md) §3 and §4).
+
+- **Key.** One SHA-256 for the whole gate: the unit stage's workspace key (every
+  crate, every file Rust names outside its crate, `Cargo.toml`, `Cargo.lock`,
+  `clippy.toml`, `rust-toolchain.toml`, `.cargo/config.toml`, the Cargo cache
+  action, and `main-fast-lane.yml` with the image digest) plus `GATE_INPUTS`:
+  `Makefile`, `scripts/check-standalone-graph`, `scripts/check-macos-cross`,
+  `docker/Dockerfile.rust-gate`,
+  `tests/workspaces/**`, `tests/support/**`, `vendor/**` and the module itself.
+- **Lookup.** `fast Rust gate: reuse` runs on a `general` runner before a compile
+  VM is asked for. On a proved pass it checks formatting, names the earlier run in
+  its summary, and `fast Rust gate` is skipped. If that format check fails, the
+  pass is not reused and `fast Rust gate` gives the verdict.
+- **Proof.** The forge must show a `main-fast-lane.yml` run for the receipt's
+  commit whose one `fast Rust gate` job succeeded and uploaded that artifact,
+  and the key computed again from that commit must be equal. Anything missing,
+  unreadable or different runs the full gate. `Main promotion gate` accepts a
+  skipped Rust gate only when the lookup job succeeded with `reused=true`.
+- **Whole gate, not per crate.** The cost to avoid is the VM, and that needs
+  every crate to be unchanged. Inside the VM, Cargo's fingerprints already skip
+  unchanged crates, and a crate's lints differ between the two passes because
+  Cargo unifies features differently in each.
+- **Both workspace passes stay.** `-p plurxd` lints the standalone daemon: code
+  under `cfg(not(feature = "cluster"))` and `cfg(not(feature = "hiqlite-store"))`
+  that the workspace pass, which turns those features on, never compiles.
+- **Discarding every pass.** Change `KEY_VERSION` in the module, for example if
+  a bad persistent Cargo cache is ever found to have hidden a failure.
+
+`ci.yml` and `effort-ci.yml` run `make effort-rust-check` (`cargo check`), a
+different job, and neither reads nor writes these receipts.
 
 ## Timings
 
@@ -48,13 +94,45 @@ per-run apt and toolchain provisioning whether the cache is warm or cold.
 | before | lab5 compile slot (`-j1`) | 2.2–2.6 min | 5.8–6.8 min | 6.6–7.9 min | 14.6–17.4 min |
 | after (historical; Forgejo registration 62, now retired) | lab1 guest `gha-lab1-plurx-heavy-02` (`-j4`, warm cache, first pull of the image) | 1.0 min | — | 6.7 min (+0.2 vendored) | 8.2 min |
 
+## Memory
+
+CI Fleet gives a VM job its container's memory plus 2 GiB, so the fast gate's
+16 GiB container asks a worker for 18 GiB. At 20 GiB it asked for 22, which a
+worker offering about 20 GiB cannot hold. "Used" below is the whole guest's
+MemTotal − MemAvailable, sampled every 0.5 s, so a shorter spike can be
+missed; "container" is the job's `memory.peak`, page cache included.
+
+| Cargo jobs | Gates | Guest used, peak | Container peak | Time |
+|---|---|---|---|---|
+| 1 | about 160 in 48 h to 2026-12-21 | 7.3 GiB p50, 7.4 p95 | not reported | about 21 min |
+| 2 (16 GiB container) | 1, 2026-12-22, fresh Cargo target, 18 GiB VM | 11.1 GiB | 13.5 GiB | 14.1 min |
+| 4 (20 GiB container) | 6, 2026-12-21 and 22 | 13.0–15.9 GiB | 14.0–18.0 GiB | 11.5–12.9 min |
+
+- **Four jobs do not fit 16 GiB.** One of the six guests above used
+  15.9 GiB, page cache not counted, and the highest of 93 later gates, whose job
+  counts were not separated, used 16.6. The container has no swap.
+- **Two jobs should fit.** The one measured run used 11.1 GiB. As an estimate for
+  the rest, one job's guest peak covers the largest single
+  compiler plus the system, so two together stay under 2 × 7.4 = 14.8 GiB.
+  This rests on the p95 of one-job gates and assumes a compiler does not grow
+  when it runs beside another, so it is an estimate and not a limit.
+- **Three jobs have neither** a bound under 16 GiB nor a measurement.
+
+`Report the build's memory use` prints the container peak and any OOM kill of
+every lane gate; the image probe in `rust-gate-image.yml` has no such step. An OOM kill there means that this size is wrong: go back to 20 GiB.
+
+CI Fleet shrinks a gate's VM to 18 GiB by itself, from the container size that the
+head declares. Keep its catalog profile for this gate at 22 GiB until no open head
+still asks for 20 GiB: a VM can be made smaller than the profile, never larger.
+
 ## Bumping the image (one command per step)
 
-Edit `Dockerfile.rust-gate`, commit and push the branch, then:
+Edit `docker/Dockerfile.rust-gate`, commit and push the branch, then:
 
 ```sh
 scripts/rust-gate-image publish          # dispatches rust-gate-image.yml on this branch, waits, prints the digest
 scripts/rust-gate-image pin sha256:<it>  # rewrites the pin in every lane
+python3 -m validation.recipe_pins        # names the recipe pins to review and --write (RECIPE-PINS.md)
 git commit -am 'ci(rust-gate): pin the image built from <change>'
 ```
 
@@ -69,7 +147,7 @@ that pin different digests.
 
 To roll back, `pin` the previous digest from git history.
 
-## Why the gate stays on the nonvoter compile pool
+## Why the gate stays on a bounded nonvoter box
 
 The idle `[self-hosted, Linux, X64, lab, general, high-cpu]` runners (three
 on media1, two on lab5) were the intended pool. A probe on 2026-11-12 ran the
@@ -91,8 +169,9 @@ The verification step refuses that container, as it should, so routing the
 gate there would only turn every run that lands on media1 red. No existing
 label selects lab5's high-CPU runners without also selecting media1.
 
-The gate therefore stays on `ci-nonvoter-compile-amd64` and gains from the
-image, the single type-check and `-j4`. Using the high-CPU runners needs a
+The gate therefore stays on a bounded nonvoter box (since the heavy label
+class landed, a one-job CI Fleet VM of `ci-fleet-plurx-heavy-v1`) and gains
+from the image, the single type-check and more than one Cargo job. Using the high-CPU runners needs a
 host-side change first: their runner or Docker has to apply the job's
 `--cpus`, `--pids-limit` and `--memory-swap`. Once a probe there prints
 those limits back, moving the gate is a `runs-on` change in the two lanes and

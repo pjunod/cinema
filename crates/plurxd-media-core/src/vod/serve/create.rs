@@ -2097,6 +2097,11 @@ impl VodServe {
             split_video_index_artifact,
             encoding: prepared.encoding.take(),
         };
+        // Copied audio serves only against prepared evidence, the same
+        // prerequisite refusal as a missing index.
+        self.shared
+            .copied_audio_gate(&recipe, index.is_some())
+            .await?;
         Ok(PreparedVodRecipe {
             identity,
             index,
@@ -2671,6 +2676,34 @@ impl VodServe {
                 VodCopyLayout::PendingV1 | VodCopyLayout::SplitV1 { .. }
             )
         });
+        let selected_copy = if prepared.root_admission.is_none()
+            && matches!(req.vod_copy_layout, Some(VodCopyLayout::PendingV1))
+            && matches!(req.kind, SessionKind::Copy { aac: false, .. })
+        {
+            req.audio_delivery.as_ref().and_then(|delivery| {
+                use plurx_core::playback::audio::AudioAction;
+
+                let default = req.audio_index.or_else(|| {
+                    prepared
+                        .split_soundtracks
+                        .iter()
+                        .filter_map(|(request, _)| request.audio_index)
+                        .min()
+                });
+                // Encoding a stereo AAC source to AAC keeps its codec and
+                // layout, so a title with several soundtracks keeps the split
+                // and its in-place switching. Any other copy is worth more.
+                let copy_matters = match &delivery.action {
+                    AudioAction::Copy { codec, channels } => {
+                        prepared.split_soundtracks.len() == 1 || codec != "aac" || *channels > 2
+                    }
+                    _ => false,
+                };
+                default.filter(|_| copy_matters && delivery.delivered_index(default) == default)
+            })
+        } else {
+            None
+        };
         let split_deadline = (current_split && split).then(|| {
             let now = Instant::now();
             let budget = fences
@@ -2800,6 +2833,16 @@ impl VodServe {
                         "split soundtrack cannot follow the indexed video boundaries",
                     ));
                 }
+            }
+            // The muxed attempt already knows how to copy the selected
+            // soundtrack. If this optional split cannot prove equivalent
+            // bytes, keep that copy instead of publishing the provisional AAC.
+            if selected_copy.is_some_and(|index| request.audio_index == Some(index))
+                && !soundtrack.is_source_copy()
+            {
+                return Err(refuse_split(
+                    "the selected soundtrack can only be copied in the muxed presentation",
+                ));
             }
             let mut audio_request = VodRecipeRequest {
                 admission_priority,
@@ -4964,6 +5007,9 @@ impl VodServe {
             split_video_index_artifact: None,
             encoding: prepared.encoding,
         };
+        self.shared
+            .copied_audio_gate(&recipe, index.is_some())
+            .await?;
         let canonical_key = source_binding.map_or_else(
             || rendition_key(&recipe, &identity),
             |binding| source_rendition_key(binding, &recipe, &identity),

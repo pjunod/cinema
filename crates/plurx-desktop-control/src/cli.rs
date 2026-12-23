@@ -573,6 +573,22 @@ fn recovery_hint() -> Option<String> {
     ))
 }
 
+/// Show why a daemon failed to start. Log text is untrusted: control
+/// characters are dropped so it cannot drive the terminal.
+fn print_log_tail(error: &Error) {
+    if error.log_tail.is_empty() {
+        return;
+    }
+    eprintln!("Last lines of the daemon log:");
+    for line in &error.log_tail {
+        let line: String = line
+            .chars()
+            .filter(|c| *c == '\t' || !c.is_control())
+            .collect();
+        eprintln!("  {line}");
+    }
+}
+
 pub fn emit(result: Result<ControlResultV1>) -> i32 {
     emit_response(result, false)
 }
@@ -581,6 +597,9 @@ fn emit_with_recovery(result: Result<ControlResultV1>) -> i32 {
 }
 fn emit_response(result: Result<ControlResultV1>, canonical_recovery: bool) -> i32 {
     let ok = result.is_ok();
+    if let Err(e) = &result {
+        print_log_tail(e);
+    }
     let recovery = if !ok && canonical_recovery {
         recovery_hint()
     } else {
@@ -665,6 +684,7 @@ pub fn recovery_entry() -> i32 {
     match result {
         Ok(()) => 0,
         Err(e) => {
+            print_log_tail(&e);
             eprintln!("{}", e.message);
             1
         }

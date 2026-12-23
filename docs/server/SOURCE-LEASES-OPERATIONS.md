@@ -15,6 +15,7 @@ root that matches at a path-component boundary. Its key is
 is removed for the root identity except for `/`. Root budgets are shared
 across the cluster; independent roots do not acquire a node-wide cap by
 default.
+
 These limits are replicated state of one cluster. A separate Cinema, such as
 a standalone server, that reads the same library is invisible to them, so a
 limit of one reader per disk holds only while every Cinema reading that disk
@@ -43,6 +44,13 @@ are checked at the shared Store boundary, including older writers; expired
 offline metadata alone cannot readmit a reader, and resuming a paused reader
 recomputes its current root keys and applies the maintenance limit. There is
 no physical-stop proof barrier.
+
+**Idle readers.** The scrub preview sweep ([SCRUB-PREVIEWS.md](SCRUB-PREVIEWS.md))
+reads under a class of its own, shown as `idle_read`. It takes no slot and is
+in no limit or byte quota above, so no reader ever waits for it. It is refused, and a running
+one stops within about 2 s, while anything else reads the root, while playback
+wants the source, or while work queued in the last 10 minutes is waiting. Only
+one exists per root.
 
 The expanded lease catalog is forward-only. The origin/main binary at
 32fa rejects its rewritten pause/resume SQL during the exact
