@@ -1,6 +1,6 @@
 # Dolby Vision enhancements that are possible but not yet built
 
-**Status:** open · **Updated:** 2026-10-18 · **Backlog:** P30 in the
+**Status:** open · **Updated:** 2026-12-22 · **Backlog:** P30 in the
 [project backlog](../features/PROJECT-BACKLOG.md)
 
 These came up during the HDR10-E "never plays" investigation of 2026-10-18
@@ -12,35 +12,11 @@ give the viewer, what exists today, and what building it involves.
 
 ## 1. HDR10+ dynamic metadata from Dolby Vision (HDR10-E output)
 
-**What the viewer gets:** on an HDR10+ display (Samsung TVs, many Android
-TVs, recent Apple TV and Apple displays), per-shot tone mapping instead of
-one static curve for the whole film. Today HDR10-E is static HDR10, so a
-dark shot and a bright shot share one curve.
-
-**What exists:** the helper parses every RPU and validates L1 (per-shot
-min/avg/max PQ), L2 and L8 (trims for specific target displays), L5 (active
-area), L6 (MaxCLL/MaxFALL), L9 and L11. It deliberately applies only the
-master reconstruction (`creative_trims_applied: false`). Nothing is written
-into the output beyond static HDR10 metadata.
-
-**Building it:**
-- Map DV L1 to SMPTE ST 2094-40 per scene: maxscl from the L1 max, average
-  maxrgb from the L1 avg. The distribution percentiles have to be estimated
-  (DV carries no histogram); measuring them from the reconstructed frames is
-  more accurate. L2/L8 trims have no direct HDR10+ equivalent; the bezier
-  knee/anchors could approximate the 1000-nit trim.
-- Write it into the bitstream as an SEI per frame. x265 accepts it
-  (`--dhdr10-info`); hevc_vaapi and hevc_nvenc do not. For the hardware
-  encoders this needs a post-encode SEI insertion step in the daemon's
-  completed-window path (the same place P8.1 authoring rewrites samples).
-- Signal it to clients: an `HDR10+` grade in caps, playlist
-  `SUPPLEMENTAL-CODECS` where supported, and a DYN badge for HDR10-E when
-  it is present.
-- Prove it on one HDR10+ display per client family (the narrow real check,
-  not a matrix).
-
-**Shipping:** the display-targeted variant maps per-shot L1 on the server for
-the viewer's display peak (#1271); the L2/L8 trims are still open. Build plan:
+**Built** (effort `E-3EDECE2CA6`, 2026-12-06), for displays that report no
+peak. A display with a known peak gets the display-targeted per-shot mapping
+(#1271) instead. See
+[HDR10PLUS-SOURCE-HANDLING.md](../features/HDR10PLUS-SOURCE-HANDLING.md). The
+L2/L8 trims are tracked in
 [DISPLAY-TARGETED-DV-BUILD.md](DISPLAY-TARGETED-DV-BUILD.md).
 
 ## 2. Dolby Vision → SDR using the RPU's own trims
@@ -60,14 +36,10 @@ HDR10-E. This is where "DV metadata at render time" pays off most.
 
 ## 3. FEL vs MEL known at scan time
 
-**Today:** the catalog stores only `el_present`. A P7 source is assumed to be
-FEL (`DvProcessingMode::Fel` at preparation), so a MEL source refuses its
-first window and falls back. The real kind is only seen while converting
-(fragindex logs `enhancement_layer=Full`) or inside processing selection.
-
-**Building it:** read the RPU `el_type` (or the conversion pass's
-`EnhancementLayer`) at scan and store it with the DV facts. Pick BaseRpu for
-MEL. Show "MEL: no picture detail to recover" in the indicator details.
+**Built.** The complete-title scan stores the enhancement layer's kind
+(`TitleElKind` in `scan/dv_title.rs`). A title settled as MEL runs as base
+plus RPU (`DvProcessingMode::for_source`, #2373). A title that has not been
+scanned, or whose layer kind is inconsistent, still starts as FEL.
 
 ## 4. Profile 5 through the helper
 
