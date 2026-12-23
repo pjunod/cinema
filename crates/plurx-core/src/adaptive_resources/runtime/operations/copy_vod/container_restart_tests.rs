@@ -630,7 +630,8 @@ async fn failed_removal(root: &Path) {
     let accounting = runtime.accounting().expect("restored");
     assert_eq!(accounting.unknown_held, 1);
     assert_ne!(accounting.used, ResourceVector::default());
-    // As in `hold`: a copy does not hold up a restart.
+    // As in `hold`: no attempt waits for an ended copy, so its attempt can
+    // close. The copy still counts as unknown, which refuses a planned restart.
     assert_eq!(
         runtime.previous_instance_settled(old),
         child.ends_with("original-copy")
@@ -747,8 +748,8 @@ async fn hold(root: &Path, kind: &str) {
         assert_eq!(accounting.used.processes, 0);
         assert_eq!(accounting.used.cpu_ns_per_second, 0);
     }
-    // An ended copy whose output stays is charged for it, but no attempt waits
-    // for it, so it does not count against the daemon that ended.
+    // An ended copy whose output stays is charged for it, and still refuses a
+    // planned restart. But no attempt waits for it, so attempts can close.
     assert_eq!(
         runtime.previous_instance_settled(old),
         kind == "foreign-file-in-a-copy",
