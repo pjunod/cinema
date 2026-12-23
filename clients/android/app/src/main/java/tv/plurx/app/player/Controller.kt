@@ -1613,12 +1613,14 @@ class Controller internal constructor(
         val currentRoute = Caps.audioOutputRoute(context)
         val failedKind = failedAudioPathKind(error)
         val blame = tunneling.blamesSinkFailure(player, selectorTunneling(), failedKind)
+        // A failed route query is unknown, not evidence of disconnection.
+        val outputDevicePresent = currentRoute?.present ?: true
+        val routeChangedSinceSnapshot = currentRoute != null && plan.audioOutputRoute != null &&
+            currentRoute != plan.audioOutputRoute
         val action = audioSinkAction(
             failure = failure,
-            // A failed route query is unknown, not evidence of disconnection.
-            outputDevicePresent = currentRoute?.present ?: true,
-            routeChangedSinceSnapshot = currentRoute != null && plan.audioOutputRoute != null &&
-                currentRoute != plan.audioOutputRoute,
+            outputDevicePresent = outputDevicePresent,
+            routeChangedSinceSnapshot = routeChangedSinceSnapshot,
             sinkRetryUsed = sinkRetryUsed,
             // Reopening an existing transcode with the same recipe is not a rescue.
             transcodeRescueAlreadyUsed = compatibilityTranscodeUsed || deliveryMode == "transcode",
@@ -1631,8 +1633,13 @@ class Controller internal constructor(
             code = error.errorCode,
             detail = audioSinkDiagnostic(error, failure, action, currentRoute),
         )
-        // A sound track that fails again after the untunnelled retry proves
-        // nothing about tunnelling, whatever plays afterwards.
+        // A failed route query names no route to remember anything for.
+        if (currentRoute != null) tunneling.retryCouldNotOpen(
+            failure, blame, failedKind, outputDevicePresent, routeChangedSinceSnapshot,
+            route = TunnelingMemory.routeKey(currentRoute.devices.map { it.type }),
+        )
+        // A sound track that fails again after the untunnelled
+        // retry proves nothing about tunnelling, whatever plays afterwards.
         if (action != AudioSinkRecovery.UntunneledRetry) tunneling.abandonProof()
         when (action) {
             AudioSinkRecovery.ReSnapshotAndRetry -> {
@@ -3516,6 +3523,21 @@ class Controller internal constructor(
         tunnelingClockMs(player.bufferedPosition),
     )
 
+    /**
+     * This stall follows a tunnelled start whose untunnelled retry opened no
+     * sound track, with nothing played since: the start took the output down
+     * ([TunnelingRecovery.outputStayedDown]). The stall's own recovery goes on.
+     */
+    private fun rememberOutputTakenDown() {
+        val (kind, route) = tunneling.outputStayedDown(player.currentPosition, player.bufferedPosition) ?: return
+        if (TunnelingMemory.remember(context, route, kind)) playbackTelemetry.report(
+            event = "playback_tunneling",
+            level = "warn",
+            message = "A tunnelled start left the audio output unable to play; tunnelling stays off for this kind of sound on this output and system build.",
+            detail = "action=remember kind=${kind.wire} evidence=broke_output",
+        )
+    }
+
     private suspend fun onStall(event: OpenPlaybackStallTracker.Event) {
         if (stallGuard.defersPredecessorRecovery(recipeOwnership.needsMediaReplacement(currentRecipe()))) return
         // A tunnelled sound track that opened and never started its clock, with
@@ -3529,6 +3551,7 @@ class Controller internal constructor(
                 return
             }
         }
+        rememberOutputTakenDown()
         val positionMs = event.positionMs
         // The ask goes before the budget is consulted, and before anything
         // else this function does. The evidence is published from INSIDE it,
@@ -5630,6 +5653,7 @@ class Controller internal constructor(
         // cannot start it: play the destination untunnelled first, without
         // spending this deadline's one recovery on it.
         val tunneledSound = tunnelingBlamedForStall().takeIf { player.playWhenReady }
+        if (tunneledSound == null) rememberOutputTakenDown()
         if (tunneledSound != null &&
             targetPresentationDeadline.restartWait(event, now, expectedOwner = targetPresentationOwner)
         ) {
