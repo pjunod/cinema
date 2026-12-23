@@ -323,7 +323,7 @@ fn support_hold_survives_native_retirement_swap_and_source_token_drop() {
     let mut capacity = ledger.snapshot().expect("initial capacity").capacity;
     capacity.memory_bytes = Metric::Known(1_000_000);
     ledger
-        .observe_capacity(capacity, std::time::Instant::now())
+        .observe_pinned_capacity(capacity)
         .expect("fresh known RAM without changing epoch");
     ledger
         .reserve_finalization_support(
