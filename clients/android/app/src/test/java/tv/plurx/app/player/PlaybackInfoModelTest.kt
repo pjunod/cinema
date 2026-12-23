@@ -70,7 +70,10 @@ class PlaybackInfoModelTest {
         assertEquals("None", surfaceKindLabel(PlaybackSurface.None, surfaceEventSeen = true))
         assertNull(surfaceHistoryLine(emptyList(), epochMs = 0))
         val plain = buildPlaybackInfo(rich.copy(surfaceKind = null))
+        assertNotNull(plain.page(InfoPage.Diagnostics))
         assertNull(plain.diagnosticsGroup("Surface"))
+        val faulted = buildPlaybackInfo(rich.copy(surfaceKind = "None"))
+        assertEquals(listOf("None"), faulted.diagnosticsGroup("Surface")?.map { it.value })
     }
 
     @Test
@@ -96,20 +99,46 @@ class PlaybackInfoModelTest {
 
     @Test
     fun aPlayWithNoSwitchHasNoPreparedSwitchRowsOrAvailability() {
-        val info = buildPlaybackInfo(rich.copy(kind = SessionKind.DirectPlay, preparedSwitch = null))
+        val direct = rich.copy(kind = SessionKind.DirectPlay, preparedSwitch = null)
+        val info = buildPlaybackInfo(direct)
+        assertNotNull(info.page(InfoPage.Diagnostics))
         assertNull(info.diagnosticsGroup("Prepared switch"))
-        val switchLabels = setOf("Frames at the switch", "Audio at the switch", "Tap to new quality")
+        val switchLabels = listOf("Frames at the switch", "Audio at the switch", "Tap to new quality")
         assertTrue(info.dataAvailability.none { it.first in switchLabels })
+        // The same play with a reading has the rows, so their absence above means something.
+        val switched = buildPlaybackInfo(
+            direct.copy(preparedSwitch = PreparedSwitchReading(frames = "f", audio = "a", visibleIn = "v", settled = true)),
+        )
+        assertEquals(switchLabels, switched.diagnosticsGroup("Prepared switch")?.map { it.label })
     }
 
     @Test
     fun aSwitchDrawsWhatItMeasuredAndListsTheRest() {
-        val info = buildPlaybackInfo(rich.copy(preparedSwitch = PreparedSwitchReading(frames = null, audio = "0 audio underruns · ±2.0 s", visibleIn = null)))
+        val info = buildPlaybackInfo(rich.copy(preparedSwitch = PreparedSwitchReading(frames = null, audio = "0 audio underruns · ±2.0 s", visibleIn = null, settled = true)))
         assertEquals(listOf("Audio at the switch"), info.diagnosticsGroup("Prepared switch")?.map { it.label })
         assertTrue(info.dataAvailability.contains("Frames at the switch" to "Not measured at this switch"))
         assertTrue(info.dataAvailability.contains("Tap to new quality" to "Not measured at this switch"))
-        val none = buildPlaybackInfo(rich.copy(preparedSwitch = PreparedSwitchReading(null, null, null)))
+        val none = buildPlaybackInfo(rich.copy(preparedSwitch = PreparedSwitchReading(null, null, null, settled = true)))
         assertNull(none.diagnosticsGroup("Prepared switch"))
+    }
+
+    @Test
+    fun aSwitchStillBeingMeasuredIsPendingNotMissing() {
+        val labels = setOf("Frames at the switch", "Audio at the switch", "Tap to new quality")
+        fun missing(settled: Boolean) = buildPlaybackInfo(
+            rich.copy(preparedSwitch = PreparedSwitchReading(null, null, null, settled = settled)),
+        ).dataAvailability.map { it.first }.filter { it in labels }
+        assertEquals(emptyList<String>(), missing(settled = false))
+        assertEquals(labels, missing(settled = true).toSet())
+    }
+
+    @Test
+    fun theTextExportKeepsOneLineARow() {
+        val details = rich.copy(surfaceKind = "None", surfaceHistory = "newest fault\nolder fault")
+        val report = playbackInfoReport(details, playbackInfoRows(details), emptyList())
+        val lines = report.lines()
+        assertTrue(report, lines.any { it.endsWith(": newest fault  |  older fault") })
+        assertTrue(report, lines.none { it.startsWith("older fault") })
     }
 
     @Test

@@ -265,7 +265,8 @@ class Controller internal constructor(
      * The three rows the info panel shows, computed on demand. A closed panel
      * costs nothing, and the panel cannot change what it is reading.
      */
-    internal val preparedSwitchReading: PreparedSwitchReading? get() = preparedSwitch.reading()
+    internal val preparedSwitchReading: PreparedSwitchReading?
+        get() = preparedSwitch.reading(monotonicNowMs())
 
     /**
      * The analytics listener each pipeline gets, tagged with that pipeline's
@@ -2814,7 +2815,7 @@ class Controller internal constructor(
         )
         // M3. The switch's own measurements, for the developer screen, which
         // is not inside a playback session and so cannot ask this controller.
-        preparedSwitch.reading()?.let(PreparedReplacementAdvisory::recordSwitch)
+        preparedSwitch.reading(monotonicNowMs())?.let(PreparedReplacementAdvisory::recordSwitch)
         playbackTelemetry.report(
             event = "quality_switch",
             level = if (via == "prepared") "info" else "warn",

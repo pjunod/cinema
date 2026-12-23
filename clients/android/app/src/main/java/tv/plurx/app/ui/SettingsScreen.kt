@@ -355,9 +355,12 @@ private fun PreparedReplacementEnable(
         // no switch here, nothing reads these back, and a condition that is not
         // met never blocks a quality change or the handoff above.
         advice.switch?.let { measured ->
-            LabeledValueRow("Frames at the switch", measured.frames ?: "Not measured")
-            LabeledValueRow("Audio at the switch", measured.audio ?: "Not measured")
-            LabeledValueRow("Tap to new quality", measured.visibleIn ?: "Not measured")
+            // A reading recorded with its window still open has nothing to say
+            // about what it lacks: that is pending, not "Not measured".
+            fun row(value: String?) = value ?: "Not measured".takeIf { measured.settled }
+            row(measured.frames)?.let { LabeledValueRow("Frames at the switch", it) }
+            row(measured.audio)?.let { LabeledValueRow("Audio at the switch", it) }
+            row(measured.visibleIn)?.let { LabeledValueRow("Tap to new quality", it) }
         }
         Text(
             "Measuring the switch — what it needs, and what it cannot have:",

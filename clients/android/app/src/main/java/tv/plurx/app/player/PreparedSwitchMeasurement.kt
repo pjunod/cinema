@@ -165,6 +165,9 @@ internal fun preparedSwitchVisibleRow(ms: Long?): String = if (ms == null) "Not 
  * string, so no surface can draw it as a reading. Before any switch there is
  * no reading at all.
  *
+ * [settled] is false while the window after the commit is still open. A null
+ * member is then pending, not missing (design §2.7).
+ *
  * A value object, so the player can hand one to the info panel and to the
  * developer screen without either being able to change it.
  */
@@ -172,6 +175,7 @@ internal data class PreparedSwitchReading(
     val frames: String?,
     val audio: String?,
     val visibleIn: String?,
+    val settled: Boolean,
 )
 
 /**
@@ -306,8 +310,8 @@ internal class PreparedSwitchRecorder {
         )
     }
 
-    /** The three rows, computed on demand; null until a switch has committed. */
-    fun reading(): PreparedSwitchReading? {
+    /** The three rows as of [nowMs], computed on demand; null until a switch has committed. */
+    fun reading(nowMs: Long): PreparedSwitchReading? {
         val commit = commitAtMs ?: return null
         val before = predecessor?.let { series[it] }
         val after = successor?.let { series[it] }
@@ -326,6 +330,7 @@ internal class PreparedSwitchRecorder {
                 ),
             ),
             visibleIn = preparedSwitchVisibleInMs(tappedAtMs, firstFrameAtMs)?.let(::preparedSwitchVisibleRow),
+            settled = nowMs >= commit + PREPARED_SWITCH_WINDOW_MS,
         )
     }
 }

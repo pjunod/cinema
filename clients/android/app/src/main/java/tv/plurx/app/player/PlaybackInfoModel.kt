@@ -857,8 +857,9 @@ internal fun dataAvailability(details: PlaybackInfoDetails): List<kotlin.Pair<St
         add("Sent stream" to "Not reported by the server for this session")
     }
     if (details.statusFailed) add("Server status" to "The last request failed")
-    // Only after a switch: without one these readings do not exist at all.
-    details.preparedSwitch?.let { switch ->
+    // Only after a switch: without one these readings do not exist at all, and
+    // while its window is still open they are pending, not missing (§2.7).
+    details.preparedSwitch?.takeIf { it.settled }?.let { switch ->
         listOf("switch_frames" to switch.frames, "switch_audio" to switch.audio, "switch_visible_in" to switch.visibleIn)
             .map { (id, value) -> PlaybackInfoFieldsById.getValue(id) to value }
             .filter { (field, value) -> value == null && kind in field.appliesTo }
@@ -903,7 +904,8 @@ internal fun playbackInfoReport(
         appendLine()
         appendLine(page.label)
         pageRows.forEach { row ->
-            append(row.label).append(": ").append(row.value)
+            // One line a row: the surface history is drawn on several.
+            append(row.label).append(": ").append(row.value?.replace("\n", "  |  "))
             row.note?.let { append(" (").append(it.replace('\n', ' ')).append(')') }
             appendLine()
         }
