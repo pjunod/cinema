@@ -997,10 +997,11 @@ project. Like acorn, it never reaches a browser, the binary, or a native client.
 
 Linux Docker images and native macOS packages carry whisper.cpp 1.9.2 at
 commit `306c88f4d1286aec1bf96e544632897886af5501`, including its vendored
-ggml CPU implementation. The recognizer runs as a separate program. Its
+ggml CPU implementation and, in the macOS package, its Metal implementation
+with the shader library embedded. The recognizer runs as a separate program. Its
 [MIT license](licenses/whisper.cpp.LICENSE.txt), Copyright (c) 2023–2026 The
 ggml authors, travels inside the `subtitle-engine/` package. The recipe pins
-the source archive SHA-256, portable CPU build options and executable digest
+the source archive SHA-256, each platform's exact build options and executable digest
 in the package manifest; `scripts/build-subtitle-engine` verifies them.
 
 OpenAI Whisper model weights converted to GGML are separately downloaded

@@ -1548,6 +1548,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // as unconfirmed until the background re-proof of its digest, and each
     // core it publishes meanwhile names that node and boot.
     super::subtitle_translation_schema::UNCONFIRMED_MIGRATION,
+    // v168: additive per-engine speech model receipts (GPU proof and the
+    // measured cold window time). The model receipt table is unchanged.
+    super::subtitle_engine_receipts_schema::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2555,6 +2558,7 @@ impl SqliteStore {
         super::dv_title_jobs_schema::verify_sqlite(conn)?;
         super::subtitle_text_translation_schema::verify_sqlite(conn)?;
         super::shared_caption_schema::verify_sqlite(conn)?;
+        super::subtitle_engine_receipts_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
         super::access_tokens::verify_sqlite(conn)?;
         super::apply_indexes::verify_sqlite(conn)?;

@@ -1901,6 +1901,29 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Step v168 (speech engine receipts) back to v167. Only the empty tables can
+/// be discarded.
+fn rewind_empty_engine_receipts_to_v167(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("engine receipt ordinal");
+    if version != 168 {
+        return;
+    }
+    let receipts: i64 = conn
+        .query_row("SELECT count(*) FROM subtitle_engine_receipts", [], |r| {
+            r.get(0)
+        })
+        .expect("engine receipt rows");
+    assert_eq!(receipts, 0, "engine receipts cannot be discarded");
+    conn.execute_batch(
+        "DROP TABLE subtitle_engine_receipts;
+         DROP TABLE subtitle_engine_receipts_schema;
+         PRAGMA user_version=167;",
+    )
+    .expect("rewind engine receipt schema");
+}
+
 /// Step v167 (unconfirmed AI subtitle source bindings) back to v166. Only a
 /// catalogue whose every binding and core is confirmed can rewind: neither an
 /// unconfirmed binding nor an unproved core has a v166 form.
@@ -1996,6 +2019,7 @@ fn rewind_subtitle_indexes_to_v162(conn: &rusqlite::Connection) {
 /// fixture, after the newer unconfirmed binding columns and subtitle indexes.
 pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
     within_fixture_savepoint(conn, || {
+        rewind_empty_engine_receipts_to_v167(conn);
         rewind_confirmed_bindings_to_v166(conn);
         rewind_empty_dv_active_area_to_v165(conn);
         rewind_subtitle_indexes_to_v162(conn);

@@ -1752,10 +1752,12 @@ mod recording_page_tests {
         }).await.expect("seed independent ordering and state fixtures");
         store
             .with_conn(|connection| {
-                // Rewind the subtitle binding and core schema (v167), the empty
+                // Rewind the engine receipts (v168), the binding and core schema (v167), the empty
                 // DV active-area table (v166), and the indexes through v161.
                 connection.execute_batch(
-                    "DROP INDEX subtitle_translation_segments_unproved;
+                    "DROP TABLE subtitle_engine_receipts;
+                     DROP TABLE subtitle_engine_receipts_schema;
+                     DROP INDEX subtitle_translation_segments_unproved;
                      ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot;
                      ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_node;
                      ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;

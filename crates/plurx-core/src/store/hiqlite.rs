@@ -2528,6 +2528,7 @@ impl HiqliteAuthStore {
         store.install_subtitle_text_translation_schema(None).await?;
         store.install_offline_stored_subtitle_column(None).await?;
         store.install_shared_caption_schema(None).await?;
+        store.install_subtitle_engine_receipts_schema(None).await?;
         store.install_library_annotations_schema(None).await?;
         store.install_resource_settings_schema(None).await?;
         store.install_adaptive_attempt_schema(None).await?;
@@ -2783,6 +2784,8 @@ impl HiqliteAuthStore {
                     self.install_offline_stored_subtitle_column(admission)
                         .await?;
                     self.install_shared_caption_schema(admission).await?;
+                    self.install_subtitle_engine_receipts_schema(admission)
+                        .await?;
                     self.install_library_annotations_schema(admission).await?;
                     self.install_resource_settings_schema(admission).await?;
                     self.install_adaptive_attempt_schema(admission).await?;
@@ -5400,6 +5403,55 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "Shared caption read schema install did not settle".into(),
+        ))
+    }
+
+    async fn subtitle_engine_receipts_schema_version(&self) -> Result<Option<i64>, StoreError> {
+        let rows = self
+            .client()
+            // authority: committed extension shape fences its install.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "subtitle_engine_receipts_schema_version",
+                super::subtitle_engine_receipts_schema::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        let version = super::subtitle_engine_receipts_schema::version(&shape)?;
+        if version == Some(1) {
+            // authority: admission must observe the committed singleton marker paired with the extension shape.
+            let rows=self.client().query_consistent_map::<CountRow,_>("subtitle_engine_receipts_schema_version", "SELECT count(*) AS count FROM subtitle_engine_receipts_schema WHERE singleton=1 AND version=1",params!()).await?;
+            if !matches!(rows.as_slice(),[row] if row.count==1) {
+                return Err(StoreError::Migration(
+                    "Speech engine receipt schema marker missing".into(),
+                ));
+            }
+        }
+        Ok(version)
+    }
+    async fn install_subtitle_engine_receipts_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.subtitle_engine_receipts_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        let statements = super::subtitle_engine_receipts_schema::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.subtitle_engine_receipts_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "Speech engine receipt schema install did not settle".into(),
         ))
     }
 

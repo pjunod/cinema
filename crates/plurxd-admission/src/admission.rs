@@ -160,6 +160,10 @@ struct PermitState {
     software_companion_permits: usize,
     /// The companion share of `software_background_used`.
     software_companion_used: usize,
+    /// Hardware sessions held by speech inference, which gives way to any
+    /// other holder and so is not counted in the used figures; see
+    /// [`YieldingHwSlot`]. Each is that holder's request to stop.
+    yielding: Vec<Arc<std::sync::atomic::AtomicBool>>,
     /// Threads granted over budget as foreground-helper headroom; counted in
     /// `software_live_used` too. See [`SwPool::take_helper_headroom`].
     software_helper_headroom: usize,
@@ -225,8 +229,30 @@ impl PermitState {
         }
     }
 
+    /// Whether one more yielding session may be taken, a playback trial aside.
+    fn yielding_fits(&self, max: usize) -> bool {
+        !self.family_blocked(None)
+            && self.live_waiting == 0
+            && !self.background_active()
+            && self.hardware_used() + self.yielding.len() < max
+    }
+
     fn live_active(&self) -> bool {
-        self.hardware_live > 0 || self.software_live_permits > 0
+        self.hardware_live > 0 || self.software_live_permits > 0 || !self.yielding.is_empty()
+    }
+
+    /// Ask yielding holders to stop once ordinary holders, `more` of them not
+    /// yet counted, and they no longer fit in `max` together.
+    fn displace_yielding_if_over(&self, max: usize, more: usize) {
+        if self.hardware_used() + more + self.yielding.len() > max {
+            for displaced in &self.yielding {
+                displaced.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn displace_yielding(&self, max: usize) {
+        self.displace_yielding_if_over(max, 0);
     }
 
     fn background_active(&self) -> bool {
@@ -355,6 +381,9 @@ pub struct PoolSnapshot {
     /// Foreground-helper threads granted over budget (counted in
     /// `software_used`), which is how `software_used` can exceed the budget.
     pub helper_headroom: usize,
+    /// Hardware sessions speech inference holds and gives up on request; not
+    /// counted in `hardware_used`.
+    pub yielding: usize,
 }
 
 /// A held hardware slot. Releases on drop — which is what keeps the count
@@ -395,6 +424,33 @@ impl Drop for HwSlot {
                 }
             }
         }
+    }
+}
+
+/// A hardware session speculative speech inference holds. It bounds how much
+/// speech runs on the GPU and is otherwise invisible: placement and every
+/// other request see the slot as free, and the request that takes it asks the
+/// holder to stop.
+#[derive(Debug)]
+pub struct YieldingHwSlot {
+    permits: Arc<Mutex<PermitState>>,
+    displaced: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl YieldingHwSlot {
+    /// Another holder has taken this session; stop using the GPU.
+    pub fn displaced(&self) -> bool {
+        self.displaced.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for YieldingHwSlot {
+    fn drop(&mut self) {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .yielding
+            .retain(|held| !Arc::ptr_eq(held, &self.displaced));
     }
 }
 
@@ -1074,6 +1130,50 @@ impl Admissions {
             .hardware_used()
     }
 
+    /// Take a yielding hardware session under the speculative rules: a single
+    /// try, never past a waiting viewer or background ownership.
+    pub fn try_admit_yielding_hardware(&self, max: usize) -> Option<YieldingHwSlot> {
+        let mut permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if permits.blocks_playback_trial(false) {
+            return None;
+        }
+        if !permits.yielding_fits(max) {
+            return None;
+        }
+        let displaced = Arc::default();
+        permits.yielding.push(Arc::clone(&displaced));
+        Some(YieldingHwSlot {
+            permits: Arc::clone(&self.permits),
+            displaced,
+        })
+    }
+
+    /// Whether [`Self::try_admit_yielding_hardware`] would take a session now.
+    /// It takes nothing and changes nothing.
+    pub fn yielding_hardware_fits(&self, max: usize) -> bool {
+        let permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if permits.playback_trial.is_some() {
+            return false;
+        }
+        permits.yielding_fits(max)
+    }
+
+    pub fn yielding_in_use(&self) -> usize {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .yielding
+            .len()
+    }
+
     /// Encoder threads currently reserved from the software pool.
     pub fn software_in_use(&self) -> usize {
         self.permits
@@ -1279,6 +1379,7 @@ impl Admissions {
         for estimate in estimates {
             if estimate.hardware_slot {
                 permits.take_hardware(priority);
+                permits.displace_yielding(hardware_max);
             }
             if estimate.cpu_threads > 0 {
                 permits.take_software(priority, estimate.cpu_threads);
@@ -1489,6 +1590,10 @@ impl Admissions {
                 software.family.store(id, Ordering::Release);
             }
         }
+        if missing_hardware > 0 {
+            // Every check has passed and the grants below cannot fail.
+            permits.displace_yielding_if_over(hardware_max, missing_hardware);
+        }
         let mut admitted = Vec::new();
         for (estimate, existing) in estimates.iter().zip(retained) {
             if existing.is_some() {
@@ -1689,6 +1794,7 @@ impl Admissions {
             background_active: permits.background_active(),
             reservations: permits.live_reservations(None).count(),
             helper_headroom: permits.software_helper_headroom,
+            yielding: permits.yielding.len(),
         }
     }
 
@@ -1767,6 +1873,7 @@ impl Admissions {
             return None;
         }
         permits.hardware_live += 1;
+        permits.displace_yielding(max);
         drop(permits);
         Some(HwSlot {
             permits: Arc::clone(&self.permits),
@@ -1822,6 +1929,7 @@ impl Admissions {
             return None;
         }
         permits.take_hardware(priority);
+        permits.displace_yielding(max);
         drop(permits);
         Some(HwSlot {
             permits: Arc::clone(&self.permits),
@@ -2857,6 +2965,7 @@ mod tests {
                 background_active: false,
                 reservations: 0,
                 helper_headroom: 0,
+                yielding: 0,
             }
         );
     }
@@ -3467,6 +3576,27 @@ mod tests {
         );
         drop(live);
         assert!(a.try_acquire(2, Priority::Background).is_some());
+    }
+
+    /// Any request that needs the session takes it from speech, not only a
+    /// viewer's; and asking whether speech would get one takes nothing.
+    #[test]
+    fn a_speculative_hardware_request_displaces_a_yielding_session() {
+        let a = Admissions::new();
+        assert!(a.yielding_hardware_fits(1));
+        assert_eq!(a.snapshot().yielding, 0, "asking takes nothing");
+        let speech = a.try_admit_yielding_hardware(1).expect("idle session");
+        assert_eq!((a.snapshot().yielding, a.snapshot().hardware_used), (1, 0));
+        assert!(!a.yielding_hardware_fits(1));
+        assert!(!speech.displaced());
+        let other = a
+            .try_acquire(1, Priority::Speculative)
+            .expect("the yielding session does not hold the slot");
+        assert!(speech.displaced());
+        drop(speech);
+        assert!(!a.yielding_hardware_fits(1), "the slot is now ordinary");
+        drop(other);
+        assert!(a.yielding_hardware_fits(1));
     }
 
     /// Software is the same priority boundary, not a fallback loophole. A

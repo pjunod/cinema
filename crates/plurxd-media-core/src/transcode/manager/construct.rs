@@ -76,6 +76,20 @@ impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
     async fn speech_capacity_observation(&self) -> (usize, usize, bool) {
         TranscodeManager::speech_capacity_observation(self).await
     }
+
+    async fn claim_speech_gpu(&self, admission: &FragmentAdmission) -> Result<(), &'static str> {
+        TranscodeManager::claim_speech_gpu(self, admission).await
+    }
+
+    async fn speech_gpu_refusal(&self) -> Option<&'static str> {
+        match self.max_hw_sessions().await {
+            0 => Some("hardware_sessions_disabled"),
+            max if !self.admissions.yielding_hardware_fits(max) => {
+                Some("hardware_session_unavailable")
+            }
+            _ => None,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -1788,6 +1802,31 @@ impl TranscodeManager {
             })
     }
 
+    /// A speech attempt on a GPU engine holds a yielding hardware session:
+    /// a speculative single try within the node's session count that never
+    /// queues and never goes past a waiting viewer, is not advertised as
+    /// used, and is taken back by any other request for it.
+    pub(crate) async fn claim_speech_gpu(
+        &self,
+        admission: &FragmentAdmission,
+    ) -> Result<(), &'static str> {
+        if let Some(standing) = admission.speech_gpu_standing() {
+            return standing.then_some(()).ok_or("hardware_session_unavailable");
+        }
+        admission.hold_speech_gpu(self.speech_gpu_slot().await?);
+        Ok(())
+    }
+
+    async fn speech_gpu_slot(&self) -> Result<crate::admission::YieldingHwSlot, &'static str> {
+        let hardware_max = self.max_hw_sessions().await;
+        if hardware_max == 0 {
+            return Err("hardware_sessions_disabled");
+        }
+        self.admissions
+            .try_admit_yielding_hardware(hardware_max)
+            .ok_or("hardware_session_unavailable")
+    }
+
     pub async fn speech_capacity_observation(&self) -> (usize, usize, bool) {
         let budget = self.software_budget().await;
         let used = self.admissions.software_in_use();
@@ -1802,6 +1841,7 @@ impl TranscodeManager {
 
     pub(crate) fn speech_capacity_available(&self, admission: &FragmentAdmission) -> bool {
         (2..=8).contains(&admission.cpu_threads())
+            && admission.speech_gpu_standing() != Some(false)
             && !self.admissions.live_is_waiting()
             && !self
                 .offline_waiting
@@ -2262,7 +2302,7 @@ impl TranscodeManager {
     }
 
     pub fn fragment_worker_idle(&self, admission: &FragmentAdmission) -> bool {
-        if self.admissions.background_paused() {
+        if self.admissions.background_paused() || admission.speech_gpu_standing() == Some(false) {
             return false;
         }
         if admission.is_probe_only() {

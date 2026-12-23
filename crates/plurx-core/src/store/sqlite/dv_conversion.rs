@@ -1861,6 +1861,9 @@ mod tests {
             // v167 adds the unconfirmed binding and unproved core columns;
             // the source-tail rewind drops them while nothing is unproved.
             "ADD COLUMN unconfirmed",
+            // v168 adds the empty speech engine receipt tables; the
+            // source-tail rewind drops them before v167.
+            "CREATE TABLE subtitle_engine_receipts",
         ];
 
         assert!(
