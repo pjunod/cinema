@@ -46,6 +46,8 @@ GATE_INPUTS = (
     # The recipe: which cargo commands run, with which features and lints.
     "Makefile",
     "scripts/check-standalone-graph",
+    # The job's macOS type-check, whose packages and features live in the script.
+    "scripts/check-macos-cross",
     # The job refuses an image that was built from another recipe.
     "docker/Dockerfile.rust-gate",
     # spike-lock-check resolves these separate workspaces' lockfiles.

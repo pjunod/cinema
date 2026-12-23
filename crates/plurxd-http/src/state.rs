@@ -36,6 +36,8 @@ use crate::offline::OfflineManager;
 use crate::trakt::TraktManager;
 use crate::transcode::TranscodeManager;
 
+#[cfg(test)]
+mod handle_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod m7_publication;
 
@@ -84,8 +86,10 @@ impl QueueWarnState {
     }
 }
 
+/// Everything the server shares between requests. Held by [`AppState`];
+/// see there for why the fields are not inline in the router state.
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppStateFields {
     /// Opened once under SelectedStore's actual lock, before scratch/probes.
     /// None means unsupported/unconfigured custody, NEVER zero resource usage.
     pub(crate) resource_runtime:
@@ -269,6 +273,81 @@ pub struct AppState {
     /// [`hls_route_hooks::NoopHlsRouteHooks`].
     pub(crate) hls_route_hooks: Arc<hls_route_hooks::HlsRouteHookSlot>,
     pub started_at: Instant,
+}
+
+/// The router state: one shared handle to [`AppStateFields`].
+///
+/// A clone is one reference count, and a handler future that holds the state
+/// holds one pointer pair. Reads go through `Deref`, so `state.store` reads
+/// as it did when the fields were inline.
+///
+/// A clone is still an independent value. Writing a field through a handle
+/// that other clones share copies the field set first (shared pointers and a
+/// few short strings and paths), so the write is seen by that handle and its
+/// later clones only. A handle nobody else holds is written in place.
+///
+/// The fields sit behind a trait object on purpose. Each of the several
+/// hundred route handlers makes the compiler prove `AppState: Send + Sync`
+/// several times while it builds this crate. With the fields inline, or behind
+/// a plain `Arc<AppStateFields>`, every proof walks all the fields again,
+/// because a type that contains `Arc<dyn Trait>` members is not answered from
+/// one remembered result, and that walk was the largest single cost of
+/// compiling this crate. `dyn HeldFields + Send + Sync` states both properties
+/// in its own type, so the proof ends at the handle.
+///
+/// To check the cost after changing this type, build the library with
+/// `-Zself-profile` (a measurement, never a build requirement) and read the
+/// `evaluate_obligation` cache-hit count from `summarize`: about 16 million
+/// with this handle, about 54 million with the fields inline.
+#[derive(Clone)]
+pub struct AppState(Arc<dyn HeldFields + Send + Sync>);
+
+/// What [`AppState`] holds. Only [`AppStateFields`] implements it.
+trait HeldFields {
+    fn fields(&self) -> &AppStateFields;
+    fn fields_mut(&mut self) -> &mut AppStateFields;
+}
+
+impl HeldFields for AppStateFields {
+    fn fields(&self) -> &AppStateFields {
+        self
+    }
+
+    fn fields_mut(&mut self) -> &mut AppStateFields {
+        self
+    }
+}
+
+impl From<AppStateFields> for AppState {
+    fn from(fields: AppStateFields) -> Self {
+        Self(Arc::new(fields))
+    }
+}
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateFields;
+
+    fn deref(&self) -> &AppStateFields {
+        self.0.fields()
+    }
+}
+
+impl std::ops::DerefMut for AppState {
+    fn deref_mut(&mut self) -> &mut AppStateFields {
+        if Arc::get_mut(&mut self.0).is_none() {
+            self.0 = Arc::new(self.0.fields().clone());
+        }
+        match Arc::get_mut(&mut self.0) {
+            Some(held) => held.fields_mut(),
+            // Either the first check found this handle unshared, or the line
+            // above replaced it with a new one that nothing else holds.
+            // `&mut self` rules out a clone being taken in between, and the
+            // inner `Arc` is private and never downgraded, so no weak
+            // reference exists either. Safe Rust has no form without this
+            // arm: `Arc::make_mut` cannot clone through a trait object.
+            None => unreachable!("an unshared state handle is uniquely held"),
+        }
+    }
 }
 
 impl AppState {
@@ -728,7 +807,7 @@ impl AppState {
         live_tv.set_applied_view(applied.clone());
         let copy_analysis = Arc::clone(&jobs.copy_analysis);
 
-        AppState {
+        AppState::from(AppStateFields {
             resource_runtime,
             https: None,
             store,
@@ -803,7 +882,7 @@ impl AppState {
             cache_revocation_test_barrier: None,
             hls_route_hooks: hls_route_hooks::unfilled_hls_route_hooks(),
             started_at: Instant::now(),
-        }
+        })
     }
 
     /// Point this state at another replication monitor, and the cluster

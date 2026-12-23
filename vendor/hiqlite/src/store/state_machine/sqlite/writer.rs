@@ -326,6 +326,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                         }
 
                         let res = {
+                            let started = Instant::now();
                             let mut stmt = match conn.prepare_cached(q.sql.as_ref()) {
                                 Ok(stmt) => stmt,
                                 Err(err) => {
@@ -341,6 +342,8 @@ CREATE TABLE IF NOT EXISTS _metadata
                                     continue;
                                 }
                             };
+
+                            let started = mark.stages.prepared(started, &stmt);
 
                             #[cfg(debug_assertions)]
                             check_stmt_params_count(&stmt, &q.params, &q.sql);
@@ -374,7 +377,9 @@ CREATE TABLE IF NOT EXISTS _metadata
                                 continue;
                             }
 
-                            stmt.raw_execute().map_err(Error::from)
+                            let res = stmt.raw_execute().map_err(Error::from);
+                            mark.stages.executed(started, &stmt);
+                            res
                         };
 
                         publish_then_send(
@@ -395,6 +400,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                         }
 
                         let res = {
+                            let started = Instant::now();
                             let mut stmt = match conn.prepare_cached(q.sql.as_ref()) {
                                 Ok(stmt) => stmt,
                                 Err(err) => {
@@ -410,6 +416,8 @@ CREATE TABLE IF NOT EXISTS _metadata
                                     continue;
                                 }
                             };
+
+                            let started = mark.stages.prepared(started, &stmt);
 
                             #[cfg(debug_assertions)]
                             check_stmt_params_count(&stmt, &q.params, &q.sql);
@@ -475,6 +483,9 @@ CREATE TABLE IF NOT EXISTS _metadata
                                 }
                             }
 
+                            drop(rows);
+                            mark.stages.executed(started, &stmt);
+
                             Ok(res)
                         };
 
@@ -530,6 +541,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                             let exact_layout_guard =
                                 is_exact_source_layout_guard(stmt_index, sql.as_ref(), &params);
 
+                            let started = Instant::now();
                             let mut stmt = match txn.prepare_cached(sql.as_ref()) {
                                 Ok(stmt) => stmt,
                                 Err(err) => {
@@ -539,6 +551,8 @@ CREATE TABLE IF NOT EXISTS _metadata
                                     break;
                                 }
                             };
+
+                            let started = mark.stages.prepared(started, &stmt);
 
                             #[cfg(debug_assertions)]
                             check_stmt_params_count(&stmt, &params, &sql);
@@ -598,7 +612,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                                                     query_err = Some(Error::Transaction(
                                                         err.to_string().into(),
                                                     ));
-                                                    break 'outer;
+                                                    break 'remaining_rows;
                                                 }
                                             }
                                         }
@@ -613,7 +627,6 @@ CREATE TABLE IF NOT EXISTS _metadata
                                     Err(err) => {
                                         query_err =
                                             Some(Error::Transaction(err.to_string().into()));
-                                        break;
                                     }
                                 }
                             } else {
@@ -628,10 +641,14 @@ CREATE TABLE IF NOT EXISTS _metadata
                                         let err = Error::from(err);
                                         query_err =
                                             Some(Error::Transaction(err.to_string().into()));
-                                        break;
                                     }
                                 }
                             };
+                            // A statement that failed spent its time too.
+                            mark.stages.executed(started, &stmt);
+                            if query_err.is_some() {
+                                break;
+                            }
                         }
 
                         if let Some(err) = query_err {
@@ -1641,6 +1658,12 @@ mod snapshot_cut_tests {
     }
 
     async fn fixture() -> (std::path::PathBuf, flume::Sender<WriterRequest>) {
+        fixture_with(AppliedMark::new::<&str>(&[])).await
+    }
+
+    async fn fixture_with(
+        mark: Arc<AppliedMark>,
+    ) -> (std::path::PathBuf, flume::Sender<WriterRequest>) {
         let root = std::env::temp_dir().join(format!("hiqlite-cut-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root).unwrap();
         let connection = rusqlite::Connection::open(root.join("live.db")).unwrap();
@@ -1657,7 +1680,7 @@ mod snapshot_cut_tests {
             false,
             #[cfg(feature = "backup")]
             30,
-            AppliedMark::new::<&str>(&[]),
+            mark,
         );
         execute(
             &writer,
@@ -1799,6 +1822,71 @@ mod snapshot_cut_tests {
         assert_eq!(image_metadata(&connection).last_applied_log_id, log(4));
         drop(connection);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Runs one two-statement transaction and returns its reply and stages.
+    async fn staged_transaction(
+        writer: &flume::Sender<WriterRequest>,
+        mark: &AppliedMark,
+        second: &'static str,
+    ) -> (
+        bool,
+        crate::store::state_machine::sqlite::apply_stages::ApplyStageTotals,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        mark.stages.begin();
+        writer
+            .send_async(WriterRequest::Query(Query::Transaction(SqlTransaction {
+                queries: ["DELETE FROM rows_at_cut WHERE id > 1", second]
+                    .map(|sql| state_machine::Query {
+                        sql: sql.into(),
+                        params: vec![],
+                    })
+                    .into(),
+                last_applied_log_id: log(3),
+                tx,
+            })))
+            .await
+            .unwrap();
+        let ok = rx.await.unwrap().is_ok();
+        (ok, mark.stages.totals())
+    }
+
+    #[tokio::test]
+    async fn stages_count_failed_statements_and_survive_later_writer_requests() {
+        const NUMBERS: &str = "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n
+             WHERE i < 2000)";
+        let mark = AppliedMark::new::<&str>(&[]);
+        let (root, writer) = fixture_with(mark.clone()).await;
+        // Each fails on its last row, after inserting about 2000.
+        for (second, succeeds) in [
+            (
+                "INSERT INTO rows_at_cut SELECT i, NULL FROM (NUMBERS SELECT i FROM n)",
+                true,
+            ),
+            (
+                "INSERT INTO rows_at_cut SELECT i, NULL FROM (NUMBERS SELECT i FROM n
+                 UNION ALL SELECT 1)",
+                false,
+            ),
+            (
+                "INSERT INTO rows_at_cut SELECT i, NULL FROM (NUMBERS SELECT i FROM n
+                 UNION ALL SELECT 1) RETURNING id",
+                false,
+            ),
+        ] {
+            let sql: &'static str = second.replace("NUMBERS", NUMBERS).leak();
+            let (ok, stages) = staged_transaction(&writer, &mark, sql).await;
+            assert_eq!(ok, succeeds, "{sql}");
+            assert!(stages.vm_steps > 2_000, "{sql}: {stages:?}");
+            assert!(!stages.execute.is_zero(), "{sql}: {stages:?}");
+
+            // A snapshot or metadata request may be served before the apply
+            // loop reads the figures; only the apply loop may clear them.
+            metadata(&writer).await;
+            assert_eq!(mark.stages.totals(), stages);
+        }
+        shutdown(root, writer).await;
     }
 
     #[tokio::test]

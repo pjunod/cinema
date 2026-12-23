@@ -1070,6 +1070,7 @@ fn test_session_with_optional_child(
         source_audio_index: None,
         speaker_atmos_source: std::sync::OnceLock::new(),
         media_origin_exact: true,
+        picture_lead_ms: 0,
         dir,
         recovery: None,
         response_incarnation: uuid::Uuid::new_v4(),

@@ -76,10 +76,11 @@ CURRENT_JOB_SHA256 = '5ad83d776316d19926dbf833b362e31d2bf733d2100b8bdda408499a47
 # docker-up recipes; no web command changes.
 # The root layout cleanup moves the isolated Cargo workspaces from spikes/ to
 # tests/workspaces/ (manifest paths and comments only); no web command changes.
-# Season air dates add tests/web/season-air-dates.test.js to web-unit-check.
+# Season air dates add tests/web/season-air-dates.test.js to web-unit-check, and
+# the slow-apply stage tests join cluster-wal-check.
 # cluster-daemon-check also runs the two-node adaptive test; no web
 # command changes.
-MAKEFILE_SHA256 = 'f8006e4fc14642966dd1b1fc692a60981045dc9c0b771d8eea75e531d330772d'
+MAKEFILE_SHA256 = '24949d6cfe7caa400d16e50dab09a5df1b012f09a482b177b8a69cdc5629d011'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

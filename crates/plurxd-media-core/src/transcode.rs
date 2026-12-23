@@ -274,6 +274,14 @@ const ACTOR_SOFTWARE_STARTUP_BUDGET: Duration = Duration::from_secs(30);
 const FLOW_INTENTION_BUDGET: Duration = Duration::from_secs(5);
 
 const PROGRESS_STALL: Duration = Duration::from_secs(10);
+/// The progress budget of a core copy, whose only progress is media arriving
+/// one keyframe interval at a time. The segment contract bounds an interval,
+/// and a source slower than real time cannot sustain playback, so a healthy
+/// copy is never silent for longer than that before the ordinary budget runs.
+#[cfg(target_os = "linux")]
+const CORE_COPY_PROGRESS_STALL: Duration = Duration::from_secs(
+    PROGRESS_STALL.as_secs() + plurx_core::transcode::ROLLING_PRESENTATION_TARGET_SECS as u64,
+);
 /// One typed copy-reader fact is a bounded actor ingress operation. This is
 /// separate from the actor's own five-second two-fact rendezvous, which starts
 /// only after the first exact-attempt completion/exit fact is accepted.
@@ -876,7 +884,7 @@ pub struct TranscodeManager {
     /// Whole-track packet censuses this process has already proved.
     #[cfg(unix)]
     pub(crate) proven_packets: crate::copy_analysis::packet_work::ProvenPackets,
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
     processed_candidate_hints: manager_candidates::ProcessedCandidateHints,
     #[cfg(target_os = "linux")]
     processed_preparation_slot: Arc<tokio::sync::Semaphore>,
@@ -1063,6 +1071,8 @@ pub struct TranscodeManager {
     /// with background work. A parked scan holding that lane cancels for it
     /// ([`Self::background_park_refused`]).
     progressive_speech_waiters: tokio::sync::watch::Sender<usize>,
+    /// When a text translation a viewer is watching last asked for a slice.
+    viewer_text_asked: tokio::sync::watch::Sender<Option<std::time::Instant>>,
     offline_waiting: AtomicBool,
     /// Whether this daemon's ffmpeg can strip a Dolby Vision configuration —
     /// probed at boot ([`crate::ffmpeg::has_dovi_rpu`]).
@@ -1094,7 +1104,9 @@ pub struct TranscodeManager {
     dovi_passthrough_qsv: bool,
     hdr10_passthrough: bool,
     hdr10_passthrough_qsv: bool,
-    hdr10_passthrough_vaapi: bool,
+    /// The VA-API Main10 encode proof. Unlike its siblings it can turn true
+    /// after boot (`recheck_hdr10_passthrough_vaapi`), never back.
+    hdr10_passthrough_vaapi: AtomicBool,
     /// Per-source Profile 5 pixel proofs: remembered verdicts and the proofs
     /// in flight ([`DoviProofs`]).
     dovi_proofs: DoviProofs,
