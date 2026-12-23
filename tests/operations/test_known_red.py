@@ -258,6 +258,9 @@ class KnownRedContractTest(unittest.TestCase):
             "crates/plurx-core/src/process/containment/linux.rs::"
             "process::containment::linux::tests::strict_native_empty_domain_configures_limits_and_proves_extinction":
                 "requires explicit writable delegated cgroup2 root; run with PLURX_TEST_CGROUP_ROOT and --ignored",
+            "crates/plurxd/tests/adaptive_two_node.rs::"
+            "adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_be_proved":
+                "requires Linux and, on x86-64, two clean delegated cgroup v2 roots, non-root clone3, Landlock ABI6 and the packaged FFmpeg",
             "crates/plurxd/tests/adaptive_two_node/cold_fel.rs::"
             "cold_fel::cold_auto_fel_keeps_origin_until_verified_peer_commit":
                 "requires qualified FEL hardware, the real renderer, and built redistributable controls",

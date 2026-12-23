@@ -19,6 +19,22 @@ thread charge would refuse or displace playback that works today, so it is
 decided for every local copy path together. On Linux its protected lane is
 held until reap, stderr join, source close and group quiescence.
 
+## 2026-12-23 Two-node adaptive target in CI
+
+The two-node target passed without running when `PLURX_FFMPEG` was unset, no
+CI job built it, and with FFmpeg it stopped at a log line that `8311711a26`
+had removed. It now reads each node's own item detail for the index, fails
+without FFmpeg, and is two tests:
+
+- `two_voters_share_an_index_follow_clock_evidence_and_serve_a_create` runs in
+  `make cluster-daemon-check`. It covers the join, scan, index, clock evidence
+  and a created rendition. It passed on macOS arm64 and has not run on Linux.
+- `adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_be_proved`
+  is ignored by default, so no CI job proves remote placement, the clock skip
+  or the refused grant. On x86-64 it takes one clean delegated cgroup v2 root
+  per daemon from `PLURX_TEST_FINITE_NATIVE_ROOT` and
+  `PLURX_TEST_FINITE_NATIVE_PEER_ROOT`, and has not run in this form.
+
 ## 2026-12-17 Subtitle extraction flight admission
 
 Subtitle extraction on the request path (the sidecar route, offline
