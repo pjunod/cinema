@@ -272,11 +272,11 @@ apps use the same server data ([section 14](#5a-native-clients-at-a-glance--whic
   `tag:name`, review TMDB keyword suggestions, build Home rows. Admins can
   set a household default and delegate tag management. Tags never leave the
   server through Jellyfin, Plex or shared libraries.
-- **Title logos:** on Apple TV, iPhone and iPad a movie or show's page shows
-  the title's own artwork logo in place of its name. The name stays when there
-  is no logo in English or without a language, when it cannot be loaded, or
-  when it would be hard to read on the page. Existing libraries gain logos in
-  the background, without a refresh.
+- **Title logos:** on the web, Android, Android TV, Apple TV, iPhone and iPad a
+  movie or show's page shows the title's own artwork logo in place of its name.
+  The name stays when there is no logo in English or without a language, when
+  it cannot be loaded, or when it would be hard to read on the page. Existing
+  libraries gain logos in the background, without a refresh.
 - **Item detail:** backdrop, poster, clickable breadcrumb (Home / Show /
   Season), spec chips, overview, and labeled Video, Dolby Vision (profile, base
   layer, every metadata level, including ones Cinema cannot read) and File facts

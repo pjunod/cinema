@@ -374,7 +374,7 @@ internal fun DetailContent(
                     Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.Top) {
                         NetworkImage(imageUrl(item.poster ?: item.backdrop), Modifier.width(if (formFactor == FormFactor.Television) 160.dp else 82.dp).aspectRatio(2f / 3f).clip(MaterialTheme.shapes.medium))
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(item.title, style = MaterialTheme.typography.headlineMedium)
+                            DetailTitle(item, titleLogoSize(formFactor)) { Text(item.title, style = MaterialTheme.typography.headlineMedium) }
                             Text(metaLine(item, best?.duration_ms ?: durationMs), color = Muted, style = MaterialTheme.typography.bodySmall)
                             best?.let { file ->
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {

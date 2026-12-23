@@ -166,7 +166,9 @@ BUILD_SPECS = {
     # recipe changes.
     # Season air dates add their Node test to web-unit-check; no native recipe
     # changes.
-    'Makefile': '3f80dde42d5a38bf1b76baf6d9af0261cdd795337cb9f0cc123bd023e8b56410',
+    # Title logos add their Node test to web-unit-check and their browser journey
+    # to the browser recipe; no native recipe changes.
+    'Makefile': '4e37f07cadbdadd62c78c3b9c4d70ea7bc8f81e79578312e55aea31c538de524',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

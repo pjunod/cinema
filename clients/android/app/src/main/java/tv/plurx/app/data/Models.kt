@@ -125,6 +125,8 @@ data class Item(
     val overview: String? = null,
     val poster: String? = null,
     val backdrop: String? = null,
+    /** The title's own artwork logo, on a movie or show's detail only. */
+    val logo: String? = null,
     val season_number: Int? = null,
     val episode_number: Int? = null,
     val air_date: String? = null,
