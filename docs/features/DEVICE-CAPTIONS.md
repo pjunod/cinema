@@ -116,12 +116,15 @@ soundtrack changes, retries, notices and download consent are those above.
   - A refusal is remembered for that recognizer version, outside backups, and
     device captions are not offered again on it. Where the version cannot be
     read, it is remembered until the app process ends.
-- What remains possible on such a device: it can hear the room during the clip
-  check, from its start until it first answers. There is no time limit, so one
-  that never answers listens until captions are turned off or cannot be drawn.
-  It could also pass the check if it read the pipe and the room happened to say
-  the words. A recognizer that reads all the audio and records the microphone
-  as well is not detectable.
+- No recognition stays open longer than its audio plus 15 seconds. At that
+  deadline the recognizer is destroyed. An unanswered clip check is a refusal;
+  an unanswered film window is retried if its audio was read, and refused if not.
+- What remains possible on such a device: it can hear the room during the one
+  clip check, until it answers and for **at most 26 seconds** (11 s clip plus
+  15 s), or **31.4 seconds** where memory pages are 16 KiB (the clip is padded
+  to 16.4 s). The time counts while the device is awake. It could also pass the
+  check if it read the pipe and the room happened to say the words. A recognizer
+  that reads all the audio and records the microphone as well is not detectable.
 - **Plain warning, unverified:** the system microphone indicator and the Privacy
   Dashboard may show plurx using the microphone while captions are recognized.
 

@@ -2,6 +2,7 @@ package tv.plurx.app.player
 
 import android.speech.SpeechRecognizer
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -21,9 +22,26 @@ internal class DeviceSpeechNotRead(message: String = NOT_READ) : DeviceSpeechRef
     companion object {
         const val NOT_READ = "this device's recognizer did not read the supplied audio."
         const val WRONG_WORDS = "this device's recognizer did not transcribe the supplied clip."
+        const val NO_ANSWER = "this device's recognizer did not finish transcribing the supplied clip in time."
         const val REFUSED_BEFORE = "This device's speech recognizer did not use the audio it was given."
     }
 }
+
+/**
+ * The recognizer read the audio but had not answered by the deadline. A film
+ * window is retried; the proof clip is refused.
+ */
+internal class DeviceRecognitionExpired : IOException("the recognizer did not answer in time")
+
+/**
+ * How long past its audio's own length a recognition may stay open. A
+ * recognizer may read no faster than real time, so the audio's duration is the
+ * floor; this covers starting it, loading its model on a slow television box,
+ * and finishing the last words after the audio ends. Fifteen seconds is a
+ * judgement, not a measurement on a device. It also bounds how long a
+ * recognizer that ignores the supplied audio can listen.
+ */
+internal const val DEVICE_RECOGNITION_MARGIN_MS = 15_000L
 
 internal interface DeviceRecognizerEvents {
     fun segment(text: String, parts: List<DeviceRecognizedPart>)
@@ -101,6 +119,10 @@ internal class DeviceAudioFeed(private val audio: WritableByteChannel, private v
  *   window is not transcribed and is retried;
  * - no more than the pipe holds: it may be listening to something else, so it
  *   is destroyed at once and refused.
+ *
+ * Nothing stays open past the audio's duration plus
+ * [DEVICE_RECOGNITION_MARGIN_MS]: an unanswered recognition is destroyed, then
+ * retried if the audio was read ([DeviceRecognitionExpired]) and refused if not.
  */
 internal suspend fun deviceRecognition(
     port: DeviceRecognizerPort,
@@ -112,8 +134,9 @@ internal suspend fun deviceRecognition(
     val audio = if (pcm.size < port.pipeBytes * 2) pcm.copyOf(port.pipeBytes * 2) else pcm
     val call = port.open()
     val feed = DeviceAudioFeed(call.audio, audio)
+    val deadlineMs = audio.size / DeviceCaptionAudio.BYTES_PER_MS + DEVICE_RECOGNITION_MARGIN_MS
     try {
-        return suspendCancellableCoroutine { waiting ->
+        return withTimeoutOrNull(deadlineMs) { suspendCancellableCoroutine { waiting ->
             val collector = DeviceRecognitionCollector(tag, audio.size / DeviceCaptionAudio.BYTES_PER_MS)
             fun fail(error: Exception) {
                 if (waiting.isActive) waiting.resumeWithException(error)
@@ -164,7 +187,7 @@ internal suspend fun deviceRecognition(
             })
             feed.start()
             onFeed(feed)
-        }
+        } } ?: throw if (feed.written > port.pipeBytes) DeviceRecognitionExpired() else DeviceSpeechNotRead()
     } finally {
         feed.stop()
         call.destroy()
@@ -247,7 +270,14 @@ internal class DeviceRecognizerProof(
             DeviceRecognizerVerdict.Proven -> if (!again) return emptyList()
             null -> Unit
         }
-        val words = checked(recognise)
+        val words = try {
+            checked(recognise)
+        } catch (_: DeviceRecognitionExpired) {
+            // Unlike a film window, the check is not retried: each try is
+            // another stretch in which the recognizer could be listening.
+            record(DeviceRecognizerVerdict.Refused)
+            throw DeviceSpeechNotRead(DeviceSpeechNotRead.NO_ANSWER)
+        }
         if (!deviceProofHeard(words)) {
             record(DeviceRecognizerVerdict.Refused)
             throw DeviceSpeechNotRead(DeviceSpeechNotRead.WRONG_WORDS)

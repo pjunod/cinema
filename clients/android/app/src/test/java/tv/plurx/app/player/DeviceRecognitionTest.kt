@@ -4,6 +4,7 @@ import android.speech.SpeechRecognizer
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -141,6 +142,48 @@ class DeviceRecognitionTest {
         pipe.source().close()
     }
 
+    /** A recognition nobody answers, after the far end read [reads] bytes. */
+    private fun TestScope.unanswered(reads: Int, bytes: Int, deadlineMs: Long,
+        recognise: suspend (suspend () -> List<DeviceWord>) -> List<DeviceWord> = { it() },
+    ): Pair<Throwable?, Recognizer> {
+        val channel = Channel(reads, PIPE)
+        val recognizer = Recognizer(channel)
+        val result = async { runCatching { recognise { deviceRecognition(recognizer, ByteArray(bytes), "en-US") } } }
+        runCurrent()
+        assertTrue(channel.still.await(5, TimeUnit.SECONDS))
+        Thread.sleep(20)
+        advanceTimeBy(deadlineMs - 1)
+        runCurrent()
+        assertTrue("still listening just before the deadline", !result.isCompleted && !recognizer.destroyed)
+        advanceTimeBy(1)
+        runCurrent()
+        val done = result.isCompleted
+        if (!done) result.cancel()
+        assertTrue("still listening at the deadline", done)
+        return result.getCompleted().exceptionOrNull() to recognizer
+    }
+
+    @Test
+    fun aRecognitionNobodyAnswersEndsAtItsDeadline() = runTest {
+        // Thirty seconds of audio, read no faster than real time, and the margin.
+        val (read, first) = unanswered(SIZE, SIZE, 45_000)
+        assertTrue("$read", read is IOException)
+        assertTrue(first.destroyed)
+        val (unread, second) = unanswered(0, SIZE, 45_000)
+        assertTrue("$unread", unread is DeviceSpeechNotRead)
+        assertTrue(second.destroyed)
+    }
+
+    @Test
+    fun aProofClipNobodyAnswersIsRefusedEvenThoughItWasRead() = runTest {
+        val proof = DeviceRecognizerProof(Book(), identity = { "vendor/.Recognizer@1" })
+        // The bundled clip is eleven seconds.
+        val (failure, recognizer) = unanswered(CLIP, CLIP, 26_000) { proof.prove(recognise = it) }
+        assertTrue("$failure", failure is DeviceSpeechNotRead)
+        assertTrue(recognizer.destroyed)
+        assertEquals(DeviceRecognizerVerdict.Refused, proof.verdict())
+    }
+
     private class Book : DeviceRecognizerBook {
         val held = mutableMapOf<String, DeviceRecognizerVerdict>()
         override fun read(key: String) = held[key]
@@ -190,5 +233,6 @@ class DeviceRecognitionTest {
     private companion object {
         const val PIPE = 65_536
         const val SIZE = 960_000
+        const val CLIP = 352_000
     }
 }
