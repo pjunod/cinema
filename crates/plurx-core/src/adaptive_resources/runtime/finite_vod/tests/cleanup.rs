@@ -445,8 +445,10 @@ fn fixture_request(
         rebound: None,
         rendition_id: "original-finite".into(),
         generation_epoch,
+        // As in production: an encode is bound to its own rendition key, an
+        // indexed copy to the digest of its command.
         recipe_source_binding: indexed_binding
-            .map_or_else(|| "actual-original-source".into(), hex::encode),
+            .map_or_else(|| "original-finite".into(), hex::encode),
         command,
         producer,
         sources: vec![FiniteSourceRequest {

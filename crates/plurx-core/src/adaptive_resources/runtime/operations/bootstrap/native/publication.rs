@@ -650,6 +650,22 @@ impl NodeResourceRuntime {
                     .ok_or(OperationError::State)?,
                 directory,
             )?;
+            #[cfg(all(
+                test,
+                feature = "fixtures",
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            super::super::super::native_result_fixture::bind_output(
+                member,
+                publication.output,
+                publication.io_id.uuid(),
+                publication
+                    .pending
+                    .as_ref()
+                    .expect("same original publication job")
+                    .id(),
+            );
             self.release_native_entry(role.binding, None, enter)?;
         }
         publication.join().await?;

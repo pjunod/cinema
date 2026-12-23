@@ -226,10 +226,10 @@ attempt stays fully charged by this rule, because files outlive the proof. A
 daemon that was not PID 1 proves nothing on the same boot.
 
 **Amendment, 2026-12-23 — the output of an encode or a rolling copy whose
-container ended is removed at the next start.** This applies to a software root
-on the same boot, and only to removal: output of the ended run is never served or
-continued. The old daemon must have been the init of the PID namespace that
-ended.
+container ended is removed at the next start.** An indexed copy counts as an
+encode. This applies to a software root on the same boot, and only to removal:
+output of the ended run is never served or continued. The old daemon must have
+been the init of the PID namespace that ended.
 
 An uncontained root's own record names its PID namespace, and that must be the
 one that ended. A contained root ("native" in the code: launched into a cgroup of

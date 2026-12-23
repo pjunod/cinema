@@ -958,7 +958,7 @@ pub(crate) fn prove_previous_fixed_root_exit(
             v2::VodActor::VodGenerationV1,
             v2::scratch::OutputNamingV1::FiniteVodMetadataV2 { .. }
             | v2::scratch::OutputNamingV1::StaticArtifactV1 { .. },
-        ) => task.source_association.recipe_source_binding == scratch.rendition_id,
+        ) => super::container_exit::finite_output_is_bound(task, scratch, namespace_ended),
         // Only the end of a whole namespace also ends what a copy root could
         // have started. Its rendition has a recipe key of its own.
         #[cfg(target_os = "linux")]

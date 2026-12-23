@@ -112,6 +112,10 @@ fn moment(writer: &str) -> &str {
 async fn encode(root: &Path, moment: &str) {
     let (runtime, mut owner, preparation, member) =
         original_software_fixture_selected(root, complete_output_plan(), contained().as_deref());
+    // Every other file is on disk before the encoder's own first segment.
+    let segment = v2::scratch::OutputKey::Segment { index: 0 };
+    let write = matches!(moment, "write" | "unfinished-write")
+        .then(|| Gate::install_output(member, segment));
     let mut events = owner.take_events().expect("producer events");
     #[cfg(target_arch = "x86_64")]
     if moment == "hidden-namespace" {
@@ -136,6 +140,15 @@ async fn encode(root: &Path, moment: &str) {
             None => panic!("the encode ended without output"),
         }
     }
+    if let Some(gate) = write {
+        tokio::time::timeout_at(deadline().into(), gate.reached())
+            .await
+            .expect("the first segment of the encode");
+        if moment == "unfinished-write" {
+            unfinish(root, segment, gate.identity().0);
+        }
+        wait_for_the_kill(root).await;
+    }
     let init = quiet_with_output(&preparation, member).await;
     if let Some(gate) = retirement_gate(moment, member) {
         signal_encoder(libc::SIGCONT);
@@ -146,9 +159,7 @@ async fn encode(root: &Path, moment: &str) {
         }
         wait_for_the_kill(root).await;
     }
-    // Nothing of the encoder itself has this name.
-    let output = v2::scratch::OutputKey::IdentityMetadata;
-    wait_in(moment, root, &runtime, &preparation, member, init, output).await;
+    wait_in(moment, root, &runtime, &preparation, member, init).await;
 }
 
 async fn prepared_copy(
@@ -201,9 +212,10 @@ async fn copy(root: &Path, moment: &str) {
         }
         wait_for_the_kill(root).await;
     }
-    let output = v2::scratch::OutputKey::Playlist;
     if matches!(moment, "write" | "unfinished-write") {
-        // The second one replaces it, which puts two files under one name.
+        // The daemon writes the playlist of a copy, not its producer. The
+        // second one replaces it, which puts two files under one name.
+        let output = v2::scratch::OutputKey::Playlist;
         let mut playlist = b"#EXTM3U\n".to_vec();
         let id = runtime
             .queue_scratch_publication_wait(
@@ -220,8 +232,9 @@ async fn copy(root: &Path, moment: &str) {
             .publish_scratch_output(&preparation, 0, member, id, deadline())
             .await
             .expect("first playlist on disk");
+        replace_playlist(moment, root, &runtime, &preparation, member).await;
     }
-    wait_in(moment, root, &runtime, &preparation, member, init, output).await;
+    wait_in(moment, root, &runtime, &preparation, member, init).await;
 }
 
 /// A step of the daemon's own cleanup of the job.
@@ -235,6 +248,45 @@ fn retirement_gate(moment: &str, member: Uuid) -> Option<Gate> {
     Some(Gate::install_next(kind, member))
 }
 
+/// Put the file of a write in flight back to where it was just before the
+/// rename.
+fn unfinish(root: &Path, output: v2::scratch::OutputKey, io: Uuid) {
+    let (child, name) = (output_directory(root), output.file_name());
+    let unfinished = format!(".{name}.{io}.tmp");
+    std::fs::rename(child.join(name), child.join(unfinished)).expect("its file");
+}
+
+/// Wait for the kill in the replacement of the playlist.
+async fn replace_playlist(
+    moment: &str,
+    root: &Path,
+    runtime: &Arc<NodeResourceRuntime>,
+    preparation: &OwnedPreparation,
+    member: Uuid,
+) {
+    let output = v2::scratch::OutputKey::Playlist;
+    let current = output_directory(root).join(output.file_name());
+    let old = root.join("old-output");
+    std::fs::hard_link(&current, &old).expect("the replaced file");
+    let mut payload = b"written at the kill".to_vec();
+    let id = runtime
+        .queue_scratch_publication_wait(preparation, 0, member, output, &mut payload, deadline())
+        .await
+        .expect("a write");
+    let gate = Gate::install(Kind::Publication, id);
+    let mut write =
+        Box::pin(runtime.publish_scratch_output(preparation, 0, member, id, deadline()));
+    tokio::select! {
+        result = &mut write => panic!("the write was not held: {result:?}"),
+        _ = gate.reached() => {}
+    }
+    if moment == "unfinished-write" {
+        unfinish(root, output, id);
+        std::fs::rename(&old, current).expect("the replaced file");
+    }
+    wait_for_the_kill(root).await;
+}
+
 /// Start the named operation and wait for the kill before the journal has its
 /// result. Its native work is done, because that is where the gate is.
 async fn wait_in(
@@ -244,47 +296,9 @@ async fn wait_in(
     preparation: &OwnedPreparation,
     member: Uuid,
     init: u64,
-    output: v2::scratch::OutputKey,
 ) {
     match moment {
         "quiet" | "hidden-namespace" => wait_for_the_kill(root).await,
-        "write" | "unfinished-write" => {
-            let child = output_directory(root);
-            let name = output.file_name();
-            let old = root.join("old-output");
-            let replaces = child.join(&name).exists();
-            if replaces {
-                std::fs::hard_link(child.join(&name), &old).expect("the replaced file");
-            }
-            let mut payload = b"written at the kill".to_vec();
-            let id = runtime
-                .queue_scratch_publication_wait(
-                    preparation,
-                    0,
-                    member,
-                    output,
-                    &mut payload,
-                    deadline(),
-                )
-                .await
-                .expect("a write");
-            let gate = Gate::install(Kind::Publication, id);
-            let mut write =
-                Box::pin(runtime.publish_scratch_output(preparation, 0, member, id, deadline()));
-            tokio::select! {
-                result = &mut write => panic!("the write was not held: {result:?}"),
-                _ = gate.reached() => {}
-            }
-            if moment == "unfinished-write" {
-                // Back to where the disk was just before the rename.
-                let unfinished = format!(".{name}.{id}.tmp");
-                std::fs::rename(child.join(&name), child.join(unfinished)).expect("its file");
-                if replaces {
-                    std::fs::rename(&old, child.join(&name)).expect("the replaced file");
-                }
-            }
-            wait_for_the_kill(root).await;
-        }
         "sync" => {
             let id = runtime
                 .queue_scratch_sync_wait(
@@ -670,7 +684,9 @@ async fn hold(root: &Path, kind: &str) {
                 .expect("one output file")
                 .expect("output file")
                 .path();
-            let kept = root.join("original-file");
+            let kept = root.join("original");
+            std::fs::create_dir(&kept).expect("its place");
+            let kept = kept.join(file.file_name().expect("its name"));
             std::fs::rename(&file, &kept).expect("original moved away");
             std::fs::copy(&kept, &file).expect("same bytes");
         }
@@ -708,6 +724,38 @@ async fn hold(root: &Path, kind: &str) {
     let (phase, holders) = row(root);
     assert_ne!(phase, "settled", "{kind}");
     assert_eq!(holders, 0, "{kind}: nothing is adopted");
+}
+
+/// Take back what [`hold`] did to the output. The next start then settles the
+/// job, so nothing else kept it.
+fn undo(root: &Path, kind: &str) {
+    let renditions = root.join("renditions");
+    let child = output_directory(root);
+    let original = root.join("original");
+    match kind {
+        "replaced-directory" => {
+            std::fs::remove_dir_all(&child).expect("the replacement");
+            std::fs::rename(&original, &child).expect("the original");
+        }
+        "replaced-root" => {
+            let original = root.join("original-root");
+            let name = child.file_name().expect("output name");
+            std::fs::rename(&child, original.join(name)).expect("the output");
+            std::fs::remove_dir(&renditions).expect("the replacement");
+            std::fs::rename(&original, &renditions).expect("the original");
+        }
+        "replaced-file" => {
+            let entry = std::fs::read_dir(&original).expect("the original").next();
+            let file = entry.expect("one file").expect("its entry");
+            std::fs::rename(file.path(), child.join(file.file_name())).expect("the original");
+        }
+        "foreign-file" | "foreign-file-in-a-copy" => {
+            std::fs::remove_file(child.join("foreign")).expect("the foreign file");
+        }
+        // These ended with the container that was refused.
+        "restarted-daemon-not-init" | "other-disk" | "mounted-directory" => {}
+        other => panic!("{other} cannot be taken back"),
+    }
 }
 
 /// Run `writer` in a container until its output is on disk, then kill it.
@@ -883,6 +931,12 @@ fn an_unproven_end_or_another_identity_keeps_the_output_and_its_charge() {
     ] {
         let (root, _first) = killed_container(writer);
         restart(root.path(), restarted);
+        let (_, kind) = restarted.rsplit_once(':').expect("a held case");
+        if kind != "owner-not-init" {
+            undo(root.path(), kind);
+            restart(root.path(), "settle");
+            only_the_bystander_is_left(root.path(), kind);
+        }
     }
 }
 
@@ -1107,9 +1161,41 @@ fn settles_here(root: &Path, case: &str) {
 
 #[test]
 fn recorded_container_end_removes_the_output_and_returns_its_charge() {
-    for writer in ["encode", "encode+unfinished-write", "copy+read"] {
+    for writer in [
+        "encode",
+        "encode+write",
+        "encode+unfinished-write",
+        "encode+sync",
+        "encode+reader",
+        "encode+read",
+    ] {
         let root = killed_daemon(writer, Recorded::ContainerEnded);
         settles_here(root.path(), writer);
+    }
+}
+
+#[test]
+fn recorded_container_end_removes_the_output_of_a_rolling_copy() {
+    for writer in [
+        "copy",
+        "copy+write",
+        "copy+unfinished-write",
+        "copy+sync",
+        "copy+reader",
+        "copy+read",
+    ] {
+        let root = killed_daemon(writer, Recorded::ContainerEnded);
+        settles_here(root.path(), writer);
+    }
+}
+
+#[test]
+fn recorded_container_end_finishes_a_removal_that_was_in_flight() {
+    for writer in ["encode", "copy"] {
+        for moment in ["remove-files", "remove-directory", "close-handles"] {
+            let root = killed_daemon(&format!("{writer}+{moment}"), Recorded::ContainerEnded);
+            settles_here(root.path(), &format!("{writer}: {moment}"));
+        }
     }
 }
 
@@ -1138,6 +1224,8 @@ fn recorded_container_end_keeps_output_that_is_not_the_recorded_one() {
     ] {
         let root = killed_daemon(writer, Recorded::ContainerEnded);
         restart_here(&mut step(root.path(), &format!("hold:{kind}")));
+        undo(root.path(), kind);
+        settles_here(root.path(), kind);
     }
 }
 

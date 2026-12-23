@@ -28,13 +28,33 @@ mod native;
 pub(super) use native::close_previous;
 
 fn fixed_executable_binding(value: &str) -> bool {
-    let Some(hex) = value.strip_prefix("software-avc-executable-sha256:") else {
-        return false;
-    };
+    value
+        .strip_prefix("software-avc-executable-sha256:")
+        .is_some_and(is_sha256)
+}
+
+fn is_sha256(hex: &str) -> bool {
     hex.len() == 64
         && hex
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+/// Whether the source of a finite job is bound to the output that it writes.
+///
+/// An encode is bound by its rendition key. An indexed copy is bound by the
+/// digest of its command instead. That is enough only to remove its output,
+/// so only if `namespace_ended`.
+pub(super) fn finite_output_is_bound(
+    task: &v2::VodOutputTask,
+    plan: &ScratchPlanV3,
+    namespace_ended: bool,
+) -> bool {
+    let binding = &task.source_association.recipe_source_binding;
+    *binding == plan.rendition_id
+        || (namespace_ended
+            && indexed_recovery::is_single_indexed_output(&plan.outputs)
+            && is_sha256(binding))
 }
 
 /// The PID namespace and the executable of a job's root process.

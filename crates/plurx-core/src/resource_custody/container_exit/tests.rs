@@ -320,6 +320,44 @@ fn a_contained_root_ends_only_with_its_daemons_namespace() {
     assert_eq!(recorded(&root, &daemon, false), known("7:1"));
 }
 
+/// The bindings are those that the constructors of the three jobs write.
+#[test]
+fn a_finite_job_is_bound_by_its_rendition_key_or_by_its_indexed_command() {
+    let (manifest, _, _) = v2::tests::never_acquired_v3_fixture();
+    let find = |member: &v2::MemberPlan| match member {
+        v2::MemberPlan::ScratchAssetsV3 { plan, .. } => Some(plan.clone()),
+        _ => None,
+    };
+    let mut plan = manifest.members.iter().find_map(find).unwrap();
+    let find = |member: &v2::MemberPlan| match member {
+        v2::MemberPlan::VodOutputTaskV1 { task, .. } => Some(task.clone()),
+        _ => None,
+    };
+    let mut task = manifest.members.iter().find_map(find).unwrap();
+    let digest = "7a".repeat(32);
+    let mut bound = |binding: &str, encoded_process, segments, ended| {
+        task.source_association.recipe_source_binding = binding.into();
+        plan.rendition_id = "key".into();
+        plan.outputs.naming = OutputNamingV1::FiniteVodMetadataV2 { encoded_process };
+        plan.outputs.first_segment = 0;
+        plan.outputs.segment_end_exclusive = segments;
+        finite_output_is_bound(&task, &plan, ended)
+    };
+    for ended in [false, true] {
+        assert!(bound("key", true, 40, ended), "an encode");
+        assert!(!bound("other", true, 40, ended));
+        assert!(!bound(&digest, true, 1, ended), "no indexed copy");
+        // A process that may be alive keeps an indexed copy, as before.
+        assert_eq!(bound(&digest, false, 1, ended), ended, "an indexed copy");
+        assert!(
+            !bound(&digest, false, 2, ended),
+            "more than its one segment"
+        );
+        assert!(!bound(&digest.to_uppercase(), false, 1, ended));
+        assert!(!bound("other", false, 1, ended));
+    }
+}
+
 /// The kernel hides the namespace of a child that the daemon may not trace.
 /// Such a child still launches.
 #[test]
