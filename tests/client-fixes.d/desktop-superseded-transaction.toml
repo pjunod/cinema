@@ -1,0 +1,18 @@
+# A restart that ended was replaced by a later transaction, but both trays kept
+# polling the old ID and held their controls until relaunch.
+[[fixes]]
+id = "desktop.macos-superseded-transaction"
+commits = ["6bb2049eafbc0d139f986bbf1227ed55cfdd0b9a"]
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "snapshot.update?.transactionId == transaction {"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "func testSupersededTransactionReleasesTheControls()"
+
+[[fixes]]
+id = "desktop.tray-core-superseded-transaction"
+commits = []
+supplements = "desktop.macos-superseded-transaction"
+source = "crates/plurx-tray/src/core.rs"
+source_anchor = "if superseded && still_shown {"
+test = "crates/plurx-tray/src/tests.rs"
+test_anchor = "fn superseded_transaction_releases_the_controls()"
