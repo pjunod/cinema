@@ -764,9 +764,11 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
             }
             // A stale-FEL title the stale pass listed: requested and claimed
             // in one turn, alternating with the maintenance walk so neither
-            // starves the other. A turn that cannot start falls through.
+            // starves the other. A turn that cannot start falls through. The
+            // pass runs first, so a restarted node's first turn has a listing.
             #[cfg(target_os = "linux")]
             if title.is_none() && refit.is_none() && !decision_read {
+                box_background_work(|| title_work::refresh_stale_fel_titles(&state)).await;
                 if !prefer_requalify {
                     prefer_requalify = true;
                 } else if let Some(file_id) = state.transcode.next_fel_requalification() {

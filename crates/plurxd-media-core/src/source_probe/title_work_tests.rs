@@ -1134,6 +1134,31 @@ fn requalify_turns_wait_for_the_probe_boundary_and_resume_after_a_yield() {
     assert!(turn.contains("prefer_requalify = work.is_none();"));
     assert!(source[boundary..requalify]
         .contains("if !prefer_requalify {\n                    prefer_requalify = true;"));
+    // The pass that fills the listing runs before the turn is chosen, never
+    // inside a maintenance turn that goes on to claim another title: a
+    // restarted node's first turn would otherwise go to that title.
+    let refresh = source
+        .find("title_work::refresh_stale_fel_titles(&state)")
+        .expect("stale listing refresh");
+    let next = source
+        .find("state.transcode.next_fel_requalification()")
+        .expect("requalify listing read");
+    assert!(boundary < refresh && refresh < next && next < requalify);
+    let work = include_str!("title_work.rs");
+    assert_eq!(work.matches("stale_fel_pass(state, &tools").count(), 1);
+    let pass = work
+        .split("async fn refresh_stale_fel_titles(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("stale listing refresh body");
+    let started = pass
+        .find("fel_stale_pass_started()")
+        .expect("spends the interval");
+    assert!(pass.contains("stale_fel_pass(state, &tools"));
+    assert!(
+        !pass[started..].contains("return"),
+        "only a started pass spends it"
+    );
     let yielded = source
         .find("fel_requalification_yielded(file_id)")
         .expect("a yielded Requalify keeps its reopen");
