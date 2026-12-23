@@ -75,6 +75,23 @@ class Presentation(unittest.TestCase):
         native.update(active=True, generation=True)
         self.assertIsNone(probe.observations(props)["el_composed"])
 
+    def test_reconstruction_without_physical_mapping(self):
+        native = {"active": False, "generation": 0, "enhancement-layer-composed": True,
+                  "enhancement-layer-nlq-active": True, "physical-mapped": False}
+        props = {"native-dovi-target-state": native}
+        result = probe.observations(props)
+        self.assertIs(result["physical_mapped"], False)
+        self.assertIs(result["el_composed"], True)
+        self.assertIs(result["el_nlq_active"], True)
+        for invalid in (0, None, "false", True):
+            native["physical-mapped"] = invalid
+            self.assertIsNone(probe.observations(props)["el_composed"])
+        native.update({"physical-mapped": True, "active": True, "enhancement-layer-composed": False})
+        result = probe.observations(props)
+        self.assertIs(result["physical_mapped"], True)
+        self.assertIs(result["el_composed"], False)
+        self.assertIsNone(result["el_nlq_active"])
+
     def test_renderer_import_paths_and_counters_are_reported_as_read(self):
         state = {"generation": 3, "renders": 900, "composed-fresh": 400, "composed-reused": 380,
                  "base-path": "hwdec", "base-hwdec": "vaapi", "base-source-format": "vaapi",

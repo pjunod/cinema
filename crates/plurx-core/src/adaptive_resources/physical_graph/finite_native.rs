@@ -199,7 +199,7 @@ fn check_kernel_task_capacity(
     if original.resources.processes != 1
         || state
             .capacity_observed_at
-            .is_none_or(|at| at.elapsed() > super::super::finalization_support::FRESH_FOR)
+            .is_none_or(|at| state.evidence_age(at) > super::super::finalization_support::FRESH_FOR)
         || !matches!(state.cap.kernel_tasks, Metric::Known(tasks) if tasks >= required_tasks)
         || !matches!(state.cap.memory_bytes, Metric::Known(bytes) if bytes >= state.used.peak_memory_bytes)
         || !matches!(state.cap.handles, Metric::Known(handles) if handles >= state.used.handles)

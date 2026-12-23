@@ -628,7 +628,7 @@ No secret and no digest beyond an eight-character fingerprint is ever in it.
 | GET | `/api/v1/system/https` | admin | Addressed-node saved, desired and actually active HTTPS configuration, decimal-string revision, environment overrides and loaded public certificate facts; no-store |
 | PUT | `/api/v1/system/https` | admin | Saves restart-only node-local HTTPS intent with required node identity and revision guards; 16 KiB JSON, no forwarding or replicated settings |
 | GET | `/api/v1/system/https/certificate` | admin | Downloads only the loaded active public certificate chain as PEM; no-store, attachment, 404 when inactive |
-| GET | `/api/v1/system/io` | admin, or Curator's key (`monarr_api_key`) as `Authorization: Bearer` | How Cinema uses the library disks, in the shape Curator and Runner share: `devices` (one per NFS export, id in its `host:/path` form, `{device_id, label, kind:"nfs", state, stores:[{path, state, latency_ms, read_bps, write_bps, node, read_bytes_per_s, write_bytes_per_s, read_ms, write_ms}]}`, state `ok`/`strained`/`saturated`, the worst across nodes), `claims` (background reads, `{app, device_id, class, kind, bytes_est, started, ttl, node, title}`, `started` RFC 3339, `ttl` seconds), `generated_at` (RFC 3339) and `ttl_s` (60: older is unknown). Advisory; playback never waits on it |
+| GET | `/api/v1/system/io` | admin, or Curator's key (`monarr_api_key`) as `Authorization: Bearer` | How Cinema uses the library disks, in the shape Curator also serves (Curator reads this report; Runner is not a peer): `devices` (one per NFS export, id in its `host:/path` form, `{device_id, label, kind:"nfs", state, stores:[{path, state, latency_ms, read_bps, write_bps, node, read_bytes_per_s, write_bytes_per_s, read_ms, write_ms}]}`, state `ok`/`strained`/`saturated`, the worst across nodes), `claims` (background reads, `{app, device_id, class, kind, bytes_est, started, ttl, node, title}`, `started` RFC 3339, `ttl` seconds), `generated_at` (RFC 3339) and `ttl_s` (60: older is unknown). Advisory; playback never waits on it |
 | GET | `/api/v1/system/logs` | admin | Tail of the in-memory log ring |
 | GET | `/api/v1/system/playback-events` | admin | Node-local playback observations |
 | GET | `/api/v1/system/library-shape` | admin | Codec and HDR census over the library |
@@ -809,6 +809,10 @@ minute and anything shorter would be a lie dressed as a setting.
 applied at startup; `encoder_selected` and `tone_map` report what its probes
 actually selected. `hwaccel_requested` is the saved node preference, and
 `hwaccel_restart_required` distinguishes a pending change from active state.
+
+`decode_probe_identity` reports the node's current FFprobe binding. Its
+`state` is `bound` or `missing`. While missing, `reason` describes the discovery
+phase or failure. The `build_digest` is present once discovery succeeds.
 
 `resource_limits` reports node-local `available_threads`, `cpu_ns_per_second`,
 `memory_ceiling_bytes`, `open_file_ceiling` and `age_ms`. Dimensioned values use
@@ -2982,7 +2986,9 @@ the player's stage timeline (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md).
 `stage` is `first_frame` (waiting for the first frame), `qualifying` (waiting
 for the title's quality measurement), `preparing` (the processed trial) or
 `declined`; staged is the `prepare` action and active is
-`effective_processing`, so neither repeats here. `blocking` is
+`effective_processing`, so neither repeats here. A staged successor the server
+takes back before the switch (its capacity was needed, or it expired) is
+reported as `declined` with its reason. `blocking` is
 `{type: "job", kind, file_id, job_id?}` (the title scan, named for View job),
 `{type: "slot_trial"}` or `{type: "awaiting_first_frame"}`. It rides its own
 private header, so an older ingress drops it and the response is what it was.
@@ -3816,9 +3822,11 @@ create-or-join and retirement. A changed request returns `changed`; a successful
 repair returns `reconciled`. Re-preview after any interrupted batch. Applying
 while content analysis is disabled returns 409.
 
-Only queued fragment-index requests without a worker result are eligible.
-Current requests, running/submitted work, live playback interests, and worker
-retry deadlines are preserved. The engine comes from the target node's current
+Queued fragment-index requests without a worker result are eligible. So is a
+submitted request whose engine no reporting worker runs, while no worker owns its
+build: that build can never be claimed, even if it was waiting to retry. Current
+requests, running builds, other submitted work and live playback interests are
+preserved. The engine comes from the target node's current
 worker report, which must be less than 30 seconds old. Peers predating this
 field are unknown. Explicit `reassign_unavailable:true` permits moving unknown
 targets to the receiving node only when that node can access the source.
@@ -3829,7 +3837,10 @@ producer's expiry ownership and report `producer_owned`; a different generation
 alone does not make a playback request obsolete.
 
 The operation retains the predecessor with `request_reconciled`, subject to
-normal history retention, and does not delete artifacts or rewrite attempts.
+normal history retention, and does not delete artifacts. Replacing a submitted
+request cancels its build unless another request waits on it, and closes the
+attempt that staged it; finished attempts are not rewritten. A replaced request
+does not use up its generation, so returning to the old engine can queue it again.
 Ordinary successors join an identical existing generation. Forced successors
 retain rebuild intent and use a deterministic identity for safe retries, joining
 an active forced rebuild on the same target when its source, engine and video
@@ -4996,6 +5007,11 @@ returns `learner_route_ineligible` (§3.2).
 | GET | `/readyz` | none | Readiness |
 | GET | `/metrics` | none | Prometheus text exposition |
 
+A live `/healthz` response includes `x-plurx-ffprobe-identity` (`bound` or
+`missing`). For a missing binding it also includes
+`x-plurx-ffprobe-identity-reason`. The response still uses liveness status and
+the `ok` body.
+
 Every asset is embedded in the binary — the single-binary, works-offline
 promise, no CDN.
 
@@ -5489,9 +5505,12 @@ only.
 PlaybackInfo evaluates each direct profile independently, including bounded codec
 and container predicates, against the selected audio and coherent native probe.
 Unknown constraints refuse; missing known facts follow the pinned reference's
-required/optional rule. The stored exact probe is rechecked during admission
-and durable progress, so a rescan cannot change the negotiation's constraint
-basis while preserving size and modification time. Transcoded URLs are not
+required/optional rule. The FFprobe facts of the stored probe are rechecked
+during admission and durable progress, so a rescan cannot change the
+negotiation's constraint basis while preserving size and modification time.
+Measurements plurx adds to that document itself (its `plurx_` fields) do not
+end a play. One that also reclassifies the file, such as finding Dolby Vision
+in a file catalogued without it, does. Transcoded URLs are not
 advertised by this profile slice.
 
 Mapped artwork needs no login while the switch is on (approved 2026-10-03):

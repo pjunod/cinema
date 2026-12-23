@@ -161,7 +161,12 @@ BUILD_SPECS = {
     # native recipe changes.
     # The standalone default build chooses the daemon variant in the docker
     # and docker-up recipes; no native recipe changes.
-    'Makefile': '536ef5b0f3cd934c451f856c2b896d8c2896f61137eb0c596c2b20e215cc2632',
+    # The root layout cleanup moves the isolated Cargo workspaces from spikes/
+    # to tests/workspaces/ (manifest paths and comments only); no native
+    # recipe changes.
+    # Season air dates add their Node test to web-unit-check, and the slow-apply
+    # stage tests join cluster-wal-check; no native recipe changes.
+    'Makefile': 'b2a39b9c00dd22674df49cfb50864cdb0b5c85cb4b35ea3ce17e3c41cc096547',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -181,7 +186,8 @@ BUILD_SPECS = {
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
     # PR #1552: the tray build accepts --arch arm64 only (Intel Macs dropped).
-    'clients/server-tray/macos/build': 'c39dcb201d45bbace9cd3bb59dd4ea47620c031b6f4468472978bf3be4fd48ea',
+    # The root layout cleanup reads the icons from docs/brand/export (was brand/).
+    'clients/server-tray/macos/build': '961f9d0126f83664a763e54dcfaa327b63ab607ef05089e899899a0913b2ea23',
 }
 FAMILY_SPECS = {
     'tv_navigation': ['Makefile', 'clients/apple/project.yml', 'scripts/apple-tv-navigation-test',
@@ -193,7 +199,7 @@ INPUTS = {
         'validation/apple_simulator_runtime.py', CASE_TRANSCRIPT,
         *APPLE_EXTERNAL_INPUTS],
     'desktop_macos': COMMON + ['clients/server-tray/macos/**', 'LICENSE', 'VERSION', 'Cargo.toml',
-        'brand/export/icon*'],
+        'docs/brand/export/icon*'],
 }
 
 
@@ -589,7 +595,8 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # Reviewed required-journey addition: Playback info topics, paging and Back
 # keep native focus. Selection, parsing and simulator are unchanged; the
 # Makefile pin already separates receipts from before this runner.
-CASE_RUNNER_SHA256 = 'b679c8b7d78055ffa6fcb88bb3aeb2680f7f2e32730a0934607dc6ebf567136a'
+# The hold menu journey is the same kind of addition.
+CASE_RUNNER_SHA256 = 'bb13b03b1dd893e0a069e0aa542678d944761fd585ae6c206cc54214af5050eb'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing

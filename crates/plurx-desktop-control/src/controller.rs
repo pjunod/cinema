@@ -209,13 +209,24 @@ pub fn lifecycle(i: &InstallationV1, operation: Operation) -> Result<ControlResu
     require_owner(i)?;
     let store = TransactionStore::locked(i)?;
     if operation == Operation::Start {
-        if store.active()?.is_some_and(|j| !j.terminal()) {
-            return Err(Error::new(
-                ErrorCode::RecoveryRequired,
-                "unresolved transaction holds startup; run explicit recovery",
-            ));
+        // A journal that wants the server running stays until it is.
+        store.settle_unchanged(i, false)?;
+        if let Some(j) = store.active()?.filter(|j| !j.terminal()) {
+            if !transaction::starts_unchanged(i, &j) {
+                return Err(Error::new(
+                    ErrorCode::RecoveryRequired,
+                    transaction::recovery_message(
+                        i,
+                        &j,
+                        "unresolved transaction holds startup; run explicit recovery".into(),
+                    ),
+                ));
+            }
+            // Never start files that are not the ones the journal stopped.
+            transaction::verify_unchanged(i, &store, &j)?;
         }
         let after = supervisor::start(i)?;
+        store.settle_unchanged(i, after.process.is_some())?;
         return Ok(ControlResultV1::Operation {
             operation,
             service_state: after.state,
@@ -245,7 +256,7 @@ pub fn lifecycle(i: &InstallationV1, operation: Operation) -> Result<ControlResu
         })
     })();
     if let Err(e) = &result {
-        record_failure(&store, &mut j, e)?;
+        record_start_failure(i, &store, &mut j, e)?;
     }
     result
 }
@@ -323,10 +334,28 @@ fn wait_bound_ready(
             ),
         };
         if Instant::now() >= until {
-            return Err(Error::new(ErrorCode::RecoveryRequired, detail));
+            return Err(supervisor::explain_failed_start(i, detail));
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+/// A restart replaces nothing, so once its new daemon is up there is nothing to
+/// recover, however long it takes to become ready. An open journal would hold
+/// every later operation and the tray's controls. With no daemon the journal
+/// stays open: it is the only record that the server should be running.
+fn restart_is_over(j: &JournalV1, observed: &supervisor::Observation) -> bool {
+    j.operation == Operation::Restart && j.phase == Phase::Restoring && observed.process.is_some()
+}
+fn record_start_failure(
+    i: &InstallationV1,
+    store: &TransactionStore,
+    j: &mut JournalV1,
+    e: &Error,
+) -> Result<()> {
+    if supervisor::observe(i).is_ok_and(|observed| restart_is_over(j, &observed)) {
+        j.transition(Phase::Committed)?;
+    }
+    record_failure(store, j, e)
 }
 pub(crate) fn record_failure(store: &TransactionStore, j: &mut JournalV1, e: &Error) -> Result<()> {
     j.detail = Some(e.message.clone());
@@ -352,12 +381,18 @@ pub fn update_status(i: &InstallationV1, id: Option<&str>) -> Result<ControlResu
     }
     Ok(match j {
         None => update_result(UpdateState::Idle, None, None, None),
-        Some(j) => update_result(
-            j.state(),
-            j.target_version,
-            Some(j.transaction_id),
-            j.failed.then(|| "Operation requires inspection; authorized recovery CLI provides private diagnostics".into()),
-        ),
+        Some(j) => {
+            // A server restart that ended only outlasted its wait; an upgrade
+            // that failed and still committed keeps its caveat.
+            let needs_inspection =
+                j.failed && (j.phase != Phase::Committed || j.target_version.is_some());
+            let detail = needs_inspection.then(|| {
+                "Operation requires inspection; \
+                 authorized recovery CLI provides private diagnostics"
+                    .into()
+            });
+            update_result(j.state(), j.target_version, Some(j.transaction_id), detail)
+        }
     })
 }
 fn update_result(
@@ -772,29 +807,9 @@ pub fn recover(i: &InstallationV1, id: &str) -> Result<()> {
     let store = TransactionStore::locked(i)?;
     let mut j = store.recovery_target(i, id)?;
     if j.phase == Phase::ShutdownCommitted {
-        if i.current_version != j.old_version {
-            return Err(Error::new(
-                ErrorCode::RecoveryRequired,
-                "old binary identity changed; explicit repair required",
-            ));
-        }
-        let retained: InstallationV1 = store.dir(id)?.json("installation-before.json")?;
-        retained.validate()?;
-        if retained.installation_id != i.installation_id
-            || retained.current_commit != i.current_commit
-            || retained.current_version != j.old_version
-            || retained.owner_uid != i.owner_uid
-            || retained.service_uid != i.service_uid
-        {
-            return Err(Error::new(
-                ErrorCode::RecoveryRequired,
-                "retained installation identity changed; explicit repair required",
-            ));
-        }
+        transaction::verify_unchanged(i, &store, &j)?;
         transaction::revalidate_policy(i, &j)?;
-        let receipt: ShutdownReceiptV1 = i
-            .receipt_dir()?
-            .json(&format!("{}.json", j.transaction_id))?;
+        let receipt = transaction::shutdown_receipt(i, &j)?;
         let expected = j.process.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::UnsafeShutdown,
@@ -823,8 +838,14 @@ pub fn recover(i: &InstallationV1, id: &str) -> Result<()> {
             transaction::revalidate_policy(i, &j)?;
             if i.current_version != j.old_version { return Err(Error::new(ErrorCode::RecoveryRequired, "old binary identity changed; explicit repair required")); }
             j.transition(Phase::Restoring)?;
-            if j.initial_running && j.operation != Operation::Stop { authorize_start(&store, &mut j)?; supervisor::start(i)?; wait_ready(i, &j, None)?; }
-            j.transition(Phase::Committed)?; j.start_permit_expires = None; store.save(&j)
+            restart_unchanged(i, &store, &mut j)
+        }
+        Phase::Restoring if transaction::restores_unchanged(i, &j) => {
+            // No files are replaced under the recorded policy, so a config
+            // edited to repair the failed start does not hold it; the start
+            // itself still refuses a masked or externally managed service.
+            transaction::verify_unchanged(i, &store, &j)?;
+            restart_unchanged(i, &store, &mut j)
         }
         Phase::Restoring if i.method == InstallMethod::MacosNative && j.operation == Operation::Upgrade => {
             let result = restore_promoted_native(i, &store, &mut j);
@@ -846,6 +867,37 @@ pub fn recover(i: &InstallationV1, id: &str) -> Result<()> {
         }
         _ => Err(Error::new(ErrorCode::RecoveryRequired, format!("transaction at {:?} requires explicit exact package/closure repair and identity verification; no forced stop or automatic DB/Raft restore", j.phase))),
     }
+}
+
+/// The operator stopped the service and turned its startup off after `j`
+/// began. Finishing `j` must not start it again.
+fn disabled_since(j: &JournalV1, now: &supervisor::Observation) -> bool {
+    now.stopped()
+        && j.initial_startup.state == StartupState::Enabled
+        && now.startup.state == StartupState::Disabled
+}
+/// Finish a restoration that changed no files: start the daemon if it was
+/// meant to run and is not already up, then commit once it is ready.
+fn restart_unchanged(
+    i: &InstallationV1,
+    store: &TransactionStore,
+    j: &mut JournalV1,
+) -> Result<()> {
+    let result = (|| {
+        if transaction::wants_running(j) && !disabled_since(j, &supervisor::observe(i)?) {
+            authorize_start(store, j)?;
+            supervisor::request_start(i)?;
+            wait_ready(i, j, None)?;
+        }
+        j.transition(transaction::unchanged_outcome(j))?;
+        j.start_permit_expires = None;
+        j.detail = None;
+        store.save(j)
+    })();
+    if let Err(error) = &result {
+        record_start_failure(i, store, j, error)?;
+    }
+    result
 }
 
 fn restore_promoted_native(
@@ -901,6 +953,55 @@ fn restore_promoted_native(
 #[cfg(test)]
 mod readiness_tests {
     use super::*;
+
+    #[test]
+    fn recovery_leaves_a_service_disabled_after_the_restart_stopped() {
+        let mut j: JournalV1 = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "transaction_id": uuid::Uuid::new_v4().to_string(),
+            "installation_id": uuid::Uuid::new_v4().to_string(),
+            "operation": "restart", "old_version": "0.7.0", "target_version": null,
+            "phase": "restoring", "initial_running": true,
+            "initial_startup": {"state": "enabled", "detail": null},
+            "policy_revision": "fixture", "config_digest": "fixture",
+            "rollback": "binary_compatible"
+        }))
+        .expect("journal fixture");
+        let now = |startup| supervisor::Observation {
+            state: ServiceState::Stopped,
+            startup: StartupStateV1::new(startup),
+            process: None,
+            supervisor: SupervisorIdentityV1 {
+                kind: SupervisorKind::Systemd,
+                name: "fixture".into(),
+                invocation_id: String::new(),
+            },
+            policy_revision: "fixture".into(),
+        };
+        let mut up = now(StartupState::Enabled);
+        assert!(
+            !restart_is_over(&j, &up),
+            "with no daemon the journal still says one should run"
+        );
+        up.process = Some(process::KernelProcess {
+            pid: 1,
+            uid: 501,
+            generation: String::new(),
+        });
+        assert!(restart_is_over(&j, &up), "a slow daemon needs no recovery");
+        j.operation = Operation::Upgrade;
+        assert!(
+            !restart_is_over(&j, &up),
+            "an upgrade still has files to prove"
+        );
+        j.operation = Operation::Restart;
+        assert!(disabled_since(&j, &now(StartupState::Disabled)));
+        assert!(!disabled_since(&j, &now(StartupState::Enabled)));
+        j.initial_startup = StartupStateV1::new(StartupState::Disabled);
+        assert!(
+            !disabled_since(&j, &now(StartupState::Disabled)),
+            "a server started by hand was already disabled"
+        );
+    }
 
     #[test]
     fn matched_candidate_waits_for_readiness_and_mismatches_are_diagnosed() {

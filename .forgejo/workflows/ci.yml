@@ -95,10 +95,10 @@ jobs:
   scope:
     if: github.server_url != 'https://github.com'
     name: validation scope
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -301,10 +301,10 @@ jobs:
     name: mobile release version
     needs: scope
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.mobile_version == 'true')
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -337,10 +337,10 @@ jobs:
     if: github.server_url != 'https://github.com'
     name: structural gate
     needs: scope
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -364,11 +364,11 @@ jobs:
     if: github.server_url != 'https://github.com'
     name: fast policy and contract preflight
     needs: scope
-    # History and bounded TLC share this job; use high-cpu general workers.
-    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
+    # History and bounded TLC share the light class's largest container tier.
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 7g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -547,7 +547,7 @@ jobs:
     # lane. Fresh Firecracker workers pull this pinned image from the fleet registry.
     runs-on: [ci-nonvoter-compile-amd64]
     container:
-      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:9bb5c1d51f8b0269a1b58c7d8d2bfa8cab9610707453ff21cd6a2d54324ecac3
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:6c84c1b2165eeefc84dd3b69414db6f04a0f3c59ab578943c26dc64364471bbb
       options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
@@ -590,10 +590,10 @@ jobs:
       - name: Require the gate image built from this tree
         run: |
           set -eu
-          want="$(sha256sum Dockerfile.rust-gate | cut -d' ' -f1)"
+          want="$(sha256sum docker/Dockerfile.rust-gate | cut -d' ' -f1)"
           have="$(cat /etc/plurx/rust-gate-input 2>/dev/null || echo none)"
           if [ "$have" != "$want" ]; then
-            echo "::error::The pinned rust-gate image was built from Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
+            echo "::error::The pinned rust-gate image was built from docker/Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
             exit 1
           fi
           rustc --version | grep -F 'rustc 1.97.1 '
@@ -957,10 +957,10 @@ jobs:
       - cluster_store_legacy
       - cluster_store_shards
     if: github.server_url != 'https://github.com' && (always() && needs.scope.outputs.cluster_auth == 'true' && needs.preflight.outputs.store_retained != 'true')
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -1063,7 +1063,7 @@ jobs:
               fi
             fi
             if [ "$RUN_HIQLITE_SPIKE" = true ]; then
-              cargo clippy --locked --manifest-path spikes/hiqlite-m0/Cargo.toml \
+              cargo clippy --locked --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml \
                 --tests --no-deps -- -D warnings
               make hiqlite-spike
             fi
@@ -1096,7 +1096,7 @@ jobs:
           fi
           if [ "$RUN_HIQLITE_SPIKE" = true ]; then
             receipt+=(
-              --command "cargo clippy --locked --manifest-path spikes/hiqlite-m0/Cargo.toml --tests --no-deps -- -D warnings"
+              --command "cargo clippy --locked --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml --tests --no-deps -- -D warnings"
               --command "make hiqlite-spike"
             )
           fi
@@ -2944,10 +2944,10 @@ jobs:
       - apple
       - android_device
       - package_smoke
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -3174,10 +3174,10 @@ jobs:
     name: Rust coverage report
     needs: [scope, rust_coverage, cluster_store, cluster_daemon]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.measure_coverage == 'true')
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -3247,10 +3247,10 @@ jobs:
       - package_smoke
       - publish_main
       - pr_gate
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}

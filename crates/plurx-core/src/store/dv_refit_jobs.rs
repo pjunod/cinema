@@ -282,6 +282,32 @@ impl PublishRefitJob {
     }
 }
 
+/// Which way one demand page walks the titles that need a fit. Neither walk
+/// selects different titles: both reach every demanded title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefitWalk {
+    /// By file, after this file ID: the maintenance walk.
+    Files { after_file_id: i64 },
+    /// Most recently played, added or replaced first, after this position.
+    Recent { after: Option<RecentPosition> },
+}
+
+/// A title's place in [`RefitWalk::Recent`]: its `recent_at`, then its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecentPosition {
+    pub recent_at: i64,
+    pub file_id: i64,
+}
+
+impl RefitDemand {
+    pub fn recent_position(&self) -> RecentPosition {
+        RecentPosition {
+            recent_at: self.recent_at,
+            file_id: self.file_id,
+        }
+    }
+}
+
 /// A Profile 7 FEL title whose complete title facts are published and whose
 /// current fit, or terminal outcome, is missing or was read under an older
 /// title-scan generation.
@@ -294,6 +320,9 @@ pub struct RefitDemand {
     /// source change and scanner rebind.
     pub probe_revision: i64,
     pub probe_json: String,
+    /// When the title was last played by anyone, added, or its file replaced,
+    /// whichever is latest, in Unix seconds.
+    pub recent_at: i64,
     /// The video stream of the file's current table for this source, helper
     /// and fit version, when there is one (its generation is older).
     pub stored_video_index: Option<i64>,
@@ -444,8 +473,16 @@ fn fel_sql() -> String {
     )
 }
 
-/// Profile 7 FEL titles after `after_file_id`, in file order, whose complete
-/// title facts are published and that need the job or a rebind: no current
+/// When a title was last of interest: the latest play by any user, the item's
+/// addition, or its file's own modification time, which moves when a file is
+/// replaced. `scanned_at` moves with every reprobe, so it only bounds an mtime
+/// that lies in the future. The user join keeps the watch lookup on
+/// `watch_state`'s primary key.
+const RECENT_SQL: &str =
+    "max(i.added_at,min(f.mtime,f.scanned_at),COALESCE((SELECT max(w.updated_at)
+  FROM users u CROSS JOIN watch_state w ON w.user_id=u.id AND w.item_id=f.item_id),0))";
+
+/// A page of Profile 7 FEL titles in `walk`'s order whose complete title facts are published and that need the job or a rebind: no current
 /// table and no terminal outcome for this source, helper and fit version
 /// read under the current title-scan generation, and no attempt running.
 /// The complete title aggregate is a precondition, not part of the identity.
@@ -454,9 +491,24 @@ pub(super) async fn demands<T: QueueSql>(
     helper: &str,
     fit_version: &str,
     include_all: bool,
-    after_file_id: i64,
+    walk: RefitWalk,
     limit: u32,
 ) -> Result<Vec<RefitDemand>, StoreError> {
+    let (after_file_id, after_recent, position, order) = match walk {
+        RefitWalk::Files { after_file_id } => (
+            after_file_id,
+            None,
+            "ranked.file_id>json_extract($1,'$.after')",
+            "ranked.file_id",
+        ),
+        RefitWalk::Recent { after } => (
+            after.map_or(0, |at| at.file_id),
+            after.map(|at| at.recent_at),
+            "(json_extract($1,'$.after_recent') IS NULL
+  OR (ranked.recent_at,ranked.file_id)<(json_extract($1,'$.after_recent'),json_extract($1,'$.after')))",
+            "ranked.recent_at DESC,ranked.file_id DESC",
+        ),
+    };
     if !digest(helper)
         || !valid_fit_version(fit_version)
         || after_file_id < 0
@@ -473,7 +525,10 @@ pub(super) async fn demands<T: QueueSql>(
     };
     let sql = format!(
         r#"
-SELECT json_object('file_id',f.id,'source_size',f.size,'source_mtime',f.mtime,'probe_revision',d.revision,
+WITH ranked AS (SELECT f.id AS file_id,{RECENT_SQL} AS recent_at
+ FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id JOIN items i ON i.id=f.item_id
+ WHERE f.video_codec='hevc' AND f.dv_profile=7 AND f.dv_el_present=1)
+SELECT json_object('file_id',f.id,'recent_at',ranked.recent_at,'source_size',f.size,'source_mtime',f.mtime,'probe_revision',d.revision,
  'probe_json',f.probe_json,
  'stored_video_index',(SELECT t.video_index FROM background_dv_refit_titles t
   WHERE t.superseded_at_ms IS NULL AND {title}),
@@ -482,8 +537,8 @@ SELECT json_object('file_id',f.id,'source_size',f.size,'source_mtime',f.mtime,'p
  'queued',json((SELECT json_object('job_id',j.id,'identity',j.dedupe_key) FROM background_jobs j
   WHERE j.kind='dv_refit' AND j.state='queued' AND json_extract(j.payload_json,'$.file_id')=f.id
   ORDER BY j.created_at_ms,j.id LIMIT 1))) AS result_json
-FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
-WHERE f.id>json_extract($1,'$.after') AND {fel}
+FROM ranked JOIN files f ON f.id=ranked.file_id JOIN dv_title_jobs_demand d ON d.file_id=f.id
+WHERE {position} AND {fel}
  AND (json_extract($1,'$.all')=1 OR EXISTS(SELECT 1 FROM dv_conversions disk
   WHERE disk.file_id=f.id AND disk.state IN ('queued','running')))
  AND json_type(f.probe_json,'$.{complete}')='object' AND json_extract(f.probe_json,'$.{complete}.complete')=1
@@ -492,7 +547,7 @@ WHERE f.id>json_extract($1,'$.after') AND {fel}
  AND NOT EXISTS(SELECT 1 FROM background_dv_refit_outcomes o WHERE {outcome} AND o.probe_revision=d.revision)
  AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_refit' AND j.state IN ('running','cancelling')
   AND json_extract(j.payload_json,'$.file_id')=f.id)
-ORDER BY f.id LIMIT json_extract($1,'$.limit')
+ORDER BY {order} LIMIT json_extract($1,'$.limit')
 "#,
         title = same("t"),
         outcome = same("o"),
@@ -502,7 +557,7 @@ ORDER BY f.id LIMIT json_extract($1,'$.limit')
     let rows = store
         .queue_sql(
             sql,
-            encode(&serde_json::json!({"helper":helper,"fit":fit_version,"all":include_all,"after":after_file_id,"limit":limit}))?,
+            encode(&serde_json::json!({"helper":helper,"fit":fit_version,"all":include_all,"after":after_file_id,"after_recent":after_recent,"limit":limit}))?,
             false,
             true,
         )

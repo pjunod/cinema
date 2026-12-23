@@ -5199,3 +5199,214 @@ fn hevc_codec_from_init_reads_the_hvcc_record() {
     assert!(hevc_codec_from_init(&init[..20], "hvc1").is_none());
     assert!(hevc_codec_from_init(b"no record here", "hvc1").is_none());
 }
+
+/// Every copied audio unit a segment carries: its decode time and bytes.
+fn segment_audio(init: &Init, segment: &Published) -> Vec<(u64, Vec<u8>)> {
+    let audio = init
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Audio)
+        .expect("an audio track")
+        .id;
+    let mut reader = FragmentReader::new();
+    reader.push(&init.bytes);
+    reader.push(&segment.segment.bytes);
+    let mut units = Vec::new();
+    while let Some(unit) = reader.next_unit().expect("a published segment parses") {
+        let Unit::Fragment(fragment) = unit else {
+            continue;
+        };
+        let Some(track) = fragment.track(audio) else {
+            continue;
+        };
+        let mut time = track.base_decode_time;
+        for (sample, bytes) in fragment.samples_with_bytes(audio) {
+            units.push((time, bytes.expect("unit bytes").to_vec()));
+            time += u64::from(sample.duration);
+        }
+    }
+    units
+}
+
+/// The bug this clock exists for, measured on a device: a restarted TrueHD
+/// remux generation lost or repeated whole access units at its join with the
+/// generation before it, because Matroska's millisecond clock lets the new
+/// seek's skip and the old muxer's fragment flush disagree.
+///
+/// For every planned boundary, a generation restarted there must publish
+/// audio byte-identical to the continuous generation's segments, so that the
+/// continuous segments before the boundary and the restarted ones after it
+/// carry every source unit once, in order, on one clock. A seek one entry
+/// earlier always serves. A seek inside the target entry lands on its
+/// picture with no lead-in; it serves only when the demuxer kept every unit
+/// the entry owns, and otherwise refuses rather than publish a gap.
+#[test]
+fn restarted_generations_publish_the_continuous_copied_audio_units() {
+    let source = crate::testfixtures::source_with_truehd();
+    let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
+    assert!(
+        evidence.header().units > 10_000,
+        "12 s of TrueHD is 14400 units"
+    );
+    assert_eq!(evidence.width(), Some(40), "a TrueHD unit is 1/1200 s");
+    restarts_publish_the_continuous_copied_audio(&source, evidence);
+}
+
+/// The same for Opus whose frames change duration: every unit is placed
+/// where the source clock puts it, not at a multiple of one width.
+#[test]
+fn restarted_generations_publish_the_continuous_variable_duration_audio() {
+    let source = crate::testfixtures::source_with_variable_opus();
+    let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
+    assert_eq!(evidence.header().runs, 0, "the frames differ in duration");
+    restarts_publish_the_continuous_copied_audio(&source, evidence);
+}
+
+fn restarts_publish_the_continuous_copied_audio(
+    source: &std::path::Path,
+    evidence: std::sync::Arc<CopiedAudioEvidence>,
+) {
+    let units = evidence.header().units;
+    let rate = u64::from(evidence.header().stream.rate);
+
+    let (init, fragments, _) = read_all(&crate::testfixtures::copied_audio_pipe(source, 0.0));
+    let video = init.video().expect("video").id;
+    let audio = init
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Audio)
+        .expect("copied audio")
+        .id;
+    let timescale = init.video().expect("video").timescale;
+    // One plan entry per fragment; the continuous generation is already on
+    // the film clock.
+    let starts: Vec<u64> = fragments
+        .iter()
+        .filter_map(|fragment| fragment.track(video))
+        .map(|track| track.base_decode_time)
+        .collect();
+    assert_eq!(starts[0], 0);
+    // The prepared origin: the source's audio-to-picture offset carried onto
+    // the film clock. Both source tracks start at 0 ms, so it is the first
+    // picture's composition offset in audio ticks.
+    let first_cto = fragments[0]
+        .track(video)
+        .expect("video")
+        .samples()
+        .next()
+        .expect("a picture")
+        .cto;
+    let origin = u64::try_from(first_cto).expect("positive") * rate / u64::from(timescale);
+    let clock = CopiedAudioClock::new(std::sync::Arc::clone(&evidence), origin as i64);
+    // The muxer's second unit is the first one it times faithfully.
+    let observed = fragments[0].track(audio).expect("audio");
+    assert_eq!(
+        observed.base_decode_time + u64::from(observed.samples().next().expect("unit").duration),
+        clock.tick(1).expect("tick"),
+        "the origin agrees with the continuous generation"
+    );
+    let policy = CutPolicy::new(6, 6, 64 * 1024 * 1024, 15, timescale);
+
+    let mut continuous =
+        Segmenter::following_copied_audio(init.clone(), policy, 0, starts.clone(), clock.clone())
+            .expect("a copied-audio plan");
+    let mut published = Vec::new();
+    for fragment in &fragments {
+        published.extend(continuous.push(fragment.clone()).expect("segmenting"));
+    }
+    published.extend(continuous.finish().expect("every unit published"));
+    let continuous: Vec<Vec<(u64, Vec<u8>)>> = published
+        .iter()
+        .map(|segment| segment_audio(&init, segment))
+        .collect();
+    let mut records = Vec::new();
+    evidence.read(0, units, &mut records).expect("records");
+    let expect_source = |units: &[(u64, Vec<u8>)], what: &str| {
+        assert_eq!(units.len(), records.len(), "{what}: unit count");
+        for (ordinal, ((time, bytes), record)) in units.iter().zip(&records).enumerate() {
+            assert_eq!(*time, origin + record.start, "{what}: unit {ordinal} time");
+            assert!(record.record.matches(bytes), "{what}: unit {ordinal}");
+        }
+    };
+    expect_source(&continuous.concat(), "continuous generation");
+
+    let video_bytes = |fragments: &[Fragment], id: u32| -> Vec<usize> {
+        fragments
+            .iter()
+            .filter_map(|fragment| fragment.track(id).map(TrackFragment::byte_len))
+            .collect()
+    };
+    let original = video_bytes(&fragments, video);
+    for target in 1..starts.len() {
+        // FFmpeg seeks B-frame video ~130 ms early, so land well inside.
+        let inside = (
+            starts[target] as f64 / f64::from(timescale) + 0.2,
+            "inside the target",
+        );
+        let earlier = (
+            starts[target - 1] as f64 / f64::from(timescale),
+            "one entry earlier",
+        );
+        for (seconds, seek) in [inside, earlier] {
+            let (second_init, second, _) =
+                read_all(&crate::testfixtures::copied_audio_pipe(source, seconds));
+            let second_video = second_init.video().expect("video").id;
+            let observed = video_bytes(&second, second_video);
+            let landing = (0..=target)
+                .find(|&row| original[row..].starts_with(&observed[..3.min(observed.len())]))
+                .expect("the seek lands at or before its target");
+            if seek == "inside the target" {
+                assert_eq!(landing, target, "the seek lands on the target picture");
+            }
+            let mut segmenter = Segmenter::following_copied_audio(
+                second_init.clone(),
+                policy,
+                target as u64,
+                starts[target..].to_vec(),
+                clock.clone(),
+            )
+            .expect("a copied-audio plan");
+            let mut discard = target - landing;
+            let mut row = landing;
+            let mut restarted = Vec::new();
+            let result = (|| -> Result<(), Fmp4Error> {
+                for fragment in &second {
+                    if discard > 0 {
+                        let film = fragment.track(second_video).map(|_| starts[row]);
+                        if film.is_some() {
+                            discard -= 1;
+                            row += 1;
+                        }
+                        segmenter.lead_in(fragment.clone(), film)?;
+                        continue;
+                    }
+                    restarted.extend(segmenter.push(fragment.clone())?);
+                }
+                restarted.extend(segmenter.finish()?);
+                Ok(())
+            })();
+            let what = format!("restart at entry {target} seeking {seek}");
+            if let Err(error) = result {
+                assert!(
+                    landing == target && error.to_string().contains("first planned entry owns"),
+                    "{what}: {error}"
+                );
+                continue;
+            }
+            assert_eq!(restarted.len(), continuous.len() - target, "{what}");
+            for segment in &restarted {
+                let index = segment.index as usize;
+                assert_eq!(
+                    segment_audio(&second_init, segment),
+                    continuous[index],
+                    "{what}: segment {index} audio"
+                );
+            }
+            let mut joined = continuous[..target].concat();
+            for segment in &restarted {
+                joined.extend(segment_audio(&second_init, segment));
+            }
+            expect_source(&joined, &what);
+        }
+    }
+}

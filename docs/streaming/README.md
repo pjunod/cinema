@@ -9,7 +9,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [Path map](STREAMING-PATH-MAP.md) | Every path: start time, what is broken. | open |
 | [Split HLS as the default](SPLIT-HLS-DEFAULT-INVENTORY.md) | Supported split layouts, muxed fallback and playback qualification. | live |
 | [Split HLS contract](SPLIT-HLS-RENDITION-CONTRACT.md) | One writer for split masters, the split capability, protocol 13. | building |
-| [One video for two VOD soundtracks](SHARED-VIDEO-MULTILINGUAL-VOD.md) | How to share indexed copy video across language tracks and prove continuous pictures and a single stored video. | open |
+| [One video for two VOD soundtracks](SHARED-VIDEO-MULTILINGUAL-VOD.md) | Share one indexed copy video across language tracks, with proof. | open |
 | [MPV startup](MPV-LIVE-STARTUP.md) | MPV admission. | open |
 | [Fleet acceptance](PLAYBACK-START-FLEET-ACCEPTANCE-2026-11-13.md) | Hour runs and attribution. | done |
 | [CM4 trim fidelity](CM4-TRIM-FIDELITY.md) | Gamut hue and L8 controls. | built |
@@ -38,6 +38,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [FEL reference composition](FEL-REFERENCE-COMPOSITION-PLAN.md) | FEL reference composer and measured deviation. | open |
 | [Two-track DV reader](DV-TWO-TRACK-READER-PLAN.md) | Dual-track association, pairing and seeks. | open |
 | [F+ build](FEL-RPU-REFIT-BUILD.md) | F+ curves: build plan. | built |
+| [F+ sooner](FEL-RPU-REFIT-QUICK.md) | Order. | open |
 | [F+ acceptance](FEL-RPU-REFIT-GRADUATION-AND-M7.md) | Physical playback and NP1 trials. | open |
 | [M7 Model B](M7-MODEL-B-GENERAL-COMPOSITION.md) | FEL composition and calibration. | built |
 | [M7 trial](FEL-RPU-REFIT-M7-2026-11-19.json) | Frozen NP1 rejection against served F+. | done |
@@ -99,7 +100,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [TONE-MAP-CHAIN-CORRECTIONS.md](TONE-MAP-CHAIN-CORRECTIONS.md) | 2026-09-20 review plan: hardware-download metadata test, MaxCLL at scan, explicit `peak=`, gamut before curve, dither, image comparison. | open |
 | [INTERLACE-IN-THE-MEDIA-CONTRACT.md](INTERLACE-IN-THE-MEDIA-CONTRACT.md) | Field order contract, deinterlace/frame policy, Live TV field-rate bitrate fix and fixture acceptance. | open |
 | [AUDIO-RESOLVED-INDEPENDENTLY.md](AUDIO-RESOLVED-INDEPENDENTLY.md) | Independent audio negotiation through recipes, manifests and handoffs. | open |
-| [Audio transport parity](AUDIO-TRANSPORT-PARITY-PLAN.md) | Copy when possible, else best quality, on every transport; [carriers](AUDIO-CARRIER-QUALIFICATION.md). | building |
+| [Audio parity](AUDIO-TRANSPORT-PARITY-PLAN.md) | Copy, else best quality; [carriers](AUDIO-CARRIER-QUALIFICATION.md), [proof](AUDIO-SOURCE-COPY-PROOF.md). | building |
 | [AUDIO-DOWNMIX-SYNTHETIC-QUALIFICATION.md](AUDIO-DOWNMIX-SYNTHETIC-QUALIFICATION.md) | Shipped Jellyfin 8.1.3 per-side synthetic downmix measurements, clipping and AAC limiter margin; no real-content, listening, device or output enablement claim. | open |
 | [Downmix qualification](AUDIO-DOWNMIX-REAL-CONTENT-QUALIFICATION.md) | Stereo downmix on real content: the incumbent fold clipped and AC-3/E-AC-3 applied stored levels; shipped float matrix with a −4 dBFS limiter, its encoded-VOD join proof. | open |
 | [VOD-BFRAMES-TIMELINE-DESIGN.md](VOD-BFRAMES-TIMELINE-DESIGN.md) | Strict presentation-grid implementation and optional signed-offset software B-frames; no-reorder default, per-family/client qualification and remaining evidence. | open |
@@ -205,7 +206,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [DISPLAY-TARGETED-DV-BUILD.md](DISPLAY-TARGETED-DV-BUILD.md) | A–F implementation, source-pinned qualification matrix, checkpoint history, promotion and physical accuracy acceptance. | in progress |
 | [DISPLAY-TARGETED-DV-QUALIFICATION-HISTORY.md](DISPLAY-TARGETED-DV-QUALIFICATION-HISTORY.md) | Historical display-target source checkpoints and qualification records, retained verbatim with original attribution. | historical |
 | [DISPLAY-TARGETED-DV-TRIM-CONTRACT.md](DISPLAY-TARGETED-DV-TRIM-CONTRACT.md) | Superseded stub: the never-merged Annex B.3 RGB trim candidate, replaced by the closed-form display management of the build plan's phase 2. | superseded |
-| [DV-ENHANCEMENTS-NOT-YET-BUILT.md](DV-ENHANCEMENTS-NOT-YET-BUILT.md) | Unbuilt Dolby Vision enhancements (HDR10+ from L1, DV→SDR trims, MEL, P5, more routes) and their cost. | open |
+| [DV-ENHANCEMENTS-NOT-YET-BUILT.md](DV-ENHANCEMENTS-NOT-YET-BUILT.md) | Unbuilt Dolby Vision enhancements (DV→SDR trims, P5, more routes) and their cost. | open |
 | [DV_HDR_REPAIR_LOG.md](DV_HDR_REPAIR_LOG.md) | Running log of the fleet HDR repair (`effort/dv-hdr-repair`): reproduced failures, repair rounds R1 onward, acceptance still owed. | open |
 | [DV fixture recipes](../evidence/dv-processing-2026-10-09/dv-fixture-reproduction.tar.gz) · [archive receipt](../evidence/dv-processing-2026-10-09/fixture-archive-receipt.json) | Reproduce the synthetic acceptance sources (no private media). | built |
 | [DV_HDR_BACKEND_CONTROLS.md](DV_HDR_BACKEND_CONTROLS.md) | Reproduce reviewed synthetic libplacebo and DoViBaker pixel controls; exact build evidence and limits. | open |

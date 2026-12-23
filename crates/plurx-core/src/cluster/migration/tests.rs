@@ -502,6 +502,157 @@ async fn restore_archive_remaps_paths_resets_fingerprint_and_mints_fence() {
     assert_eq!(generation, report.source_built_at_unix_ms.to_string());
 }
 
+/// A node removal exactly as `finalize_node_removal` leaves it: the tombstoned
+/// node, both removal rows behind their delete guard, and the owner fence.
+#[cfg(feature = "hiqlite-store")]
+const COMPLETED_REMOVAL_ROWS: [&str; 6] = [
+    "INSERT INTO cluster_nodes(node_id,raft_id,raft_address,api_address,last_seen_at,removed_at) \
+       VALUES('removed-node',2,'127.0.0.1:1','127.0.0.1:2',1,2)",
+    "INSERT INTO cluster_node_removal_attempts(node_id,attempt_id) \
+       VALUES('removed-node','attempt-1')",
+    "INSERT INTO cluster_node_removal_intents(node_id,attempt_id) \
+       VALUES('removed-node','attempt-1')",
+    "INSERT INTO cluster_node_removals(node_id,started_at) VALUES('removed-node',1)",
+    "DELETE FROM cluster_node_removal_intents WHERE node_id='removed-node'",
+    "INSERT INTO settings(key,value,updated_at) \
+       VALUES('internal.cluster_job_owner_removed.removed-node','1',1)",
+];
+
+/// Build an archive from the production schema plus `rows` and restore it.
+#[cfg(feature = "hiqlite-store")]
+async fn restore_archive_holding(
+    rows: &[&str],
+) -> (tempfile::TempDir, PathBuf, Result<(), StoreError>) {
+    let data = tempfile::tempdir().expect("builder fixture");
+    let destination = tempfile::tempdir().expect("destination fixture");
+    let snapshot = portable_snapshot_fixture(data.path(), "cluster-backup-test");
+    let connection = Connection::open(&snapshot).expect("snapshot fixture");
+    for sql in super::super::membership::membership_schema_for_restore_fixture()
+        .iter()
+        .chain(rows)
+    {
+        connection
+            .execute_batch(sql)
+            .unwrap_or_else(|error| panic!("restore fixture statement {sql}: {error}"));
+    }
+    drop(connection);
+    let (artifact, _) = build_cluster_backup_artifact(
+        File::open(&snapshot).expect("snapshot"),
+        destination.path(),
+        data.path(),
+        None,
+        "old-node",
+        None,
+        "test-build",
+        7,
+    )
+    .expect("portable artefact");
+    let target_parent = tempfile::tempdir().expect("target parent");
+    let target = target_parent.path().join("restored");
+    let result =
+        restore_cluster_backup_archive(&artifact, &membership_test_config(&target), &[], None)
+            .await
+            .map(|_| ());
+    (target_parent, target, result)
+}
+
+#[cfg(feature = "hiqlite-store")]
+fn restored_count(connection: &Connection, sql: &str) -> i64 {
+    connection
+        .query_row(sql, [], |row| row.get(0))
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn restore_archive_clears_lifecycle_rows_of_the_source_cluster() {
+    let mut rows = COMPLETED_REMOVAL_ROWS.to_vec();
+    rows.extend([
+        "INSERT INTO cluster_node_promotions(node_id,attempt_id,started_at) \
+           VALUES('old-node','promotion-1',1)",
+        "INSERT INTO cluster_node_join_staging(node_id) VALUES('joining-node')",
+        "INSERT INTO cluster_join_tokens(token_hash,raft_id,node_id,state,expires_at,created_at) \
+           VALUES('token-1',3,'joining-node','redeeming',1,1)",
+    ]);
+    // The lease guard aborts an unproved delete while its node is also in
+    // maintenance, and silently ignores one otherwise.
+    rows.extend([
+        "INSERT INTO cluster_operation_lease_intents(claim_id) VALUES('claim-1')",
+        "INSERT INTO cluster_operation_leases(singleton,node_id,operation,claim_id,expires_at) \
+           VALUES(1,'old-node','maintenance','claim-1',9223372036854775807)",
+        "DELETE FROM cluster_operation_lease_intents WHERE claim_id='claim-1'",
+    ]);
+    for maintenance in [false, true] {
+        if maintenance {
+            rows.push(
+                "INSERT INTO cluster_node_maintenance(node_id,requested_at) VALUES('old-node',1)",
+            );
+        }
+        let (_parent, target, result) = restore_archive_holding(&rows).await;
+        result.expect("offline restore");
+        let restored = Connection::open(
+            target
+                .join(HIQLITE_ACTIVE_DIRNAME)
+                .join("state_machine/db")
+                .join(HIQLITE_DATABASE_FILENAME),
+        )
+        .expect("restored image");
+        for table in [
+            "cluster_node_removals",
+            "cluster_node_removal_attempts",
+            "cluster_node_removal_intents",
+            "cluster_operation_leases",
+            "cluster_operation_lease_intents",
+            "cluster_node_maintenance",
+            "cluster_node_promotions",
+            "cluster_node_join_staging",
+            "cluster_join_tokens",
+            "cluster_node_capabilities",
+        ] {
+            assert_eq!(
+                restored_count(&restored, &format!("SELECT count(*) FROM {table}")),
+                0,
+                "restore retained {table} (maintenance={maintenance})"
+            );
+        }
+        assert_eq!(
+            restored_count(&restored, "SELECT count(*) FROM cluster_nodes"),
+            1,
+            "only the restored node remains"
+        );
+        // The dead node's work rows are restored, so its owner fence stays.
+        assert_eq!(
+            restored_count(
+                &restored,
+                "SELECT count(*) FROM settings \
+                 WHERE key='internal.cluster_job_owner_removed.removed-node'"
+            ),
+            1
+        );
+    }
+}
+
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn restore_archive_refuses_when_a_cleared_table_keeps_rows() {
+    let (_parent, target, result) = restore_archive_holding(&[
+        "INSERT INTO job_leases(resource,owner_node_id,fence,expires_at_ms,revision,updated_at_ms) \
+           VALUES('held','old-node',1,1,1,1)",
+        "CREATE TRIGGER unknown_delete_guard BEFORE DELETE ON job_leases \
+           BEGIN SELECT RAISE(IGNORE); END",
+    ])
+    .await;
+    let error = result.expect_err("a silently ignored delete must fail the restore");
+    assert!(
+        error.to_string().contains("job_leases still holds 1 row"),
+        "{error}"
+    );
+    assert!(
+        !target.join(HIQLITE_ACTIVE_DIRNAME).exists(),
+        "a refused restore must not publish an active store"
+    );
+}
+
 // These two restore tests may reacquire only their initial source endpoints.
 // A reaped process, rather than a dropped Tokio runtime, also closes the
 // vendor's detached SQLite/WAL OS threads after pre-Client bind failures.
@@ -1238,6 +1389,16 @@ async fn restore_archive_sharing_observation_fixture() {
 }
 
 #[cfg(feature = "hiqlite-store")]
+struct RemovalRows(i64);
+
+#[cfg(feature = "hiqlite-store")]
+impl From<&mut hiqlite::Row<'_>> for RemovalRows {
+    fn from(row: &mut hiqlite::Row<'_>) -> Self {
+        Self(row.get("count"))
+    }
+}
+
+#[cfg(feature = "hiqlite-store")]
 async fn restore_archive_observation_fixture_with_sharing(sharing: bool) {
     install_default_crypto_provider();
 
@@ -1245,6 +1406,13 @@ async fn restore_archive_observation_fixture_with_sharing(sharing: bool) {
     let source_config = membership_test_config(source_dir.path());
     drop(SqliteStore::open(&source_dir.path().join(SQLITE_FILENAME)).expect("legacy source store"));
     let mut source = restore_endpoints::source_voter(&source_config).await;
+    let removal_client = source.local_client().expect("source local client");
+    for sql in COMPLETED_REMOVAL_ROWS {
+        removal_client
+            .execute(sql, hiqlite::params!())
+            .await
+            .unwrap_or_else(|error| panic!("completed removal {sql}: {error}"));
+    }
     if sharing {
         source
             .store
@@ -1305,6 +1473,30 @@ async fn restore_archive_observation_fixture_with_sharing(sharing: bool) {
     let report = restore_cluster_backup_archive(&artifact, &target_config, &[], None)
         .await
         .expect("restore real snapshot");
+    {
+        let connection = Connection::open(
+            target
+                .join(HIQLITE_ACTIVE_DIRNAME)
+                .join("state_machine/db")
+                .join(HIQLITE_DATABASE_FILENAME),
+        )
+        .expect("offline restored removal state");
+        for table in ["cluster_node_removals", "cluster_node_removal_attempts"] {
+            assert_eq!(
+                restored_count(&connection, &format!("SELECT count(*) FROM {table}")),
+                0,
+                "restore retained {table}"
+            );
+        }
+        if !sharing {
+            // What an earlier restore left: the removal without its tombstone.
+            for sql in &COMPLETED_REMOVAL_ROWS[1..5] {
+                connection
+                    .execute(sql, [])
+                    .expect("orphaned removal from an earlier restore");
+            }
+        }
+    }
     if sharing {
         let connection = Connection::open(
             target
@@ -1351,9 +1543,20 @@ async fn restore_archive_observation_fixture_with_sharing(sharing: bool) {
             assert_eq!(actual, expected.replace(" IF NOT EXISTS", ""));
         }
     }
-    let restored = startup_observer::select_applied_singleton(&target_config)
+    let mut restored = startup_observer::select_applied_singleton(&target_config)
         .await
         .expect("restored target starts");
+    let removals = restored
+        .local_client()
+        .expect("restored local client")
+        .query_consistent_map::<RemovalRows, _>(
+            "SELECT (SELECT count(*) FROM cluster_node_removals) \
+               + (SELECT count(*) FROM cluster_node_removal_attempts) AS count",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("removal rows after start");
+    assert_eq!(removals[0].0, 0, "a discarded removal outlived startup");
     let status = restored
         .membership_manager()
         .status()
@@ -1427,6 +1630,46 @@ async fn restore_archive_observation_fixture_with_sharing(sharing: bool) {
                 )
                 .expect("actual newly admitted node"),
             1
+        );
+        assert_eq!(
+            restored_count(
+                &connection,
+                "SELECT count(*) FROM item_identity_watermark WHERE singleton=1"
+            ),
+            1,
+            "the archive must carry an existing item identity watermark"
+        );
+        drop(connection);
+        restored
+            .store
+            .put_setting("sharing_enabled", "1")
+            .await
+            .expect("sharing enabled again after the restore");
+        restored
+            .prepare_source_schema_before_serving()
+            .await
+            .expect("restored Source startup");
+        let membership = restored.membership_manager();
+        assert!(
+            membership
+                .sharing_member_floor_ready(
+                    crate::cluster::membership::SharingMemberFloor::PrincipalAndCatalogue
+                )
+                .await
+                .expect("restored member floor"),
+            "a completed removal must not hold the restored member floor"
+        );
+        membership
+            .coordinate_purpose_keys()
+            .await
+            .expect("purpose keys reinstall beside the existing watermark");
+        assert_eq!(
+            restored
+                .store
+                .verify_sharing_purpose_material(&restored.credential_key)
+                .await
+                .expect("reinstalled purpose keys"),
+            crate::store::sharing_purpose_keys::PurposeKeyInstallation::Ready
         );
     }
     restored.shutdown().await.expect("restored voter shutdown");
@@ -4482,8 +4725,12 @@ async fn daemon_join_observation_fixture() {
         )
         .with_state(coordinator.clone())
         .merge(startup_observer::MeasuredPeers::route(coordinator.clone()));
+    let (shutdown_http, http_shutdown) = tokio::sync::oneshot::channel();
     let http_task = tokio::spawn(async move {
         axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = http_shutdown.await;
+            })
             .await
             .expect("serve join coordinator");
     });
@@ -4662,7 +4909,8 @@ async fn daemon_join_observation_fixture() {
     // consumption but must not take the healthy joined daemon offline.
     std::fs::write(&token_path, format!("{}\n", issued.token))
         .expect("restore own token before coordinator outage");
-    http_task.abort();
+    shutdown_http.send(()).expect("stop join coordinator");
+    http_task.await.expect("drain join coordinator connections");
     finalize_pending_join_best_effort(&joining_config, &joined).await;
     assert!(
         token_path.exists(),

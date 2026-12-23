@@ -903,7 +903,13 @@ struct SourceViewerState {
     /// The owner has stopped for good and left the worker registry. Until
     /// then an unresolved `settled` may still be retried.
     finished: bool,
+    /// Responses whose body is still open: what the open-body limit counts.
     bodies: usize,
+    /// The accepted connections that carried a finished body and have not
+    /// closed. Queued bytes may outlive the body inside such a connection's
+    /// writer, so settlement waits for these as it does for `bodies`; they
+    /// are not transfers and never count toward the limit.
+    writers: Vec<ConnectionKey>,
     planned_session: Option<String>,
     /// The stage a start that did not publish failed at, one of
     /// `plurxd_app::sharing::start_decode::SOURCE_START_STAGES`: recorded
@@ -977,21 +983,61 @@ impl SourceOpenedResource {
         (self.payload, self.guard)
     }
 }
+/// The identity of one accepted connection, from its `ownership_key`.
+type ConnectionKey = std::sync::Weak<dyn Send + Sync>;
+impl SourceViewerState {
+    /// No response still owns bytes: every body has ended and every
+    /// connection that carried one has closed.
+    fn responses_closed(&self) -> bool {
+        self.bodies == 0 && self.writers.is_empty()
+    }
+}
 pub struct SourceResponseGuard {
     owner: Arc<SourceViewerInner>,
     source: Option<crate::fragment_index_cluster::SourceFence>,
     pub source_request: Option<crate::source_custody::SourceRequest>,
+    /// Set once the body has ended and this guard stands for its connection's
+    /// writer instead ([`Self::hold_writer`]).
+    writer: std::sync::OnceLock<ConnectionKey>,
 }
 impl Drop for SourceResponseGuard {
     fn drop(&mut self) {
         drop(self.source.take());
         let mut state = self.owner.state.lock().expect("Source worker state");
-        state.bodies -= 1;
+        match self.writer.get() {
+            Some(key) => state
+                .writers
+                .retain(|held| !std::sync::Weak::ptr_eq(held, key)),
+            None => state.bodies -= 1,
+        }
         drop(state);
         self.owner.changed.notify_waiters();
     }
 }
 impl SourceResponseGuard {
+    /// The body has ended, but bytes it queued may still sit in the accepted
+    /// connection's writer. Stop counting this guard as an open body and let
+    /// it stand for that writer until it is dropped, which its holder does
+    /// only once the connection has closed. One guard stands for a
+    /// connection however many responses it carried: `false` means another
+    /// already does, and this one can be dropped.
+    /// `connection` is the accepted connection's `ownership_key`.
+    pub fn hold_writer(&self, connection: &std::sync::Weak<dyn Send + Sync>) -> bool {
+        let mut state = self.owner.state.lock().expect("Source worker state");
+        if state
+            .writers
+            .iter()
+            .any(|held| std::sync::Weak::ptr_eq(held, connection))
+            || self.writer.set(connection.clone()).is_err()
+        {
+            return false;
+        }
+        state.writers.push(connection.clone());
+        state.bodies -= 1;
+        drop(state);
+        self.owner.changed.notify_waiters();
+        true
+    }
     pub fn assignment(&self) -> &SourceDispatchAssignment {
         &self.owner.assignment
     }
@@ -1069,6 +1115,61 @@ impl SourceResponseGuard {
         }
     }
 }
+/// `wait`'s output, or `None` once its viewer has left. Only for a wait that
+/// owns no work: dropping it must leave nothing to settle.
+async fn unless_retired<T>(
+    changed: &tokio::sync::Notify,
+    retired: impl Fn() -> bool,
+    wait: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(wait);
+    loop {
+        // Registered before the look, so a retirement between them wakes it.
+        let notification = changed.notified();
+        tokio::pin!(notification);
+        notification.as_mut().enable();
+        if retired() {
+            return None;
+        }
+        tokio::select! {
+            output = &mut wait => return Some(output),
+            () = &mut notification => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod unless_retired_tests {
+    use super::unless_retired;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A viewer who leaves ends the wait; any other change does not.
+    #[tokio::test]
+    async fn a_departed_viewer_ends_a_start_that_waits_for_shared_work() {
+        let changed = tokio::sync::Notify::new();
+        let retired = AtomicBool::new(false);
+        let left = || retired.load(Ordering::Acquire);
+        let mut waiting = Box::pin(unless_retired(&changed, left, std::future::pending::<()>()));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        changed.notify_waiters();
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        retired.store(true, Ordering::Release);
+        changed.notify_waiters();
+        assert_eq!(waiting.await, None);
+
+        let entered = AtomicBool::new(false);
+        let work = async { entered.store(true, Ordering::Release) };
+        assert_eq!(unless_retired(&changed, left, work).await, None);
+        assert!(
+            !entered.load(Ordering::Acquire),
+            "no work after the viewer left"
+        );
+
+        retired.store(false, Ordering::Release);
+        assert_eq!(unless_retired(&changed, left, async { 7 }).await, Some(7));
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl TranscodeManager {
     /// Hold the Source's cold-index scan after its child spawns, so a test can
@@ -1384,7 +1485,7 @@ impl SourceViewerActor {
                     LiveRefusal::terminal(SourceWorkerError::Unavailable),
                 ))
             } else if state.bodies >= 64 {
-                // Bodies close as their transfers end.
+                // A finished transfer frees its place (`hold_writer`).
                 Some((
                     "body_limit",
                     LiveRefusal::transient(SourceWorkerError::Unavailable),
@@ -1412,6 +1513,7 @@ impl SourceViewerActor {
             owner: Arc::clone(&self.0),
             source: None,
             source_request: None,
+            writer: std::sync::OnceLock::new(),
         };
         let traced = |check: &'static str| {
             let incarnation = &incarnation;
@@ -1667,7 +1769,7 @@ impl SourceViewerActor {
             if state.retirement_requested {
                 return Err(ended);
             }
-            // Bodies close as their transfers end.
+            // A finished transfer frees its place (`hold_writer`).
             if state.bodies >= 64 {
                 return Err(pending);
             }
@@ -1685,6 +1787,7 @@ impl SourceViewerActor {
             owner: Arc::clone(&self.0),
             source: None,
             source_request: None,
+            writer: std::sync::OnceLock::new(),
         };
         let initial = self.0.gate.current_owned(&self.0.assignment).await?;
         // An observation older than its bound is refreshed by the next read.
@@ -2229,7 +2332,7 @@ impl SourceProducerAuthority {
                 now.saturating_add(SOURCE_SESSION_LEASE_MS),
             )
             .await
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_owner.renew_write", error_class = "store", "Source admission refused"); LiveRefusal::transient(SourceWorkerError::Unresolved) })
+            .map_err(|error| { tracing::warn!(target: "plurxd::transcode", stage = "source_owner.renew_write", error_class = "store", error = %error, "Source admission refused"); LiveRefusal::transient(SourceWorkerError::Unresolved) })
             .inspect(|renewed| {
                 if let Some(route) = renewed {
                     self.lease.confirmed(route.lease_expires_at_ms);
@@ -2364,6 +2467,7 @@ impl TranscodeManager {
                 settled: None,
                 finished: false,
                 bodies: 0,
+                writers: Vec::new(),
                 planned_session: None,
                 startup_failure_stage: None,
                 startup_failure_reason: None,
@@ -2574,6 +2678,49 @@ impl TranscodeManager {
             return Err(SourceWorkerError::Unsupported);
         }
         Ok(())
+    }
+
+    /// The second prerequisite of a copy: evidence for the audio it copies
+    /// beside its video. It is inert node-local evidence like the index, so
+    /// the same Source permission surrounds its read. The pass belongs to no
+    /// start: one this start cannot wait out, or whose viewer leaves, completes
+    /// for the next one.
+    async fn prepare_source_copied_audio(
+        &self,
+        owner: &Arc<SourceViewerInner>,
+        prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
+        deadline: Instant,
+    ) -> Result<(), (SourceWorkerError, Option<String>)> {
+        use crate::vodserve::copied_audio::EvidenceWait;
+        owner
+            .gate
+            .current_preparation(&owner.assignment)
+            .await
+            .map_err(|error| (error, None))?;
+        let retired = || {
+            owner
+                .state
+                .lock()
+                .expect("Source worker state")
+                .retirement_requested
+        };
+        let evidence =
+            self.vod
+                .prepare_source_copied_audio(prepared.request(), prepared.file(), deadline);
+        unless_retired(&owner.changed, retired, evidence)
+            .await
+            .ok_or((SourceWorkerError::Unavailable, None))?
+            .map_err(|refused| match refused {
+                EvidenceWait::Deadline => (SourceWorkerError::Deadline, None),
+                EvidenceWait::Source(why) => (SourceWorkerError::Unsupported, Some(why)),
+                EvidenceWait::Unavailable(why) => (SourceWorkerError::Unavailable, Some(why)),
+            })?;
+        owner
+            .gate
+            .current_preparation(&owner.assignment)
+            .await
+            .map(drop)
+            .map_err(|error| (error, None))
     }
 
     /// The local VOD sessions that serve a sharing source viewer, each with
@@ -3237,6 +3384,16 @@ impl TranscodeManager {
                             &mut index_work,
                         ))
                         .await?;
+                        if retirement_requested() {
+                            return Err(SourceWorkerError::Unavailable);
+                        }
+                        startup_stage = "copied_audio_preparation";
+                        Box::pin(self.prepare_source_copied_audio(&owner, &prepared, deadline))
+                            .await
+                            .map_err(|(error, reason)| {
+                                startup_reason = reason;
+                                error
+                            })?;
                         None
                     };
                     // The prepared recipe (and a cold index, persisted) is done;
@@ -3714,7 +3871,12 @@ impl TranscodeManager {
             let notification = owner.changed.notified();
             tokio::pin!(notification);
             notification.as_mut().enable();
-            if owner.state.lock().expect("Source worker state").bodies == 0 {
+            if owner
+                .state
+                .lock()
+                .expect("Source worker state")
+                .responses_closed()
+            {
                 break;
             }
             notification.await;

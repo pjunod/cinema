@@ -54,10 +54,10 @@ jobs:
       (github.event.action != 'labeled' && github.event.action != 'label_updated') ||
       (github.event.pull_request.draft == false &&
        contains(github.event.pull_request.labels.*.name, 'lane')) )
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 4g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -113,10 +113,10 @@ jobs:
     if: >-
       github.server_url != 'https://github.com' && (
       github.event.pull_request.draft == false )
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -241,7 +241,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$PLURX_WORKER_CACHE_TOKEN"
-          cache_version="$(sha256sum verification/worker-control/toolchain.json | cut -d' ' -f1)"
+          cache_version="$(sha256sum formal/worker-control/toolchain.json | cut -d' ' -f1)"
           cache_base="$PLURX_WORKER_CACHE_BASE/$cache_version"
           mkdir -p target/worker-control-tools/archives
           curl -q --fail --silent --show-error --proto '=http,https' \
@@ -288,10 +288,10 @@ jobs:
     name: structural gate
     needs: scope
     if: github.server_url != 'https://github.com'
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -320,10 +320,10 @@ jobs:
     # on the merge with the base branch, in about fifteen seconds
     # (docs/ci/PAPERWORK.md), and scripts/land runs it again on the exact
     # landing commit.
-    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 7g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -404,7 +404,7 @@ jobs:
           # No redirects: credentials stay on this Forgejo instance. Bootstrap
           # still verifies the original artifact pins before installing either.
           test -n "$PLURX_FORMAL_CACHE_TOKEN"
-          cache_version="$(sha256sum verification/durable-jobs/toolchain.json | cut -d' ' -f1)"
+          cache_version="$(sha256sum formal/durable-jobs/toolchain.json | cut -d' ' -f1)"
           cache_base="$PLURX_FORMAL_CACHE_BASE/$cache_version"
           mkdir -p target/formal-toolchain-seed
           curl -q --fail --silent --show-error --proto '=http,https' --retry 2 --connect-timeout 15 --max-time 240 --max-filesize 536870912 --user "noirr:$PLURX_FORMAL_CACHE_TOKEN" "$cache_base/temurin-21.0.12+8-linux-x64.tar.gz" -o target/formal-toolchain-seed/temurin-21.0.12+8-linux-x64.tar.gz
@@ -476,14 +476,17 @@ jobs:
 
   rust_compile:
     name: fast Rust gate
-    needs: [scope, structure]
-    # Cheap gate: every ready push. It waits only for the structural gate;
-    # preflight's long suites run beside it and the promotion gate requires them.
+    needs: [scope, structure, rust_gate_reuse]
+    # Cheap gate: every ready push. It waits only for the structural gate and
+    # the lookup of an earlier pass; preflight's long suites run beside it and
+    # the promotion gate requires them. `!= 'true'`: a lookup that failed or
+    # said nothing runs the gate.
     if: >-
       github.server_url != 'https://github.com' && (
       !cancelled() && needs.scope.result == 'success' &&
       needs.structure.result == 'success' &&
-      (needs.scope.outputs.rust == 'true') )
+      (needs.scope.outputs.rust == 'true') &&
+      needs.rust_gate_reuse.outputs.reused != 'true' )
     # The nonvoter compile pool, in the pinned rust-gate image: no per-run apt
     # or toolchain downloads. The container's limits are the job's bound on
     # either carrier; the first step verifies them and CARGO_BUILD_JOBS is
@@ -493,7 +496,7 @@ jobs:
     # unbounded, swapping build. docs/ci/RUST-GATE-IMAGE.md.
     runs-on: [ci-nonvoter-compile-amd64]
     container:
-      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:9bb5c1d51f8b0269a1b58c7d8d2bfa8cab9610707453ff21cd6a2d54324ecac3
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:6c84c1b2165eeefc84dd3b69414db6f04a0f3c59ab578943c26dc64364471bbb
       options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
@@ -537,17 +540,17 @@ jobs:
       - name: Require the gate image built from this tree
         run: |
           set -eu
-          want="$(sha256sum Dockerfile.rust-gate | cut -d' ' -f1)"
+          want="$(sha256sum docker/Dockerfile.rust-gate | cut -d' ' -f1)"
           have="$(cat /etc/plurx/rust-gate-input 2>/dev/null || echo none)"
           if [ "$have" != "$want" ]; then
-            echo "::error::The pinned rust-gate image was built from Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
+            echo "::error::The pinned rust-gate image was built from docker/Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
             exit 1
           fi
           rustc --version | grep -F 'rustc 1.97.1 '
           cargo clippy --version
           node --version | grep -Fx 'v22.23.4'
       - name: Size Cargo parallelism from the container's limits
-        run: python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"
+        run: python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV"
       - name: Install the pinned FFmpeg
         uses: ./.github/actions/ffmpeg
         with:
@@ -558,7 +561,43 @@ jobs:
         with:
           lane: main-fast-rust
       - name: Run the Rust gate
+        # Two workspace-member passes, and neither covers the other. `-p plurxd`
+        # builds the standalone daemon, so it lints what the crates compile
+        # only without their `cluster` and `hiqlite-store` features
+        # (`cfg(not(feature = ..))`); the workspace pass turns those features on
+        # for every crate and never sees that code.
         run: make fast-rust-gate
+      # Clippy above never sees non-Linux code. This is the only thing on a
+      # pull request that compiles plurxd for macOS (docs/ci/MACOS-CROSS-CHECK.md).
+      - name: Type-check the macOS release binaries
+        run: scripts/check-macos-cross
+      # A pass is a function of the gate's inputs, so a later run on the same
+      # inputs reuses it (docs/ci/RUST-GATE-IMAGE.md, "Reusing a pass").
+      # Losing a receipt costs one repeated gate, never this verdict.
+      - name: Record the pass for reuse
+        id: receipt
+        if: needs.rust_gate_reuse.outputs.key != ''
+        continue-on-error: true
+        env:
+          KEY: ${{ needs.rust_gate_reuse.outputs.key }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 -m validation.rust_gate record --key "$KEY" || {
+            echo "::warning::No receipt was written; an identical tree will run this gate again."
+            exit 1
+          }
+      - name: Publish the pass for reuse
+        if: steps.receipt.outcome == 'success'
+        continue-on-error: true
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: ${{ steps.receipt.outputs.name }}
+          path: target/rust-gate/receipt.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Report the build's memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         continue-on-error: true
@@ -567,6 +606,54 @@ jobs:
           cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
           budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
           last-used: ${{ steps.cargo-cache.outputs.last-used }}
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
+  # Before a compile VM is asked for: has a gate job already passed on exactly
+  # these Rust inputs, in any branch, pull request or run? validation/rust_gate.py
+  # computes the key and authenticates the earlier run; docs/ci/RUST-GATE-IMAGE.md.
+  # Any doubt answers reused=false, and rust_compile runs the full gate.
+  rust_gate_reuse:
+    name: "fast Rust gate: reuse"
+    needs: scope
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true')
+    # Not in the light label class: its VMs are sized from a catalog of main's
+    # jobs, so a job that is new in a pull request would wait there forever.
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 10
+    outputs:
+      key: ${{ steps.lookup.outputs.key }}
+      reused: ${{ steps.lookup.outputs.reused == 'true' && steps.formatting.outcome == 'success' && 'true' || 'false' }}
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Look for an earlier pass on the same Rust inputs
+        id: lookup
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m validation.rust_gate lookup
+      # The gate job checks formatting itself; when it is not needed, this does.
+      # If this fails, for any reason, the pass is not reused: the gate job runs
+      # and its own format check gives the verdict.
+      - name: Check formatting
+        id: formatting
+        if: steps.lookup.outputs.reused == 'true'
+        continue-on-error: true
+        run: make fmt-check
       - name: Restore persistent runner workspace ownership
         if: always()
         run: |
@@ -601,6 +688,8 @@ jobs:
       !cancelled() && needs.scope.result == 'success' &&
       needs.structure.result == 'success' &&
       (needs.scope.outputs.web_layout == 'true') )
+    # Not in the light label class: scripts/web-types installs the pinned tsc from
+    # registry.npmjs.org, which a guest's egress proxy refuses and the image lacks.
     runs-on: [self-hosted, Linux, X64, lab, general]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
@@ -826,14 +915,15 @@ jobs:
       - preflight
       - worker_control_proof
       - rust_compile
+      - rust_gate_reuse
       - rust_units
       - web_compile
       - apple_compile
       - android_compile
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -851,6 +941,9 @@ jobs:
           WORKER_CONTROL_RESULT: ${{ needs.worker_control_proof.result }}
           WORKER_CONTROL_REQUIRED: ${{ needs.scope.outputs.worker_control }}
           RUST_RESULT: ${{ needs.rust_compile.result }}
+          RUST_REQUIRED: ${{ needs.scope.outputs.rust }}
+          RUST_REUSE_RESULT: ${{ needs.rust_gate_reuse.result }}
+          RUST_REUSED: ${{ needs.rust_gate_reuse.outputs.reused }}
           RUST_UNITS_RESULT: ${{ needs.rust_units.result }}
           RUST_UNITS_REQUIRED: ${{ needs.scope.outputs.rust_units }}
           WEB_RESULT: ${{ needs.web_compile.result }}
@@ -894,8 +987,20 @@ jobs:
               fi ;;
             *) echo "Missing or invalid worker controller proof scope: $WORKER_CONTROL_REQUIRED"; exit 1 ;;
           esac
+          # A selected Rust gate passes by running, or by a proved earlier pass on
+          # the same inputs with formatting checked here. Skipped for any other
+          # reason is not a pass.
+          case "$RUST_REQUIRED:$RUST_RESULT" in
+            true:success|false:skipped) ;;
+            true:skipped)
+              if [ "$RUST_REUSE_RESULT" != success ] || [ "$RUST_REUSED" != true ]; then
+                echo "The selected Rust gate did not run and no earlier pass was proved: $RUST_REUSE_RESULT, reused=$RUST_REUSED"
+                exit 1
+              fi ;;
+            *) echo "The Rust gate ended with: $RUST_RESULT (selected: $RUST_REQUIRED)"; exit 1 ;;
+          esac
           for result in \
-            "$RUST_RESULT" "$RUST_UNITS_RESULT" "$WEB_RESULT" "$APPLE_RESULT" \
+            "$RUST_UNITS_RESULT" "$WEB_RESULT" "$APPLE_RESULT" \
             "$ANDROID_RESULT"; do
             case "$result" in
               success|skipped) ;;
@@ -934,7 +1039,7 @@ jobs:
             exit 1
           fi
       - name: Publish the qualified Rust lint badge
-        if: needs.rust_compile.result == 'success'
+        if: needs.rust_compile.result == 'success' || needs.rust_gate_reuse.outputs.reused == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |

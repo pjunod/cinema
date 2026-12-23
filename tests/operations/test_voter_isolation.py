@@ -278,10 +278,10 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
             self.assertIn(f"{name}={value}" if " " not in value else f"'{name}={value}'", block)
 
     UNITS_JOB = (".forgejo/workflows/rust-units.yml", "shard")
-    UNITS_VM_CAPS = {"--memory": "4096m", "--memory-swap": "4096m", "--cpus": "2",
-                     "--cpuset-cpus": "0-1", "--pids-limit": "4096"}
+    UNITS_VM_CAPS = {"--memory": "4096m", "--memory-swap": "4096m", "--cpus": "3",
+                     "--cpuset-cpus": "0-2", "--pids-limit": "4096"}
     UNITS_VM_EFFECTIVE = {"memory.max": "4294967296", "memory.swap.max": "0",
-                          "cpu.max": "200000 100000", "cpuset.cpus.effective": "0-1",
+                          "cpu.max": "300000 100000", "cpuset.cpus.effective": "0-2",
                           "pids.max": "4096"}
 
     def test_the_rust_unit_shard_vm_checks_the_container_its_guest_sizes(self):
@@ -446,7 +446,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                                              "publish_main"})
                     if (path, name) in self.SIZED_JOBS:
                         self.assertNotIn("CARGO_BUILD_JOBS:", header)
-                        profile = " --profile archive" if (path, name) == self.ARCHIVE_JOB else ""
+                        profile = (" --profile archive" if (path, name) == self.ARCHIVE_JOB
+                                   else " --profile check" if name in {"rust_compile", "probe"} else "")
                         self.assertIn("      - name: Size Cargo parallelism from the container's limits\n"
                                       f"        run: python3 scripts/ci-cargo-jobs{profile} >> \"$GITHUB_ENV\"\n", job)
                     elif name not in {"publish_main", "worker_control_proof"}:

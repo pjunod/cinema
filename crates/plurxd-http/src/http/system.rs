@@ -672,6 +672,8 @@ pub async fn system_info(
         info: {
             let mut info = (*state.system).clone();
             info.tone_map.census = Some(tone_map_census_view(&state).await);
+            // Proved after boot when the startup probe failed.
+            info.hdr10_passthrough_vaapi = state.transcode.hdr10_passthrough_vaapi();
             info
         },
     }))
@@ -735,11 +737,11 @@ pub async fn optimize_transcoder(
         ));
     }
     crate::transcoder_optimization::start(
-        state.store,
-        state.node_id,
-        state.runtime_cache_dir,
-        state.system,
-        state.transcode,
+        state.store.clone(),
+        state.node_id.clone(),
+        state.runtime_cache_dir.clone(),
+        state.system.clone(),
+        state.transcode.clone(),
     )
     .await
     .map_err(ApiError::Conflict)?;
@@ -5723,7 +5725,7 @@ pub(super) async fn local_node_work(state: &AppState) -> super::internal_activit
 }
 
 /// GET /api/v1/system/io — how Cinema is using the library disks, in the
-/// shape Curator and Runner publish too: `devices` (each NFS export a node
+/// shape Curator publishes too: `devices` (each NFS export a node
 /// reads, its mount paths and how it is answering) and `claims` (the
 /// background reads holding one).
 ///

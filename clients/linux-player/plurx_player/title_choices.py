@@ -10,15 +10,16 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def title_key(origin, user, item, file, edition, displays, sink):
+def title_key(origin, user, item, file, edition, displays, sink, chain):
     viewer = user.get("id") if isinstance(user, dict) else None
     if (not all(type(n) is int and n > 0 for n in (viewer, item, file))
             or not isinstance(origin, str) or not origin or type(edition) is not int or edition < 0
             or not isinstance(sink, str) or not sink
+            or not isinstance(chain, str) or not chain
             or not isinstance(displays, list) or not displays
             or not all(isinstance(d, str) and d for d in displays)):
         return None
-    return digest([origin, viewer, item, file, edition, sorted(displays), sink])
+    return digest([origin, viewer, item, file, edition, sorted(displays), sink, chain])
 
 
 def track_ref(track):

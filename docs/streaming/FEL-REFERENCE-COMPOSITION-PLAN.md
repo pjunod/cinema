@@ -1,9 +1,9 @@
 # FEL reference composition — build plan
 
-**Status:** in progress. 5.1 and 5.2 landed in #1900. 5.3 passed parity
-and worker-GPU timing on 2026-11-28 (section 10). 5.4 admits clamp-binding
-titles under `pq-ccm001-*` (section 11). Requalification and Linux player
-parity remain open. · **Written:** 2026-11-23 · **Owner:** Codex ·
+**Status:** open. The composer is built, qualified and landed (#1900,
+#2021), and the packaged Linux player composes with it. **The server still
+requests the older `pq-bilinear` export**, so served FEL pictures are
+unchanged (section 12). · **Written:** 2026-11-23 · **Owner:** Codex ·
 **Source baseline:** `bb2f165`
 
 Companion to [FEL-P81-RECONSTRUCTION.md](FEL-P81-RECONSTRUCTION.md) (the
@@ -496,3 +496,28 @@ lists now include it. The existing
 `test_every_source_compiled_into_the_bundle_is_in_its_identity` catches it.
 5.3 missed it because the task gate only compiles and that test was not
 among 5.3's local runs. The main-bound fast lane would have failed on it.
+
+## 12. What is served, and what is left
+
+Checked in source on 2026-12-22 at `0f63206c6`.
+
+| Part | State |
+|---|---|
+| Helper | `pq-ccm001-*` is built and admits clamp-binding titles (#2021) |
+| Linux player | The packaged player composes with it (`E-6741B569E7`) |
+| 5.5 requalification | Four titles measured under both identities with no changed verdict; the F+ comparison was unchanged (`E-9D8E2CE6D2`) |
+| Server | `FelRecipeOutput::EXPORT` in `dv_fel_qualification.rs` is still `pq-bilinear-yuv420p10-v1`, and so are the held render and the gain measurement |
+
+The 5.5 measurements used a staged server change that moved the held render,
+the gain measurement and the qualification receipts to the new identity. #2021
+did not include it, it was never landed, and its source was not found when
+this was checked, so plan to write it again. Until it lands:
+
+- served FEL pictures use the older bilinear composition;
+- a title whose clamp can bind is still refused.
+
+**To finish:** move the served export and the planner's admission
+(`DvFelMetadata`) to `pq-ccm001-*` in one change. The identity is part of the
+per-title recipe, so stored verdicts need measuring again. Playback uses the
+pending or fallback route for a title until it has a matching verdict, so
+stage the qualification before the rollout.

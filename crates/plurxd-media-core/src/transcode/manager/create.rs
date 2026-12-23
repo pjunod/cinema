@@ -2477,7 +2477,7 @@ impl TranscodeManager {
             .unwrap_or("");
         let encoder = crate::vodencode::dv_runtime::completed_window_encoder(
             self.encoder_for_preference(preference),
-            self.hdr10_passthrough_vaapi,
+            self.hdr10_passthrough_vaapi(),
             &plan,
             grid,
         );
@@ -2489,7 +2489,7 @@ impl TranscodeManager {
     /// every actual encoder/driver/device still needs its own quality verdict.
     #[cfg(target_os = "linux")]
     pub fn fel_qualification_capable(&self) -> bool {
-        self.caps.nvenc || (self.caps.vaapi && self.hdr10_passthrough_vaapi)
+        self.caps.nvenc || (self.caps.vaapi && self.hdr10_passthrough_vaapi())
     }
 
     /// Use the same hardware family as completed_window_encoder. A QSV
@@ -2499,7 +2499,7 @@ impl TranscodeManager {
         let preferred = self.encoder().await;
         match preferred {
             Encoder::Nvenc if self.caps.nvenc => Ok(Encoder::Nvenc),
-            Encoder::Qsv | Encoder::Vaapi if self.caps.vaapi && self.hdr10_passthrough_vaapi => {
+            Encoder::Qsv | Encoder::Vaapi if self.caps.vaapi && self.hdr10_passthrough_vaapi() => {
                 Ok(Encoder::Vaapi)
             }
             _ => Err(format!(
@@ -4279,8 +4279,8 @@ impl TranscodeManager {
         .map_err(|error| {
             start_infrastructure_error(format!("reading the stored source probe: {error}"))
         })?;
-        let needs_legacy_reporter =
-            source_evidence.is_none() && self.decode_probe_identity.is_none();
+        let decode_probe = self.decode_probe_identity.settled().await;
+        let needs_legacy_reporter = source_evidence.is_none() && decode_probe.is_none();
         let legacy_clock_reporter = if needs_legacy_reporter {
             Some(
                 crate::ffmpeg::EncodedExecutable::capture_program(&crate::ffmpeg::ffprobe_bin())
@@ -4303,7 +4303,9 @@ impl TranscodeManager {
                         format!("the held source could not be retained for verification: {error}"),
                     )
                 })?;
-                let collected = self.probe_vod_source_once(file, held_plan_handle).await?;
+                let collected = self
+                    .probe_vod_source_once(file, held_plan_handle, decode_probe)
+                    .await?;
                 Ok::<_, String>(match collected {
                     Some(mut collected) => (std::mem::take(&mut collected.document), Some(collected)),
                     // Platforms without a sealed probe keep their existing source
@@ -4335,23 +4337,11 @@ impl TranscodeManager {
                 .continuous_media
                 .as_ref()
                 .is_some_and(|media| media.role == ContinuousMediaRole::SharedAudio)
-                .then(|| split_held_probe(file.id, source.object_version()))
+                .then(|| split_held_probe(&split_held_probe_key(file.id, decode_probe), source.object_version()))
                 .flatten();
             match shared {
                 Some(cell) => {
-                    let (verified, held) = cell
-                        .get_or_try_init(|| async {
-                            probe.await.map(|held| (source.object_version().to_owned(), held))
-                        })
-                        .await?;
-                    if verified != source.object_version() {
-                        // Another start verified a different revision first.
-                        return Err(vod_refusal_error(
-                            "vod_source_rescan_required",
-                            "the source changed while its soundtracks were being prepared",
-                        ));
-                    }
-                    held.clone()
+                    cell.get_or_try_init(|| probe).await?.clone()
                 }
                 None => probe.await?,
             }
@@ -4362,7 +4352,7 @@ impl TranscodeManager {
         note_phase("held_source_probe", phase_started);
         let clock_reporter = if let Some((evidence, _)) = source_evidence {
             evidence.clock_reporter().clone()
-        } else if let Some(probe) = self.decode_probe_identity.as_ref() {
+        } else if let Some(probe) = decode_probe {
             let captured =
                 crate::ffmpeg::EncodedExecutable::capture_at(probe.executable().to_owned())
                     .await
@@ -4720,6 +4710,7 @@ impl TranscodeManager {
                 held_plan_handle,
                 held_font_digest,
                 plan,
+                decode_probe,
             )
             .await?
         };
@@ -5202,7 +5193,8 @@ impl TranscodeManager {
             hooks: Box::new(crate::vodencode::NoopEncodingHooks),
         };
         if let Some((handle, stream)) = split_copy_audio {
-            if !encoding.prefer_split_source_audio(&handle, &held_probe, stream, self, file, &clock_reporter.digest).await
+            let window = crate::vodencode::source_audio_probe_window(req.vod_copy_layout.as_ref());
+            if !encoding.prefer_split_source_audio(&handle, &held_probe, stream, self, file, &clock_reporter.digest, window).await
                 && matches!(req.vod_copy_layout, Some(VodCopyLayout::SplitV1 { .. }))
             {
                 return Err(vod_refusal_error(
@@ -5332,7 +5324,10 @@ impl TranscodeManager {
         }
         let height = file.height.unwrap_or(0).max(2);
         let generation = uuid::Uuid::new_v4().to_string();
-        let _held_probe = hold_split_held_probe(file.id);
+        let _held_probe = hold_split_held_probe(split_held_probe_key(
+            file.id,
+            self.decode_probe_identity.settled().await,
+        ));
         let mut requests = Vec::with_capacity(file.audio_streams.len());
         let copy_index = encoded.then(|| req.encoded_copy_index(file)).flatten();
         for stream in &file.audio_streams {
@@ -8261,33 +8256,88 @@ mod processed_reuse_tests;
 
 /// A held-source verification for one split copy start's soundtracks.
 type SplitHeldProbe = (String, Option<crate::decode_facts::FreshSourceProbe>);
-type SplitHeldProbeCell = tokio::sync::OnceCell<(String, SplitHeldProbe)>;
+type SplitHeldProbeCell = tokio::sync::OnceCell<SplitHeldProbe>;
+/// One file's verifications, each keyed by the source revision it read.
+type SplitHeldProbes = std::sync::Mutex<std::collections::HashMap<String, Arc<SplitHeldProbeCell>>>;
+
+/// A file and the FFprobe build digest its start was bound to, if any.
+type SplitHeldProbeKey = (i64, Option<String>);
 
 static SPLIT_HELD_PROBES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<i64, std::sync::Weak<SplitHeldProbeCell>>>,
+    std::sync::Mutex<
+        std::collections::HashMap<SplitHeldProbeKey, std::sync::Weak<SplitHeldProbes>>,
+    >,
 > = std::sync::LazyLock::new(Default::default);
+
+fn split_held_probe_key(
+    file_id: i64,
+    probe: Option<&crate::decode_facts::DecodeProbeIdentity>,
+) -> SplitHeldProbeKey {
+    (file_id, probe.map(|probe| probe.build_digest().to_owned()))
+}
 
 /// Held by a split copy start while its soundtracks prepare. The entry dies
 /// with the last holder, so nothing outlives one start.
-fn hold_split_held_probe(file_id: i64) -> Arc<SplitHeldProbeCell> {
-    let mut probes = SPLIT_HELD_PROBES.lock().expect("split held probe memo");
-    probes.retain(|_, cell| cell.strong_count() > 0);
-    if let Some(cell) = probes.get(&file_id).and_then(std::sync::Weak::upgrade) {
-        return cell;
+fn hold_split_held_probe(key: SplitHeldProbeKey) -> Arc<SplitHeldProbes> {
+    let mut files = SPLIT_HELD_PROBES.lock().expect("split held probe memo");
+    files.retain(|_, held| held.strong_count() > 0);
+    if let Some(held) = files.get(&key).and_then(std::sync::Weak::upgrade) {
+        return held;
     }
-    let cell = Arc::new(SplitHeldProbeCell::new());
-    probes.insert(file_id, Arc::downgrade(&cell));
-    cell
+    let held = Arc::new(SplitHeldProbes::default());
+    files.insert(key, Arc::downgrade(&held));
+    held
 }
 
-/// The held start's memo, only while unset or verified for this exact source
-/// revision; any other revision probes for itself.
-fn split_held_probe(file_id: i64, version: &str) -> Option<Arc<SplitHeldProbeCell>> {
-    let probes = SPLIT_HELD_PROBES.lock().expect("split held probe memo");
-    let cell = probes.get(&file_id).and_then(std::sync::Weak::upgrade)?;
-    cell.get()
-        .is_none_or(|(verified, _)| verified == version)
-        .then_some(cell)
+/// The held start's memo for this exact source revision and FFprobe build.
+/// Overlapping starts that hold different revisions of one file, or that began
+/// before and after the FFprobe identity was bound, each verify their own.
+fn split_held_probe(key: &SplitHeldProbeKey, version: &str) -> Option<Arc<SplitHeldProbeCell>> {
+    let held = SPLIT_HELD_PROBES
+        .lock()
+        .expect("split held probe memo")
+        .get(key)
+        .and_then(std::sync::Weak::upgrade)?;
+    let mut revisions = held.lock().expect("split held probe revisions");
+    Some(Arc::clone(revisions.entry(version.to_owned()).or_default()))
+}
+
+#[cfg(test)]
+#[test]
+fn overlapping_starts_verify_their_own_source_revision() {
+    // No library file has this id, so parallel tests cannot share the entry.
+    let file: SplitHeldProbeKey = (i64::MIN, None);
+    assert!(split_held_probe(&file, "a").is_none(), "nothing holds it");
+    let first = hold_split_held_probe(file.clone());
+    let second = hold_split_held_probe(file.clone());
+    assert!(Arc::ptr_eq(&first, &second));
+    let a = split_held_probe(&file, "a").expect("held");
+    assert!(a.set(("a facts".to_owned(), None)).is_ok());
+    let again = split_held_probe(&file, "a").expect("held");
+    assert!(Arc::ptr_eq(&a, &again), "one revision is verified once");
+    let b = split_held_probe(&file, "b").expect("held");
+    assert!(b.get().is_none(), "another revision verifies itself");
+
+    let bound: SplitHeldProbeKey = (i64::MIN, Some("digest".to_owned()));
+    assert!(
+        split_held_probe(&bound, "a").is_none(),
+        "a start from before the identity was bound holds nothing for a later one"
+    );
+    let third = hold_split_held_probe(bound.clone());
+    let bound_a = split_held_probe(&bound, "a").expect("held");
+    assert!(
+        bound_a.get().is_none(),
+        "another FFprobe build verifies itself"
+    );
+
+    drop((first, second));
+    assert!(
+        split_held_probe(&file, "a").is_none(),
+        "dies with its starts"
+    );
+    assert!(split_held_probe(&bound, "a").is_some(), "still held");
+    drop(third);
+    assert!(split_held_probe(&bound, "a").is_none());
 }
 
 #[cfg(test)]
