@@ -484,6 +484,159 @@ fn restart_closes_only_positive_old_direct_domains_and_validates_close_history()
     }
 }
 
+/// A direct play that was open when its daemon was killed holds nothing once
+/// that daemon's container or boot is gone: nothing is charged, and nothing
+/// keeps this node from draining for a planned restart. A daemon that was not
+/// its container's init proves no such thing. The journal is left as it was.
+#[test]
+fn a_direct_play_of_an_ended_container_or_boot_is_no_longer_charged() {
+    const CHILD_ROOT: &str = "PLURX_ENDED_DIRECT_FIXTURE_ROOT";
+    const CHILD_KIND: &str = "PLURX_ENDED_DIRECT_FIXTURE_KIND";
+    // Never this process's own namespace, or the ordinary same-namespace
+    // closure would settle the custody before this rule sees it.
+    let earlier = |pid: u32, namespace: &str, marker: u64| {
+        let mut owner = super::super::daemon_owner("fixture-node".into(), "fixture-cluster".into());
+        owner.owner_id = Uuid::new_v4();
+        owner.daemon_process.pid = pid;
+        owner.daemon_process.creation_marker = Some(marker);
+        owner.platform_domain.namespace = Some(namespace.into());
+        owner.platform_domain.continuity_provider =
+            Some(crate::resource_custody::recovery::PID_NAMESPACE_PROVIDER.into());
+        owner
+    };
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let kind = std::env::var(CHILD_KIND).unwrap();
+        let mut owner = earlier(if kind == "shim" { 7 } else { 1 }, "7:1", 1);
+        if kind == "boot" {
+            owner.os_boot = BootIdentity::Known {
+                value: Uuid::new_v4(),
+                provider: "linux_kernel_boot_id".into(),
+                version: 1,
+            };
+        }
+        let runtime = NodeResourceRuntime::open(super::super::tests::options(
+            &root,
+            owner,
+            InstallationContext::FirstInstallation,
+        ))
+        .expect("old daemon");
+        let capacity = ResourceVector {
+            cpu_ns_per_second: 2_000_000_000,
+            peak_memory_bytes: 128 * 1024 * 1024,
+            handles: 16,
+            ..ResourceVector::default()
+        };
+        runtime
+            .update_capacity(1, Metric::Known(capacity))
+            .expect("fixture capacity");
+        let runtime = Arc::new(runtime);
+        let (source, _application) = runtime
+            .prepare_direct_source(local_request(root.join("source.bin"), 42, 1), deadline())
+            .expect("admitted source and its read domain");
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(source.open(deadline()))
+            .expect("open source file");
+        std::process::exit(99);
+    }
+    let rows = |root: &std::path::Path| {
+        let journal =
+            rusqlite::Connection::open(root.join("resource-custody/obligations.sqlite3")).unwrap();
+        let mut statement = journal
+            .prepare("SELECT hex(obligation_id),phase,sequence,settlement_json FROM obligations ORDER BY obligation_id")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    };
+    for (kind, ended) in [("container", true), ("boot", true), ("shim", false)] {
+        let root = crate::test_tempdir().unwrap();
+        let film = root.path().join("source.bin");
+        std::fs::write(&film, b"one film").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "adaptive_resources::runtime::direct_source::tests::a_direct_play_of_an_ended_container_or_boot_is_no_longer_charged", "--nocapture"])
+            .env(CHILD_ROOT, root.path())
+            .env(CHILD_KIND, kind)
+            .status()
+            .expect("old daemon subprocess");
+        assert_eq!(status.code(), Some(99), "{kind}");
+        let left = rows(root.path());
+        assert_eq!(left.len(), 2, "{kind}: a source and its read domain");
+
+        // The restarted container is the later init that proves the old one's
+        // end, except after a reboot, which needs no witness.
+        if kind != "boot" {
+            crate::resource_custody::CustodyJournal::open(super::super::tests::options(
+                root.path(),
+                earlier(1, "7:2", 2),
+                InstallationContext::Existing,
+            ))
+            .expect("restarted container")
+            .0
+            .drain()
+            .expect("restarted container closed");
+        }
+        let runtime = Arc::new(
+            NodeResourceRuntime::open(super::super::tests::options(
+                root.path(),
+                super::super::daemon_owner("fixture-node".into(), "fixture-cluster".into()),
+                InstallationContext::Existing,
+            ))
+            .expect("this instance"),
+        );
+        assert_eq!(runtime.recovery().obligations.len(), 2, "{kind}");
+        let old = runtime.recovery().obligations[0].owner_id;
+        let accounting = runtime.accounting().expect("restored");
+        // The restart gate counts exactly this number.
+        assert_eq!(accounting.unknown_held, if ended { 0 } else { 2 }, "{kind}");
+        assert_eq!(
+            accounting.used == ResourceVector::default(),
+            ended,
+            "{kind}"
+        );
+        assert_eq!(runtime.previous_instance_settled(old), ended, "{kind}");
+        assert_eq!(runtime.has_unreconciled_custody(), !ended, "{kind}");
+        assert_eq!(runtime.has_recovered_obligations(), !ended, "{kind}");
+        assert_eq!(runtime.protects_output_path(&film), !ended, "{kind}");
+        assert_eq!(rows(root.path()), left, "{kind}: the journal is unchanged");
+        if !ended {
+            continue;
+        }
+
+        // The same film, open in this instance, is charged on its own account.
+        runtime
+            .update_capacity(
+                1,
+                Metric::Known(ResourceVector {
+                    cpu_ns_per_second: 2_000_000_000,
+                    peak_memory_bytes: 128 * 1024 * 1024,
+                    handles: 16,
+                    ..ResourceVector::default()
+                }),
+            )
+            .expect("fixture capacity");
+        let (_source, _application) = runtime
+            .prepare_direct_source(local_request(film.clone(), 42, 1), deadline())
+            .expect("a new direct play");
+        assert_eq!(runtime.accounting().expect("live").used.handles, 1);
+        assert!(runtime.previous_instance_settled(old), "{kind}");
+        assert!(!runtime.previous_instance_settled(runtime.owner().owner_id));
+    }
+}
+
 // These are negative constructor checks on the actual runtime and original
 // request. No absence receipt is manufactured from a missing returned owner.
 #[tokio::test]

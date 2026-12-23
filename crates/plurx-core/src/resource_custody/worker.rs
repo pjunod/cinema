@@ -66,6 +66,10 @@ pub struct CustodyJournal {
     /// Earlier daemon instances whose every process is proven to have ended.
     #[cfg(target_os = "linux")]
     exited_instances: BTreeSet<Uuid>,
+    /// Unsettled obligations of those instances that were only processes,
+    /// descriptors and memory, and therefore hold nothing any more.
+    #[cfg(target_os = "linux")]
+    ended_obligations: BTreeSet<Uuid>,
     #[cfg(target_os = "linux")]
     recovery_candidates_r: Mutex<
         Vec<(
@@ -307,6 +311,9 @@ impl CustodyJournal {
         #[cfg(target_os = "linux")]
         let exited_instances =
             recovery::exited_previous_instances(&options, &storage.connection).unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let ended_obligations =
+            ended_processes::select(&snapshot, &options.owner, &exited_instances);
         #[cfg(not(target_os = "linux"))]
         transaction::register_owner(&mut storage.connection, &options.owner)?;
         storage.verify()?;
@@ -348,6 +355,8 @@ impl CustodyJournal {
                 #[cfg(target_os = "linux")]
                 exited_instances,
                 #[cfg(target_os = "linux")]
+                ended_obligations,
+                #[cfg(target_os = "linux")]
                 recovery_candidates_r: Mutex::new(recovery_candidates_r),
             },
             snapshot,
@@ -369,6 +378,12 @@ impl CustodyJournal {
     #[cfg(target_os = "linux")]
     pub(crate) fn previous_instance_exited(&self, instance: Uuid) -> bool {
         self.exited_instances.contains(&instance)
+    }
+    /// Recovered obligations that hold nothing any more, although the journal
+    /// keeps them unsettled. See `ended_processes`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ended_obligations(&self) -> &BTreeSet<Uuid> {
+        &self.ended_obligations
     }
     /// Stand in for the reconstruction of one extinct rolling-copy graph.
     #[cfg(all(test, target_os = "linux"))]

@@ -203,6 +203,20 @@ fixed planning graphs and rolling-copy graphs whose scratch already reached
 RetiredClosed (the daemon exited between scratch retirement and the graph's
 final settlement).
 
+**Amendment, 2026-12-23 — a direct play of an ended daemon is not charged.**
+Startup proves that an earlier daemon has ended when it was init of a destroyed
+PID namespace (above) or ran on an earlier boot. It then charges nothing for
+that daemon's direct sources and read domains, which were only its own
+descriptors and threads. After a reboot the same holds for its fixed planning
+graphs. The change is ledger-only (`resource_custody/ended_processes.rs`): the
+journal keeps those rows unsettled and every start derives the answer again,
+because an older release refuses a journal that settles with a proof it does not
+know. They still count toward the journal's limit of 1,024 active obligations.
+What has scratch or output, a native root, hardware, a tuner or a remote attempt
+stays fully charged: files outlive the proof, and no row records the control
+group of a native root. A daemon that was not PID 1 proves nothing on the same
+boot.
+
 **Amendment, 2026-12-20 — an extinct joined rolling copy stops serializing
 admission.** The rule above stands: a root wait and closed pipes alone are not
 descendant extinction. An uncontained rolling-copy root (no PID namespace) is

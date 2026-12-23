@@ -565,6 +565,53 @@ fn proven_extinct_copy_releases_producer_capacity_but_retains_scratch_and_other_
     );
 }
 
+/// What only an ended daemon held keeps its binding, so that nothing takes it
+/// for unknown custody, but it has no charge. The others keep theirs in full.
+#[test]
+fn an_ended_obligation_restores_without_a_charge_and_leaves_the_others_held() {
+    let mut recovered = snapshot(&[Phase::AcquisitionPossible, Phase::UnknownHeld], false);
+    recovered.obligations[0].memory_claim =
+        crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    let (ended, held) = (
+        recovered.obligations[0].obligation_id,
+        recovered.obligations[1].obligation_id,
+    );
+    let (ledger, bindings) = restore_accounting_after_exits(
+        2,
+        Metric::Known(vector(100)),
+        &recovered,
+        |_| false,
+        &BTreeSet::from([ended]),
+    )
+    .expect("restore beside an unrelated hold");
+    let accounting = ledger.snapshot().expect("effective capacity");
+    assert_eq!(accounting.used, vector(2));
+    assert_eq!(accounting.held, 1);
+    assert_eq!(accounting.unknown_held, 1);
+    assert_eq!(accounting.unknown_peak_producers, 0);
+    assert_eq!(bindings.len(), 2);
+    {
+        let state = ledger.inner.lock().expect("private accounting");
+        assert!(!state.entries.contains_key(&bindings[&ended].reservation));
+        assert!(state.entries.contains_key(&bindings[&held].reservation));
+    }
+    let (ledger, _) = restore_accounting_after_exits(
+        2,
+        Metric::Known(vector(100)),
+        &recovered,
+        |_| false,
+        &BTreeSet::from([ended, held]),
+    )
+    .expect("restore when nothing is held");
+    let _new_work = ledger
+        .reserve(WorkloadDemand {
+            resources: Metric::Known(vector(100)),
+            limit_epoch: 2,
+            trial: false,
+        })
+        .expect("the whole charge is available again");
+}
+
 /// A joined copy's live demotion writes no journal transition, so restart
 /// reads the same full-R unknown-peak record it would have read before. With
 /// the extinction proof it restores exactly the live demoted charge and

@@ -17,6 +17,8 @@ mod codec;
 pub(crate) mod codec_v2;
 #[cfg(target_os = "linux")]
 mod direct_exit;
+#[cfg(any(target_os = "linux", test))]
+mod ended_processes;
 mod planning_exit;
 #[cfg(target_os = "linux")]
 mod reboot_exit;

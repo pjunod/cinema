@@ -127,6 +127,9 @@ pub struct NodeResourceRuntime {
     #[cfg(target_os = "linux")]
     finite_policy: Mutex<finite_policy::FinitePolicyRegistry>,
     recovered_bindings: BTreeMap<Uuid, ReservationBinding>,
+    /// Recovered obligations without a charge, because nothing holds them any
+    /// more. The journal keeps them unsettled.
+    ended_obligations: BTreeSet<Uuid>,
     quarantined_extinct_copies: BTreeSet<Uuid>,
     // Original restored census custody exists before native imports can open.
     // Only installation of that obligation's runtime placeholder takes it.
@@ -224,17 +227,25 @@ impl NodeResourceRuntime {
             .collect();
         #[cfg(not(target_os = "linux"))]
         let quarantined_extinct_copies = BTreeSet::new();
-        let (ledger, recovered_bindings) = restore_accounting_with_extinct_copies(
+        #[cfg(target_os = "linux")]
+        let ended_obligations = journal.ended_obligations().clone();
+        #[cfg(not(target_os = "linux"))]
+        let ended_obligations = BTreeSet::new();
+        let (ledger, recovered_bindings) = restore_accounting_after_exits(
             0,
             Metric::Unknown(UnknownReason::InsufficientEvidence),
             &recovered,
             |id| quarantined_extinct_copies.contains(&id),
+            &ended_obligations,
         )?;
         let affected_owners = super::owner_inventory::OwnerInventory::new();
         let recovered_inventory = affected_owners
             .with_runtime_mutation(|inventory| {
                 let mut restored = BTreeMap::new();
                 for (&obligation, &binding) in &recovered_bindings {
+                    if ended_obligations.contains(&obligation) {
+                        continue;
+                    }
                     // Recovery does not reconstruct an executable typed owner.
                     // Keep unsupported inventories unknown, including entries
                     // beyond the bounded census's original-owner slots.
@@ -260,6 +271,7 @@ impl NodeResourceRuntime {
             #[cfg(target_os = "linux")]
             finite_policy: Mutex::new(finite_policy::FinitePolicyRegistry::default()),
             recovered_bindings,
+            ended_obligations,
             quarantined_extinct_copies,
             recovered_inventory: Mutex::new(recovered_inventory),
             #[cfg(target_os = "linux")]
@@ -379,8 +391,11 @@ impl NodeResourceRuntime {
         &self.owner
     }
 
+    /// Whether an earlier instance left custody that something may still hold.
     pub fn has_recovered_obligations(&self) -> bool {
-        !self.recovered_bindings.is_empty()
+        self.recovered_bindings
+            .keys()
+            .any(|id| !self.ended_obligations.contains(id))
     }
 
     /// Only Linux can prove that every process of an earlier instance ended.
@@ -659,11 +674,24 @@ fn quarantined_extinct_copy_count(
         .count()
 }
 
+#[cfg(test)]
 fn restore_accounting_with_extinct_copies(
     epoch: u64,
     cap: Metric<ResourceVector>,
     recovered: &RecoverySnapshot,
     is_extinct_copy: impl Fn(Uuid) -> bool,
+) -> Result<(ResourceLedger, BTreeMap<Uuid, ReservationBinding>), AdmissionRefusal> {
+    restore_accounting_after_exits(epoch, cap, recovered, is_extinct_copy, &BTreeSet::new())
+}
+
+/// An `ended` obligation gets a binding but no entry, exactly as if it had
+/// been refunded: whatever asks for its charge finds none.
+fn restore_accounting_after_exits(
+    epoch: u64,
+    cap: Metric<ResourceVector>,
+    recovered: &RecoverySnapshot,
+    is_extinct_copy: impl Fn(Uuid) -> bool,
+    ended: &BTreeSet<Uuid>,
 ) -> Result<(ResourceLedger, BTreeMap<Uuid, ReservationBinding>), AdmissionRefusal> {
     let invalid = AdmissionRefusal::Unavailable;
     if recovered.journal_id.is_nil()
@@ -786,7 +814,6 @@ fn restore_accounting_with_extinct_copies(
                     active_producer: false,
                 };
             }
-            effective_total = effective_total.checked_add(resources).ok_or(invalid)?;
             let id = state.next_reservation;
             state.next_reservation = id.checked_add(1).ok_or(invalid)?;
             let binding = ReservationBinding {
@@ -797,6 +824,11 @@ fn restore_accounting_with_extinct_copies(
                 // new ledger identity already makes old capabilities stale.
                 allocation_epoch: epoch,
             };
+            bindings.insert(record.obligation_id, binding);
+            if ended.contains(&record.obligation_id) {
+                continue;
+            }
+            effective_total = effective_total.checked_add(resources).ok_or(invalid)?;
             state.entries.insert(
                 id,
                 Entry {
@@ -816,7 +848,6 @@ fn restore_accounting_with_extinct_copies(
                     durable: Some(record.obligation_id),
                 },
             );
-            bindings.insert(record.obligation_id, binding);
             if record.trial_group_id.is_some() {
                 trial_members.insert(id);
             }
