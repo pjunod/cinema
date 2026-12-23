@@ -10,9 +10,10 @@ pub struct HlsContext {
     pub bandwidth: Option<plurx_core::transcode::OutputBandwidth>,
     pub file_id: i64,
     pub start_seconds: f64,
-    /// The source timestamp that this session's media calls t=0. See
-    /// `Session::media_origin_seconds` — subtitle cue shifting uses this, and
-    /// using `start_seconds` instead is the P0-2 defect.
+    /// The source timestamp that this session's media calls t=0: its earliest
+    /// packet, which may precede the first picture and, at a film's start, zero.
+    /// Subtitle cue shifting uses this. `Session::media_origin_seconds` is the
+    /// player's zero, and using it or `start_seconds` here misplaces cues.
     pub media_origin_seconds: f64,
     pub codecs: String,
     pub codec_facts: Option<FrozenHlsCodecFacts>,

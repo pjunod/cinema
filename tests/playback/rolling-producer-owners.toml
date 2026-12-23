@@ -8118,8 +8118,10 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_fel.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 4
-# Source-clock fixtures synchronously reap three FFmpeg or FFprobe children.
-"crates/plurxd-media-core/src/transcode/media_origin.rs" = 5
+# One bounded production probe. Source-clock fixtures synchronously reap the
+# other seven FFmpeg or FFprobe children; three of them encode, cut and read
+# back the copy whose first picture the reported origin must match.
+"crates/plurxd-media-core/src/transcode/media_origin.rs" = 8
 "crates/plurxd-media-core/src/transcode/source_actor/test_api.rs" = 2
 "crates/plurxd-media-core/src/transcode/source_preparation.rs" = 2
 "crates/plurxd-media-core/src/transcode/source_subtitles.rs" = 1
