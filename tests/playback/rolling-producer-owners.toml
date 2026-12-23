@@ -5151,6 +5151,8 @@ must_catch = [
 
 [[module_structures]]
 id = "namespaced-time-constructor"
+# Fragment-index validation pass: one test-only timeout bounds the wait for the
+# pass to end by itself. No production timer is added.
 # Sharing own node: sharing_node.rs supervises one reaped tailscaled child (spawn_job_reaped) with a bounded restart backoff.
 # Soundtrack packet proof (#2675): the foreground stage deadline and its
 # advisory shares, and the worker census wall limit; none outlives its caller.
@@ -5295,6 +5297,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-app/src/sharing_client.rs" = 8
 "crates/plurxd-app/src/sharing_direct_client.rs" = 5
 "crates/plurxd-app/src/sharing_playback_client.rs" = 11
+"crates/plurxd-app/src/state/fragment_index_validation_tests.rs" = 1
 "crates/plurxd-app/src/state/tests.rs" = 40
 # The same fenced heartbeat interval and expiry follow the shared Analysis lease.
 "crates/plurxd-app/src/subtitle_work.rs" = 6

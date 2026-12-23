@@ -1395,6 +1395,7 @@ paths = [
   # gives probed rows the token the scanner writes for the same document.
   "crates/plurx-core/src/store/field_order_backfill.rs",
   "crates/plurxd-app/src/state/backfill_tests.rs",
+  "crates/plurxd-app/src/state/fragment_index_validation_tests.rs",
   "crates/plurx-core/src/store/sqlite/library.rs",
   "crates/plurx-core/src/store/sqlite/media.rs",
   "crates/plurxd-http/src/http/{browse,comingsoon,images,images_worker,items,libraries,offload,photos,scan}.rs",
