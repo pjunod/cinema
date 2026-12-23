@@ -45,6 +45,7 @@ pub mod media_sessions;
 pub mod meter;
 pub mod offline;
 pub mod panics;
+pub mod peer_attestation;
 pub mod pgs_overlay;
 pub mod pipeprobe;
 pub mod playback_cache;

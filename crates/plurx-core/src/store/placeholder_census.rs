@@ -1100,11 +1100,12 @@ fn store_sql_helper_call(expression: &str) -> Option<String> {
             Some(super::fragment_index_cluster::analysis_request_stranded_sql(&captures[1]))
         }
         "analysis_source_capacity_clause"
+        | "analysis_file_turn_clause"
         | "analysis_live_viewer_clause"
         | "analysis_cross_node_clause" => {
             static CALL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
             let call = CALL.get_or_init(|| {
-                regex::Regex::new(r#"^(?:[A-Za-z_][A-Za-z0-9_]*::)*(analysis_source_capacity_clause|analysis_live_viewer_clause|analysis_cross_node_clause)\(\s*"([?$][1-9][0-9]*)"\s*(?:,\s*"([?$][1-9][0-9]*)"\s*)?\)$"#)
+                regex::Regex::new(r#"^(?:[A-Za-z_][A-Za-z0-9_]*::)*(analysis_source_capacity_clause|analysis_file_turn_clause|analysis_live_viewer_clause|analysis_cross_node_clause)\(\s*"([?$][1-9][0-9]*)"\s*(?:,\s*"([?$][1-9][0-9]*)"\s*)?\)$"#)
                     .expect("analysis claim predicate helper grammar")
             });
             let captures = call
@@ -1119,6 +1120,9 @@ fn store_sql_helper_call(expression: &str) -> Option<String> {
                             .expect("capacity clause takes now and node placeholders")
                             .as_str(),
                     )
+                }
+                "analysis_file_turn_clause" => {
+                    super::fragment_index_cluster::analysis_file_turn_clause(&captures[2])
                 }
                 "analysis_live_viewer_clause" => {
                     super::fragment_index_cluster::analysis_live_viewer_clause(&captures[2])
@@ -2320,7 +2324,10 @@ fn is_sqlite_candidate(text: &str) -> bool {
 // 106 -> 107: media::files_missing_audio_equivalence (audio equivalence pass)
 // prepares its ?1/?2 page SELECT, then binds exactly [after_id, limit] in the
 // following query_map call, the same shape as its files_missing_* siblings.
-const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 107;
+// 107 -> 108: fragment_index_cluster::fragment_index_peer_sources prepares its
+// ?1..?3 SELECT, then binds exactly [file_id, node_id, limit] in the following
+// query_map call. The store contract runs it on both backends.
+const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 108;
 
 #[test]
 fn every_sqlite_placeholder_and_local_binding_arity_is_valid() {
