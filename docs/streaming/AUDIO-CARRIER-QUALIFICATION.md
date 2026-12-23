@@ -27,6 +27,37 @@ demoted.
 | split audio rendition | truehd (prepared) | with `mlpa` claim and a 48 kHz TrueHD passthrough sink, or a stated decode ceiling that covers the source (mpv decoding; receipt pending on the ROG, E-2F9343736C) | audio-only |
 | encoded VOD lattice | none | refused | — |
 
+### Direct play and the source's own sample entry
+
+Direct play is the one carrier whose sample entry the server does not write,
+and it was the one carrier with no sample-entry check.
+`AudioStream.sample_entry` records an ISO-BMFF track's own label beside the
+probed codec, and `AudioStream::sample_entry_contradiction` names the one
+measured disagreement: an `ac-3` entry (`dac3`, AC-3 5.1) whose samples each
+hold an AC-3 core frame and an E-AC-3 dependent-substream frame, which FFmpeg
+identifies as 8-channel E-AC-3. On an Amlogic Google TV box Media3 opened
+AC-3 passthrough from the entry and the audio HAL refused the dependent
+frames ("Unsupported bitstream id"); AVFoundation and MSE read the same
+label. `playback::evaluate` therefore refuses the container for every client
+and the title is delivered by copy remux.
+
+No cell above changes. E-AC-3 is already carried by the muxed remux, the
+rolling copy pipe and the split rendition, and their writer (FFmpeg's MP4
+muxer, with `delay_moov` so the `moov` is written from the packets) emits
+`ec-3` with a `dec3` that places the dependent substream; the same copy
+without `delay_moov` fails rather than mislabel. The copy pipe's own argv is
+proved on a synthetic fixture of this shape in `fmp4/tests.rs`
+(`a_copy_of_ac3_labelled_eac3_is_written_under_an_ec3_entry_for_all_eight_channels`)
+and the progressive remux end to end in `plurxd-http`. No other
+label/essence pair is inferred, and a row with no recorded label keeps its
+direct play.
+
+Owed: the device receipt on the Amlogic box for the copy delivery
+(passthrough of the relabelled 7.1 stream, seek and sync), recorded here when
+it is taken. A peer's shared catalogue does not carry the label
+(`SourceAudioTrack` is a closed wire type), so a decision made from a shared
+catalogue row has no label to judge and is unchanged.
+
 ## 2. Cells to qualify
 
 Each row needs a receipt on every player build that would be offered it:

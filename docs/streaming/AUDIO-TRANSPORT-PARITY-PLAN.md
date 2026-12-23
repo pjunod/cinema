@@ -118,6 +118,10 @@ answers. `carrier::refusal_reason` names the excluding packager.
 The resolver includes it in `AudioDelivery.reason` when the current sink
 could reproduce the source but this route cannot carry it. The sample-entry writers are not yet unified.
 
+*Built:* direct play's own sample entry is now checked too; an `ac-3`
+entry over E-AC-3 samples is delivered by copy
+([carrier matrix](AUDIO-CARRIER-QUALIFICATION.md#direct-play-and-the-sources-own-sample-entry)).
+
 **Carrier qualification [F-2].** A carrier-table cell is advertised only
 after it is qualified on a versioned player build, separately for muxed and
 for audio-only renditions: AVPlayer (iOS/tvOS), Media3 1.10.1, hls.js on
