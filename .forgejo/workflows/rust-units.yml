@@ -273,7 +273,7 @@ jobs:
     name: "Rust units shard ${{ matrix.shard }}"
     needs: rust_units_archive
     if: github.server_url != 'https://github.com' && (needs.rust_units_archive.outputs.shards != '[]')
-    # Each shard in a fresh one-job CI Fleet Firecracker VM (3 vCPU, 6 GiB)
+    # Each shard in a fresh one-job CI Fleet Firecracker VM (3 vCPU, 5 GiB)
     # on the non-voter slots the shards policy lists, not on the shared
     # `general` pool: sixteen shards a lane there queued behind every other
     # general job and ran up to 55 minutes on its slowest hosts. The guest
@@ -286,10 +286,12 @@ jobs:
     # Memory, not CPU, now limits the workers: with two threads on 2 vCPU, 57
     # shards (2026-12-23) kept about 1.5 cores busy for 12 minutes at the
     # median. A third thread and vCPU end a shard sooner in the same memory.
+    # The guest's peak use, its system included, was at most 2.53 GiB in 1,073
+    # shards (2026-12-23, two or three threads), so the container needs 3 GiB.
     runs-on: [ci-fleet-plurx-shards-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 4096m --memory-swap 4096m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096
+      options: --memory 3072m --memory-swap 3072m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -324,7 +326,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=4294967296 memory.swap.max=0 'cpu.max=300000 100000' cpuset.cpus.effective=0-2 pids.max=4096; do
+          for limit in memory.max=3221225472 memory.swap.max=0 'cpu.max=300000 100000' cpuset.cpus.effective=0-2 pids.max=4096; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"

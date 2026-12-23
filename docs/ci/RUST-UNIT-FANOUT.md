@@ -462,7 +462,7 @@ reclaimed VMs replaced without a lost batch.
 - `hiqlite-store`: kept by building the whole unit workspace (§1).
   `plurx-cluster-check`, `cluster-integration-tests` and `hiqlite-contract-tests`
   stay in their ci.yml lanes.
-- Memory: three test threads per shard inside the shard VM's 4 GiB container; the
+- Memory: three test threads per shard inside the shard VM's 3 GiB container; the
   `unit-memory-*` labels remain reserved for coverage.
 - Pre-existing failures: the merge-base check diagnoses their origin; it never
   authorizes promotion. Every failing case remains due until a valid positive
