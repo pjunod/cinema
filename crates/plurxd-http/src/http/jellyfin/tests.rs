@@ -1325,6 +1325,166 @@ async fn jellyfin_direct_range_head_and_stop_preserve_native_authority_and_final
         .expect("late range");
     assert_eq!(late.status(), StatusCode::CONFLICT);
 }
+/// The audio sample-entry backfill adds a label to a catalogued row from its
+/// saved probe, with the file untouched. One landing after PlaybackInfo must
+/// not end the play.
+#[tokio::test]
+async fn jellyfin_play_survives_the_audio_sample_entry_backfill() {
+    let f = playback_fixture().await;
+    let info = negotiate(&f).await;
+    let play = info["PlaySessionId"].as_str().expect("play");
+    let url = without_key(
+        &mounted(
+            info["MediaSources"][0]["DirectStreamUrl"]
+                .as_str()
+                .expect("direct URL"),
+        ),
+        &f.token,
+    );
+    let file = f
+        .state
+        .store
+        .files_for_item(f.native_item)
+        .await
+        .expect("files")
+        .remove(0);
+    let snapshot = f
+        .state
+        .store
+        .playback_planning_snapshot(file.id, &[])
+        .await
+        .expect("snapshot")
+        .expect("source");
+    let mut labelled = file.audio_streams.clone();
+    labelled[0].sample_entry = Some("mp4a".into());
+    assert!(f
+        .state
+        .store
+        .set_file_audio_streams(
+            &plurx_core::store::StoredAudioStreams {
+                id: file.id,
+                path: file.path.to_str().expect("path").to_owned(),
+                size: file.size,
+                mtime: file.mtime,
+                probe_json: snapshot.probe_json.expect("probe"),
+                audio_streams: serde_json::to_string(&file.audio_streams).expect("audio"),
+            },
+            &serde_json::to_string(&labelled).expect("labelled audio"),
+        )
+        .await
+        .expect("backfill write"));
+    let relabelled = f
+        .state
+        .store
+        .files_for_item(f.native_item)
+        .await
+        .expect("files")
+        .remove(0);
+    assert_eq!(
+        relabelled.audio_streams[0].sample_entry.as_deref(),
+        Some("mp4a")
+    );
+
+    let (status, bytes) = status_of(&f, request("GET", &url, Some(&f.token), json!({}))).await;
+    assert_eq!(
+        (status, bytes.as_slice()),
+        (StatusCode::OK, &b"0123456789abcdef"[..])
+    );
+    for (route, position) in [
+        ("/jellyfin/Sessions/Playing", 1000),
+        ("/jellyfin/Sessions/Playing/Progress", 5000),
+    ] {
+        assert_eq!(
+            play_event(&f, route, play, Some(position)).await,
+            StatusCode::NO_CONTENT,
+            "{route}"
+        );
+    }
+}
+/// A direct play hands over every track. One audio track whose sample entry
+/// misnames its samples refuses it although the client asked for the other
+/// track; the same file with the entry right is offered as before.
+#[tokio::test]
+async fn jellyfin_refuses_direct_play_of_a_file_with_a_mislabelled_audio_track() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+    let f = playback_fixture().await;
+    let file = f
+        .state
+        .store
+        .files_for_item(f.native_item)
+        .await
+        .expect("files")
+        .remove(0);
+    for (entry, direct) in [("ac-3", false), ("ec-3", true)] {
+        let mut audio_streams = file.audio_streams.clone();
+        audio_streams.push(AudioStream {
+            index: 1,
+            codec: "eac3".into(),
+            channels: Some(8),
+            sample_rate: Some(48_000),
+            sample_entry: Some(entry.into()),
+            ..Default::default()
+        });
+        f.state
+            .store
+            .upsert_file(
+                f.native_item,
+                file.path.to_str().expect("path"),
+                file.size,
+                file.mtime,
+                &ProbeResult {
+                    duration_ms: file.duration_ms,
+                    container: file.container.clone(),
+                    video_codec: file.video_codec.clone(),
+                    video_codec_tag: file.video_codec_tag.clone(),
+                    video_profile: file.video_profile.clone(),
+                    width: file.width,
+                    height: file.height,
+                    bit_depth: file.bit_depth,
+                    bitrate: file.bitrate,
+                    audio_streams,
+                    raw_json: Some(
+                        json!({"streams":[
+                            {"index":0,"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"48000"},
+                            {"index":1,"codec_type":"video","codec_name":"h264","width":1920,"height":1080},
+                            {"index":2,"codec_type":"audio","codec_name":"eac3","channels":8,"sample_rate":"48000"}]})
+                        .to_string(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("two-track file");
+        let (status, body) = json_call(
+            &f.app,
+            request(
+                "POST",
+                &format!("/jellyfin/Items/{}/PlaybackInfo", f.item),
+                Some(&f.token),
+                json!({"UserId":f.user,"MediaSourceId":f.source,"AudioStreamIndex":0,
+                    "SubtitleStreamIndex":-1,"EnableDirectPlay":true,
+                    "DeviceProfile":{"DirectPlayProfiles":[{"Type":"Video","Container":"mp4",
+                        "VideoCodec":"h264","AudioCodec":"aac,eac3"}]}}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{entry}: {body}");
+        if direct {
+            assert_eq!(
+                body["MediaSources"][0]["SupportsDirectPlay"], true,
+                "{entry}: {body}"
+            );
+        } else {
+            // This client offers direct play only, so with that refused
+            // there is nothing left to answer with.
+            assert_eq!(
+                body,
+                json!({"MediaSources":[],"ErrorCode":"NotSupported"}),
+                "{entry}"
+            );
+        }
+    }
+}
 /// plurx grafts measurements onto the stored probe at any time. One landing
 /// after PlaybackInfo must not end the play, while a changed FFprobe fact at
 /// the same path, size and mtime must.
