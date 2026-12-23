@@ -3381,8 +3381,21 @@ async fn root_dispatch(
 }
 
 /// Liveness: the process is up. Never touches storage.
-async fn healthz() -> &'static str {
-    "ok\n"
+async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
+    let status = state.system.decode_probe_identity.status();
+    let mut response = "ok\n".into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-plurx-ffprobe-identity",
+        HeaderValue::from_static(status.state),
+    );
+    if let Some(reason) = status.reason {
+        headers.insert(
+            "x-plurx-ffprobe-identity-reason",
+            HeaderValue::from_static(reason),
+        );
+    }
+    response
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

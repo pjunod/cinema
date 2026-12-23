@@ -162,8 +162,9 @@ async fn actual_processed_hdr_windows_verify_audio_cadence_native_shapes_and_see
     );
     manager.dovi_passthrough = crate::ffmpeg::has_dovi_passthrough().await;
     manager.hdr10_passthrough = crate::ffmpeg::has_hdr10_passthrough().await;
-    manager.hdr10_passthrough_vaapi =
+    let vaapi_proved =
         crate::ffmpeg::has_hdr10_passthrough_vaapi(manager.caps.vaapi_hdr_policy).await;
+    manager = manager.with_hdr10_passthrough_vaapi(vaapi_proved);
     let actual_encoder = manager
         .fel_qualification_encoder()
         .await
@@ -5374,6 +5375,49 @@ async fn split_copy_admission_prepares_every_soundtrack_only_for_an_eligible_cop
         );
         assert!(soundtrack.shared_audio.is_some(), "a shared AAC soundtrack");
         assert_eq!(soundtrack.options.audio_index, Some(index as i64));
+    }
+
+    // Recovery reproduces a session's issued soundtrack identities, and the
+    // FFprobe image is part of them. A split start made while discovery is
+    // still running therefore waits, and is issued the same identities as any
+    // later one.
+    let (binding, discoverer) = crate::system_info::DecodeProbeBinding::discovering();
+    let late = TranscodeManager::new(
+        Arc::clone(&store),
+        base.path().join("late-manager"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    )
+    .with_decode_probe_binding(binding);
+    let issued = |soundtracks: &[(SessionRequest, Arc<crate::vodencode::Encoding>)]| {
+        soundtracks
+            .iter()
+            .map(|(_, soundtrack)| soundtrack.identity(&file, 6.0))
+            .collect::<Vec<_>>()
+    };
+    {
+        let start = Box::pin(late.prepare_vod_split_soundtracks(&req, &file, None));
+        tokio::pin!(start);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut start)
+                .await
+                .is_err(),
+            "a split start was keyed before FFprobe discovery settled"
+        );
+        discoverer.complete(Ok(
+            crate::decode_facts::DecodeProbeIdentity::discover_fixture(
+                &crate::ffmpeg::bound_ffprobe_bin(),
+            )
+            .await
+            .expect("bound FFprobe identity"),
+        ));
+        let first = start.await.expect("the waiting start prepares");
+        assert_eq!(first.len(), 2);
+        let later = late
+            .prepare_vod_split_soundtracks(&req, &file, None)
+            .await
+            .expect("a later start prepares");
+        assert_eq!(issued(&first), issued(&later));
     }
 
     let refused = |label: &str, req: &SessionRequest, file: &plurx_core::domain::MediaFile| {
