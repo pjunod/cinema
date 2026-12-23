@@ -162,6 +162,53 @@ class PlaybackPolicyTest {
         assertEquals(PlaybackQuality.entries.map { it }, qualityOptions(emptyList()).map { it.quality })
     }
 
+    /**
+     * Seen on a device: after the box refused a title's sound and playback
+     * fell back to a re-encode, the menu still offered Original. Picking it
+     * rebuilt the controller, which asked for the refused bytes and failed
+     * again. The refusal now lives with the presentation.
+     */
+    @Test
+    fun aTitleWhoseOwnBytesTheDeviceRefusedNoLongerOffersOriginal() {
+        val ladder = listOf(Rung(1080, total_kbps = 8_192), Rung(720, total_kbps = 4_096))
+        assertEquals(
+            listOf(PlaybackQuality.Auto, PlaybackQuality.Q1080, PlaybackQuality.Q720),
+            qualityOptions(ladder, originalRefused = true).map { it.quality },
+        )
+        assertEquals(
+            PlaybackQuality.entries.filterNot { it == PlaybackQuality.Original },
+            qualityOptions(emptyList(), originalRefused = true).map { it.quality },
+        )
+        // A stored Original has no row then; focus falls to the first one.
+        assertEquals(0, playerSettingsFocusIndex(PlaybackQuality.Original, qualityOptions(ladder, originalRefused = true)))
+
+        val intent = PlaybackIntent(initialQuality = PlaybackQuality.Auto)
+        assertEquals(false, intent.originalRefused)
+        intent.noteOriginalRefused()
+        assertEquals(true, intent.originalRefused)
+
+        fun read(name: String): String {
+            val path = "src/main/java/tv/plurx/app/player/$name"
+            val module = generateSequence(java.io.File("").absoluteFile) { it.parentFile }
+                .first { java.io.File(it, path).isFile }
+            return java.io.File(module, path).readText()
+        }
+        val controller = read("Controller.kt")
+        val rescue = controller.substringAfter("private fun retryAsCompatibilityTranscode(")
+            .substringBefore("restartAt(position, \"fallback\")")
+        assertTrue("the rescue is recorded on the presentation", rescue.contains("playbackIntent.noteOriginalRefused()"))
+        assertTrue("a rebuilt controller starts in the rescue",
+            controller.contains("private var forceCompatibilityTranscode = playbackIntent.originalRefused"))
+        assertTrue("and has no second rescue to spend",
+            controller.contains("private var compatibilityTranscodeUsed = playbackIntent.originalRefused"))
+        assertTrue("its first catalogue is narrowed too",
+            controller.contains("autoCandidatesFor(plan.qualityCandidates, forceCompatibilityTranscode)"))
+        val screen = read("PlayerScreen.kt")
+        assertEquals("both menus ask", 2,
+            Regex("qualityOptions\\(plan\\.ladder, controller\\.originalRefused\\)").findAll(screen).count())
+        assertEquals(2, Regex("qualityOptions\\(").findAll(screen).count() - Regex("fun qualityOptions\\(").findAll(screen).count())
+    }
+
     // ---- Badges M3: what is actually on screen ------------------------------
 
     @Test

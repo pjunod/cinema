@@ -56,6 +56,19 @@ class PlaybackIntent(
     internal fun applyRetention(body: CreateSessionReq): CreateSessionReq =
         if (retainOutput) body else body.copy(overrides = SessionOverrides(retain_output = false))
 
+    /**
+     * The device refused this title's own bytes and playback moved to a
+     * re-encode. A quality change rebuilds the controller, and without this
+     * the rebuilt one asked for the refused bytes again and failed again.
+     */
+    @Volatile
+    var originalRefused: Boolean = false
+        private set
+
+    fun noteOriginalRefused() {
+        originalRefused = true
+    }
+
     /** Viewer transport intent survives plan/controller replacement too. */
     var playbackRequested: Boolean = true
         private set
