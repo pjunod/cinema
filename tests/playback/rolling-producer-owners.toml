@@ -5453,6 +5453,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 2
 # The existing reconciler sleeps one second before retrying a failed native startup scan.
 "crates/plurxd-http/src/http/shared_source_superseded.rs" = 2
+"crates/plurxd-http/src/http/shared_start_qualifier/tests.rs" = 2
 "crates/plurxd-http/src/http/sharing.rs" = 1
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 2
