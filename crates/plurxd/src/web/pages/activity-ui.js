@@ -17,11 +17,16 @@ const ACTIVITY_UI={
   tab:"now",
   open:new Set(),          // keys of rows whose detail is open, on every tab
   selected:new Set(),      // Work rows ticked for a bulk action
-  work:{group:"all",state:"active",node:"",by:"",q:"",limit:50},
+  // `cause` narrows the failed list to one failure cause ({group, code}); it is
+  // a filter like the others, kept until it is removed or another group or
+  // state is picked.
+  work:{group:"all",state:"active",node:"",by:"",q:"",cause:null,limit:50},
   starts:{outcome:"all",slow:false,q:"",route:"",node:""},
   scope:"",                // "Show" select in the header: "" is all nodes
   paused:false,            // "Pause updates": the page stops polling
   frozen:new Map(),        // list key -> row order held while the pointer is in it
+  more:new Map(),          // opened recording key -> pages of its timeline asked for
+  reassign:false,          // Repairs: also move requests whose node is offline
 };
 
 // Every row that can open has a key; the key is the store's entry. A row that
@@ -85,15 +90,32 @@ function activityMorph(from,to){
   if(a instanceof HTMLTextAreaElement)return;
   activityMorphChildren(a,b);
 }
+// Position matching never pairs nodes of different kinds: an optional keyed
+// sibling (the "N new" marker, the bulk bar) and the whitespace around it can
+// come or go, and pairing what follows by bare position would replace the
+// table after it, under the operator's pointer and focus.
+function activityMorphKeyed(n){return n.nodeType===1&&!!n.dataset.key;}
 function activityMorphChildren(a,b){
   const keyed=new Map();
-  for(const child of a.childNodes)if(child.nodeType===1&&child.dataset.key)keyed.set(child.dataset.key,child);
+  for(const child of a.childNodes)if(activityMorphKeyed(child))keyed.set(child.dataset.key,child);
   let cursor=a.firstChild;
   for(const next of [...b.childNodes]){
     const key=next.nodeType===1?next.dataset.key:null;
     let match=null;
     if(key){match=keyed.get(key)||null;if(match)keyed.delete(key);}
-    else if(cursor&&!(cursor.nodeType===1&&cursor.dataset.key))match=cursor;
+    else{
+      // Old keyed nodes are matched by key or dropped at the end, never by position.
+      while(cursor&&activityMorphKeyed(cursor))cursor=cursor.nextSibling;
+      if(next.nodeType===1){
+        // An element passes stray old text to reach the next unkeyed element.
+        let probe=cursor;
+        while(probe&&(probe.nodeType!==1||activityMorphKeyed(probe)))probe=probe.nextSibling;
+        if(probe&&probe.nodeName===next.nodeName){
+          while(cursor!==probe){const skipped=cursor;cursor=cursor.nextSibling;if(!activityMorphKeyed(skipped))skipped.remove();}
+          match=cursor;
+        }
+      }else if(cursor&&cursor.nodeType===next.nodeType)match=cursor;
+    }
     if(match){
       if(match!==cursor)a.insertBefore(match,cursor);
       else cursor=cursor.nextSibling;
@@ -135,8 +157,11 @@ function activityListLeave(el){
 function activityHoldAttrs(list){
   return `data-hold="${esc(list)}" onpointerenter="activityListEnter(this)" onpointerleave="activityListLeave(this)" onfocusin="activityListEnter(this)" onfocusout="setTimeout(()=>activityListLeave(this))"`;
 }
+// The marker carries a key: activityMorph matches unkeyed children by position,
+// so an unkeyed marker appearing above a held table would be matched against
+// the table and replace it, pulling the rows out from under the pointer.
 function activityNewMarker(list,fresh){
-  return fresh?`<button class="activity-new" onclick="activityRelease(${esc(JSON.stringify(list))})">${fresh} new</button>`:"";
+  return fresh?`<button class="activity-new" data-key="${esc("new:"+list)}" onclick="activityRelease(${esc(JSON.stringify(list))})">${fresh} new</button>`:"";
 }
 
 // ---- the shared row vocabulary ---------------------------------------------
@@ -151,7 +176,9 @@ const ACTIVITY_ICONS={
   done:'<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m3 8.5 3.2 3L13 4.5"/></svg>',
 };
 function actState(tone,label){return `<span class="act-st ${tone==="bad"||tone==="warn"?tone:""}"><span class="act-dot ${tone||""}"></span>${esc(label)}</span>`;}
-function actNode(name,note){return name?`<div class="act-node">${esc(name)}${note?`<small>${esc(note)}</small>`:""}</div>`:"";}
+// Where a row runs and how. With no machine to name (a standalone server) the
+// how stands alone, so the cell never loses it.
+function actNode(name,note){return name||note?`<div class="act-node">${esc(name||note)}${name&&note?`<small>${esc(note)}</small>`:""}</div>`:"";}
 function actMeters(list){return `<div class="act-meters">${list.map(([k,v,t])=>`<div><span class="mk">${esc(k)}</span><span class="mv ${t||""}">${esc(v)}</span></div>`).join("")}</div>`;}
 function actProgress(pct,text,cls=""){
   const p=Number.isFinite(pct)?Math.max(0,Math.min(100,pct)):null;
@@ -180,6 +207,15 @@ function actFacts(list){
 }
 // A stacked table section: header bar, then a fixed-layout table sharing the
 // detail block's column grid. head = [[label,width,cls?]...]; rows are cell HTML.
+// A detail table without column `i`, the rest widened to fill its share:
+// a standalone server has no Node column to show.
+function actOmitColumn(head,rows,i){
+  const gone=parseFloat(head[i][1])||0,rest=100-gone||100,kept=head.filter((_,k)=>k!==i);
+  // Whole percents that still sum to 100: the last column takes the remainder.
+  const widths=kept.map(h=>Math.floor((parseFloat(h[1])||0)*100/rest));
+  if(widths.length)widths[widths.length-1]+=100-widths.reduce((a,b)=>a+b,0);
+  return [kept.map((h,k)=>[h[0],`${widths[k]}%`,...h.slice(2)]),rows.map(r=>r.filter((_,k)=>k!==i))];
+}
 function actSection(label,count,head,rows,empty){
   return `<div class="act-dsec"><div class="act-dhead"><b>${esc(label)}</b><span>${esc(String(count??""))}</span></div>${rows.length?`<table class="act-dtab"><colgroup>${head.map(h=>`<col style="width:${h[1]}">`).join("")}</colgroup><thead><tr>${head.map(h=>`<th${h[2]?` class="${h[2]}"`:""}>${esc(h[0])}</th>`).join("")}</tr></thead><tbody>${rows.map(r=>`<tr>${r.map((c,i)=>`<td${head[i]&&head[i][2]?` class="${head[i][2]}"`:""}>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`:`<div class="act-dempty">${esc(empty||"")}</div>`}</div>`;
 }

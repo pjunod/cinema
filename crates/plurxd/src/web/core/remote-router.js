@@ -344,7 +344,8 @@ function CinemaRemoteRouteAction(action,context,nav){
     if(action.type==="navigate"&&!["left","right","up","down"].includes(input))return "invalid";
     if(CINEMA_REMOTE_CHOICE||CINEMA_REMOTE_PRESENTATION){if(action.type==="navigate")return nav.navigate(input);if(action.type==="select")return nav.activate();return nav.scope.back();}
     if(vod&&!(typeof watchBrowserMounted==="function"&&watchBrowserMounted()&&WATCH.mode!=="full"&&document.activeElement?.closest("#watch-browser"))){
-      const outcome=PlaybackPolicy.routeInput("ten-foot",playerInputState(),input);
+      const state=playerInputState();
+      const outcome=playerPanelOutcome(state,input)||PlaybackPolicy.routeInput("ten-foot",state,input);
       if(outcome==="activate")return nav.activate();
       if(outcome==="focus_row"||outcome==="menu_focus")return nav.navigate(input);
       if(outcome==="ignore")return "unsupported";

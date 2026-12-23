@@ -216,7 +216,7 @@ file so neither task overwrites the other's changes.
 **Owns:** F08, F12, F13, A02.
 **Source map:** [auth.rs](../../crates/plurxd/src/http/auth.rs),
 [live_tv.rs](../../crates/plurxd/src/live_tv.rs),
-[decoder_health.rs](../../crates/plurxd/src/decoder_health.rs), and
+[decoder_health.rs](../../crates/plurxd-media/src/decoder_health.rs), and
 [startup](../../crates/plurxd/src/main.rs).
 
 ### 5.1 Password verification

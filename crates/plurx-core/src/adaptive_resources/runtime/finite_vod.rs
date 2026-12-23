@@ -9,6 +9,8 @@ pub use super::finite_native::FiniteNativePlan;
 #[cfg(target_os = "linux")]
 pub use super::finite_policy::FiniteQualificationWindow;
 pub use super::operations::bootstrap::readers::{FiniteReadChunk, FiniteReader};
+#[cfg(target_os = "linux")]
+pub use command::IndexedAvcPlanInput;
 pub use command::{FiniteEngineSnapshot, SoftwareAvcCommand};
 pub use executable::SoftwareAvcExecutable;
 pub use pump::{
@@ -191,6 +193,17 @@ impl SoftwareVodRequest {
         }
     }
 
+    /// The child directory this request's output owns under the rendition
+    /// root: the canonical key for encoded output, its `.ix1` sibling for
+    /// indexed output. Callers that key caches or projections by the output
+    /// path use this name, never the bare rendition id.
+    pub fn output_directory_name(&self) -> String {
+        match FiniteOutputKind::of(&self.command) {
+            FiniteOutputKind::Encoded => self.rendition_id.clone(),
+            FiniteOutputKind::Indexed => format!("{}{INDEXED_OUTPUT_SUFFIX}", self.rendition_id),
+        }
+    }
+
     /// Requested capacity of the request's present planning graph. This is a
     /// heap projection, not native custody, admission, or a bound on future
     /// parser/output allocations.
@@ -317,6 +330,7 @@ pub struct FiniteTrialPermit {
     key: super::finite_policy::FiniteTrialKey,
     memory: FiniteTrialMemoryEnvelope,
     allocation: crate::resource_policy::TrialAllocation,
+    issued_at: Instant,
     startup_by: Instant,
     original: crate::cluster::clock::ContinuousDeadline,
 }
@@ -447,6 +461,7 @@ impl NodeResourceRuntime {
             key,
             memory,
             allocation,
+            issued_at: now,
             startup_by: now
                 .checked_add(startup)
                 .ok_or(TrialRefusal::DeadlineBudget)?,
@@ -464,7 +479,16 @@ pub(in crate::adaptive_resources::runtime) struct FiniteControl {
     task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     #[cfg(target_os = "linux")]
     timing: std::sync::Mutex<super::finite_policy::FiniteTimingWitness>,
+    #[cfg(target_os = "linux")]
+    trial_startup: Option<TrialStartupControl>,
 }
+
+#[cfg(target_os = "linux")]
+struct TrialStartupControl {
+    work: std::sync::Mutex<super::finite_policy::TrialStartupWork>,
+    changed: tokio::sync::Notify,
+}
+
 impl FiniteControl {
     fn new() -> Self {
         Self {
@@ -474,8 +498,25 @@ impl FiniteControl {
             task: std::sync::Mutex::new(None),
             #[cfg(target_os = "linux")]
             timing: std::sync::Mutex::new(super::finite_policy::FiniteTimingWitness::default()),
+            #[cfg(target_os = "linux")]
+            trial_startup: None,
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn update_trial_startup(
+        &self,
+        update: impl FnOnce(&mut super::finite_policy::TrialStartupWork) -> bool,
+    ) {
+        let Some(startup) = &self.trial_startup else {
+            return;
+        };
+        let changed = startup.work.lock().is_ok_and(|mut work| update(&mut work));
+        if changed {
+            startup.changed.notify_waiters();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(in crate::adaptive_resources::runtime) fn outside_supported_trial_io(&self) {
         if let Ok(mut timing) = self.timing.lock() {
@@ -1066,35 +1107,74 @@ fn software_owner_heap_bytes(
     Some(bytes)
 }
 
+/// Indexed output lives beside, never in, the legacy copy directory of the
+/// same canonical key, so one directory has exactly one possible owner kind.
+/// Indexed custody therefore never protects (or blocks) the legacy fallback.
+pub const INDEXED_OUTPUT_SUFFIX: &str = ".ix1";
+
+/// Which producer kind owns the directory: legacy-compatible encoded output
+/// keeps the canonical key; indexed output takes the `.ix1` sibling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FiniteOutputKind {
+    Encoded,
+    Indexed,
+}
+
+impl FiniteOutputKind {
+    pub(super) fn of(command: &SoftwareAvcCommand) -> Self {
+        if command.indexed_binding().is_some() {
+            Self::Indexed
+        } else {
+            Self::Encoded
+        }
+    }
+}
+
 pub(super) fn finite_directory_path(
     root: &str,
     rendition_id: &str,
+    kind: FiniteOutputKind,
 ) -> Result<(String, PathBuf), FiniteVodError> {
+    let suffix = match kind {
+        FiniteOutputKind::Encoded => "",
+        FiniteOutputKind::Indexed => INDEXED_OUTPUT_SUFFIX,
+    };
     if root.len() > 4096
         || !root.starts_with('/')
         || root == "/"
         || rendition_id.is_empty()
-        || rendition_id.len() > 255
+        || rendition_id.len() + suffix.len() > 255
         || rendition_id.contains(['/', '\\', '\0'])
         || matches!(rendition_id, "." | "..")
     {
         return Err(invalid());
     }
-    let protected_child = format!("{root}/{rendition_id}");
+    let protected_child = format!("{root}/{rendition_id}{suffix}");
     let path = PathBuf::from(&protected_child);
     Ok((protected_child, path))
 }
 
-impl FiniteOutput {
-    /// Equality check for the original planned output in a prepared finite
-    /// graph. It does not assert native acquisition or publication.
-    pub async fn output_digest(&self, deadline: Instant) -> Result<[u8; 32], FiniteVodError> {
-        self.runtime
-            .finite_worker_binding_digests(&self.preparation, 0, self.member, deadline)
-            .await
-            .map(|(_, output)| output)
-            .map_err(Into::into)
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_output_never_shares_the_legacy_directory_of_its_key() {
+        let (encoded, _) =
+            finite_directory_path("/data/renditions", "key", FiniteOutputKind::Encoded).unwrap();
+        let (indexed, path) =
+            finite_directory_path("/data/renditions", "key", FiniteOutputKind::Indexed).unwrap();
+        assert_eq!(encoded, "/data/renditions/key");
+        assert_eq!(indexed, "/data/renditions/key.ix1");
+        assert_eq!(path, PathBuf::from("/data/renditions/key.ix1"));
+        // The suffix counts toward the one-component name limit.
+        let long = "k".repeat(252);
+        assert!(finite_directory_path("/r", &long, FiniteOutputKind::Encoded).is_ok());
+        assert!(finite_directory_path("/r", &long, FiniteOutputKind::Indexed).is_err());
     }
+}
+
+impl FiniteOutput {
     /// Requested heap unique to the shared directory selector. Additional
     /// FiniteOutput clones share this allocation; their inline frames are
     /// counted by their callers. The path is immutable for its whole lifetime.
@@ -1265,7 +1345,7 @@ impl FiniteOutput {
             .await?;
         self.finish(&publication, deadline).await?;
         let sync = self
-            .queue_sync_one_wait(FiniteFile::CompleteArtifactManifest, deadline)
+            .queue_sync_wait([FiniteFile::CompleteArtifactManifest], deadline)
             .await?;
         self.finish(&sync, deadline).await?;
         self.validate_sources().await
@@ -1334,14 +1414,15 @@ impl FiniteOutput {
             kind: TicketKind::Publication,
         })
     }
-    async fn queue_sync_one_wait(
+    async fn queue_sync_wait<const N: usize>(
         &self,
-        file: FiniteFile,
+        files: [FiniteFile; N],
         deadline: Instant,
     ) -> Result<PublicationTicket, FiniteVodError> {
+        let keys = files.map(FiniteFile::key);
         let id = self
             .runtime
-            .queue_scratch_sync_wait(&self.preparation, 0, self.member, &[file.key()], deadline)
+            .queue_scratch_sync_wait(&self.preparation, 0, self.member, &keys, deadline)
             .await?;
         Ok(PublicationTicket {
             id,
@@ -1431,6 +1512,15 @@ impl NodeResourceRuntime {
     }
 }
 
+pub(super) fn trace_finite_startup(phase: &'static str, deadline: Instant) {
+    tracing::debug!(
+        target: "plurx_core::adaptive_resources::finite_startup",
+        phase,
+        remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis(),
+        "original finite producer startup"
+    );
+}
+
 impl SoftwareVodOwner {
     /// Original typed scratch/task epoch, fixed before admission. This is
     /// observation identity, not a session UUID or cleanup authority.
@@ -1456,6 +1546,34 @@ impl SoftwareVodOwner {
                 now,
             );
         }
+    }
+
+    /// Subscribe before reading the chargeable deadline so a pipe
+    /// transition racing with the read cannot strand the verifier.
+    #[cfg(target_os = "linux")]
+    pub fn trial_startup_work_changed(&self) -> Option<tokio::sync::futures::Notified<'_>> {
+        Some(self.control.trial_startup.as_ref()?.changed.notified())
+    }
+
+    /// An absent deadline means the original writer has a pending pipe read.
+    /// Missing, poisoned or expired evidence fails closed.
+    #[cfg(target_os = "linux")]
+    pub fn trial_startup_work_deadline(&self) -> Result<Option<Instant>, FiniteVodError> {
+        self.control
+            .trial_startup
+            .as_ref()
+            .and_then(|startup| startup.work.lock().ok())
+            .and_then(|work| work.deadline(Instant::now()))
+            .ok_or_else(|| OperationError::Deadline.into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn trial_startup_work_verified(&self) -> bool {
+        self.control
+            .trial_startup
+            .as_ref()
+            .and_then(|startup| startup.work.lock().ok())
+            .is_some_and(|work| work.verified(Instant::now()))
     }
 
     /// Fail closed if the original hard admission observations are no
@@ -1582,16 +1700,15 @@ impl SoftwareVodOwner {
             .take_application_lease(requested_bytes)
             .ok_or_else(invalid)
     }
-    /// Stable same-preparation identity for the selected Store worker record.
-    /// This is a negative equality check, never physical or admission proof.
-    pub async fn prepared_handle_digest(
+    /// Stable identities for the selected Store worker's original preparation
+    /// and planned output. These are equality checks for the same graph.
+    pub async fn prepared_worker_binding_digests(
         &self,
         deadline: Instant,
-    ) -> Result<[u8; 32], FiniteVodError> {
+    ) -> Result<([u8; 32], [u8; 32]), FiniteVodError> {
         self.runtime
             .finite_worker_binding_digests(&self.preparation, 0, self.scratch_member, deadline)
             .await
-            .map(|(prepared, _)| prepared)
             .map_err(Into::into)
     }
     /// Requested dynamic heap retained by this owner through R. Source specs
@@ -1656,6 +1773,12 @@ impl SoftwareVodOwner {
     /// repeated call reuses the same registered source cells and operation IDs.
     pub async fn prepare_inputs(&mut self, deadline: Instant) -> Result<(), FiniteVodError> {
         self.prepare(deadline).await?;
+        #[cfg(target_os = "linux")]
+        if self.control.trial_startup.is_some() {
+            self.runtime
+                .arm_registered_finite_inputs(&self.preparation, deadline)
+                .await?;
+        }
         for member in &self.source_members {
             self.runtime
                 .acquire_prepared_source(&self.preparation, 0, *member, deadline)
@@ -1717,8 +1840,11 @@ impl SoftwareVodOwner {
         if let Ok(mut timing) = self.control.timing.lock() {
             timing.start(Instant::now());
         }
+        trace_finite_startup("prepare_inputs", deadline);
         self.prepare_inputs(deadline).await?;
+        trace_finite_startup("open_output", deadline);
         self.open_output(deadline).await?;
+        trace_finite_startup("output_opened", deadline);
         self.runtime
             .start_finite_vod(&self.preparation, 0, deadline)
             .await?;
@@ -1882,7 +2008,11 @@ impl NodeResourceRuntime {
             .as_ref()
             .and_then(|path| path.to_str())
             .ok_or_else(invalid)?;
-        let (_, directory_path) = finite_directory_path(root, &request.rendition_id)?;
+        let (_, directory_path) = finite_directory_path(
+            root,
+            &request.rendition_id,
+            FiniteOutputKind::of(&request.command),
+        )?;
         let source_slots = request.sources.len().checked_add(1).ok_or_else(invalid)?;
         // The original executable path is cloned into the final source spec.
         // Measure that same owned clone, rather than its borrowed path length.
@@ -1975,7 +2105,8 @@ impl NodeResourceRuntime {
                 deadline,
                 false,
                 collector,
-                false,
+                #[cfg(target_os = "linux")]
+                None,
                 |_| Ok(()),
             )
             .map(|(owner, ())| owner);
@@ -2043,7 +2174,9 @@ impl NodeResourceRuntime {
                 permit.startup_by,
                 false,
                 Some(slot),
-                true,
+                Some(super::finite_policy::TrialStartupWork::new(
+                    permit.issued_at,
+                )),
                 |_| Ok(()),
             )
             .map(|(owner, ())| owner);
@@ -2087,11 +2220,19 @@ impl NodeResourceRuntime {
             .peak_memory_bytes
             .checked_add(manifest_workspace_bytes)
             .ok_or_else(invalid)?;
-        self.prepare_software_vod_with_naming(request, deadline, true, None, false, |state| {
-            state
-                .take_application_lease(application_owner_bytes)
-                .ok_or_else(invalid)
-        })
+        self.prepare_software_vod_with_naming(
+            request,
+            deadline,
+            true,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            |state| {
+                state
+                    .take_application_lease(application_owner_bytes)
+                    .ok_or_else(invalid)
+            },
+        )
     }
 
     fn prepare_software_vod_with_naming<T>(
@@ -2100,7 +2241,7 @@ impl NodeResourceRuntime {
         deadline: Instant,
         static_artifact: bool,
         collector: Option<&super::ordinary_finite_collector::OrdinarySlot>,
-        contained_trial: bool,
+        #[cfg(target_os = "linux")] trial_startup: Option<super::finite_policy::TrialStartupWork>,
         application: impl FnOnce(
             &Arc<super::finite_lifetime::FiniteAppState>,
         ) -> Result<T, FiniteVodError>,
@@ -2117,6 +2258,10 @@ impl NodeResourceRuntime {
         let timing_key = (!request.demand.trial && !static_artifact)
             .then(|| self.finite_trial_key(&request))
             .flatten();
+        #[cfg(target_os = "linux")]
+        let contained_trial = trial_startup.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let contained_trial = false;
         let continuous_entry_deadline = request.continuous_entry_deadline.clone();
         let start_entry = request.producer.start_entry();
         if request.generation_epoch == 0 {
@@ -2126,6 +2271,41 @@ impl NodeResourceRuntime {
                 ),
             )
             .into());
+        }
+        let indexed = request.command.indexed_binding();
+        if let Some(binding) = indexed {
+            if collector.is_some_and(|slot| slot.key() != request.rendition_id) {
+                return Err(OperationError::BeforeReservation(
+                    super::operations::PreReservationRefusal::Admission(
+                        crate::adaptive_resources::AdmissionRefusal::InvalidBundle,
+                    ),
+                )
+                .into());
+            }
+            if request.recipe_source_binding != hex::encode(binding)
+                || request.generation_epoch != SoftwareVodRequest::INITIAL_GENERATION_EPOCH
+                || request.rebound.is_some()
+                || request.demand.trial
+                || static_artifact
+                || start_entry != 0
+                || request.segment_count != 1
+            {
+                return Err(invalid());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if request.native_plan.is_none() {
+                    return Err(invalid());
+                }
+                self.require_no_recovered_output_conflict(&request.rendition_id)
+                    .map_err(|_| {
+                        OperationError::BeforeReservation(
+                            super::operations::PreReservationRefusal::Admission(
+                                crate::adaptive_resources::AdmissionRefusal::InsufficientEvidence,
+                            ),
+                        )
+                    })?;
+            }
         }
         if !cfg!(target_os = "linux")
             || request.sources.is_empty()
@@ -2137,7 +2317,7 @@ impl NodeResourceRuntime {
             || matches!(request.rendition_id.as_str(), "." | "..")
             || request.recipe_source_binding.is_empty()
             || request.recipe_source_binding.len() > 4096
-            || !request.encoded_process_marker
+            || request.encoded_process_marker != indexed.is_none()
             || request.sources.len() != request.command.source_count()
             || !request.command.matches_producer(&request.producer)
             || request.producer.segment_count() != request.segment_count as usize
@@ -2276,8 +2456,11 @@ impl NodeResourceRuntime {
         let root_acquisition_id = id();
         let scratch_member = id();
         let asset = id();
-        let (protected_child, selected_directory_path) =
-            finite_directory_path(root, &request.rendition_id)?;
+        let (protected_child, selected_directory_path) = finite_directory_path(
+            root,
+            &request.rendition_id,
+            FiniteOutputKind::of(&request.command),
+        )?;
         let actual_output_heap = std::mem::size_of::<PathBuf>()
             .checked_add(2 * std::mem::size_of::<usize>())
             .and_then(|bytes| bytes.checked_add(selected_directory_path.capacity()))
@@ -2552,7 +2735,16 @@ impl NodeResourceRuntime {
             Some(grant) => grant.family,
             None => self.new_family()?,
         };
-        let control = Arc::new(FiniteControl::new());
+        let control = FiniteControl::new();
+        #[cfg(target_os = "linux")]
+        let control = FiniteControl {
+            trial_startup: trial_startup.map(|work| TrialStartupControl {
+                work: std::sync::Mutex::new(work),
+                changed: tokio::sync::Notify::new(),
+            }),
+            ..control
+        };
+        let control = Arc::new(control);
         #[cfg(target_os = "linux")]
         if let Ok(mut timing) = control.timing.lock() {
             *timing = super::finite_policy::FiniteTimingWitness::new(timing_key);
@@ -2598,7 +2790,7 @@ impl NodeResourceRuntime {
                         encoded_process_marker: request.encoded_process_marker,
                         _app_guard: guard_for_output,
                     };
-                    let (pump, events) = pump::SoftwarePump::from_encoded_output(
+                    let (pump, events) = pump::SoftwarePump::from_validated_output(
                         output,
                         request.producer,
                         Arc::clone(&control_for_launch),

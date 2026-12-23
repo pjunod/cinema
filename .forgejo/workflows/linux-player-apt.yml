@@ -14,7 +14,7 @@ concurrency:
 jobs:
   package:
     if: github.server_url != 'https://github.com' && github.ref == 'refs/heads/main'
-    runs-on: [ci-nonvoter-heavy-amd64]
+    runs-on: [ci-nonvoter-release-amd64]
     # This job builds twice and installs a fresh verification environment.
     # On a cold worker the first build alone has taken over 20 minutes.
     timeout-minutes: 90
@@ -38,7 +38,7 @@ jobs:
   release:
     needs: package
     if: github.server_url != 'https://github.com' && github.ref == 'refs/heads/main'
-    runs-on: [ci-nonvoter-heavy-amd64]
+    runs-on: [ci-nonvoter-release-amd64]
     timeout-minutes: 10
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

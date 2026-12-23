@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import struct
 import subprocess
+import sys
 
 FRAMES = 24
 WIDTH, HEIGHT, FPS = 3840, 2160, 24
@@ -32,6 +33,7 @@ def run(argv, maximum=2 * 1024 * 1024):
 def helper_at(path):
     loader = importlib.machinery.SourceFileLoader("linux_p5_analytic_source", str(path))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module
 

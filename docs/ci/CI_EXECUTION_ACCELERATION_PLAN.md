@@ -63,8 +63,9 @@ These constraints bind every milestone:
 3. Missing, empty, or unrecognized `CI_EXECUTION_MODE` resolves to `legacy`.
 4. The rollout switch is separate from `CI_RUNNER_MODE`; changing where jobs
    run must not silently change what jobs mean.
-5. Heavy CI jobs do not run on the four production Plurx voters: `lab6`, `lab3`,
-   `lab4`, or `media1`. Fleet image builds performed by deployment tooling are
+5. Heavy CI jobs do not run on the production Plurx voters: `lab6`, `lab4` or
+   `media1` (`voter_hosts` in `validation/runner-fleet.toml`). `lab3` runs
+   plurx as the non-voting learner and carries one capped compile slot. Fleet image builds performed by deployment tooling are
    a separate, explicit operator action and are not CI capacity.
 6. No cluster timing assertion runs on a user laptop or on a host with an
    interactive Apple build tenant.
@@ -127,7 +128,11 @@ The 2026-09-01 read-only audit found:
 | `lab4` | yes | generic `general` / `high-cpu` labels | ~210 GB | ~12.2 GB |
 | `media1` | yes | generic `general` / `high-cpu` labels | ~281 GB | ~13.8 GB |
 | `lab1` | no | one runner labeled `ci-store` (see §4.1) | not yet measured | not yet measured |
-| `lab2` | no | Android runners; one labeled `ci-store` after the Cargo-home repair (see §4.2) | not yet measured | not yet measured |
+| `lab2` | no | Android runners; one labeled `ci-store` after the Cargo-home repair (see §4.2); retired from CI 2026-12-19 (now the Forgejo host) | not yet measured | not yet measured |
+
+Later correction (2026-12-07): `lab3` is the cluster's non-voting learner,
+not a voter; the current voter list is `voter_hosts` in
+`validation/runner-fleet.toml`.
 | `lab5` | no | one runner labeled `ci-topology`, one labeled `ci-store`; other generic runners online (see §4.1) | not yet measured | not yet measured |
 | MacBook Pro | no | Linux ARM64 VM `ci-arm64` primary | ~371 GB host free | new native guest |
 | MacBook Air | no | macOS ARM64 `apple` / `xcode-26`; Linux ARM64 VM `ci-arm64` backup | ~70 GB host free | new native guest |
@@ -175,6 +180,8 @@ touching `lab2`'s SSH host key. The fleet carries three `ci-store` slots:
 | `gha-lab1-general-01` | `lab1` | no | run 2838, green, 26.8 min |
 | `gha-lab5-general-02` | `lab5` | no | run 2837, green, 22.1 min |
 | `gha-lab2-android-01` | `lab2` | no | run 2840 attempt 3, green, 27.9 min (see §4.2) |
+
+> **2026-12-19:** `lab2` was retired from CI to host Forgejo; `gha-lab2-android-01` and its VM were removed from the roster and the fleet. The live roster is `validation/runner-fleet.toml`.
 
 with `ci-topology` on `gha-lab5-general-01`. One slot per physical host is a
 deliberate invariant, not an accident of counting: two three-voter hiqlite
@@ -295,9 +302,11 @@ provide the eviction order instead of unreliable directory mtimes.
 
 The pruner runs before work and through an `always()` finalizer after work. It
 rechecks both conditions after exhausting safe candidates and fails the job if
-the Cargo root is still over budget or the filesystem remains below its
-reserve. The stated limit is therefore a postcondition, not a best-effort
-preflight observation.
+the Cargo root is still over budget. The budget is therefore a postcondition,
+not a best-effort preflight observation. A filesystem still below its reserve
+once every Cargo byte the root may delete is gone is reported as a warning:
+the rest of the disk is held outside this cache, and `plurx-ci-janitor` restores
+the reserve ([RUNNER-DISK.md](RUNNER-DISK.md)).
 
 The initial Cargo ceiling is 30 GiB per eligible runner across all toolchain
 epochs. Exactly one runner service per physical builder is eligible for
@@ -456,9 +465,11 @@ pool; the GitHub-hosted mode selects native `ubuntu-24.04-arm`. Neither path
 installs QEMU. The separate native shadow job was removed because it would
 repeat the same compile and smoke after native ARM became the required path.
 
-The package job and full self-hosted Apple simulator job share the repository
-concurrency group `plurx-apple-silicon-heavy`, preventing those macOS and Linux
-tenants from doing heavy work together. On 2026-11-01, Paul approved a bounded
+The package job and full self-hosted Apple simulator job used to name the
+job-level concurrency group `plurx-apple-silicon-heavy`. Forgejo enforces
+groups on runs only, so those macOS and Linux tenants always did heavy work
+together; the group was removed on 2026-12-13
+([RUST-TOOLCHAIN-IMAGE.md](RUST-TOOLCHAIN-IMAGE.md)). On 2026-11-01, Paul approved a bounded
 exception for fast-lane Apple jobs on the dedicated 32 GiB M4: runner capacity
 two, independent checkouts and DerivedData, and isolated navigation simulator
 UUIDs. Their per-PR workflow lock and all test/promotion gates remain; the

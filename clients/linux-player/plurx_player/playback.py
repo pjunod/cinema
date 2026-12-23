@@ -18,11 +18,70 @@ from threading import Thread
 from .caps import MUXED_AUDIO_ENTRIES, control_capabilities
 from .audio_route import NO_ROUTE
 from .api import ApiError, error_text
-from .mpv import CLOSED, MpvError
+from .mpv import CLOSED, MpvError, audio_driver_for
+from .speaker_atmos import SpeakerAtmos
 from .badges import NATIVE_MAPPER, video_facts
+from .output_chain import output_chain
 from .cinema import context as cinema_context, display_title, quality_choices
+from .title_controls import OUTPUT_SETTLE_S, TitleControls
+from .title_choices import embedded_ids
 
 PROTOCOL = "plurx-playback-control-v1"
+# The create "not yet" ladder every plurx client shares
+# (docs/clients/PLAYBACK-SURFACE-CONTRACT.md §3.3, `create_503_not_yet`;
+# the web's CREATE_RETRY, Apple's and Android's CreateRetry). A 503 with one
+# of these codes means "this server cannot start it yet", such as a rolling
+# copy waiting for the previous producer's capacity to come back: re-post
+# the same request after each step, never past the deadline from the first
+# attempt. tests/test_launcher.py checks these against the contract fixture.
+CREATE_RETRY_BACKOFF_MS = (1_000, 2_000, 4_000)
+CREATE_RETRY_DEADLINE_MS = 60_000
+# What is left of the viewer's start, sent on every opening create so the
+# server can bound its own hold (crates/plurxd-http/src/http/hls/create.rs,
+# startup_allowance); a hold is at most 10 s, so the socket waits longer.
+STARTUP_REMAINING_HEADER = "X-Plurx-Startup-Remaining-Ms"
+CREATE_TIMEOUT_S = 15
+CREATE_NOT_YET_CODES = frozenset({
+    "startup_timeout",
+    "media_owner_transition",
+    "vod_index_pending",
+    "vod_engine_unattested",
+    "transcode_capacity_pending",
+    "media_session_overloaded",
+    "quality_catalog_unavailable",
+})
+
+
+class CreateLadder:
+    """One start's ladder: every create of that start shares its deadline and rungs.
+
+    Like the other clients' createRetryStep, the deadline is absolute from the
+    first attempt and checked twice: for time already spent, and for a retry
+    that could only begin past it.
+    """
+
+    def __init__(self, now):
+        self.first = now
+        self.retries = 0
+        self.reason = None
+
+    def remaining_ms(self, now):
+        return max(0, round(CREATE_RETRY_DEADLINE_MS - max(0.0, now - self.first) * 1000))
+
+    def next_delay_ms(self, now):
+        spent = max(0.0, now - self.first) * 1000
+        if spent >= CREATE_RETRY_DEADLINE_MS:
+            self.reason = "deadline"
+            return None
+        if self.retries >= len(CREATE_RETRY_BACKOFF_MS):
+            self.reason = "ladder_spent"
+            return None
+        delay = CREATE_RETRY_BACKOFF_MS[self.retries]
+        if spent + delay >= CREATE_RETRY_DEADLINE_MS:
+            self.reason = "deadline"
+            return None
+        self.retries += 1
+        return delay
 # How close to the end of what a growing session has produced a seek may land
 # before mpv would stall waiting for the encoder.
 SEEK_MARGIN_MS = 2000
@@ -40,8 +99,39 @@ NATIVE_TARGET = re.compile(
     rf"PQ transport gain {_DV_NUMBER} -> signal {_DV_NUMBER}\.\.{_DV_NUMBER}; "
     r"generation (?P<generation>\d{1,20})")
 NATIVE_TARGET_STATE = "native-dovi-target-state"
+# A labelled mpv video filter that reads a Dolby Vision file as its
+# HDR10-compatible base, keeping the base's own HDR10+ side data.
+HDR_BASE_FILTER = "@plurx-hdr-base:format:dolbyvision=no"
 HLS_ATTRIBUTE = re.compile(r'(?:^|,)([A-Z0-9-]+)=("[^"]*"|[^,]+)')
 SPLIT_CHILD = re.compile(r'([a-z]+)/[0-9a-f]{64}/index\.m3u8')
+# How long the PipeWire route must hold still before its claim is compared:
+# a receiver handshake or a default-sink switch arrives as a burst of updates.
+ROUTE_SETTLE_S = 1.0
+ROUTE_REOPEN_FAILED = "The new audio output needs a new stream, which could not start; kept the current one"
+
+
+def claim_key(caps):
+    """A canonical spelling of a caps document, for equality and refusal memory."""
+    return json.dumps(caps, sort_keys=True, separators=(",", ":"))
+
+
+def route_reopen_action(*, installed_caps, route_caps, session_id, mode, ready, in_flight, refused):
+    """The refusal key of a session replacement a settled route calls for, else None.
+
+    Only a route-dependent claim is ever offered (``route_caps`` is None
+    otherwise). A replacement is due when the route's caps differ from those
+    the playing session was created with, playback is steady (``ready``), no
+    replacement is in flight, the session is a server session (direct play
+    has nothing to renegotiate), and the server has not already refused this
+    claim for this session.
+    """
+    if route_caps is None or not ready or in_flight or mode == "direct" or not session_id:
+        return None
+    current = claim_key(route_caps)
+    if current == claim_key(installed_caps):
+        return None
+    key = f"{session_id}|{current}"
+    return None if key == refused else key
 
 
 @dataclass(frozen=True)
@@ -101,6 +191,10 @@ class PlaybackError(Exception):
     """This playback cannot continue; the message is for the viewer."""
 
 
+class RouteSuperseded(PlaybackError):
+    """The output changed during preparation. The server did not refuse it."""
+
+
 class NoVideoWindow(PlaybackError):
     """mpv has no window to show the message in, so the launcher's dialog says it."""
 
@@ -123,17 +217,31 @@ def _float(text):
 
 class Playback:
     def __init__(self, http, mpv, handoff, caps, clock, sleep, timing=None, log=None, preferences=None,
-                 routes=None):
+                 routes=None, caps_for=None, pipewire_output=False, audio_driver="",
+                 output_chain=output_chain):
         self.http = http
         self.mpv = mpv
         self.caps = caps
         self.routes = routes
+        self.output_chain = output_chain
+        # The launcher supplies the current renderer’s route-to-caps function.
+        self.caps_for = caps_for
+        self._route_seen = None
+        self._route_seen_at = None
+        self._route_caps = None
+        self.route_refused = None
         self.audio_spdif = None
+        # mpv's ao as last applied (None after a failed set) and whether this
+        # mpv has PipeWire output; see mpv.audio_driver_for.
+        self.pipewire_output = pipewire_output
+        self.audio_driver = audio_driver
         self.clock = clock
         self.sleep = sleep
         self.timing = timing or Timing()
         self.log = log or (lambda message: None)
         self.file_id = handoff["file_id"]
+        self.speaker_atmos = SpeakerAtmos(mpv, http, self.file_id, self.log)
+        self.speaker_atmos_unpinned = False
         self.item_id = _track(handoff.get("item_id"))
         self.start_ms = max(0, _track(handoff.get("start_ms")) or 0)
         self.audio = _track(handoff.get("audio"))
@@ -159,10 +267,13 @@ class Playback:
         self.notice = None
         self.started = False
         self.loading = False
+        self.awaiting_start = False
+        self.entry_id = None
         self.ended = False
         self.paused = False
         self.seeking = False
         self.last_position_ms = None
+        self.opening_target_ms = None
         self.mapper = None
         self._video_published = None
         self.physical_target_nits = None
@@ -182,12 +293,18 @@ class Playback:
         self.autoplay_next = preferences.autoplay_next if preferences else True
         self.context = None
         self.next_handoff = None
-        self.quality = preferences.quality if preferences else "auto"
+        self.quality = "auto"
+        # The viewer's "HDR10+ (authored)" choice, asked of the server as
+        # overrides.compatible_hdr_base; the decision says what plays.
+        self.hdr_base = False
+        self.hdr_base_filter = False
+        self.title = TitleControls(self, handoff)
+        self.awaiting_file = False
         self.changing = False
         self.chrome_error = None
         self.chrome_revision = 0
         self.eof_handled = False
-        self.retryable = False
+        self.stream_error = None
         self.pending_quality = None
         self.split_audio_probe = None
         self.split_audio_group = None
@@ -198,14 +315,53 @@ class Playback:
 
     # -- the server ---------------------------------------------------------
 
-    def _call(self, method, path, body=None, auth=True, timeout=None):
-        status, payload = self.http.request(method, path, body, auth=auth, timeout=timeout)
+    def _call(self, method, path, body=None, auth=True, timeout=None, headers=None):
+        status, payload = self.http.request(method, path, body, auth=auth, timeout=timeout, headers=headers)
         if status == 401 and auth:
             raise ServerStop("Signed out of plurx: playback stopped")
         return status, payload
 
+    def _create(self, url, body, ladder=None):
+        """POST a session create; while opening, take the shared "not yet" ladder."""
+        if ladder is None:
+            # Seeks and quality or audio changes keep their own handling, as
+            # on the other clients: the ladder belongs to the start.
+            return self._call("POST", url, body)
+        while True:
+            # The server holds a create at most 10 s, and less when the viewer
+            # has less of its start left; it answers startup_timeout so the
+            # re-post joins the same owner. The socket waits past that hold.
+            status, created = self._call(
+                "POST", url, body, timeout=CREATE_TIMEOUT_S,
+                headers={STARTUP_REMAINING_HEADER: str(ladder.remaining_ms(self.clock()))})
+            code = created.get("code") if isinstance(created, dict) else None
+            if status != 503 or code not in CREATE_NOT_YET_CODES:
+                return status, created
+            delay_ms = ladder.next_delay_ms(self.clock())
+            if delay_ms is None:
+                self.log(f"the server was not ready to start the stream ({code}); "
+                         f"create retries exhausted ({ladder.reason})")
+                raise PlaybackError("plurx could not start the stream: the server was not ready "
+                                    f"within {CREATE_RETRY_DEADLINE_MS // 1000} s. Try again shortly.")
+            self.log(f"the server cannot start the stream yet ({code}); retrying in {delay_ms // 1000} s")
+            self.sleep(delay_ms / 1000)
+            if self.mpv.closed:
+                # The viewer left while the start waited: admit nothing more.
+                raise PlaybackError("plurx Player closed while the stream was starting")
+
     def apply_audio_route(self, route):
-        """Set mpv's local codec policy and remember it after acknowledgment."""
+        """Set mpv's driver and local codec policy, remembering each after acknowledgment."""
+        driver = audio_driver_for(route, self.pipewire_output)
+        if driver != self.audio_driver:
+            # Before audio-spdif, so the codec policy reopens on this driver.
+            try:
+                self.mpv.set("ao", driver)
+            except MpvError as error:
+                if self.audio_driver is not None:
+                    self.log(f"ao: {error}")  # Once; each follow retries.
+                self.audio_driver = None
+            else:
+                self.audio_driver = driver
         codecs = route.mpv_audio_spdif
         try:
             self.mpv.set("audio-spdif", codecs)
@@ -221,21 +377,61 @@ class Playback:
         if self.routes is None or not self.started or self.loading:
             return
         current = self.routes.current
-        if current.mpv_audio_spdif != self.audio_spdif:
+        if current.speaker_atmos_sink is None:
+            self.speaker_atmos.follow(current)
+        if (current.mpv_audio_spdif != self.audio_spdif
+                or audio_driver_for(current, self.pipewire_output) != self.audio_driver):
             # mpv updates its decoder from this option. Reselecting the track
             # would flush audio and can trigger an HLS refresh seek.
             self.apply_audio_route(current)
+        if current.speaker_atmos_sink is not None:
+            self.speaker_atmos.follow(current)
+
+    def follow_route_claim(self):
+        """Replace the session once a settled route changes this player's claim."""
+        if self.caps_for is None or self.routes is None:
+            return
+        route, now = self.routes.current, self.clock()
+        if route != self._route_seen:
+            self._route_seen, self._route_seen_at, self._route_caps = route, now, None
+            return
+        if now - self._route_seen_at < ROUTE_SETTLE_S:
+            return
+        if self._route_caps is None:
+            self._route_caps = self.caps_for(route)
+        if self.mode == "direct" and not self.changing and self.pending_quality is None:
+            # mpv already follows the output locally. A later quality
+            # change must negotiate with the settled route on its first try.
+            self.caps = self._route_caps
+            return
+        key = route_reopen_action(
+            installed_caps=self.caps, route_caps=self._route_caps,
+            session_id=(self.session or {}).get("session_id"), mode=self.mode,
+            ready=self.started and not self.loading and self.next_handoff is None,
+            in_flight=self.changing or self.pending_quality is not None, refused=self.route_refused)
+        if key is not None:
+            # The picture and its equipment can still be moving with the sound.
+            # One replacement, once they settle; never wait for them forever.
+            if (now - self._route_seen_at < ROUTE_SETTLE_S + 2 * OUTPUT_SETTLE_S
+                    and self.title.settling()):
+                return
+            self.log("the audio output route changed this player's claim; replacing the session")
+            if not self.title.restore(route_key=key):
+                self.replace_session(caps=self._route_caps, route_key=key)
 
     def decide(self):
         force = self.quality if self.quality in ("auto", "original") else "transcode"
-        query = [f"force={force}"]
+        query = [f"force={force}", "transport=mpv"]
         if self.audio is not None:
             query.append(f"audio={self.audio}")
         if self.subtitle is not None:
             query.append(f"subtitle={self.subtitle}")
         try:
+            request = {"caps": self.caps}
+            if self.hdr_base:
+                request["overrides"] = {"compatible_hdr_base": True}
             status, body = self._call("POST", f"/api/v1/files/{self.file_id}/decision?{'&'.join(query)}",
-                                      {"caps": self.caps})
+                                      request)
         except ApiError as error:
             raise PlaybackError(f"Could not reach plurx: {error}") from None
         if status != 200 or not isinstance(body, dict) or not isinstance(body.get("delivery"), dict):
@@ -277,6 +473,7 @@ class Playback:
                 self.subtitle = chosen
 
     def plan_subtitle(self):
+        self.sidecar = self.burn = self.notice = None
         if self.subtitle is None or self.subtitle < 0:
             return
         tracks = self.decision.get("subtitles") or []
@@ -289,8 +486,6 @@ class Playback:
             self.sidecar = f"/api/v1/files/{self.file_id}/subs/{self.subtitle}"
         elif self.mode != "direct":
             self.burn = self.subtitle
-        else:
-            self.notice = "Image subtitles are not available in plurx Player yet"
 
     def muxed_source_audio_codec(self):
         # Split playback preserves the in-player soundtrack picker. Native FEL
@@ -311,7 +506,7 @@ class Playback:
             return codec
         return None
 
-    def create_session(self, start_ms):
+    def create_session(self, start_ms, *, opening=False):
         # Every session opened by this controller is consumed by the selected mpv.
         body = {"playback_id": self.playback_id, "request_id": str(uuid.uuid4()), "caps": self.caps,
                 "start": round(max(0, start_ms) / 1000, 3), "presentation": "vod",
@@ -327,11 +522,12 @@ class Playback:
                 body["height"] = int(self.quality)
         if self.burn is not None:
             body["subtitle_burn"] = self.burn
+        ladder = CreateLadder(self.clock()) if opening else None
         try:
             url = self.delivery.get("sessions_url")
             muxed_codec = self.muxed_source_audio_codec()
             if muxed_codec:
-                status, created = self._call("POST", url, {**body, "audio": self.audio, "split_audio": False})
+                status, created = self._create(url, {**body, "audio": self.audio, "split_audio": False}, ladder)
                 if status in (200, 201) and isinstance(created, dict) and created.get("session_id"):
                     delivery = created.get("delivered_audio")
                     action = delivery.get("action") if isinstance(delivery, dict) else None
@@ -344,13 +540,13 @@ class Playback:
                 elif status not in (400, 422):
                     raise PlaybackError(f"plurx could not start the stream: {error_text(created, f'HTTP {status}')}")
                 body["request_id"] = str(uuid.uuid4())
-            status, created = self._call("POST", url, body)
-            if status == 422 and self.burn is not None:
+            status, created = self._create(url, body, ladder)
+            if status == 422 and self.burn is not None and not self.changing:
                 self.burn = None
                 body.pop("subtitle_burn")
                 body["request_id"] = str(uuid.uuid4())
                 self.notice = "This image subtitle cannot be burned into HDR; playing without it"
-                status, created = self._call("POST", url, body)
+                status, created = self._create(url, body, ladder)
         except ApiError as error:
             raise PlaybackError(f"Could not start the stream: {error}") from None
         if status not in (200, 201) or not isinstance(created, dict) \
@@ -404,6 +600,9 @@ class Playback:
             self.reset_renderer_facts()
 
     def load(self, url, start_local_s):
+        if not self.speaker_atmos.detach():
+            raise MpvError("Could not restore the original audio route")
+        self.speaker_atmos.reset()
         self.reset_renderer_facts()
         self.split_audio_probe = None
         self.split_audio_group = None
@@ -420,20 +619,99 @@ class Playback:
             self.mpv.set("http-header-fields", [f"Authorization: Bearer {self.http.token}"])
             self._auth_header = True
         self.loading = True
-        self.apply_audio_route(self.routes.current if self.routes is not None else NO_ROUTE)
+        self.ended = False
+        route = self.routes.current if self.routes is not None else NO_ROUTE
+        self.apply_audio_route(route)
+        if self.mode == "direct" and not self.speaker_atmos_unpinned:
+            url = self.speaker_atmos.prepare_direct(url, route, self.decision, self.audio)
+        elif self.session is not None:
+            # Every session load (start, re-create, replacement or rollback)
+            # binds that session's own render: its origin may differ.
+            self.speaker_atmos.prepare_session(route, self.decision, self.audio, self.session)
+        self.apply_hdr_base()
+        self.awaiting_file = True
+        if self.mode == "direct" and self.title.edition_change:
+            # Retry and speaker fallback can reopen before a cut is confirmed.
+            # Only restore() can validate its saved point against the new cut.
+            start_local_s = 0
         self.mpv.set("start", f"{max(0.0, start_local_s):.3f}")
         self.mpv.command("loadfile", url, "replace")
+        # loadfile replaces the single playlist entry. IPC can already have
+        # queued events for its predecessor, including an aborted open.
+        self.awaiting_start = True
+        self.entry_id = self.mpv.get("playlist/0/id")
+
+    def known_drops_dolby_vision(self):
+        """This mpv process's answer to [`can_drop_dolby_vision`], or None
+        before anything has needed to ask."""
+        known = getattr(self.mpv, "plurx_drops_dolby_vision", None)
+        return known if isinstance(known, bool) else None
+
+    def can_drop_dolby_vision(self):
+        """Whether this mpv can read a Dolby Vision file as its HDR10 base.
+
+        Asked once per mpv process, and only when the choice is wanted (a
+        reopen follows): the filter's option parser refuses a suboption the
+        build does not know.
+        """
+        known = self.known_drops_dolby_vision()
+        if known is None:
+            try:
+                self.mpv.command("vf", "add", HDR_BASE_FILTER)
+                self.mpv.command("vf", "remove", "@plurx-hdr-base")
+                known = True
+            except MpvError:
+                known = False
+            self.mpv.plurx_drops_dolby_vision = known
+        return known
+
+    def decision_honours_hdr_base(self):
+        """A Dolby Vision copy or direct play asked for its HDR10 base must be
+        answered with it; anything else (an older server) is refused rather
+        than played as something the menu does not say."""
+        source = (self.decision or {}).get("source")
+        if not (self.hdr_base and self.mode != "transcode" and isinstance(source, dict)
+                and source.get("hdr") == "dolby_vision"):
+            return True
+        if self.decision.get("delivered_dynamic_range") == "dolby_vision":
+            return False
+        # A direct play of the base needs a renderer that drops Dolby Vision.
+        return self.mode != "direct" or self.known_drops_dolby_vision() is not False
+
+    def apply_hdr_base(self):
+        """Render what the decision says: a direct play the server answered as
+        the HDR10 base of a Dolby Vision file is read without its Dolby Vision."""
+        source = (self.decision or {}).get("source")
+        wanted = (self.mode == "direct" and self.hdr_base
+                  and isinstance(source, dict) and source.get("hdr") == "dolby_vision"
+                  and self.decision.get("delivered_dynamic_range") == "hdr10")
+        if wanted == self.hdr_base_filter:
+            return
+        try:
+            if wanted:
+                self.mpv.command("vf", "add", HDR_BASE_FILTER)
+            else:
+                self.mpv.command("vf", "remove", "@plurx-hdr-base")
+        except MpvError as error:
+            # Already probed for this process, so not expected; never let it
+            # end playback. The menu then says Dolby Vision plays.
+            self.log(f"could not change the HDR10 base filter: {error}")
+            self.mpv.plurx_drops_dolby_vision = False
+            return
+        self.hdr_base_filter = wanted
 
     def start(self):
         self.decide()
-        if self.quality not in {row["id"] for row in quality_choices(self.decision)}:
-            self.quality = "auto"
-            self.decide()
         self.plan_subtitle()
         self.load_context()
         self.mpv.command("observe_property", 1, "pause")
         self.mpv.command("observe_property", 2, "eof-reached")
         self.mpv.command("request_log_messages", "info")
+        for identifier, name in ((4, "display-names"), (5, "current-edition"), (6, "edition-list")):
+            try:
+                self.mpv.command("observe_property", identifier, name)
+            except MpvError:
+                pass  # Optional observations on older renderers.
         try:
             self.mpv.command("observe_property", 3, NATIVE_TARGET_STATE)
         except MpvError:
@@ -442,7 +720,7 @@ class Playback:
             self.origin_ms = 0
             url, start_local = self.http.url(self.delivery.get("url")), self.start_ms / 1000
         else:
-            self.session = self.create_session(self.start_ms)
+            self.session = self.create_session(self.start_ms, opening=True)
             self.origin_ms = max(0, _track(self.session.get("media_origin_ms")) or 0)
             url = self.http.url(self.session["playlist_url"])
             start_local = (self.start_ms - self.origin_ms) / 1000
@@ -478,13 +756,19 @@ class Playback:
         target = _number(_float(args[1]))
         if target is None:
             return
-        if self.started and self.loading:
+        if self.loading and (self.pending_quality is not None or self.session is None or self.session.get("vod")):
             # Cinema may have sent this from the incumbent while quality
             # admission blocked the event loop. Let the replacement or
             # rollback finish before seeking on the resulting media.
             self.deferred_film_seek = target
             return
-        self.seek_film(target)
+        # A rolling stream needs a new session for this seek. There is no
+        # reason to await playback-restart from an obsolete, possibly stalled
+        # open. Stop it before the release and admission network round trips.
+        if self.loading:
+            self.mpv.command("stop")
+            self.deferred_film_seek = None
+        self.seek_film(target, preserve_pause=self.loading)
 
     def seek_film(self, target, *, preserve_pause=False):
         duration = self.duration_ms()
@@ -497,21 +781,56 @@ class Playback:
         else:
             if preserve_pause:
                 self.paused = bool(self.mpv.get("pause", self.paused))
+            if self.started and not self.loading and not self.seeking:
+                # This is a film-timeline intent. Unlike mpv's seek event,
+                # time-pos still belongs to the playing incumbent.
+                self.position_ms()
             self.recreate(target_ms, paused=preserve_pause and self.paused)
 
     def on_file_loaded(self):
         if self.pending_quality is not None:
             self.pending_quality["loaded"] = True
+        self.title.refresh = True
+        self.awaiting_file = False
+        self.title.attachments.clear()
+        self.select_tracks()
+
+    def select_embedded(self, kind, index):
+        mapping = embedded_ids(kind, self.mpv.get("track-list", []), self.decision)
+        local = next((key for key, source in mapping.items() if source == index), None)
+        if local is None:
+            raise MpvError("Ambiguous embedded track catalogue")
+        self.mpv.set("aid" if kind == "audio" else "sid", local)
+
+    def select_tracks(self):
         try:
             if self.sidecar:
-                self.mpv.command("sub-add", self.http.url(self.sidecar), "select", "plurx")
+                # Off changes selection, not attachment. Preserve the source of
+                # each sidecar until the next file load, even across local picks.
+                attached = self.title.attachments
+                local = next((key for key, source in attached.items() if source == self.subtitle), None)
+                if local is None:
+                    self.mpv.command("sub-add", self.http.url(self.sidecar), "select", "plurx")
+                    local = self.mpv.get("sid")
+                    if type(local) is int:
+                        attached[local] = self.subtitle
+                else:
+                    self.mpv.set("sid", local)
                 self.mpv.set("sub-delay", -self.origin_ms / 1000)
+            elif self.subtitle == -1:
+                self.mpv.set("sid", "no")
+            elif self.mode == "direct" and self.subtitle is not None:
+                self.select_embedded("sub", self.subtitle)
             if self.mode == "direct" and self.audio is not None:
-                indices = [t.get("index") for t in self.decision.get("audio") or [] if isinstance(t, dict)]
-                if self.audio in indices:
-                    self.mpv.set("aid", indices.index(self.audio) + 1)
+                self.select_embedded("audio", self.audio)
+            if self.routes is not None:
+                self.speaker_atmos.follow(self.routes.current)
             self.observe_split_audio()
         except MpvError as error:
+            if self.pending_quality:
+                self.settle_quality("Could not keep the selected tracks · Restored previous playback")
+                return
+            self.chrome_error = "Could not match the selected track in this stream"
             self.log(f"track selection failed: {error}")
 
     def start_split_audio_probe(self, url, sid, path, retries=1):
@@ -574,6 +893,10 @@ class Playback:
         return self.last_position_ms
 
     def duration_ms(self):
+        if self.title.editions:
+            # The source runtime can be longer than the active ordered cut.
+            duration = None if self.mpv.closed else _number(self.mpv.get("duration"))
+            return round(duration * 1000) if duration and 0 < duration < float("inf") else None
         for source in ((self.decision or {}).get("source") or {}, self.session or {}):
             value = _track(source.get("duration_ms")) if isinstance(source, dict) else None
             if value:
@@ -582,22 +905,34 @@ class Playback:
 
     # -- seeking --------------------------------------------------------------
 
-    def published_end_local_ms(self, session, timeout=3):
+    def session_status(self, session, timeout=3):
         sid = urllib.parse.quote(str(session.get("session_id")), safe="")
         try:
             status, body = self.http.request("GET", f"/api/v1/hls/{sid}/status", auth=False, timeout=timeout)
         except ApiError:
             return None
-        return _track(body.get("published_end_ms")) if status == 200 and isinstance(body, dict) else None
+        return body if status == 200 and isinstance(body, dict) else None
 
-    def available_end_local_ms(self):
-        published = self.published_end_local_ms(self.session)
+    def published_end_local_ms(self, session, timeout=3):
+        status = self.session_status(session, timeout)
+        return _track(status.get("published_end_ms")) if status else None
+
+    def available_range(self):
+        """The session's seekable end, and whether it has stopped growing."""
+        status = self.session_status(self.session)
+        published = _track(status.get("published_end_ms")) if status else None
         duration = _number(self.mpv.get("duration"))
         ends = [end for end in (published, round(duration * 1000) if duration is not None else None)
                 if end is not None]
-        return max(ends) if ends else None
+        # A finished producer is not enough: a native-split session can still
+        # be publishing its tail, so what it produced must all be published.
+        produced = _track(status.get("produced_end_ms")) if status else None
+        final = (status is not None and status.get("producer_state") == "complete"
+                 and published is not None and produced is not None and published >= produced)
+        return (max(ends) if ends else None), final
 
     def on_seek(self):
+        self.speaker_atmos.seek()
         if self.session is None or self.session.get("vod") or not self.started or self.loading:
             return
         seconds = _number(self.mpv.get("time-pos"))
@@ -605,9 +940,14 @@ class Playback:
             return
         target_local = round(seconds * 1000)
         # Everything the session has produced, from its segment 0, is
-        # seekable; past that edge mpv would wait on the encoder.
-        end = self.available_end_local_ms()
-        if end is None or 0 <= target_local <= max(0, end - SEEK_MARGIN_MS):
+        # seekable. While it grows, the last stretch would make mpv wait on
+        # the encoder; once the producer has finished there is no encoder to
+        # wait on, so a session shorter than the startup window (all of it
+        # produced at once) keeps every seek up to its end, mpv's own
+        # end-of-file included, instead of re-creating at the last frame.
+        end, complete = self.available_range()
+        margin = 0 if complete else SEEK_MARGIN_MS
+        if end is None or 0 <= target_local <= max(0, end - margin):
             return  # inside the session: mpv seeks within the playlist
         self.recreate(self.origin_ms + target_local)
 
@@ -622,7 +962,9 @@ class Playback:
         self.delete_session(old)
         self.session = self.create_session(target_ms)
         self.origin_ms = max(0, _track(self.session.get("media_origin_ms")) or 0)
-        self.last_position_ms = target_ms
+        # Control and retries need the requested point. Exit still owes
+        # progress for the last picture of the incumbent until restart.
+        self.opening_target_ms = target_ms
         self.load(self.http.url(self.session["playlist_url"]), (target_ms - self.origin_ms) / 1000)
         self.show_film_timeline()
         self.mpv.set("pause", paused)
@@ -650,7 +992,7 @@ class Playback:
         data = self.context or {}
         info = data.get("metadata") or {}
         self.mpv.set("force-media-title", display_title(info))
-        self.mpv.set("user-data/cinema", {
+        self.title.publish({
             "metadata": info, "next": data.get("next"),
             # Presentation facts only: never forward the decision/session maps,
             # whose URLs and owner credentials do not belong on screen.
@@ -661,40 +1003,96 @@ class Playback:
                                     "live" if self.session else "none" if self.mode == "direct" else None},
             "tone_mapping": bool(self.session and self.session.get("session_id") == self.tone_mapping_session),
             "quality": {"selected": self.quality, "choices": quality_choices(self.decision or {})},
-            "autoplay_next": self.autoplay_next, "busy": self.changing, "error": self.chrome_error,
-            "retryable": self.retryable, "revision": self.chrome_revision})
+            "autoplay_next": self.autoplay_next, "busy": self.changing, "error": self.stream_error or self.chrome_error,
+            "retryable": self.stream_error is not None, "revision": self.chrome_revision})
 
     def change_quality(self, choice):
         if self.changing:
             return
+        if self.preferences and not self.title.current():
+            self.title.refresh = True
+            self.chrome_error = "Output or edition changed · Select again"
+            self.publish_chrome()
+            return
         if choice == self.quality:
+            if choice == "auto":
+                self.chrome_error = None
+                self.title.save(quality=None)
             self.publish_chrome()  # Acknowledge a no-op; Lua must release its request fence.
             return
         if self.loading or not self.started:
             self.chrome_error = "Wait for playback to start before changing quality"
             self.publish_chrome()
             return
-        if choice not in {row["id"] for row in quality_choices(self.decision or {})}:
+        if not self.title.can_select(choice):
             self.chrome_error = "That quality is not available for this title"
             self.publish_chrome()
             return
-        requested_position = self.position_ms() or 0
+        self.replace_session(quality=choice, updates={"quality": choice})
+
+    def route_superseded(self, route_key):
+        if not route_key or self.routes is None or self.caps_for is None:
+            return False
+        route = self.routes.current
+        if claim_key(self.caps_for(route)) == claim_key(self.caps):
+            return False
+        self._route_seen, self._route_seen_at, self._route_caps = route, self.clock(), None
+        return True
+
+    def replace_session(self, *, quality=None, caps=None, route_key=None, tracks=None, updates=None,
+                        reset_tracks=False, hdr_base=None, at_ms=None):
+        """Admit a replacement at the current position while mpv keeps the incumbent.
+
+        A quality change passes ``quality``; a route change passes the new
+        ``caps`` and its refusal key. A refusal restores the incumbent.
+        """
+        if self.title.unmapped and not route_key and not reset_tracks:
+            self.chrome_error = "Choose a library track or reset title choices before changing quality"
+            self.publish_chrome()
+            return
+        requested_position = at_ms if at_ms is not None else (self.position_ms() or 0)
         saved = {key: getattr(self, key) for key in (
-            "quality", "decision", "delivery", "mode", "method", "sidecar", "burn", "notice",
-            "audio", "subtitle", "playback_id", "session", "origin_ms", "control_binding", "sequence")}
+            "quality", "caps", "decision", "delivery", "mode", "method", "sidecar", "burn", "notice",
+            "audio", "requested_audio", "subtitle", "playback_id", "session", "origin_ms", "control_binding", "sequence")}
+        saved["hdr_base"] = self.hdr_base
         self.changing, self.chrome_error = True, None
         self.publish_chrome()
         self.progress("seek")
-        self.quality = choice
+        if quality is not None:
+            self.quality = quality
+        if tracks:
+            if "audio" in tracks:
+                self.audio = self.requested_audio = tracks["audio"]
+            self.subtitle = tracks.get("subtitle", self.subtitle)
+        if caps is not None:
+            self.caps = caps
+        if hdr_base is not None:
+            self.hdr_base = hdr_base
         replacement = None
         frozen = False
-        # Provisional creation must never supersede the incumbent on admission failure.
+        # Provisional creation must never supersede the incumbent on admission
+        # failure. That is also why a route replacement sends no
+        # previous_session_id/reopen_reason: the server binds a typed reopen
+        # to its predecessor's playback_id and refuses one under another.
         self.playback_id = f"plurx-player:{uuid.uuid4()}"
         try:
             # Policy and session admission happen before the old media is detached.
             self.decide()
+            if self.route_superseded(route_key):
+                raise RouteSuperseded()
+            if not self.decision_honours_hdr_base():
+                raise PlaybackError("This server cannot play the title's own HDR10+")
             self.plan_subtitle()
+            if self.notice:
+                raise PlaybackError(self.notice)
+            if self.requested_audio is not None and not any(
+                    t.get("index") == self.requested_audio for t in self.decision.get("audio") or []):
+                raise PlaybackError("The selected audio is unavailable in this stream")
+            if quality is not None and not self.title.can_select(quality):
+                raise PlaybackError("Quality no longer available")
             replacement = None if self.mode == "direct" else self.create_session(requested_position)
+            if self.route_superseded(route_key):
+                raise RouteSuperseded()
             origin = max(0, _track((replacement or {}).get("media_origin_ms")) or 0)
             rolling = replacement is not None and not replacement.get("vod")
             # Admission takes time while mpv continues playing the incumbent.
@@ -703,7 +1101,7 @@ class Playback:
             if not paused:
                 self.mpv.set("pause", True)
                 frozen = True
-            position = self.position_ms()
+            position = at_ms if at_ms is not None else self.position_ms()
             self.paused = paused
             if rolling and position is not None and position > origin:
                 published_end = self.published_end_local_ms(replacement)
@@ -715,13 +1113,21 @@ class Playback:
                     self.delete_session(stale)
                     replacement = self.create_session(position)
                     origin = max(0, _track(replacement.get("media_origin_ms")) or 0)
+            if self.route_superseded(route_key):
+                raise RouteSuperseded()
             duration = self.duration_ms()
             if position is None or position < origin or (duration and position >= duration):
                 raise PlaybackError("The new quality cannot start at the current position")
         except (ApiError, PlaybackError, MpvError) as error:
+            stale = isinstance(error, RouteSuperseded) or self.route_superseded(route_key)
+            if stale:
+                self.title.superseded(tracks)
             for key, value in saved.items():
                 setattr(self, key, value)
-            self.chrome_error = str(error)
+            self.chrome_error = None if stale else (ROUTE_REOPEN_FAILED if route_key else str(error))
+            if route_key and not stale:
+                self.route_refused = route_key
+                self.log(f"route replacement refused: {error}")
             try:
                 if frozen:
                     self.mpv.set("pause", False)
@@ -732,7 +1138,9 @@ class Playback:
         else:
             # Own both sessions before the first fallible mpv operation.
             self.pending_quality = {"saved": saved, "position": position, "paused": paused,
-                                    "deadline": self.clock() + 25, "candidate": replacement, "loaded": False}
+                                    "deadline": self.clock() + 25, "candidate": replacement, "loaded": False,
+                                    "route_key": route_key, "updates": updates, "tracks": tracks,
+                                    "scope": self.title.key() if self.preferences else None}
             self.session = replacement
             self.origin_ms = origin
             self.last_position_ms = position
@@ -753,7 +1161,13 @@ class Playback:
         if pending is None:
             return
         self.pending_quality = None
-        if error:
+        stale = self.route_superseded(pending.get("route_key"))
+        if stale or error:
+            if stale:
+                error = None
+                self.title.superseded(pending["tracks"])
+            elif pending.get("route_key"):
+                self.route_refused, error = pending["route_key"], ROUTE_REOPEN_FAILED
             self.delete_session(pending["candidate"])
             for key, value in pending["saved"].items():
                 setattr(self, key, value)
@@ -766,29 +1180,34 @@ class Playback:
             self.chrome_error = error
         else:
             self.delete_session(pending["saved"]["session"])
-            self.retryable = False
+            # A committed replacement has detached the old local tracks.
+            # A refusal must keep protecting those selections on the incumbent.
+            self.title.unmapped.clear()
+            self.stream_error = None
             self.chrome_error = None
-            if self.preferences:
-                try:
-                    self.preferences.set_quality(self.quality)
-                except OSError:
-                    self.chrome_error = "Current quality changed, but its preference could not be saved"
+            if self.preferences and pending.get("updates"):
+                if self.title.current() and pending["scope"] == self.title.key():
+                    self.title.save(**pending["updates"])
+                else:
+                    self.chrome_error = "Output changed · Choice was not saved"
         self.changing = False
         self.publish_chrome()
+        return stale
 
     def retry_playback(self):
-        if not self.retryable or self.changing:
+        if self.stream_error is None or self.changing:
             return
         self.changing = True
         self.publish_chrome()
         try:
-            target = self.last_position_ms or self.origin_ms
+            target = self.opening_target_ms
+            if target is None:
+                target = self.last_position_ms if self.last_position_ms is not None else self.origin_ms
             if self.session is not None:
                 self.recreate(target)
             else:
                 self.load(self.http.url(self.delivery.get("url")), target / 1000)
                 self.mpv.set("pause", False)
-            self.retryable, self.chrome_error, self.eof_handled = False, None, False
         finally:
             self.changing = False
             self.publish_chrome()
@@ -818,7 +1237,7 @@ class Playback:
                 raise ValueError("Next did not advance. The current episode is still playing; try again")
             if resolved["item_id"] != nxt["item_id"]:
                 raise ServerStop("The library changed while opening Next. Reopen the title in Cinema")
-            self.next_handoff = dict(resolved, cinema_context=resolved)
+            self.next_handoff = dict(resolved, cinema_context=resolved, user=self.title.user)
         except (ApiError, ValueError) as error:
             self.chrome_error = str(error)
             self.changing = False
@@ -829,6 +1248,13 @@ class Playback:
             return
         if args[0] == "cinema-quality" and len(args) == 2:
             self.change_quality(args[1])
+        elif args[0] == "cinema-title" and len(args) == 2 and isinstance(args[1], str):
+            try:
+                name, _, value = args[1].partition(":")
+                self.title.action(name, value)
+            except MpvError:
+                self.chrome_error = "This setting is unavailable during playback"
+            self.publish_chrome()
         elif args[0] == "cinema-next" and len(args) == 1:
             self.next_episode()
         elif args[0] == "cinema-retry" and len(args) == 1:
@@ -848,9 +1274,15 @@ class Playback:
             return
         self.eof_handled = True
         position, duration = self.position_ms(), self.duration_ms()
-        if duration is None or position is None or position < max(0, duration - 15_000):
-            self.retryable = True
-            self.chrome_error = "The stream stopped before the end of the title. Retry to continue."
+        # A growing playlist can end independently of the title. Allow
+        # rounding at the last frame, never more than the catalog's final 5%.
+        at_end = duration is not None and position is not None and (
+            position >= duration - min(1000, duration // 20))
+        if at_end and self.session is not None and not self.session.get("vod"):
+            status = self.session_status(self.session)
+            at_end = status is not None and status.get("producer_state") == "complete"
+        if not at_end:
+            self.stream_error = "The stream stopped before the end of the title. Retry to continue."
             self.publish_chrome()
             return
         self.ended = True
@@ -861,7 +1293,7 @@ class Playback:
     # -- reporting ------------------------------------------------------------
 
     def control_body(self):
-        position = self.position_ms()
+        position = self.opening_target_ms if self.opening_target_ms is not None else self.position_ms()
         position = max(0, position if position is not None else self.origin_ms)
         cached = _number(self.mpv.get("demuxer-cache-duration")) or 0
         seeking = self.seeking or bool(self.mpv.get("seeking", False))
@@ -941,9 +1373,13 @@ class Playback:
                 "GET", f"/api/v1/hls/{urllib.parse.quote(str(sid), safe='')}/status",
                 auth=False, timeout=3)
             if status == 200 and isinstance(body, dict) and body.get("id") == sid:
-                peak = _number(body.get("tone_map_peak_nits"))
-                active = peak is not None and 0 < peak < float("inf") and body.get("tone_map_peak_source") in (
-                    "cll", "mdcv", "default")
+                mapped = body.get("tone_mapped")
+                if isinstance(mapped, bool):
+                    active = mapped
+                else:
+                    peak = _number(body.get("tone_map_peak_nits"))
+                    active = peak is not None and 0 < peak < float("inf") and body.get("tone_map_peak_source") in (
+                        "cll", "mdcv", "default")
         except ApiError:
             pass
         result.set_result(active)
@@ -997,7 +1433,9 @@ class Playback:
         self.refresh_tone_mapping()
 
     def progress(self, reason):
-        if self.item_id is None:
+        # During a reopen the target drives control and retry, but it is
+        # still only a request. Posting it can mark an unseen title watched.
+        if self.item_id is None or (self.loading and reason != "exit"):
             return
         if reason == "exit":
             position = (self.duration_ms() or self.last_position_ms) if self.ended else self.last_position_ms
@@ -1005,6 +1443,13 @@ class Playback:
             position = self.position_ms()
         if position is None:
             return
+        if self.title.editions:
+            if self.title.edition_change or self.title.edition is None:
+                return
+            if not self.title.moved():
+                self.title.save(resume=0 if self.ended else position)
+            if self.title.edition != self.title.first_edition:
+                return  # The server progress API has no alternate-edition identity.
         body = {"position_ms": position, "method": self.method}
         duration = self.duration_ms()
         if duration:
@@ -1022,6 +1467,7 @@ class Playback:
         if not isinstance(text, str):
             return
         prefix = str(event.get("prefix") or "")
+        self.speaker_atmos.on_media_error(prefix, event.get("level"))
         if prefix == "vo/gpu-next" and event.get("level") == "info" and len(text) <= 512:
             native = NATIVE_TARGET.fullmatch(text.rstrip("\r\n"))
             peak = _float(native["peak"]) if native else None
@@ -1110,6 +1556,15 @@ class Playback:
         name = event.get("event")
         if name == CLOSED:
             return False
+        if name in ("start-file", "end-file"):
+            entry_id = event.get("playlist_entry_id")
+            if self.entry_id is not None and entry_id is not None and entry_id != self.entry_id:
+                return True
+            if name == "start-file":
+                self.awaiting_start = False
+                self.entry_id = entry_id
+        if self.awaiting_start and name in ("file-loaded", "playback-restart", "seek", "end-file"):
+            return True
         if name == "playback-restart" and self.pending_quality is not None and not self.pending_quality["loaded"]:
             return True  # An already queued incumbent seek cannot commit its successor.
         if name == "start-file":
@@ -1118,12 +1573,23 @@ class Playback:
             # A queued notification can predate a newer successful frame. Read
             # current authoritative state once, instead of trusting its old data.
             self.invalidate_native_target(self.read_native_target_state())
+        elif name == "property-change" and event.get("name") in ("display-names", "current-edition", "edition-list"):
+            self.title.refresh = True
         elif name == "file-loaded":
             self.on_file_loaded()
         elif name == "playback-restart":
+            # mpv can deliver a queued seek restart from the previous cut
+            # or episode before file-loaded binds the new tracks.
+            if self.awaiting_file:
+                return True
             self.eof_handled, self.ended = False, False
+            self.opening_target_ms = None
+            if self.loading and self.stream_error is not None:
+                self.stream_error = None
+                self.publish_chrome()
             if self.pending_quality is not None and self.pending_quality["loaded"]:
-                self.settle_quality()
+                if self.settle_quality():
+                    return True  # The rollback load owns the next restart.
             first = not self.started
             self.started, self.loading, self.seeking = True, False, False
             if first:
@@ -1148,16 +1614,24 @@ class Playback:
                 self.reached_end()
         elif name == "end-file":
             reason = event.get("reason")
+            if reason == "eof" and self.loading:
+                # The current entry ended without ever reaching playback.
+                # Use the normal failed-open path, including quality rollback.
+                reason = "error"
             if reason == "eof":
                 self.reached_end()
+            elif reason == "error" and self.mode == "direct" and self.speaker_atmos.pin and not self.speaker_atmos_unpinned:
+                self.speaker_atmos_unpinned = True
+                position = self.position_ms() if self.started else self.start_ms
+                self.load(self.http.url(self.delivery["url"]), (position or 0) / 1000)
             elif reason == "error" and self.pending_quality is not None:
                 self.settle_quality("The new quality could not play; restored the previous quality")
             elif reason == "error":
                 message = f"mpv could not play the stream ({event.get('file_error') or 'error'})"
                 if not self.started:
                     raise PlaybackError(message)
-                self.retryable, self.eof_handled = True, True
-                self.chrome_error = message + ". Retry to continue."
+                self.eof_handled = True
+                self.stream_error = message + ". Retry to continue."
                 self.publish_chrome()
         elif name == "log-message":
             self.on_log(event)
@@ -1180,6 +1654,8 @@ class Playback:
             if self.mpv.closed:
                 return
             self.follow_audio_route()
+            self.follow_route_claim()
+            self.title.restore()
             self.refresh_tone_mapping(start_probe=False)
             self.observe_split_audio()
             now = self.clock()

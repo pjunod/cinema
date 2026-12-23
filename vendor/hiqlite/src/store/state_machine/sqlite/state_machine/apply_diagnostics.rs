@@ -96,8 +96,17 @@ fn is_prune(sql: &str) -> bool {
 }
 
 fn is_renewal(sql: &str) -> bool {
-    sql.strip_prefix('\n').unwrap_or(sql).starts_with("WITH inputs AS (\n  SELECT token.value AS token, json_extract($1, '$.now_ms') AS now_ms\n  FROM json_each($1, '$.tokens') token")
-        && sql.strip_suffix('\n').unwrap_or(sql).ends_with("INSERT INTO background_job_commands (id, operation, request_json, result_json)\nSELECT json_extract($1, '$.tokens[0].claim_id'), 'renew', $1,\n  COALESCE(json_group_array(json(result)), '[]') FROM outcomes\nRETURNING result_json")
+    const PREFIX: &str = "WITH inputs AS (\n  SELECT token.value AS token, json_extract($1, '$.now_ms') AS now_ms\n  FROM json_each($1, '$.tokens') token";
+    const RECEIPT: &str = " (id, operation, request_json, result_json)\nSELECT json_extract($1, '$.tokens[0].claim_id'), 'renew', $1,\n  COALESCE(json_group_array(json(result)), '[]') FROM outcomes\nRETURNING result_json";
+    sql.strip_prefix('\n').unwrap_or(sql).starts_with(PREFIX)
+        && sql
+            .strip_suffix('\n')
+            .unwrap_or(sql)
+            .strip_suffix(RECEIPT)
+            .is_some_and(|statement| {
+                statement.ends_with("\nINSERT INTO background_job_commands")
+                    || statement.ends_with("\nINSERT INTO background_job_lifecycle_commands")
+            })
 }
 
 fn is_analysis_enqueue(queries: &[Query]) -> bool {
@@ -116,7 +125,10 @@ fn is_analysis_enqueue(queries: &[Query]) -> bool {
     fresh.sql == "SELECT NOT EXISTS (SELECT 1 FROM analysis_requests WHERE request_id = $1) AS fresh"
         && insert.sql.starts_with("INSERT INTO analysis_requests\n")
         && result.sql.starts_with("WITH result AS (SELECT $1 AND EXISTS (SELECT 1 FROM analysis_requests WHERE request_id = $2) AS inserted)")
-        && admission.sql.starts_with("SELECT 1 FROM (VALUES (1),(2),(3),(4),(5)) LIMIT (")
+        && admission
+            .sql
+            .strip_prefix("SELECT 1 FROM (VALUES (1),(2),(3),(4),(5)")
+            .is_some_and(|tail| tail.starts_with(") LIMIT (") || tail.starts_with(",(6)) LIMIT ("))
         && attempts.sql.starts_with("UPDATE analysis_attempts\n")
         && requests.sql.starts_with("UPDATE analysis_requests\n")
         && fragments.sql.starts_with("UPDATE cluster_fragment_index_jobs\n")
@@ -261,11 +273,23 @@ mod tests {
             .split_once("\"#;")
             .expect("end of renewal SQL")
             .0;
-        assert_eq!(execute(renewal).class, "background_job_lease_renewal");
-        assert_eq!(
-            execute(&renewal.replace("'renew', $1,", "'finish', $1,")).class,
-            "execute"
+        let legacy_renewal = renewal.replace(
+            "INSERT INTO background_job_lifecycle_commands (",
+            "INSERT INTO background_job_commands (",
         );
+        assert_ne!(legacy_renewal, renewal, "fixture uses the current table");
+        for statement in [renewal, &legacy_renewal] {
+            assert_eq!(execute(statement).class, "background_job_lease_renewal");
+            assert_eq!(
+                execute(&statement.replace("'renew', $1,", "'finish', $1,")).class,
+                "execute"
+            );
+        }
+        let unrelated = renewal.replace(
+            "INSERT INTO background_job_lifecycle_commands (",
+            "INSERT INTO unrelated_commands (",
+        );
+        assert_eq!(execute(&unrelated).class, "execute");
 
         let store = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -293,6 +317,9 @@ mod tests {
         assert_eq!(known.class, "analysis_request_enqueue");
         assert_eq!(known.statement_count, Some(7));
         assert!(known.partial);
+        let mut previous = queries.clone();
+        previous[3] = query(&previous[3].sql.replace("(5),(6)) LIMIT (", "(5)) LIMIT ("));
+        assert_eq!(capture(previous).class, "analysis_request_enqueue");
         queries.swap(4, 5);
         assert_eq!(capture(queries).class, "transaction");
         let retention = include_str!(concat!(

@@ -104,7 +104,7 @@ reachable behavior and missing evidence, not invented production outcomes.
 | Process diagnostics | [daemon transcode.rs](../../crates/plurxd/src/transcode.rs), `spawn_ffmpeg` | Stderr logging and stdout progress observation are separate |
 | Frozen retry | [daemon transcode.rs](../../crates/plurxd/src/transcode.rs), `PrepublicationTranscodeRetry::build` | GPU-filter fallback can retain the encoder; CPU-filter hardware sessions fall back to software encode |
 | Publication boundary | [playback_control.rs](../../crates/plurxd/src/playback_control.rs), `PrepublicationRetryState` | Publication closes eligibility for an in-place retry |
-| CPU accounting | [admission.rs](../../crates/plurxd/src/admission.rs), `Workload` | Existing classifications do not constitute a general independent decoder budget |
+| CPU accounting | [admission.rs](../../crates/plurxd-admission/src/admission.rs), `Workload` | Existing classifications do not constitute a general independent decoder budget |
 
 These relative links navigate the repository. The findings above describe
 the reviewed commit; use symbol names to locate them if lines have moved.

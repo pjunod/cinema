@@ -97,6 +97,12 @@ WEB_REGIONS = (
         "The report modal owns Tab/Shift-Tab focus containment only; it does not decode playback or remote keys.",
     ),
     (
+        WEB / "pages/cluster-troubleshooting.js",
+        "// cluster-log-key-adapter:begin",
+        "// cluster-log-key-adapter:end",
+        "The full-window cluster log owns Escape to close and Tab containment while it covers the page; no playback commands.",
+    ),
+    (
         WEB / "pages/remote.js",
         "// companion-direction-key-adapter:begin",
         "// companion-direction-key-adapter:end",
@@ -141,6 +147,12 @@ WEB_REGIONS = (
         "function catalogWireOnce(){",
         "// ---- phone: the library sheet and the search tab",
         "Catalog owns Escape for its phone library sheet.",
+    ),
+    (
+        WEB / "layouts/marquee.js",
+        "// marquee-sheet-key-adapter:begin",
+        "// marquee-sheet-key-adapter:end",
+        "Marquee owns Escape for its phone Libraries sheet; no playback or remote keys.",
     ),
     (
         WEB / "layouts/theater.js",

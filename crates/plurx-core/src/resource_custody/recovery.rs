@@ -1,7 +1,7 @@
 //! Narrow, cleanup-only recovery selection. These values are minted from the
 //! validated journal under its original installation lock; none is a receipt.
 use super::*;
-use crate::resource_custody::codec_v2::scratch::bootstrap::BootstrapFold;
+use crate::resource_custody::codec_v2::scratch::bootstrap::{rolling_copy_scratch, BootstrapFold};
 use crate::resource_custody::codec_v2::{self as v2, scratch::bootstrap::FrozenScratchV3};
 use rusqlite::Connection;
 use std::io::Read;
@@ -189,6 +189,210 @@ pub(crate) fn prove_previous_daemon_exit(
     })
 }
 
+/// The old owner ran on an earlier kernel boot of this node. A reboot ends
+/// every process of that boot, so neither the daemon nor any producer it left
+/// can still hold anything. It proves nothing about native object identity:
+/// the closer re-identifies the output itself and only disposes of it.
+#[cfg(target_os = "linux")]
+pub(crate) struct PositivePreviousBootEnd {
+    journal_id: Uuid,
+    installation_id: Uuid,
+    old_owner: OwnerIdentity,
+    current_owner: OwnerIdentity,
+}
+
+#[cfg(target_os = "linux")]
+impl PositivePreviousBootEnd {
+    pub(crate) fn owner_id(&self) -> Uuid {
+        self.old_owner.owner_id
+    }
+    pub(crate) fn closing_owner_id(&self) -> Uuid {
+        self.current_owner.owner_id
+    }
+    pub(crate) fn matches(
+        &self,
+        recovered: &RecoverySnapshot,
+        current: &OwnerIdentity,
+        old_owner_id: Uuid,
+    ) -> bool {
+        self.journal_id == recovered.journal_id
+            && self.installation_id == recovered.installation_id
+            && self.old_owner.owner_id == old_owner_id
+            && same_owner(&self.current_owner, current)
+            && recovered
+                .owners
+                .iter()
+                .any(|owner| same_owner(owner, &self.old_owner))
+            && super::planning_exit::earlier_boot_of_same_node(&self.old_owner, &self.current_owner)
+    }
+}
+
+/// Startup only, under the held installation lock that `OpenOptions` owns.
+#[cfg(target_os = "linux")]
+pub(crate) fn prove_previous_boot_ended(
+    options: &OpenOptions,
+    recovered: &RecoverySnapshot,
+    old_owner_id: Uuid,
+) -> Result<PositivePreviousBootEnd, CustodyError> {
+    let unavailable =
+        || CustodyError::new(ErrorKind::IdentityMismatch, "previous boot end unproven");
+    let old = recovered
+        .owners
+        .iter()
+        .find(|owner| owner.owner_id == old_owner_id)
+        .ok_or_else(unavailable)?;
+    if !super::planning_exit::earlier_boot_of_same_node(old, &options.owner) {
+        return Err(unavailable());
+    }
+    let _held_installation_lock = &options.daemon_lock;
+    Ok(PositivePreviousBootEnd {
+        journal_id: recovered.journal_id,
+        installation_id: recovered.installation_id,
+        old_owner: old.clone(),
+        current_owner: options.owner.clone(),
+    })
+}
+
+/// Positive destruction of the PID namespace whose init was the old daemon,
+/// and therefore of every process that daemon's graphs could have left.
+/// It closes only graphs whose whole custody lived in that process graph.
+pub(crate) struct PositivePreviousNamespaceExtinction {
+    journal_id: Uuid,
+    installation_id: Uuid,
+    old_owner: OwnerIdentity,
+    witness: OwnerIdentity,
+    current_owner: OwnerIdentity,
+}
+
+fn same_owner(left: &OwnerIdentity, right: &OwnerIdentity) -> bool {
+    left.owner_id == right.owner_id
+        && left.node_id == right.node_id
+        && left.cluster_id == right.cluster_id
+        && left.os_boot == right.os_boot
+        && left.daemon_process == right.daemon_process
+        && left.platform_domain == right.platform_domain
+}
+
+impl PositivePreviousNamespaceExtinction {
+    pub(crate) fn owner_id(&self) -> Uuid {
+        self.old_owner.owner_id
+    }
+    pub(crate) fn witness_owner_id(&self) -> Uuid {
+        self.witness.owner_id
+    }
+    pub(crate) fn closing_owner_id(&self) -> Uuid {
+        self.current_owner.owner_id
+    }
+    pub(crate) fn matches(
+        &self,
+        connection: &Connection,
+        recovered: &RecoverySnapshot,
+        current: &OwnerIdentity,
+        old_owner_id: Uuid,
+    ) -> bool {
+        // Reconstruction lists only the owners active custody names; the
+        // witness is usually not one of them, so read the owner table itself.
+        let Ok(owners) = super::planning_exit::recorded_owners(connection) else {
+            return false;
+        };
+        let rank = |expected: &OwnerIdentity| {
+            owners
+                .iter()
+                .find(|(_, owner)| same_owner(owner, expected))
+                .map(|(rank, _)| *rank)
+        };
+        let ranks = (
+            rank(&self.old_owner),
+            rank(&self.witness),
+            rank(&self.current_owner),
+        );
+        self.journal_id == recovered.journal_id
+            && self.installation_id == recovered.installation_id
+            && self.old_owner.owner_id == old_owner_id
+            && self.old_owner.owner_id != current.owner_id
+            && same_owner(&self.current_owner, current)
+            && self.old_owner.node_id == current.node_id
+            && self.old_owner.cluster_id == current.cluster_id
+            && super::planning_exit::previous_init_exited(&self.old_owner, &self.witness)
+            && matches!(ranks, (Some(old), Some(witness), Some(current))
+                if old < witness && witness <= current)
+    }
+}
+
+/// Select a witness for the old owner's PID namespace destruction from the
+/// complete validated journal, under the held installation lock. A recorded
+/// later same-boot init that either recycled the old nsfs token or is init of
+/// a different namespace is the evidence (`planning_exit::previous_init_exited`);
+/// the current owner may be that witness only when this process is now PID 1
+/// of the namespace it recorded. Anything else, including a non-init owner, an
+/// unknown boot or an earlier witness, leaves the old obligations held.
+pub(crate) fn prove_previous_namespace_extinction(
+    options: &OpenOptions,
+    connection: &Connection,
+    recovered: &RecoverySnapshot,
+    old_owner_id: Uuid,
+) -> Result<PositivePreviousNamespaceExtinction, CustodyError> {
+    let unavailable = || {
+        CustodyError::new(
+            ErrorKind::IdentityMismatch,
+            "previous daemon namespace extinction unproven",
+        )
+    };
+    let current = &options.owner;
+    let owners = super::planning_exit::recorded_owners(connection)?;
+    let (old_rank, old) = owners
+        .iter()
+        .find(|(_, owner)| owner.owner_id == old_owner_id)
+        .map(|(rank, owner)| (*rank, owner))
+        .ok_or_else(unavailable)?;
+    let current_rank = owners
+        .iter()
+        .find(|(_, owner)| same_owner(owner, current))
+        .map(|(rank, _)| *rank)
+        .ok_or_else(unavailable)?;
+    if old.owner_id == current.owner_id
+        || old.node_id != current.node_id
+        || old.cluster_id != current.cluster_id
+    {
+        return Err(unavailable());
+    }
+    let _held_installation_lock = &options.daemon_lock;
+    let current_is_live_init = || {
+        std::process::id() == 1
+            && current.daemon_process.pid == 1
+            && current.platform_domain.namespace.is_some()
+            && current.platform_domain.namespace == current_pid_namespace_token()
+    };
+    let mut witness: Option<(i64, &OwnerIdentity)> = None;
+    for (rank, candidate) in &owners {
+        let rank = *rank;
+        if !super::planning_exit::previous_init_exited(old, candidate) {
+            continue;
+        }
+        if rank <= old_rank
+            || rank > current_rank
+            || (candidate.owner_id == current.owner_id
+                && !(same_owner(candidate, current) && current_is_live_init()))
+            || witness.is_some_and(|(earliest, _)| earliest <= rank)
+        {
+            continue;
+        }
+        witness = Some((rank, candidate));
+    }
+    let (_, witness) = witness.ok_or_else(unavailable)?;
+    let proof = PositivePreviousNamespaceExtinction {
+        journal_id: recovered.journal_id,
+        installation_id: recovered.installation_id,
+        old_owner: old.clone(),
+        witness: witness.clone(),
+        current_owner: current.clone(),
+    };
+    if !proof.matches(connection, recovered, current, old_owner_id) {
+        return Err(unavailable());
+    }
+    Ok(proof)
+}
+
 /// A positive observation that one committed fixed software root cannot still
 /// own a process on this kernel/PID namespace. It closes no scratch object and
 /// grants no ledger credit; the full old R remains held until native cleanup.
@@ -310,7 +514,133 @@ fn fixed_root_task_relation(
         && slot.depends_on.iter().any(|id| id.uuid() == root.member_id)
         && task.root_member_id.uuid() == root.member_id
         && task.graph_id == graph_id
-        && matches!(&task.actor, v2::VodActor::VodGenerationV1)
+}
+
+/// Evidence that all work represented by this manifest was local to the
+/// original daemon's PID namespace. The caller must additionally prove that
+/// namespace extinct. No directory identity or cleanup capability is minted.
+#[cfg(target_os = "linux")]
+pub(crate) fn rolling_copy_quarantine_path<'a>(
+    record: &'a ObligationRecord,
+    snapshot: &RecoverySnapshot,
+) -> Option<&'a std::path::Path> {
+    if record.trial_group_id.is_some()
+        || snapshot
+            .recovered_r_holders
+            .iter()
+            .any(|holder| holder.obligation_id == record.obligation_id)
+        || snapshot
+            .recovered_s_holders
+            .iter()
+            .any(|holder| holder.obligation_id == record.obligation_id)
+        || snapshot
+            .retained_assets
+            .iter()
+            .any(|asset| asset.obligation_id == record.obligation_id)
+    {
+        return None;
+    }
+    let ObligationInventory::TypedV2 { manifest, .. } = &record.inventory else {
+        return None;
+    };
+    let owner = snapshot
+        .owners
+        .iter()
+        .find(|owner| owner.owner_id == record.owner_id)?;
+    rolling_copy_local_output(manifest, owner, record.graph_id, snapshot.installation_id)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn rolling_copy_local_output<'a>(
+    manifest: &'a v2::Manifest,
+    owner: &OwnerIdentity,
+    graph_id: Uuid,
+    installation_id: Uuid,
+) -> Option<&'a std::path::Path> {
+    let (scratch_member, scratch) = rolling_copy_scratch(manifest)?;
+    if manifest.graph_id.uuid() != graph_id
+        || manifest.owner_id.uuid() != owner.owner_id
+        || manifest.attempt_id.is_some()
+        || scratch.filesystem_domain.os_boot != owner.os_boot
+        || scratch.bootstrap().authority.installation_id.uuid() != installation_id
+    {
+        return None;
+    }
+    let root = manifest.members.iter().find_map(|member| match member {
+        v2::MemberPlan::LegacyV1 { planned }
+            if planned.kind == MemberKind::Root && planned.adapter == Adapter::ProcessRoot =>
+        {
+            Some(planned)
+        }
+        _ => None,
+    })?;
+    let RecoveryMethod::TrustedFixedSoftwareSameBootV1 {
+        pid_namespace,
+        executable_binding,
+    } = &root.recovery
+    else {
+        return None;
+    };
+    if root.maximum_cardinality != 1
+        || root.domain != "local_process_observation_v1"
+        || root.owned_by.is_some()
+        || !root.depends_on.is_empty()
+        || owner.platform_domain.namespace.as_ref() != Some(pid_namespace)
+        || !fixed_executable_binding(executable_binding)
+    {
+        return None;
+    }
+    let task = manifest.members.iter().find_map(|member| match member {
+        v2::MemberPlan::VodOutputTaskV1 { slot, task }
+            if task.actor == v2::VodActor::RollingCopyV1
+                && fixed_root_task_relation(root, slot, task, manifest.graph_id)
+                && slot.depends_on.contains(&scratch_member) =>
+        {
+            Some(task)
+        }
+        _ => None,
+    })?;
+    let (mut media, mut executable) = (0, 0);
+    for member in &manifest.members {
+        match member {
+            v2::MemberPlan::LegacyV1 { planned } if planned.member_id == root.member_id => {}
+            v2::MemberPlan::VodOutputTaskV1 {
+                task: candidate, ..
+            } if candidate.member_id == task.member_id => {}
+            v2::MemberPlan::ScratchAssetsV3 { slot, .. } if slot.member_id == scratch_member => {}
+            v2::MemberPlan::SourceV1 { slot, source }
+                if slot.owned_by.is_none()
+                    && slot.depends_on.is_empty()
+                    && source.filesystem_domain == scratch.filesystem_domain =>
+            {
+                let [parent, child] = source.planned_copies.as_slice() else {
+                    return None;
+                };
+                if !matches!(&parent.owner, v2::CopyOwner::DaemonSourceCell { owner_id, graph_id, member_id }
+                    if *owner_id == manifest.owner_id && *graph_id == manifest.graph_id && *member_id == source.member_id)
+                    || parent.parent_copy_id.is_some()
+                    || !matches!(&child.owner, v2::CopyOwner::OwnedRoot { graph_id, root_member_id }
+                        if *graph_id == manifest.graph_id && root_member_id.uuid() == root.member_id)
+                    || child.parent_copy_id != Some(parent.copy_id)
+                {
+                    return None;
+                }
+                if source.source_association == task.source_association {
+                    media += 1;
+                } else if source.source_association.media_file_id == *executable_binding
+                    && source.source_association.recipe_source_binding == *executable_binding
+                    && slot.protected_paths.as_slice() == [root.locator.as_str()]
+                {
+                    executable += 1;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    (media == 1 && executable == 1)
+        .then(|| std::path::Path::new(&scratch.bootstrap().protected_child_path))
 }
 
 fn fixed_root_namespace_matches(
@@ -446,7 +776,9 @@ pub(crate) fn prove_previous_fixed_root_exit(
                 slot,
                 task: planned,
             } if task.is_none() => {
-                if !fixed_root_task_relation(root, slot, planned, manifest.graph_id) {
+                if planned.actor != v2::VodActor::VodGenerationV1
+                    || !fixed_root_task_relation(root, slot, planned, manifest.graph_id)
+                {
                     return Err(unavailable());
                 }
                 task = Some(planned);
@@ -757,6 +1089,17 @@ pub(crate) fn select_active_finite_r(
     })
 }
 
+enum RetainedSImportMode {
+    Adoptable(Box<Mutex<Option<BootstrapFold>>>),
+    /// Indexed output adopts with cleanup-only authority: startup takes the
+    /// target fold to close and refund it, and serving selection refuses it.
+    /// Its bytes are never re-verified because nothing reads them again.
+    CleanupOnly {
+        evidence: v2::IndexedOutputEvidence,
+        target: Box<Mutex<Option<BootstrapFold>>>,
+    },
+}
+
 /// Only this private selector can construct a retained import claim. It
 /// replays the original producer fold, verifies the frozen reference and
 /// target's later head, and accepts only a dormant read-only S with no old
@@ -772,7 +1115,7 @@ pub(crate) struct RetainedSImportClaim {
     inventory_sha256: String,
     plan: v2::scratch::bootstrap::ScratchPlanV3,
     full: FrozenScratchV3,
-    target: Mutex<Option<BootstrapFold>>,
+    mode: RetainedSImportMode,
     manifest: v2::Manifest,
     member_id: v2::Id,
     graph_id: Uuid,
@@ -830,10 +1173,23 @@ impl RetainedSImportClaim {
     pub(crate) fn media_source_member_count(&self) -> usize {
         self.media_source_member_count
     }
+    /// Adopted only to be closed and refunded at startup, never served.
+    pub(crate) fn is_cleanup_only(&self) -> bool {
+        self.indexed_evidence().is_some()
+    }
+    pub(crate) fn indexed_evidence(&self) -> Option<&v2::IndexedOutputEvidence> {
+        match &self.mode {
+            RetainedSImportMode::CleanupOnly { evidence, .. } => Some(evidence),
+            RetainedSImportMode::Adoptable(_) => None,
+        }
+    }
+
     /// Move the replayed current target fold into the native adapter only
     /// after durable adoption. The source frozen fold is inventory evidence.
     pub(crate) fn take_target_for_runtime(&self) -> Result<BootstrapFold, CustodyError> {
-        let mut target = self.target.lock().map_err(|_| {
+        let (RetainedSImportMode::Adoptable(target)
+        | RetainedSImportMode::CleanupOnly { target, .. }) = &self.mode;
+        let mut target = target.lock().map_err(|_| {
             CustodyError::new(ErrorKind::Conflict, "recovered S target fold unavailable")
         })?;
         let current = target
@@ -900,6 +1256,10 @@ pub(crate) fn select_dormant_retained_s(
     let v2::RetainedAssetsDocument::V2(custody) = &asset.custody else {
         return Err(unavailable());
     };
+    // Indexed output is adopted only for cleanup. A holder row means an
+    // earlier startup adopted it and stopped before the refund; the latest
+    // holder chain below lets this startup finish that same disposal.
+    let indexed_output = custody.indexed_output.is_some();
     let ObligationInventory::TypedV2 { manifest, members } = &record.inventory else {
         return Err(unavailable());
     };
@@ -946,6 +1306,7 @@ pub(crate) fn select_dormant_retained_s(
     if producer_manifest.graph_id != custody.producer_graph_id {
         return Err(unavailable());
     }
+    custody.validate_indexed_output_source(&producer_manifest)?;
     let mut task_associations =
         producer_manifest
             .members
@@ -958,17 +1319,18 @@ pub(crate) fn select_dormant_retained_s(
             });
     let task_association = task_associations.next().ok_or_else(unavailable)?;
     if task_associations.next().is_some()
-        || task_association.recipe_source_binding != plan.rendition_id
+        || (!indexed_output && task_association.recipe_source_binding != plan.rendition_id)
     {
         return Err(unavailable());
     }
+    let recipe_source_binding = &task_association.recipe_source_binding;
     let mut media_sources = Vec::new();
     let mut media_source_member_count = 0_usize;
     for member in &producer_manifest.members {
         let v2::MemberPlan::SourceV1 { source, .. } = member else {
             continue;
         };
-        if source.source_association.recipe_source_binding != plan.rendition_id {
+        if &source.source_association.recipe_source_binding != recipe_source_binding {
             continue;
         }
         if &source.source_association != task_association {
@@ -982,7 +1344,10 @@ pub(crate) fn select_dormant_retained_s(
             media_sources.push(source.source_association.clone());
         }
     }
-    if media_sources.len() != 1 || media_source_member_count == 0 {
+    if media_sources.len() != 1
+        || media_source_member_count == 0
+        || (indexed_output && media_source_member_count != 1)
+    {
         return Err(unavailable());
     }
     let current_head = state.asset.head.clone().ok_or_else(unavailable)?;
@@ -1034,7 +1399,14 @@ pub(crate) fn select_dormant_retained_s(
         inventory_sha256: snapshot.inventory_sha256.clone(),
         plan: plan.clone(),
         full,
-        target: Mutex::new(Some(target)),
+        mode: if let Some(evidence) = custody.indexed_output {
+            RetainedSImportMode::CleanupOnly {
+                evidence,
+                target: Box::new(Mutex::new(Some(target))),
+            }
+        } else {
+            RetainedSImportMode::Adoptable(Box::new(Mutex::new(Some(target))))
+        },
         manifest: manifest.clone(),
         member_id: slot.member_id,
         graph_id: record.graph_id,
@@ -1048,6 +1420,102 @@ pub(crate) fn select_dormant_retained_s(
 mod namespace_tests {
     use super::*;
     use crate::adaptive_resources::ResourceVector;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rolling_copy_local_output_follows_exact_graph_with_independent_recipe_key() {
+        let (mut manifest, _, _) = v2::tests::never_acquired_v3_fixture();
+        let namespace = "5:4026532533";
+        let owner = owner(
+            manifest.owner_id.uuid(),
+            1,
+            Uuid::new_v4(),
+            Some(namespace.into()),
+        );
+        let graph_id = manifest.graph_id;
+        let v2::MemberPlan::LegacyV1 { planned } = &mut manifest.members[0] else {
+            unreachable!();
+        };
+        let root_id = v2::Id::new(planned.member_id).unwrap();
+        planned.locator = "/fixture/ffmpeg".into();
+        let root_path = planned.locator.clone();
+        let binding = format!("software-avc-executable-sha256:{}", "1".repeat(64));
+        planned.domain = "local_process_observation_v1".into();
+        planned.recovery = RecoveryMethod::TrustedFixedSoftwareSameBootV1 {
+            pid_namespace: namespace.into(),
+            executable_binding: binding.clone(),
+        };
+        let v2::MemberPlan::ScratchAssetsV3 { slot, plan } = &mut manifest.members[2] else {
+            unreachable!();
+        };
+        let scratch = slot.member_id;
+        plan.outputs.naming = v2::scratch::OutputNamingV1::CopyRollingV1;
+        plan.filesystem_domain.os_boot = owner.os_boot.clone();
+        let filesystem = plan.filesystem_domain.clone();
+        let installation = plan.bootstrap().authority.installation_id.uuid();
+        let v2::MemberPlan::VodOutputTaskV1 { slot, task } = &mut manifest.members[3] else {
+            unreachable!();
+        };
+        slot.owned_by = Some(root_id);
+        slot.depends_on = vec![root_id, scratch];
+        task.actor = v2::VodActor::RollingCopyV1;
+        let v2::MemberPlan::SourceV1 { slot, source } = &mut manifest.members[1] else {
+            unreachable!();
+        };
+        source.filesystem_domain = filesystem.clone();
+        source.recovery = v2::SourceRecovery::LocalSourceHandlesV1 {
+            owner_id: manifest.owner_id,
+            graph_id,
+            filesystem_domain: filesystem,
+        };
+        let acquisition_operation_id = v2::Id::new(Uuid::new_v4()).unwrap();
+        let root_copy = |parent: v2::Id| v2::SourceCopy {
+            copy_id: v2::Id::new(Uuid::new_v4()).unwrap(),
+            owner: v2::CopyOwner::OwnedRoot {
+                graph_id,
+                root_member_id: root_id,
+            },
+            acquisition_operation_id,
+            parent_copy_id: Some(parent),
+        };
+        source
+            .planned_copies
+            .push(root_copy(source.planned_copies[0].copy_id));
+        let mut executable_slot = slot.clone();
+        executable_slot.member_id = v2::Id::new(Uuid::new_v4()).unwrap();
+        executable_slot.protected_paths = vec![root_path];
+        let mut executable = source.clone();
+        executable.member_id = executable_slot.member_id;
+        executable.source_association.media_file_id = binding.clone();
+        executable.source_association.recipe_source_binding = binding;
+        executable.planned_copies[0].copy_id = v2::Id::new(Uuid::new_v4()).unwrap();
+        executable.planned_copies[0].owner = v2::CopyOwner::DaemonSourceCell {
+            owner_id: manifest.owner_id,
+            graph_id,
+            member_id: executable.member_id,
+        };
+        executable.planned_copies[1] = root_copy(executable.planned_copies[0].copy_id);
+        manifest.members.push(v2::MemberPlan::SourceV1 {
+            slot: executable_slot,
+            source: executable,
+        });
+
+        v2::validate_manifest(&manifest).expect("local rolling-copy graph");
+        assert_eq!(
+            rolling_copy_local_output(&manifest, &owner, graph_id.uuid(), installation),
+            Some(std::path::Path::new("/cache/film")),
+        );
+        let v2::MemberPlan::SourceV1 { source, .. } = &mut manifest.members[4] else {
+            unreachable!();
+        };
+        source.planned_copies[1].owner = v2::CopyOwner::RetainedAssets {
+            asset_id: v2::Id::new(Uuid::new_v4()).unwrap(),
+            source_member_id: source.member_id,
+        };
+        assert!(
+            rolling_copy_local_output(&manifest, &owner, graph_id.uuid(), installation).is_none()
+        );
+    }
 
     #[test]
     fn prior_r_exit_proof_cannot_follow_a_drifted_latest_holder() {

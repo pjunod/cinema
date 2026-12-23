@@ -9,14 +9,13 @@
 //! settlement covers all seven P members. An uncertain or failed native task
 //! is held durably and never refunded. M (roles[1]) stays charged; what
 //! survives P's refund is bounded by `planning_retained_structural_bytes`.
-use super::planning_tasks::{
-    JoinedPlanningTaskNeverEntered, PlanningNativeState, PlanningObservation, PlanningTasks,
-};
+use super::planning_tasks::{JoinedPlanningTaskNeverEntered, PlanningNativeState, PlanningTasks};
 use super::*;
 use crate::adaptive_resources::physical_graph::{
     fixed_engine::FixedEngineNativeClosure,
     fixed_probe::{FixedPlanningNoTaskGraph, FixedProbeNativeClosure},
 };
+use crate::process::fixed_planning_engine::FixedEnginePrelaunchClose;
 use crate::resource_custody::{ClosedMemberFact, MemberKind, PhysicalTypedSettlement};
 use bootstrap::btree_requested_upper_bound;
 use std::collections::BTreeSet;
@@ -39,6 +38,10 @@ enum PlanningNativeEvidence {
     Joined {
         _probe: FixedProbeNativeClosure,
         _engine: FixedEngineNativeClosure,
+    },
+    EnginePrelaunchRefused {
+        _probe: FixedProbeNativeClosure,
+        _engine: FixedEnginePrelaunchClose,
     },
     NeverEntered {
         _graph: FixedPlanningNoTaskGraph,
@@ -102,11 +105,11 @@ pub(in crate::adaptive_resources::runtime) fn planning_retained_structural_bytes
         .checked_add(crate::resource_custody::owned_operation_requested_bytes()?)?;
     u64::try_from(bytes).ok()
 }
-/// Requested allocation/frame bound for the borrowed seven-member preflight.
+/// Requested allocation/frame bound for the borrowed planning preflight.
 /// Plans, source strings and copy vectors are lent from their original owners;
 /// only the existing validators' seen/copy sets and compact hash are allocated.
 pub(in crate::adaptive_resources::runtime) fn registered_planning_preflight_bytes() -> Option<u64> {
-    let bytes = std::mem::size_of::<[v2::EnvelopeRef<'static>; 7]>()
+    let bytes = std::mem::size_of::<[v2::EnvelopeRef<'static>; 8]>()
         // Scope retains its original iterator; lookup and probe source-child
         // validation may each retain one clone plus two current audit views.
         .checked_add(
@@ -120,8 +123,8 @@ pub(in crate::adaptive_resources::runtime) fn registered_planning_preflight_byte
         .checked_add(std::mem::size_of::<Option<v2::Observed>>().checked_mul(2)?)?
         .checked_add(std::mem::size_of::<&mut Option<v2::SourceObserved>>())? // restoration slot
         .checked_add(std::mem::size_of::<usize>())? // bounded writer counter
-        .checked_add(btree_requested_upper_bound::<v2::Id, ()>(7)?)?
-        .checked_add(btree_requested_upper_bound::<v2::Id, ()>(2)?.checked_mul(3)?)?
+        .checked_add(btree_requested_upper_bound::<v2::Id, ()>(8)?)?
+        .checked_add(btree_requested_upper_bound::<v2::Id, ()>(3)?.checked_mul(3)?)?
         .checked_add(64)? // engine_task_plan_sha256's exact hex allocation
         .checked_add(36)?; // Id serialization's one canonical UUID String
     u64::try_from(bytes).ok()
@@ -138,12 +141,14 @@ fn lock_error(_: tokio::time::error::Elapsed) -> OperationError {
 fn mark_committed(tasks: &mut PlanningTasks, operation: Uuid) {
     let PlanningTasks {
         root_observations,
+        refinement_root_observation,
         probe_task_observation,
         engine_task_observation,
         ..
     } = tasks;
     for observation in root_observations
         .iter_mut()
+        .chain(refinement_root_observation)
         .chain([probe_task_observation, engine_task_observation])
     {
         if observation.operation_id == operation {
@@ -213,6 +218,12 @@ impl NodeResourceRuntime {
             if role.refunded {
                 return Ok(());
             }
+            #[cfg(target_arch = "x86_64")]
+            role.planning_tasks
+                .as_mut()
+                .ok_or(OperationError::State)?
+                .retry_planner_worker_cleanup(deadline)
+                .await?;
             // Resume the exact retained settlement command; never re-mint it.
             if role
                 .transition
@@ -229,7 +240,7 @@ impl NodeResourceRuntime {
                 .ok_or(OperationError::State)?
                 .native_state();
             match state {
-                PlanningNativeState::Joined => {}
+                PlanningNativeState::Joined | PlanningNativeState::EnginePrelaunchRefused => {}
                 PlanningNativeState::RegisteredNeverEntered => {
                     self.close_registered_unentered_planning_members(bundle_id, role, deadline)
                         .await?;
@@ -253,10 +264,13 @@ impl NodeResourceRuntime {
                     }
                 }
                 PlanningNativeState::Pending | PlanningNativeState::Incomplete => {
-                    return Err(OperationError::State)
+                    return Err(OperationError::State);
                 }
             }
-            if state == PlanningNativeState::Joined {
+            if matches!(
+                state,
+                PlanningNativeState::Joined | PlanningNativeState::EnginePrelaunchRefused
+            ) {
                 self.observe_planning_members(bundle_id, role, deadline)
                     .await?;
             }
@@ -302,6 +316,10 @@ impl NodeResourceRuntime {
     ) -> Result<(), OperationError> {
         let tasks = role.planning_tasks.as_ref().ok_or(OperationError::State)?;
         let members = tasks.never_entered_members()?;
+        let refinement_member = tasks
+            .refinement_arm
+            .as_ref()
+            .map(|arm| arm.root_member_id.uuid());
         let source_member = tasks.source_member;
         if !role.invoked.is_empty()
             || role.sources.len() > 1
@@ -318,17 +336,18 @@ impl NodeResourceRuntime {
             || role.finite_app.is_some()
             || role.planning_metadata.is_some()
             || role.pending_finite_close.is_some()
-            || role
-                .armed
-                .iter()
-                .any(|member| *member != source_member && !members.contains(member))
+            || role.armed.iter().any(|member| {
+                *member != source_member
+                    && !members.contains(member)
+                    && Some(*member) != refinement_member
+            })
             || (role.sources.contains_key(&source_member) == tasks.source_spec_retained())
             || (!role.sources.contains_key(&source_member) && role.armed.contains(&source_member))
         {
             return Err(OperationError::State);
         }
         if let Some(transition) = role.transition.as_mut() {
-            if !matches!(transition.effect, Effect::Arm(member) if member == source_member || members.contains(&member))
+            if !matches!(transition.effect, Effect::Arm(member) if member == source_member || members.contains(&member) || Some(member) == refinement_member)
                 && !matches!(transition.effect, Effect::Source(member) if member == source_member)
                 && transition.effect != Effect::Seal
             {
@@ -354,6 +373,7 @@ impl NodeResourceRuntime {
                 .and_then(|plans| {
                     plans.iter().find_map(|plan| match plan {
                         v2::MemberPlan::FixedProbeDiscoverSourceV1 { slot, source }
+                        | v2::MemberPlan::FixedProbeDiscoverSourceV2 { slot, source }
                             if slot.member_id.uuid() == source_member =>
                         {
                             Some(source)
@@ -367,6 +387,7 @@ impl NodeResourceRuntime {
                 deadline.into(),
                 graph.try_fixed_planning_no_task_graph(
                     members,
+                    refinement_member,
                     source,
                     tasks.settlement_operation_id,
                 ),
@@ -381,6 +402,7 @@ impl NodeResourceRuntime {
                         .ok_or(OperationError::State)?
                         .graph_id(),
                     members,
+                    refinement_member,
                 )
             {
                 return Err(OperationError::State);
@@ -414,6 +436,10 @@ impl NodeResourceRuntime {
     ) -> Result<(), OperationError> {
         let tasks = role.planning_tasks.as_ref().ok_or(OperationError::State)?;
         let members = tasks.registered_unentered_members(role.binding)?;
+        let refinement_member = tasks
+            .refinement_arm
+            .as_ref()
+            .map(|arm| arm.root_member_id.uuid());
         let source_member = tasks.source_member;
         if !role.invoked.is_empty()
             || role.sources.len() != 1
@@ -430,17 +456,18 @@ impl NodeResourceRuntime {
             || role.finite_app.is_some()
             || role.planning_metadata.is_some()
             || role.pending_finite_close.is_some()
-            || role
-                .armed
-                .iter()
-                .any(|member| *member != source_member && !members.contains(member))
+            || role.armed.iter().any(|member| {
+                *member != source_member
+                    && !members.contains(member)
+                    && Some(*member) != refinement_member
+            })
             || tasks.source_spec_retained()
             || (!role.sources.contains_key(&source_member) && role.armed.contains(&source_member))
         {
             return Err(OperationError::State);
         }
         if let Some(transition) = role.transition.as_mut() {
-            if !matches!(transition.effect, Effect::Arm(member) if member == source_member || members.contains(&member))
+            if !matches!(transition.effect, Effect::Arm(member) if member == source_member || members.contains(&member) || Some(member) == refinement_member)
                 && !matches!(transition.effect, Effect::Source(member) if member == source_member)
                 && transition.effect != Effect::Seal
             {
@@ -466,6 +493,7 @@ impl NodeResourceRuntime {
                 .and_then(|plans| {
                     plans.iter().find_map(|plan| match plan {
                         v2::MemberPlan::FixedProbeDiscoverSourceV1 { slot, source }
+                        | v2::MemberPlan::FixedProbeDiscoverSourceV2 { slot, source }
                             if slot.member_id.uuid() == source_member =>
                         {
                             Some(source)
@@ -479,6 +507,7 @@ impl NodeResourceRuntime {
                 deadline.into(),
                 graph.try_fixed_planning_no_task_graph(
                     members,
+                    refinement_member,
                     source,
                     tasks.settlement_operation_id,
                 ),
@@ -493,6 +522,7 @@ impl NodeResourceRuntime {
                         .ok_or(OperationError::State)?
                         .graph_id(),
                     members,
+                    refinement_member,
                 )
             {
                 return Err(OperationError::State);
@@ -665,22 +695,40 @@ impl NodeResourceRuntime {
             }
         }
 
-        // f. The four original roots, from the identities their closures
-        // sampled before waiting.
-        for index in 0..4 {
+        // f. Only roots actually entered have an observed process identity.
+        for index in 0..5 {
             let (observation, identity) = {
                 let tasks = role.planning_tasks.as_ref().ok_or(OperationError::State)?;
-                let observation: PlanningObservation = tasks.root_observations[index];
+                let Some(observation) = tasks
+                    .root_observations
+                    .get(index)
+                    .copied()
+                    .or(tasks.refinement_root_observation)
+                else {
+                    continue;
+                };
                 if observation.committed {
                     continue;
                 }
                 let probe = tasks.probe_closed.as_ref().ok_or(OperationError::State)?;
-                let engine = tasks.engine_closed.as_ref().ok_or(OperationError::State)?;
                 let (member, identity) = match index {
                     0 => (probe.version_member(), probe.version_identity()),
                     1 => (probe.document_member(), probe.document_identity()),
-                    2 => (engine.version_member(), engine.version_identity()),
-                    _ => (engine.dependency_member(), engine.dependency_identity()),
+                    2 | 3 if tasks.engine_prelaunch_close.is_some() => continue,
+                    2 => {
+                        let engine = tasks.engine_closed.as_ref().ok_or(OperationError::State)?;
+                        (engine.version_member(), engine.version_identity())
+                    }
+                    3 => {
+                        let engine = tasks.engine_closed.as_ref().ok_or(OperationError::State)?;
+                        (engine.dependency_member(), engine.dependency_identity())
+                    }
+                    _ => {
+                        let Some(refinement) = probe.refinement_identity() else {
+                            continue;
+                        };
+                        refinement
+                    }
                 };
                 if member != observation.member || identity.pid == 0 || identity.start_marker == 0 {
                     return Err(OperationError::State);
@@ -722,11 +770,10 @@ impl NodeResourceRuntime {
             )?;
             self.finish_planning_transition(bundle_id, role, deadline)
                 .await?;
-            role.planning_tasks
-                .as_mut()
-                .ok_or(OperationError::State)?
-                .root_observations[index]
-                .committed = true;
+            mark_committed(
+                role.planning_tasks.as_mut().ok_or(OperationError::State)?,
+                observation.operation_id,
+            );
         }
 
         // g. Both task observations, captured at join.
@@ -734,14 +781,33 @@ impl NodeResourceRuntime {
             let (observation, member, observed) = {
                 let tasks = role.planning_tasks.as_ref().ok_or(OperationError::State)?;
                 if probe_task {
+                    let task = tasks.probe_observed.clone().ok_or(OperationError::State)?;
+                    let observed = if let Some(arm) = &tasks.refinement_arm {
+                        let plan = v2::FixedProbeDiscoverTaskV2 {
+                            original: task.task,
+                            hevc_configuration: arm.clone(),
+                        };
+                        v2::Observed::FixedProbeDiscoverTaskV2 {
+                            task: v2::FixedProbeDiscoverTaskObservedV2 {
+                                member_id: plan.original.member_id,
+                                plan_sha256: v2::discover_task_plan_sha256(&plan)?,
+                                executable_object_version: task.executable_object_version,
+                                executable_sha256: task.executable_sha256,
+                                build_digest: task.build_digest,
+                            },
+                        }
+                    } else {
+                        v2::Observed::FixedProbeDiscoverTaskV1 { task }
+                    };
                     (
                         tasks.probe_task_observation,
                         probe_plan.member_id.uuid(),
-                        v2::Observed::FixedProbeDiscoverTaskV1 {
-                            task: tasks.probe_observed.clone().ok_or(OperationError::State)?,
-                        },
+                        observed,
                     )
                 } else {
+                    if tasks.engine_prelaunch_close.is_some() {
+                        continue;
+                    }
                     (
                         tasks.engine_task_observation,
                         engine_plan.member_id.uuid(),
@@ -853,6 +919,10 @@ impl NodeResourceRuntime {
                             .ok_or(OperationError::State)?
                             .graph_id(),
                         tasks.registered_unentered_members(role.binding)?,
+                        tasks
+                            .refinement_arm
+                            .as_ref()
+                            .map(|arm| arm.root_member_id.uuid()),
                     )
                     && source.is_some_and(source_files::SourceCell::parent_closed)
             } else if let Some(proof) = never_entered {
@@ -863,14 +933,43 @@ impl NodeResourceRuntime {
                         .ok_or(OperationError::State)?
                         .graph_id(),
                     tasks.never_entered_members()?,
+                    tasks
+                        .refinement_arm
+                        .as_ref()
+                        .map(|arm| arm.root_member_id.uuid()),
                 ) && role.invoked.is_empty()
                     && (source.is_some() != tasks.source_spec_retained())
                     && (source.is_some() || !role.armed.contains(&tasks.source_member))
             } else {
-                tasks.native_state() == PlanningNativeState::Joined
-                    && tasks.root_observations.iter().all(|o| o.committed)
+                let engine_closed = match tasks.native_state() {
+                    PlanningNativeState::Joined => {
+                        tasks.root_observations[2..].iter().all(|o| o.committed)
+                            && tasks.engine_task_observation.committed
+                    }
+                    PlanningNativeState::EnginePrelaunchRefused => {
+                        let ledger = self
+                            .ledger
+                            .inner
+                            .lock()
+                            .map_err(|_| OperationError::State)?;
+                        !ledger.native_overages.values().any(|overage| {
+                            overage.binding == role.binding
+                                && overage.observed_extra != ResourceVector::default()
+                        }) && tasks.root_observations[2..].iter().all(|o| !o.committed)
+                            && !tasks.engine_task_observation.committed
+                    }
+                    _ => false,
+                };
+                engine_closed
+                    && tasks.root_observations[..2].iter().all(|o| o.committed)
+                    && tasks.refinement_root_observation.is_none_or(|observation| {
+                        observation.committed
+                            || tasks
+                                .probe_closed
+                                .as_ref()
+                                .is_some_and(|closure| closure.refinement_identity().is_none())
+                    })
                     && tasks.probe_task_observation.committed
-                    && tasks.engine_task_observation.committed
                     && source.is_some_and(source_files::SourceCell::parent_closed)
             };
             if role.transition.is_some()
@@ -937,6 +1036,7 @@ impl NodeResourceRuntime {
             let never_entered = tasks.never_entered.as_ref();
             let probe = tasks.probe_closed.as_ref();
             let engine = tasks.engine_closed.as_ref();
+            let engine_prelaunch = tasks.engine_prelaunch_close.as_ref();
             let operation_id = v2::Id::new(tasks.settlement_operation_id)?;
             let source_plan = role
                 .typed_members
@@ -972,10 +1072,10 @@ impl NodeResourceRuntime {
                 role.sources
                     .get(&tasks.source_member)
                     .ok_or(OperationError::State)?
-                    .fixed_probe_closed_fact(probe.ok_or(OperationError::State)?)?
+                    .fixed_probe_closed_fact(probe.ok_or(OperationError::State)?, operation_id)?
             };
             let planned = role.typed_members.as_ref().ok_or(OperationError::State)?;
-            if planned.len() != 7 {
+            if planned.len() != 7 + usize::from(tasks.refinement_arm.is_some()) {
                 return Err(OperationError::State);
             }
             let mut source_fact = Some(source_fact);
@@ -995,6 +1095,10 @@ impl NodeResourceRuntime {
                         };
                         if ![members[0], members[1], members[3], members[4]]
                             .contains(&planned.member_id)
+                            && !tasks
+                                .refinement_arm
+                                .as_ref()
+                                .is_some_and(|arm| arm.root_member_id.uuid() == planned.member_id)
                         {
                             return Err(OperationError::State);
                         }
@@ -1034,6 +1138,22 @@ impl NodeResourceRuntime {
                             )?,
                         }
                     }
+                    v2::MemberPlan::FixedProbeDiscoverTaskV2 { task, .. }
+                        if tasks.registered_unentered_graph.is_some()
+                            && task.original == tasks.probe_plan
+                            && tasks.refinement_arm.as_ref() == Some(&task.hevc_configuration) =>
+                    {
+                        v2::ClosedFact::FixedProbeDiscoverTaskNeverEnteredV2 {
+                            plan_sha256: v2::discover_task_plan_sha256(task)?,
+                            join_operation_id: v2::Id::new(
+                                tasks
+                                    .probe_never_entered
+                                    .as_ref()
+                                    .ok_or(OperationError::State)?
+                                    .join_operation(),
+                            )?,
+                        }
+                    }
                     v2::MemberPlan::FixedProbeDiscoverTaskV1 { task, .. }
                         if never_entered.is_some() && *task == tasks.probe_plan =>
                     {
@@ -1050,20 +1170,66 @@ impl NodeResourceRuntime {
                             operation_id,
                         }
                     }
+                    v2::MemberPlan::FixedProbeDiscoverTaskV2 { task, .. }
+                        if never_entered.is_some()
+                            && task.original == tasks.probe_plan
+                            && tasks.refinement_arm.as_ref() == Some(&task.hevc_configuration) =>
+                    {
+                        v2::ClosedFact::FixedProbeDiscoverTaskNeverAcquiredV2 {
+                            plan_sha256: v2::discover_task_plan_sha256(task)?,
+                            operation_id,
+                        }
+                    }
+                    v2::MemberPlan::LegacyV1 { planned }
+                        if tasks
+                            .refinement_arm
+                            .as_ref()
+                            .is_some_and(|arm| arm.root_member_id.uuid() == planned.member_id)
+                            && probe
+                                .is_some_and(|closure| closure.refinement_identity().is_none()) =>
+                    {
+                        v2::ClosedFact::LegacyNeverAcquiredV1 {
+                            planned: planned.clone(),
+                            operation_id,
+                        }
+                    }
+                    v2::MemberPlan::LegacyV1 { planned }
+                        if engine_prelaunch.is_some()
+                            && planned.kind == MemberKind::Root
+                            && planned.adapter == Adapter::ProcessRoot
+                            && [
+                                tasks.engine_plan.version_root_member_id.uuid(),
+                                tasks.engine_plan.dependency_root_member_id.uuid(),
+                            ]
+                            .contains(&planned.member_id) =>
+                    {
+                        v2::ClosedFact::LegacyNeverAcquiredV1 {
+                            planned: planned.clone(),
+                            operation_id,
+                        }
+                    }
                     v2::MemberPlan::LegacyV1 { planned }
                         if planned.kind == MemberKind::Root
                             && planned.adapter == Adapter::ProcessRoot =>
                     {
                         let probe = probe.ok_or(OperationError::State)?;
-                        let engine = engine.ok_or(OperationError::State)?;
                         let identity = if planned.member_id == probe.version_member() {
                             probe.version_identity()
                         } else if planned.member_id == probe.document_member() {
                             probe.document_identity()
-                        } else if planned.member_id == engine.version_member() {
+                        } else if let Some(engine) =
+                            engine.filter(|engine| planned.member_id == engine.version_member())
+                        {
                             engine.version_identity()
-                        } else if planned.member_id == engine.dependency_member() {
+                        } else if let Some(engine) =
+                            engine.filter(|engine| planned.member_id == engine.dependency_member())
+                        {
                             engine.dependency_identity()
+                        } else if let Some((_, identity)) = probe
+                            .refinement_identity()
+                            .filter(|(member, _)| *member == planned.member_id)
+                        {
+                            identity
                         } else {
                             return Err(OperationError::State);
                         };
@@ -1082,6 +1248,7 @@ impl NodeResourceRuntime {
                         }
                     }
                     v2::MemberPlan::FixedProbeDiscoverSourceV1 { slot, .. }
+                    | v2::MemberPlan::FixedProbeDiscoverSourceV2 { slot, .. }
                         if slot.member_id.uuid() == tasks.source_member =>
                     {
                         source_fact.take().ok_or(OperationError::State)?
@@ -1089,9 +1256,37 @@ impl NodeResourceRuntime {
                     v2::MemberPlan::FixedProbeDiscoverTaskV1 { task, .. }
                         if *task == tasks.probe_plan =>
                     {
+                        let join = if engine_prelaunch.is_some() {
+                            v2::Id::new(tasks.probe_join_operation.ok_or(OperationError::State)?)?
+                        } else {
+                            operation_id
+                        };
                         probe
                             .ok_or(OperationError::State)?
-                            .closed_fact(task, operation_id)?
+                            .closed_fact(task, join)?
+                    }
+                    v2::MemberPlan::FixedProbeDiscoverTaskV2 { task, .. }
+                        if task.original == tasks.probe_plan
+                            && tasks.refinement_arm.as_ref() == Some(&task.hevc_configuration) =>
+                    {
+                        probe.ok_or(OperationError::State)?.closed_fact_v2(
+                            task,
+                            v2::Id::new(tasks.probe_join_operation.ok_or(OperationError::State)?)?,
+                            operation_id,
+                        )?
+                    }
+                    v2::MemberPlan::FixedPlanningEngineTaskV1 { task, .. }
+                        if engine_prelaunch.is_some() && *task == tasks.engine_plan =>
+                    {
+                        let close = engine_prelaunch.ok_or(OperationError::State)?;
+                        v2::ClosedFact::FixedPlanningEnginePrelaunchRefusedV1 {
+                            member_id: task.member_id,
+                            plan_sha256: v2::engine_task_plan_sha256(task)?,
+                            join_operation_id: v2::Id::new(
+                                tasks.engine_join_operation.ok_or(OperationError::State)?,
+                            )?,
+                            closed_file_prefix: close.closed_file_prefix(),
+                        }
                     }
                     v2::MemberPlan::FixedPlanningEngineTaskV1 { task, .. }
                         if engine.is_some_and(|engine| task == engine.task())
@@ -1128,13 +1323,10 @@ impl NodeResourceRuntime {
             .is_some_and(|tasks| tasks.registered_unentered_graph.is_some())
         {
             let role = &mut bundle.roles[0];
-            let source_member = role
-                .planning_tasks
-                .as_ref()
-                .ok_or(OperationError::State)?
-                .source_member;
+            let tasks = role.planning_tasks.as_ref().ok_or(OperationError::State)?;
+            let source_member = tasks.source_member;
             let plans = role.typed_members.as_ref().ok_or(OperationError::State)?;
-            if plans.len() != 7 {
+            if plans.len() != 7 + usize::from(tasks.refinement_arm.is_some()) {
                 return Err(OperationError::State);
             }
             role.sources
@@ -1142,26 +1334,23 @@ impl NodeResourceRuntime {
                 .ok_or(OperationError::State)?
                 .with_fixed_probe_unentered_observation(|source_observed| {
                     let none = None;
-                    let envelopes: [v2::EnvelopeRef<'_>; 7] = std::array::from_fn(|index| {
-                        let planned = &plans[index];
-                        v2::EnvelopeRef {
-                            version: 2,
-                            planned,
-                            observed: if planned.member_id() == source_member {
-                                source_observed
-                            } else {
-                                &none
-                            },
-                        }
+                    let envelopes = plans.iter().map(|planned| v2::EnvelopeRef {
+                        version: 2,
+                        planned,
+                        observed: if planned.member_id() == source_member {
+                            source_observed
+                        } else {
+                            &none
+                        },
                     });
-                    for envelope in envelopes.iter().copied() {
+                    for envelope in envelopes.clone() {
                         v2::validate_envelope_members_ref(plans, envelope)?;
                     }
                     v2::validate_settlement_scope_refs(
                         v2::Id::new(self.owner.owner_id)?,
                         v2::Id::new(handle.graph_id())?,
                         plans.len(),
-                        envelopes.iter().copied(),
+                        envelopes,
                         &settlement,
                     )?;
                     Ok(())
@@ -1188,6 +1377,14 @@ impl NodeResourceRuntime {
             }
         } else if let Some(graph) = tasks.never_entered.take() {
             PlanningNativeEvidence::NeverEntered { _graph: graph }
+        } else if let Some(engine) = tasks.engine_prelaunch_close.take() {
+            PlanningNativeEvidence::EnginePrelaunchRefused {
+                _probe: tasks
+                    .probe_closed
+                    .take()
+                    .expect("validated original probe closure"),
+                _engine: engine,
+            }
         } else {
             PlanningNativeEvidence::Joined {
                 _probe: tasks.probe_closed.take().expect("validated probe closure"),

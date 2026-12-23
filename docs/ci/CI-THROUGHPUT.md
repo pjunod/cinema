@@ -35,9 +35,9 @@ head guard anyway (33 of the 117 analysed preflight failures). It is now
 |---|---|
 | paperwork, scope | rerun (about a minute) |
 | preflight Python/Node units | successes from earlier *finished* runs are adopted as before; successes the cancelled run earned are not (it publishes no final journal) and run again |
-| fast Rust gate | reruns; the runner-local Cargo cache it had filled stays warm |
+| fast Rust gate | reused when a pass exists on the same Rust inputs ([RUST-GATE-IMAGE.md](RUST-GATE-IMAGE.md#reusing-a-pass)); otherwise it reruns, and the runner-local Cargo cache it had filled stays warm |
 | Apple, Android, web | rerun; native receipts only adopt other PRs' merged sources, so a superseded head never reused them |
-| worker controller proof | reruns, resuming from the evidence of earlier finished runs only |
+| worker controller proof | reruns, resuming from the evidence of earlier finished runs only; runs at all only when the PR touches its inputs (validation/worker_control_scope.py) |
 
 The receipt rules treat a cancelled preflight as a terminal job, so a cancel
 never wedges a PR ([PYTHON-UNIT-PR-RECEIPTS.md](PYTHON-UNIT-PR-RECEIPTS.md)).
@@ -71,6 +71,20 @@ preflight, not an atomic server-side retention guarantee: another actor can
 change the run or publish an artifact between the inventory read and the rerun
 request. Requiring a terminal run avoids retrying while its jobs can still
 publish; it cannot serialize other clients against Forgejo's deletion.
+
+### 1b. A development check's passes count at merge
+
+Over 48 hours to 2026-12-09, 101 development checks on the compile service
+caught real errors on 57 commits at about 14 minutes each, and the requested
+lane then ran the same tests again: it failed 71% of the time, at about 3.3
+lane runs per landing. A check submitted as
+`ci-fleet compile submit --units 'crate …' --units-scope workspace` publishes
+per-crate Rust unit receipts. The lane's select step adopts passes whose
+content keys match the head. Omit `--units-scope workspace` to build the named
+packages and get a faster development check.
+A cancelled check publishes nothing, a command request never counts, and a
+one-byte change to a crate's inputs runs its tests again.
+[RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md) has the rules.
 
 ### 2. Derivable paperwork fixes itself
 
@@ -113,26 +127,40 @@ Preflight failures, 117 job logs of the 127 failed preflight jobs:
 | other unit/contract tests | 14 | 13 | author |
 | a re-run job attempt refused by receipts | 2 | 2 | by design: dispatch fresh runs |
 
-### 2a. `history-check` fails a PR only for its own gaps
+### 2a. The history audit fails a PR only for its own errors
 
 31 failures across 15 PRs came from two or three landings on `main` that
 lacked their lines (run 7556: `db1c581e` landed in `90a1bf97`, #1542); every
 PR opened after them was red and nothing its author could do fixed it. The
-fast lane's preflight now sets `PLURX_HISTORY_MERGE_TARGET=origin/<base>`
-(`scripts/history-audit --merge-target REF` does the same locally). An error
-then fails the PR only when it is about a commit not reachable from the base,
-or about a file the PR changes against the merge base (the merge ledger, a
-`regressions.d/` fragment, `tests/client-fixes.toml` or an anchored source or
-test), or about nothing more specific. Everything else is printed under
-`history gaps already on origin/main -- reported, NOT failing this change`
-and written to `target/validation/history.json` as `inherited`; it needs a
-follow-up on `main` (an errata row, or the evidence).
+first repair attributed each error by the commits and files it named, so a
+PR that edited `tests/client-fixes.toml` still owned every anchor gap on
+`main` (six lane runs, 2026-12-03..05, for #2177's and #2239's gaps).
 
-The full failing audit is unchanged wherever no merge target is given: `make
-history-check` and `make check` locally, `ci.yml` (manual dispatch, which is
-where `main` itself is audited) and `effort-ci.yml`. No
-workflow audits `main` on every push, so the PR lane's report is where a new
-gap on `main` first shows up.
+A PR's errors are now the errors of its merge candidate that its merge
+target does not already have: the same audit runs on both commits' trees and
+histories, and the target's errors are subtracted by message (a row's
+position replaced by its id) and by count, so a second duplicate anchor row
+is the PR's own. `scripts/history-audit --merge-target REF [--candidate SHA]`
+asks it locally. The target's errors are printed under `history errors
+already on <REF>` and written to `target/validation/history.json` as
+`inherited`. The audit takes about fifteen seconds for both sides (it was
+seven minutes on a high-cpu runner for one), and it runs where commits
+land, not in the lane:
+
+| Where | Judges | Against |
+|---|---|---|
+| paperwork, every push | HEAD merged into the base's tip (HEAD alone when that conflicts) | the base's tip (its fork point) |
+| `scripts/land`, before the merge | the landing commit it is about to make, message included | the `main` it lands on |
+| landing check, every push to `main` | `main` as pushed, whole; fails on any error | names what the push brought apart from what was standing |
+
+So an error on `main` fails `main`'s own run, where it is owned, and no PR.
+Both sides count everything reachable from `main` as landed, so a corrective
+commit pushed straight to `main` is `main`'s error, never the next landing's.
+The differential applies only when both sides load: a candidate whose
+ledgers or catalog cannot be read fails as unverified, never as inherited,
+even when `main` fails the same way.
+The full audit is unchanged wherever no merge target is given: `make
+history-check` and `make check` locally, `ci.yml` and `effort-ci.yml`.
 
 ### 2b. The formal smoke times out when lab4 swaps its runner VM
 

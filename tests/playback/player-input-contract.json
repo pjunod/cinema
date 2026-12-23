@@ -148,7 +148,7 @@
     "timeline": "Chrome visible; focus on the timeline; no preview pending.",
     "scrub": "Chrome visible; focus on the timeline; a preview position is pending and shown in `time_elapsed` and on the bar.",
     "menu": "An audio/subtitles/quality/settings menu or panel is open; focus is inside it.",
-    "info": "The playback-info (stats) panel is open in Standard or Debug mode; focus is inside it. Mini mode does not enter this state \u2014 it is a strip and the transport stays live.",
+    "info": "The playback-info panel is open. A modal panel (a side or bottom sheet, the television panel) is in this state wherever focus is. A docked, non-modal panel (the web's panel beside the picture) is in it only while focus is inside it; with focus outside, the surface's own state routes the input, so a tap on the picture toggles play and leaves the panel open, except that Back still closes the panel first and the chrome does not hide beside it. The Compact stored mode does not enter this state \u2014 its pinned strip takes no focus and the transport stays live.",
     "failed": "The failure view (retry/close) is showing."
   },
   "outcomes": {

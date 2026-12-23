@@ -12,7 +12,7 @@ anything it can't (MKV, DTS/TrueHD, …) is delivered as the server's on-the-fly
 HDR display at runtime and sends that to `/decision`, so the server transcodes
 only what this hardware genuinely can't play.
 
-> Status: **v0.11.0**; the build number is derived at build time by
+> Status: **v0.12.0**; the build number is derived at build time by
 > [`scripts/build-number`](../../scripts/build-number) — working
 > development client. Browse, resume, discover, and play on both iOS and tvOS.
 > Both targets compile against the iOS/tvOS27 SDKs and share the same
@@ -328,6 +328,15 @@ compatibility transcode is reserved for a second startup failure. Once an HDR
 item has advanced for at least five seconds, a later interruption reconnects
 the same HDR delivery once and then stops visibly on an immediate repeat — it
 never hides a transport fault by switching established playback to SDR.
+
+The compatibility transcode lasts for the rest of the playback, and it narrows
+Auto with it. The `original` and `remux` rows of the quality catalog deliver
+the bytes the device just refused, so `autoCandidatesFor` drops them from every
+catalog read from then on, the standing Auto candidate is withdrawn before the
+reopen, and `executableQuality` sends an identity the catalog no longer holds
+as plain Auto. A create that asks for a transcode while naming a copy-route
+candidate is refused with 409 `candidate_copy_no_longer_compatible`, which
+would end the one stream the device could play.
 
 Both the decision and the session response also carry
 `delivered_dynamic_range` (`dolby_vision` / `hdr10` / `hlg` / `sdr`) — what the

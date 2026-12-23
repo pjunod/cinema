@@ -1,7 +1,7 @@
 # Playback start — A1/B1 implementation and publication contract
 
 **Status:** accepted implementation contract — owner accepted the mechanism
-2026-11-09; implementation and hardware qualification remain unbuilt. **Executes:** A1 and B1 from
+2026-11-09; partly implemented ([ledger](PLAYBACK-START-STATUS.md)). **Executes:** A1 and B1 from
 [plan revision 3](PLAYBACK-START-PLAN.md), preserving A1-N and the A2 handoff.
 **Written:** 2026-11-09 · **Source baseline:** `30f4343baded7c12a34bd71ba215d1802a0b15f8`.
 **Owner:** Codex/root, chat `01a1c166-b5b2-7033-bd74-77816ba09733`.
@@ -161,7 +161,7 @@ release a receipt while its child is still reading.
 
 Full-source attestation is a second physical reader, admitted under background
 budget after first frame and allowed to pause while playback owns capacity.
-[SourceFence](../../crates/plurxd/src/fragment_index_cluster.rs) `clone_held`
+[SourceFence](../../crates/plurxd/src/source_fence.rs) `clone_held`
 around 200 uses `try_clone` only for positioned AVIO reads; `reopen` around 232
 requires an independent description and exact held-object identity. The
 current `attest_source_mode` around 1160 opens a separate path and seeks it,

@@ -76,3 +76,35 @@ test("managed subtitle setup and generation work through browser controls withou
     if(process.env.SUBTITLE_GENERATION_SCREENSHOT_DIR)fs.writeFileSync(path.join(process.env.SUBTITLE_GENERATION_SCREENSHOT_DIR,"browser-errors.json"),JSON.stringify(errors));
   }finally{await browser?.close();await new Promise(resolve=>server.close(resolve));}
 });
+
+test("external timing preserves rendered WebVTT placement after a manual adjustment and speech match",async()=>{
+  const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
+  try{
+    const page=await browser.newPage();
+    await page.setContent('<video id="video"></video>');
+    for(const file of ["core/file-context.js","core/diagnostics-hash.js","player/subtitle-translation.js","player/audio-sync.js"])
+      await page.addScriptTag({path:path.join(WEB,file)});
+    const rendered=await page.evaluate(async()=>{
+      const video=document.getElementById("video");
+      const vtt="WEBVTT\n\nsecond\n00:00:20.000 --> 00:00:23.000 line:20% position:30% align:start size:65% vertical:rl\nStay here\n";
+      const track={index:2,source:"downloaded",downloaded_subtitle_id:"provider:71"};
+      Object.assign(window,{
+        PLAYER:{fileId:7,mediaAttachment:{audioOrdinal:0},curSub:2,audio:[{index:0}],subs:[track],offset:0,captionIntentSerial:1},
+        AUTH_GENERATION:1,pbSyncSubIcon(){},closeMenu(){},tok:url=>url,nativeHlsSubtitleOrdinal:()=>-1,
+        fetch:async()=>new Response(vtt),toast:message=>{window.notice=message;},
+        api:async()=>({track_id:"provider:71",audio_index:0,vtt_sha256:await externalTimingDigest(vtt),rate:1.04,offset_ms:1500,confidence:0.91})
+      });
+      const result=[];
+      for(const action of [-250,"match","undo"]){
+        await changeExternalTiming(action);
+        const cues=video.textTracks[0]?.cues;
+        if(video.textTracks.length!==1||cues?.length!==1)throw Error("Missing or duplicate cues. "+window.notice);
+        const {id,line,snapToLines,position,align,size,vertical,text,startTime,endTime}=cues[0];
+        result.push({id,line,snapToLines,position,align,size,vertical,text,start:Math.round(startTime*1000),end:Math.round(endTime*1000)});
+      }
+      return result;
+    });
+    const cue={id:"second",line:20,snapToLines:false,position:30,align:"start",size:65,vertical:"rl",text:"Stay here"};
+    assert.deepEqual(rendered,[{...cue,start:19750,end:22750},{...cue,start:22050,end:25170},{...cue,start:19750,end:22750}]);
+  }finally{await browser.close();}
+});

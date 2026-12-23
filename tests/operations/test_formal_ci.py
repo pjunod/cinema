@@ -95,11 +95,21 @@ class FormalWorkflowContracts(unittest.TestCase):
                 preflight = gate_block(self.read(path), name)
                 selector = re.search(r"^    runs-on: \[(.*?)\]$", preflight, re.MULTILINE)
                 self.assertIsNotNone(selector)
-                labels = {value.strip() for value in selector.group(1).split(",")}
-                self.assertTrue({"self-hosted", "Linux", "X64", "lab", "general"}.issubset(labels))
-                self.assertIn("high-cpu", labels)
-                _, history = step_block(preflight, "Audit corrective-history evidence")
-                self.assertIn("run: make history-check", history)
+                # A VM entrypoint gets the CI Fleet light class's whole 3 vCPUs
+                # (its container's `--cpus 3` sizes the VM), so none runs on a
+                # smaller guest. The effort preflight can stage NumPy from PyPI,
+                # which a guest cannot reach, so it needs a high-cpu host.
+                self.assertEqual(
+                    "self-hosted, Linux, X64, lab, general, high-cpu"
+                    if path.endswith("effort-ci.yml") else "ci-fleet-plurx-light-v1",
+                    selector.group(1),
+                )
+                options = re.search(r"^      options: (.+)$", preflight, re.MULTILINE)
+                self.assertIsNotNone(options)
+                self.assertRegex(options.group(1), r"(?:^| )--cpus 3(?: |$)")
+                if not path.endswith("main-fast-lane.yml"):
+                    _, history = step_block(preflight, "Audit corrective-history evidence")
+                    self.assertIn("run: make history-check", history)
                 _, smoke = step_block(preflight, "Complete the bounded formal smoke configuration")
                 self.assertRegex(smoke, r"(?m)^\s*run: python3 scripts/check-formal smoke --package durable-jobs --cache-dir target/formal-toolchain$")
         # Placement buys capacity; the model's required completion bound stays

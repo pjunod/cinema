@@ -90,7 +90,7 @@ records their roles, primary references and design-review answers.
 | [Queue protocol](../../crates/plurx-core/src/store/background_jobs.rs) | `JobState`, `JobToken`, `ClaimJob`, `ResolveClaim`, `RenewJobs`, cancellation, claim SQL and shared Store implementation |
 | [Domain binding](../../crates/plurx-core/src/store/background_jobs_domain.rs) | `BindLibraryJob`, `BIND_SQL`, stable queue/domain fence association and initial exact-token checks |
 | [Binding lifetime](../../crates/plurx-core/src/store/background_jobs_domain.sql) | Retained binding survives queue expiry/compaction; deleting the domain lease removes it |
-| [Library worker](../../crates/plurxd/src/library_work.rs) and [runtime fence](../../crates/plurxd/src/background_jobs.rs) | Successful `JobFence::bind_library` precedes `process_library_requests`; bind failure releases/yields rather than starting work |
+| [Library worker](../../crates/plurxd/src/library_work.rs) and [runtime fence](../../crates/plurxd-admission/src/background_jobs.rs) | Successful `JobFence::bind_library` precedes `process_library_requests`; bind failure releases/yields rather than starting work |
 | [Publication facade](../../crates/plurx-core/src/store/publication.rs) | `PublicationStore::insert_item`, lease succession and the branch that permits an unfenced call |
 | [SQLite transaction](../../crates/plurx-core/src/store/sqlite/mod.rs) | `with_fenced_conn`: exact predecessor/domain check, current queue binding check, renewal and mutation in one transaction |
 | [SQLite publication](../../crates/plurx-core/src/store/sqlite/publication.rs) | `insert_item_fenced` and observable catalogue insertion |
@@ -477,18 +477,18 @@ mutations remain test-only; never patch production guards to demonstrate them.
 
 ## 9. Proposed artifacts and developer interface
 
-Keep a single pilot directory, `verification/durable-jobs/`, with the TLA+
+Keep a single pilot directory, `formal/durable-jobs/`, with the TLA+
 specification, named TLC configurations, mutation controls, machine-readable
 source/transition mapping and a short README explaining how to reproduce
 results. The [status page](FORMAL-VERIFICATION-PILOT-STATUS.md) records current ownership and acceptance.
 
 | Proposed artifact | Job |
 |---|---|
-| `verification/durable-jobs/DurableJobs.tla` | Protocol state, transitions, invariants and recovery property |
-| `verification/durable-jobs/*.cfg` | Explicit smoke, safety, recovery and control configurations |
-| `verification/durable-jobs/mapping.json` | Source symbols, assumptions, property coverage and conformance links |
-| `verification/durable-jobs/toolchain.json` | Exact TLC release/artifact SHA-256, supported Java version and resolved invocation |
-| `verification/durable-jobs/README.md` | Commands, verdict interpretation, bounds and trusted components |
+| `formal/durable-jobs/DurableJobs.tla` | Protocol state, transitions, invariants and recovery property |
+| `formal/durable-jobs/*.cfg` | Explicit smoke, safety, recovery and control configurations |
+| `formal/durable-jobs/mapping.json` | Source symbols, assumptions, property coverage and conformance links |
+| `formal/durable-jobs/toolchain.json` | Exact TLC release/artifact SHA-256, supported Java version and resolved invocation |
+| `formal/durable-jobs/README.md` | Commands, verdict interpretation, bounds and trusted components |
 | `scripts/check-formal` | Bounded runner, strict completion checks, controls and receipt emission |
 | `tests/operations/test_formal_runner.py` | Meaningful runner controls: incomplete run, bad artifact, missing property, expected mutation and stale source evidence |
 

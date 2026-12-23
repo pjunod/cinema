@@ -211,6 +211,16 @@ pub(super) async fn establish<T: QueueSql>(
     Ok(None)
 }
 
+/// Keep a claimed request's newest 64 attempts by claim epoch, as the
+/// capacity claim does; nothing reads further back. One claim deletes at
+/// most 256 older attempts, so a request with a long backlog sheds it over
+/// several claims instead of in one large replicated apply. The DELETE runs
+/// only while this node holds the request at the fence this claim set, so a
+/// repeated claim body sheds up to 256 more; the current attempt has the
+/// highest epoch and is always kept. It reads and deletes only that request's
+/// rows (the `(request_id, claim_epoch)` key).
+pub(super) const COMPACT_ATTEMPTS_SQL: &str = "DELETE FROM analysis_attempts WHERE request_id=json_extract($1,'$.request_id') AND claim_epoch IN (SELECT claim_epoch FROM analysis_attempts WHERE request_id=json_extract($1,'$.request_id') ORDER BY claim_epoch DESC LIMIT 256 OFFSET 64) AND EXISTS(SELECT 1 FROM analysis_requests WHERE request_id=json_extract($1,'$.request_id') AND owner_node_id=json_extract($1,'$.node_id') AND fence=json_extract($1,'$.expected_fence')+1 AND state='running')";
+
 /// The permit is installed, consumed by the guarded request CAS, and cleared
 /// in one transaction. This is the existing Analysis fence/lease, not a second
 /// metadata claim service. Metadata claiming reserves zero source readers.
@@ -245,6 +255,7 @@ pub(super) async fn claim<T: QueueSql>(
             (permit, body.clone()),
             (acquire.into(), body.clone()),
             (history.into(), body.clone()),
+            (COMPACT_ATTEMPTS_SQL.into(), body.clone()),
             (clear.into(), body.clone()),
         ])
         .await;
@@ -518,6 +529,7 @@ pub(super) async fn is_coordinator_owner<T: QueueSql>(
 }
 
 /// Shape-check adjunct installation independently of frozen Source v81/v82.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn schema_objects() -> Result<Vec<(String, String)>, StoreError> {
     let conn = rusqlite::Connection::open_in_memory()?;
     conn.execute_batch("CREATE TABLE analysis_requests(request_id TEXT PRIMARY KEY,state TEXT,fence INTEGER,pipeline_version TEXT,video_identity TEXT,component TEXT,owner_node_id TEXT,updated_at_ms INTEGER,last_error_code TEXT); CREATE TABLE analysis_source_reservations(request_id TEXT,resource_key TEXT,fence INTEGER,expires_at_ms INTEGER); CREATE TABLE background_job_commands(id TEXT PRIMARY KEY,operation TEXT,request_json TEXT,result_json TEXT);")?;
@@ -528,3 +540,7 @@ pub(crate) fn schema_objects() -> Result<Vec<(String, String)>, StoreError> {
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
+
+#[cfg(test)]
+#[path = "analysis_coordination_tests.rs"]
+mod tests;

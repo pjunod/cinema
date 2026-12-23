@@ -1,0 +1,187 @@
+name: rust toolchain image
+
+# Builds the `build-toolchain` stage of Dockerfile natively for amd64 and arm64,
+# publishes both under one index in the fleet registry, and then builds the
+# head of the real binary export against that index with networking off, on
+# both architectures. Dispatch only: `scripts/rust-toolchain-image publish`
+# dispatches it on a branch, waits, and prints the digest to pin.
+# docs/ci/RUST-TOOLCHAIN-IMAGE.md is the reference.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: rust-toolchain-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # The one place the compiler is downloaded from upstream: once per change
+  # of the stage or of rust-toolchain.toml, outside every qualification run.
+  build:
+    if: github.server_url != 'https://github.com'
+    name: build the toolchain image (${{ matrix.arch }})
+    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runs_on: '["self-hosted","Linux","X64","lab","general","high-cpu"]'
+          # No amd64 runner emulates arm64, so this leg builds where the
+          # arm64 package job runs.
+          - arch: arm64
+            runs_on: '["self-hosted","Linux","ARM64","lab","ci-arm64"]'
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          buildkitd-config-inline: |
+            [registry."${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}"]
+              http = true
+      - uses: https://github.com/docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          username: fleet
+          password: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
+      - name: Build the stage and push this architecture
+        env:
+          ARCH: ${{ matrix.arch }}
+          REGISTRY: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+        run: |
+          set -euo pipefail
+          input="$(scripts/rust-toolchain-image input)"
+          # Two tags. The first names this attempt and is never written
+          # again, so a manifest an index refers to keeps a tag through a
+          # re-run or a later publication and stays out of registry cleanup.
+          # The second is where the index job finds this run's latest build
+          # of the architecture, whichever attempt produced it.
+          run="$REGISTRY/noirr/plurx-rust-toolchain:input-${input:0:16}-run$GITHUB_RUN_ID"
+          kept="$run-attempt$GITHUB_RUN_ATTEMPT-$ARCH"
+          # The stage copies one file, so that file is the whole context.
+          context="$RUNNER_TEMP/rust-toolchain-context-$GITHUB_RUN_ID"
+          mkdir -p "$context"
+          trap 'rm -rf "$context"' EXIT
+          cp rust-toolchain.toml "$context/"
+          # The stage verifies the installed compiler against the channel
+          # rust-toolchain.toml names, so a wrong toolchain is never pushed.
+          docker buildx build --file Dockerfile --target build-toolchain \
+            --platform "linux/$ARCH" --provenance=false --sbom=false \
+            --label "tv.plurx.rust-toolchain-input=$input" \
+            --tag "$kept" --tag "$run-$ARCH" --push "$context"
+
+  index:
+    if: github.server_url != 'https://github.com'
+    name: publish the toolchain image index
+    needs: build
+    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
+    timeout-minutes: 10
+    outputs:
+      image: ${{ steps.index.outputs.image }}
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          buildkitd-config-inline: |
+            [registry."${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}"]
+              http = true
+      - uses: https://github.com/docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          username: fleet
+          password: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
+      - name: Join both architectures under one index
+        id: index
+        env:
+          REGISTRY: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+        run: |
+          set -euo pipefail
+          input="$(scripts/rust-toolchain-image input)"
+          repository="$REGISTRY/noirr/plurx-rust-toolchain"
+          run="$repository:input-${input:0:16}-run$GITHUB_RUN_ID"
+          # By digest, from each architecture's latest build in this run, under
+          # a tag of this attempt: a re-run never moves a published index.
+          sources=()
+          for arch in amd64 arm64; do
+            built=$(docker buildx imagetools inspect "$run-$arch" \
+              | sed -n 's/^Digest:[[:space:]]*//p' | head -1)
+            test -n "$built"
+            sources+=("$repository@$built")
+          done
+          tag="$run-attempt$GITHUB_RUN_ATTEMPT"
+          docker buildx imagetools create --tag "$tag" "${sources[@]}"
+          digest=$(docker buildx imagetools inspect "$tag" \
+            | sed -n 's/^Digest:[[:space:]]*//p' | head -1)
+          test -n "$digest"
+          docker buildx imagetools inspect --raw "$repository@$digest" > index.json
+          platforms=$(jq -r '.manifests[].platform | "\(.os)/\(.architecture)"' index.json | sort)
+          test "$platforms" = "$(printf 'linux/amd64\nlinux/arm64')"
+          echo "rust-toolchain-image digest: $repository@$digest input $input"
+          echo "image=$repository@$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### rust toolchain image"
+            echo "recipe \`$input\`, published \`$repository@$digest\`"
+            echo "pin it: \`scripts/rust-toolchain-image pin $digest $input\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The proof a pin rests on. ci.yml's `package and smoke` is the consumer and
+  # runs only in a full dispatch, so this job builds what that job builds, as
+  # far as the first instruction that needs the source tree: the derived
+  # binary export, with the published index standing in for the stage and
+  # with networking off. A build that executed the stage, or a compiler other
+  # than the one rust-toolchain.toml names, fails here.
+  probe:
+    if: github.server_url != 'https://github.com'
+    name: binary export head on the published image (${{ matrix.arch }})
+    needs: index
+    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runs_on: '["self-hosted","Linux","X64","lab","general","high-cpu"]'
+          - arch: arm64
+            runs_on: '["self-hosted","Linux","ARM64","lab","ci-arm64"]'
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          buildkitd-config-inline: |
+            [registry."${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}"]
+              http = true
+      - uses: https://github.com/docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          username: fleet
+          password: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
+      - name: Build the binary export head offline from the published image
+        env:
+          ARCH: ${{ matrix.arch }}
+          IMAGE: ${{ needs.index.outputs.image }}
+        run: |
+          set -euo pipefail
+          # The check `package and smoke` makes before it compiles.
+          docker buildx imagetools inspect "$IMAGE" --format '{{json .Image}}' \
+            | scripts/rust-toolchain-image require-published
+          work="$RUNNER_TEMP/rust-toolchain-probe-$GITHUB_RUN_ID"
+          mkdir -p "$work/context"
+          trap 'rm -rf "$work"' EXIT
+          python3 -m validation.release_dockerfile --binary-export Dockerfile "$work/Dockerfile.binaries"
+          # Everything before the source tree enters the build stage, then
+          # one cargo invocation under RUSTUP_AUTO_INSTALL=0.
+          grep -qx 'COPY \. \.' "$work/Dockerfile.binaries"
+          sed -n '/^COPY \. \.$/q;p' "$work/Dockerfile.binaries" > "$work/Dockerfile.head"
+          grep -qx 'FROM build-toolchain AS build' "$work/Dockerfile.head"
+          echo 'RUN cargo --version && rustc --version' >> "$work/Dockerfile.head"
+          cp rust-toolchain.toml "$work/context/"
+          docker buildx build --file "$work/Dockerfile.head" --target build \
+            --platform "linux/$ARCH" --network none --output type=cacheonly \
+            --build-context "build-toolchain=docker-image://$IMAGE" \
+            "$work/context"

@@ -1,4 +1,4 @@
-//! Allocation preflight for the finite, untransformed AVC merge path.
+//! Shared output sizing for rolling copy and allocation preflight for finite AVC.
 //! Original fragment storage belongs to the caller's retained partition.
 use super::*;
 use std::mem::size_of;
@@ -75,6 +75,36 @@ pub(super) fn preflight(
     if fragments.is_empty() {
         return malformed("nothing to merge");
     }
+    project(fragments.iter(), init, limits)
+}
+
+/// Size the output before accepting a fragment into rolling copy. This counts
+/// the serialized sample tables, indexes and boxes, even when movenc used
+/// compact defaults on input. HEVC parameter-set stripping can only shrink it.
+pub(super) fn copy_output_bytes(
+    pending: &[Fragment],
+    incoming: &Fragment,
+    init: &Init,
+) -> Result<usize, Fmp4Error> {
+    let limits = MergeMemoryLimits {
+        max_tracks: init.tracks.len(),
+        max_samples: u32::MAX as usize,
+        output_bytes: usize::MAX,
+        workspace_bytes: usize::MAX,
+    };
+    project(
+        pending.iter().chain(std::iter::once(incoming)),
+        init,
+        limits,
+    )
+    .map(|shape| shape.output_bytes)
+}
+
+fn project<'a>(
+    fragments: impl Iterator<Item = &'a Fragment> + Clone,
+    init: &Init,
+    limits: MergeMemoryLimits,
+) -> Result<Preflight, Fmp4Error> {
     if init.tracks.len() > limits.max_tracks {
         return Err(exceeded("track count"));
     }
@@ -95,7 +125,7 @@ pub(super) fn preflight(
         let mut present = false;
         let mut track_samples = 0usize;
         let mut composition_offsets = false;
-        for fragment in fragments {
+        for fragment in fragments.clone() {
             for (index, tf) in fragment.tracks.iter().enumerate() {
                 if fragment.tracks[..index]
                     .iter()

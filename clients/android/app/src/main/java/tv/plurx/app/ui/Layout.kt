@@ -3,6 +3,7 @@ package tv.plurx.app.ui
 import android.content.res.Configuration
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -28,8 +29,42 @@ fun FormFactor.horizontalPadding(): Dp = when (this) {
     FormFactor.Television -> 56.dp
 }
 
+/**
+ * Whether the window is a phone's, upright or sideways, so a toolbar above a
+ * list gives its height back while the list scrolls. A sideways phone is wide
+ * enough to be [FormFactor.Expanded]; what it lacks is height, and 480 dp is
+ * where Android's compact window height ends. A tablet keeps its toolbar, and
+ * a television's has to stay where a remote's focus can reach it.
+ */
+@Composable
+@ReadOnlyComposable
+fun toolbarScrollsAway(): Boolean = when (currentFormFactor()) {
+    FormFactor.Compact -> true
+    FormFactor.Expanded -> LocalConfiguration.current.screenHeightDp < 480
+    FormFactor.Television -> false
+}
+
+/** How far the shell's side menu already holds content off the screen's start edge. */
+val LocalShellStartInset = staticCompositionLocalOf { 0.dp }
+
+/**
+ * The side margin of a [tv.plurx.app.ui.components.MediaRow]. A television may
+ * crop the outer 48 dp (UI design reference §3), so rows line up with the
+ * screen's title and grid there, unless a side menu already holds them clear.
+ */
+internal fun mediaRowSide(formFactor: FormFactor, shellStart: Dp): Dp =
+    if (formFactor == FormFactor.Television && shellStart < 48.dp) formFactor.horizontalPadding() else 20.dp
+
+/**
+ * Poster widths are phone sizes; this fits them to each screen. A television
+ * reports a 960x540 dp canvas (a phone is 800+ dp tall), so phone-sized
+ * posters already fill far more of it: Small at the old 1.25x stood 210 dp
+ * tall, half the screen, and the grid showed one row. At 0.575x a Small
+ * poster and its title take a quarter of the screen height, and even Extra
+ * large leaves room for two full rows below the toolbar.
+ */
 fun FormFactor.posterScale(): Float = when (this) {
     FormFactor.Compact -> 1f
     FormFactor.Expanded -> 1.08f
-    FormFactor.Television -> 1.25f
+    FormFactor.Television -> 0.575f
 }

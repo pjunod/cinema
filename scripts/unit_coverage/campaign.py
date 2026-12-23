@@ -24,9 +24,13 @@ from affected_core_replay import listed_names, prepare_selection
 
 RUST = '1.97.1'
 LLVM_COV = '0.9.1'
+# The coverage baseline exercises the clustered daemon even when the product
+# defaults to standalone. Both baseline builds must use the same features.
+BASELINE_FEATURE = 'plurxd/cluster'
 FEATURES = ('plurx-core/cluster-read-cost-validation,'
             'plurx-core/cluster-validation,plurxd/cluster-integration-tests')
 EXCLUDED = 'plurx-cluster-check'
+LIBRARY_KINDS = {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro'}
 BASE_CORPUS = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
                'augmented-full-integrations']
 QUALIFICATION_WORKSPACE = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
@@ -45,18 +49,18 @@ AUGMENTED = (
     ('plurxd', 'live_tv_two_node', 'test', 1),
 )
 NATIVE = (
-    ('plurxd', 'vodserve::tests::encoded_vod_vfr_input_is_sampled_on_the_declared_rational_grid', 600),
-    ('plurxd', 'vodserve::tests::encoded_vod_bitmap_burn_restores_cues_that_predate_video_seek_landing', 600),
-    ('plurxd', 'decode_facts::tests::descriptor_bound_idet_overrules_misflag_and_confirms_interlace', 120),
-    ('plurxd', 'transcode::media_origin::probe_media_origin_reads_the_preceding_keyframe', 60),
-    ('plurxd', 'ffmpeg::tests::dovi_probe_output_receives_frame_hashes', 30),
+    ('plurxd-media-core', 'vodserve::tests::encoded_vod_vfr_input_is_sampled_on_the_declared_rational_grid', 600),
+    ('plurxd-media-core', 'vodserve::tests::encoded_vod_bitmap_burn_restores_cues_that_predate_video_seek_landing', 600),
+    ('plurx-core', 'process::fixed_probe::tests::descriptor_bound_idet_overrules_misflag_and_confirms_interlace', 120),
+    ('plurxd-media-core', 'transcode::media_origin::probe_media_origin_reads_the_preceding_keyframe', 60),
+    ('plurxd-media-core', 'ffmpeg::tests::dovi_probe_output_receives_frame_hashes', 30),
     ('plurx-core', 'transcode::encoder::tests::benchmark_real_cpu_emits_a_complete_positive_measurement', 240),
-    ('plurxd', 'transcoder_optimization::comparison::tests::real_media_production_tools_comparison', 900),
-    ('plurxd', 'pipeprobe::census::tests::census_smoke_on_this_host', 300),
-    ('plurxd', 'live_tv::caption_probe::live_caption_audit_on_this_node', 600),
-    ('plurxd', 'vodserve::tests::encoded_vod_two_hour_audio_restart_budget', 300),
-    ('plurxd', 'storeprobe::tests::a_real_file_yields_a_real_throughput_and_seek_number', 120),
-    ('plurxd', 'http::publication::tests::epub_manifest_does_not_expand_large_resource', 180),
+    ('plurxd-media-core', 'transcoder_optimization::comparison::tests::real_media_production_tools_comparison', 900),
+    ('plurxd-media-core', 'pipeprobe::census::tests::census_smoke_on_this_host', 300),
+    ('plurxd-media-core', 'live_tv::caption_probe::live_caption_audit_on_this_node', 600),
+    ('plurxd-media-core', 'vodserve::tests::encoded_vod_two_hour_audio_restart_budget', 300),
+    ('plurxd-media-core', 'storeprobe::tests::a_real_file_yields_a_real_throughput_and_seek_number', 120),
+    ('plurxd-http', 'http::publication::tests::epub_manifest_does_not_expand_large_resource', 180),
 )
 
 
@@ -475,7 +479,9 @@ class Campaign:
         if not rustc.startswith('rustc ' + RUST + ' ') or not cargo.startswith('cargo ' + RUST + ' '):
             raise ValueError('compiler and Cargo must both match pinned Rust ' + RUST)
         tool = cargo_home / 'bin/cargo-llvm-cov'
-        version = subprocess.run([str(tool), '--version'], env=self.env, text=True,
+        # Direct invocation still requires Cargo's subcommand argument.
+        version_cmd = [str(tool), 'llvm-cov', '--version']
+        version = subprocess.run(version_cmd, env=self.env, text=True,
                                  capture_output=True).stdout.strip() if tool.is_file() else ''
         if version != 'cargo-llvm-cov ' + LLVM_COV:
             install_env = dict(self.env)
@@ -483,7 +489,7 @@ class Campaign:
             self.run('install-llvm-cov', ['cargo', 'install', 'cargo-llvm-cov', '--locked',
                                         '--version', '=' + LLVM_COV, '--root', cargo_home, '--force'],
                      env=install_env, bound=3600)
-        version = self.capture('llvm-cov-version', [tool, '--version'])
+        version = self.capture('llvm-cov-version', version_cmd)
         if version != 'cargo-llvm-cov ' + LLVM_COV:
             raise ValueError('cargo-llvm-cov version mismatch')
         sysroot = Path(self.capture('rust-sysroot', ['rustc', '--print', 'sysroot']))
@@ -520,20 +526,113 @@ class Campaign:
                 self.target / 'debug', sysroot / 'lib', sysroot / 'lib/rustlib' / host / 'lib']))
         write_json(self.output / 'toolchain.json', self.tools)
 
+    @staticmethod
+    def qualification_targets():
+        # The other augmented integration binaries already get built and
+        # executed by their Store and daemon qualification jobs.
+        targets = ['-p', 'plurx-core', '-p', 'plurxd', '--lib']
+        for _, target, kind, _ in AUGMENTED:
+            if kind == 'test' and target not in QUALIFIED_ELSEWHERE:
+                targets += ['--test', target]
+        return targets
+
+    @staticmethod
+    def narrow_targets(metadata):
+        """The qualification selection as the coverage baseline can build it.
+
+        A test target whose required-features the default features do not
+        enable cannot be named in a default build (Cargo refuses it), and it
+        does not exist there; it is omitted and recorded, never forced on.
+        A selected package left with no root at all (no library, no surviving
+        test) would vanish from the narrowed build, so the package's first
+        default-buildable test by name stands in for its omitted tests; the
+        feature audit pairs the two explicitly (affected_core_replay)."""
+        packages = {package['name']: package for package in metadata['packages']}
+        selected = ('plurx-core', 'plurxd')
+        enabled = {name: set() for name in selected}
+        pending = [tuple(BASELINE_FEATURE.split('/', 1))]
+        pending.extend((name, 'default') for name in selected)
+        while pending:
+            name, feature = pending.pop()
+            if name not in enabled or feature in enabled[name]:
+                continue
+            features = packages[name]['features']
+            if feature not in features:
+                continue
+            enabled[name].add(feature)
+            for dependency in features[feature]:
+                package, separator, dependency_feature = dependency.partition('/')
+                pending.append((package, dependency_feature) if separator else (name, dependency))
+
+        def buildable(package, target):
+            return all(feature in enabled[package['name']]
+                       for feature in target.get('required-features') or [])
+        targets, omitted, arguments = [], [], iter(Campaign.qualification_targets())
+        roots = {name: False for name in selected}
+        for argument in arguments:
+            if argument != '--test':
+                targets.append(argument)
+                if argument == '--lib':
+                    for name in selected:
+                        roots[name] |= any(set(target['kind']) & LIBRARY_KINDS
+                                           for target in packages[name]['targets'])
+                continue
+            name = next(arguments)
+            owners = [(package, target) for package in (packages[n] for n in selected)
+                      for target in package['targets'] if target['name'] == name and 'test' in target['kind']]
+            if len(owners) != 1:
+                raise ValueError(f'qualification test target {name} is not exactly one test target')
+            package, target = owners[0]
+            if buildable(package, target):
+                targets += ['--test', name]
+                roots[package['name']] = True
+            else:
+                omitted.append({'package': package['name'], 'target': name,
+                                'required_features': target.get('required-features') or []})
+        substitutes = []
+        for name in selected:
+            replaced = sorted(item['target'] for item in omitted if item['package'] == name)
+            if roots[name] or not replaced:
+                continue
+            candidates = sorted(target['name'] for target in packages[name]['targets']
+                                if 'test' in target['kind'] and buildable(packages[name], target))
+            if not candidates:
+                raise ValueError(f'{name} has no default-buildable test to stand in for {replaced}')
+            targets += ['--test', candidates[0]]
+            substitutes.append({'package': name, 'target': candidates[0], 'substitute_for': replaced})
+        return targets, omitted, substitutes
+
+    def build_narrow(self, directory):
+        """The default features over the qualification selection, for the
+        feature audit only: its objects are never coverage inputs."""
+        directory.mkdir(parents=True, exist_ok=True)
+        flags = ['--features', BASELINE_FEATURE]
+        self.run('narrowed-default-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
+                 '--format-version', '1', *flags], stdout=directory / 'metadata.json')
+        targets, omitted, substitutes = self.narrow_targets(json.loads((directory / 'metadata.json').read_text()))
+        (directory / 'targets.json').write_text(json.dumps(
+            {'built': targets, 'omitted_for_required_features': omitted, 'substitutes': substitutes},
+            indent=2, sort_keys=True) + '\n')
+        self.run('narrowed-default-build', ['cargo', 'test', '--offline', *flags, '--locked',
+                 *targets, '--no-run', '--message-format=json'],
+                 stdout=directory / 'artifacts.jsonl')
+        return directory
+
     def build(self, directory, augmented=False):
         directory.mkdir(parents=True, exist_ok=True)
         tag = 'augmented' if augmented else 'default'
-        flags = ['--features', FEATURES] if augmented else []
+        flags = ['--features', FEATURES if augmented else BASELINE_FEATURE]
         cargo_targets = ['--workspace', '--tests', '--exclude', EXCLUDED]
         selection = []
         if augmented and self.qualification:
-            # The other augmented integration binaries already get built and
-            # executed by their Store and daemon qualification jobs.
-            cargo_targets = ['-p', 'plurx-core', '-p', 'plurxd', '--lib']
-            for _, target, kind, _ in AUGMENTED:
-                if kind == 'test' and target not in QUALIFIED_ELSEWHERE:
-                    cargo_targets += ['--test', target]
-            selection = ['--package', 'plurx-core', '--package', 'plurxd']
+            # One Cargo invocation keeps feature unification: plurx-core's
+            # `fixtures` features come from plurxd's dev-dependency. Since split
+            # S0 plurxd is a lib too, so `--lib` also builds the daemon's
+            # augmented lib harness; this job never runs it, so the object
+            # selection omits it instead of exporting an object without profiles.
+            cargo_targets = self.qualification_targets()
+            selection = ['--package', 'plurx-core', '--package', 'plurxd',
+                         '--omit-test-lib', 'plurxd']
         self.run(tag + '-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
                  '--format-version', '1', *flags], stdout=directory / 'metadata.json')
         self.run(tag + '-build', ['cargo', 'test', '--offline', '--locked', *cargo_targets,
@@ -579,18 +678,25 @@ class Campaign:
 
     def preflight(self, metadata, receipt):
         directories = self.test_env(metadata)
-        binary = self.artifact(receipt, 'plurxd', 'plurxd', 'bin')
-        available = self.names('daemon-preflight', binary, directories['plurxd'])
-        required = {
-            'http::tests::sharing_http_claim_approval_rotation_and_pending_catalogue_denial',
-            'store_result::tests::production_store_results_never_use_bare_let_underscore',
-            'store_result::tests::every_classified_failure_has_a_bounded_metric_row',
-        }
-        if not required <= available:
-            raise ValueError('required sharing/store preflight tests are missing')
-        selected = required | {name for name in available if name.startswith('store_result::tests::')}
-        self.run('daemon-preflight', [binary, *sorted(selected), '--exact', '--test-threads=1'],
-                 cwd=directories['plurxd'], bound=300)
+        # The Store and sharing cases run in their owning lib harnesses.
+        harnesses = (
+            ('daemon-preflight', 'plurxd-http', 'plurxd_http',
+             {'http::tests::sharing_http_claim_approval_rotation_and_pending_catalogue_denial'}, None),
+            ('base-preflight', 'plurxd-base', 'plurxd_base',
+             {'store_result::tests::production_store_results_never_use_bare_let_underscore',
+              'store_result::tests::every_classified_failure_has_a_bounded_metric_row'},
+             'store_result::tests::'),
+        )
+        runs = []
+        for tag, package, target, required, prefix in harnesses:
+            binary = self.artifact(receipt, package, target, 'lib')
+            available = self.names(tag, binary, directories[package])
+            if not required <= available:
+                raise ValueError('required sharing/store preflight tests are missing')
+            selected = required | {name for name in available if prefix and name.startswith(prefix)}
+            runs.append((tag, binary, selected, directories[package]))
+        for tag, binary, selected, cwd in runs:
+            self.run(tag, [binary, *sorted(selected), '--exact', '--test-threads=1'], cwd=cwd, bound=300)
 
     def sharing(self, metadata, receipt):
         if os.environ.get('PLURX_SHARING_FIXTURE_IP') != self.env['PLURX_SHARING_FIXTURE_IP']:
@@ -603,13 +709,15 @@ class Campaign:
         self.verify_normal_bins(receipt)
         directories = self.test_env(metadata)
         failed = False
-        for target, kind, filters in [('plurxd', 'bin', ('sharing_',)),
-                                       ('sharing_daemon_restart', 'test', ())]:
-            binary = self.artifact(receipt, 'plurxd', target, kind)
-            names = self.names('sharing-' + target, binary, directories['plurxd'],
-                               ignored=True, filters=filters)
-            failed |= bool(self.run('sharing-' + target, [binary, '--ignored', '--exact',
-                           *sorted(names), '--test-threads=1'], cwd=directories['plurxd'],
+        harnesses = (
+            ('sharing-plurxd', 'plurxd-http', 'plurxd_http', 'lib', ('sharing_',)),
+            ('sharing-sharing_daemon_restart', 'plurxd', 'sharing_daemon_restart', 'test', ()),
+        )
+        for tag, package, target, kind, filters in harnesses:
+            binary = self.artifact(receipt, package, target, kind)
+            names = self.names(tag, binary, directories[package], ignored=True, filters=filters)
+            failed |= bool(self.run(tag, [binary, '--ignored', '--exact',
+                           *sorted(names), '--test-threads=1'], cwd=directories[package],
                            bound=3600, check=False))
         self.verify_normal_bins(receipt)
         if failed:
@@ -617,9 +725,12 @@ class Campaign:
 
     def augmented(self):
         expanded = self.output / 'expanded'
+        # After the default phases, so overwriting target/debug/plurxd cannot
+        # reach a default object; before the augmented build it is compared to.
+        narrow = self.build_narrow(self.output / 'narrow') if self.qualification else None
         metadata, receipt = self.build(expanded, augmented=True)
         replay = prepare_selection(self.output, expanded, metadata, self.env, HERE / 'core_scope.json',
-                                   selected_only=self.qualification)
+                                   narrow=narrow)
         directories = self.test_env(metadata)
         # The default Docker bridge supplies this route without extra privileges.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -660,7 +771,7 @@ class Campaign:
         env['PLURX_TEST_NAMESPACE_BOOTSTRAP'] = self.artifact(receipt, 'plurxd', 'plurxd', 'bin', False)
         failed = False
         for index, (package, name, bound) in enumerate(NATIVE):
-            target, kind = ('plurx_core', 'lib') if package == 'plurx-core' else ('plurxd', 'bin')
+            target, kind = package.replace('-', '_'), 'lib'
             binary = self.artifact(receipt, package, target, kind)
             tag = 'native-' + str(index)
             names = self.names(tag, binary, directories[package], ignored=True,
@@ -695,7 +806,8 @@ class Campaign:
             self.preflight(default_metadata, default_receipt)
         self.sharing(default_metadata, default_receipt)
         status = self.run('default-tests', ['cargo', 'test', '--offline', '--workspace', '--tests',
-                          '--locked', '--exclude', EXCLUDED, '--no-fail-fast'], bound=21600, check=False)
+                          '--locked', '--exclude', EXCLUDED, '--features', BASELINE_FEATURE,
+                          '--no-fail-fast'], bound=21600, check=False)
         (self.output / 'test-exit-status.txt').write_text(str(status) + '\n')
         if status:
             raise RuntimeError('full default workspace suite failed')

@@ -15,6 +15,9 @@ struct DeviceCaps: Codable, Equatable {
     /// §3.1). Empty (encoded as `[]`) is the legacy contract: the server
     /// treats an empty list exactly like an absent one.
     var audioSinks: [AudioSinkClaim] = []
+    /// `2` when `audioSinks` carries per-entry `evidence`; nil (omitted) for
+    /// the legacy document, whose fields and bytes stay as they were.
+    var audioSinkVersion: Int? = nil
     let containers: [String]
     let transports: [String]
     var progressiveHevcSampleEntries: [String]? = nil
@@ -32,24 +35,92 @@ struct DeviceCaps: Codable, Equatable {
 struct AudioSinkClaim: Codable, Equatable {
     let codec: String
     let maxChannels: Int
+    /// The legacy reading of `evidence.passthrough`, kept equal to it so a
+    /// reader that predates the evidence reaches the same answer.
     let passthrough: Bool
     let sampleRatesHz: [Int]
+    /// How this route reproduces `codec` (AUDIO-TRANSPORT-PARITY-PLAN.md §3.3).
+    /// Present on every entry exactly when the document carries
+    /// `audio_sink_version`; an older document omits it.
+    var evidence: AudioSinkEvidence? = nil
+}
+
+/// The versioned audio-sink evidence. The server requires at least one of
+/// `decode`, `offload` or `passthrough`, and `objects` only for a codec that
+/// can carry object audio (TrueHD, E-AC-3 JOC, DTS:X).
+struct AudioSinkEvidence: Codable, Equatable {
+    let decode: Bool
+    let offload: Bool
+    let passthrough: Bool
+    let objects: Bool
+    /// A codec input ceiling stays constant when the same decoder mixes down
+    /// for a smaller route. Leave unmeasured ceilings absent.
+    var decodeMaxChannels: Int? = nil
 }
 
 /// What the active audio route can reproduce, read once per capability
 /// snapshot so the claim and every session derived from it describe one route.
+///
+/// Every field is a property of the route, never of what is playing on it:
+/// `AVAudioSession.renderingMode` would say Atmos only while Atmos content
+/// plays, and a claim that followed it would reopen the session it caused.
 struct AudioRouteFacts: Equatable {
     /// `AVAudioSession.maximumOutputNumberOfChannels`.
     let outputChannels: Int
-    /// Any current output is HDMI, where a receiver may take a bitstream.
-    let hdmi: Bool
+    /// The first current output's `AVAudioSession.Port` raw value
+    /// (`"HDMIOutput"`, `"Speaker"`, …), for diagnostics only; nil when the
+    /// route has no output.
+    var port: String? = nil
+    /// Any current output reports `isSpatialAudioEnabled`: the renderer at the
+    /// end of the route spatialises multichannel and object audio (an Atmos
+    /// sound bar or receiver, spatial headphones).
+    var spatial: Bool = false
 
     static func current() -> AudioRouteFacts {
         let session = AVAudioSession.sharedInstance()
+        let outputs = session.currentRoute.outputs
         return AudioRouteFacts(
             outputChannels: session.maximumOutputNumberOfChannels,
-            hdmi: session.currentRoute.outputs.contains { $0.portType == .HDMI }
+            port: outputs.first?.portType.rawValue,
+            spatial: outputs.contains { $0.isSpatialAudioEnabled }
         )
+    }
+
+    /// Only the panel reads the active format. It can change with the
+    /// soundtrack and must never renegotiate the route that produced it.
+    static func currentOutputText() -> String {
+        let session = AVAudioSession.sharedInstance()
+        return current().outputText(channels: session.outputNumberOfChannels, sampleRate: session.sampleRate)
+    }
+
+    func outputText(channels: Int, sampleRate: Double) -> String {
+        guard let port else { return "No output" }
+        var parts = [Self.portName(port)]
+        if channels > 0 { parts.append("\(channels) ch") }
+        if sampleRate.isFinite && (1...999_999).contains(sampleRate) {
+            parts.append("\(Int(sampleRate.rounded())) Hz")
+        }
+        if spatial { parts.append("Spatial enabled") }
+        return parts.joined(separator: " · ")
+    }
+
+    static func portName(_ raw: String) -> String {
+        switch raw {
+        case AVAudioSession.Port.HDMI.rawValue: return "HDMI"
+        case AVAudioSession.Port.builtInSpeaker.rawValue: return "Built-in speaker"
+        case AVAudioSession.Port.builtInReceiver.rawValue: return "Built-in receiver"
+        case AVAudioSession.Port.headphones.rawValue: return "Headphones"
+        case AVAudioSession.Port.bluetoothA2DP.rawValue: return "Bluetooth"
+        case AVAudioSession.Port.bluetoothLE.rawValue: return "Bluetooth LE"
+        case AVAudioSession.Port.bluetoothHFP.rawValue: return "Bluetooth HFP"
+        case AVAudioSession.Port.airPlay.rawValue: return "AirPlay"
+        case AVAudioSession.Port.usbAudio.rawValue: return "USB audio"
+        case AVAudioSession.Port.lineOut.rawValue: return "Line out"
+        case AVAudioSession.Port.carAudio.rawValue: return "CarPlay"
+        case AVAudioSession.Port.displayPort.rawValue: return "DisplayPort"
+        case AVAudioSession.Port.thunderbolt.rawValue: return "Thunderbolt"
+        default: return raw
+        }
     }
 }
 
@@ -171,7 +242,7 @@ enum Caps {
         legacyQuery.append(URLQueryItem(name: "client", value: "apple"))
         legacyQuery.append(URLQueryItem(name: "device", value: device))
         let snapshot = legacyQuery.map { "\($0.name)=\($0.value ?? "")" }.joined(separator: " ")
-        logger.info("runtime playback capabilities: \(snapshot, privacy: .public) audio route channels=\(audioRoute.outputChannels, privacy: .public) hdmi=\(audioRoute.hdmi, privacy: .public)")
+        logger.info("runtime playback capabilities: \(snapshot, privacy: .public) audio route channels=\(audioRoute.outputChannels, privacy: .public) port=\(audioRoute.port ?? "none", privacy: .public) spatial=\(audioRoute.spatial, privacy: .public)")
         return CapabilitySnapshot(
             document: capsDocument(
                 hevc: hevc,
@@ -232,6 +303,7 @@ enum Caps {
             // deliberately out.
             audio: ["aac", "ac3", "eac3", "alac", "mp3"],
             audioSinks: audioRoute.map(audioSinks(route:)) ?? [],
+            audioSinkVersion: audioRoute == nil ? nil : audioSinkVersion,
             // Audio containers belong here too: omitting M4B made a playable
             // audiobook enter the video HLS copy path and fail before its
             // first frame-equivalent audio sample on physical devices.
@@ -277,22 +349,40 @@ enum Caps {
         snapshot(displayPeak: .auto).legacyQuery
     }
 
-    /// Pure spelling of the route claim. AVPlayer decodes every listed codec
-    /// itself and resamples what it decodes, so each one reaches the route's
-    /// channel count (floored at stereo, capped at 7.1). AC-3/E-AC-3 are
-    /// marked passthrough only on a multichannel HDMI route, where a receiver
-    /// can take the bitstream — the plan's rule for the Apple claim.
+    /// The `audio_sink_version` this client speaks.
+    static let audioSinkVersion = 2
+
+    /// Pure, canonical spelling of the route claim: equal route facts give
+    /// equal claims, and facts that differ only in what the claim does not
+    /// say (the port's name, a stereo route read as 0 or 1 channel) give equal
+    /// claims too, so comparing claims is how a route change is judged.
+    ///
+    /// AVPlayer decodes every listed codec itself and resamples what it
+    /// decodes, so each one reaches the route's channel count (floored at
+    /// stereo, capped at 7.1). tvOS and iOS never pass a bitstream through:
+    /// AC-3/E-AC-3 leave the device as LPCM or Dolby MAT, so `passthrough` is
+    /// false everywhere and `decode` true. Object audio is claimed for E-AC-3
+    /// (JOC) only when the route reports spatial rendering.
     static func audioSinks(route: AudioRouteFacts) -> [AudioSinkClaim] {
         let channels = min(8, max(2, route.outputChannels))
-        let receiver = route.hdmi && channels > 2
         let decoded = [44_100, 48_000, 88_200, 96_000]
         let dolby = [32_000, 44_100, 48_000]
+        func sink(_ codec: String, _ rates: [Int], decodeLimit: Int? = nil, objects: Bool = false) -> AudioSinkClaim {
+            AudioSinkClaim(
+                codec: codec, maxChannels: min(channels, decodeLimit ?? channels),
+                passthrough: false, sampleRatesHz: rates,
+                evidence: AudioSinkEvidence(
+                    decode: true, offload: false, passthrough: false, objects: objects,
+                    decodeMaxChannels: decodeLimit
+                )
+            )
+        }
         return [
-            AudioSinkClaim(codec: "aac", maxChannels: channels, passthrough: false, sampleRatesHz: decoded),
-            AudioSinkClaim(codec: "ac3", maxChannels: min(6, channels), passthrough: receiver, sampleRatesHz: dolby),
-            AudioSinkClaim(codec: "eac3", maxChannels: channels, passthrough: receiver, sampleRatesHz: dolby),
-            AudioSinkClaim(codec: "alac", maxChannels: channels, passthrough: false, sampleRatesHz: decoded),
-            AudioSinkClaim(codec: "mp3", maxChannels: min(2, channels), passthrough: false, sampleRatesHz: [32_000, 44_100, 48_000]),
+            sink("aac", decoded),
+            sink("ac3", dolby, decodeLimit: 6),
+            sink("eac3", dolby, objects: route.spatial),
+            sink("alac", decoded),
+            sink("mp3", [32_000, 44_100, 48_000], decodeLimit: 2),
         ]
     }
 
@@ -357,8 +447,29 @@ enum Caps {
     /// polling is a stated non-goal. Read live rather than cached — an Apple TV
     /// whose output format changes in Settings changes this answer without the
     /// app relaunching.
+    ///
+    /// On iOS a captured screen (screen recording, mirroring, AirPlay screen
+    /// sharing, Xcode's UI-test video) counts as SDR. While captured, AVPlayer
+    /// refuses every `VIDEO-RANGE=PQ` variant with -11868
+    /// (`noCompatibleAlternatesForExternalDisplay`), yet
+    /// `eligibleForHDRPlayback` stays true. Claiming HDR then gets an HDR10 or
+    /// Dolby Vision copy that cannot start. Measured on an iPhone Air on
+    /// 2026-12-20: one build and the same masters played standalone and failed
+    /// under UI-test recording. Mirroring to an HDR TV also reads as captured;
+    /// SDR there is conservative but plays. tvOS is not gated: an Apple TV
+    /// under the same recording played HDR10, and tvOS answers -11868 with its
+    /// Match Content wait instead.
     static var displayIsHDR: Bool {
-        AVPlayer.eligibleForHDRPlayback
+        presentsHDR(eligible: AVPlayer.eligibleForHDRPlayback, captured: ScreenCapture.shared.isCaptured)
+    }
+
+    /// Pure half of `displayIsHDR`, so the platform split is testable.
+    nonisolated static func presentsHDR(eligible: Bool, captured: Bool) -> Bool {
+        #if os(iOS)
+        eligible && !captured
+        #else
+        eligible
+        #endif
     }
 
     /// The format-specific signal is the only public API that can distinguish
@@ -482,5 +593,57 @@ enum Caps {
 
     private static var dolbyVisionIsAvailable: Bool {
         return AVPlayer.availableHDRModes.contains(.dolbyVision)
+    }
+}
+
+/// Whether the foreground window scene's screen is being captured. The flag is
+/// kept by the main actor (UIKit state) and read under a lock, because
+/// `Caps.snapshot` also runs off the main actor. With no active scene it reads
+/// false, so the HDR claim falls back to plain eligibility.
+final class ScreenCapture: @unchecked Sendable {
+    static let shared = ScreenCapture()
+    private let lock = NSLock()
+    private var captured = false
+    private var observers: [NSObjectProtocol] = []
+
+    var isCaptured: Bool {
+        if Thread.isMainThread { MainActor.assumeIsolated { refresh() } }
+        lock.lock(); defer { lock.unlock() }
+        return captured
+    }
+
+    /// Starts following capture changes. Called once when the app's scene appears.
+    @MainActor func start() {
+        guard observers.isEmpty else { return }
+        refresh()
+        let center = NotificationCenter.default
+        let update: @Sendable (Notification) -> Void = { _ in
+            MainActor.assumeIsolated { ScreenCapture.shared.refresh() }
+        }
+        #if os(iOS)
+        observers.append(center.addObserver(forName: UIScreen.capturedDidChangeNotification, object: nil,
+                                            queue: .main, using: update))
+        #endif
+        observers.append(center.addObserver(forName: UIScene.didActivateNotification, object: nil,
+                                            queue: .main, using: update))
+    }
+
+    /// Reads the capture state on the main actor. Tests replace it to prove
+    /// that `Caps.displayIsHDR` follows this cache.
+    @MainActor var reader: () -> Bool = ScreenCapture.foregroundSceneIsCaptured {
+        didSet { refresh() }
+    }
+
+    @MainActor private func refresh() {
+        let value = reader()
+        lock.lock(); captured = value; lock.unlock()
+    }
+
+    @MainActor static func foregroundSceneIsCaptured() -> Bool {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.session.role == .windowApplication }
+        let active = scenes.first { $0.activationState == .foregroundActive }
+            ?? scenes.first { $0.activationState == .foregroundInactive }
+        return active?.screen.isCaptured ?? false
     }
 }

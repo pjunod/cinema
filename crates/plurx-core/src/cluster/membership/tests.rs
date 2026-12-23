@@ -7484,6 +7484,16 @@ fn the_learner_capability_is_written_inside_the_heartbeat_transaction() {
         commit_heartbeat.contains("CACHE_ADMIN_REVOCATION_CAPABILITY"),
         "cache revocation capability must be written by the heartbeat itself"
     );
+    // The forward wire's `receiver_start_refusal` field is sent only to an
+    // owner whose current heartbeat says it decodes it; a node rolled back to
+    // an older build stops saying so at its next heartbeat.
+    assert_eq!(
+        commit_heartbeat
+            .matches("SOURCE_START_REFUSAL_STAGE_CAPABILITY")
+            .count(),
+        1,
+        "the Start refusal stage capability is stamped once, by the heartbeat"
+    );
     // One statement list, submitted once. The heartbeat builds its
     // statements before it submits them so the capability write can be
     // omitted by a validation build, but every statement it builds still
@@ -8738,6 +8748,65 @@ fn legacy_join_finalize_pins_an_active_removal_fence() {
         )
         .expect("count pinned shared fences");
     assert_eq!(fences, 2);
+}
+
+#[test]
+fn only_removals_older_than_the_restored_archive_are_retired() {
+    let connection = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+    connection
+        .execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER); \
+                 CREATE TABLE cluster_nodes (node_id TEXT PRIMARY KEY, removed_at INTEGER); \
+                 CREATE TABLE cluster_node_removals (node_id TEXT PRIMARY KEY, started_at INTEGER); \
+                 CREATE TABLE cluster_node_removal_attempts (\
+                   node_id TEXT NOT NULL, attempt_id TEXT NOT NULL, \
+                   PRIMARY KEY(node_id, attempt_id)); \
+                 INSERT INTO cluster_nodes VALUES ('tombstoned', 50), ('live', NULL); \
+                 INSERT INTO cluster_node_removals VALUES \
+                   ('discarded', 100), ('unknown-later', 101), ('tombstoned', 50), ('live', 50); \
+                 INSERT INTO cluster_node_removal_attempts \
+                   SELECT node_id, 'internal.preexisting' FROM cluster_node_removals;",
+        )
+        .expect("seed removals");
+    connection
+        .execute_batch(PROTECT_REMOVAL_FENCE_DELETE_SQL)
+        .expect("install removal guard");
+    let retire = || {
+        for sql in [
+            RETIRE_RESTORED_REMOVAL_ATTEMPTS_SQL,
+            RETIRE_RESTORED_REMOVALS_SQL,
+        ] {
+            connection
+                .execute(sql, [])
+                .expect("retire restored removals");
+        }
+        ["cluster_node_removals", "cluster_node_removal_attempts"].map(|table| {
+            connection
+                .query_row(
+                    &format!(
+                        "SELECT group_concat(node_id) FROM \
+                         (SELECT node_id FROM {table} ORDER BY node_id)"
+                    ),
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .expect("remaining removals")
+        })
+    };
+    let all = "discarded,live,tombstoned,unknown-later";
+    assert_eq!(
+        retire(),
+        [all, all],
+        "a cluster that was never restored keeps every removal"
+    );
+    connection
+        .execute(
+            "INSERT INTO settings VALUES (?1, '100', 100)",
+            [crate::store::keys::CLUSTER_RESTORE_GENERATION],
+        )
+        .expect("record the archive build time");
+    let kept = "live,tombstoned,unknown-later";
+    assert_eq!(retire(), [kept, kept]);
 }
 
 #[test]

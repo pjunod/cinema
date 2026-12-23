@@ -334,6 +334,49 @@ test("a05 qualified full-output sidecar is required for positive candidate margi
   assert.equal(context.candidatePositiveMargin(player,candidate,transfer),false,"ambiguous duplicate descriptor");
 });
 
+test("cold link recovery can use only an ordinary route-v1 lower encode budget", () => {
+  const source = fs.readFileSync("crates/plurxd/src/web/player/stall-diagnosis.js", "utf8");
+  const begin = source.indexOf("function candidateTransferOriginCurrent(");
+  const end = source.indexOf("\nasync function ", begin + 1);
+  const context = vm.createContext({ URL, location: { href: "http://server/" }, PlaybackPolicy: policy });
+  vm.runInContext(source.slice(begin, end), context);
+  const encode = (digit, width, height, peak) => ({
+    id: digit.repeat(32), recipe_digest: Array(32).fill(Number(digit)), route: "encode",
+    width, height, planned_codec: "h264", grade: "sdr", decoder_compatible: true, peak_bps: peak,
+  });
+  const incumbent = encode("1", 1280, 720, 6_160_000);
+  const fallback = encode("2", 256, 144, 310_000);
+  const preferred = encode("3", 426, 240, 910_000);
+  const processed = { ...encode("4", 640, 360, 1_000_000), processed_hdr10: true };
+  const legacy = { ...encode("5", 854, 480, 1_200_000), normalized_geometry: false };
+  const player = { qualityProtocol: "route-v1", measuredCandidateOutputs: [] };
+  const sample = {
+    now_ms: 45_000, automatic: true, presenting: true, cause: "link",
+    link_pressure_bps: 1_378_000, link_pressure_media_bps: 4_026_888,
+    link_pressure_age_ms: 504, runway_ms: 100, stalled: true,
+  };
+  function recovery() {
+    const candidates = context.candidateAdmissionCatalog(
+      player, [incumbent, fallback, preferred, processed, legacy], incumbent, null,
+    );
+    const result = policy.decideCandidateTransition({ state: {}, sample, candidates, currentId: incumbent.id });
+    return { candidates, result };
+  }
+  const { candidates, result } = recovery();
+  assert.equal(result.candidate.id, preferred.id);
+  assert.equal(candidates.find(row => row.id === preferred.id).peak_bps, null);
+  assert.equal(context.candidatePositiveMargin(player, preferred, null), false);
+  player.measuredCandidateOutputs = [{
+    candidate_id: preferred.id, recipe_digest: preferred.recipe_digest, route: "encode",
+    artifact_id: "00000000-0000-0000-0000-000000000001", output_identity: "b".repeat(64),
+    qualification: "complete_full_mux_rfc8216_v1", average_bps: 1_500_000, peak_bps: 2_000_000,
+  }];
+  assert.equal(recovery().result.candidate.id, fallback.id, "measured cost wins over the planned rate");
+  player.measuredCandidateOutputs = [];
+  player.qualityProtocol = null;
+  assert.equal(recovery().result.candidate, null);
+});
+
 test("a05 genuine completed body carries the response receipt without cache promotion", () => {
   const source=fs.readFileSync("crates/plurxd/src/web/player/player.js","utf8");
   const begin=source.indexOf("function completedQualityTransfer(");

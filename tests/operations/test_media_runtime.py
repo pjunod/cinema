@@ -187,7 +187,7 @@ class MediaRuntimeTests(unittest.TestCase):
         self.assertNotIn("\n  push:", workflow)
         self.assertNotIn("\n  pull_request:", workflow)
         self.assertIn('"release-arm64"', workflow)
-        self.assertIn("file: Dockerfile.media-runtime", workflow)
+        self.assertIn("file: docker/Dockerfile.media-runtime", workflow)
         self.assertIn("scripts/media-runtime pin", workflow)
         self.assertIn("needs: platform", workflow)
         self.assertIn("media-runtime-candidate", workflow)
@@ -215,7 +215,7 @@ class MediaRuntimeTests(unittest.TestCase):
         self.assertIn("Audited-amd64: %s", workflow)
         # The standalone exporter, the final builder and the DV build
         # dependencies all use the maintenance recipe.
-        self.assertEqual(workflow.count("file: Dockerfile.media-runtime"), 3)
+        self.assertEqual(workflow.count("file: docker/Dockerfile.media-runtime"), 3)
 
     def test_maintenance_workflow_publishes_dependencies_and_qualifies_the_application_bundle(self):
         workflow = (ROOT / ".forgejo/workflows/media-runtime.yml").read_text()
@@ -372,7 +372,7 @@ class MediaRuntimeTests(unittest.TestCase):
 
     def test_bundle_builder_and_plurxd_digest_the_same_renderer_inputs(self):
         inputs = bundle_manifest().INPUTS
-        runtime = (ROOT / "crates/plurxd/src/dv_tools.rs").read_text()
+        runtime = (ROOT / "crates/plurxd-media-core/src/dv_tools.rs").read_text()
         body = runtime.split("fn renderer_source_identity()", 1)[1].split("\n}\n", 1)[0]
         names = re.findall(r'\(\s*"([^"]+)",\s*include_bytes!\("\.\./\.\./\.\./tools/dv_processing/([^"]+)"\),?\s*\)', body)
         self.assertEqual([name for name, _ in names], sorted(inputs))

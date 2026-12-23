@@ -150,14 +150,20 @@ class PlaybackIntent(
         displayAwareAuto: Boolean,
         selection: ClientSelection,
         presentationTarget: PresentationTarget?,
+        freshRoute: Boolean = false,
     ): CreateSessionReq {
         if (serverProtocol != "route-v1" || planProtocol != "route-v1") return body
+        // A candidate names one catalogue. A new route can replace that
+        // catalogue even if its advertised heights have not changed.
+        val reset = freshRoute && desiredQuality == PlaybackQuality.Auto &&
+            (selection.quality == QualitySelection.Auto || selection.quality is QualitySelection.AutoCandidate)
+        val current = if (reset) selection.copy(quality = QualitySelection.Auto) else selection
         return body.copy(
             caps = if (displayAwareAuto) caps.copy(
                 display = caps.display.copy(presentation_target = presentationTarget),
             ) else caps,
-            intent = mediaIntent(selection),
-            height = if (displayAwareAuto && desiredQuality == PlaybackQuality.Auto)
+            intent = mediaIntent(current),
+            height = if (reset) body.height else if (displayAwareAuto && desiredQuality == PlaybackQuality.Auto)
                 automaticCandidateId?.let {
                     automaticCandidateHeight?.takeIf { height ->
                         height in PlaybackControl.MIN_HEIGHT..PlaybackControl.MAX_HEIGHT
@@ -740,6 +746,21 @@ internal class PlaybackTargetDeadline(private val timeoutMs: Long = 8_000) {
         if (expectedOwner != null && expectedOwner != owner) return false
         if (generation != event.sequence || !fired || recovered || event.terminal) return false
         recovered = true
+        fired = false
+        elapsedActiveMs = 0
+        observedAtMs = nowMs
+        return true
+    }
+
+    /**
+     * Starts the wait again without spending the one recovery. For a caller
+     * that answers the deadline by opening something different (the same
+     * media without tunnelling) and bounds that itself. A deadline that was
+     * already terminal stays terminal the next time it fires.
+     */
+    fun restartWait(event: Event, nowMs: Long, expectedOwner: Long? = null): Boolean {
+        if (expectedOwner != null && expectedOwner != owner) return false
+        if (generation != event.sequence || !fired) return false
         fired = false
         elapsedActiveMs = 0
         observedAtMs = nowMs

@@ -13,13 +13,12 @@ async function saveAnalysisSettings(btn){
   try{
     cacheSettings(await api("/settings",{method:"PUT",body:{
       vod_index_mins:Number(document.getElementById("an-every").value),
-      vod_index_cluster_cache:document.getElementById("an-enabled").checked,
       analysis_max_attempts:Number(document.getElementById("an-attempts").value),
       analysis_lease_secs:Number(document.getElementById("an-lease").value),
       analysis_backoff_base_secs:Number(document.getElementById("an-backoff-base").value),
       analysis_backoff_max_secs:Number(document.getElementById("an-backoff-max").value),
     }}));
-    const snapshot=await api("/analysis/summary");
+    const snapshot=await SETTINGS_ENDPOINTS.analysis();
     SETTINGS_DATA.analysis=snapshot; SETTINGS_LOADED.add("analysis");
     if(settingsCurrent(PAGE_RENDER_GENERATION,"analysis")) renderSettings();
     toast("Analysis settings saved");

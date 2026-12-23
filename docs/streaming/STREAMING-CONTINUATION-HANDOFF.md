@@ -265,6 +265,39 @@ publishes a producer-less attachment. Both will let an acceptance pass while
 proving nothing — the exact failure `PreparationGate`'s own doc predicted
 once already, and it happened.
 
+Those fixtures also stamp a literal `Presentation::Live` on the incumbent.
+Production never does: since segmented sessions require VOD, a recovery
+incumbent is a VOD request sealed onto the rolling engine
+(`seal_rolling_delivery`), so its request says `Vod` and only its
+`rolling_hls_layout` says rolling. Read a session's engine through
+`SessionRequest::delivery_presentation`. Preparation copied the request's
+presentation instead, so every recovery incumbent primed a VOD successor that
+met the same refused prerequisite and ended `PrimeFailed`, silently, while the
+fixtures passed. A rolling successor is `Presentation::Live`, primes on this
+node only (worker ingress admits immutable VOD) and answers to
+`playback.vod_live_recovery` the way takeover does. Its durable recipe is
+the rolling contract takeover reads (`Presentation::Live`, unsealed), not the
+worker-ingress one, so the incumbent's control checks a staged successor with
+`staged_successor_recipe_is_valid`. Checking it with
+`RemoteStartRequest::is_valid` refused every rolling offer as 503 until the
+client gave up and reopened. Use the recovery shape, not the literal stamp,
+in any new rolling test; `a_rolling_successor_is_offered_and_committed`
+drives a rolling successor from offer to commit.
+
+A staged successor whose durable route or payload fails its identity and
+authority checks is declined at once. Durable route contents are immutable,
+so every retry would read the same row. It used to answer 503
+`control_unavailable` on every exchange until the client's offer wait ran out.
+`staged_successor_action` now separates a failed read
+(`PreparedSuccessorObservation::Unavailable`, still a 503 that does not
+advance) from a definite refusal (`Invalid`). The actor accepts the exchange
+and, when its slot holds that successor, aborts it through the same `Abort`
+directive a client `Failed` takes. The answer carries
+`delivery.preparation: "none"`, which the client settles as a decline. The ask
+stays dispatched, so the same successor is not rebuilt.
+`a_local_prepare_declines_and_aborts_an_unsafe_durable_playlist_url` and
+`an_invalid_staged_successor_aborts_its_slot_and_accepts_the_exchange` pin it.
+
 ### 5.7 Known flake
 
 `transcode::tests::a_client_fetch_releases_a_held_session_and_restarts_progress`

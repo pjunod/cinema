@@ -391,7 +391,7 @@ native-P5/P8 progressive delivery without a blanket HLS migration.
 ### 4.5 Reuse the segmenter's conversion and add bounded diagnostics
 
 The conversion primitives already exist in
-[`dvpipe.rs`](../../crates/plurxd/src/dvpipe.rs) and the configuration-record
+[`dvpipe.rs`](../../crates/plurxd-base/src/dvpipe.rs) and the configuration-record
 writer. Progressive conversion would duplicate `copyseg`'s box-boundary
 framing and require another pipeline identity kept in step with
 `DV_CONVERSION_TRANSFORM_REVISION`. Existing HLS sessions also provide the

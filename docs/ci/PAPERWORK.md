@@ -79,20 +79,24 @@ and `--body` inputs keep their existing precedence; no fields are truncated.
 | `docs/API.md` lists every route | `test_api_doc_routes` | add or delete the route entry |
 | No status line or Apple note quotes a build number | `test_apple_build_claims`, `test_mobile_build_claims` | remove the number (status lines name `scripts/build-number`); a user-visible Apple change gets a `docs/apple-builds/<issue>-<slug>.md` fragment with an `Issue:` line and no `Build:` line |
 | A PR into `main` carries `Changelog: <Section> — <entry>` lines (or `Changelog: none`) in its description, and never edits `CHANGELOG.md` outside a release cut | `validation.changelog_field` via `check_changelog` | add the lines to the description; `scripts/release-cut` writes `CHANGELOG.md` from the landing commits |
-| `STATUS.md` and new `tests/client-fixes.toml` rows change only through their folders; a `chore(fold):` pull request is exactly a fold of its base | `scripts/fold` via `check_folded_pages` (`verify` for a fold) | edit your effort's `status.d/<date>-<slug>.md`; put a new fix row in `tests/client-fixes.d/<id>.toml`. The fold workflow rewrites the pages after merge |
-| `STATUS.md`, as folded from `status.d/`, stays short and indexes what moved out | `test_status_page_shape` | retire the oldest `status.d/` entries per [status.d/README.md](../../status.d/README.md) |
+| `docs/status/STATUS.md` and new `tests/client-fixes.toml` rows change only through their folders; a `chore(fold):` pull request is exactly a fold of its base | `scripts/fold` via `check_folded_pages` (`verify` for a fold) | edit your effort's `docs/status/<date>-<slug>.md`; put a new fix row in `tests/client-fixes.d/<id>.toml`. The fold workflow rewrites the pages after merge |
+| `docs/status/STATUS.md`, as folded from the entries beside it, stays short and indexes what moved out | `test_status_page_shape` | retire the oldest `docs/status/` entries per [status/README.md](../status/README.md) |
 | No status page calls a merged PR open | `test_status_pr_claims` | update the quoted prose |
 | Doc `**Status:**` headers make possible claims | `test_doc_status_audit` | correct the header |
 | Every Node web test is in a lane | `test_web_test_inventory` | add the file to `make web-unit-check` |
 | Every `scripts/` Python file parses | `test_script_syntax` | fix the syntax error |
-| The cluster-facade census only tightens: no higher `CEILING` or pin, no new (file, class) pin, no wider `EXEMPT` or `NOT_CLUSTER`, no shorter name list; an unresolvable base fails under CI | `test_cluster_facade_ratchet` (against the PR's base) | ask `state.cluster` instead ([CLUSTER-FACADE-BUILD.md](../cluster/CLUSTER-FACADE-BUILD.md)) |
+| The cluster-facade census only tightens: no higher `CEILING` or pin, no new (file, class) pin, no wider `EXEMPT` (in a crate the base counted) or `NOT_CLUSTER`, no shorter name list, no daemon crate the base counted left uncounted; an unresolvable base fails under CI | `test_cluster_facade_ratchet` (HEAD against the merge base, and the merge with main's tip against the tip) | ask `state.cluster` instead ([CLUSTER-FACADE-BUILD.md](../cluster/CLUSTER-FACADE-BUILD.md)) |
 | Docs stay under 40 KB; the shrink-only list only shrinks (running `*_LOG.md` logs, STATUS-HISTORY files, the project backlog and tool-maintained docs are outside it) | `test_doc_size_budget` | move a status doc's dated log into a sibling `*_LOG.md`, or split the doc; never add to the allowlist |
+| Every corrective commit keeps its evidence: `tests/client-fixes.toml` anchor rows (each commit anchored once, each anchor still in its file), `regressions.d` mappings, and the `Regression-Test:` lines on landing commits | `validation.history` via `start_history`/`check_history`, on the commit landing would make (HEAD merged into the base's tip), minus the base's own errors; run beside the other checks (~15 s) | `make history-check` prints each gap and its fix; an error the base already has is a note here, never a failure (main's landing check owns it) |
 | A new web file is registered everywhere; Developer cards graduate | `tests/web/asset-*.test.js`, `settings-sections.test.js` (only when web files changed) | file + `WEB_ASSETS` row + shell tag + [WEB-SHELL-LAYOUT.md](../clients/WEB-SHELL-LAYOUT.md) row, one commit |
 
-The corrective-history audit (`make history-check`; in the PR lane it fails
-only on the PR's own gaps, [CI-THROUGHPUT.md](CI-THROUGHPUT.md) §2a) and the
-operations suite (~110 s) stay in the preflight job. Paperwork is the subset
-that fails for a missing piece of bookkeeping rather than a behavior.
+The corrective-history audit is asked three times, each of a commit that
+cannot change under it ([CI-THROUGHPUT.md](CI-THROUGHPUT.md) §2a): here, on
+every push; by `scripts/land`, of the exact landing commit against the main
+it lands on; and on every push to `main` by the landing check, which audits
+main whole and fails on any error. The operations suite (~110 s) stays in
+the preflight job. Paperwork is the subset that fails for a missing piece of
+bookkeeping rather than a behavior.
 
 ## Batching is unaffected
 

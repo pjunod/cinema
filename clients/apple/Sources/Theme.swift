@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 import UIKit
 
@@ -26,6 +27,13 @@ private struct PaletteValues {
     let onBg: UInt32
     let muted: UInt32
     let outline: UInt32
+    /// The accent as a fill and the ink drawn on it. Palettes that never
+    /// separated the two leave these nil and keep `accent` / `buttonInk`.
+    var accentFill: UInt32? = nil
+    var onAccent: UInt32? = nil
+    /// A solid accent fill and its ink, where a palette does not name its own.
+    var resolvedAccentFill: UInt32 { accentFill ?? accent }
+    var resolvedOnAccent: UInt32 { onAccent ?? buttonInk }
 }
 
 private extension UIColor {
@@ -56,22 +64,64 @@ enum Palette {
     static var onBg: Color { adaptive(\.onBg) }
     static var muted: Color { adaptive(\.muted) }
     static var outline: Color { adaptive(\.outline) }
+    /// A solid accent fill and its ink. Equal to `accent` and `buttonInk` in
+    /// every palette except Marquee, whose light accent is too pale to be text.
+    static var accentFill: Color { adaptive(\.resolvedAccentFill) }
+    static var onAccent: Color { adaptive(\.resolvedOnAccent) }
 
     /// Playback stays true black in every theme and appearance. These surfaces
     /// sit over the movie, not the app's room chrome.
     static let playerChrome = Color(red: 0x0A / 255, green: 0x0A / 255, blue: 0x0C / 255)
 
-    private static func adaptive(_ keyPath: KeyPath<PaletteValues, UInt32>) -> Color {
-        Color(uiColor: UIColor { traits in
-            let stored = UserDefaults.standard.string(forKey: "plurx.theme")
-            let theme = ViewerTheme(rawValue: stored ?? "") ?? .noirr
-            let values = values(theme: theme, dark: traits.userInterfaceStyle != .light)
-            return UIColor(rgb: values[keyPath: keyPath])
-        })
+    /// One colour object per theme and role. A dynamic `UIColor` equals only
+    /// itself, so a colour made afresh on each read looked like a new `tint`
+    /// whenever a view was evaluated, and every UIKit control below it was
+    /// updated: an open tvOS menu was rebuilt under the viewer's focus. Keyed
+    /// by theme, so a view given the colour still sees a new theme as a change.
+    private struct ColorKey: Hashable {
+        let theme: ViewerTheme
+        let role: KeyPath<PaletteValues, UInt32>
+    }
+    private static let colors = OSAllocatedUnfairLock<[ColorKey: Color]>(uncheckedState: [:])
+
+    private static var storedTheme: ViewerTheme {
+        ViewerTheme(rawValue: UserDefaults.standard.string(forKey: "plurx.theme") ?? "") ?? .noirr
+    }
+
+    private static func adaptive(_ role: KeyPath<PaletteValues, UInt32>) -> Color {
+        let key = ColorKey(theme: storedTheme, role: role)
+        return colors.withLockUnchecked { colors in
+            if let color = colors[key] { return color }
+            let color = Color(uiColor: UIColor { traits in
+                UIColor(rgb: values(theme: storedTheme, dark: traits.userInterfaceStyle != .light)[keyPath: role])
+            })
+            colors[key] = color
+            return color
+        }
     }
 
     private static func values(theme: ViewerTheme, dark: Bool) -> PaletteValues {
         switch (theme, dark) {
+        // Marquee (design contract §2). bg · surface · raised → surfaceHi ·
+        // border → outline · text → onBg · text-2 → muted. `accent` here is the
+        // contract's accent-text, because the shared screens use `accent` for
+        // text and tint far more than as a fill; `buttonInk` is the ink those
+        // screens draw on it. Marquee's own screens use the contract's fill
+        // through `accentFill` / `onAccent`. text-3 has no existing variable.
+        case (.marquee, true):
+            return PaletteValues(
+                bg: 0x0E0F13, surface: 0x16181D, surfaceHi: 0x1F2128,
+                accent: 0xE8B04A, buttonInk: 0x16181D, onBg: 0xEEEFF2,
+                muted: 0xB0B3BC, outline: 0x2D3039,
+                accentFill: 0xE8B04A, onAccent: 0x16181D
+            )
+        case (.marquee, false):
+            return PaletteValues(
+                bg: 0xF7F8FA, surface: 0xFFFFFF, surfaceHi: 0xECEEF2,
+                accent: 0x7A4F00, buttonInk: 0xFFFFFF, onBg: 0x1B1D23,
+                muted: 0x555A66, outline: 0xDCDFE5,
+                accentFill: 0xE0A12E, onAccent: 0x16181D
+            )
         case (.meridian, true):
             return PaletteValues(
                 bg: 0x141416, surface: 0x1E1E21, surfaceHi: 0x29292D,
@@ -124,6 +174,33 @@ enum Palette {
     }
 }
 
+/// Shared status colours (Marquee contract §2), always shown with an icon and
+/// a label. `onScrim` is for chrome over video, which is dark in every mode.
+enum StatusPalette {
+    enum Role { case ok, warn, danger, info }
+
+    static func color(_ role: Role) -> Color {
+        Color(uiColor: UIColor { traits in
+            UIColor(rgb: value(role, dark: traits.userInterfaceStyle != .light))
+        })
+    }
+
+    static func onScrim(_ role: Role) -> Color { Color(uiColor: UIColor(rgb: value(role, dark: true))) }
+
+    private static func value(_ role: Role, dark: Bool) -> UInt32 {
+        switch (role, dark) {
+        case (.ok, true): return 0x4CC38A
+        case (.ok, false): return 0x18794E
+        case (.warn, true): return 0xF0B429
+        case (.warn, false): return 0x8A5A00
+        case (.danger, true): return 0xF2766B
+        case (.danger, false): return 0xC5312A
+        case (.info, true): return 0x6CA8F0
+        case (.info, false): return 0x1D5FBF
+        }
+    }
+}
+
 #if os(tvOS)
 /// The house tvOS button: a quiet capsule at rest that turns solid
 /// `Palette.onBg` with `Palette.bg` ink when focused. White means focus; the
@@ -157,11 +234,14 @@ struct TVReadableButtonStyle: ButtonStyle {
         @Environment(\.isFocused) private var isFocused
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @Environment(\.isEnabled) private var isEnabled
+        /// Marquee's TV focus is white in both appearances (contract §5).
+        @Environment(\.marqueeTV) private var marqueeTV
 
         var body: some View {
             configuration.label
                 .font(compact ? Font.system(size: 24, weight: .semibold) : nil)
                 .foregroundStyle(
+                    marqueeTV && isFocused ? MarqueeTVFocus.ink :
                     TVReadableButtonStyle.foregroundColor(
                         prominent: prominent,
                         focused: isFocused
@@ -171,6 +251,7 @@ struct TVReadableButtonStyle: ButtonStyle {
                 .padding(.vertical, compact ? 10 : 14)
                 .frame(minHeight: compact ? 56 : 66)
                 .background(
+                    marqueeTV && isFocused ? MarqueeTVFocus.fill :
                     TVReadableButtonStyle.backgroundColor(
                         prominent: prominent,
                         focused: isFocused
