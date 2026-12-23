@@ -2,6 +2,8 @@
 //! payload into the already admitted ScratchAssetsV3 member and waits for the
 //! same journal-observed native cell before exposing the playlist revision.
 use super::*;
+use crate::adaptive_resources::runtime::operations::bootstrap::RollingSegmentSlot;
+use crate::adaptive_resources::runtime::operations::OperationError;
 use crate::copy_segmenter::{CopyPublicationSink, Limits, PublishError};
 use crate::fmp4::{self, Init, Published};
 use crate::resource_custody::codec_v2::scratch::OutputKey;
@@ -11,6 +13,15 @@ use std::time::Duration;
 
 const MAX_PLAYLIST_ENTRY_BYTES: usize = 64;
 const MAX_SINK_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+/// Charge for the one shared progress cell behind the watch channel.
+const PROGRESS_CELL_BYTES: usize = 512;
+
+/// The video media received so far, in its own track's clock.
+struct ReceivedVideo {
+    track_id: u32,
+    timescale: u32,
+    ticks: u64,
+}
 
 pub(in crate::adaptive_resources) struct CopySink {
     runtime: Arc<NodeResourceRuntime>,
@@ -27,6 +38,8 @@ pub(in crate::adaptive_resources) struct CopySink {
     served_playlist: Arc<Mutex<String>>,
     publication_gate: Arc<tokio::sync::Mutex<()>>,
     progress: Arc<tokio::sync::Notify>,
+    observed: tokio::sync::watch::Sender<CopyProducerProgress>,
+    received_video: Option<ReceivedVideo>,
     playlist_capacity: usize,
     published_seconds: f64,
     started: bool,
@@ -48,6 +61,7 @@ pub(in crate::adaptive_resources::runtime) struct PreparedCopySink {
     served_playlist: Arc<Mutex<String>>,
     publication_gate: Arc<tokio::sync::Mutex<()>>,
     progress: Arc<tokio::sync::Notify>,
+    observed: tokio::sync::watch::Sender<CopyProducerProgress>,
     playlist_capacity: usize,
 }
 
@@ -91,6 +105,7 @@ impl CopySink {
         // its native queue Vec overlap them during a served replacement. The
         // parser's segment and native queue have separate graph demand.
         std::mem::size_of::<Self>()
+            .checked_add(PROGRESS_CELL_BYTES)?
             .checked_add(entries)?
             .checked_add(playlist.checked_mul(4)?)?
             .checked_add(
@@ -165,6 +180,7 @@ impl CopySink {
             served_playlist: Arc::new(Mutex::new(served_playlist_value)),
             publication_gate: Arc::new(tokio::sync::Mutex::new(())),
             progress,
+            observed: tokio::sync::watch::Sender::new(CopyProducerProgress::default()),
             playlist_capacity,
         })
     }
@@ -183,6 +199,11 @@ impl CopySink {
     ) -> Arc<Mutex<String>> {
         Arc::clone(&self.served_playlist)
     }
+    pub(in crate::adaptive_resources::runtime) fn progress_handle(
+        &self,
+    ) -> tokio::sync::watch::Receiver<CopyProducerProgress> {
+        self.observed.subscribe()
+    }
     pub(in crate::adaptive_resources::runtime) fn publication_gate_handle(
         &self,
     ) -> Arc<tokio::sync::Mutex<()>> {
@@ -192,6 +213,16 @@ impl CopySink {
     #[cfg(all(test, feature = "fixtures"))]
     pub(in crate::adaptive_resources::runtime) fn fixture_panic_next_publication(&mut self) {
         self.fixture_panic_next_publication = true;
+    }
+
+    /// Say whether this parser is deliberately held at a full window. Only a
+    /// change wakes the observer.
+    fn note_waiting_for_room(&self, waiting: bool) {
+        self.observed.send_if_modified(|progress| {
+            let changed = progress.waiting_for_room != waiting;
+            progress.waiting_for_room = waiting;
+            changed
+        });
     }
 
     async fn publish(&self, output: OutputKey, bytes: Vec<u8>) -> io::Result<()> {
@@ -216,7 +247,7 @@ impl CopySink {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 let publication = self.publication_gate.lock().await;
-                let ready = self
+                let slot = self
                     .runtime
                     .copy_segment_slot_ready(
                         &self.preparation,
@@ -226,11 +257,34 @@ impl CopySink {
                     )
                     .await
                     .map_err(io::Error::other)?;
-                if ready {
+                // Only a full window is a deliberate hold. A slot that is
+                // busy with its own I/O keeps the producer's stall clock.
+                self.note_waiting_for_room(slot == RollingSegmentSlot::WindowFull);
+                if slot == RollingSegmentSlot::Ready {
                     return self.publish_locked(output, bytes).await;
                 }
                 drop(publication);
-                notified.await;
+                if slot == RollingSegmentSlot::WindowFull {
+                    notified.await;
+                    continue;
+                }
+                let deadline = std::time::Instant::now() + self.operation_timeout;
+                let settled = tokio::select! {
+                    biased;
+                    settled = self.runtime.settle_copy_segment_slot(
+                        &self.preparation,
+                        0,
+                        self.member,
+                        deadline,
+                    ) => settled,
+                    () = &mut notified => Ok(true),
+                };
+                match settled {
+                    // Look again; the producer's own stall clock is running.
+                    Ok(true) | Err(OperationError::Deadline) => {}
+                    Ok(false) => notified.await,
+                    Err(error) => return Err(io::Error::other(error)),
+                }
             }
         }
         let _publication = self.publication_gate.lock().await;
@@ -321,6 +375,8 @@ impl PreparedCopySink {
             served_playlist: self.served_playlist,
             publication_gate: self.publication_gate,
             progress: self.progress,
+            observed: self.observed,
+            received_video: None,
             playlist_capacity: self.playlist_capacity,
             published_seconds: 0.0,
             started: false,
@@ -341,7 +397,26 @@ impl CopyPublicationSink for CopySink {
         false
     }
 
+    fn observe_fragment(&mut self, fragment: &fmp4::Fragment) {
+        let Some(video) = self.received_video.as_mut() else {
+            return;
+        };
+        let Some(track) = fragment.track(video.track_id) else {
+            return;
+        };
+        video.ticks = video.ticks.saturating_add(track.duration());
+        let received_ms = u128::from(video.ticks) * 1_000 / u128::from(video.timescale.max(1));
+        let received_ms = i64::try_from(received_ms).unwrap_or(i64::MAX);
+        self.observed
+            .send_modify(|progress| progress.received_ms = received_ms);
+    }
+
     async fn write_init(&mut self, init: &Init) -> io::Result<()> {
+        self.received_video = init.video().map(|track| ReceivedVideo {
+            track_id: track.id,
+            timescale: track.timescale,
+            ticks: 0,
+        });
         self.publish(OutputKey::Init, init.bytes.clone()).await
     }
 
