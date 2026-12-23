@@ -212,6 +212,14 @@ graphs. The change is ledger-only (`resource_custody/ended_processes.rs`): the
 journal keeps those rows unsettled and every start derives the answer again,
 because an older release refuses a journal that settles with a proof it does not
 know. They still count toward the journal's limit of 1,024 active obligations.
+At that limit the journal refuses new work; it always opens. Startup warns with
+the count and the limit, and `resource_ownership.ended_custody` in the system
+report shows both, because `unreconciled_custody` leaves these rows out.
+Every proof from a later daemon relies on `.plurxd.lock`: a later daemon on the
+same data directory proves that the earlier one let go of the lock, and so
+ended. A data directory on a filesystem without working locks is unsafe. Two
+live daemons could open it, and the second would write off work that the first
+still does.
 What has scratch or output, a native root, hardware, a tuner or a remote attempt
 stays fully charged: files outlive the proof, and no row records the control
 group of a native root. A daemon that was not PID 1 proves nothing on the same

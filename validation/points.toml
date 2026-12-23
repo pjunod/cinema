@@ -569,6 +569,7 @@ paths = [
   "crates/plurx-core/src/adaptive_resources/runtime.rs",
   "crates/plurx-core/src/adaptive_resources/runtime/operations/finite_vod.rs",
   "crates/plurx-core/src/adaptive_resources/runtime/**",
+  "crates/plurx-core/src/pid_namespace_fixture.rs",
   "crates/plurx-core/src/resource_custody.rs",
   "crates/plurx-core/src/resource_custody/**",
   "crates/plurx-core/src/store/mod.rs",

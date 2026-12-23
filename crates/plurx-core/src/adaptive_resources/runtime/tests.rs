@@ -361,7 +361,7 @@ async fn actual_journal_reopen_retains_prepared_trial_cost_paths_and_owner_data(
     journal
         .drain()
         .expect("actual DB owner joined before reopen");
-    let runtime = NodeResourceRuntime::open(options(
+    let mut runtime = NodeResourceRuntime::open(options(
         root.path(),
         daemon_owner("fixture-node".into(), "fixture-cluster".into()),
         InstallationContext::Existing,
@@ -378,6 +378,28 @@ async fn actual_journal_reopen_retains_prepared_trial_cost_paths_and_owner_data(
         .snapshot()
         .expect("restored before native imports");
     let obligation = runtime.recovery().obligations[0].obligation_id;
+    // A row that nothing holds any more is no reason to refuse to start over a
+    // failure that would only withhold recovered work.
+    let failure = |kind| {
+        super::RuntimeOpenError::from(crate::resource_custody::CustodyError {
+            kind,
+            operation_id: None,
+            obligations: Vec::new(),
+            certainty: crate::resource_custody::CommitCertainty::NotStarted,
+            message: "fixture reconciliation failure",
+        })
+    };
+    for ended in [false, true] {
+        if ended {
+            runtime.ended_obligations.insert(obligation);
+        }
+        assert_eq!(runtime.has_recovered_obligations(), !ended);
+        assert_eq!(runtime.ended_custody().unsettled, usize::from(ended));
+        assert!(runtime.serves_despite(&failure(crate::resource_custody::ErrorKind::Conflict)));
+        assert!(!runtime.serves_despite(&failure(crate::resource_custody::ErrorKind::Storage)));
+    }
+    assert_eq!(runtime.ended_custody().active_limit, 1024);
+    runtime.ended_obligations.clear();
     assert_eq!(census.records().count(), 1);
     assert_eq!(
         census.records().next().unwrap().identity,

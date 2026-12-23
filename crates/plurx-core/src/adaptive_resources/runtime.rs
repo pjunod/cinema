@@ -83,6 +83,16 @@ pub struct PlanningOwnershipDiagnostics {
     pub cleanup_requested: usize,
 }
 
+/// Journal rows of earlier daemon runs that hold nothing any more but stay
+/// unsettled. They are not charged, and [`NodeResourceRuntime::has_unreconciled_custody`]
+/// ignores them, but each still takes one of the journal's `active_limit` rows.
+/// A journal without a free row refuses new work. It always opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct EndedCustodyDiagnostics {
+    pub unsettled: usize,
+    pub active_limit: usize,
+}
+
 /// Nonclone, nonserde, same-live-operation acquisition capability. Only the
 /// retained operation bridge constructs it AFTER exact durable arm commit.
 pub(super) struct DurableArm {
@@ -231,6 +241,15 @@ impl NodeResourceRuntime {
         let ended_obligations = journal.ended_obligations().clone();
         #[cfg(not(target_os = "linux"))]
         let ended_obligations = BTreeSet::new();
+        if !ended_obligations.is_empty() {
+            tracing::warn!(
+                target: "plurxd::resource_runtime",
+                ended_unsettled = ended_obligations.len(),
+                recovered = recovered.obligations.len(),
+                active_limit = crate::resource_custody::ACTIVE_OBLIGATION_LIMIT,
+                "ended work of earlier runs is not charged, but still takes journal rows; new work is refused when none is free"
+            );
+        }
         let (ledger, recovered_bindings) = restore_accounting_after_exits(
             0,
             Metric::Unknown(UnknownReason::InsufficientEvidence),
@@ -398,6 +417,13 @@ impl NodeResourceRuntime {
             .any(|id| !self.ended_obligations.contains(id))
     }
 
+    pub fn ended_custody(&self) -> EndedCustodyDiagnostics {
+        EndedCustodyDiagnostics {
+            unsettled: self.ended_obligations.len(),
+            active_limit: crate::resource_custody::ACTIVE_OBLIGATION_LIMIT,
+        }
+    }
+
     /// Only Linux can prove that every process of an earlier instance ended.
     #[cfg(not(target_os = "linux"))]
     pub fn previous_instance_settled(&self, _instance: uuid::Uuid) -> bool {
@@ -449,7 +475,7 @@ impl NodeResourceRuntime {
     /// and the restart tests both call exactly this.
     pub async fn finish_daemon_startup(&self) -> Result<(), RuntimeOpenError> {
         if let Err(error) = self.reconcile_startup_recovery().await {
-            if !(self.has_recovered_obligations() && error.can_retain_custody()) {
+            if !self.serves_despite(&error) {
                 return Err(error);
             }
             tracing::warn!(
@@ -465,6 +491,13 @@ impl NodeResourceRuntime {
             );
         }
         Ok(())
+    }
+
+    /// Whether only recovered jobs suffer from this reconciliation failure. An
+    /// ended row counts as recovered here: that nothing holds it any more is no
+    /// reason to refuse to start.
+    fn serves_despite(&self, error: &RuntimeOpenError) -> bool {
+        !self.recovered_bindings.is_empty() && error.can_retain_custody()
     }
 
     pub fn protected_paths(&self) -> impl Iterator<Item = &Path> {

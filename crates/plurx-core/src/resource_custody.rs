@@ -51,6 +51,9 @@ use uuid::Uuid;
 pub(crate) use worker::owned_operation_requested_bytes;
 pub use worker::{CustodyJournal, PendingOperation};
 
+/// The journal refuses new obligations beyond this many unsettled ones.
+pub const ACTIVE_OBLIGATION_LIMIT: usize = codec::ACTIVE_LIMIT;
+
 // Numeric projection only. A caller must separately hold one of the two
 // accepted extinction proofs for this exact local rolling-copy graph:
 // restart's PID-namespace proof (`RollingCopyReadersExtinctV1`), or live,
