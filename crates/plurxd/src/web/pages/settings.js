@@ -358,7 +358,7 @@ async function viewSettings(generation=++PAGE_RENDER_GENERATION,reset=true){
   if(SETTINGS_SHOWN_TAB!==tab) forgetJoinToken();
   if(SETTINGS_SHOWN_TAB!==tab&&typeof forgetAccessTokenSecret==="function")forgetAccessTokenSecret();
   if(SETTINGS_SHOWN_TAB!==tab&&typeof sharingRetire==="function")sharingRetire();
-  if(reset||SETTINGS_SHOWN_TAB!==tab){ CLUSTER_OPEN_NODES=[]; CLUSTER_OPEN_FEATURES=[]; }
+  if(reset||SETTINGS_SHOWN_TAB!==tab){ CLUSTER_OPEN_NODES=[]; CLUSTER_OPEN_FEATURES=[]; CLUSTER_ROW_OPEN={}; }
   SETTINGS_SHOWN_TAB=tab; LIB_DRAWER=null; USER_DRAWER=null; DEVICE_DRAWER=null;
   try{ localStorage.setItem("plurx_settings_tab",tab); }catch(e){}
   layoutChrome("settings",settingsShell(tab));

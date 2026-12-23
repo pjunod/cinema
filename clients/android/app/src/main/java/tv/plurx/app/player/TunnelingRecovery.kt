@@ -135,6 +135,9 @@ internal class TunnelingRecovery(
     private var track: Track? = null
     private var awaitingProof: Pair<AudioPathKind, TunnelingEvidence>? = null
 
+    /** A kind and route noted by [retryCouldNotOpen], until something plays or a stall settles it. */
+    private var outputSuspect: Pair<AudioPathKind, String>? = null
+
     /** A player's current selection, and whether it runs tunnelled when asked to (null: not known). */
     private var selection: Pair<Any, Boolean?>? = null
 
@@ -245,6 +248,8 @@ internal class TunnelingRecovery(
         current.renderedFrames = renderedFrames
         if (renderedFrames == null || previousFrames == null || renderedFrames <= previousFrames) return
         current.moved = true
+        // Sound and picture are advancing: the output is not down.
+        outputSuspect = null
         if (current.tunneled) {
             if (proven.add(current.kind)) worked(current.kind)
             return
@@ -324,7 +329,56 @@ internal class TunnelingRecovery(
         if (!untunneledRetry) awaitingProof = null
     }
 
-    /** The untunnelled retry failed too; nothing was shown about tunnelling. */
+    /**
+     * Notes that a tunnelled start may have taken the output down with it.
+     * The evidence is compound, within one playback: a tunnelled track of a
+     * kind opened and its clock never ran ([blamesStall]), and the
+     * untunnelled retry that followed opened no sound track at all
+     * ([failedKind], read from that failure; null when it does not say) on
+     * [route], still present and the one the playback was planned for.
+     *
+     * That alone is a suspicion: an output renegotiating can stall a start
+     * and refuse one open. What settles it is what plays next in this
+     * playback ([outputStayedDown]). Ask before [abandonProof].
+     *
+     * On a Ugoos AM9 Pro (2026-12-21) a tunnelled Dolby TrueHD track did
+     * this and no sound of any kind played again until the device's audio
+     * service was restarted; the same track played untunnelled from a clean
+     * service.
+     */
+    fun retryCouldNotOpen(
+        failure: AudioSinkFailure,
+        blame: SinkBlame,
+        failedKind: AudioPathKind?,
+        outputDevicePresent: Boolean,
+        routeChangedSinceSnapshot: Boolean,
+        route: String,
+    ) {
+        if (failure != AudioSinkFailure.InitFailed || blame != SinkBlame.None) return
+        if (!outputDevicePresent || routeChangedSinceSnapshot || track != null) return
+        val (kind, evidence) = awaitingProof ?: return
+        if (evidence != TunnelingEvidence.Stall || (failedKind != null && failedKind != kind)) return
+        outputSuspect = kind to route
+    }
+
+    /**
+     * The kind of sound, and the route, whose tunnelled start took the
+     * output down, else null. Asked when a later presentation of this
+     * playback stalls with media in hand: after [retryCouldNotOpen], nothing has played since
+     * (any track whose playhead and picture advance clears the suspicion in
+     * [progress]) and what replaced the retry is not playing either. A
+     * passing fault does not look like this; its rescue plays. There is no
+     * second playback to wait for, since each costs the viewer all sound
+     * until the device is restarted, so the caller remembers it at once
+     * ([TunnelingMemory.remember]). Answers once.
+     */
+    fun outputStayedDown(positionMs: Long, bufferedPositionMs: Long): Pair<AudioPathKind, String>? {
+        // Without media in hand the wait may be the network's.
+        if (bufferedPositionMs - positionMs < TUNNELED_START_MEDIA_IN_HAND_MS) return null
+        return outputSuspect.also { outputSuspect = null }
+    }
+
+    /** The untunnelled retry failed too; nothing more was shown about tunnelling. */
     fun abandonProof() {
         awaitingProof = null
     }
@@ -346,6 +400,10 @@ internal class TunnelingRecovery(
  *   no tunnelled start of that kind of sound in between ([worked]): a device
  *   that tunnels it between two failures does not refuse it. The price is a
  *   second freeze, once, on a device that really cannot.
+ * * A tunnelled start that took the output down with it is remembered the
+ *   first time ([remember], [TunnelingRecovery.outputStayedDown]): its
+ *   evidence is not one a passing fault gives, and a second look costs the
+ *   viewer all sound until the device is restarted.
  *
  * Reads come from memory: [load] fills it off the main thread.
  */
@@ -387,6 +445,17 @@ internal object TunnelingMemory {
             context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().putString(entry, build).apply()
         }
         return remember
+    }
+
+    /** Remembers [kind] for [route] at once; returns whether it could be (the build is known). */
+    fun remember(context: Context, route: String, kind: AudioPathKind): Boolean {
+        val build = Build.FINGERPRINT?.takeIf { it.isNotBlank() } ?: return false
+        val entry = key(REFUSED, kind, route)
+        synchronized(this) { entries = entries + (entry to build) }
+        runCatching {
+            context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().putString(entry, build).apply()
+        }
+        return true
     }
 
     /** A tunnelled start of [kind] played on [route]: an earlier cured failure there was a passing fault. */
