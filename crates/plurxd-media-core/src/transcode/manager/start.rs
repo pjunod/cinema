@@ -1158,14 +1158,20 @@ impl TranscodeManager {
             .playback_planning_snapshot(file.id, &super::QUALITY_PLANNING_KEYS)
             .await
             .map_err(|error| format!("reading copy planning snapshot: {error}"))?
-            .ok_or("rolling copy source is missing")?;
+            .ok_or_else(|| catalog_input_error("rolling copy source is missing"))?;
+        // The revision is the source; its stored probe is not compared here.
+        // Measurements are grafted onto that document at any time, by this
+        // create's own HEVC census among others, and a graft is not another
+        // source. The probe this start planned from is held to the source
+        // itself below, where the comparison knows a graft from a media fact.
         if snapshot.file.id != file.id
             || snapshot.file.path != file.path
             || snapshot.file.size != file.size
             || snapshot.file.mtime != file.mtime
-            || snapshot.probe_json.as_deref() != stored_probe
         {
-            return Err("rolling copy source changed between catalog and admission".into());
+            return Err(catalog_input_error(
+                "rolling copy source changed between catalog and admission",
+            ));
         }
         let stored =
             stored_probe.ok_or("rolling copy requires a stored probe; rescan the source")?;
