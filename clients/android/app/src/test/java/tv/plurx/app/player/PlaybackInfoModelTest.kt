@@ -113,6 +113,18 @@ class PlaybackInfoModelTest {
     }
 
     @Test
+    fun theOutputRouteQualifierIsANoteNotPartOfTheValue() {
+        fun route(note: String?) = buildPlaybackInfo(rich.copy(deviceAudioNote = note)).lines()
+            .map { it.second }.filterIsInstance<InfoLine.Pair>().single { it.label == "Output route" }
+        val plain = route(null)
+        assertEquals("HDMI · 8 ch", plain.value)
+        assertEquals("Reported by the device", plain.note)
+        val withheld = route("Tunnelling off: it could not start this sound on this device")
+        assertEquals("HDMI · 8 ch", withheld.value)
+        assertEquals("Reported by the device\nTunnelling off: it could not start this sound on this device", withheld.note)
+    }
+
+    @Test
     fun missingProducerStateDoesNotImplyCompletionOrRunning() {
         val sample = PlaybackSessionStatus(id = "s-1", recent_speed = 3.2)
         for (kind in listOf(SessionKind.Transcode, SessionKind.CachedTranscode)) {

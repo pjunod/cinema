@@ -2954,6 +2954,7 @@ private fun playerPlaybackInfo(
         // first audio format it would stand in for what is delivered.
         playerAudio = selectedAudio,
         deviceAudio = controller.currentDeviceAudio,
+        deviceAudioNote = controller.currentDeviceAudioNote,
         deliveredAudio = controller.deliveredAudio,
         subtitles = selectedSubtitle,
         subtitlesShownBy = when {

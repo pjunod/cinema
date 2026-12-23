@@ -944,10 +944,11 @@ class Controller internal constructor(
     // Playback info can outlive a route switch that changes no codec claim.
     private val audioTrackOutputs = AudioTrackOutputs<ExoPlayer>()
     private var activeRouteSummary by mutableStateOf(tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context)))
-    val currentDeviceAudio: String? get() = listOfNotNull(
-        audioTrackOutputs.summary(player, activeRouteSummary),
-        "tunnelling off: it could not start this sound on this device".takeIf { tunnelingWithheldOn === player },
-    ).joinToString(" · ").ifEmpty { null }
+    val currentDeviceAudio: String? get() = audioTrackOutputs.summary(player, activeRouteSummary)
+
+    /** What this app decided about that output; the device did not report it. */
+    val currentDeviceAudioNote: String?
+        get() = "Tunnelling off: it could not start this sound on this device".takeIf { tunnelingWithheldOn === player }
 
     /** Tunnelled playback that cannot start falls back to ordinary playback ([TunnelingRecovery]). */
     private val tunneling = TunnelingRecovery(

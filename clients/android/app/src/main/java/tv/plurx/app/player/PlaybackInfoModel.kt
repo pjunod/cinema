@@ -121,6 +121,8 @@ internal data class PlaybackInfoDetails(
     val playerAudio: String? = null,
     /** The output route as the device reports it ("HDMI · 8 ch"). */
     val deviceAudio: String? = null,
+    /** This app's qualifier on that route, drawn under it, never inside the value. */
+    val deviceAudioNote: String? = null,
     val deliveredAudio: tv.plurx.app.data.DeliveredAudio? = null,
     /** Track name or "Off"; null when the player has not said. */
     val subtitles: String? = null,
@@ -224,7 +226,7 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
         "frame_comparison" -> null to null
         "aspect_comparison" -> (if (live?.shapeDiffers == true) "The sent shape differs from the source" else null) to null
         "stream_format" -> sent?.video?.let { video -> sentCodecLabel(video.codec?.value, video.profile?.value) } to null
-        "device_audio" -> details.deviceAudio to null
+        "device_audio" -> details.deviceAudio to details.deviceAudioNote
         "delivered_audio" -> details.deliveredAudio?.summary to details.deliveredAudio?.reason
         "dynamic_range" -> tv.plurx.app.data.Hdr10PlusDelivery.grade(details.renderedRange, details.deliveredHdr10Plus)
             ?.let(::dynamicRangeLabel) to details.toneMapNote
@@ -426,7 +428,9 @@ internal fun buildPlaybackInfo(details: PlaybackInfoDetails): PlaybackInfo {
         audio?.group?.let { add(it) }
         listOfNotNull(
             v("decode_audio")?.let { InfoLine.Pair("Selected track", it, fields = listOf("decode_audio")) },
-            v("device_audio")?.let { InfoLine.Pair("Output route", it, "Reported by the device", fields = listOf("device_audio")) },
+            v("device_audio")?.let {
+                InfoLine.Pair("Output route", it, listOfNotNull("Reported by the device", n("device_audio")).joinToString("\n"), fields = listOf("device_audio"))
+            },
         ).takeIf { it.isNotEmpty() }?.let { add(InfoGroup("Player", it)) }
         listOfNotNull(
             v("subtitles")?.let { InfoLine.Pair("Track", it, fields = listOf("subtitles")) },
