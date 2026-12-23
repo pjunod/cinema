@@ -275,8 +275,11 @@ replays all of these rows.
 
 If this daemon crashes too, or a file cannot be removed, or the commit fails,
 the rows are still those of the ended daemon. The job stays held, the daemon
-starts, and the next start tries again. An unreadable history of one job also
-holds that job only. A journal that cannot be read at all still fails startup.
+starts, and the next start tries again. The same holds if the journal refuses to
+close the readers of an interrupted rolling copy. Only a commit with an unknown
+result stops the start. A journal with a history that cannot be read also stops
+it, even if the history is that of one job: the charges of the other jobs could
+then not be trusted either.
 
 Work in flight at the crash is written down as ended: a sync or read as failed, a
 removal as complete, a reader as closed. A write is recorded as never entered

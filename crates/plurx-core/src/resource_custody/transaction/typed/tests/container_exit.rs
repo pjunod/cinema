@@ -567,6 +567,76 @@ fn a_contained_copy_whose_readers_were_ended_first_is_retired_and_settled() {
     }
 }
 
+/// The start goes on without this closure, unless the journal cannot say
+/// whether it was committed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_reader_closure_leaves_the_job_and_the_start_goes_on() {
+    use crate::resource_custody::rolling_copy_reader_exit::close_previous;
+    let readers = |job: &Job| {
+        let snapshot = job.snapshot();
+        let [record] = snapshot.obligations.as_slice() else {
+            panic!("one job")
+        };
+        let ObligationInventory::TypedV2 { members, .. } = &record.inventory else {
+            unreachable!()
+        };
+        members
+            .iter()
+            .find_map(|member| match &member.envelope.observed {
+                Some(v2::Observed::ScratchAssetsV3 { state }) => Some(state.asset.totals.readers),
+                _ => None,
+            })
+            .expect("the output")
+    };
+    let mut job = Job::started(true);
+    let init = job.publish(OutputKey::Init);
+    let lease = job.open_reader(&init);
+    job.arm_read(lease);
+    // The daemon between the two is the witness, so this process need not be
+    // the init of a container.
+    job.restarted();
+    let current = init_owner("7:4026532899", 89_930_000);
+    register_owner(&mut job.fixture.storage.connection, &current).unwrap();
+    let options = options(
+        job.fixture._root.path(),
+        current,
+        InstallationContext::Existing,
+    );
+    let start = |job: &mut Job| {
+        let snapshot = job.snapshot();
+        close_previous(&mut job.fixture.storage, &options, snapshot)
+    };
+
+    let before = (job.rows(), sequence(&job.fixture));
+    let journal = &job.fixture.storage.connection;
+    journal
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse BEFORE INSERT ON main.operations
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+    let held = start(&mut job).expect("the start goes on");
+    assert_eq!(held.obligations.len(), 1);
+    assert_ne!(held.total, Default::default());
+    assert_eq!((job.rows(), sequence(&job.fixture)), before);
+    assert_eq!(readers(&job), 1);
+
+    let journal = &job.fixture.storage.connection;
+    journal.execute_batch("DROP TRIGGER temp.refuse;").unwrap();
+    job.fixture.storage.fail_after_commit_once = true;
+    let Err(error) = start(&mut job) else {
+        panic!("an unknown commit stops the start")
+    };
+    assert_eq!(error.certainty, CommitCertainty::Unknown);
+
+    // That commit had happened. The next start finds nothing to close.
+    let rows = job.rows();
+    assert_eq!(readers(&job), 0);
+    start(&mut job).unwrap();
+    assert_eq!(job.rows(), rows);
+}
+
 /// The daemon had armed the launch when it ended. Whether a process existed is
 /// not known, and the journal takes no settlement that names one.
 #[test]
