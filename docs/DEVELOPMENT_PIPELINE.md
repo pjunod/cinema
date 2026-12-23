@@ -416,9 +416,10 @@ configure `Main promotion gate` on `main` and `Effort development gate` on the
 behind those two aggregates.
 
 The freeze is still an operator convention: do not merge another task into the
-effort or merge a different pull request into `main` while qualification is
-running. The workflow refuses stale evidence; it cannot reserve either branch
-or implement a merge queue.
+effort while qualification is running. Other pull requests may still land on
+`main`. The workflow refuses a moved effort head and a `main` that no longer
+contains the dispatched base; it cannot reserve either branch or implement a
+merge queue.
 
 ## 6. A failed qualification returns to development
 

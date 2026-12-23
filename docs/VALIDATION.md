@@ -519,7 +519,7 @@ a major. `tests/operations/test_contracts.py` enforces the two-major
 arrangement, the full-sweep image digest, and the retained fast-lane
 `make unit` coverage.
 
-### Base syncs — convention keeps the qualified tree current
+### Base syncs — merge `main` before qualification, not after it
 
 The private repository's current account plan does not expose branch
 protection or rulesets, so GitHub cannot require an up-to-date head. Before
@@ -532,8 +532,10 @@ the run starts and records that exact tree. Immediately before it writes a
 qualification receipt, it fetches the live head and base refs. The head must
 still be the one it tested, and live `main` must still contain the base it
 tested against; otherwise the finished run remains useful diagnostic evidence
-but cannot issue a success receipt. A `main` that only moved forward does not
-void the qualification, so the operator does not merge it or qualify again
+but cannot issue a success receipt. Live `main` must equal the dispatched base
+when the run's scope job binds it. After that, a `main` that only moves forward
+does not void the qualification, so the operator does not merge it or qualify
+again
 ([DEVELOPMENT_PIPELINE.md §5](DEVELOPMENT_PIPELINE.md#5-qualify-once--freeze-sync-fan-out-record)).
 This is presently the "pretty please" rule: Paul controls every merge and does not
 merge a pending, red, or stale candidate. If strict branch protection becomes
