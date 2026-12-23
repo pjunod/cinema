@@ -2071,6 +2071,33 @@ async fn selected_copy_request_uses_core_segment_cap_and_admits_same_original_ow
 }
 
 #[tokio::test]
+async fn selected_copy_planning_admits_a_probe_enriched_after_the_create_read_it() {
+    let fixture = finite_cancellation_fixture().await;
+    let base = fixture._base.path();
+    let manager = crate::transcode::TranscodeManager::new(
+        Arc::clone(&fixture.serve.shared.store),
+        base.join("graft-transcode"),
+        Default::default(),
+        plurx_core::transcode::Pipeline::Cpu,
+    )
+    .with_cache_layout(
+        base.join("graft-cache"),
+        base.join("graft-runtime"),
+        base.join("graft-subs"),
+        fixture.serve.shared.base.clone(),
+        "selected-copy-graft-test".into(),
+        fixture._selected_store.identity.node_id.clone(),
+        None,
+        None,
+        Some(Arc::clone(&fixture.runtime)),
+    )
+    .with_copy_test_vod(Arc::clone(&fixture.serve));
+    manager
+        .selected_copy_probe_graft_regression(fixture.recipe.file.id)
+        .await;
+}
+
+#[tokio::test]
 async fn selected_copy_quota_waits_for_original_native_ticket_after_actor_and_app_aliases() {
     selected_copy_quota_fixture(0).await;
 }

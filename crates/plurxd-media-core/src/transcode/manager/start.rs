@@ -737,6 +737,104 @@ impl TranscodeManager {
         assert!(self.sessions.lock().await.is_empty());
     }
 
+    /// A create plans from the row it read first, and grafts land on that row
+    /// before the selected copy is admitted: the create's own HEVC census, or
+    /// an index pass publishing what it measured. Neither is a new source.
+    pub(crate) async fn selected_copy_probe_graft_regression(&self, file_id: i64) {
+        use plurx_core::transcode::hevc_census::{Census, Verdict, REVISION};
+        let runtime = self.resource_runtime.as_ref().expect("actual runtime");
+        let inputs = self
+            .rolling_start_inputs(file_id, None, None)
+            .await
+            .expect("the create's one planning read");
+        let options = CopySessionOptions {
+            transcode_audio: false,
+            preserve_dolby_vision: false,
+            convert_dolby_vision: false,
+            dual_layer_as_copied: false,
+            hdr10plus_generated: false,
+        };
+        let (size, mtime) = (inputs.file.size, inputs.file.mtime);
+        let census = Census {
+            revision: REVISION,
+            verdict: Verdict::Constant,
+            size,
+            mtime,
+            samples: 7,
+            differing: 0,
+            index_attempts: 0,
+        };
+        assert!(self
+            .store
+            .merge_file_probe_hevc_parameter_sets(file_id, size, mtime, &census.to_json())
+            .await
+            .expect("census graft"));
+        assert!(self
+            .store
+            .merge_file_probe_hevc_scan(file_id, size, mtime, r#"{"probed":true}"#)
+            .await
+            .expect("second graft"));
+        let enriched = self
+            .store
+            .get_file_probe_json(file_id)
+            .await
+            .expect("enriched probe");
+        assert_ne!(enriched, inputs.probe_json, "the row was enriched");
+
+        let mut planning = self
+            .collect_selected_copy_planning(
+                &inputs.file,
+                inputs.probe_json.as_deref(),
+                None,
+                &options,
+            )
+            .await
+            .expect("an enriched probe is still the planned source");
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        planning
+            .owner
+            .finish_native(deadline)
+            .await
+            .expect("same original P native close");
+        let mut cleanup = planning.owner.into_cleanup();
+        drop(planning.report);
+        drop(planning.application);
+        cleanup
+            .finish_retirement(deadline)
+            .await
+            .expect("same original P retirement");
+
+        // The row moving to another revision is a change of source, and the
+        // refusal is one a client's create ladder retries from the new row.
+        let used = runtime.accounting().expect("settled accounting").used;
+        let mut resized = inputs.file.clone();
+        resized.size += 1;
+        let mut touched = inputs.file.clone();
+        touched.mtime += 1;
+        let mut moved = inputs.file.clone();
+        moved.path.push("moved");
+        for (field, planned) in [("size", resized), ("mtime", touched), ("path", moved)] {
+            let error = self
+                .collect_selected_copy_planning(
+                    &planned,
+                    inputs.probe_json.as_deref(),
+                    None,
+                    &options,
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("a changed {field} is refused"));
+            assert!(
+                crate::transcode::is_catalog_input_error(&error),
+                "{field}: {error}"
+            );
+        }
+        assert_eq!(
+            runtime.accounting().expect("refusals charge nothing").used,
+            used
+        );
+    }
+
     pub(crate) async fn selected_copy_profile_admission_regression(&self, file_id: i64) {
         use plurx_core::adaptive_resources::runtime::copy_vod::COPY_VOD_MAX_SEGMENT_BYTES;
         let runtime = self
