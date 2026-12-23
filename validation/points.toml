@@ -729,6 +729,7 @@ paths = [
   "crates/plurx-core/src/store/analysis_history_sweep_v3.sql",
   "crates/plurx-core/src/store/background_job_dispatch.rs",
   "crates/plurx-core/src/store/background_job_dispatch_expand.sql",
+  "crates/plurx-core/src/store/background_job_maintenance_indexes.rs",
   "crates/plurx-core/src/store/background_job_waiter_indexes.rs",
   "crates/plurxd/tests/cluster_activation.rs",
 ]
@@ -1615,6 +1616,7 @@ paths = [
   "crates/plurx-core/examples/dv_target_fixtures.rs",
   "crates/plurxd-media-core/src/dv_report_lifetime.rs",
   "crates/plurx-pgs/**",
+  "crates/plurx-object-render/**",
   "fuzz/**",
   "scripts/fuzz-campaign",
   "scripts/fuzz-seeds",

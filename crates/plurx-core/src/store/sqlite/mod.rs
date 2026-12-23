@@ -207,7 +207,7 @@ const _: () = assert!(migration_is(
     super::subtitle_translation_indexes::JOB_OPERATION_INDEX
 ));
 const WAITER_CONSUMER_INDEX_VERSION: i64 = 165;
-const HISTORY_SWEEP_V3_VERSION: i64 = 168;
+const HISTORY_SWEEP_V3_VERSION: i64 = 169;
 const _: () = assert!(migration_is(
     HISTORY_SWEEP_V3_VERSION,
     super::analysis_history_sweep::MIGRATION_V3
@@ -215,6 +215,11 @@ const _: () = assert!(migration_is(
 const _: () = assert!(migration_is(
     WAITER_CONSUMER_INDEX_VERSION,
     super::background_job_waiter_indexes::CONSUMER_INDEX
+));
+const MAINTENANCE_INDEXES_VERSION: i64 = 168;
+const _: () = assert!(migration_is(
+    MAINTENANCE_INDEXES_VERSION,
+    super::background_job_maintenance_indexes::SCHEMA
 ));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
@@ -1553,7 +1558,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // as unconfirmed until the background re-proof of its digest, and each
     // core it publishes meanwhile names that node and boot.
     super::subtitle_translation_schema::UNCONFIRMED_MIGRATION,
-    // v168: repeats of a failed forced analysis go at its next run, and
+    // v168: queue maintenance and enqueue read fewer finished rows.
+    super::background_job_maintenance_indexes::SCHEMA,
+    // v169: repeats of a failed forced analysis go at its next run, and
     // history for a removed node is no longer protected. After v160, which
     // recreates the version 2 sweep trigger.
     super::analysis_history_sweep::MIGRATION_V3,

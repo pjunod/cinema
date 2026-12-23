@@ -5,7 +5,7 @@
 //! (`analysis_history_sweep_v3.sql`) drops repeats of a failed forced rebuild
 //! at its next run and stops protecting history for removed nodes.
 //!
-//! SQLite installs version 1 as v155, version 2 as v158 and version 3 as v168.
+//! SQLite installs version 1 as v155, version 2 as v158 and version 3 as v169.
 //! The command dispatch extension (v160) recreates the version 2 trigger, so
 //! version 3 follows it: hiqlite reaches [`BEFORE_DISPATCH`] first and
 //! [`VERSION`] once dispatch is installed. Hiqlite's

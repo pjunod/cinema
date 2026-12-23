@@ -899,9 +899,10 @@ async fn v6_rebuild_preserves_everything() {
     // v165 indexes waiters by consumer for consumer-addressed settlement.
     // v166 records each Dolby Vision title's Level 5 active-area outcome.
     // v167 lets AI subtitles bind a digest-holding asset unconfirmed.
-    // v168 drops repeats of a failed forced analysis at its next run.
+    // v168 indexes the queue maintenance pass by what is due.
+    // v169 drops repeats of a failed forced analysis at its next run.
     assert_eq!(
-        version, 168,
+        version, 169,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

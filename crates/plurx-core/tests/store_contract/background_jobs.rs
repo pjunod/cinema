@@ -1161,9 +1161,10 @@ async fn background_retry_pins_to_one_node_in_its_enqueue() {
 
 /// Needs attention holds only failures a retry could help. A failed analysis
 /// request whose own target reports another engine and whose engine no node
-/// reports, whose target was removed, whose source revision is gone or whose demand moved on is neither counted,
-/// paged, reopened nor retried, and history calls it expected. An unknown
-/// inventory retires no engine, nor does a target missing from a known one.
+/// reports, whose target was removed, whose source revision is gone or whose
+/// demand moved on is neither counted, paged, reopened nor retried, and history
+/// calls it expected. An unknown inventory retires no engine, nor does a target
+/// missing from a known one.
 #[tokio::test]
 async fn dead_analysis_failures_leave_needs_attention_everywhere() {
     use plurx_core::store::{
