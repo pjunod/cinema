@@ -122,7 +122,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // DV packet sample (E-5738724726): that walk's cursor page, one more.
     // Authored HDR10+ (E-A5CB6B03B7): the check's candidate page: one more.
     // Fresh index files (E-D92D1C5E0C): discovery's committed fresh list: one more.
-    ("hiqlite_media.rs", 82),
+    // The audio sample-entry backfill's candidate page: one more.
+    ("hiqlite_media.rs", 83),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.

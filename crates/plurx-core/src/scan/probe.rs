@@ -3050,7 +3050,8 @@ mod namespace_tests {
                         continue;
                     }
                     assert!(
-                    key == "chapters" || key == "streams" || key.starts_with(super::APPLICATION_FIELD_PREFIX),
+                    matches!(key.as_str(), "chapters" | "format" | "streams")
+                        || key.starts_with(super::APPLICATION_FIELD_PREFIX),
                     "{}: probe_json path '$.{key}' is neither an FFprobe section nor an application graft",
                     path.display()
                 );

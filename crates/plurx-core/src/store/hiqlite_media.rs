@@ -3848,8 +3848,12 @@ impl MediaStore for HiqliteAuthStore {
                 })
             }
         }
+        // An empty page stamps the backfill done for good, and the cursor
+        // passes ids without revisiting them in a pass, so a lagging replica
+        // could leave a committed mislabelled row on direct play.
         Ok(self
             .client()
+            // authority: an empty page stamps the backfill done for good.
             .query_consistent_map::<StoredRow, _>(
                 "files_with_stored_audio_streams",
                 "SELECT id, path, size, mtime, probe_json, audio_streams FROM files \
