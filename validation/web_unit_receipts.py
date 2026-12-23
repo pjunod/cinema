@@ -81,7 +81,8 @@ CURRENT_JOB_SHA256 = '5ad83d776316d19926dbf833b362e31d2bf733d2100b8bdda408499a47
 # target of its own; no web recipe changes.
 # cluster-daemon-check also runs the two-node adaptive test; no web
 # command changes.
-MAKEFILE_SHA256 = '3cbc8f89f8736362e30ef2bbb2e36c8c65c5c581508007145788b3f9a8754e11'
+# Scrub previews add tests/web/scrub-preview.test.js to web-unit-check.
+MAKEFILE_SHA256 = '1226531ea13a976e1a695afbea32f55c76c09ffa822201cc20b99a27b4bc8cb5'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

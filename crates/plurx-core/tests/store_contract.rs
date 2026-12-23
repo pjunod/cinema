@@ -639,6 +639,7 @@ const MEDIA_METHODS: &[&str] = &[
     "merge_file_probe_content_encoding",
     "merge_file_probe_dv_levels",
     "files_missing_audio_equivalence",
+    "video_files_before",
     "files_missing_dv_levels",
     "files_missing_probe",
     "library_file_paths",
@@ -14690,6 +14691,72 @@ async fn replicated_subtitle_indexes_install_and_reopen() {
     }
 }
 
+/// A voter adds the queue maintenance indexes (standalone v168) to a catalog
+/// that predates them or holds one with other text, and reopening leaves
+/// all of them, none with the other text.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_maintenance_indexes_install_and_reopen() {
+    const NAMES: &str = "('background_job_waiters_retry_due','background_job_waiters_receipt_due','background_job_waiters_settled_at','background_job_waiters_delivery','background_jobs_retry_due','background_jobs_settled_at')";
+    const REPLACED: &str = "CREATE INDEX background_jobs_settled_at ON background_jobs(id)";
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("maintenance index client");
+    let telemetry = cluster._root.path().join("maintenance-indexes.db");
+    let indexes = || async {
+        let rows: Vec<I64Value> = client
+            .query_consistent_map(
+                format!("SELECT COUNT(*) AS value FROM sqlite_master WHERE type='index' AND name IN {NAMES} AND sql<>$1"),
+                hiqlite::params!(REPLACED),
+            )
+            .await
+            .expect("read the maintenance indexes");
+        rows[0].value
+    };
+    drop(
+        HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+            .await
+            .expect("bootstrap with the maintenance indexes"),
+    );
+    assert_eq!(indexes().await, 6, "bootstrap installs every index");
+
+    for (older, remaining) in [
+        (&["DROP INDEX background_job_waiters_retry_due"][..], 5),
+        (&["DROP INDEX background_jobs_settled_at", REPLACED][..], 5),
+    ] {
+        client
+            .txn(older.iter().map(|sql| (*sql, hiqlite::params!())))
+            .await
+            .expect("restore an older catalog")
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("commit the older catalog");
+        drop(
+            HiqliteAuthStore::open(client.clone(), &telemetry)
+                .await
+                .expect("strict open reads a catalog without the indexes"),
+        );
+        assert_eq!(indexes().await, remaining);
+        for _ in 0..2 {
+            drop(
+                HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+                    .await
+                    .expect("voter installs the maintenance indexes"),
+            );
+            assert_eq!(indexes().await, 6);
+        }
+    }
+}
+
 /// A voter adds the waiter consumer index (standalone v165) to a catalog that
 /// predates it, replaces a same-named index with other text, and reopening
 /// leaves exactly the committed statement.
@@ -23948,11 +24015,75 @@ fn contract_inventory_matches_every_store_method() {
     // in MEDIA_METHODS, covered on both backends by
     // fresh_index_files_follow_publication_and_settle_fenced. No new trait or
     // supertrait of `Store`.
-    assert_eq!(declared.len(), 705, "review the Store method count");
+    // 705 -> 706: `video_files_before` pages the catalogue newest first for
+    // the scrub preview sweep (E-DD5EFED2C1). Named in MEDIA_METHODS, covered
+    // on both backends by video_files_page_newest_first_with_a_picture_and_a_length.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 706, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
     );
+}
+
+#[tokio::test]
+async fn video_files_page_newest_first_with_a_picture_and_a_length() {
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Pages".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/pages".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Page fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let mut ids = Vec::new();
+        for (path, codec, duration_ms) in [
+            ("/pages/a.mkv", Some("h264"), Some(60_000)),
+            ("/pages/sound.flac", None, Some(60_000)),
+            ("/pages/unknown.mkv", Some("h264"), None),
+            ("/pages/b.mkv", Some("hevc"), Some(60_000)),
+            ("/pages/c.mkv", Some("hevc"), Some(60_000)),
+        ] {
+            let probe = ProbeResult {
+                video_codec: codec.map(Into::into),
+                duration_ms,
+                ..Default::default()
+            };
+            let id = store
+                .upsert_file(item, path, 10, 20, &probe)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"));
+            ids.push(id);
+        }
+        let page = |before: i64, limit: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                let files = store
+                    .video_files_before(before, limit)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: page: {error}"));
+                files.iter().map(|file| file.id).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(page(i64::MAX, 2).await, [ids[4], ids[3]], "{backend}");
+        assert_eq!(page(ids[3], 2).await, [ids[0]], "{backend}");
+        assert!(page(ids[0], 2).await.is_empty(), "{backend}");
+    })
+    .await;
 }
 
 #[tokio::test]

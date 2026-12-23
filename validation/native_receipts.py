@@ -169,7 +169,9 @@ BUILD_SPECS = {
     # its own; no native recipe changes.
     # cluster-daemon-check also runs the two-node adaptive test; no
     # native recipe changes.
-    'Makefile': '3cbc8f89f8736362e30ef2bbb2e36c8c65c5c581508007145788b3f9a8754e11',
+    # Scrub previews add their Node test to web-unit-check; no native recipe
+    # changes.
+    'Makefile': '1226531ea13a976e1a695afbea32f55c76c09ffa822201cc20b99a27b4bc8cb5',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

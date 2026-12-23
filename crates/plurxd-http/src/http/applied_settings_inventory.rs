@@ -43,6 +43,7 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("cluster_feature_facts.rs", "feature_toggles", 2, true),
     // The playback request path: preference reads.
     ("http/chapter_thumbs.rs", "enabled", 1, true),
+    ("http/scrub_previews.rs", "enabled", 1, true),
     (
         "http/internal_media.rs",
         "subtitle_cluster_source_enabled",
@@ -131,6 +132,30 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "enabled",
         "http/developer.rs",
         "chapter_thumbnails",
+    ),
+    (
+        "http/scrub_previews.rs",
+        "enabled",
+        "http/developer.rs",
+        "scrub_previews",
+    ),
+    (
+        "http/scrub_previews.rs",
+        "enabled",
+        "http/scrub_previews.rs",
+        "best_manifest",
+    ),
+    (
+        "http/scrub_previews.rs",
+        "enabled",
+        "http/scrub_previews.rs",
+        "peer_file",
+    ),
+    (
+        "http/scrub_previews.rs",
+        "enabled",
+        "http/scrub_previews.rs",
+        "sheet_for_file",
     ),
     (
         "http/internal_media.rs",

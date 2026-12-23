@@ -1662,6 +1662,17 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
             "/internal/media/fragment-index/abc123def456abc123def456abc123de",
         ),
         (Method::GET, "/internal/media/subtitle-source/7/2/webvtt"),
+        // Scrub previews: the peer reads, and the two viewer reads.
+        (Method::GET, "/internal/media/scrub-previews/7"),
+        (
+            Method::GET,
+            "/internal/media/scrub-previews/7/00112233aabbccdd/0",
+        ),
+        (Method::GET, "/api/v1/files/8/scrub-previews"),
+        (
+            Method::GET,
+            "/api/v1/files/8/scrub-previews/00112233aabbccdd/0",
+        ),
         (Method::POST, crate::subtitle_ranges::PATH),
         // The DV active-area timeline: a replica read, and a miss's levels
         // enqueue is a store write the learner's client sends to the leader.
@@ -10450,6 +10461,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "subtitle_cluster_sources",
             "subtitle_backfill",
             "chapter_thumbnails",
+            "scrub_previews",
             "dolby_vision_convert",
             "dolby_vision_hdr_processing",
             "dolby_vision_display_target",
@@ -10570,6 +10582,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
                     | "local_cache"
                     | "free_space"
                     | "chapter_thumbs_cache_space"
+                    | "scrub_previews_colour"
                     | "output_node_idle"
                     | "output_storage_ownership"
                     | "retention_same_filesystem"
@@ -10706,6 +10719,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "remote_placements",
             "rolling_contract_built",
             "runtime",
+            "scrub_previews_work",
             "server_preparation_is_real",
             "serving_cross_node",
             "serving_domain_readers",

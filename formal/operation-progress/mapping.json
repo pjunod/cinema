@@ -371,7 +371,7 @@
         "anchor": ".background_work_loop(std::sync::Arc::clone(&state.transcode)),",
         "scope": "item",
         "item": "#![cfg_attr(test, allow(clippy::disallowed_methods))] file > fn spawn_background_loops",
-        "item_sha256": "fe4fb059c76804e754f8ce40ae20c7ae99424f591c03b531c0fb445f8460a368"
+        "item_sha256": "44771d7b5be8bccbdb6f4fec98a20bdebc3ca1ca3b239b3182fe011e7cb52fbd"
       },
       {
         "table": "45 completion trigger updates waiter and parent job",

@@ -731,6 +731,7 @@ paths = [
   "crates/plurx-core/src/store/analysis_history_sweep_v2.sql",
   "crates/plurx-core/src/store/background_job_dispatch.rs",
   "crates/plurx-core/src/store/background_job_dispatch_expand.sql",
+  "crates/plurx-core/src/store/background_job_maintenance_indexes.rs",
   "crates/plurx-core/src/store/background_job_waiter_indexes.rs",
   "crates/plurxd/tests/cluster_activation.rs",
 ]
@@ -1349,6 +1350,12 @@ paths = [
   # cache, counted for the Developer card. Runtime work with no producer.
   "crates/plurxd-http/src/http/chapter_thumbs.rs",
   "crates/plurxd-media-core/src/playback_cache/chapter_thumbs.rs",
+  "crates/plurxd-http/src/http/scrub_previews.rs",
+  "crates/plurxd-http/src/http/scrub_previews/tests.rs",
+  "crates/plurxd-media-core/src/scrub_previews.rs",
+  "crates/plurxd-media-core/src/scrub_previews/sweep.rs",
+  "crates/plurxd-media-core/src/scrub_previews/sweep_tests.rs",
+  "crates/plurxd-media-core/src/still_picture.rs",
   "crates/plurxd-http/src/http/{cluster,background_jobs,internal_media_sessions,peer_transport}.rs",
   "deploy/plurx.example.toml",
 ]
@@ -1617,6 +1624,7 @@ paths = [
   "crates/plurx-core/examples/dv_target_fixtures.rs",
   "crates/plurxd-media-core/src/dv_report_lifetime.rs",
   "crates/plurx-pgs/**",
+  "crates/plurx-object-render/**",
   "fuzz/**",
   "scripts/fuzz-campaign",
   "scripts/fuzz-seeds",

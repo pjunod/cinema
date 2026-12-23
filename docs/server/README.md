@@ -16,6 +16,7 @@ is streamed (`streaming/`) and what is replicated (`cluster/`).
 | [SOURCE-CUSTODY-RECOVERY.md](SOURCE-CUSTODY-RECOVERY.md) | P42 physical recovery ledger: reader witnesses, host census and physical-stop proof. Superseded 2026-11-15 when lease expiry became the release; kept for history. | done |
 | [SOURCE-LEASE-TABLE-AND-NODE-CAPACITY-BUILD.md](SOURCE-LEASE-TABLE-AND-NODE-CAPACITY-BUILD.md) | Build plan and as-built record for source-lease steps 3 and 4: one `source_leases` table, per-node and per-domain source readers. | built |
 | [SOURCE-LEASE-AS-BUILT.md](SOURCE-LEASE-AS-BUILT.md) | As-built record of source-lease steps 3 and 4: every place the build differs from its plan, and why. | built |
+| [SCRUB-PREVIEWS.md](SCRUB-PREVIEWS.md) | How the seek bar gets its pictures: the idle sweep, storage, HDR and Dolby Vision colour, measured cost, clusters, sharing, downloads, and the rules every client follows. | built |
 | [SOURCE-LEASES-OPERATIONS.md](SOURCE-LEASES-OPERATIONS.md) | Operator guide: how source leases count per node and per storage domain, the reader settings, how to read Activity, and the metrics. | current |
 | [JOB-QUEUE-ROOT-CAUSE-AND-FIX.md](JOB-QUEUE-ROOT-CAUSE-AND-FIX.md) | November queue incident, recovered scan requests, cross-type scheduling, Activity completion rates, and remaining acceptance milestones. | open |
 | [STORAGE-DOMAINS-DEFERRED-APPLY-STATUS.md](STORAGE-DOMAINS-DEFERRED-APPLY-STATUS.md) | Deferred storage-domain implementation, ownership, review and qualification state. | built |
