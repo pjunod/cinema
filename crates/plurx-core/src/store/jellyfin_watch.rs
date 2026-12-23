@@ -178,9 +178,8 @@ pub struct JellyfinProgressWrite {
 /// FFprobe facts. plurx grafts its own measurements onto the stored document
 /// at any time (`crate::scan::probe::is_application_graft`), so root keys in
 /// that namespace never count, and chapters count only once both documents
-/// measured them. The commit-time counterpart of the comparison
-/// `plurxd_media::ffprobe_compare` makes; a play without a saved probe has
-/// nothing to compare.
+/// measured them. The Jellyfin surface applies this same rule (`same_probe`)
+/// before it gets here; a play without a saved probe has nothing to compare.
 macro_rules! negotiated_probe_sql {
     () => {
         "json_extract(json_extract(p.payload,'$.selection_json'),'$.source.probe')"

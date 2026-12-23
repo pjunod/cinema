@@ -1413,10 +1413,20 @@ async fn jellyfin_play_survives_a_grafted_measurement_and_refuses_a_changed_prob
         )
         .await
         .expect("changed probe");
-    assert_eq!(
-        play_event(&f, "/jellyfin/Sessions/Playing/Progress", play, Some(6000)).await,
-        StatusCode::CONFLICT
-    );
+    let (status, body) = status_of(
+        &f,
+        request(
+            "POST",
+            "/jellyfin/Sessions/Playing/Progress",
+            Some(&f.token),
+            json!({"UserId":f.user,"ItemId":f.item,"MediaSourceId":f.source,"PlaySessionId":play,
+                "PlayMethod":"DirectPlay","PositionTicks":6000 * 10_000}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("play probe changed"), "{body}");
 }
 async fn status_of(f: &PlaybackFixture, r: Request<Body>) -> (StatusCode, Vec<u8>) {
     let response = f.app.clone().oneshot(r).await.expect("response");
