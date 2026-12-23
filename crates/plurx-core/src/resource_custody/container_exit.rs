@@ -27,6 +27,54 @@ mod native;
 #[cfg(target_os = "linux")]
 pub(super) use native::close_previous;
 
+fn fixed_executable_binding(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix("software-avc-executable-sha256:") else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+/// The PID namespace and the executable of a job's root process.
+///
+/// A contained root, launched into a cgroup of its own, records neither. Its
+/// namespace is still known: a process creates children only in its own PID
+/// namespace or in one below it, and both end with the daemon that is their
+/// init. So the daemon's namespace stands for the root's, but only if
+/// `namespace_ended`. While the namespace exists the root may be alive, and no
+/// row names the cgroup to look in. The executable is then the source that the
+/// root's own path names.
+pub(super) fn recorded_root<'a>(
+    manifest: &'a v2::Manifest,
+    root: &'a PlannedMember,
+    daemon: &'a OwnerIdentity,
+    namespace_ended: bool,
+) -> Option<(&'a str, &'a str)> {
+    let (namespace, executable) = match &root.recovery {
+        RecoveryMethod::TrustedFixedSoftwareSameBootV1 {
+            pid_namespace,
+            executable_binding,
+        } => (pid_namespace, executable_binding),
+        RecoveryMethod::LiveOnly { reason }
+            if namespace_ended && reason == v2::FINITE_NATIVE_LIVE_ONLY_REASON =>
+        {
+            let executable = manifest.members.iter().find_map(|member| match member {
+                v2::MemberPlan::SourceV1 { slot, source }
+                    if slot.protected_paths == [root.locator.as_str()] =>
+                {
+                    Some(&source.source_association.media_file_id)
+                }
+                _ => None,
+            })?;
+            (daemon.platform_domain.namespace.as_ref()?, executable)
+        }
+        _ => return None,
+    };
+    fixed_executable_binding(executable).then_some((namespace, executable))
+}
+
 /// The end of the producer's root process, as the journal recorded that root.
 pub(super) struct EndedRoot {
     pub(super) member_id: Uuid,

@@ -71,7 +71,8 @@ fingerprint, so an edited audit fails. A different token, a non-init owner,
 an unknown boot or namespace, a witness registered or started earlier, and any
 graph with scratch, cgroup, tuner, remote or direct-source custody all stay
 held. A changed boot is not used. Native cgroup leaves are not P members; the
-native factory's clean-parent check fences them. The startup gate is unchanged.
+native factory's clean-parent check fences them. A start removes only the empty
+ones. The startup gate is unchanged.
 
 ## Historical storage and bridge record through b63cb217c
 
@@ -220,16 +221,36 @@ same data directory proves that the earlier one let go of the lock, and so
 ended. A data directory on a filesystem without working locks is unsafe. Two
 live daemons could open it, and the second would write off work that the first
 still does.
-What has scratch or output, a native root, hardware, a tuner or a remote attempt
-stays fully charged: files outlive the proof, and no row records the control
-group of a native root. A daemon that was not PID 1 proves nothing on the same
-boot.
+What has scratch or output, a contained root, hardware, a tuner or a remote
+attempt stays fully charged by this rule, because files outlive the proof. A
+daemon that was not PID 1 proves nothing on the same boot.
 
 **Amendment, 2026-12-23 — the output of an encode or a rolling copy whose
-container ended is removed at the next start.** This applies to an uncontained
-software root on the same boot, and only to removal: output of the ended run is
-never served or continued. The end of a PID namespace ends a root only if that
-root's own record names the namespace and the old daemon was its init.
+container ended is removed at the next start.** This applies to a software root
+on the same boot, and only to removal: output of the ended run is never served or
+continued. The old daemon must have been the init of the PID namespace that
+ended.
+
+An uncontained root's own record names its PID namespace, and that must be the
+one that ended. A contained root ("native" in the code: launched into a cgroup of
+its own below the delegated root, whatever it encodes) records neither its
+namespace nor its cgroup, only that its recovery is live-only. Its process is
+still known to have ended. A process creates children only in its own PID
+namespace or in one below it, and both end with the daemon that is their init.
+The daemon also compares the namespace of each contained process with its own
+right after the launch. If they differ or cannot be read, it records no process
+and cleans up as after any failed launch. So the end of the daemon's namespace is
+accepted for a contained root if the journal has its process, and nothing weaker
+is. After a daemon exit in a PID namespace that still exists the root stays held:
+the process may be alive, and no row says in which cgroup to look.
+
+At startup the daemon also removes the empty cgroups that earlier daemons left
+below the delegated root. It does this under the installation lock and before its
+first launch. The kernel refuses to remove a cgroup that has a process or a child
+cgroup, and the daemon ends no process to change that. The lock covers one
+installation, so **a delegated root belongs to one installation**. With two, one
+could remove the empty cgroup that the other is about to launch into, and that
+launch would fail.
 
 A restarted container has another mount namespace, so its start compares what a
 remount keeps: the inodes of the rendition root, the output directory and every
@@ -267,7 +288,8 @@ These stay held at every later start:
 | The disk of the rendition root has another block device number on the same boot | Another number is another disk | Attach the disk so that it gets the old number, and start again before a reboot |
 | The daemon ended between the removal and the commit, and the rendition root is itself the top of a mount with an anonymous device (btrfs subvolume, ZFS dataset, NFS, tmpfs) | The top directory of each such filesystem has the same inode, and the kernel reuses the device number. A missing directory then does not say whether the output is gone or another filesystem is mounted | Make the rendition root a directory below the mount, before the crash |
 | A write had already failed, a removal had an unknown result, or the output was being handed over for reuse | The record does not say what is on disk | None |
-| The process of the job was not recorded yet, the root is native, or the daemon was not PID 1 | Nothing proves that every process has ended | Run the daemon as PID 1, before the crash |
+| The process of the job was not recorded yet, or the daemon was not PID 1 | Nothing proves that every process has ended | Run the daemon as PID 1, before the crash |
+| A contained job whose daemon ended in a PID namespace that still exists | The process may be alive, and no row names its cgroup | Run the daemon as PID 1, before the crash |
 | Anything after a reboot, and finished output after a container restart | Not part of this change | None |
 
 No supported action releases the charge of a job that is held for good. Do not

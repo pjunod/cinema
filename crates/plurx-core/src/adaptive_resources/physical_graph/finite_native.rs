@@ -16,6 +16,8 @@ pub(in crate::adaptive_resources) struct NativeRootEntry<'a> {
     pub limits: NativeDomainLimits,
     pub deadline: Instant,
     pub continuous: Option<&'a ContinuousDeadline>,
+    /// The daemon's PID namespace as its journal owner records it.
+    pub pid_namespace: Option<&'a str>,
 }
 
 #[cfg(all(test, feature = "fixtures", target_arch = "x86_64"))]
@@ -34,6 +36,15 @@ impl NativeRootEntry<'_> {
             Ok(())
         }
     }
+}
+
+/// A later daemon takes the end of this daemon's PID namespace for the end of
+/// its contained processes, so a process that is not known to be in it must
+/// not be recorded. A daemon without a recorded namespace gets no such proof.
+fn shares_pid_namespace(recorded: Option<&str>, pid: u32) -> bool {
+    recorded.is_none_or(|recorded| {
+        crate::resource_custody::recovery::pid_namespace_token(pid).as_deref() == Some(recorded)
+    })
 }
 
 pub(super) struct NativeSetup {
@@ -314,6 +325,11 @@ fn enter_original_root(
     root.control = job.registered_control();
     owned.job = Some(job);
     owned.child.install_native_pipes()?;
+    if !shares_pid_namespace(request.pid_namespace, pid) {
+        return Err(io::Error::other(
+            "original native root is not in the PID namespace of its daemon",
+        ));
+    }
     Ok(root)
 }
 

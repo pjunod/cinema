@@ -264,3 +264,58 @@ fn only_the_recorded_output_on_the_mount_of_its_root_is_removable() {
     ));
     assert!(!expected.is_file(&child, "seg00001.m4s", &file));
 }
+
+/// The root of a job whose daemon's PID namespace `ended`, or still exists.
+#[test]
+fn a_contained_root_ends_only_with_its_daemons_namespace() {
+    let daemon = planning_exit::tests::init_owner("7:4026532757", 1);
+    let binding = format!("software-avc-executable-sha256:{}", "1".repeat(64));
+    let (mut manifest, _, _) = v2::tests::never_acquired_v3_fixture();
+    let v2::MemberPlan::LegacyV1 { planned } = &mut manifest.members[0] else {
+        unreachable!()
+    };
+    planned.locator = "/fixture/ffmpeg".into();
+    let mut root = planned.clone();
+    let v2::MemberPlan::SourceV1 { slot, source } = &mut manifest.members[1] else {
+        unreachable!()
+    };
+    slot.protected_paths = vec![root.locator.clone()];
+    source.source_association.media_file_id = binding.clone();
+    let recorded = |root: &PlannedMember, daemon: &OwnerIdentity, ended| {
+        recorded_root(&manifest, root, daemon, ended)
+            .map(|(namespace, executable)| (namespace.to_owned(), executable.to_owned()))
+    };
+    let known = |namespace: &str| Some((namespace.to_owned(), binding.clone()));
+
+    root.recovery = RecoveryMethod::LiveOnly {
+        reason: v2::FINITE_NATIVE_LIVE_ONLY_REASON.into(),
+    };
+    assert_eq!(recorded(&root, &daemon, true), known("7:4026532757"));
+    // Another daemon in the same namespace: the process may have survived.
+    assert_eq!(recorded(&root, &daemon, false), None);
+    let mut unknown = daemon.clone();
+    unknown.platform_domain.namespace = None;
+    assert_eq!(recorded(&root, &unknown, true), None);
+    let mut other = root.clone();
+    other.locator = "/fixture/other".into();
+    assert_eq!(recorded(&other, &daemon, true), None);
+
+    // Older releases compare the whole reason too.
+    for reason in [
+        "fixed software VOD root namespace unavailable",
+        "original native domain authority is live-only.",
+    ] {
+        root.recovery = RecoveryMethod::LiveOnly {
+            reason: reason.into(),
+        };
+        assert_eq!(recorded(&root, &daemon, true), None, "{reason}");
+    }
+
+    // An uncontained root names its own namespace, whichever way it ended.
+    root.recovery = RecoveryMethod::TrustedFixedSoftwareSameBootV1 {
+        pid_namespace: "7:1".into(),
+        executable_binding: binding.clone(),
+    };
+    assert_eq!(recorded(&root, &daemon, true), known("7:1"));
+    assert_eq!(recorded(&root, &daemon, false), known("7:1"));
+}

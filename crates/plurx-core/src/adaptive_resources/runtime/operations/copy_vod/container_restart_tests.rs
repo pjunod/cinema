@@ -1,16 +1,19 @@
 //! A software encode or a rolling copy whose container is killed while its
 //! output is on disk. Each daemon here is a separate process in a real PID and
 //! mount namespace, so every proof compares facts that the kernel supplied.
+//!
+//! The contained jobs run in a cgroup of their own. They need a delegated
+//! cgroup that no other test uses at the same time, and a user other than root.
 use super::*;
 use crate::adaptive_resources::runtime::finite_vod::{
-    cleanup_tests::original_software_fixture_with_producer, SoftwareVodEvent,
+    cleanup_tests::original_software_fixture_selected, SoftwareVodEvent,
 };
 use crate::adaptive_resources::runtime::operations::{
     finite_retirement_reader_tests::complete_output_plan,
     native_result_fixture::{Gate, Kind},
 };
 use crate::adaptive_resources::runtime::{daemon_owner, tests::options};
-use crate::pid_namespace_fixture::{spawn, Container};
+use crate::pid_namespace_fixture::{spawn, spawn_unprivileged, Container};
 use crate::resource_custody::InstallationContext;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -23,6 +26,22 @@ const STEP: &str = "PLURX_CONTAINER_RESTART_STEP";
 const STOP: &str = "PLURX_CONTAINER_RESTART_STOP";
 /// What fails in its removal (`container_exit::tests`).
 const FAIL: &str = "PLURX_CONTAINER_RESTART_FAIL";
+/// The delegated cgroup of a daemon that contains its jobs.
+const CONTAINED: &str = "PLURX_CONTAINER_RESTART_CONTAINED";
+
+fn contained() -> Option<PathBuf> {
+    std::env::var_os(CONTAINED).map(PathBuf::from)
+}
+
+fn leaves(delegated: &Path) -> usize {
+    std::fs::read_dir(delegated)
+        .expect("delegated cgroup")
+        .filter(|entry| {
+            let name = entry.as_ref().expect("cgroup entry").file_name();
+            name.to_string_lossy().starts_with("plurx-")
+        })
+        .count()
+}
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(90)
@@ -54,6 +73,9 @@ fn container_restart_process_entry() {
         let status = step(&root, inner).status().expect("daemon under a shim");
         std::process::exit(status.code().unwrap_or(1));
     }
+    if name == "restart-in-place" {
+        restart_in_place(&root);
+    }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -66,6 +88,7 @@ fn container_restart_process_entry() {
                 "settle" => settle(&root).await,
                 "replay" => replay(&root),
                 "failed-removal" => failed_removal(&root).await,
+                "launch-elsewhere" => launch_elsewhere(&root).await,
                 held => hold(&root, held.strip_prefix("hold:").expect("a known step")).await,
             }
         });
@@ -78,7 +101,7 @@ fn moment(writer: &str) -> &str {
 
 async fn encode(root: &Path, moment: &str) {
     let (runtime, mut owner, preparation, member) =
-        original_software_fixture_with_producer(root, complete_output_plan());
+        original_software_fixture_selected(root, complete_output_plan(), contained().as_deref());
     let mut events = owner.take_events().expect("producer events");
     owner.start(deadline()).await.expect("software encode");
     loop {
@@ -106,13 +129,41 @@ async fn encode(root: &Path, moment: &str) {
     wait_in(moment, root, &runtime, &preparation, member, init, output).await;
 }
 
-async fn copy(root: &Path, moment: &str) {
+async fn prepared_copy(
+    root: &Path,
+) -> (
+    Arc<NodeResourceRuntime>,
+    crate::adaptive_resources::runtime::copy_vod::CopyVodOwner,
+    OwnedPreparation,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(delegated) = contained() {
+        let limits =
+            crate::process::containment::NativeDomainLimits::new(128 * 1024 * 1024, 16).unwrap();
+        return super::runtime_tests::native_copy_fixture(root, &delegated, limits, true).await;
+    }
     let (runtime, request) = super::physical_tests::positive_publication_request(root).await;
-    let mut owner = runtime
+    let owner = runtime
         .prepare_copy_vod(request, deadline())
         .await
         .expect("rolling copy");
     let preparation = NodeResourceRuntime::fixture_copy_original_preparation(&owner);
+    (runtime, owner, preparation)
+}
+
+async fn copy(root: &Path, moment: &str) {
+    let (runtime, mut owner, preparation) = prepared_copy(root).await;
+    if moment == "unobserved" {
+        // The journal is the same before the launch and until it has the
+        // process: the root is armed and nothing says whether it runs.
+        let gate = runtime.fixture_pause_copy_start(CopyStartFixtureStage::RootArmed);
+        let mut start = Box::pin(owner.start(deadline()));
+        tokio::select! {
+            result = &mut start => panic!("the launch was not held: {result:?}"),
+            () = gate.reached() => {}
+        }
+        wait_for_the_kill(root).await;
+    }
     owner.start(deadline()).await.expect("copy producer");
     let member = {
         let bundle = preparation.state.lock().await;
@@ -332,6 +383,64 @@ async fn wait_for_the_kill(root: &Path) {
     std::future::pending::<()>().await;
 }
 
+/// A daemon that launches into another PID namespace than its own. The end of
+/// that process would not follow from the daemon's, so it is not recorded.
+async fn launch_elsewhere(root: &Path) {
+    let delegated = contained().expect("a delegated cgroup");
+    let (runtime, mut owner, _preparation, _) =
+        original_software_fixture_selected(root, complete_output_plan(), Some(&delegated));
+    // SAFETY: changes only where this one thread puts its next children.
+    let unshared = crate::process::run_on_owner(|| unsafe { libc::unshare(libc::CLONE_NEWPID) });
+    assert_eq!(unshared.expect("the launching thread"), 0);
+    let error = owner
+        .start(deadline())
+        .await
+        .expect_err("a process in another namespace");
+    assert_eq!(
+        error.into_io_error().to_string(),
+        "original native root is not in the PID namespace of its daemon"
+    );
+    let ended = deadline();
+    while leaves(&delegated) != 0 {
+        assert!(Instant::now() < ended, "the process was not cleaned up");
+        // As after any launch that failed once the process existed.
+        let _ = owner.prepare_cancel(deadline()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let recorded: i64 = journal(root)
+        .query_row(
+            "SELECT COUNT(*) FROM members WHERE identity_json LIKE '%creation_marker%'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the members");
+    assert_eq!(recorded, 0, "the process is not in the journal");
+    assert_ne!(row(root).0, "settled");
+    assert_eq!(runtime.accounting().expect("held").unknown_held, 1);
+}
+
+/// This init outlives a daemon that is killed, and starts the next one in the
+/// same PID namespace.
+fn restart_in_place(root: &Path) -> ! {
+    assert_eq!(std::process::id(), 1);
+    let mut daemon = step(root, "encode").spawn().expect("first daemon");
+    let deadline = deadline();
+    while !root.join("ready").exists() {
+        assert!(Instant::now() < deadline, "the daemon never became ready");
+        assert!(daemon.try_wait().expect("daemon status").is_none());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    daemon.kill().expect("kill the daemon alone");
+    daemon.wait().expect("the first daemon's end");
+    // Its encoder ends with it here, but nothing in the journal says so.
+    // SAFETY: waits for the orphans that this init inherited.
+    while unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) } > 0 {}
+    let status = step(root, "hold:same-namespace")
+        .status()
+        .expect("next daemon");
+    std::process::exit(status.code().unwrap_or(1));
+}
+
 fn reopen(root: &Path) -> NodeResourceRuntime {
     // The two fixtures name their nodes differently. A restart keeps the name.
     let (node, cluster): (String, String) = journal(root)
@@ -341,7 +450,7 @@ fn reopen(root: &Path) -> NodeResourceRuntime {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .expect("the first daemon");
-    NodeResourceRuntime::open_with_rendition_root(
+    let mut runtime = NodeResourceRuntime::open_with_rendition_root(
         options(
             root,
             daemon_owner(node, cluster),
@@ -349,7 +458,15 @@ fn reopen(root: &Path) -> NodeResourceRuntime {
         ),
         root.join("renditions"),
     )
-    .expect("the restarted daemon opens")
+    .expect("the restarted daemon opens");
+    if let Some(delegated) = contained() {
+        runtime
+            .configure_finite_native_root(Some(delegated.clone()), None)
+            .expect("native startup");
+        assert!(runtime.has_finite_native_root());
+        assert_eq!(leaves(&delegated), 0, "the ended daemon's cgroup is gone");
+    }
+    runtime
 }
 
 fn journal(root: &Path) -> rusqlite::Connection {
@@ -492,7 +609,7 @@ async fn hold(root: &Path, kind: &str) {
     let renditions = root.join("renditions");
     let child = output_directory(root);
     match kind {
-        "owner-not-init" => {}
+        "owner-not-init" | "unobserved" | "same-namespace" => {}
         "restarted-daemon-not-init" => assert_ne!(std::process::id(), 1),
         "replaced-directory" => {
             let original = root.join("original");
@@ -564,18 +681,25 @@ async fn hold(root: &Path, kind: &str) {
 
 /// Run `writer` in a container until its output is on disk, then kill it.
 fn killed_container(writer: &str) -> (tempfile::TempDir, Container) {
+    let root = installation();
+    let container = kill_with_output(root.path(), spawn(&mut step(root.path(), writer)));
+    // The container keeps its namespace token from being reused.
+    (root, container)
+}
+
+fn installation() -> tempfile::TempDir {
     let parent =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/container-restart-fixtures");
     std::fs::create_dir_all(&parent).expect("fixture parent");
-    let root = tempfile::tempdir_in(parent.canonicalize().expect("canonical parent"))
-        .expect("installation");
-    let mut container = spawn(&mut step(root.path(), writer));
-    container.kill_when(&root.path().join("ready"));
-    let bystander = root.path().join("renditions/bystander");
+    tempfile::tempdir_in(parent.canonicalize().expect("canonical parent")).expect("installation")
+}
+
+fn kill_with_output(root: &Path, mut container: Container) -> Container {
+    container.kill_when(&root.join("ready"));
+    let bystander = root.join("renditions/bystander");
     std::fs::create_dir(&bystander).expect("another job's directory");
     std::fs::write(bystander.join("init.mp4"), b"not ours").expect("another job's file");
-    // The container keeps its namespace token from being reused.
-    (root, container)
+    container
 }
 
 /// Start the daemon again and kill it at `moment` of its removal.
@@ -718,4 +842,82 @@ fn an_unproven_end_or_another_identity_keeps_the_output_and_its_charge() {
         let (root, _first) = killed_container(writer);
         restart(root.path(), restarted);
     }
+}
+
+/// The delegated cgroup, or the reason why this host cannot run these tests.
+#[cfg(target_arch = "x86_64")]
+fn delegated() -> PathBuf {
+    let delegated = PathBuf::from(std::env::var_os("PLURX_TEST_FINITE_NATIVE_ROOT").expect(
+        "PLURX_TEST_FINITE_NATIVE_ROOT has to name a delegated cgroup v2 directory with finite \
+         memory.max and pids.max and with both controllers enabled for its children",
+    ));
+    crate::process::contained_launch::finite_native_startup_available()
+        .expect("this host contains native processes");
+    crate::process::containment::NativeDomainRoot::probe_finite_startup(&delegated)
+        .expect("a usable delegated cgroup");
+    assert_eq!(leaves(&delegated), 0, "no other user of the cgroup");
+    delegated
+}
+
+#[cfg(target_arch = "x86_64")]
+fn restart_contained(root: &Path, delegated: &Path, name: &str) {
+    let status = spawn_unprivileged(step(root, name).env(CONTAINED, delegated), false).wait();
+    assert!(status.success(), "{name}: the restarted daemon failed");
+}
+
+#[cfg(target_arch = "x86_64")]
+fn killed_contained(writer: &str, delegated: &Path) -> (tempfile::TempDir, Container) {
+    let root = installation();
+    let container = spawn_unprivileged(step(root.path(), writer).env(CONTAINED, delegated), false);
+    let container = kill_with_output(root.path(), container);
+    (root, container)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+fn output_of_a_killed_contained_job_is_removed_and_its_charge_returned() {
+    let delegated = delegated();
+    for writer in [
+        "encode",
+        "encode+write",
+        "encode+reader",
+        "copy",
+        "copy+write",
+        "copy+read",
+    ] {
+        let (root, _first) = killed_contained(writer, &delegated);
+        assert_eq!(leaves(&delegated), 1, "{writer}: it ran in its own cgroup");
+        restart_contained(root.path(), &delegated, "settle");
+        only_the_bystander_is_left(root.path(), writer);
+        restart_contained(root.path(), &delegated, "replay");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+fn a_contained_job_without_a_proof_of_its_end_stays_held() {
+    let delegated = delegated();
+    for (writer, restarted) in [
+        ("shim:encode", "hold:owner-not-init"),
+        ("encode", "shim:hold:restarted-daemon-not-init"),
+        ("copy+unobserved", "hold:unobserved"),
+    ] {
+        let (root, _first) = killed_contained(writer, &delegated);
+        restart_contained(root.path(), &delegated, restarted);
+    }
+    let root = installation();
+    restart_contained(root.path(), &delegated, "restart-in-place");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+fn a_contained_process_in_another_pid_namespace_is_never_recorded() {
+    let delegated = delegated();
+    let root = installation();
+    let mut daemon = step(root.path(), "launch-elsewhere");
+    let status = spawn_unprivileged(daemon.env(CONTAINED, &delegated), true).wait();
+    assert!(status.success());
 }

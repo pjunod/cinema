@@ -93,13 +93,58 @@ unsafe fn supervise(init: libc::pid_t, report: RawFd, release: RawFd) -> ! {
 
 /// Start `command` as PID 1 of a new container.
 pub(crate) fn spawn(command: &mut Command) -> Container {
+    spawn_as(command, (0, 0), false)
+}
+
+/// The same, with the caller's user in the container instead of root. Native
+/// containment refuses to run as root. With `may_unshare`, the daemon keeps the
+/// right to create namespaces, which this user loses otherwise.
+#[cfg(all(feature = "fixtures", target_arch = "x86_64"))]
+pub(crate) fn spawn_unprivileged(command: &mut Command, may_unshare: bool) -> Container {
+    // SAFETY: getters without arguments.
+    let user = unsafe { (libc::geteuid(), libc::getegid()) };
+    assert_ne!(
+        user.0, 0,
+        "native containment has to be tested as a non-root user"
+    );
+    spawn_as(command, user, may_unshare)
+}
+
+/// Keep `CAP_SYS_ADMIN`, and nothing else, across the exec of another user than
+/// root.
+///
+/// # Safety
+/// Only in a forked child that is about to exec.
+unsafe fn keep_admin_right() -> std::io::Result<()> {
+    const VERSION_3: u32 = 0x2008_0522;
+    const SYS_ADMIN: u32 = 21;
+    let header = [VERSION_3, 0];
+    // Effective, permitted and inheritable, for the low and the high word.
+    let bit = 1_u32 << SYS_ADMIN;
+    let sets = [bit, bit, bit, 0, 0, 0];
+    let set = libc::syscall(libc::SYS_capset, header.as_ptr(), sets.as_ptr());
+    check(if set < 0 { -1 } else { 0 })?;
+    check(libc::prctl(
+        libc::PR_CAP_AMBIENT,
+        libc::PR_CAP_AMBIENT_RAISE,
+        SYS_ADMIN as libc::c_ulong,
+        0,
+        0,
+    ))
+}
+
+fn spawn_as(
+    command: &mut Command,
+    inside: (libc::uid_t, libc::gid_t),
+    may_unshare: bool,
+) -> Container {
     let (read_report, write_report) = pipe();
     let (read_release, write_release) = pipe();
     let (report, release) = (write_report.as_raw_fd(), read_release.as_raw_fd());
     // SAFETY: getters without arguments.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    let uid_map = format!("0 {uid} 1\n").into_bytes();
-    let gid_map = format!("0 {gid} 1\n").into_bytes();
+    let uid_map = format!("{} {uid} 1\n", inside.0).into_bytes();
+    let gid_map = format!("{} {gid} 1\n", inside.1).into_bytes();
     // SAFETY: the closure runs in the forked child before exec. It makes only
     // async-signal-safe calls and allocates nothing.
     unsafe {
@@ -143,7 +188,14 @@ pub(crate) fn spawn(command: &mut Command) -> Container {
                     libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
                     std::ptr::null(),
                 )),
-            )
+            )?;
+            if may_unshare {
+                step(
+                    "namespace fixture: cannot keep CAP_SYS_ADMIN\n",
+                    keep_admin_right(),
+                )?;
+            }
+            Ok(())
         });
     }
     let supervisor = command.spawn().unwrap_or_else(|error| {

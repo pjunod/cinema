@@ -612,16 +612,6 @@ impl PositivePreviousRootExit {
     }
 }
 
-fn fixed_executable_binding(value: &str) -> bool {
-    let Some(hex) = value.strip_prefix("software-avc-executable-sha256:") else {
-        return false;
-    };
-    hex.len() == 64
-        && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
 fn fixed_root_task_relation(
     root: &PlannedMember,
     slot: &v2::MemberSlot,
@@ -676,6 +666,16 @@ pub(super) fn rolling_copy_local_output<'a>(
     graph_id: Uuid,
     installation_id: Uuid,
 ) -> Option<&'a std::path::Path> {
+    local_copy_output(manifest, owner, graph_id, installation_id, false)
+}
+
+fn local_copy_output<'a>(
+    manifest: &'a v2::Manifest,
+    owner: &OwnerIdentity,
+    graph_id: Uuid,
+    installation_id: Uuid,
+    namespace_ended: bool,
+) -> Option<&'a std::path::Path> {
     let (scratch_member, scratch) = rolling_copy_scratch(manifest)?;
     if manifest.graph_id.uuid() != graph_id
         || manifest.owner_id.uuid() != owner.owner_id
@@ -693,19 +693,13 @@ pub(super) fn rolling_copy_local_output<'a>(
         }
         _ => None,
     })?;
-    let RecoveryMethod::TrustedFixedSoftwareSameBootV1 {
-        pid_namespace,
-        executable_binding,
-    } = &root.recovery
-    else {
-        return None;
-    };
+    let (pid_namespace, executable_binding) =
+        super::container_exit::recorded_root(manifest, root, owner, namespace_ended)?;
     if root.maximum_cardinality != 1
         || root.domain != "local_process_observation_v1"
         || root.owned_by.is_some()
         || !root.depends_on.is_empty()
-        || owner.platform_domain.namespace.as_ref() != Some(pid_namespace)
-        || !fixed_executable_binding(executable_binding)
+        || owner.platform_domain.namespace.as_deref() != Some(pid_namespace)
     {
         return None;
     }
@@ -843,16 +837,10 @@ pub(crate) fn prove_previous_fixed_root_exit(
     {
         return Err(unavailable());
     }
-    let RecoveryMethod::TrustedFixedSoftwareSameBootV1 {
-        pid_namespace,
-        executable_binding,
-    } = &root.recovery
-    else {
-        return Err(unavailable());
-    };
-    if !fixed_executable_binding(executable_binding) {
-        return Err(unavailable());
-    }
+    let namespace_ended = matches!(daemon_end, PreviousInstanceEnd::NamespaceExtinct(_));
+    let (pid_namespace, executable_binding) =
+        super::container_exit::recorded_root(manifest, root, old_owner, namespace_ended)
+            .ok_or_else(unavailable)?;
     let root_record = members
         .iter()
         .find(|member| member.envelope.planned.member_id() == root.member_id)
@@ -975,12 +963,13 @@ pub(crate) fn prove_previous_fixed_root_exit(
         // have started. Its rendition has a recipe key of its own.
         #[cfg(target_os = "linux")]
         (v2::VodActor::RollingCopyV1, v2::scratch::OutputNamingV1::CopyRollingV1) => {
-            matches!(daemon_end, PreviousInstanceEnd::NamespaceExtinct(_))
-                && rolling_copy_local_output(
+            namespace_ended
+                && local_copy_output(
                     manifest,
                     old_owner,
                     record.graph_id,
                     recovered.installation_id,
+                    namespace_ended,
                 )
                 .is_some()
         }
@@ -1016,15 +1005,15 @@ pub(crate) fn prove_previous_fixed_root_exit(
         installation_id: recovered.installation_id,
         obligation_id,
         graph_id: record.graph_id,
-        daemon_end,
         current_owner: options.owner.clone(),
         root_member_id: root.member_id,
         pid: process.pid,
         creation_marker,
-        pid_namespace: pid_namespace.clone(),
-        executable_binding: executable_binding.clone(),
+        pid_namespace: pid_namespace.to_owned(),
+        executable_binding: executable_binding.to_owned(),
         previous_holder,
         previous_holder_exit,
+        daemon_end,
     })
 }
 
@@ -1635,6 +1624,17 @@ mod namespace_tests {
             rolling_copy_local_output(&manifest, &owner, graph_id.uuid(), installation),
             Some(std::path::Path::new("/cache/film")),
         );
+        let mut contained = manifest.clone();
+        let v2::MemberPlan::LegacyV1 { planned } = &mut contained.members[0] else {
+            unreachable!();
+        };
+        planned.recovery = RecoveryMethod::LiveOnly {
+            reason: v2::FINITE_NATIVE_LIVE_ONLY_REASON.into(),
+        };
+        let contained =
+            |ended| local_copy_output(&contained, &owner, graph_id.uuid(), installation, ended);
+        assert_eq!(contained(true), Some(std::path::Path::new("/cache/film")));
+        assert_eq!(contained(false), None);
         let v2::MemberPlan::SourceV1 { source, .. } = &mut manifest.members[4] else {
             unreachable!();
         };

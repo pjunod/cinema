@@ -21,7 +21,7 @@ async fn original(root: &Path) -> (Arc<NodeResourceRuntime>, CopyVodOwner, Owned
 const MAX_NATIVE_COPY_TEST_FILE: usize = 4 * 1024 * 1024;
 
 #[cfg(target_arch = "x86_64")]
-async fn native_copy_fixture(
+pub(super) async fn native_copy_fixture(
     root: &Path,
     delegated: &Path,
     limits: crate::process::containment::NativeDomainLimits,

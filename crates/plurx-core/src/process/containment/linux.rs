@@ -15,6 +15,7 @@ const MEMBERSHIP_READ_LIMIT: usize = 4096;
 const MOUNTINFO_READ_LIMIT: usize = 131072;
 const PROCS_READ_LIMIT: usize = 65536;
 const CONTROL_FILES: usize = 11;
+const LEAF_PREFIX: &str = "plurx-";
 
 fn refuse(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -354,6 +355,58 @@ impl NativeDomainRoot {
         closed.and(observed)
     }
 
+    /// Startup only, under the installation lock and before this daemon's
+    /// first launch: remove the empty leaves of earlier daemons, which a crash
+    /// leaves behind. The kernel refuses to remove a cgroup with a process or a
+    /// child in it, and nothing here ends one.
+    ///
+    /// The lock covers one installation. A second one with the same delegated
+    /// root could lose the leaf that it is about to launch into.
+    pub(crate) fn remove_ended_leaves(path: &Path) -> io::Result<usize> {
+        let root = PinnedDirectory::open(path)?;
+        let removed = (|| {
+            root.verify()?;
+            // Hold the slots, so that this process creates no leaf meanwhile.
+            let slots = factory_slots();
+            if slots
+                .iter()
+                .flatten()
+                .any(|slot| slot.root == root.identity)
+            {
+                return Ok(0);
+            }
+            let mut removed = 0;
+            let listing = format!("/proc/self/fd/{}", root.directory.as_raw_fd());
+            for entry in std::fs::read_dir(listing)? {
+                let name = entry?.file_name();
+                let ours = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(LEAF_PREFIX))
+                    .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok());
+                if !ours {
+                    continue;
+                }
+                let name = CString::new(name.as_bytes()).map_err(|_| refuse("NUL in leaf name"))?;
+                if unsafe {
+                    libc::unlinkat(
+                        root.directory.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    )
+                } == 0
+                {
+                    removed += 1;
+                } else {
+                    let error = io::Error::last_os_error();
+                    tracing::warn!(leaf = ?name, %error, "a native cgroup of an earlier daemon stays");
+                }
+            }
+            Ok(removed)
+        })();
+        let closed = root.close();
+        closed.and(removed)
+    }
+
     pub(crate) fn open_finite(
         explicit_root: &Path,
         expected_identity: NativeDomainIdentity,
@@ -462,8 +515,8 @@ impl NativeDomainRoot {
             }
         }
         require_exact_memory_pages(limits.memory_bytes())?;
-        let name =
-            CString::new(format!("plurx-{}", uuid::Uuid::new_v4())).expect("UUID has no NUL");
+        let name = CString::new(format!("{LEAF_PREFIX}{}", uuid::Uuid::new_v4()))
+            .expect("UUID has no NUL");
         // Reserve all duplications before creating a kernel object.
         let root = self.root.duplicate()?;
         let namespace = self.namespace.try_clone()?;
@@ -2193,6 +2246,48 @@ mod tests {
         assert_eq!(proof.identity(), domain.identity());
         domain.remove_extinct(proof).unwrap();
         assert!(domain.try_extinction().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires explicit writable delegated cgroup2 root; run with PLURX_TEST_CGROUP_ROOT and --ignored"]
+    fn a_start_removes_only_the_empty_leaves_of_earlier_daemons() {
+        let _serial = FACTORY_TEST_LOCK.lock().unwrap();
+        let path =
+            std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("explicit delegated root required");
+        let path = Path::new(&path);
+        let leaf = || path.join(format!("{LEAF_PREFIX}{}", uuid::Uuid::new_v4()));
+        let (empty, parent, populated) = (leaf(), leaf(), leaf());
+        let foreign = path.join(format!("{LEAF_PREFIX}operator"));
+        for directory in [&empty, &parent, &populated, &foreign] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::create_dir(parent.join("child")).unwrap();
+        let mut process = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        std::fs::write(populated.join("cgroup.procs"), process.id().to_string()).unwrap();
+
+        // A leaf that this process still owns says that it is not starting.
+        let root = NativeDomainRoot::open(path).unwrap();
+        let domain = root
+            .create_domain(NativeDomainLimits::new(64 * 1024 * 1024, 8).unwrap())
+            .unwrap();
+        assert_eq!(NativeDomainRoot::remove_ended_leaves(path).unwrap(), 0);
+        assert!(empty.exists());
+        drop(domain);
+
+        let removed = NativeDomainRoot::remove_ended_leaves(path);
+        let alive = process.try_wait().unwrap().is_none();
+        let left = [&empty, &parent, &populated, &foreign].map(|directory| directory.exists());
+        process.kill().unwrap();
+        process.wait().unwrap();
+        for directory in [&parent.join("child"), &parent, &populated, &foreign] {
+            let _ = std::fs::remove_dir(directory);
+        }
+        assert_eq!(removed.unwrap(), 1);
+        assert!(alive, "nothing ends a process");
+        assert_eq!(left, [false, true, true, true]);
     }
 
     #[test]

@@ -34,6 +34,15 @@ impl Job {
     /// An encode, or a rolling copy, whose process runs and whose output
     /// directory exists.
     fn started(copy: bool) -> Self {
+        Self::launched(copy, "not a hostile-descendant proof", true)
+    }
+
+    /// The same, launched into a cgroup of its own.
+    fn contained(copy: bool) -> Self {
+        Self::launched(copy, v2::FINITE_NATIVE_LIVE_ONLY_REASON, true)
+    }
+
+    fn launched(copy: bool, reason: &str, observed: bool) -> Self {
         let owner = init_owner("7:4026532757", 89_914_803);
         let mut fixture = fixture_for(false, owner.clone(), &[]);
         let (manifest, _, _) = v2::tests::never_acquired_v3_fixture();
@@ -50,6 +59,12 @@ impl Job {
                 ),
         )
         .unwrap();
+        let v2::MemberPlan::LegacyV1 { planned } = &mut manifest.members[0] else {
+            unreachable!()
+        };
+        planned.recovery = RecoveryMethod::LiveOnly {
+            reason: reason.into(),
+        };
         let v2::MemberPlan::ScratchAssetsV3 { slot, plan } = &mut manifest.members[2] else {
             unreachable!()
         };
@@ -101,6 +116,12 @@ impl Job {
             unreachable!()
         };
         let root = root.clone();
+        assert_eq!(
+            root.recovery,
+            RecoveryMethod::LiveOnly {
+                reason: reason.into()
+            }
+        );
         let Command::PrepareTyped { batch, .. } = &mut fixture.command.command else {
             unreachable!()
         };
@@ -126,6 +147,9 @@ impl Job {
             members: manifest.members.iter().map(|m| m.member_id()).collect(),
         });
         job.create_directory();
+        if !observed {
+            return job;
+        }
         job.change(Mutation::RecordTypedAcquired {
             envelope: v2::Envelope {
                 version: 2,
@@ -507,6 +531,39 @@ fn the_output_of_an_ended_container_is_retired_and_settled_in_one_transaction() 
         job.publish(OutputKey::Init);
         job.publish(OutputKey::Segment { index: 0 });
         job.assert_settles("quiet output");
+    }
+}
+
+#[test]
+fn the_output_of_a_contained_job_is_retired_and_settled() {
+    for copy in [false, true] {
+        Job::contained(copy).assert_settles("no output yet");
+        let mut job = Job::contained(copy);
+        job.publish(OutputKey::Init);
+        job.arm_publish(OutputKey::Segment { index: 0 });
+        job.assert_settles("a write in flight");
+    }
+    let mut job = Job::contained(true);
+    let init = job.publish(OutputKey::Init);
+    let lease = job.open_reader(&init);
+    job.arm_read(lease);
+    let owner = job.restarted();
+    job.close_extinct_readers(&owner);
+    let closure = job.closure().unwrap();
+    job.close(owner.owner_id, &closure).unwrap();
+    assert!(job.snapshot().obligations.is_empty());
+}
+
+/// The daemon had armed the launch when it ended. Whether a process existed is
+/// not known, and the journal takes no settlement that names one.
+#[test]
+fn a_contained_job_without_a_recorded_process_is_not_settled() {
+    for copy in [false, true] {
+        let mut job = Job::launched(copy, v2::FINITE_NATIVE_LIVE_ONLY_REASON, false);
+        let owner = job.restarted();
+        let closure = job.closure().unwrap();
+        assert!(job.close(owner.owner_id, &closure).is_err());
+        assert_eq!(job.snapshot().obligations.len(), 1);
     }
 }
 

@@ -204,6 +204,15 @@ class KnownRedContractTest(unittest.TestCase):
             "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/runtime_tests.rs::"
             "adaptive_resources::runtime::operations::copy_vod::runtime_tests::bounded_native_copy_root_only_cancel_closes_enforced_leaf_and_refunds":
                 "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
+            "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/container_restart_tests.rs::"
+            "adaptive_resources::runtime::operations::copy_vod::container_restart_tests::output_of_a_killed_contained_job_is_removed_and_its_charge_returned":
+                "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
+            "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/container_restart_tests.rs::"
+            "adaptive_resources::runtime::operations::copy_vod::container_restart_tests::a_contained_job_without_a_proof_of_its_end_stays_held":
+                "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
+            "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/container_restart_tests.rs::"
+            "adaptive_resources::runtime::operations::copy_vod::container_restart_tests::a_contained_process_in_another_pid_namespace_is_never_recorded":
+                "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
             "crates/plurx-core/src/adaptive_resources/runtime/finite_vod/tests/retirement_readers.rs::"
             "adaptive_resources::runtime::operations::finite_retirement_reader_tests::bounded_native_software_preclone_refusal_settles_exact_original_arm":
                 "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
@@ -252,6 +261,9 @@ class KnownRedContractTest(unittest.TestCase):
             "crates/plurx-core/src/process/contained_launch.rs::"
             "process::contained_launch::tests::strict_sandbox_denies_controller_namespace_and_descriptor_escape":
                 "requires capped delegated cgroup2 root and Landlock ABI6; run explicitly with --ignored",
+            "crates/plurx-core/src/process/containment/linux.rs::"
+            "process::containment::linux::tests::a_start_removes_only_the_empty_leaves_of_earlier_daemons":
+                "requires explicit writable delegated cgroup2 root; run with PLURX_TEST_CGROUP_ROOT and --ignored",
             "crates/plurx-core/src/process/containment/linux.rs::"
             "process::containment::linux::tests::repeated_unused_domain_drop_removes_original_names_and_reuses_fixed_slots":
                 "requires explicit writable delegated cgroup2 root; run with PLURX_TEST_CGROUP_ROOT and --ignored",
