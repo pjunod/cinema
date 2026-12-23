@@ -69,9 +69,9 @@ No speech permission is declared or requested: the SDK ties the usage string to
 Android uses `SpeechRecognizer.createOnDeviceSpeechRecognizer` and never
 `createSpeechRecognizer`, whose provider may send audio off the device. The
 window's samples reach it through a pipe (`EXTRA_AUDIO_SOURCE`, segmented
-session, word timing). Nothing is played through a speaker or a microphone, no
-audio or caption is written to a file, and plurx bundles no model or library
-for it. The offer rules, the server route, the look-ahead numbers, seeks,
+session, word timing). The app always supplies the film's audio and never asks
+for the microphone as a source. No audio or caption is written to a file, and
+plurx bundles no model or library for it. The offer rules, the server route, the look-ahead numbers, seeks,
 soundtrack changes, retries, notices and download consent are those above.
 
 **Real limits:**
@@ -87,20 +87,53 @@ soundtrack changes, retries, notices and download consent are those above.
   for the first utterance only, turns captions off with that reason.
 - Android reports where a word starts, not where it ends. A word ends at the
   next one, or after 0.6 seconds.
-- Android requires `RECORD_AUDIO` of `SpeechRecognizer` callers. It is asked for
-  only when the viewer chooses device captions (or times the clip), and the app
-  never opens the microphone. The manifest marks the microphone hardware not
-  required, so televisions stay compatible.
+- Nothing is fetched or recognized while the captions cannot be drawn (the app
+  in the background, or Picture in Picture).
 - Heat is read from `PowerManager` (severe or Battery Saver shortens the
   look-ahead to 45 seconds, critical pauses). Android 9 reports no thermal
   status, and cannot run the recognizer either.
 - A system download the recognizer only schedules reports no progress; the
   viewer is told to choose captions again later.
-- Picture in Picture does not show them. A caption delivery offset applies only
+- A caption delivery offset applies only
   where the server's delivery applies it (not direct play).
 
-**Differs from Apple:** the permission, the OS floor, the word end times, and a
-recognizer that cannot do the job is stopped at once rather than retried.
+### The microphone permission
+
+- `RECORD_AUDIO` is required of `SpeechRecognizer` callers **according to
+  Android's documentation and framework source; not verified on a device**. It is
+  asked for only when the viewer chooses device captions (or times the clip).
+  The manifest marks the microphone hardware not required, so televisions stay
+  compatible.
+- Supplying audio is optional for a recognizer. One that ignored the supplied
+  audio **could listen through the microphone**. The app detects this and then
+  refuses that recognizer:
+  - Before any film audio, each recognizer version transcribes the bundled
+    11 second clip. It must read the audio and return its words (ask, country,
+    you, Americans). The text is discarded.
+  - Every recognition must read the audio it is given. An answer of any kind
+    after it accepted no more than the pipe holds destroys it at once. An answer
+    after only part was read leaves the window untranscribed, and it is retried.
+  - A refusal is remembered for that recognizer version, outside backups, and
+    device captions are not offered again on it. Where the version cannot be
+    read, it is remembered until the app process ends.
+- What remains possible on such a device: it can hear the room during the clip
+  check, from its start until it first answers. There is no time limit, so one
+  that never answers listens until captions are turned off or cannot be drawn.
+  It could also pass the check if it read the pipe and the room happened to say
+  the words. A recognizer that reads all the audio and records the microphone
+  as well is not detectable.
+- **Plain warning, unverified:** the system microphone indicator and the Privacy
+  Dashboard may show plurx using the microphone while captions are recognized.
+
+**Release tasks before this ships on Play** (the permission shows in the store
+listing for every Android version, although only Android 14 and newer can use
+it): update the Data safety form, and add the prominent disclosure and
+permission declaration Play asks for microphone access.
+
+**Differs from Apple:** the permission and recognizer check, the OS floor, the
+word end times, pausing while captions cannot be drawn, and a recognizer that
+cannot do the job (including one that asks for the network) is stopped at once
+rather than retried.
 
 **Unverified on any Android device:**
 
@@ -108,13 +141,16 @@ recognizer that cannot do the job is stopped at once rather than retried.
 2. That the provider accepts piped audio, the segmented session and word
    timing, and that its times run from the start of the session.
 3. Whether it demands the microphone permission, or refuses a supplied source
-   even with it, and whether Android shows a microphone indicator.
+   even with it, and whether Android shows a microphone indicator or a Privacy
+   Dashboard entry.
 4. The model download dialog, progress and the scheduled case.
 5. Speed (a provider may read the audio only in real time, which would leave no
    look-ahead after a seek), and whether it ever stops answering.
 6. Accuracy, cue timing, punctuation, battery, heat and memory beside 4K HDR.
 7. That one recognizer per window does not answer busy or too many requests.
-8. Behaviour with the app in the background.
+8. That the recognizer version can be read, the pipe holds sixteen pages, a
+   conforming recognizer passes the clip check, and cancelling unblocks the
+   write.
 9. That Play accepts the microphone permission declaration for this use.
 
 ## Settings → Developer → On-device captions

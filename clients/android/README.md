@@ -369,7 +369,8 @@ recomputed on every decision, because unplugging HDMI changes the answer.
 - **Captions on this device** (Android 14+, where the system has an on-device
   speech recognizer): when no subtitle track fits, the soundtrack is transcribed
   on the device and nothing is uploaded or kept. Asks for the microphone
-  permission Android requires of recognizers, without opening the microphone.
+  permission Android requires of recognizers; the app supplies the film's audio
+  and refuses a recognizer that does not use it.
   [What it does and what is unverified](../../docs/features/DEVICE-CAPTIONS.md#android).
 - **HDHomeRun Live TV** — channel selection, pause/resume, mute, fullscreen and
   stop on a dedicated H.264/AAC live player. No library watch-progress writes.

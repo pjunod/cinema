@@ -10,9 +10,12 @@
     <!-- Keep the screen awake / audio focus during playback. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- On-device captions: Android requires this of SpeechRecognizer callers.
-         The app supplies the recognizer the film's own audio and never opens
-         the microphone; it is requested only when captions are chosen. -->
+    <!-- On-device captions: Android's documentation requires this of
+         SpeechRecognizer callers. The app always supplies the film's audio and
+         never asks for the microphone as a source; a recognizer that ignored
+         the supplied audio could listen through it, which the app detects and
+         refuses (docs/features/DEVICE-CAPTIONS.md). Requested only when
+         captions are chosen. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
