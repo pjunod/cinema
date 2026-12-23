@@ -436,6 +436,108 @@ async fn a_kept_redefinition_is_refused_where_a_keyframe_is_served_without_its_p
     }
 }
 
+/// The bytes a rolling copy of `file` from `start` reads from ffmpeg, cut by
+/// the segmenter a session runs. The options are the caller's, so a test can
+/// say whether a census preceded the start.
+async fn roll(
+    file: &MediaFile,
+    video: CopyVideoOptions,
+    start: f64,
+) -> plurx_core::copy_segmenter::Outcome {
+    let args = plurx_core::transcode::copy_pipe_args_with_dolby_vision(
+        file,
+        start,
+        None,
+        true,
+        plurx_core::transcode::Pacing::unpaced(),
+        video,
+    );
+    let mut copy = std::process::Command::new(plurx_core::testfixtures::ffmpeg());
+    let feed = plurx_core::testfixtures::run(copy.args(&args));
+    let session = crate::test_tempdir().expect("session directory");
+    crate::copyseg::run(
+        &feed[..],
+        session.path().to_path_buf(),
+        "entries",
+        plurx_core::copy_segmenter::Limits {
+            floor_seconds: 3,
+            first_floor_seconds: 1,
+            max_bytes: 48_000_000,
+            max_seconds: 15,
+            target_seconds: 16,
+            publish_gate_secs: 0,
+        },
+        file,
+        video,
+        None,
+    )
+    .await
+}
+
+/// The options a rolling copy uses for a title no census has measured.
+fn unmeasured(file: &MediaFile) -> CopyVideoOptions {
+    let video = plurxd_media::copyseg::rolling_copy_video_options(file, None, false, false, false);
+    assert!(video.retains_hevc_parameter_sets());
+    assert!(!video.hevc_parameter_sets_vary());
+    video
+}
+
+/// The VOD index and the rolling copy of the title above. Both kept the
+/// changing sets and served the bare keyframes, where a seek decoded every
+/// frame with the first PPS (0 of 96 frames matched the source, 2026-12-22).
+#[tokio::test]
+async fn vod_and_rolling_copies_refuse_a_keyframe_served_without_its_pps() {
+    use plurx_core::copy_segmenter::Outcome;
+    use plurx_core::hevc_configuration::ENTRY_WITHOUT_PPS;
+    let bare = format!("{SECOND_PPS}:repeat-headers=0");
+    let (_fixture, file, video) = varying_title(&[FIRST_PPS, SECOND_PPS, &bare]);
+    let cache = crate::test_tempdir().expect("runtime cache");
+    let built = crate::fragindex::build(&file, video, cache.path(), Duration::from_secs(120)).await;
+    let crate::fragindex::IndexOutcome::Built(index) = built else {
+        panic!("the title indexes: {built:?}");
+    };
+    assert!(!index.parameter_sets_constant, "not presentable as VOD");
+    let proof = index.promotion.hevc_configuration.as_ref().expect("proof");
+    assert!(proof.refuses_entry_without_pps(), "{proof:?}");
+    assert!(proof.slices > 0, "the pass's own proof carries the refusal");
+
+    // From the head, with and without a census; and from a seek into the bare
+    // part, where only the census can say that the sets change.
+    for (options, start) in [(video, 0.0), (unmeasured(&file), 0.0), (video, 26.0)] {
+        let outcome = roll(&file, options, start).await;
+        assert!(
+            matches!(&outcome, Outcome::InvalidHevcConfiguration(reason) if reason == ENTRY_WITHOUT_PPS),
+            "from {start} s: {outcome:?}"
+        );
+    }
+}
+
+/// The rule is about a title whose sets change. One whose keyframes each
+/// carry their own PPS is served, and so is one that never repeats a set
+/// because it never changes one, which is most of a library.
+#[tokio::test]
+async fn vod_and_rolling_copies_keep_titles_a_seek_can_enter() {
+    use plurx_core::copy_segmenter::Outcome;
+    let (_fixture, file, video) = varying_title(&[FIRST_PPS, SECOND_PPS]);
+    let cache = crate::test_tempdir().expect("runtime cache");
+    let built = crate::fragindex::build(&file, video, cache.path(), Duration::from_secs(120)).await;
+    let crate::fragindex::IndexOutcome::Built(index) = built else {
+        panic!("the title indexes: {built:?}");
+    };
+    assert!(index.parameter_sets_constant, "{:?}", index.promotion);
+    let proof = index.promotion.hevc_configuration.as_ref().expect("proof");
+    assert!(!proof.refuses_entry_without_pps(), "{proof:?}");
+    for options in [video, unmeasured(&file)] {
+        let outcome = roll(&file, options, 0.0).await;
+        assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+    }
+
+    let plain = format!("{FIRST_PPS}:repeat-headers=0");
+    let (_fixture, file, _) = varying_title(&[&plain]);
+    let outcome = roll(&file, unmeasured(&file), 0.0).await;
+    assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+}
+
 /// A new SPS is a different stream from the one the init promised, whatever
 /// the copy keeps.
 #[tokio::test]

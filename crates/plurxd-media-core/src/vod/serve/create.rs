@@ -3,6 +3,31 @@ use super::*;
 use crate::transcode::{VodCopyLayout, VodSoundtrackIdentity, VodSplitVideoIdentity};
 use plurx_core::transcode::CopyVideoProbeFacts;
 
+/// Why VOD cannot present a film whose parameter sets one init does not
+/// describe, or `None` when it can.
+fn varying_sets_refusal(index: &FragmentIndex) -> Option<String> {
+    if index.parameter_sets_constant {
+        return None;
+    }
+    // The copy keeps the changing sets, and a seek to one of its keyframes
+    // would still decode with the wrong PPS.
+    if index
+        .promotion
+        .hevc_configuration
+        .as_ref()
+        .is_some_and(|proof| proof.refuses_entry_without_pps())
+    {
+        return Some(crate::transcode::vod_refusal_error(
+            "hevc_configuration_unsupported",
+            plurx_core::hevc_configuration::ENTRY_WITHOUT_PPS,
+        ));
+    }
+    Some(crate::transcode::vod_refusal_error(
+        "vod_source_unsupported",
+        "its parameter sets vary mid-film (the §2 ruling)",
+    ))
+}
+
 /// In-process preparation provenance, never a native/refund capability.
 #[cfg(target_os = "linux")]
 pub(crate) struct StaticArtifactAdmissionError {
@@ -2029,14 +2054,8 @@ impl VodServe {
                 "dvh1 completeness repair cannot retain in-band parameter sets",
             ));
         }
-        if index
-            .as_ref()
-            .is_some_and(|index| !index.parameter_sets_constant)
-        {
-            return Err(crate::transcode::vod_refusal_error(
-                "vod_source_unsupported",
-                "its parameter sets vary mid-film (the §2 ruling)",
-            ));
+        if let Some(refusal) = index.as_ref().and_then(varying_sets_refusal) {
+            return Err(refusal);
         }
         // Sharing may return an existing rendition and discard this Recipe.
         // Issued proof compatibility belongs to this incoming resolved request.
@@ -4957,14 +4976,8 @@ impl VodServe {
                 "dvh1 completeness repair cannot retain in-band parameter sets",
             ));
         }
-        if index
-            .as_ref()
-            .is_some_and(|index| !index.parameter_sets_constant)
-        {
-            return Err(crate::transcode::vod_refusal_error(
-                "vod_source_unsupported",
-                "its parameter sets vary mid-film (the §2 ruling)",
-            ));
+        if let Some(refusal) = index.as_ref().and_then(varying_sets_refusal) {
+            return Err(refusal);
         }
         // A split copy binds its shared video to the exact source revision its
         // soundtracks are prepared from, so the family can prove one source.

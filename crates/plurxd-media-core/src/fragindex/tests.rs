@@ -473,6 +473,18 @@ fn dvh1_completeness_revision_retries_only_affected_copy_indexes() {
             "--plurx-hevc-proof={}",
             plurx_core::hevc_configuration::REVISION
         ));
+        // An index of a retaining copy built before its keyframes were
+        // checked for their PPS is not this identity.
+        if retain {
+            assert_ne!(
+                identity_for(&file, video).argv_fingerprint,
+                plurx_core::segplan::argv_fingerprint(&old_recipe)
+            );
+            old_recipe.push(format!(
+                "--plurx-hevc-entries={}",
+                plurx_core::hevc_configuration::ENTRY_CHECK_REVISION
+            ));
+        }
         assert_eq!(
             identity_for(&file, video).argv_fingerprint
                 != plurx_core::segplan::argv_fingerprint(&old_recipe),

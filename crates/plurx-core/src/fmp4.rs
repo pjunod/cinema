@@ -4033,6 +4033,43 @@ pub fn hevc_entries_carry_pps(init: &Init, fragment: &Fragment) -> Result<bool, 
     Ok(true)
 }
 
+/// The rule for a rolling copy that keeps its in-band sets, over a stream read
+/// in order: once the title's sets are known to change, every random access
+/// sample it serves must carry a PPS ([`hevc_entries_carry_pps`]).
+///
+/// A rolling copy keeps the sets of every HEVC title, and most titles never
+/// repeat them in band because they never change. A sample without a PPS is
+/// therefore wrong only beside a redefinition: one the source's census
+/// recorded, or one this stream has shown.
+#[derive(Debug, Clone, Copy)]
+pub struct HevcEntries {
+    sets_vary: bool,
+    entry_without_pps: bool,
+}
+
+impl HevcEntries {
+    /// `sets_vary`: the source's census recorded a redefinition.
+    pub const fn new(sets_vary: bool) -> Self {
+        Self {
+            sets_vary,
+            entry_without_pps: false,
+        }
+    }
+
+    /// Whether everything seen so far, `fragment` included, can be entered.
+    /// `init` is the init the viewer is served.
+    pub fn admit(&mut self, init: &Init, fragment: &Fragment) -> Result<bool, Fmp4Error> {
+        if !self.sets_vary {
+            self.sets_vary = compare_in_band_parameter_sets(init, fragment)?
+                == InBandParameterSets::DifferFromSampleEntry;
+        }
+        if !self.entry_without_pps {
+            self.entry_without_pps = !hevc_entries_carry_pps(init, fragment)?;
+        }
+        Ok(!(self.sets_vary && self.entry_without_pps))
+    }
+}
+
 fn without_trailing_zero_bytes(nal: &[u8]) -> &[u8] {
     let end = nal
         .iter()

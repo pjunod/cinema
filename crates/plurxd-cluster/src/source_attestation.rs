@@ -424,6 +424,12 @@ fn pipeline_digest_for_transform(
             "{{plurx-hevc-proof:{}}}",
             plurx_core::hevc_configuration::REVISION
         ));
+        if video.retains_hevc_parameter_sets() {
+            args.push(format!(
+                "{{plurx-hevc-entries:{}}}",
+                plurx_core::hevc_configuration::ENTRY_CHECK_REVISION
+            ));
+        }
     }
     if let Some(input) = args
         .windows(2)

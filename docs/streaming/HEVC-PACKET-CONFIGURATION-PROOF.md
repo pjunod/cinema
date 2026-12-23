@@ -137,7 +137,8 @@ one without it would decode with whichever definition came last. The tap
 cannot show this, because its filter writes the record's sets into each
 keyframe, so the copy asks the samples it is about to serve
 (`fmp4::hevc_entries_carry_pps`) and refuses as
-`hevc_configuration_unsupported`. The
+`hevc_configuration_unsupported`. VOD and rolling copies ask the same
+([in-band sets](HEVC-IN-BAND-PARAMETER-SETS.md) §3). The
 range's digest then covers the VPS, the SPS and the PPS's ids under its own
 domain, `plurx.hevc-configuration.retained.v1`, so ranges agree wherever they
 start and never pass for a range of constant sets. An index sealed from such

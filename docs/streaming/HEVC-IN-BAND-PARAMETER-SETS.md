@@ -175,9 +175,9 @@ copies that actually delete something:
 
 | Copy | Parameter sets | Admission |
 |---|---|---|
-| VOD, census says they vary | kept | no proof needed |
+| VOD, census says they vary | kept | no proof needed; refused if a random access sample it would serve carries no PPS (below) |
 | VOD, census says they repeat the record | deleted (today's bytes) | #535's proof, or the Developer override |
-| Rolling (the fallback while a title is unproven) | always kept | no proof, no override |
+| Rolling (the fallback while a title is unproven) | always kept | no proof, no override; the copy stops if the sets change and a random access sample it would serve carries no PPS (below) |
 | Progressive `stream.mp4` | always kept | no proof, no override |
 | Shared growing copy, census says they vary | kept | no proof; the copy refuses if a random access sample it serves carries no PPS ([packet proof](HEVC-PACKET-CONFIGURATION-PROOF.md) §3) |
 
@@ -185,6 +185,29 @@ So an unanalysed title plays with correct colour through the rolling
 fallback instead of being refused, UNABOMBER plays through VOD once its
 retaining index exists, and the Developer override now matters only for a
 VOD copy that would delete unproven parameter sets.
+
+**A kept set must also be there to find.** Keeping the sets is enough only
+while every keyframe carries its own. A film can redefine its PPS and then
+stop repeating it. Played through, that decodes; a seek to such a keyframe
+decodes with the sample entry's PPS, or whichever came last. Measured on a
+generated title (2026-12-22, FFmpeg 9.1, the retaining filter): 288 of 288
+frames match the source played through, 0 of 96 after a seek into the bare
+part. Each copy asks the samples it is about to serve
+(`fmp4::hevc_entries_carry_pps`):
+
+- **VOD.** The index pass reads the whole film, so the verdict falls there,
+  before any viewer. The index records `parameter_sets_constant = false` and
+  its proof the refusal `ENTRY_WITHOUT_PPS`; a start answers
+  `hevc_configuration_unsupported`. The check has its own identity marker
+  (`plurx-hevc-entries`), on retaining copies only, so those indexes are
+  built once more and no others are.
+- **Rolling.** This copy keeps the sets of every title, and most titles never
+  repeat them because they never change, so a bare keyframe alone means
+  nothing. It is refused beside a redefinition: one the census recorded, or
+  one the stream has shown (`fmp4::HevcEntries`). The copy ends as
+  `invalid_configuration` before the segment is published. A title no census
+  has measured, entered past its last redefinition, shows neither and is not
+  caught.
 
 **VOD stays available.** The index compares each clean fragment's promotion
 inputs to decide whether one init can describe the film. A type the record

@@ -564,6 +564,7 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
         Some(Arc::clone(&table)),
         Some(origin),
         None,
+        false,
     )
     .await
     {

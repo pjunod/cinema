@@ -36,6 +36,15 @@ const MISSING_EXTRADATA_CONFIGURATION: &str =
 const PARAMETER_SETS_CHANGE: &str = "HEVC parameter sets change; immutable copy is unsafe";
 const MULTILAYER_CONFIGURATION: &str = "multilayer HEVC configuration is not qualified for copy";
 const UNPROVED_SLICE_CONFIGURATION: &str = "slice references an unproved decoder configuration";
+/// A copy that keeps its in-band sets because they change would serve a random
+/// access sample that carries no PPS, so a seek there would decode with
+/// whichever definition came last.
+pub const ENTRY_WITHOUT_PPS: &str =
+    "HEVC parameter sets change and a keyframe is served without its PPS";
+/// The revision of the check behind [`ENTRY_WITHOUT_PPS`], part of the index
+/// identity of a copy that keeps its sets. An index built before the check
+/// says nothing about its keyframes.
+pub const ENTRY_CHECK_REVISION: u32 = 1;
 const CONFIGURATION_REFUSALS: [&str; 4] = [
     MISSING_EXTRADATA_CONFIGURATION,
     PARAMETER_SETS_CHANGE,
@@ -192,6 +201,23 @@ impl Proof {
             parser: PARSER,
             ..self
         }
+    }
+
+    /// This proof for a copy that keeps its in-band sets and serves a random
+    /// access sample without its PPS.
+    pub fn of_entry_without_pps(self) -> Self {
+        Self {
+            refusal: Some(ENTRY_WITHOUT_PPS.to_owned()),
+            parser: PARSER,
+            ..self
+        }
+    }
+
+    /// Whether this is the refusal [`Proof::of_entry_without_pps`] records. It
+    /// is about the served samples, not about a reader, so it holds in a
+    /// portable artifact, which drops the reader's generation.
+    pub fn refuses_entry_without_pps(&self) -> bool {
+        self.refusal.as_deref() == Some(ENTRY_WITHOUT_PPS)
     }
 
     /// Requested heap capacity retained by this attestation, excluding its

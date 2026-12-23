@@ -909,6 +909,7 @@ pub async fn index_stream<R: AsyncRead + Unpin>(
         None,
         None,
         None,
+        false,
     )
     .await
 }
@@ -1195,6 +1196,7 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     refit: Option<Arc<plurx_core::transcode::dv_refit_serve::ServedCurveTable>>,
     refit_origin: Option<RefitPacketOrigin>,
     hdr10plus: Option<Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>>,
+    retains_parameter_sets: bool,
 ) -> IndexOutcome {
     let convert = matches!(dolby_vision, DolbyVisionPass::Rewrite(_));
     // Both rewrite samples by their source time, so both need the exact
@@ -1224,6 +1226,9 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     // and refuse a varying title here rather than mid-playback.
     let mut promotion: Option<PromotionInputs> = None;
     let mut parameter_sets_constant = true;
+    // A copy that keeps its sets because they change is entered by a seek at
+    // any keyframe, so each one it serves must carry its own PPS.
+    let mut entry_without_pps = false;
     let mut hdr10 = fmp4::Hdr10IndexMetadata::default();
     let mut buf = vec![0u8; READ_CHUNK];
 
@@ -1443,6 +1448,16 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                         }
                     }
                     let fragment = fragment;
+                    if retains_parameter_sets && !entry_without_pps {
+                        match fmp4::hevc_entries_carry_pps(init, &fragment) {
+                            Ok(carried) => entry_without_pps = !carried,
+                            Err(error) => {
+                                return IndexOutcome::Unsupported(format!(
+                                    "reading a copied keyframe: {error}"
+                                ))
+                            }
+                        }
+                    }
                     let mut row = match IndexRow::from_fragment(&fragment, init) {
                         Ok(row) => row,
                         Err(reason) => return IndexOutcome::Unsupported(reason.into()),
@@ -1666,6 +1681,24 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     let mut built = FragmentIndex::new(timescale, rows, init_sha, identity);
     built.promotion = promotion;
     built.parameter_sets_constant = parameter_sets_constant;
+    if entry_without_pps {
+        // Not presentable as VOD, and `finish_header_scans` gives the pass's
+        // proof this refusal, which names it to the start that asks.
+        built.parameter_sets_constant = false;
+        built.promotion.hevc_configuration = Some(
+            plurx_core::hevc_configuration::Proof {
+                revision: plurx_core::hevc_configuration::REVISION,
+                source_object_version: String::new(),
+                source_node_id: String::new(),
+                source_sha256: None,
+                stream_index: 0,
+                slices: 0,
+                refusal: None,
+                parser: 0,
+            }
+            .of_entry_without_pps(),
+        );
+    }
     if fitted {
         built.dv_refit_origin = resolved_refit_origin;
         built.dv_refit_proofs = Some(refit_proofs);
@@ -1738,6 +1771,12 @@ fn identity_for_transform(
             "--plurx-hevc-proof={}",
             plurx_core::hevc_configuration::REVISION
         ));
+        if video.retains_hevc_parameter_sets() {
+            recipe.push(format!(
+                "--plurx-hevc-entries={}",
+                plurx_core::hevc_configuration::ENTRY_CHECK_REVISION
+            ));
+        }
     }
     if let (true, Some(transform)) = (video.converts_dolby_vision(), transform) {
         recipe.push(format!("--plurx-output-transform={transform}"));
@@ -4011,6 +4050,7 @@ async fn build_with_args_owned(
         first.refit,
         first.refit_origin.or(refit_origin),
         first.hdr10plus,
+        first.video.retains_hevc_parameter_sets(),
         Some(&record_progress),
         shared,
     )));
@@ -4027,6 +4067,7 @@ async fn build_with_args_owned(
             output.refit,
             output.refit_origin.or(refit_origin),
             output.hdr10plus,
+            output.video.retains_hevc_parameter_sets(),
             None,
             shared,
         )));
@@ -4321,6 +4362,7 @@ async fn index_output<R: AsyncRead + Unpin>(
     refit: Option<Arc<plurx_core::transcode::dv_refit_serve::ServedCurveTable>>,
     refit_origin: Option<RefitPacketOrigin>,
     hdr10plus: Option<Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>>,
+    retains_parameter_sets: bool,
     progress: Option<&IndexProgress>,
     drain: bool,
 ) -> (IndexOutcome, bool) {
@@ -4333,6 +4375,7 @@ async fn index_output<R: AsyncRead + Unpin>(
         refit,
         refit_origin,
         hdr10plus,
+        retains_parameter_sets,
     )
     .await;
     // Whether the stream answered before its output ended: a refusal of
@@ -4416,7 +4459,19 @@ fn finish_header_scans(
                 ));
             } else if hevc {
                 match &proof {
-                    Ok(proof) => index.promotion.hevc_configuration = Some(proof.clone()),
+                    Ok(proof) => {
+                        let refused = index
+                            .promotion
+                            .hevc_configuration
+                            .as_ref()
+                            .is_some_and(|proof| proof.refuses_entry_without_pps());
+                        let proof = proof.clone();
+                        index.promotion.hevc_configuration = Some(if refused {
+                            proof.of_entry_without_pps()
+                        } else {
+                            proof
+                        });
+                    }
                     Err(reason) => {
                         *outcome = IndexOutcome::Failed(Box::new(
                             IndexFailure::new(

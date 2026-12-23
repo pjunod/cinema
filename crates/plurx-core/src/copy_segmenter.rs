@@ -388,6 +388,10 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     let mut rewrite_init: Option<Init> = None;
     let mut segmenter: Option<Segmenter> = None;
     let mut guarded_dvh1_init: Option<Init> = None;
+    // The served init and what its stream has shown, for a copy that keeps its
+    // in-band sets. The dvh1 guard proves every set equal to the init's, so a
+    // guarded stream has no redefinition to look for.
+    let mut entries: Option<(Init, fmp4::HevcEntries)> = None;
     let mut converter: Option<crate::vod_generation::conversion::Converter> = None;
     let mut warned_memory = false;
 
@@ -743,6 +747,11 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                             }
                             guarded_dvh1_init = Some(init.clone());
                             reader.reject_reinitialization();
+                        } else if retain_hevc_parameter_sets {
+                            entries = Some((
+                                init.clone(),
+                                fmp4::HevcEntries::new(video.hevc_parameter_sets_vary()),
+                            ));
                         }
                         if let Err(e) = sink.write_init(&init).await {
                             return if sink.torn_down().await {
@@ -781,6 +790,24 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                     if let Some(init) = guarded_dvh1_init.as_ref() {
                         if let Err(error) = fmp4::validate_rolling_dvh1_fragment(init, &fragment) {
                             return Outcome::InvalidHevcConfiguration(error.to_string());
+                        }
+                    }
+                    if let Some((init, entries)) = entries.as_mut() {
+                        match entries.admit(init, &fragment) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return Outcome::InvalidHevcConfiguration(
+                                    crate::hevc_configuration::ENTRY_WITHOUT_PPS.to_owned(),
+                                );
+                            }
+                            Err(error) => {
+                                return Outcome::ReaderFailed {
+                                    reason: format!("reading a copied keyframe: {error}"),
+                                    counts: segmenter
+                                        .as_ref()
+                                        .map_or_else(SegmentCounts::default, Segmenter::counts),
+                                };
+                            }
                         }
                     }
                     let Some(seg) = segmenter.as_mut() else {
