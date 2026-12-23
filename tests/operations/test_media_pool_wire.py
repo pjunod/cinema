@@ -850,6 +850,8 @@ class BaseResolutionTests(unittest.TestCase):
         if sys.platform.startswith("linux"):
             with open(os.fsencode(nested) + b"/raw-\xff.rs", "wb") as file:
                 file.write(b"struct OddPath {}\n")
+        # A NUL makes Git treat the file as binary; it must stay in the index.
+        (nested / "binary.rs").write_bytes(b"struct Tagged {}\n\0\n")
         (nested / "notes.txt").write_text("struct Tagged {}\n")
         (self.repo / "outside.rs").write_text("struct Tagged {}\n")
         self.git("add", ".")
@@ -888,6 +890,7 @@ class BaseResolutionTests(unittest.TestCase):
                         paths = sorted(path[len(prefix):] for path in expected.splitlines())
                         self.assertEqual(tree.find(name), paths)
                 self.assertIn("crates/example/src/b.rs", tree.find("Tagged"))
+                self.assertIn("crates/example/src/binary.rs", tree.find("Tagged"))
                 self.assertTrue(tree.find("OddPath"))
                 self.assertEqual(tree.find("Missing"), [])
 
