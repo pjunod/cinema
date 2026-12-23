@@ -2582,9 +2582,11 @@ async fn sharing_source_direct_status_retries_what_passes_and_retires_over_what_
         .assert_live(&fixture, "Status once the ledger reads")
         .await;
 
-    // Until its connection has closed, an answered Status still watches the
-    // file, and cuts every connection of the session when it sees the file
-    // replaced: the next Status too, before that one's own refusal.
+    // Two others watch the file, and either may see it replaced before the
+    // next Status does. The owner's renewal tick ends the session, and Status
+    // is then a retry until it settles. An answered Status, until its
+    // connection has closed, cuts every connection of the session.
+    let _ticks = owned.actor.hold_direct_ticks_for_test().await;
     tokio::time::timeout(
         Duration::from_secs(20),
         owned.actor.responses_closed_for_test(),

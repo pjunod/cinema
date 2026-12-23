@@ -1287,6 +1287,10 @@ impl TranscodeManager {
                     _ = notification => {},
                     () = shutdown.cancelled() => break,
                     _ = renewal.tick() => {
+                        #[cfg(any(test, feature = "test-support"))]
+                        let Ok(_tick) = owner.gate.direct_tick.try_lock() else {
+                            continue;
+                        };
                         let idle = {
                             let current = owner.state.lock().expect("Source worker state");
                             current.responses_closed()
