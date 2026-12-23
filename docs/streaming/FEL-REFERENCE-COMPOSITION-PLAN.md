@@ -349,10 +349,10 @@ the 5.2 build). The server's move to the new identities is section 12.
 
 **Design.** Exact integers throughout, on the 4:2:0 grids:
 
-- For half-size EL and polynomial chroma, compute workgroups reuse
-  neighboring EL samples for Annex B's vertical and horizontal filters.
-  The separable passes cover MMR and devices without the needed storage
-  image or workgroup support.
+- For half-size EL, compute workgroups reuse neighboring EL samples for
+  Annex B's vertical and horizontal filters. The separable fragment passes
+  cover devices without the needed storage image or workgroup support. The
+  GPU control composes each picture both ways and fails if they differ.
 - A signed integer table maps polynomial BL codes and applies LINEAR_DZ
   with `vdr_in_max` on each possible filtered EL code. Identical composition
   parameters reuse the table. MMR retains the shader's exact 96-bit
@@ -428,6 +428,29 @@ Both medians pass the 10% allowance. Individual RGB48 pairs varied
 substantially, and individual YUV420P10 increases ranged from 7.52% to
 10.72%. The full records are in effort `E-9D8E2CE6D2`. Phase 5.5 still
 owns requalification before deployment.
+
+**Films with MMR chroma (2026-12-23).** *Michael* has only polynomial
+pieces. A film with an MMR piece used four fragment passes for both planes
+instead of the tiled ones, and evaluated the MMR terms twice per pixel. The
+terms are now computed once, and both planes are always tiled where the GPU
+allows it. The integers are unchanged: of 200 seeded pictures, 188 equal the
+reference and 12 are refused by both, on an Apple and an Intel GPU. AMD and
+NVIDIA were not checked.
+
+*Twilight* (2008) on an Intel iGPU (`0x46a6`), VA-API decoding, 48 frames,
+`gpu_ready` to `rendered`, YUV420P10, 12 rotated runs, medians:
+
+| Composer | ms/frame |
+|---|---:|
+| Bilinear | 25.8 |
+| CCM 001, terms computed once | 35.8 |
+| CCM 001, also tiled | 28.2 |
+
+A 24 fps film allows 41.7 ms. Run by run, the tiled composer cost 19% more
+than bilinear, above the 10% limit that applies to the AMD worker. The host
+was compiling at the same time, which lowered its GPU clock: at 154 to 390 MHz
+every composer needed 42 to 111 ms, so a loaded host can miss real time with
+either one.
 
 **Also found.** libplacebo refuses a pass that binds one texture twice and
 says so only in its log, so a mapped P010 surface (Cb and Cr in one

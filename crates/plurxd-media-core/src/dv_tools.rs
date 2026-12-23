@@ -137,7 +137,7 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// on an Apple and an Intel GPU: 188 pictures equal, 12 refused by both).
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "a64267a5e89833f867b0b01d520901f72fc44396a965150fc8d07c339bd9aa1c";
+    "d1003a50363f81a9a596f24286d3cbeaf549382ff93a24955b3ea745bec05819";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the

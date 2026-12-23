@@ -581,6 +581,9 @@ static struct {
   int32_t table_data[FEL_COMPOSE_TABLE_ROWS][FEL_COMPOSE_TABLE_WIDTH][2];
   struct fel_compose_params table_params;
   bool table_valid;
+  // The controls only: compose with the fragment passes where the GPU could
+  // tile, so that both paths are checked.
+  bool fragment_only;
   // Diagnostic only (the controls and the window helper's frame stage rows):
   // when set, each pass's GPU time (ns, from earlier frames; a query the GPU
   // has not answered yet reads 0) accumulates in timing_ns, and timing_samples
@@ -728,7 +731,7 @@ static inline const char *fel_compose_render(pl_log log, pl_gpu gpu,
   fel_compose_pack(p, scale, bl->channel, el->channel, fel_compose_gpu.u);
   bool mmr = fel_compose_chroma_has_mmr(p);
   // Both output planes must have an even width for adjacent-pixel writes.
-  bool tiled = scale == 2 && width % 4 == 0 && gpu->glsl.compute &&
+  bool tiled = !fel_compose_gpu.fragment_only && scale == 2 && width % 4 == 0 && gpu->glsl.compute &&
                gpu->glsl.max_shmem_size >= FC_TILE_SHARED_BYTES &&
                gpu->glsl.max_group_threads >= FC_TILE_X * FC_TILE_Y &&
                gpu->glsl.max_group_size[0] >= FC_TILE_X && gpu->glsl.max_group_size[1] >= FC_TILE_Y &&
