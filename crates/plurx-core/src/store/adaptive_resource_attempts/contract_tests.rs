@@ -918,8 +918,10 @@ async fn adopted_terminal_settlement_keeps_live_winner_and_replays_its_exact_clo
 }
 
 /// After its owner is gone, lease maintenance ends an adopted route. The row
-/// then closes whether or not the End's terminal projection has completed. No
-/// takeover gives the route another owner first.
+/// then closes whether or not the End's terminal projection has completed, and
+/// even days later: retention keeps the route and lease that an attempt names.
+/// The schema's `lease_update` and `route_update` triggers refuse a takeover,
+/// so the route never has another owner.
 #[tokio::test]
 async fn an_adopted_attempt_closes_after_maintenance_ends_its_route() {
     for_each_adaptive_backend(|store, backend| async move {
@@ -968,7 +970,15 @@ async fn an_adopted_attempt_closes_after_maintenance_ends_its_route() {
                     lease_expires_at_ms: expired + 10_000,
                 })
                 .await;
-            assert!(!matches!(takeover, Ok(Some(_))), "{backend}: {takeover:?}");
+            // Every condition of the takeover itself holds. Only the trigger
+            // excludes the route, so the answer is its error, not `Ok(None)`.
+            let takeover = takeover.expect_err("an adopted route keeps its owner");
+            assert!(
+                takeover
+                    .to_string()
+                    .contains("adaptive resource writer fenced"),
+                "{backend}: {takeover}"
+            );
             store
                 .maintain_media_sessions(expired)
                 .await
@@ -1034,9 +1044,59 @@ async fn an_adopted_attempt_closes_after_maintenance_ends_its_route() {
                     "{backend}: only the adopted route under its own epoch"
                 );
             }
+
+            // An ordinary route shows that both passes reach retention.
+            let mut ordinary = adoption.activation.clone();
+            ordinary.incarnation_id = Uuid::new_v4().to_string();
+            ordinary.session_id = Uuid::new_v4().to_string();
+            ordinary.request_id = None;
+            ordinary.now_ms = ended;
+            ordinary.lease_expires_at_ms = ended + 1;
+            ordinary.response_json =
+                serde_json::json!({"session_id": &ordinary.session_id}).to_string();
+            activate_ordinary(store.as_ref(), &ordinary).await;
+            let day = 24 * 60 * 60 * 1_000 + 1;
+            for pass in [ended + day, ended + 2 * day] {
+                store
+                    .maintain_media_sessions(pass)
+                    .await
+                    .expect("maintenance after retention");
+            }
+            assert!(
+                store
+                    .media_session_route_by_incarnation(&ordinary.incarnation_id)
+                    .await
+                    .expect("ordinary route read")
+                    .is_none(),
+                "{backend}: retention deleted the ordinary route"
+            );
+            assert_eq!(
+                store
+                    .media_session_route_by_incarnation(route_id)
+                    .await
+                    .expect("route read"),
+                Some(route),
+                "{backend}: retention kept the route that the attempt names"
+            );
+
+            // An ended route whose job lease is still live closes nothing yet.
+            // Maintenance settles that lease too.
+            let days_later = ended + 2 * day;
+            extend_ended_job_lease(store.as_ref(), &row.key, expired - 1, days_later + 1).await;
+            assert_eq!(
+                store
+                    .close_adopted_adaptive_attempt(&close(days_later))
+                    .await
+                    .expect("live job lease"),
+                refused
+            );
+            store
+                .maintain_media_sessions(days_later)
+                .await
+                .expect("maintenance of the job lease");
             let closed = applied(
                 store
-                    .close_adopted_adaptive_attempt(&close(ended))
+                    .close_adopted_adaptive_attempt(&close(days_later))
                     .await
                     .expect("Close for the owner that is gone"),
             );
@@ -1045,6 +1105,23 @@ async fn an_adopted_attempt_closes_after_maintenance_ends_its_route() {
         }
     })
     .await;
+}
+
+async fn extend_ended_job_lease(store: &dyn Store, key: &AttemptKey, from: i64, until: i64) {
+    for revision in 1..=16 {
+        let lease = plurx_core::cluster::coordination::Lease {
+            resource: format!("session:{}", key.route_incarnation_id),
+            owner_node_id: key.worker_node_id.clone(),
+            fence: u64::try_from(key.owner_epoch).expect("epoch"),
+            revision,
+            expires_at_unix_ms: from,
+        };
+        let renewed = store.renew_lease(&lease, from - 1, until).await;
+        if renewed.expect("job lease renewal").is_some() {
+            return;
+        }
+    }
+    panic!("the ended route's job lease was not found");
 }
 
 #[cfg(feature = "hiqlite-contract-tests")]

@@ -2813,6 +2813,38 @@ mod tests {
             .maintain_media_sessions(unix_ms() + 600_000)
             .await
             .expect("maintenance");
+        // The Close also needs an expired job lease. Until then the row is
+        // held like any other, and the sweep does not fail.
+        let (ended, _) = rows
+            .iter()
+            .find(|(claim, after)| {
+                claim.worker_instance_id == earlier.rebooted && *after == AttemptPhase::Winner
+            })
+            .expect("adopted by the proven instance");
+        let lease_end = ended.binding.original_deadline_ms;
+        let mut extended = false;
+        for revision in 1..=16 {
+            let lease = plurx_core::cluster::coordination::Lease {
+                resource: format!("session:{}", ended.key.route_incarnation_id),
+                owner_node_id: ended.key.worker_node_id.clone(),
+                fence: 1,
+                revision,
+                expires_at_unix_ms: lease_end,
+            };
+            extended |= state
+                .store
+                .renew_lease(&lease, lease_end - 1, unix_ms() + 1_200_000)
+                .await
+                .expect("job lease renewal")
+                .is_some();
+        }
+        assert!(extended);
+        assert_eq!(sweep().await, OwnerlessSweep { closed: 0, held: 6 });
+        state
+            .store
+            .maintain_media_sessions(unix_ms() + 600_000)
+            .await
+            .expect("maintenance of the job lease");
         assert_eq!(sweep().await, OwnerlessSweep { closed: 1, held: 5 });
         for (claim, after) in &rows {
             let adopted_and_proven =
