@@ -370,6 +370,11 @@ impl CustodyJournal {
     pub(crate) fn previous_instance_exited(&self, instance: Uuid) -> bool {
         self.exited_instances.contains(&instance)
     }
+    /// Stand in for the reconstruction of one extinct rolling-copy graph.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn quarantine_extinct_copy_for_test(&mut self, obligation: Uuid, path: PathBuf) {
+        self.extinct_copy_output_paths.insert(obligation, path);
+    }
     #[cfg(target_os = "linux")]
     pub(crate) fn extinct_copy_output_path(&self, obligation: Uuid) -> Option<&std::path::Path> {
         self.extinct_copy_output_paths

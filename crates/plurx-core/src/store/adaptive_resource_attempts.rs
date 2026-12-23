@@ -21,6 +21,7 @@ pub(crate) mod source_scope;
 pub(crate) mod transactions;
 pub(crate) mod trial_domain;
 pub use codec::selected_recipe_digest;
+pub use transactions::assertion_failed;
 pub const MAX_HELD_SOURCE_VERSION_BYTES: usize = 192;
 
 #[cfg(feature = "hiqlite-contract-tests")]

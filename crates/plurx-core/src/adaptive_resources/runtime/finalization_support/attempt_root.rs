@@ -701,12 +701,15 @@ pub async fn bookkeeping_fixture() -> (
 pub struct FixtureEarlierInstances {
     /// It ran before the machine last booted, so its processes have ended.
     pub rebooted: Uuid,
+    /// It was a container's init on this boot, and a later container's daemon
+    /// has registered since.
+    pub replaced: Uuid,
     /// It ran on this boot outside a container, so its children may survive.
     pub crashed: Uuid,
 }
 
-/// The bookkeeping fixture of a daemon that has two earlier instances in the
-/// same actual journal.
+/// The bookkeeping fixture of a daemon that has earlier instances in the same
+/// actual journal.
 #[cfg(feature = "fixtures")]
 pub async fn restarted_bookkeeping_fixture() -> (
     tempfile::TempDir,
@@ -728,12 +731,25 @@ pub async fn restarted_bookkeeping_fixture() -> (
     crashed.owner_id = Uuid::new_v4();
     // Not the init of a PID namespace, even when the tests run as one.
     crashed.daemon_process.pid = 4_242;
+    let container = |namespace: &str, marker: u64| {
+        let mut owner = fixture_owner();
+        owner.owner_id = Uuid::new_v4();
+        owner.daemon_process.pid = 1;
+        owner.daemon_process.creation_marker = Some(marker);
+        owner.platform_domain.namespace = Some(namespace.into());
+        owner.platform_domain.continuity_provider =
+            Some(crate::resource_custody::recovery::PID_NAMESPACE_PROVIDER.into());
+        owner
+    };
+    let replaced = container("7:4026532757", 1);
+    let later = container("7:4026532774", 2);
     let earlier = FixtureEarlierInstances {
         rebooted: rebooted.owner_id,
+        replaced: replaced.owner_id,
         crashed: crashed.owner_id,
     };
     let mut installation = InstallationContext::FirstInstallation;
-    for owner in [rebooted, crashed] {
+    for owner in [rebooted, replaced, crashed, later] {
         let previous = open_fixture_journal(root.path(), owner, installation);
         Arc::into_inner(previous)
             .expect("sole earlier owner")

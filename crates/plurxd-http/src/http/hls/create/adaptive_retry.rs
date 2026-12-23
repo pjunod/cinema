@@ -144,8 +144,9 @@ pub(super) fn register_http_refusal(
     prepare_http_refusal(status)
 }
 
-/// A remote Prepare that failed outside the worker's typed answers (its
-/// receipt was invalid or the original deadline passed): "Worker failed".
+/// A remote attempt that failed outside the worker's typed answers (its
+/// receipt was invalid, the original deadline passed, or its durable
+/// maintenance or restart fence refused the Claim): "Worker failed".
 #[cfg(target_os = "linux")]
 pub(super) fn record_worker_failure(worker: &str, detail: &str) {
     record_remote(

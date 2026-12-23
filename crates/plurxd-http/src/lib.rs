@@ -798,6 +798,11 @@ fn spawn_background_loops(
         std::sync::Arc::clone(&state.transcode)
             .serving_fence_loop(state.cluster.subscribe_authority()),
     );
+    #[cfg(target_os = "linux")]
+    tokio::spawn(close_previous_adaptive_attempts(
+        state.clone(),
+        background_shutdown.clone(),
+    ));
     state.cluster.start_heartbeat_with_relay();
     tokio::spawn(std::sync::Arc::clone(&state.media_pool).poll_loop());
     tokio::spawn(
@@ -2045,10 +2050,15 @@ async fn boot(
 /// Close what earlier runs of this node claimed and can no longer own, so the
 /// rows neither hold their requests' trial domains nor stop the next planned
 /// restart. Resource custody has already settled what those runs left behind;
-/// a run whose processes might survive keeps its rows. What this pass misses is
-/// closed when a restart is prepared.
+/// a run whose processes might survive keeps its rows. The Store can answer
+/// once this node holds serving authority, so that is what starts the pass. A
+/// pass that failed runs again when authority is next gained, and preparing a
+/// restart closes what is still left.
 #[cfg(target_os = "linux")]
-pub(crate) async fn close_previous_adaptive_attempts(state: &AppState) {
+pub(crate) async fn close_previous_adaptive_attempts(
+    state: AppState,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
     use transcode::adaptive_attempts::{AttemptWorker, OwnerlessRows};
     let Some(runtime) = state.resource_runtime.as_deref() else {
         return;
@@ -2057,20 +2067,34 @@ pub(crate) async fn close_previous_adaptive_attempts(state: &AppState) {
         node_id: &state.node_id,
         runtime,
     };
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        state
-            .transcode
-            .close_ownerless_rows(worker, OwnerlessRows::PreviousInstances),
-    )
-    .await
-    {
-        Ok(Ok(0)) => {}
-        Ok(Ok(closed)) => tracing::info!(closed, "closed adaptive attempts of earlier runs"),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "an earlier run's adaptive attempt stays held");
+    let mut serving = state.cluster.subscribe_authority();
+    let sweep = async {
+        loop {
+            if serving.wait_for(|serving| serving.ready).await.is_err() {
+                return;
+            }
+            match state
+                .transcode
+                .close_ownerless_rows(worker, OwnerlessRows::PreviousInstances)
+                .await
+            {
+                Ok(0) => return,
+                Ok(closed) => {
+                    tracing::info!(closed, "closed adaptive attempts of earlier runs");
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "an earlier run's adaptive attempt stays held");
+                }
+            }
+            if serving.changed().await.is_err() {
+                return;
+            }
         }
-        Err(_) => tracing::warn!("closing earlier runs' adaptive attempts timed out"),
+    };
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        () = sweep => {}
     }
 }
 
@@ -2241,8 +2265,6 @@ pub async fn boot_observing(
     {
         tracing::warn!(%error, "adaptive attempt root is unavailable");
     }
-    #[cfg(target_os = "linux")]
-    close_previous_adaptive_attempts(&state).await;
     state.live_tv.start_caption_probe();
     // Which artifact identity this node plans into, before anything can plan,
     // and the only time it is decided. It is part of every cache key the node

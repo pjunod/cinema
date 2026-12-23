@@ -1152,11 +1152,13 @@ impl NodeResourceRuntime {
     /// rendition namespace. This query keeps all original charges and grants
     /// no capability to reopen or remove scratch.
     pub fn has_unreconciled_custody_outside_rolling_copy_quarantine(&self) -> bool {
-        let root = self
-            .rendition_root
+        self.has_unreconciled_custody_outside_quarantine(self.canonical_rendition_root())
+    }
+
+    fn canonical_rendition_root(&self) -> Option<&Path> {
+        self.rendition_root
             .as_deref()
-            .filter(|_| self.rendition_root_is_canonical);
-        self.has_unreconciled_custody_outside_quarantine(root)
+            .filter(|_| self.rendition_root_is_canonical)
     }
 
     fn has_unreconciled_custody_outside_quarantine(&self, quarantine_root: Option<&Path>) -> bool {
@@ -1174,6 +1176,8 @@ impl NodeResourceRuntime {
     /// Whether nothing of an earlier daemon instance can still run or hold
     /// capacity: all its processes are proven to have ended, and no custody it
     /// recorded is still charged here, unless this instance has adopted it.
+    /// An extinct rolling copy in the quarantine stays charged but does not
+    /// count, as in the query above: it never belongs to an attempt.
     /// `false` also covers an instance this node never recorded and one whose
     /// processes might survive, as after a crash outside a container.
     pub fn previous_instance_settled(&self, instance: Uuid) -> bool {
@@ -1207,7 +1211,7 @@ impl NodeResourceRuntime {
         }
         let active = self.active_recovered(&state, |id| named.contains(&id));
         drop(state);
-        !self.any_unadopted(&active, None)
+        !self.any_unadopted(&active, self.canonical_rendition_root())
     }
 
     /// The selected restored obligations that the ledger still charges.

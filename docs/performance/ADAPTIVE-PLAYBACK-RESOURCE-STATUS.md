@@ -29,15 +29,19 @@ Register, restarted or never heard of it, the row stayed unclosed. It held the
 request's source domains, so the create could not use its next worker, and it
 blocked every later planned restart of that worker. The worker that the row
 names now closes it, when the registration is refused, when the origin cancels,
-at startup, and before a restart counts unclosed attempts.
+once the restarted node holds serving authority, and before a restart counts
+unclosed attempts.
 
-It closes a row only when no owner can exist. For its own process, it retires
-the attempt id in the registry first, so a late Register is refused. For an
-earlier process, it needs proof that every process of that run has ended (a
-reboot, or a container whose init was the daemon) and that none of that run's
-recorded custody is still charged. After a crash on the same boot outside a
-container there is no such proof, and the row stays held. An adopted attempt of
-an earlier run is not covered either. The Linux tests have not run yet.
+It closes a row only when no owner can exist. For its own process, a
+registration announces itself before it reads the row. The Close revokes those
+announced so far and refuses new ones until it is done; a later one reads the
+Closed row. For an earlier process, it needs proof that every process of that
+run has ended (a reboot, or a container whose init was the daemon) and that
+none of that run's recorded custody is still charged, apart from extinct
+rolling copies in quarantine, which never belong to an attempt. After a crash
+on the same boot outside a container there is no such proof, and the row stays
+held. An adopted attempt of an earlier run is not covered either. The Linux
+tests have not run yet.
 
 ## 2026-11-29 onward — landing and remaining qualification
 

@@ -85,6 +85,14 @@ pub async fn prepared_hiqlite(
     transactions::prepared(&Fault { store, fault }, input).await
 }
 
+pub async fn fence_hiqlite(
+    store: &crate::store::HiqliteAuthStore,
+    input: &AttemptFence,
+    fault: TransactionFault,
+) -> Result<AttemptMutation, StoreError> {
+    transactions::fence(&Fault { store, fault }, input).await
+}
+
 pub async fn adopt_hiqlite(
     store: &crate::store::HiqliteAuthStore,
     input: &AdaptiveAdoption,
