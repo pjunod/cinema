@@ -286,8 +286,8 @@ jobs:
     # Memory, not CPU, now limits the workers: with two threads on 2 vCPU, 57
     # shards (2026-12-23) kept about 1.5 cores busy for 12 minutes at the
     # median. A third thread and vCPU end a shard sooner in the same memory.
-    # The guest's peak use, its system included, was at most 2.53 GiB in 1,073
-    # shards (2026-12-23, two or three threads), so the container needs 3 GiB.
+    # The guest's peak use, its system included, was at most 2.53 GiB in 444
+    # shards on three threads (2026-12-23), so the container needs 3 GiB.
     runs-on: [ci-fleet-plurx-shards-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
