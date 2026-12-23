@@ -2792,6 +2792,7 @@ impl TranscodeManager {
             speaker_atmos_source: std::sync::OnceLock::new(),
             // An accurate transcode starts exactly at the requested start.
             media_origin_exact: true,
+            picture_lead_ms: 0,
             method: crate::delivery::Method::Transcode,
             start_seconds,
             // A transcode seeks accurately, so its media begins exactly where
@@ -3900,22 +3901,39 @@ impl TranscodeManager {
         let normalize_cra_prefix = native_cra_resume.is_some();
         #[cfg(not(target_os = "linux"))]
         let proved_cra_origin: Option<f64> = None;
+        // Split renditions and `-copyts` picture clocks are cut from the rebased
+        // mux, and FFmpeg's own HLS muxer writes it.
+        #[cfg(target_os = "linux")]
+        let picture_clocked = hdr10plus_video_index.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let picture_clocked = false;
+        let keeps_track_starts = segmenting
+            && !native_split
+            && !picture_clocked
+            && transcode::rolling_copy_keeps_track_starts(&file, start_seconds, audio_delivery);
         // Freeze the achieved media origin before actor admission. The actor,
         // retry recipe, and response contract must describe one immutable
         // presentation even if the start future is later cancelled.
-        let MediaOrigin {
-            seconds: media_origin_seconds,
-            exact: media_origin_exact,
-        } = if let Some(origin) = proved_cra_origin {
+        let origin = if let Some(origin) = proved_cra_origin {
             MediaOrigin::exact(origin)
         } else if selected_core_copy {
             // The only selected seek is exactly zero. The keyframe probe's
             // source-backed implementation returns zero without native entry.
             MediaOrigin::exact(0.0)
         } else {
-            probe_media_origin_measured(&file.path, start_seconds).await
+            probe_media_origin(CopyOriginRequest {
+                file: &file,
+                start_seconds,
+                audio_index,
+                transcode_audio: options.transcode_audio,
+                audio: audio_delivery,
+                keeps_track_starts,
+            })
+            .await
         };
-        context.media_origin_seconds = media_origin_seconds;
+        let media_origin_seconds = origin.seconds;
+        // Cues are cut against the media's clock, not the player's.
+        context.media_origin_seconds = origin.media_zero;
         let frozen_presentation = FrozenHlsPresentation::new(file.clone(), context, &copy_kind);
         let presentation_contract_fingerprint = frozen_presentation.contract_fingerprint.clone();
         // Release the planning settings before selected copy charges R.
@@ -4143,10 +4161,15 @@ impl TranscodeManager {
         };
         #[cfg(target_os = "linux")]
         let mut picture_clock = None;
+        let pipe_args = if keeps_track_starts {
+            transcode::rolling_copy_pipe_args
+        } else {
+            transcode::copy_pipe_args_with_audio_delivery
+        };
         let initial_args = if selected_core_copy {
             None
         } else if segmenting {
-            Some(transcode::copy_pipe_args_with_audio_delivery(
+            Some(pipe_args(
                 execution_file
                     .as_ref()
                     .ok_or("legacy copy execution source is absent")?,
@@ -4366,7 +4389,8 @@ impl TranscodeManager {
             audio_delivery: audio_delivery.cloned(),
             source_audio_index: audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)),
             speaker_atmos_source: std::sync::OnceLock::new(),
-            media_origin_exact,
+            media_origin_exact: origin.exact,
+            picture_lead_ms: (origin.lead_seconds * 1_000.0).round() as i64,
             method: crate::delivery::Method::HlsCopy,
             start_seconds,
             media_origin_seconds,

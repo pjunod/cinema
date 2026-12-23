@@ -2184,6 +2184,164 @@ fn copy_seek_emits_aligned_audio_and_video() {
     assert!(skew < 0.150, "A/V starts differ by {skew:.3}s: {value}");
 }
 
+/// Presentation times of the first packets of one track of a served pipe.
+fn served_packet_times(bytes: &[u8], track: &str) -> Vec<f64> {
+    let output = tempfile::Builder::new()
+        .suffix(".mp4")
+        .tempfile()
+        .expect("temporary remux");
+    std::fs::write(output.path(), bytes).expect("write remux");
+    let probe = crate::testfixtures::run(
+        std::process::Command::new(ffprobe())
+            .args(["-v", "error", "-select_streams", track])
+            .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+            .args(["-read_intervals", "%+2"])
+            .arg(output.path()),
+    );
+    let mut times: Vec<f64> = String::from_utf8_lossy(&probe)
+        .lines()
+        .filter_map(|line| line.trim().trim_end_matches(',').parse().ok())
+        .collect();
+    times.sort_by(f64::total_cmp);
+    assert!(times.len() > 8, "too few {track} packets: {times:?}");
+    times
+}
+
+/// A copy seek keeps the audio ahead of the keyframe, or, in a file that
+/// starts its picture late, the picture far behind it. Neither track may be
+/// stretched back to the other's start: the picture would be held for the
+/// audio lead, or the first sound would be followed by a hole.
+#[test]
+fn a_rolling_copy_stretches_neither_the_first_picture_nor_the_first_sound() {
+    let dir = tempfile::tempdir().expect("work dir");
+    let src = dir.path().join("lead.mkv");
+    // 24 fps, 1.5 s GOPs with B-frames: a 5 s seek lands on the 4.5 s keyframe.
+    crate::testfixtures::run(
+        std::process::Command::new(ffmpeg())
+            .args(["-hide_banner", "-v", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=192x108:rate=24:duration=12",
+            ])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=12",
+            ])
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .args([
+                "-g",
+                "36",
+                "-keyint_min",
+                "36",
+                "-sc_threshold",
+                "0",
+                "-bf",
+                "2",
+            ])
+            .args(["-c:a", "eac3", "-b:a", "192k"])
+            .arg(&src),
+    );
+    let mut media = file(None);
+    media.path = src;
+    media.video_codec = Some("h264".into());
+    media.hdr = None;
+    media.audio_streams = vec![crate::domain::AudioStream {
+        index: 0,
+        codec: "eac3".into(),
+        channels: Some(1),
+        default: true,
+        ..Default::default()
+    }];
+    for start in [1.6, 5.0] {
+        for transcode_audio in [false, true] {
+            let bytes = crate::testfixtures::run(std::process::Command::new(ffmpeg()).args(
+                rolling_copy_pipe_args(
+                    &media,
+                    start,
+                    None,
+                    transcode_audio,
+                    Pacing::unpaced(),
+                    CopyVideoOptions::new(false, false),
+                    None,
+                ),
+            ));
+            // 24 fps is 41.7 ms; E-AC-3 packets are 32 ms and AAC 21.3 ms.
+            for (track, longest) in [("v:0", 0.045), ("a:0", 0.035)] {
+                let times = served_packet_times(&bytes, track);
+                let first = times[1] - times[0];
+                assert!(
+                    first <= longest,
+                    "start {start}, encoded audio {transcode_audio}: the first {track} sample \
+                     lasts {first:.3} s: {:?}",
+                    &times[..4]
+                );
+            }
+        }
+    }
+}
+
+/// Only a rolling session with both tracks takes the unstretched mux. Indexes
+/// and VOD generations are placed on the rebased one, a single track has
+/// nothing to stretch but would keep a leading gap, and a start at zero is
+/// reported as zero without a probe.
+#[test]
+fn only_muxed_rolling_playback_leaves_the_rebased_timeline() {
+    let video = CopyVideoOptions::new(false, false);
+    let negative_ts = |args: &[String]| {
+        let at = args
+            .iter()
+            .position(|arg| arg == "-avoid_negative_ts")
+            .expect("negative timestamp policy");
+        args[at + 1].clone()
+    };
+    let rolling = |media: &MediaFile, start| {
+        let args =
+            rolling_copy_pipe_args(media, start, None, false, Pacing::unpaced(), video, None);
+        assert_eq!(
+            rolling_copy_keeps_track_starts(media, start, None),
+            negative_ts(&args) != "make_zero",
+            "the reported position and the mux must agree"
+        );
+        args
+    };
+    let mut media = file(None);
+    media.audio_streams = vec![crate::domain::AudioStream {
+        index: 0,
+        codec: "aac".into(),
+        channels: Some(2),
+        default: true,
+        ..Default::default()
+    }];
+    let shared = copy_pipe_args_with_audio_delivery(
+        &media,
+        30.0,
+        None,
+        false,
+        Pacing::unpaced(),
+        video,
+        None,
+    );
+    assert_eq!(negative_ts(&shared), "make_zero");
+    assert_eq!(negative_ts(&rolling(&media, 0.0)), "make_zero");
+    let muxed = rolling(&media, 30.0);
+    assert_eq!(negative_ts(&muxed), "make_non_negative");
+    assert!(muxed.iter().any(|arg| arg.ends_with("+frag_discont")));
+
+    media.audio_streams.clear();
+    assert_eq!(negative_ts(&rolling(&media, 30.0)), "make_zero");
+}
+
 /// Pacing flags are *input* options: they must land before their own `-i`,
 /// and a second input (the A/V-offset case) needs its own copy or the muxer
 /// interleave drags the whole pipeline back to flat-out.
@@ -2574,24 +2732,6 @@ fn a_copy_session_begins_at_the_keyframe_before_the_requested_start() {
     write_long_gop_clip(&src, 30, 5);
     let requested = 12.3;
 
-    // What the probe says.
-    let probe = std::process::Command::new(ffmpeg())
-        .args(copy_origin_probe_args(&src.to_string_lossy(), requested))
-        .output()
-        .expect("probe the source");
-    assert!(
-        probe.status.success(),
-        "probe failed: {}",
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    let (origin, keyframe) = parse_copy_origin(&String::from_utf8_lossy(&probe.stdout), requested)
-        .expect("the probe found a keyframe");
-    assert!(keyframe, "the copy's first packet must be a keyframe");
-    assert!(
-        origin < requested - 1.0,
-        "a 5 s-GOP fixture must put the keyframe well before a 12.3 s start, got {origin}"
-    );
-
     // What the session actually produces. The honest measure is how much
     // media comes out: a copy that begins at the keyframe emits
     // `duration - origin` seconds, not `duration - requested`.
@@ -2608,6 +2748,30 @@ fn a_copy_session_begins_at_the_keyframe_before_the_requested_start() {
         default: true,
         ..Default::default()
     }];
+    // What the probe says.
+    let probe = std::process::Command::new(ffmpeg())
+        .args(copy_origin_probe_args(
+            &source, requested, None, false, None,
+        ))
+        .output()
+        .expect("probe the source");
+    assert!(
+        probe.status.success(),
+        "probe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let measured = parse_copy_origin(&String::from_utf8_lossy(&probe.stdout), requested)
+        .expect("the probe found a keyframe");
+    let origin = measured.earliest;
+    assert!(
+        measured.keyframe,
+        "the copy's first packet must be a keyframe"
+    );
+    assert!(
+        origin < requested - 1.0,
+        "a 5 s-GOP fixture must put the keyframe well before a 12.3 s start, got {origin}"
+    );
+
     let out_dir = dir.path().join("cp");
     std::fs::create_dir_all(&out_dir).expect("out dir");
     run_ffmpeg(&hls_copy_args(

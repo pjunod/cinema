@@ -19,6 +19,10 @@ starting plurxd, which lists interfaces for itself.
 
 As a command this is a drop-in PLAYWRIGHT_NODE for the browser tests that
 Playwright's bundled Node runs. On anything but Linux it only runs Node.
+
+`playwright-node --exec PROGRAM [ARGUMENT...]` runs PROGRAM the same way. It is
+for a harness that starts Chromium itself, next to a plurxd it also started
+(scripts/playback-lab): only the browser gets the filter, not the harness.
 """
 import ctypes
 import errno
@@ -70,6 +74,13 @@ def deny_netlink():
 
 
 def main(argv):
+    if argv[:1] == ["--exec"]:
+        deny_netlink()
+        try:
+            os.execv(argv[1], argv[1:])
+        except OSError as error:
+            raise SystemExit(f"cannot run {argv[1]}: {error.strerror}")
+
     import playwright
 
     node = str(Path(playwright.__file__).parent / "driver/node")

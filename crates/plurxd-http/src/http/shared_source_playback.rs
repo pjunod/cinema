@@ -3246,7 +3246,7 @@ impl RealSourceStartFixture {
             expires_at_ms: self.invitation.expires_at_ms,
         })
     }
-    async fn keep_fixture_membership_stable(&mut self) {
+    pub(crate) async fn keep_fixture_membership_stable(&mut self) {
         // The request assertions use real, fresh membership without racing
         // its periodic write. The production clock and authority checks run.
         self.membership_owner.finish().await;
@@ -3298,6 +3298,18 @@ impl RealSourceStartFixture {
             .expect("restarted registry boot publication");
         membership.heartbeat().await.expect("restarted roster");
         state
+    }
+    /// The last entry of the voter's replicated log. Every replicated write
+    /// appends one, whatever table it touches.
+    pub(crate) async fn replicated_log_index(&self) -> u64 {
+        self.selected
+            .local_client()
+            .expect("actual Source selected voter client")
+            .metrics_db()
+            .await
+            .expect("actual Source voter metrics")
+            .last_log_index
+            .expect("the fixture has written")
     }
     /// Source bindings still holding a grant's occupancy.
     pub(crate) async fn held_source_bindings(&self) -> i64 {
