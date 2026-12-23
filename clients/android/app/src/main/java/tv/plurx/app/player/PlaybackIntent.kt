@@ -69,6 +69,11 @@ class PlaybackIntent(
         originalRefused = true
     }
 
+    /** The audio output changed: the refusal was the old output's. */
+    fun clearOriginalRefused() {
+        originalRefused = false
+    }
+
     /** Viewer transport intent survives plan/controller replacement too. */
     var playbackRequested: Boolean = true
         private set

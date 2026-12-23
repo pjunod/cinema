@@ -430,7 +430,8 @@ class Controller internal constructor(
     private var forceCompatibilityTranscode = playbackIntent.originalRefused
 
     /** Original is not offered for a title whose own bytes the device refused. */
-    internal val originalRefused: Boolean get() = playbackIntent.originalRefused
+    internal var originalRefused: Boolean by mutableStateOf(playbackIntent.originalRefused)
+        private set
 
     /** Once a real frame rendered, a later fault is transport, not capability. */
     private var establishedPlayback = false
@@ -1650,6 +1651,9 @@ class Controller internal constructor(
                 sinkRetryUsed = true
                 // PlayerScreen's ordinary reload asks for a fresh Caps.snapshot
                 // and /decision before attaching its replacement controller.
+                // That decision is for the new output; a refusal recorded for
+                // the old one must not override it.
+                playbackIntent.clearOriginalRefused()
                 replan(realPosition(), "audio-route", playbackIntent.desiredQuality)
                 raiseRecoveryStep(refusal, "Checking the changed audio output.")
             }
@@ -1734,6 +1738,9 @@ class Controller internal constructor(
         compatibilityTranscodeUsed = true
         forceCompatibilityTranscode = true
         playbackIntent.noteOriginalRefused()
+        originalRefused = true
+        // "Retry Original" would ask for the bytes just refused.
+        if (retainedQualityRequest == PlaybackQuality.Original) retainedQualityRequest = null
         // The standing Auto candidate names the bytes the device just refused.
         // Re-reading the catalogue drops the copy routes, and the withdrawn
         // candidate leaves the choice of an encoded route to the server.

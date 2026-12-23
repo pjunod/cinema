@@ -206,7 +206,18 @@ class PlaybackPolicyTest {
         val screen = read("PlayerScreen.kt")
         assertEquals("both menus ask", 2,
             Regex("qualityOptions\\(plan\\.ladder, controller\\.originalRefused\\)").findAll(screen).count())
-        assertEquals(2, Regex("qualityOptions\\(").findAll(screen).count() - Regex("fun qualityOptions\\(").findAll(screen).count())
+        assertEquals("and no menu is built without asking", 2, Regex("qualityOptions\\(").findAll(screen).count())
+        assertTrue("the record ends with the title",
+            screen.contains("val playbackIntent = remember(itemId, fileId) {"))
+        assertEquals("only the transcode rescue records it", 1,
+            Regex("noteOriginalRefused\\(\\)").findAll(controller).count())
+        assertTrue("a retained Original is withdrawn with it",
+            rescue.contains("if (retainedQualityRequest == PlaybackQuality.Original) retainedQualityRequest = null"))
+        val reroute = controller.substringAfter("AudioSinkRecovery.ReSnapshotAndRetry -> {")
+            .substringBefore("replan(realPosition(), \"audio-route\"")
+        assertTrue("a changed output gets a fresh decision", reroute.contains("playbackIntent.clearOriginalRefused()"))
+        intent.clearOriginalRefused()
+        assertEquals(false, intent.originalRefused)
     }
 
     // ---- Badges M3: what is actually on screen ------------------------------
