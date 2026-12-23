@@ -1,6 +1,6 @@
 //! Long-form source audio proof. Only a completed job can authorize a cache read.
 //! The worker owns all original reads. The request owns only its verified hashes.
-use super::truehd_artifact::root;
+use super::{soundtrack_receipt, truehd_artifact::root};
 use crate::{
     background_jobs::JobFence, playback_cache, source_input::SourceInput,
     transcode::TranscodeManager,
@@ -51,13 +51,24 @@ fn invalid() -> io::Error {
         "invalid soundtrack packet proof",
     )
 }
+/// The source object without its device number. That number belongs to a
+/// mount, not to the file: a remount or a reboot renumbers it, and a proof
+/// keyed by it is lost although the file never changed. The inode, size and
+/// both nanosecond timestamps still name the object. The job and its worker
+/// keep comparing the full version around the read.
+fn object(version: &str) -> String {
+    plurx_core::source_identity::SourceIdentity::parse_s1(version).map_or_else(
+        || version.to_owned(),
+        |source| plurx_core::source_identity::SourceIdentity { dev: 0, ..source }.render_s1(),
+    )
+}
 fn key(file: &MediaFile, version: &str, contract: &str) -> io::Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
-        "audio-packets-v1",
+        "audio-packets-v2",
         file.id,
         file.size,
         file.mtime,
-        version,
+        object(version),
         contract,
     ))?)))
 }
@@ -352,6 +363,12 @@ async fn lookup(
     };
     let contract = serde_json::to_string(request)?;
     let demand = key(file, version, &contract)?;
+    // A completed job's own receipt needs no store read, and outlives its row.
+    if let Some(result) = soundtrack_receipt::read(manager.runtime_cache_dir(), &demand).await {
+        if let Ok(found) = read(manager.runtime_cache_dir(), &demand, &result).await {
+            return Ok(Status::Verified(found));
+        }
+    }
     let prior = store
         .latest_soundtrack_job(PROOF, &demand, node)
         .await
@@ -362,7 +379,11 @@ async fn lookup(
             JobState::Succeeded => {
                 let result = job.result_ref.as_deref().ok_or_else(invalid)?;
                 match read(manager.runtime_cache_dir(), &demand, result).await {
-                    Ok(found) => return Ok(Status::Verified(found)),
+                    Ok(found) => {
+                        soundtrack_receipt::record(manager.runtime_cache_dir(), &demand, result)
+                            .await;
+                        return Ok(Status::Verified(found));
+                    }
                     Err(e)
                         if matches!(
                             e.kind(),
@@ -618,6 +639,7 @@ pub(super) async fn prepare(
     {
         return Err(io::ErrorKind::Interrupted.into());
     }
+    soundtrack_receipt::record(runtime, &demand, &format!("pkt1:{demand}:{digest}")).await;
     Ok(())
 }
 
@@ -657,6 +679,57 @@ mod tests {
         for key in ["a", "c", "d"] {
             assert!(proven.get(key).is_some(), "{key}");
         }
+    }
+    #[test]
+    fn a_proof_key_follows_the_file_and_not_the_mount_it_was_read_through() {
+        let file = MediaFile {
+            audio_equivalence: Vec::new(),
+            downloaded_subtitles: Vec::new(),
+            id: 77,
+            item_id: 1,
+            path: "/media/title.mkv".into(),
+            size: 4096,
+            mtime: 1_700_000_000,
+            duration_ms: Some(600_000),
+            container: Some("mkv".into()),
+            video_codec: Some("h264".into()),
+            video_codec_tag: None,
+            field_order: None,
+            video_profile: None,
+            width: Some(64),
+            height: Some(64),
+            bit_depth: Some(8),
+            hdr: None,
+            hdr_format: None,
+            max_cll: None,
+            max_fall: None,
+            mastering_max_luminance: None,
+            luminance_source: None,
+            hdr10plus_authored: None,
+            bitrate: None,
+            audio_streams: vec![],
+            subtitle_streams: vec![],
+            scanned_at: 0,
+            audio_offset_ms: 0,
+            probed: true,
+            dolby_vision: Default::default(),
+        };
+        let of = |version: &str| key(&file, version, "contract").expect("proof key");
+        let proof = of("s1:71:42:4096:1700000000:5:1700000100:9");
+        assert_eq!(proof, of("s1:66:42:4096:1700000000:5:1700000100:9"));
+        for other in [
+            "s1:71:43:4096:1700000000:5:1700000100:9",
+            "s1:71:42:4097:1700000000:5:1700000100:9",
+            "s1:71:42:4096:1700000001:5:1700000100:9",
+            "s1:71:42:4096:1700000000:6:1700000100:9",
+            "s1:71:42:4096:1700000000:5:1700000101:9",
+            "s1:71:42:4096:1700000000:5:1700000100:8",
+            "w1:volume:file",
+        ] {
+            assert_ne!(proof, of(other), "{other}");
+        }
+        // A version in another form still counts in full.
+        assert_ne!(of("w1:volume:file"), of("w1:other:file"));
     }
     #[test]
     fn only_the_wall_limit_counts_as_a_timed_out_preparation() {

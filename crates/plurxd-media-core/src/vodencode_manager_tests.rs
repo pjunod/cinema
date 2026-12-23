@@ -2021,6 +2021,41 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     )
     .await
     .expect("published source packets");
+    // The queue drops settled jobs within hours when its table is full, and a
+    // remount or reboot renumbers the device. Neither changes the file, so a
+    // restarted server still copies from the proof it prepared.
+    rusqlite::Connection::open(&db)
+        .expect("open fixture")
+        .execute("DELETE FROM background_jobs", [])
+        .expect("settled history is evicted");
+    let fields: Vec<_> = version.split(':').collect();
+    let remounted = format!("s1:{}:{}", u64::MAX, fields[2..].join(":"));
+    assert_ne!(remounted, version);
+    for source in [&version, &remounted] {
+        let restarted = TranscodeManager::new(
+            Arc::clone(&store),
+            base.path().join("manager"),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        )
+        .with_cache(
+            base.path().join("cache"),
+            engine.clone(),
+            "packet-node".into(),
+        );
+        let kept = foreground(
+            &restarted,
+            store.as_ref(),
+            &file,
+            source,
+            contract.clone(),
+            window,
+            forbidden,
+        )
+        .await
+        .expect("the prepared proof outlives its job and its mount");
+        assert_eq!(kept.packets, found.packets);
+    }
     let raw = std::fs::read(raw).expect("packet preparation fixture");
     let mut cursor = 0;
     for (hash, len) in &found.packets {

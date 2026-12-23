@@ -1,5 +1,8 @@
 //! Durable, node-local preparation using the common source job resources.
-use super::truehd_artifact::{self as artifact, SplitTrueHdDemand};
+use super::{
+    soundtrack_receipt,
+    truehd_artifact::{self as artifact, SplitTrueHdDemand},
+};
 use crate::{
     background_jobs::{ActiveBackgroundJob, JobFence},
     copyrange::truehd::TrueHdDemux,
@@ -68,30 +71,38 @@ pub(crate) async fn soundtrack_ready(
             Err(error) => return Err(error),
         }
     }
-    if let Some(job) = prior.as_ref() {
-        match job.state {
-            JobState::Succeeded => {
-                if let Some(result) = job.result_ref.as_deref() {
-                    if issued.is_some_and(|expected| result != expected) {
-                        return Ok(None);
-                    }
-                    match artifact::ReadyTrueHdReader::open_cached(runtime, &key, result).await {
-                        Ok(reader) => return Ok(Some((result.to_owned(), reader))),
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                            ) =>
-                        {
-                            if !artifact::discard_corrupt(runtime, &key, result).await? {
-                                return Ok(None);
-                            }
-                        }
-                        Err(error) => return Err(error),
-                    }
+    // The row of a completed job can leave the queue long before its result
+    // leaves the cache; its receipt still names that result.
+    let completed = match prior.as_ref() {
+        Some(job) if job.state == JobState::Succeeded => job.result_ref.clone(),
+        Some(_) => None,
+        None => soundtrack_receipt::read(runtime, &key)
+            .await
+            .filter(|result| artifact::manifest_digest(&key, result).is_ok()),
+    };
+    if let Some(result) = completed {
+        if issued.is_some_and(|expected| result != expected) {
+            return Ok(None);
+        }
+        match artifact::ReadyTrueHdReader::open_cached(runtime, &key, &result).await {
+            Ok(reader) => return Ok(Some((result, reader))),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                if !artifact::discard_corrupt(runtime, &key, &result).await? {
+                    return Ok(None);
                 }
             }
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some(job) = prior.as_ref() {
+        match job.state {
+            JobState::Succeeded => {}
             JobState::Cancelled => {}
             JobState::Failed
                 if matches!(
@@ -483,6 +494,7 @@ async fn prepare_owned(
         {
             return Err(interrupted());
         }
+        soundtrack_receipt::record(runtime, &demand_key, &witness).await;
         Ok(())
     }
     .await;
