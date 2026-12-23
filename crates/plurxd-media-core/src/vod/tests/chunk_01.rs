@@ -680,7 +680,6 @@ async fn hevc_vod_checks_proof_before_reusing_a_cached_rendition() {
         .hevc_configuration
         .clone()
         .expect("real trace proof");
-    let verified = good.clone();
     for (name, proof, expected) in [
         ("missing", None, "hevc_configuration_unverified"),
         (
@@ -739,45 +738,6 @@ async fn hevc_vod_checks_proof_before_reusing_a_cached_rendition() {
             expected
         );
         assert!(!serve.owns(name).await);
-    }
-    // Past the proof check, the pass's verdict on the served keyframes refuses
-    // under a code of its own; any other film whose sets one init cannot
-    // describe keeps the general one.
-    index.parameter_sets_constant = false;
-    for (refused, expected) in [
-        (true, "hevc_entry_without_pps"),
-        (false, "vod_source_unsupported"),
-    ] {
-        index.promotion.hevc_configuration = Some(if refused {
-            verified.clone().of_entry_without_pps()
-        } else {
-            verified.clone()
-        });
-        store
-            .put_fragment_index(file.id, &index)
-            .await
-            .expect("HEVC regression fixture");
-        let error = serve
-            .try_create(
-                &request("entries", 0.0),
-                &file,
-                &VodSettings {
-                    hevc_unverified_copy: true,
-                    ..settings()
-                },
-                VodAttribution {
-                    user_name: "user",
-                    item_title: "fixture",
-                    supersession_user: "user",
-                },
-                "entries".into(),
-            )
-            .await
-            .expect_err("a film one init cannot describe is not VOD");
-        assert_eq!(
-            crate::transcode::vod_refusal(&error).expect("typed").0,
-            expected
-        );
     }
     serve.end("verified", Terminal::Deleted).await;
 }

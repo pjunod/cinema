@@ -1946,6 +1946,13 @@ pub struct PromotionInputs {
     /// deserializes as `false` and promotes exactly as it did.
     #[serde(default)]
     pub strip_dolby_vision: bool,
+
+    /// The parameter sets a generation writes into the random access samples
+    /// that lack them. Unlike the rest it changes samples, not the init, but
+    /// it is the same kind of fact: read once from the whole film, so that a
+    /// generation starting anywhere serves the same bytes.
+    #[serde(default, skip_serializing_if = "HevcEntrySets::is_empty")]
+    pub entry_sets: HevcEntrySets,
 }
 
 impl PromotionInputs {
@@ -1970,7 +1977,7 @@ impl PromotionInputs {
         if let Some(record) = &self.dolby_vision {
             bytes = bytes.checked_add(record.requested_heap_bytes()?)?;
         }
-        Some(bytes)
+        bytes.checked_add(self.entry_sets.requested_heap_bytes()?)
     }
 
     /// What promotion would copy out of this fragment.
@@ -2008,6 +2015,8 @@ impl PromotionInputs {
             // source file and the session's own copy options.
             dolby_vision: None,
             strip_dolby_vision: false,
+            // Never from one fragment: it is a fact about the whole film.
+            entry_sets: HevcEntrySets::default(),
             dvh1_parameter_sets_malformed: dvh1_parameter_sets.is_err(),
             dvh1_parameter_sets: dvh1_parameter_sets.unwrap_or_default(),
             repair_dvh1_depth: false,
@@ -2058,6 +2067,7 @@ impl PromotionInputs {
             && self.hdr10_sei.is_empty()
             && self.dolby_vision.is_none()
             && !self.strip_dolby_vision
+            && self.entry_sets.is_empty()
     }
 }
 
@@ -2704,6 +2714,10 @@ fn write_be_u32(bytes: &mut [u8], at: usize, value: u32) -> Result<(), Fmp4Error
 #[path = "fmp4/dvh1.rs"]
 mod dvh1;
 pub use dvh1::validate_rolling_dvh1_fragment;
+
+#[path = "fmp4/entry_sets.rs"]
+mod entry_sets;
+pub use entry_sets::{HevcActiveSets, HevcEntrySets, HevcEntrySetsScan};
 
 #[path = "fmp4/hdr10plus.rs"]
 mod hdr10plus;
@@ -4031,43 +4045,6 @@ pub fn hevc_entries_carry_pps(init: &Init, fragment: &Fragment) -> Result<bool, 
         }
     }
     Ok(true)
-}
-
-/// The rule for a rolling copy that keeps its in-band sets, over a stream read
-/// in order: once the title's sets are known to change, every random access
-/// sample it serves must carry a PPS ([`hevc_entries_carry_pps`]).
-///
-/// A rolling copy keeps the sets of every HEVC title, and most titles never
-/// repeat them in band because they never change. A sample without a PPS is
-/// therefore wrong only beside a redefinition: one the source's census
-/// recorded, or one this stream has shown.
-#[derive(Debug, Clone, Copy)]
-pub struct HevcEntries {
-    sets_vary: bool,
-    entry_without_pps: bool,
-}
-
-impl HevcEntries {
-    /// `sets_vary`: the source's census recorded a redefinition.
-    pub const fn new(sets_vary: bool) -> Self {
-        Self {
-            sets_vary,
-            entry_without_pps: false,
-        }
-    }
-
-    /// Whether everything seen so far, `fragment` included, can be entered.
-    /// `init` is the init the viewer is served.
-    pub fn admit(&mut self, init: &Init, fragment: &Fragment) -> Result<bool, Fmp4Error> {
-        if !self.sets_vary {
-            self.sets_vary = compare_in_band_parameter_sets(init, fragment)?
-                == InBandParameterSets::DifferFromSampleEntry;
-        }
-        if !self.entry_without_pps {
-            self.entry_without_pps = !hevc_entries_carry_pps(init, fragment)?;
-        }
-        Ok(!(self.sets_vary && self.entry_without_pps))
-    }
 }
 
 fn without_trailing_zero_bytes(nal: &[u8]) -> &[u8] {

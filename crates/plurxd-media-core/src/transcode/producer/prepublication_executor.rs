@@ -758,6 +758,7 @@ pub(super) async fn spawn_copy_reader_owner(
                 media_sequence: takeover.media_sequence,
                 owner_epoch: takeover.owner_epoch,
             });
+        let from_film_start = session.start_seconds == 0.0;
         let worker_measurement = Arc::clone(&measurement);
         let measurement_dir = dir.clone();
         // The completion barrier is installed *before* the worker is spawned
@@ -811,6 +812,7 @@ pub(super) async fn spawn_copy_reader_owner(
                 copyseg::Limits::default(),
                 &source,
                 video,
+                from_film_start,
                 grants,
                 Some(worker_measurement),
                 retained,

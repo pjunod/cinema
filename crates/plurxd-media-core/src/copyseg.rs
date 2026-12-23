@@ -3329,8 +3329,41 @@ pub(crate) async fn run_observed<R: AsyncRead + Unpin>(
         limits,
         source,
         video,
+        true,
         grants,
         measurement,
+        None,
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+/// [`run`], for a pipe that may begin at a seek.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) async fn run_from<R: AsyncRead + Unpin>(
+    src: R,
+    dir: PathBuf,
+    session_id: &str,
+    limits: Limits,
+    source: &MediaFile,
+    video: plurx_core::transcode::CopyVideoOptions,
+    from_film_start: bool,
+) -> Outcome {
+    run_observed_retained(
+        src,
+        dir,
+        session_id,
+        limits,
+        source,
+        video,
+        from_film_start,
+        None,
+        None,
         None,
         None,
         #[cfg(target_os = "linux")]
@@ -3356,6 +3389,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     limits: Limits,
     source: &MediaFile,
     video: plurx_core::transcode::CopyVideoOptions,
+    from_film_start: bool,
     grants: Option<WriteGrants>,
     measurement: Option<
         std::sync::Arc<std::sync::Mutex<crate::rolling_output::RollingOutputMeasurement>>,
@@ -3409,6 +3443,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
         limits,
         source,
         video,
+        from_film_start,
         cancellation,
     )
     .await

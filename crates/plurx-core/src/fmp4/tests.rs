@@ -3436,6 +3436,7 @@ fn captured_inputs_survive_a_round_trip_through_storage() {
         repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0c], vec![0x42, 0x01, 0x01]],
         hdr10_sei: vec![vec![0x4e, 0x01, 0x89]],
+        entry_sets: Default::default(),
     };
     let text = serde_json::to_string(&inputs).expect("encode");
     let back: PromotionInputs = serde_json::from_str(&text).expect("decode");

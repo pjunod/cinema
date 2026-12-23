@@ -304,6 +304,13 @@ pub fn converted_dolby_vision_record(file: &MediaFile) -> Result<fmp4::DolbyVisi
     fmp4::DolbyVisionRecord::new(8, level, false, true, true, 1).map_err(|error| error.to_string())
 }
 
+/// `from_film_start`: the pipe begins with the film's first picture, not at a
+/// seek. Only then are the init's parameter sets known to be the ones in force
+/// ([`fmp4::HevcActiveSets`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one fact about the pipe that its caller owns"
+)]
 pub async fn run_copy_pipe<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     src: R,
     sink: &mut S,
@@ -311,6 +318,7 @@ pub async fn run_copy_pipe<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     limits: Limits,
     source: &MediaFile,
     video: CopyVideoOptions,
+    from_film_start: bool,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Outcome {
     run_copy_pipe_with(
@@ -320,6 +328,7 @@ pub async fn run_copy_pipe<R: AsyncRead + Unpin, S: CopyPublicationSink>(
         limits,
         source,
         video,
+        from_film_start,
         None,
         cancellation,
     )
@@ -329,6 +338,10 @@ pub async fn run_copy_pipe<R: AsyncRead + Unpin, S: CopyPublicationSink>(
 /// The admitted copy graph moves this exact parser reservation into the
 /// original registered task. An overflowing box or input buffer refuses the
 /// stream without silently growing the native-work partition.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one fact about the pipe that its caller owns"
+)]
 pub async fn run_copy_pipe_prepared<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     src: R,
     sink: &mut S,
@@ -336,6 +349,7 @@ pub async fn run_copy_pipe_prepared<R: AsyncRead + Unpin, S: CopyPublicationSink
     limits: Limits,
     source: &MediaFile,
     video: CopyVideoOptions,
+    from_film_start: bool,
     parser: PreparedCopyParser,
 ) -> Outcome {
     run_copy_pipe_with(
@@ -345,6 +359,7 @@ pub async fn run_copy_pipe_prepared<R: AsyncRead + Unpin, S: CopyPublicationSink
         limits,
         source,
         video,
+        from_film_start,
         Some(parser),
         None,
     )
@@ -362,6 +377,7 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     limits: Limits,
     source: &MediaFile,
     video: CopyVideoOptions,
+    from_film_start: bool,
     parser: Option<PreparedCopyParser>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Outcome {
@@ -388,10 +404,10 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     let mut rewrite_init: Option<Init> = None;
     let mut segmenter: Option<Segmenter> = None;
     let mut guarded_dvh1_init: Option<Init> = None;
-    // The served init and what its stream has shown, for a copy that keeps its
-    // in-band sets. The dvh1 guard proves every set equal to the init's, so a
-    // guarded stream has no redefinition to look for.
-    let mut entries: Option<(Init, fmp4::HevcEntries)> = None;
+    // The served init and the parameter sets in force, for a copy that keeps
+    // its in-band sets. The dvh1 guard proves every set equal to the init's,
+    // so a guarded stream has none to write.
+    let mut entry_sets: Option<(Init, fmp4::HevcActiveSets)> = None;
     let mut converter: Option<crate::vod_generation::conversion::Converter> = None;
     let mut warned_memory = false;
 
@@ -748,10 +764,14 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                             guarded_dvh1_init = Some(init.clone());
                             reader.reject_reinitialization();
                         } else if retain_hevc_parameter_sets {
-                            entries = Some((
-                                init.clone(),
-                                fmp4::HevcEntries::new(video.hevc_parameter_sets_vary()),
-                            ));
+                            match fmp4::HevcActiveSets::new(&init, from_film_start) {
+                                Ok(sets) => entry_sets = Some((init.clone(), sets)),
+                                Err(error) => {
+                                    return Outcome::InvalidHevcConfiguration(format!(
+                                        "reading the init's parameter sets: {error}"
+                                    ))
+                                }
+                            }
                         }
                         if let Err(e) = sink.write_init(&init).await {
                             return if sink.torn_down().await {
@@ -792,22 +812,16 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                             return Outcome::InvalidHevcConfiguration(error.to_string());
                         }
                     }
-                    if let Some((init, entries)) = entries.as_mut() {
-                        match entries.admit(init, &fragment) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                return Outcome::InvalidHevcConfiguration(
-                                    crate::hevc_configuration::ENTRY_WITHOUT_PPS.to_owned(),
-                                );
-                            }
-                            Err(error) => {
-                                return Outcome::ReaderFailed {
-                                    reason: format!("reading a copied keyframe: {error}"),
-                                    counts: segmenter
-                                        .as_ref()
-                                        .map_or_else(SegmentCounts::default, Segmenter::counts),
-                                };
-                            }
+                    if let Some((init, sets)) = entry_sets.as_mut() {
+                        if let Err(error) =
+                            sets.fill(init, &mut fragment, video.hevc_parameter_sets_vary())
+                        {
+                            return Outcome::ReaderFailed {
+                                reason: format!("writing the parameter sets in force: {error}"),
+                                counts: segmenter
+                                    .as_ref()
+                                    .map_or_else(SegmentCounts::default, Segmenter::counts),
+                            };
                         }
                     }
                     let Some(seg) = segmenter.as_mut() else {

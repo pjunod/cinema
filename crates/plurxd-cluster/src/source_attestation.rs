@@ -426,8 +426,8 @@ fn pipeline_digest_for_transform(
         ));
         if video.retains_hevc_parameter_sets() {
             args.push(format!(
-                "{{plurx-hevc-entries:{}}}",
-                plurx_core::hevc_configuration::ENTRY_CHECK_REVISION
+                "{{plurx-hevc-entry-sets:{}}}",
+                plurx_core::hevc_configuration::ENTRY_SETS_REVISION
             ));
         }
     }
@@ -865,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn the_keyframe_pps_check_rekeys_only_copies_that_keep_their_sets() {
+    fn the_written_entry_sets_rekey_only_copies_that_keep_their_sets() {
         let dir = tempfile::tempdir().expect("source directory");
         let path = dir.path().join("movie.mkv");
         std::fs::write(&path, b"source").expect("source");

@@ -1227,8 +1227,9 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     let mut promotion: Option<PromotionInputs> = None;
     let mut parameter_sets_constant = true;
     // A copy that keeps its sets because they change is entered by a seek at
-    // any keyframe, so each one it serves must carry its own PPS.
-    let mut entry_without_pps = false;
+    // any keyframe. One that does not repeat the sets in force there gets them
+    // from this record, written when a generation serves it.
+    let mut entry_sets: Option<fmp4::HevcEntrySetsScan> = None;
     let mut hdr10 = fmp4::Hdr10IndexMetadata::default();
     let mut buf = vec![0u8; READ_CHUNK];
 
@@ -1448,14 +1449,16 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                         }
                     }
                     let fragment = fragment;
-                    if retains_parameter_sets && !entry_without_pps {
-                        match fmp4::hevc_entries_carry_pps(init, &fragment) {
-                            Ok(carried) => entry_without_pps = !carried,
-                            Err(error) => {
-                                return IndexOutcome::Unsupported(format!(
-                                    "reading a copied keyframe: {error}"
-                                ))
-                            }
+                    if retains_parameter_sets {
+                        let followed = match entry_sets.as_mut() {
+                            Some(scan) => scan.row(init, &fragment),
+                            None => fmp4::HevcEntrySetsScan::new(init)
+                                .and_then(|scan| entry_sets.insert(scan).row(init, &fragment)),
+                        };
+                        if let Err(error) = followed {
+                            return IndexOutcome::Unsupported(format!(
+                                "following the parameter sets: {error}"
+                            ));
                         }
                     }
                     let mut row = match IndexRow::from_fragment(&fragment, init) {
@@ -1680,25 +1683,8 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
 
     let mut built = FragmentIndex::new(timescale, rows, init_sha, identity);
     built.promotion = promotion;
+    built.promotion.entry_sets = entry_sets.map(|scan| scan.finish()).unwrap_or_default();
     built.parameter_sets_constant = parameter_sets_constant;
-    if entry_without_pps {
-        // Not presentable as VOD, and `finish_header_scans` gives the pass's
-        // proof this refusal, which names it to the start that asks.
-        built.parameter_sets_constant = false;
-        built.promotion.hevc_configuration = Some(
-            plurx_core::hevc_configuration::Proof {
-                revision: plurx_core::hevc_configuration::REVISION,
-                source_object_version: String::new(),
-                source_node_id: String::new(),
-                source_sha256: None,
-                stream_index: 0,
-                slices: 0,
-                refusal: None,
-                parser: 0,
-            }
-            .of_entry_without_pps(),
-        );
-    }
     if fitted {
         built.dv_refit_origin = resolved_refit_origin;
         built.dv_refit_proofs = Some(refit_proofs);
@@ -1773,8 +1759,8 @@ fn identity_for_transform(
         ));
         if video.retains_hevc_parameter_sets() {
             recipe.push(format!(
-                "--plurx-hevc-entries={}",
-                plurx_core::hevc_configuration::ENTRY_CHECK_REVISION
+                "--plurx-hevc-entry-sets={}",
+                plurx_core::hevc_configuration::ENTRY_SETS_REVISION
             ));
         }
     }
@@ -4459,19 +4445,7 @@ fn finish_header_scans(
                 ));
             } else if hevc {
                 match &proof {
-                    Ok(proof) => {
-                        let refused = index
-                            .promotion
-                            .hevc_configuration
-                            .as_ref()
-                            .is_some_and(|proof| proof.refuses_entry_without_pps());
-                        let proof = proof.clone();
-                        index.promotion.hevc_configuration = Some(if refused {
-                            proof.of_entry_without_pps()
-                        } else {
-                            proof
-                        });
-                    }
+                    Ok(proof) => index.promotion.hevc_configuration = Some(proof.clone()),
                     Err(reason) => {
                         *outcome = IndexOutcome::Failed(Box::new(
                             IndexFailure::new(

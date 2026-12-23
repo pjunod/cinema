@@ -390,6 +390,8 @@ async fn original_copy_task(
             work.limits,
             &work.source,
             work.video,
+            // This profile's command has no seek (`CopyPipeCommand::compile`).
+            true,
             work.parser,
         )
         .await;

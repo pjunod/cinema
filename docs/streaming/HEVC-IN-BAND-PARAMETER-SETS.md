@@ -175,9 +175,9 @@ copies that actually delete something:
 
 | Copy | Parameter sets | Admission |
 |---|---|---|
-| VOD, census says they vary | kept | no proof needed; refused if a random access sample it would serve carries no PPS (below) |
+| VOD, census says they vary | kept, and written into keyframes that lack them (below) | no proof needed |
 | VOD, census says they repeat the record | deleted (today's bytes) | #535's proof, or the Developer override |
-| Rolling (the fallback while a title is unproven) | always kept | no proof, no override; the copy stops if the sets change and a random access sample it would serve carries no PPS (below) |
+| Rolling (the fallback while a title is unproven) | always kept, and written into keyframes that lack them where they vary (below) | no proof, no override |
 | Progressive `stream.mp4` | always kept | no proof, no override |
 | Shared growing copy, census says they vary | kept | no proof; the copy refuses if a random access sample it serves carries no PPS ([packet proof](HEVC-PACKET-CONFIGURATION-PROOF.md) §3) |
 
@@ -189,27 +189,43 @@ VOD copy that would delete unproven parameter sets.
 **A kept set must also be there to find.** Keeping the sets is enough only
 while every keyframe carries its own. A film can redefine its PPS and then
 stop repeating it. Played through, that decodes; a seek to such a keyframe
-decodes with the sample entry's PPS, or whichever came last. Measured on a
-generated title (2026-12-22, FFmpeg 9.1, the retaining filter): 288 of 288
-frames match the source played through, 0 of 96 after a seek into the bare
-part. Each copy asks the samples it is about to serve
-(`fmp4::hevc_entries_carry_pps`):
+decoded with the sample entry's PPS, or whichever came last. Measured on a
+generated title (2026-12-22, FFmpeg 9.1, the retaining filter): every frame
+matched the source played through, 0 of 96 after a seek into the bare part.
 
-- **VOD.** The index pass reads the whole film, so the verdict falls there,
-  before any viewer. The index records `parameter_sets_constant = false` and
-  its proof the refusal `ENTRY_WITHOUT_PPS`; a copy start is refused at once
-  as `hevc_entry_without_pps` (`hevc_configuration_unsupported` to a client).
-  It does not fall back to the rolling copy, which would stop at the same
-  keyframe. The check has its own identity marker
-  (`plurx-hevc-entries`), on retaining copies only, so those indexes are
-  built once more and no others are.
-- **Rolling.** This copy keeps the sets of every title, and most titles never
-  repeat them because they never change, so a bare keyframe alone means
-  nothing. It is refused beside a redefinition: one the census recorded, or
-  one the stream has shown (`fmp4::HevcEntries`). The copy ends as
-  `invalid_configuration` before the segment is published. A title no census
-  has measured, entered past its last redefinition, shows neither and is not
-  caught.
+VOD and rolling copies therefore write the sets in force into those keyframes
+(`fmp4/entry_sets.rs`). "In force" is the last definition of each VPS, SPS and
+PPS id in decode order, starting from the sample entry's. Only a set some
+definition of which differs from the sample entry's is written, only where the
+keyframe does not define it itself, and only into the first sample of a
+fragment, where a segment can start. A film whose sets never change, or whose
+keyframes all carry them, keeps its bytes.
+
+- **VOD.** The index pass reads the whole film, so it records which sets are
+  in force from which row (`PromotionInputs::entry_sets`), including the
+  sample entry's for bare keyframes before the first change: a decoder that
+  seeks back there still holds a later definition. Every generation writes
+  from that record by row, so it does not matter where one starts. The rows
+  keep the sizes the pipe emits, which is what a landing is matched against;
+  the sets go in after the match. The recipe marker `plurx-hevc-entry-sets`
+  re-keys retaining copies only, so those indexes are built once more and no
+  others are. Planned sizes (`est_bytes`) do not count the sets, some tens of
+  bytes for each keyframe; the margin the memory bounds add covers them.
+- **Rolling.** The copy follows the sets as it reads (`HevcActiveSets`). With a
+  `varying` census it writes them from the first keyframe; without one, once
+  the stream has shown a change, because a title that never repeats its sets
+  usually never changes them.
+- **Not covered: a rolling start past the last change.** Such a copy never
+  reads the definition in force, and the sample entry's may be stale. Only
+  reading the film from its start would tell, which is what the index pass
+  does. The copy writes nothing it has not read, so until it meets a set in
+  band it serves those keyframes as before, with the wrong PPS. The title
+  plays correctly from any point once its index exists.
+- **The shared growing copy** still refuses a keyframe without its PPS. Its
+  ranges start anywhere, before an index exists, and must be byte-identical
+  wherever they start; a range that had read the change and one that had not
+  would disagree about the same keyframe. An index sealed from its rows has no
+  bare keyframe to record.
 
 **VOD stays available.** The index compares each clean fragment's promotion
 inputs to decide whether one init can describe the film. A type the record

@@ -609,8 +609,9 @@ impl CopyVideoOptions {
 
     /// Whether the source's census recorded that its in-band parameter sets
     /// redefine the record. A rolling copy keeps the sets of every title, so
-    /// there retention alone does not say this. It decides which samples may
-    /// be served, not what the bytes are, so it is in no argv or identity.
+    /// there retention alone does not say this. It decides from which point the
+    /// rolling copy writes sets into bare keyframes, so it is in no argv, and
+    /// a VOD copy, which reads the whole film first, does not ask it.
     pub const fn hevc_parameter_sets_vary(self) -> bool {
         self.hevc_parameter_sets_vary
     }
