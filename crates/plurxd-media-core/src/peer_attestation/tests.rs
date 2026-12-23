@@ -201,14 +201,9 @@ async fn this_nodes_own_record_comes_first_and_a_local_test_disk_adopts_nothing(
         .record_fragment_index_source(&fixture.same_object())
         .await
         .expect("peer record");
-    let adopted = copy_source_memo_on(
-        &store,
-        "us",
-        &fixture.file,
-        &fixture.version,
-        None,
-        |_| true,
-    )
+    let adopted = copy_source_memo_on(&store, "us", &fixture.file, &fixture.version, None, |_| {
+        true
+    })
     .await
     .expect("lookup")
     .expect("the stored peer record is adopted on NFS");

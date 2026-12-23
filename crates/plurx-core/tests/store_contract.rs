@@ -47192,25 +47192,26 @@ async fn one_node_at_a_time_reads_a_film_for_analysis_on_every_backend() {
             .await
             .expect(backend));
         let turn = store
-            .claim_analysis_request("node-b", 18, 30_018)
+            .claim_analysis_request("node-b", 18, 400_000)
             .await
             .expect(backend)
             .expect("the film is free");
         assert_eq!(turn.file_id, shared, "{backend}");
 
-        // An expired reading holds nobody.
+        // From here the returned readings' source slots have run out too, so
+        // only the turn can refuse node-d.
         let later = store
             .enqueue_analysis_request(&request("node-d", shared, 5))
             .await
             .expect(backend);
         assert!(store
-            .claim_analysis_request("node-d", 19, 30_019)
+            .claim_analysis_request("node-d", 100_000, 130_000)
             .await
             .expect(backend)
             .is_none());
         assert!(
             !store
-                .analysis_preparation_observation(&later.request_id, 30_019)
+                .analysis_preparation_observation(&later.request_id, 400_000)
                 .await
                 .expect(backend)
                 .expect("observation")
@@ -47226,12 +47227,12 @@ async fn one_node_at_a_time_reads_a_film_for_analysis_on_every_backend() {
                 source_size: 10_000,
                 source_mtime: 1,
                 source_sha256: "a".repeat(64),
-                observed_at_ms: 20,
+                observed_at_ms: 100_001,
             })
             .await
             .expect(backend);
         let known = store
-            .claim_analysis_request("node-d", 21, 30_021)
+            .claim_analysis_request("node-d", 100_002, 130_002)
             .await
             .expect(backend)
             .expect("a recorded digest ends the wait");
@@ -47245,7 +47246,7 @@ async fn one_node_at_a_time_reads_a_film_for_analysis_on_every_backend() {
                 .expect(backend);
             assert!(
                 store
-                    .claim_analysis_request(node, 42, 30_042)
+                    .claim_analysis_request(node, 100_042, 130_042)
                     .await
                     .expect(backend)
                     .is_some(),
@@ -47261,8 +47262,8 @@ async fn one_node_at_a_time_reads_a_film_for_analysis_on_every_backend() {
                 .expect(backend);
         }
         let (left, right) = tokio::join!(
-            store.claim_analysis_request("node-g", 51, 30_051),
-            store.claim_analysis_request("node-h", 51, 30_051),
+            store.claim_analysis_request("node-g", 100_051, 130_051),
+            store.claim_analysis_request("node-h", 100_051, 130_051),
         );
         assert_eq!(
             usize::from(left.expect(backend).is_some())
