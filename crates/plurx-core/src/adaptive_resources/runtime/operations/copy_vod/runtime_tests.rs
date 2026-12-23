@@ -2582,19 +2582,21 @@ async fn copy_post_arm_actual_epoch_refusal_closes_same_never_root_and_refunds()
     copy_post_arm_native_admission_refusal(true).await;
 }
 
-// R15 is required: actual entered parser, actual immutable five-file window,
-// no reader acknowledgment, and natural original task join after cancellation.
-#[tokio::test]
-async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadline() {
+/// A genuine source long enough to overfill the smallest admitted window.
+async fn full_window_request(
+    root: &std::path::Path,
+) -> (
+    Arc<NodeResourceRuntime>,
+    crate::adaptive_resources::runtime::copy_vod::CopyVodRequest,
+) {
     use crate::adaptive_resources::runtime::copy_vod::CopyPipeCommand;
     use crate::adaptive_resources::runtime::finite_vod::SoftwareAvcExecutable;
-    let root = crate::test_tempdir().expect("actual full-window fixture");
     let (runtime, mut request) =
-        NodeResourceRuntime::fixture_actual_copy_request(root.path(), false).await;
+        NodeResourceRuntime::fixture_actual_copy_request(root, false).await;
     // Eight genuine source iterations exceed the valid minimum five-file
     // rolling window even if one complete source GOP makes each segment.
     // This is fixture input creation, not a manufactured fold or native proof.
-    let source = root.path().join("full-window-source.mp4");
+    let source = root.join("full-window-source.mp4");
     crate::testfixtures::run(
         std::process::Command::new(crate::testfixtures::ffmpeg())
             .args(["-y", "-v", "error", "-stream_loop", "7", "-i"])
@@ -2633,7 +2635,7 @@ async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadl
             &hex::encode(request.command.executable().sha256()),
         )
         .expect("same cached executable plan; original SourceCell must verify it"),
-        root.path().to_owned(),
+        root.to_owned(),
         None,
         false,
         crate::transcode::Pacing::unpaced(),
@@ -2658,6 +2660,114 @@ async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadl
     request.output.resident_logical_bytes = 48 * 1024 * 1024;
     request.output.resident_memory_bytes = 8 * 1024 * 1024;
     assert_eq!(request.output.resident_file_objects, 5);
+    (runtime, request)
+}
+
+/// 2026-12-23: a phone's film stopped after 281 s. Segments had taken every
+/// file of the resident window, so the next playlist refresh, which holds its
+/// replacement beside the current playlist for a moment, was refused and the
+/// session was retired with minutes of media ready.
+#[tokio::test]
+async fn copy_playlist_refreshes_while_the_parser_is_held_at_a_full_window() {
+    let root = crate::test_tempdir().expect("actual full-window playlist fixture");
+    let (runtime, request) = full_window_request(root.path()).await;
+    let window = request.output.resident_file_objects;
+    let mut owner = runtime
+        .prepare_copy_vod(request, deadline())
+        .await
+        .expect("actual tight-window R");
+    let preparation = NodeResourceRuntime::fixture_copy_original_preparation(&owner);
+    let output = owner.output();
+    owner
+        .start(deadline())
+        .await
+        .expect("actual original native parser entry");
+    let held = || async {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            output
+                .producer_progress()
+                .wait_for(|progress| progress.waiting_for_room),
+        )
+        .await
+        .expect("the parser is held at its window")
+        .expect("same live sink");
+    };
+    held().await;
+    let member = output_member(&preparation).await;
+    let published = || async {
+        let bundle = preparation.state.lock().await;
+        let fold = bundle.roles[0].bootstrap[&member].fold().expect("fold");
+        let last = fold
+            .files()
+            .iter()
+            .filter_map(|file| match file.published {
+                Some(v2::scratch::OutputKey::Segment { index }) => Some(index),
+                _ => None,
+            })
+            .max()
+            .expect("a published segment");
+        (last, fold.state().asset.totals.resident_file_objects)
+    };
+    let (last, _) = published().await;
+    assert!(last >= 1, "the window holds more than one segment: {last}");
+    // The first playlist, then the refresh that replaces it.
+    for revision in ["first", "replacement"] {
+        output
+            .commit_served_playlist(0, last, deadline())
+            .await
+            .unwrap_or_else(|error| panic!("{revision} playlist at a full window: {error:?}"));
+        held().await;
+    }
+    assert_eq!(
+        published().await,
+        (last, window - 1),
+        "segments leave exactly the room one playlist replacement needs"
+    );
+    // The window slides: the oldest segment leaves the playlist, then the
+    // disk, and the held parser fills the room it left.
+    output
+        .commit_served_playlist(1, last, deadline())
+        .await
+        .expect("a sliding refresh at a full window");
+    output
+        .retire_segment(0, deadline())
+        .await
+        .expect("the segment no playlist names");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while published().await.0 == last {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the held parser resumes once a segment is gone");
+    output
+        .commit_served_playlist(1, last + 1, deadline())
+        .await
+        .expect("the resumed segment is served");
+    drop(output);
+    let mut ticket = owner
+        .prepare_retirement(true, deadline())
+        .await
+        .expect("the held original parser closes");
+    drop(owner);
+    drop(preparation);
+    ticket
+        .finish_retirement(deadline())
+        .await
+        .expect("full original refund");
+    assert_eq!(
+        runtime.accounting().expect("refund").used,
+        ResourceVector::default()
+    );
+}
+
+// R15 is required: actual entered parser, actual immutable five-file window,
+// no reader acknowledgment, and natural original task join after cancellation.
+#[tokio::test]
+async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadline() {
+    let root = crate::test_tempdir().expect("actual full-window fixture");
+    let (runtime, request) = full_window_request(root.path()).await;
     let window = request.output.resident_file_objects;
     let mut owner = runtime
         .prepare_copy_vod(request, deadline())
@@ -2719,7 +2829,9 @@ async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadl
             .fold()
             .expect("same acknowledged output state")
             .state();
-        assert_eq!(state.asset.totals.resident_file_objects, window);
+        // Nothing here commits a playlist: the first one and its replacement
+        // keep their room.
+        assert_eq!(state.asset.totals.resident_file_objects, window - 2);
         assert!(
             copy.task.is_some(),
             "same original task retained at full window"

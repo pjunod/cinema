@@ -1067,6 +1067,25 @@ pub(super) fn renders_private_runway_early(
         && fel_offer_head_start_ms(platform).is_some()
 }
 
+/// Whether the trial leaves this viewer the time a private runway takes.
+///
+/// A first-frame report can start the upgrade before the first control
+/// exchange has named the client (2026-12-23: an iPhone's came 6 s later, and
+/// its successor began too close to the viewer for the runway to be rendered
+/// in time). Until the client is named it may be one that waits. A native
+/// split never waits for a private runway.
+pub(super) fn leaves_private_runway_lead(
+    platform: Option<crate::playback_control::ClientPlatform>,
+    presentation: crate::transcode::Presentation,
+    primes: bool,
+    native_split: bool,
+) -> bool {
+    match platform {
+        Some(_) => renders_private_runway_early(platform, presentation, primes),
+        None => primes && !native_split && presentation == crate::transcode::Presentation::Vod,
+    }
+}
+
 pub(super) fn fel_minimum_runway(floor_ms: i64) -> std::ops::Range<i64> {
     floor_ms..floor_ms.saturating_add(FEL_SWITCH_RUNWAY_MS)
 }
@@ -1326,7 +1345,13 @@ where
         && intent.request.hlsjs_hdr10_split_capable();
     #[cfg(not(target_os = "linux"))]
     let web_hdr10 = false;
-    let known_fel = (runway_vod || web_hdr10)
+    let runway_lead = leaves_private_runway_lead(
+        platform,
+        intent.request.presentation,
+        state.hls_route_hooks.get().primes_prepared_successor(),
+        native_split,
+    );
+    let known_fel = (runway_lead || web_hdr10)
         && super::create::session_title_scan(state, Some(&source))
             .await
             .is_some_and(|title| {
@@ -1389,7 +1414,7 @@ where
             .unwrap_or(i64::MAX);
     // These clients start their overlap on the offer. Start rendering a
     // future entry early, while it is still ineligible to offer.
-    let prime_lead = if runway_vod && known_fel {
+    let prime_lead = if runway_lead && known_fel {
         SUCCESSOR_MAX_HEAD_START_MS
     } else {
         0
@@ -1631,7 +1656,35 @@ where
                 None => std::future::pending().await,
             }
         };
+        // An exchange accepted since the trial began may name a client that
+        // waits for a private runway: start rendering it now, as for a client
+        // already named, instead of when the viewer is close.
+        let runway_client_named = async {
+            let Some(window) = prepared_window
+                .as_ref()
+                .filter(|_| platform.is_none() && may_wait_for_private_runway)
+            else {
+                return std::future::pending().await;
+            };
+            loop {
+                let named = gate
+                    .accepted_client_platform(route.incarnation_id.clone(), route.owner_epoch)
+                    .await;
+                if named.is_some() {
+                    if renders_private_runway_early(
+                        named,
+                        intent.request.presentation,
+                        state.hls_route_hooks.get().primes_prepared_successor(),
+                    ) {
+                        return window.start;
+                    }
+                    return std::future::pending().await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        };
         match tokio::select! {
+            start = runway_client_named => Ok((start, true)),
             waited = await_successor_start(
                 state,
                 intent,

@@ -326,6 +326,10 @@ impl BootstrapMember {
     /// `Ready` means the original producer waits for the next transition; it
     /// does not arm I/O or grant capacity. The queue rechecks everything
     /// under the same role lock immediately before native entry.
+    ///
+    /// A segment never takes the room a playlist refresh needs. The refresh
+    /// holds its replacement beside the current playlist until the rename, so
+    /// a window the segments had filled refused it and ended the session.
     #[cfg(unix)]
     #[cfg_attr(
         not(target_os = "linux"),
@@ -364,20 +368,44 @@ impl BootstrapMember {
         let storage = limits
             .storage_for(next_bytes)
             .map_err(|_| OperationError::State)?;
-        let has_room = state.asset.totals.resident_file_objects < limits.resident_file_objects
-            && state.asset.totals.handles_reserved < limits.live_handles
-            && state
-                .asset
-                .totals
-                .logical_bytes
-                .checked_add(next_bytes)
-                .is_some_and(|n| n <= limits.resident_logical_bytes)
-            && state
-                .asset
-                .totals
-                .charged_storage_bytes
-                .checked_add(storage)
-                .is_some_and(|n| n <= limits.reserved_storage_bytes);
+        // The replacement alone once a playlist is resident, else the first
+        // playlist too. A rolling plan's playlist fits one admitted payload.
+        let has_playlist = fold
+            .files()
+            .iter()
+            .any(|file| file.published == Some(OutputKey::Playlist));
+        let playlist_files: u32 = if has_playlist { 1 } else { 2 };
+        let playlist_bytes = limits
+            .one_file_logical_bytes
+            .min(limits.one_io_payload_bytes);
+        let playlist_storage = limits
+            .storage_for(playlist_bytes)
+            .map_err(|_| OperationError::State)?;
+        let with_playlist = |used: u64, segment: u64, playlist: u64, limit: u64| {
+            playlist
+                .checked_mul(u64::from(playlist_files))
+                .and_then(|n| n.checked_add(used))
+                .and_then(|n| n.checked_add(segment))
+                .is_some_and(|n| n <= limit)
+        };
+        let totals = &state.asset.totals;
+        let has_room = totals
+            .resident_file_objects
+            .checked_add(1 + playlist_files)
+            .is_some_and(|n| n <= limits.resident_file_objects)
+            && totals.handles_reserved < limits.live_handles
+            && with_playlist(
+                totals.logical_bytes,
+                next_bytes,
+                playlist_bytes,
+                limits.resident_logical_bytes,
+            )
+            && with_playlist(
+                totals.charged_storage_bytes,
+                storage,
+                playlist_storage,
+                limits.reserved_storage_bytes,
+            );
         Ok(if has_room {
             RollingSegmentSlot::Ready
         } else {

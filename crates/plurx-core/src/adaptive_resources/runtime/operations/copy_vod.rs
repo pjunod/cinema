@@ -445,26 +445,9 @@ impl NodeResourceRuntime {
             .get(&member)
             .ok_or(OperationError::State)?
             .rolling_segment_slot_ready(bytes)?;
-        #[cfg(all(test, feature = "fixtures"))]
-        let full_file_window = role.typed_members.as_ref().is_some_and(|plans| {
-            plans.iter().any(|plan| match plan {
-                v2::MemberPlan::ScratchAssetsV3 { slot, plan }
-                    if slot.member_id.uuid() == member =>
-                {
-                    role.bootstrap
-                        .get(&member)
-                        .and_then(|b| b.fold())
-                        .is_some_and(|fold| {
-                            fold.state().asset.totals.resident_file_objects
-                                >= plan.limits.resident_file_objects
-                        })
-                }
-                _ => false,
-            })
-        });
         drop(bundle);
         #[cfg(all(test, feature = "fixtures"))]
-        if slot == RollingSegmentSlot::WindowFull && full_file_window {
+        if slot == RollingSegmentSlot::WindowFull {
             // The original sink registered progress.notified BEFORE this
             // actual fold preflight. No fabricated window counter or task.
             self.fixture_copy_stage(CopyStartFixtureStage::OutputWindowFull)
