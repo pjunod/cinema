@@ -308,7 +308,7 @@ impl TranscodeManager {
             candidate_production_proofs: Arc::new(
                 crate::vodencode::CandidateProductionProofs::default(),
             ),
-            #[cfg(any(target_os = "linux", test))]
+            #[cfg(any(target_os = "linux", test, feature = "test-support"))]
             processed_candidate_hints: super::manager_candidates::ProcessedCandidateHints::default(
             ),
             #[cfg(target_os = "linux")]
