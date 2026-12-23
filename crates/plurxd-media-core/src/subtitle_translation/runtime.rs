@@ -1626,7 +1626,15 @@ pub(crate) async fn detect_spoken_language(
         command.args(engine.device.arguments());
         configure_recognizer(&mut command, &decoded, &model, engine, vad.as_ref())?;
         if engine.device.captions_on_stdout() {
-            recognizer_child::seal_gpu_child(&mut command);
+            recognizer_child::seal_gpu_child(&mut command, engine.device, shader_cache.as_deref())
+                .map_err(|_| {
+                    execution.translation.attempt_error(
+                        engine,
+                        &spec.id,
+                        &job_id,
+                        super::recognizer_stage_error(engine.device, failure("inference_failed")),
+                    )
+                })?;
         }
         let output = language_probe_result(
             child_output_on(
@@ -1800,9 +1808,7 @@ async fn infer_window(
             whisper.arg("--translate");
         }
         let shader_cache = recognizer_child::shader_cache(cache_root, engine).await;
-        if engine.device.captions_on_stdout() {
-            recognizer_child::seal_gpu_child(&mut whisper);
-        } else {
+        if !engine.device.captions_on_stdout() {
             // One past the bound, with `SIGXFSZ` ignored, so an oversize
             // window is seen as one rather than as a crashed engine.
             crate::subtitle_ride_along::configure_stage_file_limit(
@@ -1817,6 +1823,14 @@ async fn infer_window(
         // Whatever goes wrong in here on a GPU engine is that engine's
         // failure.
         let recognized = async {
+            if engine.device.captions_on_stdout() {
+                recognizer_child::seal_gpu_child(
+                    &mut whisper,
+                    engine.device,
+                    shader_cache.as_deref(),
+                )
+                .map_err(|_| failure("inference_failed"))?;
+            }
             let output = child_output_on(
                 &mut whisper,
                 engine.device,

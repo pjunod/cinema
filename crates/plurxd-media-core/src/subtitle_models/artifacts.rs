@@ -683,7 +683,28 @@ mod local {
                 .ok_or("packaged_engine_location_unavailable")?
                 .join("subtitle-engine/whisper-cli"),
         };
-        inspect_engines_at(path).await
+        let engines = inspect_engines_at(path).await?;
+        #[cfg(target_os = "linux")]
+        let engines = confinable_engines(engines);
+        Ok(engines)
+    }
+
+    /// A Vulkan child runs only with its writes confined. A node whose kernel
+    /// cannot do that has no GPU engine, and readiness says so.
+    #[cfg(target_os = "linux")]
+    fn confinable_engines(mut engines: Engines) -> Engines {
+        let vulkan = engines
+            .accelerated
+            .as_ref()
+            .is_some_and(|engine| engine.device == RecognizerDevice::Vulkan);
+        if vulkan {
+            if let Err(error) = plurx_core::process::write_confinement_available() {
+                tracing::debug!(%error, "not using the packaged GPU speech engine");
+                engines.accelerated = None;
+                engines.accelerated_unavailable = Some("gpu_write_confinement_unavailable".into());
+            }
+        }
+        engines
     }
 
     #[cfg(test)]

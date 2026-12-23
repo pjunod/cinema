@@ -1154,9 +1154,7 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
         Some(engine) => recognizer_child::shader_cache(input.node_cache_dir, engine).await,
         None => None,
     };
-    if device.captions_on_stdout() {
-        recognizer_child::seal_gpu_child(&mut whisper);
-    } else {
+    if !device.captions_on_stdout() {
         crate::subtitle_ride_along::configure_stage_file_limit(
             &mut whisper,
             (MAX_DOWNLOADED_SUBTITLE_BYTES + 1) as u64,
@@ -1171,6 +1169,15 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
     // The recognizer stage: the child and the captions it leaves behind.
     // Whatever goes wrong in here on a GPU engine is that engine's failure.
     let captions = async {
+        if device.captions_on_stdout() {
+            recognizer_child::seal_gpu_child(&mut whisper, device, shader_cache.as_deref())
+                .map_err(|error| {
+                    input.failure(
+                        "inference_failed",
+                        &format!("GPU transcription child cannot be confined: {error}"),
+                    )
+                })?;
+        }
         let spawned = std::time::Instant::now();
         let output = pipeline_output(
             &input,
