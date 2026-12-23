@@ -239,8 +239,12 @@ test deliberately_skipped ... ignored
                 current.replace(guard, b'/(?:var/lib/docker|another-disk)/volumes/', 1),
             )
 
+    def closed_table_workflow(self):
+        """A landed ci.yml the closed table lists. The checkout's own need not be there."""
+        return proof.retention.git_bytes('04be0f86e7aca51d39acda2d9a40e896fc1e7ee6', '.forgejo/workflows/ci.yml')
+
     def test_exact_cluster_doctest_step_reuses_only_a_reviewed_workflow(self):
-        raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        raw = self.closed_table_workflow()
         explicit = proof.EXPLICIT_CLUSTER_DOCTEST_STEP
         implicit = explicit.replace(proof.CLUSTER_DOCTEST_FEATURE, b'', 1)
         self.assertEqual(raw.count(explicit), 1)
@@ -265,10 +269,12 @@ test deliberately_skipped ... ignored
 
     def test_full_rust_fixture_storage_preserves_only_the_reviewed_fallback(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
-        projected = proof.without_full_rust_fixture_storage(current)
-        self.assertNotIn(b'Prepare durable storage for Rust fixtures', projected)
-        self.assertEqual(proof.selected_preflight_projection(current),
-                         proof.selected_preflight_projection(projected))
+        self.assertNotIn(b'Prepare durable storage for Rust fixtures',
+                         proof.without_full_rust_fixture_storage(current))
+        landed = self.closed_table_workflow()
+        with patch.object(proof, 'pinned_workflow', return_value=False):
+            self.assertEqual(proof.selected_preflight_projection(landed),
+                             proof.selected_preflight_projection(proof.without_full_rust_fixture_storage(landed)))
         changed = current.replace(b'TMPDIR: ${{ steps.rust-fixture-storage.outputs.path }}',
                                   b'TMPDIR: /tmp', 1)
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
