@@ -434,6 +434,11 @@ class KnownRedContractTest(unittest.TestCase):
             ] = (
                 "copies the file named by PLURX_TWO_TRACK_SOURCE with ffmpeg"
             )
+        # The object renderer's real-sample check (E-292F8E56AD) decodes a
+        # private elementary TrueHD Atmos stream that no runner carries.
+        additional_fixture_reasons[
+            "crates/plurx-object-render/src/lib.rs::tests::renders_a_real_atmos_sample"
+        ] = "needs PLURX_TRUEHD_ATMOS_SAMPLE"
         additional_fixtures = tuple(
             item for item in ignored if item.identity in additional_fixture_reasons
         )
@@ -441,13 +446,13 @@ class KnownRedContractTest(unittest.TestCase):
             {item.identity: item.reason for item in additional_fixtures},
             additional_fixture_reasons,
         )
-        self.assertEqual(len(additional_fixtures), 19)
+        self.assertEqual(len(additional_fixtures), 20)
         # HDR/DV and the explicit Mac graph check are operator-run fixtures.
         # Explicitly registered CGNAT and private F+ acceptance fixtures are
         # excluded from this unchanged unadmitted-identity bound; each has an
         # exact identity, owner, input requirements and opt-in command above.
         # They are not known-red exemptions.
-        self.assertEqual(len(tuple(item for item in ignored if item.identity not in admitted_identities)), 43)
+        self.assertEqual(len(tuple(item for item in ignored if item.identity not in admitted_identities)), 44)
         validate_listed_tests(public_wires, (public_wire.cargo_name,))
         with self.assertRaisesRegex(KnownRedError, "absent"):
             validate_listed_tests(public_wires, ())

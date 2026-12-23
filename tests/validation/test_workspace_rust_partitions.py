@@ -17,27 +17,35 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
         self.assertTrue(release.target_belongs_to("plurxd@src/lib.rs", "core"))
         self.assertFalse(release.target_belongs_to("plurxd_http@src/lib.rs", "core"))
 
-    def test_daemon_target_matches_the_key_cargo_compiles_for_plurxd_http(self):
-        # Cargo names the plurxd-http test executable plurxd_http-<hash>; the
-        # partition key must be derived the same way or the daemon shards
-        # receive no target and fail as incomplete.
+    def test_media_core_runs_in_only_one_daemon_partition(self):
+        self.assertEqual([name for name in release.PARTITIONS
+                          if release.target_belongs_to(release.MEDIA_CORE_TARGET, name)],
+                         ["daemon-2"])
+
+    def test_large_daemon_targets_match_cargo_keys(self):
         workspace = release.workspace
+        packages = {
+            "plurxd-http": release.DAEMON_TARGET,
+            "plurxd-media-core": release.MEDIA_CORE_TARGET,
+        }
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-            crate = root / "crates/plurxd-http"
-            metadata = {"packages": [{"id": "plurxd-http", "manifest_path": str(crate / "Cargo.toml")}]}
-            binary = root / "plurxd_http-0123456789abcdef"
-            binary.touch()
-            event = {"reason": "compiler-artifact", "profile": {"test": True},
-                     "package_id": "plurxd-http", "executable": str(binary),
-                     "target": {"src_path": str(crate / "src/lib.rs"), "kind": ["lib"]}}
-            with patch.object(workspace.subprocess, "run", return_value=Mock(stdout=json.dumps(event))), \
+            metadata = {"packages": []}
+            events = []
+            expected = {}
+            for package, key in packages.items():
+                crate = root / "crates" / package
+                binary = root / f"{package.replace('-', '_')}-0123456789abcdef"
+                binary.touch()
+                metadata["packages"].append({"id": package, "manifest_path": str(crate / "Cargo.toml")})
+                events.append({"reason": "compiler-artifact", "profile": {"test": True},
+                               "package_id": package, "executable": str(binary),
+                               "target": {"src_path": str(crate / "src/lib.rs"), "kind": ["lib"]}})
+                expected[str(binary)] = key
+            stdout = "\n".join(map(json.dumps, events))
+            with patch.object(workspace.subprocess, "run", return_value=Mock(stdout=stdout)), \
                     patch.object(workspace.subprocess, "check_output", return_value=json.dumps(metadata)):
-                key = workspace.compiled_targets()[str(binary)]
-        self.assertEqual(key, release.DAEMON_TARGET)
-        for name in release.DAEMON_PARTITIONS:
-            self.assertTrue(release.target_belongs_to(key, name))
-        self.assertFalse(release.target_belongs_to(key, "core"))
+                self.assertEqual(workspace.compiled_targets(), expected)
 
     daemon_inventory = sorted(f"daemon::case_{index}" for index in range(30))
     daemon_ignored = {daemon_inventory[0]}
@@ -64,6 +72,7 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
         inventory = sorted([
             "plurx_core@src/lib.rs",
             release.DAEMON_TARGET,
+            release.MEDIA_CORE_TARGET,
             "store_contract@tests/store_contract.rs",
             "hiqlite_encoded_bootstrap@tests/hiqlite_encoded_bootstrap.rs",
         ])
@@ -105,6 +114,18 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                             release.verify(directory)
                 path.unlink()
                 with self.assertRaises(FileNotFoundError):
+                    release.verify(directory)
+
+    def test_daemon_receipt_requires_the_whole_media_core_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            identity = self.fixture(directory)
+            path = directory / "official-rust-daemon-2.json"
+            receipt = json.loads(path.read_text())
+            receipt["passed"].remove(release.MEDIA_CORE_TARGET)
+            path.write_text(json.dumps(receipt))
+            with patch.object(release, "identity", return_value=identity):
+                with self.assertRaisesRegex(RuntimeError, "Missing or inconsistent Rust partition: daemon-2"):
                     release.verify(directory)
 
     def test_daemon_receipts_require_the_agreed_inventory_and_every_assigned_case(self):
@@ -250,10 +271,9 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
             expected = [unit, [str(binary)]]
             if name == "core":
                 expected.insert(0, ["make", *release.PREREQUISITES])
-                expected.extend([
-                    [*test, "--doc"],
-                    ["make", release.RESTART_CHECK],
-                ])
+                expected.append([*test, "--doc"])
+            if name == release.MEDIA_CORE_PARTITION:
+                expected.append(["make", release.RESTART_CHECK])
             self.assertEqual(commands, expected)
             self.assertFalse(Path(disk.call_args.args[0]).exists())
             receipt = json.loads((output / f"official-rust-{name}.json").read_text())
@@ -301,6 +321,32 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 plan.write_text(json.dumps({"partition": "store", "targets": targets}))
                 with self.assertRaises(CalledProcessError):
                     release.run_target(str(store))
+
+    def test_mixed_daemon_job_shards_http_and_runs_media_core_whole(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp).resolve()
+            http = output / "http"
+            media = output / "media"
+            http.touch()
+            media.touch()
+            plan = output / "plan.json"
+            plan.write_text(json.dumps({
+                "partition": release.MEDIA_CORE_PARTITION,
+                "targets": {str(http): release.DAEMON_TARGET, str(media): release.MEDIA_CORE_TARGET},
+            }))
+            with patch.object(release, "OUTPUT", output), patch.object(release, "PLAN", plan), \
+                    patch.object(release.sys, "platform", "darwin"), \
+                    patch.object(release, "run_daemon_shard") as shard, \
+                    patch.object(release.subprocess, "run") as run:
+                release.run_target(str(http))
+                release.run_target(str(media))
+            shard.assert_called_once()
+            self.assertEqual(shard.call_args.args[:2], (str(http), release.MEDIA_CORE_PARTITION))
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args, ([str(media)],))
+            self.assertTrue(run.call_args.kwargs["check"])
+            self.assertEqual({file.read_text() for file in output.glob("passed-*")},
+                             {release.DAEMON_TARGET, release.MEDIA_CORE_TARGET})
 
     def test_linux_daemon_target_matches_inherited_hard_file_limit(self):
         resource = Mock(RLIMIT_NOFILE=7)
