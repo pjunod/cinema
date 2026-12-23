@@ -881,3 +881,125 @@ fn a_worker_under_a_durable_outage_is_passed_over_and_the_next_worker_claims() {
         },
     );
 }
+
+#[tokio::test]
+async fn an_expired_original_deadline_claims_no_worker() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let fixture = crate::transcode::HlsDeliveryFixture::publish_without_process(
+        dir.path(),
+        &Uuid::new_v4().to_string(),
+    )
+    .await;
+    let state = &fixture.state;
+    let (mut context, first) = request(state).await;
+    let binding = first.binding.clone();
+    assert!(matches!(
+        claim_original(state, &mut context, first, tokio::time::Instant::now()).await,
+        Err(AdaptiveOriginFailure::Hold(_))
+    ));
+    let later = tokio::time::Instant::now() + Duration::from_secs(30);
+    assert_eq!(
+        current_status(state, &binding, later)
+            .await
+            .expect("status"),
+        None,
+        "a late candidate leaves no durable claim"
+    );
+}
+
+/// Two workers were lost after Claim. Neither proved its cleanup, so a third
+/// candidate would let one viewer hold three workers at once.
+#[tokio::test]
+async fn two_lost_workers_with_unproved_cleanup_hold_every_later_candidate() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let fixture = crate::transcode::HlsDeliveryFixture::publish_without_process(
+        dir.path(),
+        &Uuid::new_v4().to_string(),
+    )
+    .await;
+    let state = &fixture.state;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut context, first) = request(state).await;
+    let first = claim(state, &mut context, first, deadline).await;
+    // No worker answers Cancel, so each Fence comes from the Store fallback.
+    fence_original(state, &mut context, &first, deadline)
+        .await
+        .expect("first lost worker is fenced");
+    let second = claim(
+        state,
+        &mut context,
+        candidate(&first, "second-worker"),
+        deadline,
+    )
+    .await;
+    fence_original(state, &mut context, &second, deadline)
+        .await
+        .expect("second lost worker is fenced");
+    let before = current_status(state, &first.binding, deadline)
+        .await
+        .expect("status")
+        .expect("both lost attempts");
+    assert_eq!(before.attempts.len(), 2);
+    assert!(before
+        .attempts
+        .iter()
+        .all(|row| row.phase == AttemptPhase::Cleanup));
+    assert!(matches!(
+        claim_original(
+            state,
+            &mut context,
+            candidate(&first, "third-worker"),
+            deadline
+        )
+        .await,
+        Err(AdaptiveOriginFailure::Hold(_))
+    ));
+    assert_eq!(
+        current_status(state, &first.binding, deadline)
+            .await
+            .expect("status"),
+        Some(before)
+    );
+}
+
+/// A lost worker's Fence stops it from winning. It does not prove that its
+/// work ended, so a retry which needs that proof stops at the same cutoff.
+#[tokio::test]
+async fn a_lost_workers_fence_is_not_its_cleanup_receipt() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let fixture = crate::transcode::HlsDeliveryFixture::publish_without_process(
+        dir.path(),
+        &Uuid::new_v4().to_string(),
+    )
+    .await;
+    let state = &fixture.state;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut context, first) = request(state).await;
+    let first = claim(state, &mut context, first, deadline).await;
+    fence_original(state, &mut context, &first, deadline)
+        .await
+        .expect("lost worker is fenced");
+    let cutoff = tokio::time::Instant::now() + Duration::from_millis(200);
+    assert!(!policy_refusal_retry_ready(state, &first, cutoff).await);
+    assert!(tokio::time::Instant::now() >= cutoff);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_draining_or_restarted_worker_refuses_register_without_ending_the_create() {
+    use crate::media_pool::{remote_placement_count, RemotePlacementOutcome};
+    for (status, body) in [
+        (
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            crate::serving_fence::RESTART_DRAIN_JSON.as_bytes(),
+        ),
+        (reqwest::StatusCode::CONFLICT, b"".as_slice()),
+    ] {
+        let failed = remote_placement_count(RemotePlacementOutcome::Failed);
+        assert!(matches!(
+            register_http_refusal("node-b", status, body),
+            AdaptivePrepareFailure::Retry(_)
+        ));
+        assert!(remote_placement_count(RemotePlacementOutcome::Failed) > failed);
+    }
+}

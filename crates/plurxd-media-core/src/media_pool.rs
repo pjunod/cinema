@@ -4479,6 +4479,61 @@ mod tests {
         assert!(!pool.remote_processed_upgrade_receiver("worker").await);
     }
 
+    /// Peers in a mixed-version cluster advertise staged FEL and its retry
+    /// separately. Only a fresh peer that can admit and has the asked
+    /// capability is quoted.
+    #[tokio::test]
+    async fn staged_fel_quote_requires_a_fresh_admitting_peer_with_that_capability() {
+        let pool = MediaPool::new(
+            crate::cluster::test_calls(MembershipManager::unavailable()),
+            crate::cluster::Directory::new(MembershipManager::unavailable()),
+        );
+        let quoted = async |retry: bool, edit: fn(&mut CachedSnapshot)| {
+            let mut peer = snapshot("worker", &["hevc"], 2160);
+            peer.adaptive_worker_quote = Some(AdaptiveWorkerQuote {
+                version: 1,
+                owner_id: uuid::Uuid::from_u128(1),
+                serving_generation: 7,
+            });
+            peer.adaptive_fel_stage = true;
+            peer.adaptive_fel_stage_retry = true;
+            let mut cached = CachedSnapshot {
+                snapshot: peer,
+                expires_at: tokio::time::Instant::now() + Duration::from_secs(15),
+            };
+            edit(&mut cached);
+            pool.snapshots
+                .write()
+                .await
+                .insert("worker".to_owned(), cached);
+            pool.adaptive_fel_stage_quote("worker", retry)
+                .await
+                .is_some()
+        };
+        assert!(quoted(false, |_| {}).await);
+        assert!(quoted(true, |_| {}).await);
+        // An older build that stages FEL but cannot repeat it.
+        assert!(quoted(false, |peer| peer.snapshot.adaptive_fel_stage_retry = false).await);
+        assert!(!quoted(true, |peer| peer.snapshot.adaptive_fel_stage_retry = false).await);
+        for refused in [
+            (|peer: &mut CachedSnapshot| peer.snapshot.adaptive_fel_stage = false)
+                as fn(&mut CachedSnapshot),
+            |peer| peer.snapshot.adaptive_worker_quote = None,
+            |peer| peer.snapshot.protocol_version = PROTOCOL_VERSION - 1,
+            |peer| peer.snapshot.egress_pressure = PressureBand::Unavailable,
+            |peer| peer.snapshot.encoders.clear(),
+            |peer| {
+                peer.snapshot.admission = Some(crate::cluster_features::NodeAdmission {
+                    can_admit: false,
+                    ..Default::default()
+                })
+            },
+            |peer| peer.expires_at = tokio::time::Instant::now() - Duration::from_secs(1),
+        ] {
+            assert!(!quoted(false, refused).await);
+        }
+    }
+
     #[test]
     fn adaptive_worker_quote_requires_version_one_and_non_nil_owner() {
         let valid = AdaptiveWorkerQuote {

@@ -2188,6 +2188,87 @@ mod tests {
             .expect("original error backing actually destroyed");
     }
 
+    /// Every refusal before registration leaves the worker with no owner to
+    /// clean up: it is draining, it restarted since its quote, or it lost its
+    /// serving authority since then.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_draining_restarted_or_fenced_worker_registers_no_adaptive_attempt() {
+        use crate::media_sessions::{
+            test_support::adaptive_prepare_fixture, AdaptiveAttemptPrepareControlV2,
+            ADAPTIVE_CAUSAL_PREPARE_VERSION,
+        };
+        use http_body_util::BodyExt;
+        use plurx_core::adaptive_resources::runtime::attempt_root;
+
+        let (_dir, runtime, mut root, client) = attempt_root::bookkeeping_fixture().await;
+        let mut state = output_capture_test_state();
+        state.resource_runtime = Some(std::sync::Arc::clone(&runtime));
+        let generation = state.cluster.authority().admit().expect("serving worker");
+        let register = async |worker: uuid::Uuid, generation: u64| {
+            let mut prepare = adaptive_prepare_fixture(state.node_id.clone());
+            prepare.claim.worker_instance_id = worker;
+            prepare.claim.serving_generation = generation;
+            assert!(prepare.is_valid());
+            let attempt = prepare.claim.key.attempt_id;
+            let funding = AdaptiveRpcReply::admit(|| {
+                client.reserve_reply().map_err(|error| format!("{error:?}"))
+            })
+            .unwrap_or_else(|_| panic!("reply custody"));
+            let response = adaptive_attempt_causal_prepare(
+                &state,
+                AdaptiveAttemptPrepareControlV2::Register {
+                    version: ADAPTIVE_CAUSAL_PREPARE_VERSION,
+                    prepare,
+                },
+                funding,
+            )
+            .await;
+            assert_eq!(
+                state.transcode.adaptive_attempt_local_status(attempt).await,
+                "not_registered"
+            );
+            let status = response.status();
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .expect("refusal body")
+                .to_bytes();
+            (status, body)
+        };
+        let owner = runtime.owner().owner_id;
+        assert_eq!(
+            register(uuid::Uuid::new_v4(), generation).await.0,
+            StatusCode::CONFLICT,
+            "a restarted worker is a different owner"
+        );
+        assert_eq!(
+            register(owner, generation + 1).await.0,
+            StatusCode::CONFLICT,
+            "the quoted serving generation is no longer held"
+        );
+        let expiry = u64::try_from(unix_ms()).expect("clock") + 60_000;
+        let token = state
+            .cluster
+            .operations()
+            .prepare_restart_fence(expiry)
+            .await
+            .expect("restart drain");
+        let (status, body) = register(owner, generation).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, crate::serving_fence::RESTART_DRAIN_JSON.as_bytes());
+        state
+            .cluster
+            .operations()
+            .cancel_outage_fence(token, 0)
+            .await;
+        drop(client);
+        root.shutdown(Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("no attempt retains the root");
+    }
+
     /// A durable route this node does not own, already outside its lease.
     async fn activate_expired_relay_route(
         state: &AppState,
