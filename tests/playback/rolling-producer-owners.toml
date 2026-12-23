@@ -72,10 +72,10 @@ replacement = "the sole actor-owned rolling producer progress budget before and 
 # PR1341 (quorum gaps): +1 test-only, chunk_06.rs, where an M5 init-wait
 # test names the stall budget it must finish well inside; no new stall owner.
 [symbols.occurrences]
-"crates/plurxd-media-core/src/transcode.rs" = 1
-"crates/plurxd-media-core/src/transcode/manager/start.rs" = 4
+"crates/plurxd-media-core/src/transcode.rs" = 3
+"crates/plurxd-media-core/src/transcode/manager/start.rs" = 6
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 2
-"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 1
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 4
 "crates/plurxd-media-core/src/transcode/tests/chunk_03.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/chunk_05.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 5
@@ -595,7 +595,7 @@ replacement = "every detached task requires ownership-catalog review; published 
 "crates/plurxd-media-core/src/transcode/source_status.rs" = 1
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/attempt_settlement.rs" = 2
-"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 6
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 7
 "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs" = 4
 "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs" = 6
 "crates/plurxd-media-core/src/transcode/tests/chunk_05.rs" = 14
@@ -783,7 +783,7 @@ replacement = "every new sleep requires classification; actor-managed producer v
 "crates/plurxd-media-core/src/transcode/manager/start.rs" = 4
 "crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/retirement.rs" = 10
-"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 1
+"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 2
 "crates/plurxd-media-core/src/transcode/session_request.rs" = 1
 "crates/plurxd-media-core/src/transcode/source_actor.rs" = 1
 "crates/plurxd-media-core/src/transcode/source_direct.rs" = 2
@@ -791,7 +791,7 @@ replacement = "every new sleep requires classification; actor-managed producer v
 "crates/plurxd-media-core/src/transcode/source_preparation/fixed_tests.rs" = 4
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 4
 "crates/plurxd-media-core/src/transcode/tests/attempt_settlement.rs" = 1
-"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 7
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 9
 "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/chunk_03.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs" = 6
@@ -950,10 +950,10 @@ pattern = "PROGRESS_STALL"
 # `advancing-progress-stall`; the production timer ownership is unchanged.
 # PR1341: +1 test-only (chunk_06.rs), same as advancing-progress-stall.
 [module_symbols.occurrences]
-"crates/plurxd-media-core/src/transcode.rs" = 1
-"crates/plurxd-media-core/src/transcode/manager/start.rs" = 4
+"crates/plurxd-media-core/src/transcode.rs" = 3
+"crates/plurxd-media-core/src/transcode/manager/start.rs" = 6
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 2
-"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 1
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 4
 "crates/plurxd-media-core/src/transcode/tests/chunk_03.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/chunk_05.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 5
@@ -1509,6 +1509,7 @@ pattern = "RollingProducerCompletionDisposition"
 "crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs" = 6
 "crates/plurxd-media-core/src/transcode/rolling/retirement.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/attempt_settlement.rs" = 2
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 1
 "crates/plurxd-playback/src/playback_control.rs" = 10
 "crates/plurxd-playback/src/playback_control/tests.rs" = 4
@@ -1640,6 +1641,8 @@ pattern = "VodPublication"
 # returns the master as a VodPublication bound to the session's captured
 # ResponseOwner, beside the continuous master. It creates no producer or
 # response owner and transfers none.
+# Copied-audio clock (#2653): the vod copied-audio test polls the published
+# `VodPublication` outcome by pattern; it owns no producer.
 [module_symbols.occurrences]
 # The finite Source child result keeps the exact VOD publication owner.
 "crates/plurxd-media-core/src/vod/serve/delivery.rs" = 38
@@ -1651,6 +1654,7 @@ pattern = "VodPublication"
 "crates/plurxd-media-core/src/vod/tests/chunk_01.rs" = 6
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 3
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 3
+"crates/plurxd-media-core/src/vod/tests/copied_audio.rs" = 2
 "crates/plurxd-media-core/src/vod/tests/finite_software.rs" = 2
 "crates/plurxd-media-core/src/vodserve.rs" = 2
 # Promotion union: final count is measured after architectural conflict resolution.
@@ -3196,6 +3200,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # task, which releases them when the run settles. No process or source owner.
 # chunk_01.rs 7 -> 11 (#2393 terminal producer verdict): the lease loop and request-hammer tasks of the verdict tests, aborted at test end. Test-only.
 # Unconfirmed AI subtitle resume (#2709): the foreground source verifier and its paused-verification task are gone (production -1); +1 test-only deadline in the background re-proof test. No new task, timer task or process: subtitle_translation/runtime.rs 3 -> 2.
+# Copied-audio clock (#2653): one evidence pass per source path, spawned once
+# under the process-wide single-flight set and bounded by the PASSES semaphore;
+# its `Running` drop guard clears the registration on completion or panic. Two
+# spawn_blocking calls read and remove the evidence file. The test spawns one
+# task it joins.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3327,7 +3336,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/shared_receiver_successor_tests.rs" = 1
 # Level 5 peer parity serves an in-memory connection; the fixture aborts and joins it.
 "crates/plurxd-http/src/http/shared_source_assets.rs" = 1
-"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 5
+# The held-range test spawns its one request and joins it (+1).
+"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 6
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 5
 # One statfs per owner locate, off the runtime because a hung network
 # mount can block it; awaited by the connection-monitored locate future.
@@ -3424,7 +3434,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/source_generation.rs" = 2
 "crates/plurxd-media-core/src/source_input.rs" = 3
 "crates/plurxd-media-core/src/source_input/tests.rs" = 7
-"crates/plurxd-media-core/src/source_probe.rs" = 3
+# VA-API Main10 re-proof: +1 detached task beside the scheduler loop, so a hung
+# device cannot hold the background admission. DeviceProof runs one probe at a
+# time and backs off after a failure; status_job_owned owns the child under a
+# 20 s deadline. The task holds no source, title job or admission.
+"crates/plurxd-media-core/src/source_probe.rs" = 4
 "crates/plurxd-media-core/src/source_probe/dv_refit.rs" = 2
 # PR2419 audio equivalence: the window decode drains FFmpeg stdout on one
 # spawn_blocking task it awaits before returning, as levels_work does.
@@ -3495,7 +3509,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # The staged ordinary writer regression joins its spawned continuation.
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 4
 "crates/plurxd-media-core/src/transcode/tests/attempt_settlement.rs" = 3
-"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 7
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 8
 "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs" = 14
 "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs" = 6
 "crates/plurxd-media-core/src/transcode/tests/chunk_05.rs" = 15
@@ -3507,6 +3521,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 6
 "crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 12
 "crates/plurxd-media-core/src/transcoder_optimization.rs" = 1
+"crates/plurxd-media-core/src/vod/copied_audio.rs" = 3
+"crates/plurxd-media-core/src/vod/copied_audio_tests.rs" = 1
 "crates/plurxd-media-core/src/vod/driver.rs" = 6
 "crates/plurxd-media-core/src/vod/generation.rs" = 8
 "crates/plurxd-media-core/src/vod/init.rs" = 1
@@ -5147,6 +5163,8 @@ must_catch = [
 
 [[module_structures]]
 id = "namespaced-time-constructor"
+# Fragment-index validation pass: one test-only timeout bounds the wait for the
+# pass to end by itself. No production timer is added.
 # Sharing own node: sharing_node.rs supervises one reaped tailscaled child (spawn_job_reaped) with a bounded restart backoff.
 # Soundtrack packet proof (#2675): the foreground stage deadline and its
 # advisory shares, and the worker census wall limit; none outlives its caller.
@@ -5242,6 +5260,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # decides nothing and owns no task, timer task or process.
 # chunk_01.rs 8 -> 18 (#2393 terminal producer verdict): deadlines and polling sleeps in the verdict tests. Test-only; no production timer.
 # Unconfirmed AI subtitle resume (#2709): the foreground source verifier and its paused-verification task are gone (production -1); +1 test-only deadline in the background re-proof test. No new task, timer task or process: subtitle_translation/runtime.rs 14 -> 13, subtitle_translation/runtime_tests.rs 6 -> 7.
+# Copied-audio clock (#2653): the evidence pass's 120 s no-progress timeout;
+# the test's two sleeps poll a publication.
 # hls/preparation.rs 13 -> 14 (Safari prepared FEL decoder identity): one tokio::time::timeout
 # bounds the preparation gate's accepted-capabilities read by the existing PREPARATION_STORE_BUDGET
 # before staging. A timeout stages as before; it owns no task, timer task, retry or process.
@@ -5291,6 +5311,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-app/src/sharing_client.rs" = 8
 "crates/plurxd-app/src/sharing_direct_client.rs" = 5
 "crates/plurxd-app/src/sharing_playback_client.rs" = 11
+"crates/plurxd-app/src/state/fragment_index_validation_tests.rs" = 1
 "crates/plurxd-app/src/state/tests.rs" = 42
 # The same fenced heartbeat interval and expiry follow the shared Analysis lease.
 "crates/plurxd-app/src/subtitle_work.rs" = 6
@@ -5418,7 +5439,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_receiver_orphans.rs" = 9
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 19
 "crates/plurxd-http/src/http/shared_receiver_retirement.rs" = 7
-"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 11
+# The held-range test waits past the peer guard's 3 s default (+1).
+"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 12
 # The optional refusal-stage probe protects the original Start dispatch reserve.
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 19
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
@@ -5583,7 +5605,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 4
 "crates/plurxd-media-core/src/transcode/manager/produce.rs" = 7
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 40
-"crates/plurxd-media-core/src/transcode/manager/start.rs" = 12
+# The probe-graft regression bounds its wait for the refused planning owner to be refunded. Test only.
+"crates/plurxd-media-core/src/transcode/manager/start.rs" = 13
 "crates/plurxd-media-core/src/transcode/media_origin.rs" = 1
 "crates/plurxd-media-core/src/transcode/producer/attempt_child/settlement_tests.rs" = 1
 "crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs" = 5
@@ -5591,7 +5614,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/rolling/http_wait.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/prepublication.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/retirement.rs" = 16
-"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 5
+"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 6
 "crates/plurxd-media-core/src/transcode/session_request.rs" = 4
 "crates/plurxd-media-core/src/transcode/source_actor.rs" = 5
 "crates/plurxd-media-core/src/transcode/source_actor/growing.rs" = 1
@@ -5607,7 +5630,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/source_subtitles.rs" = 2
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 9
 "crates/plurxd-media-core/src/transcode/tests/attempt_settlement.rs" = 9
-"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 16
+"crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 21
 "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs" = 9
 "crates/plurxd-media-core/src/transcode/tests/chunk_03.rs" = 3
 "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs" = 18
@@ -5624,6 +5647,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/background_artifact.rs" = 1
 "crates/plurxd-media-core/src/vod/cache_budget.rs" = 1
 # Use the inherited private verification and child delivery deadlines.
+# The evidence pass's no-progress timeout, and a Source start's wait for that pass: its deadline ends only the wait, never the pass.
+"crates/plurxd-media-core/src/vod/copied_audio.rs" = 2
 "crates/plurxd-media-core/src/vod/copy_preparation.rs" = 1
 "crates/plurxd-media-core/src/vod/driver.rs" = 6
 "crates/plurxd-media-core/src/vod/finite_finalizer.rs" = 4
@@ -5661,6 +5686,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # The existing opening-observation deadline follows its bounded parser.
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 22
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 45
+"crates/plurxd-media-core/src/vod/tests/copied_audio.rs" = 2
 "crates/plurxd-media-core/src/vod/tests/copy_preparation.rs" = 14
 "crates/plurxd-media-core/src/vod/tests/encoded_preparation.rs" = 1
 # Both test binaries wait for a held child to exit with a bounded deadline.
@@ -7970,6 +7996,9 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # One joined fixture exercises the captured launcher.
 # Settings UI batch (#2259): two test-only `sleep 60` stand-ins (internal_activity.rs
 # test module, stream/tests.rs), kill_on_drop and owned by the job under test.
+# Copied-audio clock (#2653): the evidence pass runs one ffmpeg framehash child
+# (no-progress timeout, job retained by ReapedChild through cancellation). Tests:
+# one mkfifo, and two vodgen.rs test-only ffprobe/ffmpeg checks of the output.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 9
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -8089,8 +8118,10 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_fel.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 4
-# Source-clock fixtures synchronously reap three FFmpeg or FFprobe children.
-"crates/plurxd-media-core/src/transcode/media_origin.rs" = 5
+# One bounded production probe. Source-clock fixtures synchronously reap the
+# other seven FFmpeg or FFprobe children; three of them encode, cut and read
+# back the copy whose first picture the reported origin must match.
+"crates/plurxd-media-core/src/transcode/media_origin.rs" = 8
 "crates/plurxd-media-core/src/transcode/source_actor/test_api.rs" = 2
 "crates/plurxd-media-core/src/transcode/source_preparation.rs" = 2
 "crates/plurxd-media-core/src/transcode/source_subtitles.rs" = 1
@@ -8104,6 +8135,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 7
 "crates/plurxd-media-core/src/transcoder_optimization/comparison.rs" = 1
+"crates/plurxd-media-core/src/vod/copied_audio.rs" = 1
+"crates/plurxd-media-core/src/vod/copied_audio_tests.rs" = 1
 "crates/plurxd-media-core/src/vod/generation.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 5
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 15
@@ -8117,7 +8150,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 23
 "crates/plurxd-media-core/src/vodencode_tests.rs" = 25
 # Test-only ffmpeg -version is synchronously reaped, as in transcode/test_support.
-"crates/plurxd-media-core/src/vodgen.rs" = 10
+"crates/plurxd-media-core/src/vodgen.rs" = 12
 "crates/plurxd-media/src/pipeprobe.rs" = 3
 "crates/plurxd-media/src/producer_spawn.rs" = 3
 "crates/plurxd-media/src/subtitle_sidecars.rs" = 2
@@ -8171,6 +8204,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # body guard, forwarding, the observer, and their tests.
 # Settings UI batch (#2259): three test-only launches in the Activity stop and
 # Maintenance Run-now fixtures; each child is kill_on_drop and reaped by its test.
+# Copied-audio clock (#2653): the test's mkfifo `.status()` launch.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 2
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -8290,7 +8324,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 2
 # Includes the fixture-only split HTTP client.
 "crates/plurxd-http/src/http/shared_source_assets.rs" = 29
-"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 17
+# The held-range test spawns its one request; no process (+1).
+"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 18
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 16
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 14
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
@@ -8398,7 +8433,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/transcode/rolling/flow.rs" = 2
 "crates/plurxd-media-core/src/transcode/rolling/prepublication.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/retention.rs" = 1
-"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 6
+"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 7
 "crates/plurxd-media-core/src/transcode/source_actor/test_api.rs" = 2
 "crates/plurxd-media-core/src/transcode/source_preparation.rs" = 1
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 2
@@ -8411,6 +8446,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 7
 "crates/plurxd-media-core/src/vod/background_artifact.rs" = 1
+"crates/plurxd-media-core/src/vod/copied_audio_tests.rs" = 1
 "crates/plurxd-media-core/src/vod/copy_preparation.rs" = 1
 "crates/plurxd-media-core/src/vod/finite_software.rs" = 1
 "crates/plurxd-media-core/src/vod/generation.rs" = 2
@@ -9253,6 +9289,8 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 # owner whose kill cancels the helper's existing stage owner and waits for its
 # reap and the run's source/lane/reservation settlement. No new process launch.
 # attempt_settlement.rs 1 -> 2: that poll reads the production terminal observer `try_wait`.
+# Copied-audio clock (#2653): the evidence pass waits on its own child under
+# the no-progress timeout.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 7
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -9643,6 +9681,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 7
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 1
 "crates/plurxd-media-core/src/transcoder_optimization/comparison.rs" = 1
+"crates/plurxd-media-core/src/vod/copied_audio.rs" = 1
 "crates/plurxd-media-core/src/vod/finite_finalizer.rs" = 1
 "crates/plurxd-media-core/src/vod/serve/control.rs" = 2
 "crates/plurxd-media-core/src/vod/serve/end.rs" = 3
@@ -9985,6 +10024,7 @@ pattern = "kill_on_drop\\s*\\("
 # The Linux FEL evidence test runs one command site with /bin/true or
 # /bin/false. ProducerSlot owns it through exit and writer settlement.
 # Settings UI batch (#2259): the two test-only `sleep 60` stand-ins above.
+# Copied-audio clock (#2653): the evidence pass child dies with its task.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 1
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -10040,6 +10080,7 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurxd-media-core/src/transcode/tests/chunk_07.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 2
 "crates/plurxd-media-core/src/transcoder_optimization/comparison.rs" = 1
+"crates/plurxd-media-core/src/vod/copied_audio.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 5
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 11
 "crates/plurxd-media-core/src/vod/tests/finite_software_restart.rs" = 2

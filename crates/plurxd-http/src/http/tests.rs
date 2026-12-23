@@ -22289,6 +22289,7 @@ async fn store_current_fragment_index(state: &AppState, file_id: i64) {
         .put_fragment_index(file_id, &index)
         .await
         .expect("store fixture fragment index");
+    state.transcode.prepare_copied_audio_fixture(&file).await;
 }
 
 /// The §3.3 contract: the first request extracts and files the VTT under
@@ -23115,9 +23116,23 @@ async fn seed_mixed_subtitles(state: &AppState, hdr: Option<&str>) -> i64 {
         ],
         ..Default::default()
     };
+    // The file's own identity: a source read refuses one the scan disagrees with.
+    let metadata = std::fs::metadata(&path).expect("fixture metadata");
+    let mtime = metadata
+        .modified()
+        .expect("fixture mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("mtime after the epoch")
+        .as_secs() as i64;
     state
         .store
-        .upsert_file(movie, &path.to_string_lossy(), 8_888, 3, &probe)
+        .upsert_file(
+            movie,
+            &path.to_string_lossy(),
+            metadata.len() as i64,
+            mtime,
+            &probe,
+        )
         .await
         .expect("file")
 }

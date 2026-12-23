@@ -2429,9 +2429,16 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   same name, derived with the `hdr10plus` Playback info row so the two agree.
   Shared Start omits it, as it omits that row.
 
-- `media_origin_ms` is the source-timeline timestamp represented by
-  player-local zero. A copy session can start on the keyframe *before*
-  `start_seconds`; an accurate transcode starts at the request.
+- `media_origin_ms` is the source-timeline timestamp of the first picture,
+  which AVPlayer and Media3 call player-local zero. A copy session can start
+  on the keyframe *before* `start_seconds`; an accurate transcode starts at
+  the request.
+- hls.js instead calls the earliest packet zero. That is usually sound kept
+  from just before the first picture. The media playlist then carries the
+  difference as a comment, `#PLURX-PICTURE-LEAD-MS:<ms>`, and a client built
+  on hls.js subtracts it from `media_origin_ms`. The comment is absent when
+  there is no difference, and on a session from 0:00, where it is not
+  measured. Other players ignore the line.
 - `vod` means the whole stream already exists on disk (a pre-transcode cache
   hit), so the player treats it like direct play and does not arm the stall
   watchdog's restart.
@@ -5510,9 +5517,12 @@ only.
 PlaybackInfo evaluates each direct profile independently, including bounded codec
 and container predicates, against the selected audio and coherent native probe.
 Unknown constraints refuse; missing known facts follow the pinned reference's
-required/optional rule. The stored exact probe is rechecked during admission
-and durable progress, so a rescan cannot change the negotiation's constraint
-basis while preserving size and modification time. Transcoded URLs are not
+required/optional rule. The FFprobe facts of the stored probe are rechecked
+during admission and durable progress, so a rescan cannot change the
+negotiation's constraint basis while preserving size and modification time.
+Measurements plurx adds to that document itself (its `plurx_` fields) do not
+end a play. One that also reclassifies the file, such as finding Dolby Vision
+in a file catalogued without it, does. Transcoded URLs are not
 advertised by this profile slice.
 
 Mapped artwork needs no login while the switch is on (approved 2026-10-03):
