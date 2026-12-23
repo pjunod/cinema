@@ -1392,9 +1392,11 @@ def stress_classic_header(page, name, layout_id):
     metrics = page.evaluate("""() => {
       if (innerWidth < 1000) return null;
       paintActivity([{
+        kind: "cluster_degraded",
         label: "Activity incomplete",
         detail: "6b98c6cb-8388-48ba-8c2b-69c9dc6ec8a9 (unhealthy) did not answer",
-      }]);
+      }, {kind: "stream", label: "128 active streams", count: 128},
+      {kind: "background_jobs", label: "1024 background jobs running", count: 1024}]);
       const header = document.querySelector("header.top");
       const nav = header && header.querySelector("nav");
       const activity = header && header.querySelector(".activity");

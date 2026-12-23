@@ -225,8 +225,8 @@ function dvrPollDelay(){
   const active=["recording","starting","reconnecting","finishing","unconfirmed"].some(key=>Number(counts[key])>0);
   const backoff=Math.min(30000,5000*Math.pow(2,Math.min(DVR_SHARED.failures,3)));
   if(active)return Math.max(5000,backoff);
-  const start=value&&Number(value.next_capture_start);
-  const base=Number.isFinite(start)?Math.max(1000,Math.min(30000,start*1000-Date.now())):30000;
+  const start=Number(value&&value.next_capture_start)||0; // null when nothing is scheduled
+  const base=start?Math.max(1000,Math.min(30000,start*1000-Date.now())):30000;
   return Math.max(base,backoff);
 }
 function dvrSchedulePoll(){
