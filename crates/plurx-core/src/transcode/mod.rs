@@ -3360,6 +3360,29 @@ pub fn copy_pipe_args_with_audio_delivery(
     video: CopyVideoOptions,
     audio: Option<&crate::playback::audio::AudioDelivery>,
 ) -> Vec<String> {
+    copy_pipe_args_with_timeline(
+        source,
+        start_seconds,
+        audio_index,
+        transcode_audio,
+        pacing,
+        video,
+        audio,
+        CopyMp4Timeline::Rebased,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_pipe_args_with_timeline(
+    source: &MediaFile,
+    start_seconds: f64,
+    audio_index: Option<i64>,
+    transcode_audio: bool,
+    pacing: Pacing,
+    video: CopyVideoOptions,
+    audio: Option<&crate::playback::audio::AudioDelivery>,
+    timeline: CopyMp4Timeline,
+) -> Vec<String> {
     let mut args = copy_input_args(
         source,
         start_seconds,
@@ -3372,8 +3395,52 @@ pub fn copy_pipe_args_with_audio_delivery(
     if truehd_copy(audio) {
         args.extend(["-strict".to_owned(), "experimental".to_owned()]);
     }
-    append_copy_mp4_output(&mut args, "pipe:1");
+    append_copy_mp4_output_with_timeline(&mut args, "pipe:1", timeline);
     args
+}
+
+/// [`copy_pipe_args_with_audio_delivery`] for a rolling session that serves
+/// picture and sound muxed together.
+///
+/// A copy seek keeps the audio that precedes the first keyframe, so the two
+/// tracks rarely start together. The rebased mux starts both at zero by
+/// stretching the later track's first sample: a first picture held for the
+/// length of the audio lead, or a hole after the first sound. This one keeps
+/// each track's real start. With a single track there is nothing to stretch,
+/// and rebasing removes the leading gap, so such a source keeps that mux.
+///
+/// Fragment indexes, VOD generations, split renditions and `-copyts` picture
+/// clocks are cut or placed against the rebased timeline and must not use it.
+#[allow(clippy::too_many_arguments)]
+pub fn rolling_copy_pipe_args(
+    source: &MediaFile,
+    start_seconds: f64,
+    audio_index: Option<i64>,
+    transcode_audio: bool,
+    pacing: Pacing,
+    video: CopyVideoOptions,
+    audio: Option<&crate::playback::audio::AudioDelivery>,
+) -> Vec<String> {
+    let muxed = source.video_codec.is_some()
+        && !source.audio_streams.is_empty()
+        && audio.is_none_or(|delivery| {
+            !matches!(delivery.action, crate::playback::audio::AudioAction::None)
+        });
+    let timeline = if muxed {
+        CopyMp4Timeline::SourceClock
+    } else {
+        CopyMp4Timeline::Rebased
+    };
+    copy_pipe_args_with_timeline(
+        source,
+        start_seconds,
+        audio_index,
+        transcode_audio,
+        pacing,
+        video,
+        audio,
+        timeline,
+    )
 }
 
 /// The shared video of a split copy presentation: the ordinary copy input,

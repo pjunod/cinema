@@ -3502,7 +3502,7 @@ impl TranscodeManager {
             // Completed retained output is always produced at zero. Reconstruct
             // that recipe for lookup even when the new viewer will seek into it.
             let canonical_args = if segmenting {
-                transcode::copy_pipe_args_with_audio_delivery(
+                transcode::rolling_copy_pipe_args(
                     &file,
                     0.0,
                     audio_index,
@@ -3971,10 +3971,17 @@ impl TranscodeManager {
         };
         #[cfg(target_os = "linux")]
         let mut picture_clock = None;
+        // Split renditions are cut from the rebased mux: each playlist is its
+        // own timeline, so a late track must not start late in only one.
+        let pipe_args = if native_split {
+            transcode::copy_pipe_args_with_audio_delivery
+        } else {
+            transcode::rolling_copy_pipe_args
+        };
         let initial_args = if selected_core_copy {
             None
         } else if segmenting {
-            Some(transcode::copy_pipe_args_with_audio_delivery(
+            Some(pipe_args(
                 execution_file
                     .as_ref()
                     .ok_or("legacy copy execution source is absent")?,
