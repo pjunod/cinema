@@ -19,6 +19,14 @@ the time follows the content. The target directory keeps a manifest of
     back. Any other file gets one new time, later than everything the target
     holds, and is recorded with it. The manifest is left *open*.
 
+    Directories follow the same rule by their tracked entries' names: a build
+    script that watches a directory (`cargo:rerun-if-changed=src/probe`) makes
+    Cargo read the directory's own time too, and a checkout makes every
+    directory new. Before this, `plurxd-media-core` and every crate above it
+    were rebuilt in each job for that reason alone (run 19300). A directory
+    that gains, loses or renames an entry gets the new time, which is also
+    the only sign Cargo has of a deleted file.
+
 ``seal``  (the job's cache finalizer, which runs after failures too)
     Drops every entry whose file is no longer exactly as ``restore`` left it,
     then records what the target's Cargo fingerprints look like and marks the
@@ -61,7 +69,7 @@ import time
 from pathlib import Path
 
 MANIFEST_NAME = ".plurx-source-times.json"
-FORMAT = 2
+FORMAT = 3
 SECOND_NS = 1_000_000_000
 # Files a tool finds by their presence rather than by a path Cargo records.
 PRESENCE_CONFIG = {"clippy.toml", ".clippy.toml"}
@@ -108,6 +116,21 @@ class Tree:
                 self.blobs[name] = blob
             elif mode == "120000":
                 self.links[name] = blob
+        # Every directory's tracked entries by name, whatever their state:
+        # a directory's own time moves when an entry appears or goes.
+        entries: dict[str, set[str]] = {}
+        for name in [*self.blobs, *self.links, *dirty, *vouched]:
+            while "/" in name:
+                parent, _, leaf = name.rpartition("/")
+                seen = entries.setdefault(parent, set())
+                if leaf in seen:
+                    break
+                seen.add(leaf)
+                name = parent
+        self.dirs = {
+            name: hashlib.sha256("\0".join(sorted(leaves)).encode("utf-8", "surrogateescape")).hexdigest()
+            for name, leaves in entries.items()
+        }
         self.presence = sorted(name for name in self.blobs if name.rsplit("/", 1)[-1] in PRESENCE_CONFIG)
 
 
@@ -174,6 +197,12 @@ def load(target: Path) -> dict | None:
             or not isinstance(entry[2], int)
         ):
             return None
+    dirs = data.get("dirs")
+    if not isinstance(dirs, dict):
+        return None
+    for entry in dirs.values():
+        if not isinstance(entry, list) or len(entry) != 2 or not isinstance(entry[0], str) or not isinstance(entry[1], int):
+            return None
     return data
 
 
@@ -233,14 +262,18 @@ def restore(root: Path, target: Path) -> None:
     built = fingerprints(target)
     reason = distrust(previous, root, tree, tools, built)
     known = {} if reason else previous["files"]
+    known_dirs = {} if reason else previous["dirs"]
     floor = max(built[1], 0 if previous is None else previous["clock_floor_ns"])
     for _, recorded, _ in known.values():
+        floor = max(floor, recorded)
+    for _, recorded in known_dirs.values():
         floor = max(floor, recorded)
     new_time = max(filesystem_now_ns(target), floor + SECOND_NS)
 
     # Open before any time changes: a job that dies from here on leaves a
     # manifest the next job discards.
     files: dict[str, list] = {}
+    dirs: dict[str, list] = {}
     data = {
         "format": FORMAT,
         "root": str(root),
@@ -251,6 +284,7 @@ def restore(root: Path, target: Path) -> None:
         "presence": tree.presence,
         "links": tree.links,
         "files": files,
+        "dirs": dirs,
     }
     store(target, data)
 
@@ -268,6 +302,16 @@ def restore(root: Path, target: Path) -> None:
             continue
         files[name] = [blob, when, changed]
         kept += when != new_time
+    # After the files: nothing above moves a directory's time, and nothing
+    # below may create or remove an entry.
+    for name, names in tree.dirs.items():
+        entry = known_dirs.get(name)
+        when = entry[1] if entry is not None and entry[0] == names else new_time
+        try:
+            os.utime(root / name, ns=(when, when), follow_symlinks=False)
+        except OSError:
+            continue
+        dirs[name] = [names, when]
     store(target, data)
     if reason:
         say(f"every source is new to this target ({reason}); {len(files)} files recorded")
@@ -299,6 +343,15 @@ def seal(root: Path, target: Path) -> None:
         if not same:
             del files[name]
             dropped += 1
+    dirs = data["dirs"]
+    for name in list(dirs):
+        names, when = dirs[name]
+        try:
+            same = tree.dirs.get(name) == names and (root / name).stat(follow_symlinks=False).st_mtime_ns == when
+        except OSError:
+            same = False
+        if not same:
+            del dirs[name]
     data["sealed"] = True
     data["presence"] = tree.presence
     data["links"] = tree.links

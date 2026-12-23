@@ -195,6 +195,47 @@ class SourceTimes(unittest.TestCase):
         self.commit("link")
         self.assert_starts_over("symbolic link changed")
 
+    def test_a_directory_keeps_its_time_until_an_entry_appears_or_goes(self) -> None:
+        # A build script that watches a directory makes Cargo read the
+        # directory's own time, and a checkout makes every directory new.
+        probe = self.repo / "src/probe"
+        probe.mkdir()
+        (probe / "m1.rs").write_text("m1\n")
+        (probe / "m2.rs").write_text("m2\n")
+        self.commit("probe")
+
+        def job() -> dict[str, int]:
+            for path in (self.repo / "src", probe):
+                os.utime(path, ns=(OLD, OLD))
+            self.start_job()
+            return {name: (self.repo / name).stat().st_mtime_ns for name in ("src", "src/probe")}
+
+        first = job()
+        self.assertNotEqual(first["src/probe"], OLD)
+        self.assertEqual(job(), first)
+        # Changed content moves the file, which Cargo also reads; not the directory.
+        (probe / "m1.rs").write_text("m1 again\n")
+        self.commit("edit")
+        self.assertEqual(job(), first)
+        # A deleted file leaves no file time behind: only its directory can say so.
+        self.git("rm", "-q", "src/probe/m2.rs")
+        self.commit("remove")
+        third = job()
+        self.assertGreater(third["src/probe"], first["src/probe"])
+        self.assertEqual(third["src"], first["src"])
+        self.assertEqual(job(), third)
+        # An entry made during the job is not what the next job may trust.
+        for path in (self.repo / "src", probe):
+            os.utime(path, ns=(OLD, OLD))
+        self.job += 1
+        self.run_script("restore", self.job)
+        (probe / "scratch").write_text("left by a test\n")
+        (probe / "scratch").unlink()
+        self.run_script("seal", self.job)
+        self.assertNotIn("src/probe", self.manifest()["dirs"])
+        self.assertIn("src", self.manifest()["dirs"])
+        self.assertGreater(job()["src/probe"], third["src/probe"])
+
     def test_it_never_fails_the_job(self) -> None:
         missing = Path(self._dir.name) / "absent"
         for action in ("restore", "seal"):
