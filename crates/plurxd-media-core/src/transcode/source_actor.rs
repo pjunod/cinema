@@ -2332,7 +2332,7 @@ impl SourceProducerAuthority {
                 now.saturating_add(SOURCE_SESSION_LEASE_MS),
             )
             .await
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_owner.renew_write", error_class = "store", "Source admission refused"); LiveRefusal::transient(SourceWorkerError::Unresolved) })
+            .map_err(|error| { tracing::warn!(target: "plurxd::transcode", stage = "source_owner.renew_write", error_class = "store", error = %error, "Source admission refused"); LiveRefusal::transient(SourceWorkerError::Unresolved) })
             .inspect(|renewed| {
                 if let Some(route) = renewed {
                     self.lease.confirmed(route.lease_expires_at_ms);
