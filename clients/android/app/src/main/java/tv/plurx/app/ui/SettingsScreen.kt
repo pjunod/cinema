@@ -58,6 +58,7 @@ import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.components.tvFocusRing
 import tv.plurx.app.ui.theme.Muted
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.saveable.rememberSaveable
 
 private val LANGS = listOf(
     "eng" to "English", "jpn" to "Japanese", "spa" to "Spanish", "fre" to "French",
@@ -298,6 +299,14 @@ fun SettingsScreen(
                 Text("Release startup profile", style = MaterialTheme.typography.bodyLarge)
                 Text(profileStatus, style = MaterialTheme.typography.bodySmall, color = Muted)
             }
+
+            // Still being built, so it sits under a Developer heading. It
+            // reports and measures; nothing here turns captions on or off.
+            SettingsSection("Developer", null) {
+                var deviceCaptionsOpen by rememberSaveable { mutableStateOf(false) }
+                PreferenceAction("On-device captions", onClick = { deviceCaptionsOpen = !deviceCaptionsOpen })
+                if (deviceCaptionsOpen) DeviceCaptionDeveloperRows()
+            }
         }
     }
 }
@@ -445,7 +454,7 @@ private fun LabeledValueRow(label: String, value: String) {
  * colour, the one convention this app has for an irreversible action.
  */
 @Composable
-private fun PreferenceAction(label: String, destructive: Boolean = false, onClick: () -> Unit) {
+internal fun PreferenceAction(label: String, destructive: Boolean = false, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()

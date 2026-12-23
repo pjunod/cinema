@@ -95,7 +95,11 @@ class LiveTvSettingsPlacementTest {
         assertFalse(activity.contains("\"developer\""))
         assertFalse(activity.contains("LiveTvDeveloperScreen"))
         val settings = source("ui/SettingsScreen.kt")
-        assertFalse(settings.contains("SettingsSection(\"Developer\""))
+        // A Developer heading returned for on-device captions, which are still
+        // being built: one advisory entry, and no switch.
+        val developer = settings.substringAfter("SettingsSection(\"Developer\"")
+        assertTrue(developer.contains("DeviceCaptionDeveloperRows()"))
+        assertFalse(source("ui/DeviceCaptionSettings.kt").contains("Switch("))
         assertFalse(settings.contains("onOpenDeveloper"))
         assertFalse(settings.contains("Leaves Developer"))
         val playback = settings.substringAfter("SettingsSection(\n                \"Playback\",")
