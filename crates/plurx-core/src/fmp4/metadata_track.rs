@@ -15,9 +15,11 @@
 //! other stream to the keyframe before the one the picture starts at. That
 //! lead-in has no picture. It also puts the first picture into a fragment
 //! before its own RPU, and, on a rebased timeline, makes the muxer stretch the
-//! first sample of every other track over it. [`MetadataTrack::accept`] holds
-//! the first fragments until the picture's RPU arrives, drops the lead-in, and
-//! gives the tracks the times the same copy has without a metadata track.
+//! first sample of every other track over it. A timeline that keeps each
+//! track's real start is moved up by the lead-in instead.
+//! [`MetadataTrack::accept`] holds the first fragments until the picture's RPU
+//! arrives, drops the lead-in, and gives the tracks the times the same copy has
+//! without a metadata track.
 //!
 //! **A fragment may end between a picture and its RPU.** `frag_keyframe` also
 //! cuts at a keyframe of the metadata track, which need not be one of the
@@ -52,6 +54,8 @@ pub(super) struct MetadataTrack {
     aligned: bool,
     /// What the lead-in added to every track's times, in seconds.
     lead: Option<Seconds>,
+    /// The muxer wrote every track's first sample from zero.
+    rebased: bool,
     /// Tracks already served, for a lead that a late track's first sample hides.
     begun: Vec<u32>,
 }
@@ -236,6 +240,7 @@ pub(super) fn detach(init: Init) -> Result<(Init, Option<MetadataTrack>), Fmp4Er
             held: Vec::new(),
             aligned: false,
             lead: None,
+            rebased: false,
             begun: Vec::new(),
         }),
     ))
@@ -350,7 +355,8 @@ impl MetadataTrack {
         if metadata[own].sample.cto != picture.sample.cto {
             return refuse("the first picture and its Dolby Vision metadata present apart");
         }
-        let (own, start, stretched) = (own, metadata[own].decode, picture.decode);
+        let (start, stretched) = (metadata[own].decode, picture.decode);
+        let opening = metadata[0].decode;
         for (id, samples) in lines.iter_mut() {
             if *id == self.metadata.id {
                 samples.drain(..own);
@@ -358,18 +364,22 @@ impl MetadataTrack {
                 samples[0].decode = start;
             }
         }
-        if start == stretched {
+        self.rebased = start != stretched;
+        // The tracks kept their real starts. Only a lead-in that opens the
+        // output can have moved them.
+        if !self.rebased && !(own > 0 && opening == 0) {
             return Ok(true);
         }
-        // Every track was written from zero. Put each first sample back where
-        // it belongs; the earliest of them is where this copy really starts.
-        if stretched != 0 || start < 0 {
+        // A rebased muxer wrote every track from zero: put each first sample
+        // back where it belongs. Either way the earliest served sample is where
+        // this copy really starts.
+        if self.rebased && (stretched != 0 || start < 0) {
             return refuse("the first picture's time does not follow its metadata's");
         }
         let mut lead: Option<Seconds> = None;
         for (id, samples) in lines.iter_mut() {
             let track = self.track(*id)?;
-            if *id != self.metadata.id && *id != self.picture.id {
+            if self.rebased && *id != self.metadata.id && *id != self.picture.id {
                 // Audio packets of one stream last as long as each other.
                 if let [first, next, ..] = samples.as_mut_slice() {
                     first.decode = next.decode - i128::from(next.sample.duration);
@@ -442,9 +452,9 @@ impl MetadataTrack {
             }
             for (at, sample) in timed.iter_mut().enumerate() {
                 sample.decode -= lead;
-                // The muxer writes a track's first sample from zero and
+                // A rebased muxer writes a track's first sample from zero and
                 // stretches it to the next; so does this.
-                if first && at == 0 && self.lead.is_some() {
+                if first && at == 0 && self.rebased {
                     sample.sample.duration =
                         u32::try_from(sample.end()).map_err(|_| too_large())?;
                     sample.decode = 0;
@@ -762,6 +772,67 @@ mod tests {
                         pictures(folded, track.track_id),
                         pictures(original, track.track_id),
                         "{count} pictures of lead-in"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A rolling copy keeps each track's real start, so its lead-in moves every
+    /// track up and stretches none. The picture here starts after the sound, as
+    /// it does behind audio kept from before its keyframe.
+    #[test]
+    fn a_seeked_copy_that_keeps_track_starts_sheds_its_lead_in() {
+        const LATE: u64 = 1_000;
+        let (init, original) = joined();
+        let video = init.video().expect("video").id;
+        let scales = timescales(&init);
+        let scale = |id: u32| {
+            let (_, scale) = scales
+                .iter()
+                .find(|(track, _)| *track == id)
+                .expect("track");
+            u64::from(*scale)
+        };
+        for count in [0, 1, 24] {
+            let seeked = split(&record(false), |all| {
+                let (_, _, samples) = all[0].iter().find(|(id, ..)| *id == EXTRA).expect("extra");
+                let filler = samples[0].clone();
+                let lead = u64::from(count * filler.0.duration) + if count > 0 { LATE } else { 0 };
+                for (id, base, _) in all.iter_mut().flatten() {
+                    // The filler ends where the picture's own metadata starts.
+                    *base += lead * scale(*id) / scale(EXTRA);
+                    if *id == video || *id == EXTRA {
+                        *base += LATE;
+                    }
+                }
+                if count > 0 {
+                    let mut run = vec![filler; count as usize];
+                    let own = all[0]
+                        .iter()
+                        .find(|(id, ..)| *id == EXTRA)
+                        .expect("extra")
+                        .1;
+                    let last = run.len() - 1;
+                    run[last].0.duration += (own - u64::from(count * run[0].0.duration)) as u32;
+                    all.insert(0, vec![(EXTRA, 0, run)]);
+                }
+            });
+            let (_, fragments) = units(&seeked).expect("folded");
+            assert_eq!(fragments.len(), original.len());
+            for (folded, original) in fragments.iter().zip(&original) {
+                for track in &original.tracks {
+                    let mut expected = pictures(original, track.track_id);
+                    if track.track_id == video {
+                        for picture in &mut expected {
+                            picture.0 += i128::from(LATE);
+                        }
+                    }
+                    assert_eq!(
+                        pictures(folded, track.track_id),
+                        expected,
+                        "{count} pictures of lead-in, track {}",
+                        track.track_id
                     );
                 }
             }
