@@ -880,7 +880,7 @@ test_anchor = "fun liveTvServerStateReadsTheServersFourPhasesAndNothingElse()"
 id = "android.playback-info-review-20261213"
 commits = ["3406d74875b01e5e1ca7790ab435c2b7b4185dc2"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "firstFrame.rendered(playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs)"
+source_anchor = "firstFrame.rendered(renderedAtMs)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/FirstFrameRecordTest.kt"
 test_anchor = "fun aSeekAfterTheFirstFrameStaysPlayingAndKeepsStartedIn()"
 
@@ -3197,7 +3197,7 @@ test_anchor = "hlsSessionOriginDrivesTheControllerTimeline"
 id = "android.perf2-n0-telemetry-wiring"
 commits = ["995fde9"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "playbackTelemetry.firstFrame(monotonicNowMs())"
+source_anchor = "playbackTelemetry.firstFrame(renderedAtMs)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackTelemetryTest.kt"
 test_anchor = "controllerWiringPostsResumeTtffFromStartThroughFirstFrame"
 
