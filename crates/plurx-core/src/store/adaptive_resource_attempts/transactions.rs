@@ -817,18 +817,29 @@ pub(crate) async fn claim<B: Backend>(
     }
 }
 
+/// Whether SQLite answered that one of this transaction's own assertions
+/// failed. SQLite versions differ in how they print the constraint.
+fn assertion_failed(error: &StoreError) -> bool {
+    matches!(error, StoreError::Database(message)
+        if message.contains("CHECK constraint failed: passed=1")
+            || message.contains("CHECK constraint failed: passed = 1"))
+}
+
 /// Name a Claim that the worker's durable outage fence refused.
 ///
-/// The fence is read first and this operation's receipt second. While the
-/// fence stands no Claim for the worker can commit, so a missing receipt after
-/// a present fence means that this Claim did not commit. Any other failure
-/// keeps its original unknown outcome.
+/// Only a failed assertion proves that this transaction rolled back. A
+/// transport error leaves its outcome unknown: the submitted Claim may still
+/// reach the log, so it stays an error and the origin replays or holds it.
+/// After an assertion the fence is read first and this operation's receipt
+/// second, because an earlier copy of the same Claim may have committed
+/// before the fence. Any other failure keeps its original error.
 async fn fenced_worker_refusal<B: Backend>(
     store: &B,
     operation: &Operation<'_>,
     error: StoreError,
 ) -> Result<AttemptMutation, StoreError> {
-    if store.attempt_outage_fence() != schema::OutageFence::Replicated {
+    if store.attempt_outage_fence() != schema::OutageFence::Replicated || !assertion_failed(&error)
+    {
         return Err(error);
     }
     let fenced = store

@@ -424,6 +424,13 @@ pub(super) async fn claim_original(
             Ok(Ok(AttemptMutation::Refused(AttemptRefusal::WorkerFenced))) => {
                 // Its offer predates its own maintenance or restart. Nothing
                 // was claimed, so the next candidate starts clean.
+                #[cfg(target_os = "linux")]
+                if original.claim.key.worker_node_id != state.node_id {
+                    record_worker_failure(
+                        &original.claim.key.worker_node_id,
+                        "worker entered maintenance or restart before Claim",
+                    );
+                }
                 context.attempts.pop();
                 return Err(AdaptiveOriginFailure::NextWorker(held(
                     "adaptive worker entered maintenance or restart",

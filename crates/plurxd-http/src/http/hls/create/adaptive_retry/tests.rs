@@ -852,14 +852,36 @@ fn a_worker_under_a_durable_outage_is_passed_over_and_the_next_worker_claims() {
                 let state = fixture.state().clone();
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
                 let (mut context, first) = request(&state).await;
-                // The fixture's only node stands in for the fenced worker.
+                // The fixture's only node stands in for the fenced worker, and
+                // another node is the origin.
                 let _outage = fixture.outage(Duration::from_secs(60)).await;
+                let mut origin = state.clone();
+                origin.node_id = "origin-node".into();
+                let notes = crate::media_pool::RemotePlacementNotes::default();
                 assert!(
                     matches!(
-                        claim_original(&state, &mut context, first.clone(), deadline).await,
+                        crate::media_pool::REMOTE_PLACEMENT_NOTES
+                            .scope(
+                                notes.clone(),
+                                claim_original(&origin, &mut context, first.clone(), deadline)
+                            )
+                            .await,
                         Err(AdaptiveOriginFailure::NextWorker(_))
                     ),
                     "a fenced worker is a refusal, not an unknown Claim"
+                );
+                assert_eq!(
+                    notes
+                        .lock()
+                        .expect("placement notes")
+                        .iter()
+                        .map(|(reason, worker, _)| (*reason, worker.clone()))
+                        .collect::<Vec<_>>(),
+                    [(
+                        crate::cluster_features::Reason::WorkerFailed,
+                        first.key.worker_node_id.clone()
+                    )],
+                    "the skipped remote worker is counted once"
                 );
                 assert!(context.attempts.is_empty(), "no attempt was claimed");
                 assert_eq!(
