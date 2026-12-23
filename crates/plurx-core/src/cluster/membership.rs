@@ -5,7 +5,7 @@
 //! only the small amount of state needed to admit nodes, describe them without
 //! exposing listener ports or secrets, and remove a voter safely.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 #[cfg(unix)]
 use std::ffi::CStr;
 use std::future::Future;
@@ -2159,8 +2159,9 @@ const PEER_CONNECT_TIMEOUT: Duration = crate::cluster::timing::membership::PEER_
 /// longer than the server's close, so it is set here, with margin.
 const PEER_POOL_IDLE_TIMEOUT: Duration = crate::cluster::timing::membership::PEER_POOL_IDLE_TIMEOUT;
 
-/// The one pooled HTTP client for `PeerTransport` requests between this node
-/// and its peers. (The short-lived clients this module builds for the Hiqlite
+/// A pooled HTTP client for `PeerTransport` requests between this node and its
+/// peers: one for all of them, except the forwarded playback operations that
+/// [`PeerSessionPools`] keeps apart. (The short-lived clients this module builds for the Hiqlite
 /// management API are a different listener and are not pooled here.)
 ///
 /// The membership manager owns it because every peer request is made on the
@@ -2185,6 +2186,66 @@ impl PeerHttpClient {
     /// The pooled client, or why it could not be built.
     pub fn into_result(self) -> Result<reqwest::Client, String> {
         self.0
+    }
+}
+
+/// How long a session's own pool outlives its last request.
+const PEER_SESSION_POOL_RETENTION: Duration =
+    crate::cluster::timing::membership::PEER_SESSION_POOL_RETENTION;
+
+/// Sessions this node forwards at once, at most. Past it the least recently
+/// used pool is dropped: a response still streaming from it finishes, and that
+/// session's next request opens (and its owner registers) a new connection.
+const PEER_SESSION_POOLS_MAX: usize = 256;
+
+/// One connection pool per forwarded playback session, apart from the pool
+/// every other peer call shares.
+///
+/// The node that owns a shared-library session takes custody of each
+/// connection a forwarded request arrives on, and closes it when the session
+/// retires (`docs/features/SHARED-LIBRARIES-INGRESS-CUSTODY.md`). Were that
+/// connection one of the shared pool's, the close would race whatever peer
+/// call had just taken it, and fail that call as unreachable on a healthy
+/// peer. So a connection a session's owner may close carries that session's
+/// requests and no others. It is still reused between them, because each new
+/// one costs its owner a replicated registration.
+#[derive(Clone, Default)]
+struct PeerSessionPools(Arc<Mutex<HashMap<String, PeerSessionPool>>>);
+
+struct PeerSessionPool {
+    client: PeerHttpClient,
+    used_at: tokio::time::Instant,
+}
+
+impl PeerSessionPools {
+    fn client(&self, session: &str) -> PeerHttpClient {
+        let now = tokio::time::Instant::now();
+        let mut pools = self.0.lock().expect("peer session pools");
+        pools.retain(|_, pool| {
+            now.saturating_duration_since(pool.used_at) < PEER_SESSION_POOL_RETENTION
+        });
+        if let Some(pool) = pools.get_mut(session) {
+            pool.used_at = now;
+            return pool.client.clone();
+        }
+        if pools.len() >= PEER_SESSION_POOLS_MAX {
+            let oldest = pools
+                .iter()
+                .min_by_key(|(_, pool)| pool.used_at)
+                .map(|(session, _)| session.clone());
+            if let Some(oldest) = oldest {
+                pools.remove(&oldest);
+            }
+        }
+        let client = PeerHttpClient::new();
+        pools.insert(
+            session.to_owned(),
+            PeerSessionPool {
+                client: client.clone(),
+                used_at: now,
+            },
+        );
+        client
     }
 }
 
@@ -4721,6 +4782,7 @@ impl FlooredClient {
 struct ReplicatedMembership {
     client: FlooredClient,
     peer_http: PeerHttpClient,
+    peer_session_http: PeerSessionPools,
     local_metrics: hiqlite::LocalDbRaftMetrics,
     store: Arc<dyn Store>,
     identity: ClusterIdentity,
@@ -5218,6 +5280,18 @@ impl MembershipManager {
             .map_or_else(PeerHttpClient::new, |inner| inner.peer_http.clone())
     }
 
+    /// The pooled client for requests whose connection `session`'s owner
+    /// takes into custody and may close. Every clone of a replicated manager
+    /// returns the same pool for the same session, and never the shared one.
+    #[must_use]
+    pub fn peer_session_http(&self, session: &str) -> PeerHttpClient {
+        self.inner
+            .as_ref()
+            .map_or_else(PeerHttpClient::new, |inner| {
+                inner.peer_session_http.client(session)
+            })
+    }
+
     #[must_use]
     pub fn clock_guard(&self) -> Arc<super::clock::ClusterClockGuard> {
         Arc::clone(&self.clock)
@@ -5628,6 +5702,7 @@ impl MembershipManager {
                     floor: settings_floor,
                 },
                 peer_http: PeerHttpClient::new(),
+                peer_session_http: PeerSessionPools::default(),
                 local_metrics,
                 store,
                 identity,

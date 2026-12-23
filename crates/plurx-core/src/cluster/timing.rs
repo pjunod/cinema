@@ -75,6 +75,10 @@ pub mod membership {
     pub const PROPOSAL_HOLD_ACQUIRE: Duration = Duration::from_millis(500);
     pub const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
     pub const PEER_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// How long a playback session's own peer pool is kept after its last
+    /// request: past the longest forwarded operation (305 s) plus the idle
+    /// timeout, so a pool dropped by age normally holds no open connection.
+    pub const PEER_SESSION_POOL_RETENTION: Duration = Duration::from_secs(330);
     pub const SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS: i64 = 5_000;
     pub const SHARING_FLOOR_ADVISORY_READ_BOUND: Duration = Duration::from_secs(1);
     pub const STORAGE_DURABILITY_PROBE_INTERVAL: Duration = Duration::from_secs(20);

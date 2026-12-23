@@ -3887,6 +3887,21 @@ fn valid_resource_name(value: &str) -> bool {
         && value != ".."
 }
 
+/// The playback session a forwarded request belongs to, as its owner's custody
+/// names it. The owner may close any connection such a request arrives on, so
+/// each session's requests have a connection pool of their own.
+#[derive(Clone, Copy, Debug)]
+pub struct ForwardedSession<'a> {
+    pub incarnation_id: uuid::Uuid,
+    pub owner_identity: &'a str,
+}
+
+impl ForwardedSession<'_> {
+    fn pool(&self, kind: &str) -> String {
+        format!("{kind}/{}/{}", self.incarnation_id, self.owner_identity)
+    }
+}
+
 #[derive(Clone)]
 pub struct MediaSessionCoordinator {
     /// The process's peer directory: `peer_base` resolves one owner per
@@ -5247,6 +5262,7 @@ impl MediaSessionCoordinator {
     pub async fn receiver_forward_stream(
         &self,
         owner_node_id: &str,
+        session: &ForwardedSession<'_>,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::Response, PeerTransportError> {
@@ -5255,6 +5271,7 @@ impl MediaSessionCoordinator {
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
         self.transport
+            .for_session(&session.pool("receiver"))
             .request_stream(
                 owner_node_id,
                 &base,
@@ -5267,7 +5284,36 @@ impl MediaSessionCoordinator {
             .await
     }
 
-    /// Only the named receiver control/custody operations use signed replies.
+    /// One receiver control operation, answered signed. The owner takes the
+    /// connection into the session's custody, so it goes over the session's
+    /// own pool.
+    pub async fn receiver_forward_control(
+        &self,
+        owner_node_id: &str,
+        session: &ForwardedSession<'_>,
+        body: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> Result<PeerResponse, PeerTransportError> {
+        if body.len() > 128 * 1024 || tokio::time::Instant::now() >= deadline {
+            return Err(PeerTransportError::InvalidResponse);
+        }
+        let base = self.peer_base(owner_node_id, deadline).await?;
+        self.transport
+            .for_session(&session.pool("receiver"))
+            .request(
+                owner_node_id,
+                &base,
+                reqwest::Method::POST,
+                "/internal/cluster/sharing/receiver/control",
+                body,
+                deadline,
+                64 * 1024,
+                PeerAuthMode::ExactRequestAndMemberResponse,
+            )
+            .await
+    }
+
+    /// Only the named receiver custody operations use signed replies.
     pub async fn receiver_forward_bounded(
         &self,
         owner_node_id: &str,
@@ -5277,8 +5323,7 @@ impl MediaSessionCoordinator {
     ) -> Result<PeerResponse, PeerTransportError> {
         if !matches!(
             path,
-            "/internal/cluster/sharing/receiver/control"
-                | "/internal/cluster/sharing/receiver/register"
+            "/internal/cluster/sharing/receiver/register"
                 | "/internal/cluster/sharing/receiver/ack"
         ) || body.len() > 128 * 1024
             || tokio::time::Instant::now() >= deadline
@@ -5304,6 +5349,7 @@ impl MediaSessionCoordinator {
     pub async fn source_forward_stream(
         &self,
         owner_node_id: &str,
+        session: &ForwardedSession<'_>,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::Response, PeerTransportError> {
@@ -5312,6 +5358,7 @@ impl MediaSessionCoordinator {
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
         self.transport
+            .for_session(&session.pool("source"))
             .request_stream(
                 owner_node_id,
                 &base,
@@ -5324,7 +5371,36 @@ impl MediaSessionCoordinator {
             .await
     }
 
-    /// Bounded Source control and custody answers authenticate status/body too.
+    /// One source control operation, answered signed. The owner takes the
+    /// connection into the session's custody, so it goes over the session's
+    /// own pool.
+    pub async fn source_forward_control(
+        &self,
+        owner_node_id: &str,
+        session: &ForwardedSession<'_>,
+        body: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> Result<PeerResponse, PeerTransportError> {
+        if body.len() > 1024 * 1024 {
+            return Err(PeerTransportError::InvalidResponse);
+        }
+        let base = self.peer_base(owner_node_id, deadline).await?;
+        self.transport
+            .for_session(&session.pool("source"))
+            .request(
+                owner_node_id,
+                &base,
+                reqwest::Method::POST,
+                "/internal/cluster/sharing/source/control",
+                body,
+                deadline,
+                64 * 1024,
+                PeerAuthMode::ExactRequestAndMemberResponse,
+            )
+            .await
+    }
+
+    /// Bounded Source routing and custody answers authenticate status/body too.
     pub async fn source_forward_bounded(
         &self,
         owner_node_id: &str,
@@ -5337,7 +5413,6 @@ impl MediaSessionCoordinator {
                 path,
                 SOURCE_LOCATE_PATH
                     | "/internal/cluster/sharing/source/prepare"
-                    | "/internal/cluster/sharing/source/control"
                     | "/internal/cluster/sharing/source/register"
                     | "/internal/cluster/sharing/source/ack"
             )

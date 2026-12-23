@@ -102,6 +102,13 @@ impl ForwardAuthority {
     pub(super) fn owner_identity(&self) -> &str {
         &self.owner_identity
     }
+    /// Names the connections this session's owner may close.
+    fn session(&self) -> crate::media_sessions::ForwardedSession<'_> {
+        crate::media_sessions::ForwardedSession {
+            incarnation_id: self.incarnation_id,
+            owner_identity: &self.owner_identity,
+        }
+    }
     fn valid(&self) -> bool {
         valid_hash(&self.credential_hash)
             && valid_hash(&self.request_fingerprint)
@@ -835,7 +842,7 @@ async fn bounded<T: Serialize>(
     value: &T,
     deadline: Instant,
 ) -> Result<crate::http::peer_transport::PeerResponse, ApiError> {
-    state
+    let answer = state
         .media_sessions
         .source_forward_bounded(
             owner,
@@ -843,26 +850,37 @@ async fn bounded<T: Serialize>(
             wire(value)?,
             tokio::time::Instant::from_std(deadline),
         )
-        .await
-        .map_err(|_error| {
-            #[cfg(test)]
-            eprintln!(
-                "Source forwarding RPC {path} transport refused: {}",
-                match _error {
-                    crate::http::peer_transport::PeerTransportError::Unreachable => "unreachable",
-                    crate::http::peer_transport::PeerTransportError::LocalUnavailable =>
-                        "local_unavailable",
-                    crate::http::peer_transport::PeerTransportError::AuthenticationRefused(_) =>
-                        "refused",
-                    crate::http::peer_transport::PeerTransportError::UnauthenticatedStatus(_) =>
-                        "http_error",
-                    crate::http::peer_transport::PeerTransportError::TimedOut => "timed_out",
-                    crate::http::peer_transport::PeerTransportError::InvalidResponse =>
-                        "invalid_response",
-                }
-            );
-            unavailable()
-        })
+        .await;
+    answered(path, answer)
+}
+fn answered(
+    path: &'static str,
+    answer: Result<
+        crate::http::peer_transport::PeerResponse,
+        crate::http::peer_transport::PeerTransportError,
+    >,
+) -> Result<crate::http::peer_transport::PeerResponse, ApiError> {
+    #[cfg(not(test))]
+    let _ = path;
+    answer.map_err(|_error| {
+        #[cfg(test)]
+        eprintln!(
+            "Source forwarding RPC {path} transport refused: {}",
+            match _error {
+                crate::http::peer_transport::PeerTransportError::Unreachable => "unreachable",
+                crate::http::peer_transport::PeerTransportError::LocalUnavailable =>
+                    "local_unavailable",
+                crate::http::peer_transport::PeerTransportError::AuthenticationRefused(_) =>
+                    "refused",
+                crate::http::peer_transport::PeerTransportError::UnauthenticatedStatus(_) =>
+                    "http_error",
+                crate::http::peer_transport::PeerTransportError::TimedOut => "timed_out",
+                crate::http::peer_transport::PeerTransportError::InvalidResponse =>
+                    "invalid_response",
+            }
+        );
+        unavailable()
+    })
 }
 async fn custody(
     state: &AppState,
@@ -1720,6 +1738,7 @@ async fn route(
                 .media_sessions
                 .source_forward_stream(
                     &authority.owner_node_id,
+                    &authority.session(),
                     self::wire(&wire)?,
                     tokio::time::Instant::from_std(deadline),
                 )
@@ -1727,13 +1746,18 @@ async fn route(
                 .map_err(|_| unavailable())?;
             return stream_response(response, permit, began);
         } else {
-            let response = bounded(
-                &state,
-                &authority.owner_node_id,
-                CONTROL_PATH,
-                &wire,
-                deadline,
-            );
+            let response = async {
+                let answer = state
+                    .media_sessions
+                    .source_forward_control(
+                        &authority.owner_node_id,
+                        &authority.session(),
+                        self::wire(&wire)?,
+                        tokio::time::Instant::from_std(deadline),
+                    )
+                    .await;
+                self::answered(CONTROL_PATH, answer)
+            };
             let answered = if clocked {
                 clock.answer(response).await.and_then(|inner| inner)
             } else {

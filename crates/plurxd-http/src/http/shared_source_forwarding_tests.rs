@@ -57,6 +57,51 @@ impl Drop for FixtureServer {
         self.task.abort();
     }
 }
+/// Each request the worker accepted from its peer, by accepted connection.
+#[derive(Clone, Default)]
+struct CarriedRequests(Arc<std::sync::Mutex<Vec<(std::net::SocketAddr, String)>>>);
+impl CarriedRequests {
+    fn record(&self, request: &axum::extract::Request) {
+        let axum::extract::ConnectInfo(remote) = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .expect("the accepted connection's peer address");
+        self.0
+            .lock()
+            .expect("carried requests")
+            .push((*remote, request.uri().path().to_owned()));
+    }
+    /// The owner takes custody of a connection that carries a session's
+    /// operation and closes it as that session retires. Any other call on it
+    /// can meet that close and fail as unreachable on a healthy peer, so each
+    /// session has connections that carry nothing else. Returns how many such
+    /// connections there were, and whether any of them carried media.
+    fn assert_sessions_kept_apart(&self) -> (usize, bool) {
+        let carried = self.0.lock().expect("carried requests").clone();
+        let in_custody = |path: &str| {
+            [
+                super::forwarding::CONTROL_PATH,
+                super::forwarding::FORWARD_PATH,
+            ]
+            .contains(&path)
+        };
+        let owned: std::collections::BTreeSet<_> = carried
+            .iter()
+            .filter(|(_, path)| in_custody(path))
+            .map(|(remote, _)| *remote)
+            .collect();
+        assert!(
+            carried
+                .iter()
+                .all(|(remote, path)| in_custody(path) || !owned.contains(remote)),
+            "a connection the session's owner closes carried another peer call: {carried:#?}"
+        );
+        let media = carried
+            .iter()
+            .any(|(_, path)| path == super::forwarding::FORWARD_PATH);
+        (owned.len(), media)
+    }
+}
 struct ClientDriver(tokio::task::JoinHandle<Result<(), hyper::Error>>);
 impl Drop for ClientDriver {
     fn drop(&mut self) {
@@ -375,9 +420,17 @@ async fn actual_nonowner_forwarding(
     let mut worker = real_source_start_fixture_at(mode, worker_listener, fixture_body_budget).await;
     // Exercise both actual node and sharing routes with the strict sharing
     // fallback once; the ordinary web-shell fallback is irrelevant here.
+    let carried = CarriedRequests::default();
+    let recorded = carried.clone();
     let worker_router = super::super::router((*worker.state).clone())
         .reset_fallback()
-        .merge(super::super::sharing::peer_router((*worker.state).clone()));
+        .merge(super::super::sharing::peer_router((*worker.state).clone()))
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                recorded.record(&request);
+                next.run(request)
+            },
+        ));
     let mut worker_server = FixtureServer::spawn(
         Arc::clone(
             worker
@@ -602,6 +655,11 @@ async fn actual_nonowner_forwarding(
         assert_eq!(again, status, "{unnamed}");
         assert_eq!(unnamed["code"], named["code"], "{unnamed}");
         assert!(unnamed.get("stage").is_none(), "{unnamed}");
+        assert_eq!(
+            carried.assert_sessions_kept_apart(),
+            (2, false),
+            "each refused Start used a connection of its own"
+        );
         drop(sender);
         drop(driver);
         ingress_server.finish().await;
@@ -1155,6 +1213,11 @@ async fn actual_nonowner_forwarding(
     assert_eq!(receipt["incarnation_id"], json!(incarnation));
     assert_eq!(receipt["reference"], json!(worker.reference));
     assert_eq!(receipt["settled"], json!(true));
+    let (connections, media) = carried.assert_sessions_kept_apart();
+    assert!(
+        connections > 0 && media,
+        "the session's media was forwarded"
+    );
     ingress_server.finish().await;
     worker_server.finish().await;
     selected

@@ -45,6 +45,13 @@ fn canonical_uuid<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<U
     Ok(id)
 }
 impl ReceiverForwardTuple {
+    /// Names the connections this session's owner may close.
+    fn session(&self) -> crate::media_sessions::ForwardedSession<'_> {
+        crate::media_sessions::ForwardedSession {
+            incarnation_id: self.incarnation_id,
+            owner_identity: &self.owner_identity,
+        }
+    }
     pub(super) fn from_read(
         proof: &plurx_core::sharing_receiver_delivery::ReceiverRelayReadAuthority,
     ) -> Self {
@@ -687,6 +694,7 @@ async fn relay_operation_to_owner(
             .media_sessions
             .receiver_forward_stream(
                 &authority.owner_node_id,
+                &authority.session(),
                 body,
                 tokio::time::Instant::from_std(deadline),
             )
@@ -696,9 +704,9 @@ async fn relay_operation_to_owner(
     } else {
         let response = state
             .media_sessions
-            .receiver_forward_bounded(
+            .receiver_forward_control(
                 &authority.owner_node_id,
-                CONTROL_PATH,
+                &authority.session(),
                 body,
                 tokio::time::Instant::from_std(deadline),
             )

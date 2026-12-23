@@ -135,6 +135,34 @@ does not settle custody.
   names this node under the exact boot the ledger routes to, and every
   identity field agrees with the durable rows.
 
+## Amendment 2026-12-22: a session's peer connections are its own
+
+An owner also takes custody of the internal connection a forwarded operation
+arrives on (`source/forward`, `source/control`, `receiver/forward`,
+`receiver/control`), and drains or cuts it as the session retires. On the
+ingress that connection used to come from the one pool every peer call
+shares. After a refused or ended session it sat idle there while the owner
+closed it, and a peer call that took it in that moment failed as unreachable
+on a healthy peer. Lane run 18630 caught one: a second Start's locate, right
+after a refused Start, was refused as `sharing_playback_authority_unavailable`.
+
+**Rule.** A connection a session's owner may close carries that session's
+operations and nothing else. The ingress keeps one pool per forwarded session
+(`PeerSessionPools` in `crates/plurx-core/src/cluster/membership.rs`), keyed by
+side, incarnation and custody identity. Requests within a session still reuse
+its connections, because each new one costs the owner a replicated
+registration. Locate, prepare, register and acknowledge are not captured by
+the owner and stay on the shared pool.
+
+A session's own operation can still meet the close of its own connection once
+the owner has begun to retire it. That answer is unresolved, and an exact retry
+settles it, as item 4 and the End rule above already require.
+
+The owner counts each open captured connection toward its 256 active drivers.
+Sessions no longer share them, so that count follows the forwarded sessions
+with a request in progress or in the last fifteen seconds (the owner's own idle
+close), times their concurrent requests.
+
 ## Options considered
 
 | Option | Complexity and cost | Result |

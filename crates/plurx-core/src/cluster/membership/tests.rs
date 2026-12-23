@@ -1,8 +1,9 @@
 /// Node-to-node HTTP reuses connections only while there is exactly one pool.
 /// A client built per call, or per transport, is a pool per call: the defect
-/// the pooled client replaced. So the production source may build one in two
-/// places only: the replicated manager's field, and the fallback for a
-/// manager with no cluster and so no peers.
+/// the pooled client replaced. So the production source may build one in four
+/// places only: the replicated manager's field, a playback session's first
+/// use of its own pool, and those two's fallbacks for a manager with no
+/// cluster and so no peers.
 #[test]
 fn the_peer_http_pool_is_built_once_per_cluster_membership() {
     let source = include_str!("../membership.rs");
@@ -11,9 +12,10 @@ fn the_peer_http_pool_is_built_once_per_cluster_membership() {
         .expect("the test module follows the production code")];
     assert_eq!(
         production.matches("PeerHttpClient::new").count(),
-        2,
-        "PeerHttpClient::new belongs in ReplicatedMembership's initialiser and in \
-         peer_http()'s no-cluster fallback, nowhere else: a third site is a second pool"
+        4,
+        "PeerHttpClient::new belongs in ReplicatedMembership's initialiser, in \
+         PeerSessionPools::client and in the no-cluster fallbacks of peer_http() and \
+         peer_session_http(), nowhere else: another site is another pool"
     );
     assert!(
         production.contains("map_or_else(PeerHttpClient::new, |inner| inner.peer_http.clone())"),
@@ -21,6 +23,91 @@ fn the_peer_http_pool_is_built_once_per_cluster_membership() {
     );
     assert!(production.contains(".pool_idle_timeout(PEER_POOL_IDLE_TIMEOUT)"));
     assert!(production.contains(".connect_timeout(PEER_CONNECT_TIMEOUT)"));
+}
+
+/// A session's owner may close the connections that session's requests arrive
+/// on. So they are reused within the session, and carry neither another
+/// session's requests nor any other peer call.
+#[tokio::test]
+async fn a_sessions_peer_connections_are_reused_by_that_session_alone() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind peer");
+    let url = format!("http://{}/", listener.local_addr().expect("peer address"));
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepts = Arc::clone(&accepted);
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            accepts.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while let Ok(byte) = stream.read_u8().await {
+                    head.push(byte);
+                    if head.ends_with(b"\r\n\r\n") {
+                        head.clear();
+                        let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                        if stream.write_all(answer).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let shared = super::PeerHttpClient::new();
+    let sessions = super::PeerSessionPools::default();
+    for (client, connections, call) in [
+        (shared.clone(), 1, "an ordinary call"),
+        (sessions.client("a"), 2, "a session's first request"),
+        (sessions.client("a"), 2, "the same session's next request"),
+        (sessions.client("b"), 3, "another session's request"),
+        (shared, 3, "the next ordinary call"),
+        (sessions.client("a"), 3, "the first session again"),
+    ] {
+        client
+            .into_result()
+            .expect("peer client")
+            .get(&url)
+            .send()
+            .await
+            .expect("peer answer");
+        assert_eq!(accepted.load(Ordering::SeqCst), connections, "{call}");
+    }
+    server.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_peer_pools_are_bounded_and_forgotten_after_their_last_use() {
+    let sessions = super::PeerSessionPools::default();
+    let held = |session: &str| {
+        sessions
+            .0
+            .lock()
+            .expect("session pools")
+            .contains_key(session)
+    };
+    let _ = sessions.client("first");
+    for session in 0..super::PEER_SESSION_POOLS_MAX - 1 {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let _ = sessions.client(&format!("other-{session}"));
+    }
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let _ = sessions.client("first");
+    let _ = sessions.client("one more");
+    assert!(held("first") && held("one more"));
+    assert!(!held("other-0"), "the least recently used pool made room");
+    assert_eq!(
+        sessions.0.lock().expect("session pools").len(),
+        super::PEER_SESSION_POOLS_MAX
+    );
+
+    tokio::time::advance(super::PEER_SESSION_POOL_RETENTION / 2).await;
+    let _ = sessions.client("first");
+    tokio::time::advance(super::PEER_SESSION_POOL_RETENTION / 2).await;
+    let _ = sessions.client("last");
+    assert!(held("first"), "a pool in use is kept");
+    assert_eq!(sessions.0.lock().expect("session pools").len(), 2);
 }
 
 #[test]

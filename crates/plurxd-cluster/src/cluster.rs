@@ -3129,6 +3129,25 @@ pub mod calls {
             }
         }
 
+        /// This transport over `session`'s own connection pool, for requests
+        /// whose connection the session's owner takes into custody and may
+        /// close. Calls over the shared pool are never on such a connection.
+        /// What a request learns about the peer is shared with this transport.
+        #[must_use]
+        #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
+        pub fn for_session(&self, session: &str) -> Self {
+            let client = match &self.signer {
+                Signer::Local(_) => self.client.clone(),
+                #[cfg(feature = "cluster")]
+                Signer::Raft(membership) => membership.peer_session_http(session).into_result(),
+            };
+            Self {
+                signer: self.signer.clone(),
+                client,
+                outcomes: std::sync::Arc::clone(&self.outcomes),
+            }
+        }
+
         /// A standalone node's transport: it has no peer, so it has no
         /// client, and every request is refused locally before anything is
         /// signed or sent.
@@ -4256,6 +4275,10 @@ pub mod calls {
             assert!(
                 production.contains("membership.peer_http()"),
                 "PeerTransport::new must take MembershipManager::peer_http()"
+            );
+            assert!(
+                production.contains("membership.peer_session_http(session)"),
+                "PeerTransport::for_session must take MembershipManager::peer_session_http()"
             );
             for built_here in ["Client::builder", "Client::new", "ClientBuilder"] {
                 assert!(
