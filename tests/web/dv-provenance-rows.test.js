@@ -27,7 +27,7 @@ function report(rows){
 const processed={active:['RPU','DYN'],requires_effective_processing:true,details:[
   {badge:'RPU',active:true,text:'RPU: base reshaping (polynomial and MMR) applied by the server'},
   {badge:'DYN',active:true,text:'DYN: per-shot Dolby display mapping for a 1000-nit display by the server'}]};
-const native={active:[],details:[{badge:'DYN',active:false,text:'DYN: carried to the display, which applies it'}],
+const native={active:[],details:[{badge:'DYN',active:false,text:'DYN: delivered unchanged for the display to apply'}],
   dv_metadata:{in_file:metadata().in_file,applied:{levels:[],text:'None'},
     left_for_display:{levels:[1,2,5,6,8,9,11,254],text:'L1 · L2 · L5 · L6 · L8 · L9 · L11'}}};
 

@@ -607,7 +607,8 @@ An older client never reads the field; a newer one treats an absent field as
 
 Direct Dolby Vision delivery also carries the server's `enhancement` report,
 for original-file delivery preserving a known source profile and a probed RPU.
-Its rows say the display applies the RPU and its dynamic metadata; no badge is
+Its rows say the RPU and its dynamic metadata are delivered unchanged for the
+display to apply, which stays true whatever the device then decodes; no badge is
 active, because a badge marks Cinema's own work and this is the file's normal
 use. Android seeds the report from the decision on that route; an HLS
 session replaces it with its own report, and returning to direct playback
@@ -616,7 +617,7 @@ restores the decision's report. The chip and Enhancement row agree: a carried
 with a selected Dolby Vision codec and Dolby Vision display verdict. The codec MIME comes from the initialized Media3 codec, not merely
 the input format (which can retain its DV tag during HEVC fallback). Evidence
 belongs to the active player and clears with codec release/disable. A pending
-codec or HDR/SDR fallback has an inactive explanation.
+codec or HDR/SDR fallback gives a carried `DYN` an inactive explanation.
 This distinguishes metadata consumed by the device from server FEL/RPU pixel
 processing; it does not measure the panel's optical output. Server-processed
 badges retain their generation-matching processing-receipt requirement.

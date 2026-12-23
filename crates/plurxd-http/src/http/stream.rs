@@ -436,7 +436,8 @@ fn delivery_plan(
 
 /// Enhancement facts for original-file delivery, before any HLS session exists.
 /// Direct play sends the source unchanged: only a preserved, profile-matching
-/// Dolby Vision delivery with a probed RPU can claim dynamic metadata. Session
+/// Dolby Vision delivery with a probed RPU describes its metadata, as rows
+/// with no active badge (a badge is the server's own work). Session
 /// routes publish their own facts after their actual processing plan is known.
 fn direct_enhancement(
     file: &MediaFile,

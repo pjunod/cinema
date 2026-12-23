@@ -112,8 +112,8 @@ const convertedEnhancement={active:['DYN'],details:[
   {badge:'RPU',active:false,text:'RPU: converted to Profile 8.1 — without the enhancement layer its reshaping is a pass-through; its dynamic metadata is DYN'},
   {badge:'DYN',active:true,text:'DYN: Dolby Vision dynamic metadata carried to the display in the converted Profile 8.1 stream'}]};
 const nativeEnhancement={active:[],details:[
-  {badge:'RPU',active:false,text:'RPU: carried to the display, which applies it'},
-  {badge:'DYN',active:false,text:'DYN: carried to the display, which applies it'}]};
+  {badge:'RPU',active:false,text:'RPU: delivered unchanged for the display to apply'},
+  {badge:'DYN',active:false,text:'DYN: delivered unchanged for the display to apply'}]};
 const processedEnhancement={active:['FEL','RPU','DYN'],requires_effective_processing:true,details:[
   {badge:'FEL',active:true,text:'FEL: full enhancement layer reconstructed into the picture'},
   {badge:'RPU',active:true,text:'RPU: polynomial reshaping applied by the server'},
