@@ -214,7 +214,8 @@ holds. From then on, by reading the daemon's code:
   path, which is uncontained, as it is without the kit.
 
 The daemon stays healthy meanwhile, so nothing but playback shows it. `check`
-does, in its `same root` line. Restart the container to repair it.
+does, in its `same root` line: the process that made the root must be older
+than the daemon. Restart the container to repair it.
 
 Two things could cause this without you. `needrestart`, which Debian and Ubuntu
 run after a package upgrade, restarts services that use a replaced library, and
@@ -271,18 +272,31 @@ It refuses to run outside a virtual machine, without the marker file
 `/etc/plurx-disposable-vm` holding that machine's id, or on a machine that
 already has containers. Its header lists what the VM must hold; it downloads
 nothing. Before the first phase it lists the test binary's tests inside the
-image, so a binary that does not fit stops the run at once.
+image, so a binary that does not fit stops the run at once. The image may come
+from another commit than the checkout; its commit label is recorded.
+
+**A VM with 4 CPUs and 6 GiB is enough.** The daemon admits a build when its
+whole demand fits the machine's `MemTotal`, whatever is free. In the proof one
+build costs 1024 MiB for the root, which its only leaf takes whole, and about
+1110 MiB for the daemon's own buffers: some 2134 MiB of about 5900. A smaller
+VM is refused at the start, and a build the daemon will not admit fails after
+45 seconds with the daemon's reason.
+
+**The FFmpeg must have at most 248 libraries.** The daemon encodes outside the
+root, silently, with one that has more. The shipping FFmpeg had
+[188](ADAPTIVE-PLAYBACK-RESOURCE-STATUS_LOG.md) when last measured. The proof
+counts them in the image it is given and refuses above the limit.
 
 | Phase | What it proves |
 |---|---|
 | `default_refuses` | The shipped Compose file starts healthy, uncontained, and logs why. |
 | `installs` | Unsafe input changes nothing; a second install keeps the same root. |
 | `startup_accepts` | The daemon accepts the root, and refuses a leaf larger than it. |
-| `daemon_builds` | **The running daemon itself** transcodes a title: its FFmpeg is seen inside a leaf and nowhere else, the root's `memory.peak` rises, and the segment is served. |
+| `daemon_builds` | **The running daemon itself** transcodes a title: its FFmpeg is seen inside a leaf and nowhere else, the root's `memory.peak` rises, and the segment is served and is real media. |
 | `contained_producers` | The existing ignored kernel tests pass behind the boundary `docker inspect` reports for the real container. A leaf over its memory limit is killed while the daemon and a sibling survive, and no leaf is left. |
 | `production_path` | The copy and indexed producers build valid output in a leaf. These are tests, not the daemon. Records whether a used root is refused with leaf limits. |
 | `recreate` | The root survives a recreated container, a systemd reload and re-execution, and a killed daemon, which then builds again. |
-| `replaced_root` | With the service restarted under the daemon, `check` fails, a transcode is not served and none runs uncontained; a container restart repairs it. |
+| `replaced_root` | With the service restarted under the daemon, `check` fails, a transcode is refused for that reason and none runs uncontained; a container restart repairs it. A daemon that is only slow or busy does not pass. |
 | `before_reboot`, `after_reboot` | Both come back after a reboot with nothing run by hand, and the daemon builds in a leaf. |
 | `undo` | Refused while in use, then exact and repeatable, and the default behaves as before. |
 

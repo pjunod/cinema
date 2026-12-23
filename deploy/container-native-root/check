@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import ctypes
 from dataclasses import dataclass
-from datetime import datetime
 import importlib.machinery
 import importlib.util
 import json
@@ -226,11 +225,20 @@ def container_rows(host: Host, name: str) -> list[Row]:
     _row(rows, "leaf limits", f"unset {LEAF_VARIABLE}: after any restart the daemon would refuse its used root until `setup reset`",
          lambda: (not environment(LEAF_VARIABLE), environment(LEAF_VARIABLE) or "unset"))
 
+    def started(process: int) -> int:
+        # Field 22 of proc_pid_stat(5), counted after the name, which may
+        # itself hold spaces and parentheses.
+        return int(host.read(f"/proc/{process}/stat").rpartition(")")[2].split()[19])
+
     def unchanged():
-        shown = host.output("systemctl", "show", setup.SERVICE, "--property=ActiveEnterTimestamp", "--timestamp=unix")
-        root = int(shown.strip().partition("=@")[2])
-        # Docker prints nanoseconds, which fromisoformat may not read.
-        daemon = int(datetime.fromisoformat(seen["State"]["StartedAt"][:19] + "+00:00").timestamp())
+        # The service's process makes the root and lives as long as it. Both
+        # start times are in clock ticks of one clock, so nothing is converted
+        # and a suspended host cannot shift one against the other. systemd's
+        # own timestamps use a clock that stops during suspend.
+        holder = int(host.output("systemctl", "show", setup.SERVICE, "--property=MainPID", "--value"))
+        if holder <= 0:
+            return False, f"{setup.SERVICE} is not running"
+        root, daemon = started(holder), started(pid)
         return root <= daemon, "the root is older than the daemon" if root <= daemon else f"{setup.SERVICE} was restarted under the running daemon"
 
     _row(rows, "same root", "restart the container: the daemon refuses every contained build on a root that was replaced", unchanged)

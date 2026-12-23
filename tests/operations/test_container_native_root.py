@@ -13,6 +13,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -358,6 +359,24 @@ class SetupTests(KitCase):
         self.assertEqual(self.host.owners[f"{setup.SLICE_CGROUP}/cgroup.procs"], 0)
         self.assertEqual(self.call("undo"), (0, "nothing is installed\n"))
 
+    def test_an_older_record_can_still_be_undone(self):
+        before, directories = self.host.files(), self.directories()
+        self.install()
+        record = json.loads(self.host.read(setup.CONFIG))
+        for key in (setup.ACCEPT_LOGIN, "created"):
+            del record[key]
+        del record["sha256"][setup.NEEDRESTART]
+        self.host.path(setup.NEEDRESTART).unlink()
+        for name in ("/etc/needrestart/conf.d", "/etc/needrestart"):
+            self.host.path(name).rmdir()
+        self.host.put(setup.CONFIG, json.dumps(record))
+        self.assertEqual(self.call("undo")[0], 0)
+        after = self.host.files()
+        after.pop("proc/self/cgroup")
+        self.assertEqual(after, before)
+        kits = {str(self.host.path(name).parent) for name in (setup.CONFIG, setup.PROGRAM)}
+        self.assertFalse(kits & self.directories())
+
     def test_undo_and_reset_refuse_while_the_root_is_in_use(self):
         self.install()
         for busy in (f"{setup.SLICE_CGROUP}/docker-abc.scope", setup.NATIVE_ROOT):
@@ -407,7 +426,6 @@ class CheckTests(KitCase):
         super().setUp()
         self.install()
         self.logs = "INFO plurxd: listening\n"
-        self.root_started = 1767225590  # ten seconds before the container
         self.info = {"CgroupDriver": "systemd", "CgroupVersion": "2", "SecurityOptions": ["name=seccomp,profile=builtin"]}
         self.container = {
             "State": {"Running": True, "Status": "running", "Pid": 77, "StartedAt": "2026-01-01T00:00:00.123456789Z"},
@@ -420,9 +438,16 @@ class CheckTests(KitCase):
         }
         self.host.put("/proc/77/status", "Uid:\t1000\t1000\t1000\t1000\nCapBnd:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\n")
         self.host.put("/proc/77/cgroup", "0::/plurx.slice/plurx-cinema.slice/docker-abc.scope\n")
+        self.holder = 88
+        self.start_time(77, 5000)
+        self.start_time(88, 4000)
         self.host.machine = lambda: "x86_64"
         self.host.landlock_abi = lambda: 6
         self.host.output = self.output
+
+    def start_time(self, pid: int, ticks: int) -> None:
+        # Fields 3 to 21, then starttime; the name may hold ") ".
+        self.host.put(f"/proc/{pid}/stat", f"{pid} (a) b) S {' '.join(['1'] * 18)} {ticks} 9 9\n")
 
     def output(self, *argv: str) -> str:
         if argv[:2] == ("docker", "info"):
@@ -431,8 +456,8 @@ class CheckTests(KitCase):
             return json.dumps([self.container])
         if argv[:2] == ("docker", "logs"):
             return self.logs
-        if "--timestamp=unix" in argv:
-            return f"ActiveEnterTimestamp=@{self.root_started}\n"
+        if argv == ("systemctl", "show", setup.SERVICE, "--property=MainPID", "--value"):
+            return f"{self.holder}\n"
         if argv[:2] == ("systemctl", "show"):
             return "ActiveState=active\nSubState=running\nUnitFileState=enabled\n"
         raise AssertionError(argv)
@@ -474,10 +499,20 @@ class CheckTests(KitCase):
             "seccomp profile": lambda: self.container["HostConfig"].update(SecurityOpt=["no-new-privileges:true"]),
             "privileges": lambda: self.host.put("/proc/77/status", self.host.read("/proc/77/status").replace("NoNewPrivs:\t1", "NoNewPrivs:\t0")),
             "leaf limits": lambda: self.container["Config"]["Env"].append("PLURX_NATIVE_CGROUP_LEAF_LIMITS=134217728,16"),
-            "same root": lambda: setattr(self, "root_started", 1767225601),
+            "same root": lambda: self.start_time(88, 5001),
             "daemon verdict": lambda: setattr(self, "logs", "INFO no delegated native root; finite producers run uncontained\n"),
         }
         self.assert_each_alone(cases)
+
+    def test_a_root_without_its_process_is_not_the_same_root(self):
+        self.holder = 0
+        self.host.put("/proc/0/stat", self.host.read("/proc/88/stat"))
+        self.assertEqual(self.failures(), {"same root"})
+
+    def test_the_process_that_makes_the_root_is_the_one_systemd_names(self):
+        """What lets the check read the root's age from MainPID."""
+        self.assertIn(f"ExecStart=/usr/bin/python3 -I {setup.PROGRAM} serve\n", setup.service_unit())
+        self.assertIn('os.execv("/usr/bin/sleep"', (KIT / "setup").read_text())
 
     def assert_each_alone(self, cases):
         for name, spoil in cases.items():
@@ -573,6 +608,11 @@ class ContractTests(unittest.TestCase):
         """The rule behind the check's same-root line and the needrestart rule."""
         for reason in proof.ROOT_REPLACED:
             self.assertIn(reason, self.linux)
+        # Every such refusal in that file but the one about a new leaf.
+        given = re.findall(r'"([^"]*(?:identity changed|link replaced|no longer names)[^"]*)"', self.linux)
+        given.remove("created native directory identity changed")
+        for reason in given:
+            self.assertTrue(any(part in reason for part in proof.ROOT_REPLACED), reason)
         operations = (CORE / "adaptive_resources/runtime/operations/finite_vod.rs").read_text()
         self.assertIn("original.verify_finite_limits()?;", operations)
         # What runs contained is decided from what startup found, not again.
@@ -719,7 +759,10 @@ class ProofTests(unittest.TestCase):
         self.assertIn('Encoder::Software => "libx264"', (CORE / "transcode/encoder.rs").read_text())
         self.assertIn('PathBuf::from("/dev/fd/3")', (CORE / "adaptive_resources/runtime/finite_vod/command.rs").read_text())
 
-    def fake_build(self, seen: dict, peaks: list[int]) -> dict:
+    FMP4 = b"\0\0\0\x08styp" + b"\0\0\0\x0cmoofabcd" + b"\0\0\0\x0cmdatdata"
+    TS = (b"\x47\x40\0\x10" + b"\xff" * 184) + (b"\x47\x41\0\x10\0\0\1\xe0" + b"\xff" * 180)
+
+    def fake_build(self, seen: dict, peaks: list[int], segment: bytes = FMP4) -> dict:
         """`build` with the daemon, /proc and the kernel's peak replaced."""
         root = self.machine(None) / "native"
         root.mkdir()
@@ -727,7 +770,7 @@ class ProofTests(unittest.TestCase):
         (root / "pids.peak").write_text("9\n")
         run = proof.Proof({"files": [1]})
         run.ready = run.container = lambda: {"Pid": 77}
-        run.play = lambda file, wait, height: ("session", b"moof mdat")
+        run.play = lambda file, wait, height: ("session", segment)
         run.ask = lambda *_: (204, b"")
         with mock.patch.object(proof, "NATIVE", str(root)), mock.patch.object(proof, "encoders", lambda _: seen), \
                 mock.patch.object(proof, "contained", lambda process, daemon: process["inside"] and daemon == 77), \
@@ -741,6 +784,121 @@ class ProofTests(unittest.TestCase):
                                   ("only outside", {2: outside}, [10, 20]), ("no memory used", {1: inside}, [10, 10])):
             with self.subTest(name), self.assertRaises(proof.Failed):
                 self.fake_build(seen, peaks)
+
+    def test_a_segment_must_be_real_media_in_either_container(self):
+        self.assertEqual(proof.container_format(self.FMP4), "fragmented MP4")
+        self.assertEqual(proof.container_format(self.TS), "MPEG-TS")
+        moof, mdat = b"\0\0\0\x0cmoofabcd", b"\0\0\0\x0cmdatdata"
+        wide = b"\0\0\0\1mdat" + (20).to_bytes(8, "big") + b"data"
+        self.assertEqual(proof.container_format(moof + wide), "fragmented MP4")
+        bad = {
+            "empty": b"", "the names alone": b"moof mdat", "an error page": b'{"code":"moof mdat"}' * 20, "no fragment": mdat,
+            "media before its header": mdat + moof, "empty media": moof + b"\0\0\0\x08mdat", "cut short": (moof + mdat)[:-1],
+            "lost sync": self.TS[:188] + b"\0" + self.TS[189:], "tables alone": self.TS[:188] * 2,
+        }
+        for name, segment in bad.items():
+            with self.subTest(name), self.assertRaises(proof.Failed):
+                proof.container_format(segment)
+        inside = {1: {"inside": True, "cgroup": "a"}}
+        self.assertEqual(self.fake_build(inside, [10, 20], self.TS)["segment"], "MPEG-TS")
+        with self.assertRaises(proof.Failed):
+            self.fake_build(inside, [10, 20], b"moof mdat")
+
+    def played(self, answers, logs: str = "", wait: int = 900):
+        """`play` against `answers(method)`, and the seconds it took."""
+        now = [0.0]
+        run = proof.Proof({})
+        run.log = io.StringIO()
+        run.ask = lambda method, path, body=None: answers(method, path, now[0])
+        run.run = lambda *argv, **_: logs
+        with mock.patch.object(proof.time, "monotonic", lambda: now[0]), \
+                mock.patch.object(proof.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)):
+            try:
+                return run.play(1, wait), now[0]
+            except proof.Unplayed as error:
+                return error, now[0]
+
+    STARTED = json.dumps({"session_id": "s", "playlist_url": "/api/v1/hls/s/index.m3u8"}).encode()
+    BUSY = json.dumps({"code": proof.CAPACITY, "error": f"{proof.ADMISSION}: HardLimit(Memory)"}).encode()
+
+    def test_a_refused_admission_ends_the_wait_and_says_so(self):
+        error, seconds = self.played(lambda *_: (503, self.BUSY))
+        self.assertIn("HardLimit(Memory)", str(error))
+        self.assertIn("admission refused", str(error))
+        self.assertLess(seconds, 60)
+        # The session was granted, and its producer refused behind it.
+        behind = lambda method, *_: (200, self.STARTED) if method == "POST" else (503, b"starting")
+        error, seconds = self.played(behind, f"WARN x\nWARN producer failed: {proof.ADMISSION}: StaleEpoch\nINFO y\n")
+        self.assertIn("StaleEpoch", str(error))
+        self.assertLess(seconds, 60)
+
+    def test_a_slow_index_or_a_brief_refusal_is_waited_for(self):
+        def answers(method, path, now):
+            if method == "POST":
+                return (200, self.STARTED) if now > 300 else (503, self.BUSY if now % 60 < 30 else b'{"code":"vod_index_pending"}')
+            return (200, b"#EXTM3U\n0.m4s\n") if path.endswith("m3u8") else (200, b"media")
+
+        (session, segment), seconds = self.played(answers)
+        self.assertEqual((session, segment), ("s", b"media"))
+        self.assertGreater(seconds, 300)
+
+    def test_the_refusals_are_the_ones_the_daemon_gives(self):
+        create = (ROOT / "crates/plurxd-http/src/http/hls/create.rs").read_text()
+        self.assertRegex(create, rf'if code == "vod_family_capacity" {{\s+return ApiError::TypedRetry {{\s+[^}}]+code: "{proof.CAPACITY}"')
+        software = (ROOT / "crates/plurxd-media-core/src/vod/finite_software.rs").read_text()
+        self.assertEqual(software.count(f'format!("{proof.ADMISSION}: {{refusal:?}}")'), 2)
+
+    def test_a_six_gib_vm_admits_one_build(self):
+        """The proof's arithmetic against the constants admission charges."""
+        profile = (ROOT / "crates/plurxd-media-core/src/vod/finite_profile.rs").read_text()
+        names = {"MIB": 1024**2, "COPY_SEGMENT_MAX_BYTES": 64 * 1024**2}
+        self.assertIn("pub const COPY_SEGMENT_MAX_BYTES: usize = 64 * 1024 * 1024;", (CORE / "transcode/mod.rs").read_text())
+        for name, value in re.findall(r"^(?:pub\(super\) )?const (\w+): \w+ = (\w+(?: \* \w+)*);", profile, re.MULTILINE):
+            names[name] = math.prod(names[part] if part in names else int(part) for part in value.split(" * "))
+        charged = ("FILE_BYTES", "READ_CHUNK_BYTES", "RETAINED_FRAGMENT_MEMORY_BYTES", "INIT_MEMORY_BYTES", "MERGE_WORKSPACE_BYTES",
+                   "MERGE_OUTPUT_BYTES", "PREFIX_MEMORY_BYTES", "SPLIT_MEMORY_BYTES", "PUBLISHED_BATCH_BYTES",
+                   "RESIDENT_MEMORY_BYTES", "BOOTSTRAP_MEMORY_BYTES", "CLIENT_STATE_BYTES")
+        demand = sum(names[name] for name in charged) + 2 * names["FILE_BYTES"]
+        self.assertIn("required_partition_bytes(FILE_BYTES, 2)", profile)
+        # The rest is metadata, all in KiB, so the margin stays small.
+        self.assertLessEqual(demand, proof.BUILD_MEMORY)
+        self.assertLess(proof.BUILD_MEMORY - demand, 16 * 1024**2)
+        self.assertLess(proof.BUILD_MEMORY + proof.MEMORY_MAX, 5.5 * GIB)
+
+    def replaced(self, outcome, logs: str = "") -> dict:
+        run = proof.Proof({"files": [1, 2, 3]})
+        run.fresh = run.accepted = run.compose = lambda *_, **__: {}
+        run.build = lambda *_, **__: {"segment_bytes": 1}
+
+        def play(*_, **__):
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        run.play = play
+        run.run = lambda *argv, **_: "FAIL  same root" if argv[0].endswith("check") else logs
+        with mock.patch.object(proof, "encoders", lambda _: {}):
+            return run.replaced_root()
+
+    def test_a_replaced_root_must_be_the_reason_nothing_was_served(self):
+        slow = proof.Unplayed("no segment within 60 seconds", 503)
+        for reason in proof.ROOT_REPLACED:
+            self.assertEqual(self.replaced(slow, f"WARN {reason}\n")["reason_seen"], [reason])
+        self.assertEqual(self.replaced(proof.Unplayed("the playlist answered 500", 500))["status"], 500)
+        for name, outcome in {"slow": slow, "busy": proof.Unplayed("admission refused", 503), "gone": proof.Unplayed("no answer", 0),
+                              "served": ("session", b"")}.items():
+            with self.subTest(name), self.assertRaises(proof.Failed):
+                self.replaced(outcome)
+
+    def test_libraries_are_counted_as_the_daemon_counts_them(self):
+        listing = ("\tlinux-vdso.so.1 (0x00007ffd)\n\tlibx264.so.164 => /usr/lib/jellyfin-ffmpeg/lib/libx264.so.164 (0x1)\n"
+                   "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x2)\n\t/lib64/ld-linux-x86-64.so.2 (0x3)\n")
+        self.assertEqual(len(proof.libraries(listing)), 3)
+        with self.assertRaisesRegex(proof.Failed, "lacks a library"):
+            proof.libraries("\tlibOpenCL.so.1 => not found\n")
+        native = (CORE / "process/contained_launch/finite_profile.rs").read_text()
+        self.assertIn(f"const MAX_OBJECTS: usize = {proof.MAX_LIBRARIES + 2};", native)
+        self.assertIn("libraries.len() > MAX_OBJECTS - 2", native)
 
     def test_one_failed_phase_is_never_a_proven_run(self):
         results = {name: {"proven": True} for name in proof.BEFORE + proof.AFTER}
@@ -774,7 +932,10 @@ class ProofTests(unittest.TestCase):
         subject, calls = self.proof_with_commands(answer)
         with self.assertRaisesRegex(proof.Failed, "did not finish within 900 seconds"):
             subject.test_container(arguments=("--list",), timeout=900)
-        started, removed = (argv for argv, _ in calls)
+        with self.assertRaises(proof.Failed):
+            subject.image_run("/usr/bin/ldd")
+        self.assertEqual(calls.pop()[0], ("docker", "rm", "--force", proof.CONTAINER))
+        started, removed, _ = (argv for argv, _ in calls)
         self.assertEqual(started[started.index("--name") + 1], proof.CONTAINER)
         self.assertEqual(removed, ("docker", "rm", "--force", proof.CONTAINER))
         self.assertIn("partial", subject.log.getvalue())
@@ -823,13 +984,16 @@ class ProofTests(unittest.TestCase):
         self.assertIn('eprintln!("{error:#}");\n            std::process::exit(code);', (ROOT / "crates/plurxd/src/lib.rs").read_text())
         self.assertGreater(int(proof.LEAF_TOO_LARGE.split(",")[0]), proof.MEMORY_MAX)
 
-    def preflight(self, compiled: str, listing: str):
+    def preflight(self, compiled: str, listing: str, libraries: int = 188, memory: int = 6000 * 1024**2):
         binary = self.machine(None) / "tests"
         binary.write_bytes(b"\0" + compiled.encode() + b"\0")
-        subject, calls = self.proof_with_commands(lambda argv, _: subprocess.CompletedProcess(argv, 0, listing, None))
+        loaded = "".join(f"\tlib{n}.so => /lib/lib{n}.so (0x1)\n" for n in range(libraries))
+        subject, calls = self.proof_with_commands(
+            lambda argv, _: subprocess.CompletedProcess(argv, 0, loaded if "/usr/bin/ldd" in argv else listing, None))
         subject.state["tests"] = str(binary)
         rows = [check.Row(name, True, "", "") for name in ("x86-64", "Landlock", "unified cgroup v2", "Docker engine")]
-        with mock.patch.object(proof.check, "host_rows", lambda _: rows):
+        with mock.patch.object(proof.check, "host_rows", lambda _: rows), \
+                mock.patch.object(proof.check.setup, "memory_total", lambda _: memory):
             subject.preflight()
         return calls
 
@@ -841,6 +1005,10 @@ class ProofTests(unittest.TestCase):
             self.preflight("/other/crates/plurx-core", listing)
         with self.assertRaisesRegex(proof.Failed, "0 ignored tests named"):
             self.preflight("/w/r/crates/plurx-core", "")
+        with self.assertRaisesRegex(proof.Failed, "one needs 2144 MiB and this VM has 2000 MiB"):
+            self.preflight("/w/r/crates/plurx-core", listing, memory=2000 * 1024**2)
+        with self.assertRaisesRegex(proof.Failed, "has 249 libraries .* a finding about the daemon"):
+            self.preflight("/w/r/crates/plurx-core", listing, libraries=249)
 
 
 if __name__ == "__main__":

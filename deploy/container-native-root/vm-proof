@@ -20,6 +20,10 @@ It downloads nothing. It needs, already in the VM:
   PATH         the absolute path of the checkout BINARY was compiled in; its
                fixtures write below that path, which is mounted in the container
 and this checkout's deploy/ directory around this script.
+IMAGE's commit label need not match the checkout. It is recorded, not compared.
+
+The VM needs 4 CPUs and 6 GiB. The daemon admits a build only if its whole
+demand fits the VM's MemTotal; the arithmetic is at BUILD_MEMORY below.
 
 `run` first checks all of that, without starting plurxd. If it says "refused",
 nothing was kept: fix what it names and run it again. Afterwards a failed
@@ -73,9 +77,15 @@ NATIVE = f"{SLICE_CGROUP}/{SERVICE}/native"
 REFUSAL = check.REFUSAL
 # containment/linux.rs; the daemon prints the whole error chain and exits.
 LEAF_REFUSAL = "native leaf limits exceed the delegated parent"
-# What the daemon says when its root was replaced; recorded, not required,
-# because a client may be given a more general answer.
-ROOT_REPLACED = ("startup delegated native root identity changed", "no longer names the original directory")
+# What the daemon can say when its root was replaced (containment/linux.rs).
+ROOT_REPLACED = ("startup delegated native root identity changed", "no longer names the original directory",
+                 "pinned native directory identity changed", "native directory link replaced")
+# How the API and the log name a build that admission refused.
+CAPACITY = "transcode_capacity_pending"
+ADMISSION = "finite software admission refused"
+# An earlier build may still be giving its share back; longer than this is a
+# refusal that waiting will not cure.
+ADMISSION_GRACE = 45
 BASE = "http://127.0.0.1:32400"
 # How the daemon's software H.264 encodes are recognized in /proc. Its startup
 # probes also encode, uncontained by design, but read no title: a title comes
@@ -93,6 +103,16 @@ UID = 1500
 MEMORY_MAX = 1024**3
 PIDS_MAX = 256
 MEMORY_LOW = 512 * 1024**2
+# What admission charges for one build besides its leaf, in MiB: 836.1 for the
+# pump (64 read buffer, 0.1 chunk, 256 fragments, 4 init, 128 merge, 64 merged
+# output, 64 prefix, 128 split, 128 published batch), 128 resident, 128
+# responses, 16 client state and 1 bootstrap (vod/finite_profile.rs): 1109.1,
+# rounded up for its small metadata. Without leaf limits the leaf is the whole
+# root, so one build costs 1120 + 1024 = 2144 MiB. The other side is MemTotal,
+# about 5900 MiB in a 6 GiB VM, not free memory.
+BUILD_MEMORY = 1120 * 1024**2
+# finite_profile.rs: an FFmpeg with more libraries is built uncontained.
+MAX_LIBRARIES = 250 - 2
 LEAF_LIMITS = "134217728,16"
 LEAF_TOO_LARGE = f"{2 * MEMORY_MAX},16"
 
@@ -121,6 +141,14 @@ ALL_TESTS = (*KERNEL_TESTS, COPY_TEST, INDEXED_TEST)
 
 class Failed(Exception):
     """The proof does not hold."""
+
+
+class Unplayed(Failed):
+    """The daemon did not serve a build; `status` is its last answer."""
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
 
 
 def require(condition: object, message: str) -> None:
@@ -186,6 +214,34 @@ def boundary(shown: dict, profile: Path) -> list[str]:
         if mount["Destination"] == "/sys/fs/cgroup":
             flags += ["-v", f"{mount['Source']}:{mount['Destination']}:{'rw' if mount['RW'] else 'ro'}"]
     return flags
+
+
+def container_format(segment: bytes) -> str:
+    """The container of a real media segment; the server chooses which.
+
+    Fragmented MP4 must be whole boxes with a `moof` before a filled `mdat`,
+    MPEG-TS whole packets that start a video stream."""
+    if segment and len(segment) % 188 == 0 and set(segment[::188]) == {0x47}:
+        require(b"\0\0\1\xe0" in segment, "the MPEG-TS segment starts no video stream")
+        return "MPEG-TS"
+    at, kinds, filled = 0, [], False
+    while at < len(segment):
+        size, kind, header = int.from_bytes(segment[at:at + 4], "big"), segment[at + 4:at + 8], 8
+        if size == 1:
+            size, header = int.from_bytes(segment[at + 8:at + 16], "big"), 16
+        require(header <= size <= len(segment) - at, f"the segment is neither MPEG-TS nor whole MP4 boxes (byte {at})")
+        filled = filled or (kind == b"mdat" and b"moof" in kinds and size > header)
+        kinds.append(kind)
+        at += size
+    require(filled, f"the MP4 segment has no media: {kinds}")
+    return "fragmented MP4"
+
+
+def libraries(listing: str) -> set[str]:
+    """The files `ldd` names, as the daemon reads them (media-core ffmpeg.rs)."""
+    require("=> not found" not in listing, f"FFmpeg lacks a library: {listing[-600:]}")
+    names = [(line.partition("=>")[2] or line).split() for line in listing.splitlines()]
+    return {name[0] for name in names if name and name[0].startswith("/")}
 
 
 def encoders(proc: Path) -> dict[int, dict]:
@@ -343,6 +399,16 @@ class Proof:
         finally:
             self.run("docker", "rm", "--force", CONTAINER, code=None)
 
+    def image_run(self, program: str, *arguments: str, timeout: int = 60) -> str:
+        """Run one of the image's own programs, with only the media directory."""
+        try:
+            return self.run(
+                "docker", "run", "--name", CONTAINER, "--pull", "never", "--network", "none", "--user", f"{UID}:{UID}",
+                "-v", f"{WORK}/media:/media", "--entrypoint", program, self.state["image"], *arguments, timeout=timeout,
+            )
+        finally:
+            self.run("docker", "rm", "--force", CONTAINER, code=None)
+
     def tests(self, *names: str, code: int | None = 0) -> str:
         """Run unit tests by name behind the boundary plurxd's container has."""
         flags = boundary(self.inspected(), Path(WORK, "seccomp-from-inspect.json"))
@@ -365,6 +431,8 @@ class Proof:
         rows = {row.name: row for row in check.host_rows(check.Host())}
         for name in ("x86-64", "Landlock", "unified cgroup v2", "Docker engine"):
             require(rows[name].ok, f"{name}: {rows[name].found}; {rows[name].remedy}")
+        needed, total = BUILD_MEMORY + MEMORY_MAX, check.setup.memory_total(check.Host())
+        require(total >= needed, f"the daemon would admit no build: one needs {needed >> 20} MiB and this VM has {total >> 20} MiB")
         compiled = f"{self.state['build_root']}/crates/plurx-core".encode()
         with open(self.state["tests"], "rb") as binary, mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as text:
             require(text.find(compiled) >= 0, f"the test binary was not compiled in {self.state['build_root']}")
@@ -372,19 +440,19 @@ class Proof:
         self.state["listing"] = self.test_container(
             "--user", f"{UID}:{UID}", arguments=("--list", "--ignored"))
         test_paths(self.state["listing"], ALL_TESTS)
+        found = libraries(self.image_run("/usr/bin/ldd", f"{LIBRARIES}/ffmpeg"))
+        require(0 < len(found) <= MAX_LIBRARIES,
+                f"the image's FFmpeg has {len(found)} libraries and the daemon contains at most {MAX_LIBRARIES}: "
+                "it would encode outside the root. That is a finding about the daemon, not this kit")
+        self.state["ffmpeg_libraries"] = len(found)
         for number, title in enumerate(TITLES):
-            try:
-                self.run(
-                    "docker", "run", "--name", CONTAINER, "--pull", "never", "--network", "none", "--user", f"{UID}:{UID}",
-                    "-v", f"{WORK}/media:/media", "--entrypoint", f"{LIBRARIES}/ffmpeg", self.state["image"],
-                    "-nostdin", "-v", "error", "-f", "lavfi",
-                    "-i", f"testsrc2=size=1280x720:rate=24:duration={TITLE_SECONDS}",
-                    "-f", "lavfi", "-i", f"sine=frequency={440 + 40 * number}:sample_rate=48000:duration={TITLE_SECONDS}",
-                    "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-pix_fmt", "yuv420p", "-c:a", "aac",
-                    "-shortest", f"/media/Proof {title} (2024).mkv", timeout=300,
-                )
-            finally:
-                self.run("docker", "rm", "--force", CONTAINER, code=None)
+            self.image_run(
+                f"{LIBRARIES}/ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
+                "-i", f"testsrc2=size=1280x720:rate=24:duration={TITLE_SECONDS}",
+                "-f", "lavfi", "-i", f"sine=frequency={440 + 40 * number}:sample_rate=48000:duration={TITLE_SECONDS}",
+                "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                "-shortest", f"/media/Proof {title} (2024).mkv", timeout=300,
+            )
 
     # -- the daemon's own work ----------------------------------------------
 
@@ -436,32 +504,52 @@ class Proof:
             time.sleep(2)
         raise Failed("the daemon did not find the proof titles within 300 seconds")
 
+    def not_admitted(self, since: str) -> str:
+        """The daemon's last word on admission in its log, or nothing."""
+        logs = self.run("docker", "logs", "--since", since, "plurxd")
+        return next((line[-400:] for line in reversed(logs.splitlines()) if ADMISSION in line), "")
+
     def play(self, file: int, wait: int, height: int = 480) -> tuple[str, bytes]:
         """Ask for a transcode; its session and first segment."""
         wanted = {"playback_id": f"proof-{secrets.token_hex(8)}", "height": height}
-        deadline = time.monotonic() + wait
+        since, deadline, refused = str(int(time.time())), time.monotonic() + wait, None
         while True:
             status, content = self.ask("POST", f"/api/v1/files/{file}/hls/sessions", wanted)
             if status == 200:
                 break
+            now = time.monotonic()
             # 503 while the title's index is built, and just after a start.
-            if status not in (0, 503) or time.monotonic() > deadline:
-                raise Failed(f"the daemon would not start a build: {status} {content[:400]!r}")
+            if status not in (0, 503) or now > deadline:
+                raise Unplayed(f"the daemon would not start a build: {status} {content[:400]!r}", status)
+            if CAPACITY.encode() not in content:
+                refused = None
+            elif refused is None:
+                refused = now
+            elif now - refused > ADMISSION_GRACE:
+                raise Unplayed(f"admission refused the build for {ADMISSION_GRACE} seconds: {content[:400]!r}", status)
             time.sleep(1)
         started = json.loads(content)
         session, playlist = started["session_id"], started["playlist_url"]
-        while time.monotonic() < deadline:
+        look = time.monotonic() + ADMISSION_GRACE
+        while (now := time.monotonic()) < deadline:
             status, content = self.ask("GET", playlist)
-            require(status in (200, 503), f"the playlist answered {status}: {content[:400]!r}")
+            if status not in (200, 503):
+                raise Unplayed(f"the playlist answered {status}: {content[:400]!r}", status)
             names = [line.strip() for line in content.decode(errors="replace").splitlines() if line.strip() and line[0] != "#"]
             if status == 200 and names:
                 where = names[0] if names[0].startswith("/") else f"{playlist.partition('?')[0].rpartition('/')[0]}/{names[0]}"
                 status, content = self.ask("GET", where)
                 if status == 200:
                     return session, content
-                require(status == 503, f"the first segment answered {status}: {content[:400]!r}")
+                if status != 503:
+                    raise Unplayed(f"the first segment answered {status}: {content[:400]!r}", status)
+            # A session can also be granted first and refused behind it.
+            if now > look:
+                if refusal := self.not_admitted(since):
+                    raise Unplayed(f"admission refused the build: {refusal}", status)
+                look = now + ADMISSION_GRACE
             time.sleep(0.25)
-        raise Failed(f"no segment within {wait} seconds")
+        raise Unplayed(f"no segment within {wait} seconds; the last answer was {status} {content[:400]!r}", 503)
 
     def build(self, title: int, leftover: str = "", height: int = 480) -> dict:
         """One real build by the running daemon, seen inside its own leaf.
@@ -480,7 +568,7 @@ class Proof:
             after = int(os.pread(peak, 64, 0))
         finally:
             os.close(peak)
-        require(b"moof" in segment and b"mdat" in segment, "the first segment is not fragmented MP4")
+        media = container_format(segment)
         inside = [process for process in watch.seen.values() if contained(process, daemon["Pid"])]
         require(inside, f"the daemon served a build, but no encode was seen in a leaf of its root: {list(watch.seen.values())}")
         require(len(inside) == len(watch.seen), f"an encode ran outside the root: {list(watch.seen.values())}")
@@ -489,7 +577,7 @@ class Proof:
         self.emptied(leftover)
         require(self.container()["Pid"] == daemon["Pid"], "the daemon did not survive the build")
         return {"leaves_entered": len({process["cgroup"] for process in inside}), "memory_peak": [before, after],
-                "pids_peak": int(Path(NATIVE, "pids.peak").read_text()), "segment_bytes": len(segment)}
+                "pids_peak": int(Path(NATIVE, "pids.peak").read_text()), "segment": media, "segment_bytes": len(segment)}
 
     def emptied(self, leftover: str = "") -> None:
         deadline = time.monotonic() + 60
@@ -658,24 +746,25 @@ class Proof:
         # The same title at another height first. Its index is then ready, so
         # that only the root can stand in the way of the next build.
         before = self.build(2)
-        time.sleep(2)  # the check compares whole seconds
         since = str(int(time.time()))
         self.run("systemctl", "restart", SERVICE)
         require("FAIL  same root" in self.run(str(KIT / "check"), code=1), "`check` did not notice the replaced root")
         with Watch() as watch:
             try:
                 self.play(self.library()[2], wait=60, height=360)
-                answer = "served"
-            except Failed as error:
-                answer = str(error)
+                answer, status = "served", 200
+            except Unplayed as error:
+                answer, status = str(error), error.status
         require(not watch.seen, f"an encode ran after the root was replaced: {list(watch.seen.values())}")
         require(answer != "served", "a build was served without an encode")
         logs = self.run("docker", "logs", "--since", since, "plurxd")
         reasons = sorted({part for part in ROOT_REPLACED if part in logs + answer})
+        # A daemon that is only slow, busy or gone also serves nothing.
+        require(reasons or status not in (0, 503), f"nothing shows that the replaced root was the reason: {answer}")
         # The remedy the check names.
         self.compose("kit", "restart", "plurxd")
         self.accepted()
-        return {"before": before, "build": answer, "reason_seen": reasons,
+        return {"before": before, "build": answer, "status": status, "reason_seen": reasons,
                 "after_a_container_restart": self.build(2, height=360)}
 
     def before_reboot(self) -> dict:
@@ -792,12 +881,15 @@ def main(argv: list[str]) -> int:
         print(f"{state['verdict']}; results: {WORK}/result.json")
         return 0 if state["verdict"] == "proven" else 1
 
+    label = '{{index .Config.Labels "org.opencontainers.image.revision"}}'
     machine = {
         "kernel": platform.release(),
         "systemd": ask("systemctl", "--version").stdout.split("\n")[0],
         "docker": ask("docker", "version", "--format", "{{.Server.Version}}").stdout.strip(),
         "compose": ask("docker", "compose", "version", "--short").stdout.strip(),
         "image_id": ask("docker", "image", "inspect", "--format", "{{.Id}}", args.image).stdout.strip(),
+        "image_commit": ask("docker", "image", "inspect", "--format", label, args.image).stdout.strip(),
+        "memory_bytes": check.setup.memory_total(check.Host()),
     }
     state = {"machine": machine, "image": args.image, "tests": str(args.tests.resolve()),
              "build_root": args.build_root.rstrip("/")}

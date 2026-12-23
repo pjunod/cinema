@@ -255,7 +255,9 @@ def installed(host: Host) -> dict | None:
     try:
         record = json.loads(host.read(CONFIG))
         recorded = record["sha256"]
-        config = {key: record[key] for key in (*KEYS, ACCEPT_LOGIN)}
+        config = {key: record[key] for key in KEYS}
+        # Records from before this key existed must stay undoable.
+        config[ACCEPT_LOGIN] = bool(record.get(ACCEPT_LOGIN))
     except (ValueError, KeyError, TypeError) as error:
         raise Refused(f"{CONFIG} is not one this script wrote: {error!r}") from error
     for name in FILES:
@@ -308,6 +310,12 @@ def missing_directories(host: Host) -> list[str]:
     return sorted(found)
 
 
+def recorded_directories(host: Host) -> list[str]:
+    """What the installation created. An older record does not say: then the
+    kit's own two directories, which are removed only when empty."""
+    return json.loads(host.read(CONFIG)).get("created", [str(Path(CONFIG).parent), str(Path(PROGRAM).parent)])
+
+
 def install(host: Host, config: dict) -> str:
     accepted = bool(config.get(ACCEPT_LOGIN))
     config = {**validate(host, config), ACCEPT_LOGIN: accepted}
@@ -338,7 +346,7 @@ def install(host: Host, config: dict) -> str:
     # The record comes first, so an interrupted install can be rerun or undone.
     created = missing_directories(host)
     if current is not None:
-        created = sorted({*json.loads(host.read(CONFIG)).get("created", []), *created})
+        created = sorted({*recorded_directories(host), *created})
     record = {**config, "created": created, "sha256": {name: digest(text) for name, text in files.items()}}
     write_file(host, CONFIG, json.dumps(record, indent=2) + "\n", 0o644)
     for name, text in files.items():
@@ -373,7 +381,7 @@ def undo(host: Host) -> str:
         # Stopping a slice stops what runs in it: look again first.
         require_unused(host)
         host.run("systemctl", "stop", SLICE)
-    created = json.loads(host.read(CONFIG)).get("created", [])
+    created = recorded_directories(host)
     for name in FILES:
         host.path(name).unlink(missing_ok=True)
     host.path(CONFIG).unlink()
