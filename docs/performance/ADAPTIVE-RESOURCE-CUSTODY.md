@@ -71,7 +71,7 @@ fingerprint, so an edited audit fails. A different token, a non-init owner,
 an unknown boot or namespace, a witness registered or started earlier, and any
 graph with scratch, cgroup, tuner, remote or direct-source custody all stay
 held. A changed boot is not used. Native cgroup leaves are not P members; the
-native factory's clean-parent check fences them. The startup gate is unchanged.
+native factory's clean-parent check fences them.
 
 ## Historical storage and bridge record through b63cb217c
 
