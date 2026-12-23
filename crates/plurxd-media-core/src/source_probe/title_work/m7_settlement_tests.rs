@@ -273,7 +273,7 @@ async fn retained_fel_head_rebuild_skips_m7_and_preserves_fenced_title_settlemen
         async {
             let document = super::super::m7_title::tests::subtitle_heavy_probe();
             let error = M7SourceProbe::from_probe_json(&document).unwrap_err();
-            (Err(error.into()), None)
+            (Err(super::super::m7_title::source_probe_error(error)), None)
         },
         || false,
         |output, m7| {

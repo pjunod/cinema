@@ -48,24 +48,22 @@ impl From<dv_title::TitleScanError> for EvaluationError {
     }
 }
 
-/// A stored probe document M7 cannot read as its source probe (too large, not
-/// an object, not JSON) is a property of the title's generation: the same
+/// For [`M7SourceProbe::from_probe_json`] refusals only, never for a receipt's
+/// own encode or decode. A stored probe document M7 cannot read (too large,
+/// not an object, not JSON) is a property of the title's generation: the same
 /// document refuses the same way on every attempt, so the title ends as
-/// unsupported. Each gate starts with a stable reason code. Every other
-/// receipt error is retried.
-impl From<M7ReceiptError> for EvaluationError {
-    fn from(error: M7ReceiptError) -> Self {
-        let code = match &error {
-            M7ReceiptError::Size => "m7_source_probe_size",
-            M7ReceiptError::SourceProbe => "m7_source_probe_shape",
-            M7ReceiptError::Json(_) => "m7_source_probe_json",
-            M7ReceiptError::Binding
-            | M7ReceiptError::Statistics
-            | M7ReceiptError::Identity
-            | M7ReceiptError::Report(_) => return Self::Deferred(error.to_string()),
-        };
-        Self::Unsupported(format!("{code}: {error}"))
-    }
+/// unsupported. Each gate starts with a stable reason code.
+pub(super) fn source_probe_error(error: M7ReceiptError) -> EvaluationError {
+    let code = match &error {
+        M7ReceiptError::Size => "m7_source_probe_size",
+        M7ReceiptError::SourceProbe => "m7_source_probe_shape",
+        M7ReceiptError::Json(_) => "m7_source_probe_json",
+        M7ReceiptError::Binding
+        | M7ReceiptError::Statistics
+        | M7ReceiptError::Identity
+        | M7ReceiptError::Report(_) => return EvaluationError::Deferred(error.to_string()),
+    };
+    EvaluationError::Unsupported(format!("{code}: {error}"))
 }
 
 impl From<&str> for EvaluationError {
@@ -304,7 +302,8 @@ async fn historical(
 
 async fn held_title(context: &TitleContext<'_>) -> Result<HeldTitle, EvaluationError> {
     let source = open_source_playback_fence(context.file, None).await?;
-    let probe = M7SourceProbe::from_probe_json(&context.demand.probe_json)?;
+    let probe =
+        M7SourceProbe::from_probe_json(&context.demand.probe_json).map_err(source_probe_error)?;
     crate::analysis_progress::report_stage(
         context.progress,
         crate::analysis_progress::dv_title_stage::FINGERPRINTING,
@@ -567,7 +566,8 @@ async fn measure_new_title(
             "M7 requires the verified ROI muxer".into(),
         ));
     }
-    let source_probe = M7SourceProbe::from_probe_json(&context.demand.probe_json)?;
+    let source_probe =
+        M7SourceProbe::from_probe_json(&context.demand.probe_json).map_err(source_probe_error)?;
     let scope = candidate_scope(context, &title);
     // F+ demand expects complete title facts. Publishing only the aggregate
     // lets the existing fitter work while this title claim remains retryable.
@@ -790,7 +790,7 @@ async fn measure_new_title(
 
 fn candidate_error(error: PrepareError) -> EvaluationError {
     match error {
-        PrepareError::SourceProbe(error) => error.into(),
+        PrepareError::SourceProbe(error) => source_probe_error(error),
         PrepareError::RateInconclusive(RateStop::OutsideTargetBounds(_)) => {
             EvaluationError::Inconclusive(format!("NP1 rate policy v2: {error}"))
         }
@@ -849,7 +849,8 @@ async fn anchor_historical(
     let mut digest = [0; 32];
     hex::decode_to_slice(protocol, &mut digest).map_err(string)?;
     let plan = M7CandidatePlan::sealed_historical(digest);
-    let probe = M7SourceProbe::from_probe_json(&context.demand.probe_json)?;
+    let probe =
+        M7SourceProbe::from_probe_json(&context.demand.probe_json).map_err(source_probe_error)?;
     match context
         .fence
         .anchor_m7_candidate(&probe, &candidate_scope(context, title), plan)
@@ -1695,7 +1696,7 @@ pub(super) mod tests {
             M7ReceiptError::Report(std::io::Error::other("disk full")),
         ] {
             assert!(matches!(
-                EvaluationError::from(error),
+                source_probe_error(error),
                 EvaluationError::Deferred(_)
             ));
         }
