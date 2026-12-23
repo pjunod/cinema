@@ -7,3 +7,11 @@ source = "clients/android/app/src/main/java/tv/plurx/app/player/DeviceRecognitio
 source_anchor = "internal suspend fun deviceRecognition("
 test = "clients/android/app/src/test/java/tv/plurx/app/player/DeviceRecognitionTest.kt"
 test_anchor = "fun anyAnswerWithoutReadingTheAudioRefusesTheRecognizer()"
+
+[[fixes]]
+id = "android.device-captions-recognition-deadline"
+commits = ["ed3be3d1ef991818a6d91a555c7295c0bf43a6be"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/DeviceRecognition.kt"
+source_anchor = "internal const val DEVICE_RECOGNITION_MARGIN_MS"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DeviceRecognitionTest.kt"
+test_anchor = "fun aProofClipNobodyAnswersIsRefusedEvenThoughItWasRead()"
