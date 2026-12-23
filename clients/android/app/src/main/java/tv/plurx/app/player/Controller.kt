@@ -431,6 +431,31 @@ class Controller internal constructor(
 
     /** Once a real frame rendered, a later fault is transport, not capability. */
     private var establishedPlayback = false
+
+    /**
+     * The attached item had presented when the attempt now pending began.
+     *
+     * An attempt clears [establishedPlayback] before its create is answered.
+     * If nothing is attached in the end, the item it was to replace plays on
+     * and owes no second first frame, so this is what
+     * [settleUnattachedAttempt] goes by. It outlives an attempt begun over
+     * another, and ends when the player is given new media or an in-place
+     * seek, which owe a frame of their own.
+     */
+    private var incumbentPresented = false
+    private var latestAttempt: PlaybackAttempt? = null
+
+    /**
+     * What a pending create cleared about the session it kept alive.
+     *
+     * A typed reopen leaves [sessionId] naming the playing session until its
+     * successor attaches. If the server refuses, or the create was never sent,
+     * [restoreKeptIncumbent] puts this back. An answered create drops it,
+     * attached or not, because the server replaced the session when it
+     * answered. So does a create whose answer was lost, because it may have:
+     * a seek then opens a session instead of trusting one that may be gone.
+     */
+    private var keptIncumbent: KeptIncumbent? = null
     private var openingDestinationMs: Long? = null
 
     /** One reconnect of the exact HDR recipe; a repeated failure is visible. */
@@ -638,7 +663,17 @@ class Controller internal constructor(
     }
 
     private val sessionCreateCoordinator = SessionCreateCoordinator(
-        createSession = ::createOwnedSession,
+        createSession = { body ->
+            var refused = false
+            try {
+                createOwnedSession(body)
+            } catch (failure: Throwable) {
+                refused = refusalStatusOf(failure) != null
+                throw failure
+            } finally {
+                if (!refused) keptIncumbent = null
+            }
+        },
         // A refusal the server explained now arrives as RefusalException,
         // so "is this a 400" has to ask for the status rather than for one of
         // the two exception types that can carry it.
@@ -719,6 +754,7 @@ class Controller internal constructor(
         transport: PlaybackMediaTransport = recipe.recipe.desiredTransport,
     ) {
         recipeOwnership.attach(recipe, transport)
+        incumbentPresented = false
         if (transport == PlaybackMediaTransport.Direct || transport == PlaybackMediaTransport.ProgressiveRemux) {
             localAudioRevision = ++localAudioCounter
             sessionAudioClaim = decisionCaps.audio_sinks
@@ -1599,12 +1635,14 @@ class Controller internal constructor(
         val currentRoute = Caps.audioOutputRoute(context)
         val failedKind = failedAudioPathKind(error)
         val blame = tunneling.blamesSinkFailure(player, selectorTunneling(), failedKind)
+        // A failed route query is unknown, not evidence of disconnection.
+        val outputDevicePresent = currentRoute?.present ?: true
+        val routeChangedSinceSnapshot = currentRoute != null && plan.audioOutputRoute != null &&
+            currentRoute != plan.audioOutputRoute
         val action = audioSinkAction(
             failure = failure,
-            // A failed route query is unknown, not evidence of disconnection.
-            outputDevicePresent = currentRoute?.present ?: true,
-            routeChangedSinceSnapshot = currentRoute != null && plan.audioOutputRoute != null &&
-                currentRoute != plan.audioOutputRoute,
+            outputDevicePresent = outputDevicePresent,
+            routeChangedSinceSnapshot = routeChangedSinceSnapshot,
             sinkRetryUsed = sinkRetryUsed,
             // Reopening an existing transcode with the same recipe is not a rescue.
             transcodeRescueAlreadyUsed = compatibilityTranscodeUsed || deliveryMode == "transcode",
@@ -1617,8 +1655,13 @@ class Controller internal constructor(
             code = error.errorCode,
             detail = audioSinkDiagnostic(error, failure, action, currentRoute),
         )
-        // A sound track that fails again after the untunnelled retry proves
-        // nothing about tunnelling, whatever plays afterwards.
+        // A failed route query names no route to remember anything for.
+        if (currentRoute != null) tunneling.retryCouldNotOpen(
+            failure, blame, failedKind, outputDevicePresent, routeChangedSinceSnapshot,
+            route = TunnelingMemory.routeKey(currentRoute.devices.map { it.type }),
+        )
+        // A sound track that fails again after the untunnelled
+        // retry proves nothing about tunnelling, whatever plays afterwards.
         if (action != AudioSinkRecovery.UntunneledRetry) tunneling.abandonProof()
         when (action) {
             AudioSinkRecovery.ReSnapshotAndRetry -> {
@@ -2375,6 +2418,7 @@ class Controller internal constructor(
         observedAtMs: Long = monotonicNowMs(),
     ): PlaybackAttempt {
         autoUpgradeEvidence.reset()
+        incumbentPresented = incumbentPresented || establishedPlayback
         establishedPlayback = false
         openStallTracker.reset()
         // Every open and every seek begins here, including the stream
@@ -2383,6 +2427,7 @@ class Controller internal constructor(
         // prove that tunnelling was the fault.
         tunneling.reopened(untunneledRetry = reason == UNTUNNELED_RETRY)
         return playbackTelemetry.begin(reason, observedAtMs, playbackIntent.pendingSeek?.sequence)
+            .also { latestAttempt = it }
     }
 
     fun seekTo(targetMs: Long) {
@@ -2483,6 +2528,7 @@ class Controller internal constructor(
         when (recipe.recipe.desiredTransport) {
             PlaybackMediaTransport.Direct -> {
                 progressiveCaptions.ownedMediaMutation { player.seekTo(t) }
+                incumbentPresented = false
                 playbackTelemetry.prepared(attempt)
                 markIntentExecuted(sequence)
             }
@@ -2506,6 +2552,7 @@ class Controller internal constructor(
             PlaybackMediaTransport.HlsCopy,
             PlaybackMediaTransport.HlsTranscode -> if (sessionIsVod) {
                 progressiveCaptions.ownedMediaMutation { player.seekTo(t) }
+                incumbentPresented = false
                 playbackTelemetry.prepared(attempt)
                 markIntentExecuted(sequence)
             } else {
@@ -3257,10 +3304,6 @@ class Controller internal constructor(
             routeTicket?.let { applyRouteReopen(body, it, sessionId) } ?: body
         }
         val endingSession = sessionId
-        // A refused route reopen leaves the incumbent playing; these are what
-        // it needs back (the predecessor is kept through a typed create).
-        val incumbentEncoder = encoder
-        val incumbentIsVod = sessionIsVod
         var routeAttached = false
         // A typed Auto recovery keeps its predecessor alive through the create:
         // the server validates previous_session_id against a live session and
@@ -3271,9 +3314,7 @@ class Controller internal constructor(
             sessionId = null
             rebindMediaSessionTransport()
         }
-        clearStatusPolling()
-        encoder = null
-        sessionIsVod = false
+        clearSessionDescription()
         scope.launch {
             try {
                 // M5 §4.6.1: row 6 is the START context, so the whole sequence
@@ -3315,7 +3356,7 @@ class Controller internal constructor(
                     if (localRoute != null) return@launch
                     checkNotNull(attempt)
                     if (routeTicket != null && stallGuard.isCurrent(requestVersion) &&
-                        restoreIncumbentAfterRouteRefusal(endingSession, incumbentEncoder, incumbentIsVod)
+                        endingSession != null && sessionId == endingSession && predecessorAttached()
                     ) {
                         // Not a failure the viewer has to see: the incumbent
                         // keeps playing on the claim it was created with, and
@@ -3407,6 +3448,8 @@ class Controller internal constructor(
                     armTrackSelections()
                 }
             } finally {
+                settleUnattachedAttempt(attempt)
+                restoreKeptIncumbent(requestVersion)
                 stallGuard.finishRequest(requestVersion)
                 if (routeTicket != null) settleAudioRouteReopen(routeAttached)
                 if (localRoute != null && audioRouteReopen.inFlight === localRoute.attempt) {
@@ -3497,6 +3540,21 @@ class Controller internal constructor(
         tunnelingClockMs(player.bufferedPosition),
     )
 
+    /**
+     * This stall follows a tunnelled start whose untunnelled retry opened no
+     * sound track, with nothing played since: the start took the output down
+     * ([TunnelingRecovery.outputStayedDown]). The stall's own recovery goes on.
+     */
+    private fun rememberOutputTakenDown() {
+        val (kind, route) = tunneling.outputStayedDown(player.currentPosition, player.bufferedPosition) ?: return
+        if (TunnelingMemory.remember(context, route, kind)) playbackTelemetry.report(
+            event = "playback_tunneling",
+            level = "warn",
+            message = "A tunnelled start left the audio output unable to play; tunnelling stays off for this kind of sound on this output and system build.",
+            detail = "action=remember kind=${kind.wire} evidence=broke_output",
+        )
+    }
+
     private suspend fun onStall(event: OpenPlaybackStallTracker.Event) {
         if (stallGuard.defersPredecessorRecovery(recipeOwnership.needsMediaReplacement(currentRecipe()))) return
         // A tunnelled sound track that opened and never started its clock, with
@@ -3510,6 +3568,7 @@ class Controller internal constructor(
                 return
             }
         }
+        rememberOutputTakenDown()
         val positionMs = event.positionMs
         // The ask goes before the budget is consulted, and before anything
         // else this function does. The evidence is published from INSIDE it,
@@ -3635,9 +3694,7 @@ class Controller internal constructor(
             sessionId = null
             rebindMediaSessionTransport()
         }
-        clearStatusPolling()
-        encoder = null
-        sessionIsVod = false
+        clearSessionDescription()
         scope.launch {
             try {
                 val body = bindDecisionPlan(
@@ -3744,6 +3801,8 @@ class Controller internal constructor(
                     armTrackSelections()
                 }
             } finally {
+                settleUnattachedAttempt(attempt)
+                restoreKeptIncumbent(requestVersion)
                 stallGuard.finishRequest(requestVersion)
             }
         }
@@ -3942,8 +4001,10 @@ class Controller internal constructor(
                         progressiveStreamIdState = stream.takeIf { progressive }
                         activeMediaPath = relativeMediaPath(uri)
                         baseMs = origin
+                        // Before the attach: what presented was the player just replaced.
+                        val accepted = beginPlaybackAttempt("route")
                         attachRecipe(currentRecipe())
-                        playbackTelemetry.prepared(beginPlaybackAttempt("route"))
+                        playbackTelemetry.prepared(accepted)
                         applyEffectivePlayWhenReady()
                         armTrackSelections()
                     }
@@ -4095,24 +4156,6 @@ class Controller internal constructor(
             if (!playbackControlBootstrapFence.isActive()) return@launch
             audioRouteReopen.settle(attached, sessionId, sessionAudioClaim, claim, localAudioRevision)?.let(::startRouteReopen)
         }
-    }
-
-    /**
-     * A refused route reopen (a lost predecessor CAS answers 409) keeps the
-     * incumbent: put back what [openSession] cleared before its create.
-     * False when the incumbent is no longer what is playing, so the caller's
-     * ordinary failure handling decides instead.
-     */
-    private fun restoreIncumbentAfterRouteRefusal(
-        incumbentSession: String?,
-        incumbentEncoder: String?,
-        incumbentIsVod: Boolean,
-    ): Boolean {
-        if (incumbentSession == null || sessionId != incumbentSession || !predecessorAttached()) return false
-        encoder = incumbentEncoder
-        sessionIsVod = incumbentIsVod
-        startStatusPolling(incumbentSession)
-        return true
     }
 
     /** Playback ended: no route decision survives it. */
@@ -4419,6 +4462,24 @@ class Controller internal constructor(
                 ))
             }
         }
+    }
+
+    /**
+     * A create is about to be sent. The answer describes its own session, so
+     * nothing here may go on describing the old one, but a session the create
+     * keeps alive needs this back if the server refuses.
+     *
+     * No status poll means an earlier create already cleared the description,
+     * and what that one remembered is still the truth.
+     */
+    private fun clearSessionDescription() {
+        val session = sessionId
+        if (session != null && statusPollingJob != null) {
+            keptIncumbent = KeptIncumbent(session, encoder, sessionIsVod)
+        }
+        clearStatusPolling()
+        encoder = null
+        sessionIsVod = false
     }
 
     private fun clearStatusPolling() {
@@ -5608,6 +5669,7 @@ class Controller internal constructor(
         // cannot start it: play the destination untunnelled first, without
         // spending this deadline's one recovery on it.
         val tunneledSound = tunnelingBlamedForStall().takeIf { player.playWhenReady }
+        if (tunneledSound == null) rememberOutputTakenDown()
         if (tunneledSound != null &&
             targetPresentationDeadline.restartWait(event, now, expectedOwner = targetPresentationOwner)
         ) {
@@ -5672,6 +5734,41 @@ class Controller internal constructor(
      */
     private fun predecessorAttached(): Boolean =
         player.currentMediaItem != null && player.playbackState != Player.STATE_IDLE
+
+    /**
+     * An attempt's create is over. If it attached nothing (refused, or dropped
+     * because a viewer action revoked the request) and the item it was to
+     * replace had presented, that item is established again.
+     *
+     * Asked of the newest attempt, not of the current request: a text or
+     * quality choice revokes a request without beginning an attempt, so no
+     * later answer would come. A newer attempt settles for itself.
+     */
+    private fun settleUnattachedAttempt(attempt: PlaybackAttempt?) {
+        if (attempt == null || attempt !== latestAttempt) return
+        if (incumbentPresented && predecessorAttached()) establishedPlayback = true
+    }
+
+    /**
+     * The newest create is over. If the server left the playing session alone,
+     * describe that session again.
+     *
+     * Asked of the newest create, not of the newest attempt: a node failover
+     * begins an attempt on the same session and sends no create, so it would
+     * never settle this.
+     */
+    private fun restoreKeptIncumbent(requestVersion: Long) {
+        if (!stallGuard.isNewestRequest(requestVersion)) return
+        val kept = keptIncumbent ?: return
+        keptIncumbent = null
+        // A released or handed-over session is no longer the one named here.
+        if (sessionId != kept.session || !predecessorAttached()) return
+        encoder = kept.encoder
+        sessionIsVod = kept.isVod
+        startStatusPolling(kept.session)
+    }
+
+    private class KeptIncumbent(val session: String, val encoder: String?, val isVod: Boolean)
 
     /** A generation change: the faults about the old one stop being about anything. */
     private fun attachSurfaceGeneration() {

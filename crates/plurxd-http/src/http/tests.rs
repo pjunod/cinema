@@ -4354,6 +4354,11 @@ async fn health_endpoints() {
         .await
         .expect("resp");
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-plurx-ffprobe-identity"], "missing");
+    assert_eq!(
+        resp.headers()["x-plurx-ffprobe-identity-reason"],
+        "not_configured"
+    );
     let resp = app.oneshot(get("/readyz", None)).await.expect("resp");
     assert_eq!(resp.status(), StatusCode::OK);
 }
@@ -11543,8 +11548,13 @@ async fn system_info_is_admin_only() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let admin = setup_admin(&app).await;
-    let (status, body) = call(&app, get("/api/v1/system", Some(&admin))).await;
+    let (status, body) = call_text(&app, get("/api/v1/system", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.matches(r#""decode_probe_identity":"#).count(), 1);
+    let body: Value = serde_json::from_str(&body).expect("system info JSON");
+    assert_eq!(body["decode_probe_identity"]["state"], "missing");
+    assert_eq!(body["decode_probe_identity"]["reason"], "not_configured");
+    assert!(body["ffprobe_build_digest"].is_null());
     assert!(body["version"].is_string());
     assert!(body["encoders"].is_object());
     assert!(

@@ -908,6 +908,9 @@ private struct FeaturedHero: View {
             .padding(16)
         }
         .modifier(IOSHomeHeroCardLayout())
+        // Clipping hides the rest of a filled picture but leaves it tappable,
+        // over the rows above and below.
+        .contentShape(Rectangle())
     }
 
     private var compactFacts: [String] {
@@ -993,6 +996,9 @@ private struct FeaturedHero: View {
             .padding(.bottom, 24)
         }
         .clipShape(RoundedRectangle(cornerRadius: heroCornerRadius, style: .continuous))
+        // Clipping hides the rest of a filled picture but leaves it tappable,
+        // over the rows above and below.
+        .contentShape(Rectangle())
     }
 
     private var heroHeight: CGFloat {
