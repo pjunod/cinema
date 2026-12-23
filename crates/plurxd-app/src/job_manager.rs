@@ -5686,9 +5686,7 @@ impl JobManager {
                 ];
                 let before = crate::background_jobs::accepted_claims(&kinds);
                 #[cfg(unix)]
-                if transcode.fragment_worker_may_start()
-                    && !self.split_truehd_working.swap(true, Ordering::AcqRel)
-                {
+                if !self.split_truehd_working.swap(true, Ordering::AcqRel) {
                     let jobs = Arc::clone(&self);
                     let transcode = Arc::clone(&transcode);
                     tokio::spawn(async move {
