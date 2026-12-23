@@ -913,7 +913,8 @@ class BaseResolutionTests(unittest.TestCase):
                 search.assert_called_once()
 
     def test_index_preserves_native_git_ere_behavior(self):
-        path = "crates/plurxd/src/native_ere.rs"
+        path = "crates/example/src/native_ere.rs"
+        (self.repo / path).parent.mkdir(parents=True)
         (self.repo / path).write_text('const TEXT: &str = r#"\nstructsFoob\n"#;\n')
         self.git("add", path)
         pattern = r"^\s*(pub(\([^)]*\))?\s+)?(struct|enum)\s+Foo\b"
