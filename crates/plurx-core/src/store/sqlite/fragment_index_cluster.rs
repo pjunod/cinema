@@ -1521,7 +1521,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
         let limit = limit.clamp(1, MAX_LIST_ROWS);
         let component = component.map(str::to_owned);
         let error_code = error_code.map(str::to_owned);
-        let live = super::super::live_engines_param(live_engines);
+        let live = super::super::live_engine_targets_param(live_engines);
         let actionable =
             super::super::fragment_index_cluster::analysis_failure_actionable_sql("terminal", "?3");
         self.with_read(move |conn| {
@@ -1606,7 +1606,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
                 "invalid requested analysis generation".to_owned(),
             ));
         }
-        let live = super::super::live_engines_param(live_engines);
+        let live = super::super::live_engine_targets_param(live_engines);
         let actionable =
             super::super::fragment_index_cluster::analysis_failure_actionable_sql("original", "?4");
         let request_id = request_id.to_owned();
@@ -2145,7 +2145,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
         let search = analysis_search_pattern(&query.search);
         let states = analysis_state_pattern(&query.states);
         let now_ms = query.now_ms;
-        let live = super::super::live_engines_param(live_engines);
+        let live = super::super::live_engine_targets_param(live_engines);
         let cursor = query.cursor.clone().unwrap_or(AnalysisHistoryCursor {
             sort_rank: -1,
             updated_at_ms: 0,
@@ -2230,7 +2230,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
         &self,
         live_engines: Option<&super::super::LiveAnalysisEngines>,
     ) -> Result<AnalysisStatusSummary, StoreError> {
-        let live = super::super::live_engines_param(live_engines);
+        let live = super::super::live_engine_targets_param(live_engines);
         self.with_read(move |conn| {
             let sql = analysis_status_summary_sql("?1");
             conn.query_row(&sql, params![live], |row| {

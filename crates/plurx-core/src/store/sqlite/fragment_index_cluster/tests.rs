@@ -2758,6 +2758,85 @@ async fn stranded_backlog_does_not_hold_the_ceiling_against_runnable_work() {
     assert_eq!(joined.request_id, "runnable");
 }
 
+/// A failed index request that names no target (only an old row can: the
+/// enqueue refuses one) is never retired by an inventory, which does not say
+/// whether it covers every member. Nor is one whose target is missing from it.
+#[tokio::test]
+async fn a_failure_is_retired_only_by_its_own_targets_report() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    seed_files(&store).await;
+    store
+        .enqueue_analysis_request(&request("failure", false, 10))
+        .await
+        .expect("enqueue");
+    let claimed = store
+        .claim_analysis_request("node-a", 10, 1_010)
+        .await
+        .expect("claim")
+        .expect("request");
+    assert!(store
+        .fail_analysis_request("failure", "node-a", claimed.fence, "index_source_io", 11)
+        .await
+        .expect("fail"));
+    let own = claimed.pipeline_version.as_str();
+    for (step, (target, engines, actionable)) in [
+        ("node-a", vec![("node-a", own)], true),
+        ("node-a", vec![("node-a", "another")], false),
+        ("node-a", vec![("node-b", "another")], true),
+        ("", vec![("node-b", "another")], true),
+        ("", vec![("node-a", "another"), ("node-b", "another")], true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE analysis_requests SET target_node_id = ?1 WHERE request_id = 'failure'",
+                    params![target],
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .expect("retarget");
+        let live = crate::store::LiveAnalysisEngines {
+            engines: engines
+                .iter()
+                .map(|(node, engine)| ((*node).to_owned(), (*engine).to_owned()))
+                .collect(),
+            members: None,
+        };
+        let case = format!("target {target:?}, inventory {engines:?}");
+        let summary = store
+            .analysis_status_summary(Some(&live))
+            .await
+            .expect("summary");
+        assert_eq!(summary.attention, i64::from(actionable), "{case}");
+        let offered = store
+            .reopenable_analysis_requests(None, None, 10, Some(&live))
+            .await
+            .expect("reopenable");
+        assert_eq!(!offered.is_empty(), actionable, "{case}");
+        let successor = format!("again-{step}");
+        let retried = store
+            .retry_analysis_request_admin("failure", &successor, 20, Some(&live))
+            .await
+            .expect("retry");
+        assert_eq!(retried.is_some(), actionable, "{case}");
+        // The next case starts from the failure alone.
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "DELETE FROM analysis_requests WHERE request_id <> 'failure'",
+                    [],
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .expect("drop the successor");
+    }
+}
+
 /// The enqueue cap's half of the rule: a submitted request is backlog while
 /// its build waits for an engine nobody runs, and work once somebody owns it.
 #[tokio::test]

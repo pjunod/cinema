@@ -6418,7 +6418,7 @@ LIMIT 1
             "churn_after_ms": now_ms - JOB_CHURN_WINDOW_MS,
             "node_limit": 128,
             "cause_limit": 128,
-            "live_engines": live_engines.map(super::LiveAnalysisEngines::digests),
+            "live_engines": live_engines.map(|live| &live.engines),
         }))?;
         let kinds = self
             .queue_sql(kind_queue_sql(), body.clone(), false, false)
@@ -6546,7 +6546,7 @@ LIMIT 1
             request_failures_page_sql(),
             encode(&serde_json::json!({
                 "code": code, "node_id": node_id, "after": after, "limit": limit,
-                "live_engines": live_engines.map(super::LiveAnalysisEngines::digests),
+                "live_engines": live_engines.map(|live| &live.engines),
             }))?,
             false,
             false,

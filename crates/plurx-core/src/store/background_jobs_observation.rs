@@ -1084,7 +1084,7 @@ LIMIT json_extract($1, '$.cause_limit')"#
 /// later request superseded ([`SUPERSEDING_RUN_STATES_SQL`]: it succeeded,
 /// or failed and is counted itself) are left out, and so is one that running
 /// again could not help ([`analysis_failure_actionable_sql`], against the live
-/// engine digests in `$.live_engines`).
+/// engine digest of each reporting node in `$.live_engines`).
 ///
 /// [`analysis_failure_actionable_sql`]: super::fragment_index_cluster::analysis_failure_actionable_sql
 fn request_failures_cte() -> String {

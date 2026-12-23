@@ -1160,10 +1160,11 @@ async fn background_retry_pins_to_one_node_in_its_enqueue() {
 }
 
 /// Needs attention holds only failures a retry could help. A failed analysis
-/// request whose engine nobody runs, whose target was removed, whose source
-/// revision is gone or whose demand moved on is neither counted, paged,
-/// reopened nor retried, and history calls it expected. An unknown inventory
-/// retires no engine, and a merely absent target is still claimable.
+/// request whose own target reports another engine, whose target was removed,
+/// whose source revision is gone or whose demand moved on is neither counted,
+/// paged, reopened nor retried, and history calls it expected. An unknown
+/// inventory retires no engine, nor does a target missing from a known one,
+/// whatever the other nodes run.
 #[tokio::test]
 async fn dead_analysis_failures_leave_needs_attention_everywhere() {
     use plurx_core::store::{
@@ -1204,7 +1205,8 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
         ];
         let mut rows = vec![
             (request("genuine", "node-a", "live-engine"), REAL),
-            (request("absent", "node-absent", "live-engine"), REAL),
+            // Its own digest, which no reporting node runs: digests are per host.
+            (request("absent", "node-absent", "absent-engine"), REAL),
             (
                 NewAnalysisRequest {
                     priority: "forced".into(),
@@ -1284,7 +1286,16 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             .expect("fence the removed node");
 
         let live = LiveAnalysisEngines {
-            engines: [("node-a".to_owned(), "live-engine".to_owned())].into(),
+            engines: [
+                ("node-a".to_owned(), "live-engine".to_owned()),
+                ("node-b".to_owned(), "node-b-engine".to_owned()),
+            ]
+            .into(),
+            members: None,
+        };
+        // node-a is restarting: only its peer answered this read.
+        let partial = LiveAnalysisEngines {
+            engines: [("node-b".to_owned(), "node-b-engine".to_owned())].into(),
             members: None,
         };
         let dead = [
@@ -1299,11 +1310,15 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
         for (inventory, actionable) in [
             (Some(&live), vec!["absent", "forced", "genuine", "markers"]),
             (
+                Some(&partial),
+                vec!["absent", "forced", "genuine", "markers", "retired"],
+            ),
+            (
                 None,
                 vec!["absent", "forced", "genuine", "markers", "retired"],
             ),
         ] {
-            let known = inventory.is_some();
+            let known = inventory.map(|live| live.engines.len());
             let mut paged = Vec::new();
             for code in live_codes.iter().chain([&REAL]) {
                 paged.extend(
@@ -1316,7 +1331,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                 );
             }
             paged.sort();
-            assert_eq!(paged, actionable, "{backend}: paged, inventory {known}");
+            assert_eq!(paged, actionable, "{backend}: paged, inventory {known:?}");
             let counted: i64 = store
                 .job_overview(now + 10, inventory)
                 .await
@@ -1328,7 +1343,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             assert_eq!(
                 counted,
                 actionable.len() as i64,
-                "{backend}: counted, inventory {known}"
+                "{backend}: counted, inventory {known:?}"
             );
             let summary = store
                 .analysis_status_summary(inventory)
@@ -1336,12 +1351,12 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                 .unwrap_or_else(|error| panic!("{backend}: summary: {error}"));
             assert_eq!(
                 summary.attention, counted,
-                "{backend}: the summary agrees, inventory {known}"
+                "{backend}: the summary agrees, inventory {known:?}"
             );
             assert_eq!(
                 summary.expected,
                 (rows.len() - actionable.len()) as i64,
-                "{backend}: the rest are expected, inventory {known}"
+                "{backend}: the rest are expected, inventory {known:?}"
             );
             let mut reopenable = store
                 .reopenable_analysis_requests(None, None, 100, inventory)
@@ -1356,7 +1371,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                 .copied()
                 .filter(|id| *id != "forced")
                 .collect::<Vec<_>>();
-            assert_eq!(reopenable, unforced, "{backend}: inventory {known}");
+            assert_eq!(reopenable, unforced, "{backend}: inventory {known:?}");
         }
 
         let history = store

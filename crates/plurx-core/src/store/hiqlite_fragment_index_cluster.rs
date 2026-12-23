@@ -3101,7 +3101,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         let limit = limit.clamp(1, MAX_LIST_ROWS);
         let component = component.map(str::to_owned);
         let error_code = error_code.map(str::to_owned);
-        let live = super::live_engines_param(live_engines);
+        let live = super::live_engine_targets_param(live_engines);
         let actionable =
             super::fragment_index_cluster::analysis_failure_actionable_sql("terminal", "$3");
         Ok(self
@@ -3197,7 +3197,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                 "invalid requested analysis generation".to_owned(),
             ));
         }
-        let live = super::live_engines_param(live_engines);
+        let live = super::live_engine_targets_param(live_engines);
         let actionable =
             super::fragment_index_cluster::analysis_failure_actionable_sql("original", "$4");
         self.client()
@@ -3730,7 +3730,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         let search = analysis_search_pattern(&query.search);
         let states = analysis_state_pattern(&query.states);
         let now_ms = query.now_ms;
-        let live = super::live_engines_param(live_engines);
+        let live = super::live_engine_targets_param(live_engines);
         let cursor = query.cursor.clone().unwrap_or(AnalysisHistoryCursor {
             sort_rank: -1,
             updated_at_ms: 0,
@@ -3813,7 +3813,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         &self,
         live_engines: Option<&super::LiveAnalysisEngines>,
     ) -> Result<AnalysisStatusSummary, StoreError> {
-        let live = super::live_engines_param(live_engines);
+        let live = super::live_engine_targets_param(live_engines);
         let sql = analysis_status_summary_sql("$1");
         self.client()
             .query_consistent_map::<StatusSummaryRow, _>(

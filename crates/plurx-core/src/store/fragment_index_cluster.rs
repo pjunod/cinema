@@ -2249,19 +2249,18 @@ impl LiveAnalysisEngines {
     }
 }
 
-/// A fragment-index request no worker can claim, over the `analysis_requests`
-/// row aliased `row`: it names an engine digest no live worker runs, or its
-/// target is fenced as removed. An unknown inventory (`live` NULL) retires no
-/// engine; the fence is the Store's own fact and needs none. Every other
-/// component, and a copy coordinator's request, whose pipeline version is not
-/// an engine digest, never matches.
-fn fragment_request_unclaimable_sql(row: &str, live: &str) -> String {
+/// A fragment-index request that names an engine digest, over the
+/// `analysis_requests` row aliased `row`, whose engine is `engine_gone` (an
+/// SQL condition) or whose target is fenced as removed. The fence is the
+/// Store's own fact and needs no inventory. Every other component, and a copy
+/// coordinator's request, whose pipeline version is not an engine digest,
+/// never matches.
+fn fragment_request_unclaimable_sql(row: &str, engine_gone: &str) -> String {
     let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
     format!(
         "({row}.component = 'fragment_index' \
           AND {row}.pipeline_version NOT GLOB '{coordinator}*' \
-          AND (({live} IS NOT NULL \
-              AND {row}.pipeline_version NOT IN (SELECT value FROM json_each({live}))) \
+          AND ({engine_gone} \
             OR EXISTS (SELECT 1 FROM settings \
               WHERE key = '{REMOVED_TARGET_FENCE_PREFIX}' || {row}.target_node_id)))"
     )
@@ -2274,14 +2273,27 @@ const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
 
 /// Whether running a failed (or cancelled) analysis request again could
 /// succeed, over the `analysis_requests` row aliased `row`. It cannot when
-/// its last error is a supersession, when no worker can claim it
-/// ([`fragment_request_unclaimable_sql`]), or when the catalog no longer
-/// holds the source revision it names. The one rule for what Needs attention
-/// counts, what a retry or reopen offers and creates, and what the history
-/// calls `expected`. `live` is the placeholder (or expression) for the JSON
-/// array of live engine digests, NULL when the inventory is unknown.
+/// its last error is a supersession, when its engine is retired, when its
+/// target is fenced as removed, or when the catalog no longer holds the source
+/// revision it names. The one rule for what Needs attention counts, what a
+/// retry or reopen offers and creates, and what the history calls `expected`.
+///
+/// Absence of evidence retires nothing: an engine is retired only when the
+/// request's own target reports, fresh, a different digest. Digests are per
+/// host, so what other nodes report says nothing about a silent target. A
+/// request naming no target is never retired this way: the inventory does not
+/// say whether it covers every member. `live` is the placeholder (or
+/// expression) for the JSON object of node id to digest
+/// ([`super::live_engine_targets_param`]), NULL when the inventory is unknown.
 pub(crate) fn analysis_failure_actionable_sql(row: &str, live: &str) -> String {
-    let unclaimable = fragment_request_unclaimable_sql(row, live);
+    let unclaimable = fragment_request_unclaimable_sql(
+        row,
+        &format!(
+            "EXISTS (SELECT 1 FROM json_each({live}) reported \
+              WHERE reported.key = {row}.target_node_id \
+                AND reported.value <> {row}.pipeline_version)"
+        ),
+    );
     format!(
         "(COALESCE({row}.last_error_code, '') NOT IN ({SUPERSEDED_ANALYSIS_CODES_SQL}) \
           AND NOT {unclaimable} \
@@ -2293,11 +2305,20 @@ pub(crate) fn analysis_failure_actionable_sql(row: &str, live: &str) -> String {
 /// [`LiveAnalysisEngines`]'s stranded rule over an unqualified
 /// `analysis_requests` row. `live` is the placeholder bound to the JSON array
 /// of [`LiveAnalysisEngines::digests`], or NULL when the inventory is
-/// unknown — then nothing is stranded, every row counts as before.
+/// unknown — then nothing is stranded, every row counts as before. Unlike
+/// [`analysis_failure_actionable_sql`], this asks whether any reporting worker
+/// could claim the row now, so a silent target's row is stranded too;
+/// [`LiveAnalysisEngines::remedy`] leaves such a row alone.
 /// The build check is last: it reads every pending waiter, and an enqueue runs
 /// this over the whole active queue, so only a row whose engine is gone pays.
 pub(crate) fn analysis_request_stranded_sql(live: &str) -> String {
-    let unclaimable = fragment_request_unclaimable_sql("analysis_requests", live);
+    let unclaimable = fragment_request_unclaimable_sql(
+        "analysis_requests",
+        &format!(
+            "({live} IS NOT NULL AND analysis_requests.pipeline_version NOT IN \
+              (SELECT value FROM json_each({live})))"
+        ),
+    );
     let subtitle = subtitle_source_pipeline_version("");
     format!(
         "({live} IS NOT NULL \
