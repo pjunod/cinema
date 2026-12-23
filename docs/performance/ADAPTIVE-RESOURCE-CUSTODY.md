@@ -236,27 +236,42 @@ remount keeps: the inodes of the rendition root, the output directory and every
 file, the file lengths, and that all of them lie on one filesystem and mount.
 The mount id is never compared with the recorded one. The device number is, if
 it belongs to a block device: another number is another disk. An anonymous
-number (major 0: overlay, btrfs, tmpfs, NFS) belongs to the mount and may
+number (major 0: overlay, btrfs, tmpfs, ZFS, NFS) belongs to the mount and may
 change. One foreign or different entry leaves the whole output in place and
-charged. A missing file or output directory counts as removed. A missing
-directory does not if the rendition root is itself the top of a mount without a
-block device, because its inode then does not say which filesystem it is.
+charged. A missing file or output directory counts as removed, with one
+exception below.
 
-The start writes to the journal in one transaction: the retirement events that a
-live daemon writes and the settlement. It checks and removes the files once the
-journal has accepted every row, and commits after that. Until then the rows are those of the ended daemon, so a second
-crash at any moment leaves work that the next start repeats. It records no
-holder. The format admits no further holder once the first one has written a
-cleanup event, so a holder that crashed there would keep the output for good.
-An older release replays all of these rows.
-Work in flight at the crash is written down as ended: a write as never entered, a
-sync or read as failed, a removal as complete, a reader as closed. An unrecorded
+The start writes the retirement events that a live daemon writes, and the
+settlement, in one transaction. It checks and removes the files once the journal
+has accepted every row, and commits after that. It records no holder: the format
+admits none after the first one has written a cleanup event. An older release
+replays all of these rows.
+
+If this daemon crashes too, or a file cannot be removed, or the commit fails,
+the rows are still those of the ended daemon. The job stays held, the daemon
+starts, and the next start tries again. An unreadable history of one job also
+holds that job only. A journal that cannot be read at all still fails startup.
+
+Work in flight at the crash is written down as ended: a sync or read as failed, a
+removal as complete, a reader as closed. A write is recorded as never entered
+although it may have put a file on disk, which this start removed. The format
+has no other outcome that leaves no file and does not hold the job. An unrecorded
 file is accepted only under the two names of the one write in flight and up to
-its planned length. These stay held: a job with a write that had already failed
-or a removal whose result was unknown before the crash, an output that was being
-handed over for reuse, a job whose process was not recorded yet, anything after a
-reboot, finished output after a container restart, a native root, and a job whose
-daemon was not PID 1.
+its planned length.
+
+These stay held at every later start:
+
+| Held | Why | What an operator can do |
+|---|---|---|
+| The container was recreated and the rendition root was in its own layer | The recorded root is gone with the old layer, and the new one has another inode | Keep the rendition root on a volume, before the crash |
+| The disk of the rendition root has another block device number on the same boot | Another number is another disk | Attach the disk so that it gets the old number, and start again before a reboot |
+| The daemon ended between the removal and the commit, and the rendition root is itself the top of a mount with an anonymous device (btrfs subvolume, ZFS dataset, NFS, tmpfs) | The top directory of each such filesystem has the same inode, and the kernel reuses the device number. A missing directory then does not say whether the output is gone or another filesystem is mounted | Make the rendition root a directory below the mount, before the crash |
+| A write had already failed, a removal had an unknown result, or the output was being handed over for reuse | The record does not say what is on disk | None |
+| The process of the job was not recorded yet, the root is native, or the daemon was not PID 1 | Nothing proves that every process has ended | Run the daemon as PID 1, before the crash |
+| Anything after a reboot, and finished output after a container restart | Not part of this change | None |
+
+No supported action releases the charge of a job that is held for good. Do not
+edit or delete the journal to get it back.
 
 **Amendment, 2026-12-20 — an extinct joined rolling copy stops serializing
 admission.** The rule above stands: a root wait and closed pipes alone are not

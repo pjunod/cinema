@@ -120,19 +120,20 @@ pub(in crate::resource_custody) fn close_previous(
     let mut snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
     for obligation in candidates {
         let Some((exit, plan, expected, closure)) =
-            prepare(storage, options, &snapshot, obligation)?
+            prepare(storage, options, &snapshot, obligation)
         else {
             continue;
         };
-        let mut touched = false;
         let remove = || {
-            touched = true;
             let removed =
                 expected.is_none_or(|expected| remove(plan.bootstrap(), &expected).is_some());
             #[cfg(test)]
             tests::process::reached("removed");
             removed
         };
+        // A job that cannot be closed is held. It must not stop the daemon, even
+        // if some or all of its files are gone: the rows are the original ones
+        // and the next start tries again.
         match transaction::container_exit::close_proven(
             storage,
             &options.owner,
@@ -140,15 +141,17 @@ pub(in crate::resource_custody) fn close_previous(
             &closure,
             remove,
         ) {
-            Ok(_) => {}
-            // The output may be gone. This start ends, and the next one finds
-            // the original rows and at most some of the files.
-            Err(error) if touched => return Err(error),
-            // A job that cannot be closed is held. It must not stop the daemon.
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(%obligation, "output of an ended container is not the recorded one or cannot be removed; it stays held");
+            }
             Err(error) => {
-                tracing::warn!(%obligation, %error, "output of an ended container stays held");
+                tracing::warn!(%obligation, %error, "the journal did not settle an ended container's job; it stays held");
             }
         }
+        // This also settles whether an uncertain commit happened. If the
+        // journal cannot be read any more, no charge is certain and no daemon
+        // may start.
         snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
     }
     Ok(snapshot)
@@ -168,53 +171,37 @@ fn prepare(
     options: &OpenOptions,
     snapshot: &RecoverySnapshot,
     obligation: Uuid,
-) -> Result<Option<Prepared>, CustodyError> {
-    let Some(record) = snapshot
+) -> Option<Prepared> {
+    let record = snapshot
         .obligations
         .iter()
-        .find(|record| record.obligation_id == obligation)
-    else {
-        return Ok(None);
-    };
-    let Ok(end) = recovery::prove_previous_namespace_extinction(
+        .find(|record| record.obligation_id == obligation)?;
+    let end = recovery::prove_previous_namespace_extinction(
         options,
         &storage.connection,
         snapshot,
         record.owner_id,
-    ) else {
-        return Ok(None);
-    };
+    )
+    .ok()?;
     // A holder is another daemon, whose end this proof says nothing about.
     let end = recovery::PreviousInstanceEnd::NamespaceExtinct(Box::new(end));
-    let Ok(exit) =
-        recovery::prove_previous_fixed_root_exit(options, snapshot, end, None, obligation)
-    else {
-        return Ok(None);
-    };
+    let exit =
+        recovery::prove_previous_fixed_root_exit(options, snapshot, end, None, obligation).ok()?;
     let ObligationInventory::TypedV2 { manifest, members } = &record.inventory else {
-        return Ok(None);
+        return None;
     };
-    let Some((member, plan)) = manifest.members.iter().find_map(|member| match member {
+    let (member, plan) = manifest.members.iter().find_map(|member| match member {
         v2::MemberPlan::ScratchAssetsV3 { slot, plan } => Some((slot.member_id, plan)),
         _ => None,
-    }) else {
-        return Ok(None);
-    };
+    })?;
     let Some(v2::Observed::ScratchAssetsV3 { state }) = members
         .iter()
         .find(|record| record.envelope.planned.member_id() == member.uuid())
         .and_then(|record| record.envelope.observed.as_ref())
     else {
-        return Ok(None);
+        return None;
     };
-    let fold = transaction::scratch::bootstrap::restore(
-        &storage.connection,
-        obligation,
-        record.graph_id,
-        member,
-        plan,
-        Some(state),
-    )?;
+    let fold = restored(&storage.connection, record, member, plan, state)?;
     let root = EndedRoot {
         member_id: exit.root_member_id(),
         pid: exit.pid(),
@@ -222,7 +209,8 @@ fn prepare(
     };
     let expected = Expected::new(plan, &fold);
     if expected.is_none() && !transaction::scratch_retired_closed(&fold.state()) {
-        return Ok(None);
+        return None;
     }
-    Ok(closure(record, &root, plan, fold).map(|closure| (exit, plan.clone(), expected, closure)))
+    let closure = closure(record, &root, plan, fold)?;
+    Some((exit, plan.clone(), expected, closure))
 }

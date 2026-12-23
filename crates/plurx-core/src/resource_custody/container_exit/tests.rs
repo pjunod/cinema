@@ -6,8 +6,71 @@ use super::*;
 pub(in crate::resource_custody) mod process {
     const ROOT: &str = "PLURX_CONTAINER_RESTART_ROOT";
     const STOP: &str = "PLURX_CONTAINER_RESTART_STOP";
+    /// `commit`, or `removal` after the first file.
+    const FAIL: &str = "PLURX_CONTAINER_RESTART_FAIL";
+
+    fn fails(what: &str) -> bool {
+        std::env::var(FAIL).is_ok_and(|fail| fail == what)
+    }
+
+    /// A violated deferred constraint, which SQLite finds only at COMMIT.
+    pub(in crate::resource_custody) fn break_commit(tx: &rusqlite::Connection) {
+        if fails("commit") {
+            super::break_commit(tx);
+        }
+    }
+
+    /// The rendition root of a restarted daemon that mounted it on itself.
+    fn remount(read_only: bool) {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::path::PathBuf::from(std::env::var_os(ROOT).expect("installation"));
+        let path = std::ffi::CString::new(root.join("renditions").as_os_str().as_bytes()).unwrap();
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+        // SAFETY: a NUL-terminated path and a writable buffer.
+        assert_eq!(
+            unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: successful statvfs initialized it.
+        let old = unsafe { stat.assume_init() }.f_flag;
+        // A user namespace may not drop the flags that its mounts came with.
+        let mut flags = libc::MS_REMOUNT | libc::MS_BIND;
+        for (is, flag) in [
+            (libc::ST_NOSUID, libc::MS_NOSUID),
+            (libc::ST_NODEV, libc::MS_NODEV),
+            (libc::ST_NOEXEC, libc::MS_NOEXEC),
+            (libc::ST_NOATIME, libc::MS_NOATIME),
+            (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
+            (libc::ST_RELATIME, libc::MS_RELATIME),
+        ] {
+            if old & is != 0 {
+                flags |= flag;
+            }
+        }
+        if read_only {
+            flags |= libc::MS_RDONLY;
+        }
+        // SAFETY: a NUL-terminated path in this container's mount namespace.
+        let result = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                path.as_ptr(),
+                std::ptr::null(),
+                flags,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(result, 0, "remount: {}", std::io::Error::last_os_error());
+    }
 
     pub(in crate::resource_custody) fn reached(moment: &str) {
+        if fails("removal") {
+            match moment {
+                "unlinked" => remount(true),
+                "removed" => remount(false),
+                _ => {}
+            }
+        }
         if std::env::var(STOP).is_ok_and(|stop| stop == moment) {
             let root = std::path::PathBuf::from(std::env::var_os(ROOT).expect("installation"));
             std::fs::write(root.join("ready"), b"").expect("ready for the kill");
@@ -16,6 +79,13 @@ pub(in crate::resource_custody) mod process {
             }
         }
     }
+}
+
+pub(in crate::resource_custody) fn break_commit(tx: &rusqlite::Connection) {
+    tx.execute_batch(
+        "PRAGMA defer_foreign_keys=ON; UPDATE journal_meta SET current_owner_id=randomblob(16);",
+    )
+    .expect("a violation that waits for the commit");
 }
 
 /// `makedev(8, 1)`, a disk partition, and `makedev(0, 48)`, an overlay.
@@ -81,8 +151,10 @@ fn a_missing_output_is_removed_only_below_the_recorded_root() {
     assert!(gone(OVERLAY, OVERLAY + 1, 2, false));
     assert!(!gone(DISK, DISK + 1, 2, true));
     assert!(!gone(DISK, DISK, 3, false));
-    // Another overlay or tmpfs may be mounted here, with the same root inode.
+    // Another tmpfs may be mounted here, or another btrfs subvolume: each has
+    // the same root inode, and may have been given the freed device number.
     assert!(!gone(OVERLAY, OVERLAY, 2, true));
+    assert!(!gone(OVERLAY, OVERLAY + 1, 2, true));
 }
 
 #[test]

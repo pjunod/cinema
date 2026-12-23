@@ -354,6 +354,33 @@ fn settlement(
     })
 }
 
+/// The job's own history, or `None` to leave it held. One history that does not
+/// replay must not stop every start.
+pub(super) fn restored(
+    connection: &rusqlite::Connection,
+    record: &ObligationRecord,
+    member: Id,
+    plan: &ScratchPlanV3,
+    state: &ScratchStateV3,
+) -> Option<BootstrapFold> {
+    transaction::scratch::bootstrap::restore(
+        connection,
+        record.obligation_id,
+        record.graph_id,
+        member,
+        plan,
+        Some(state),
+    )
+    .inspect_err(|error| {
+        tracing::warn!(
+            obligation = %record.obligation_id,
+            %error,
+            "an ended container's job has an unreadable history and stays held"
+        );
+    })
+    .ok()
+}
+
 /// The rows for `record`, or `None` to leave it held. This reads the journal
 /// only; the caller proves the end of the root and removes the output first.
 pub(super) fn closure(
@@ -490,6 +517,12 @@ impl Expected {
     }
 
     /// Whether a missing output directory proves that this output is gone.
+    ///
+    /// It does not at the top of a mount with an anonymous device. Every btrfs
+    /// subvolume has inode 256 there, and tmpfs, ZFS and NFS have fixed roots
+    /// too. The recorded parent is always this job's own, so it does not say
+    /// which filesystem is mounted now. An equal device number does not either,
+    /// because the kernel reuses it. The files may still be on the other one.
     fn missing_is_removed(&self, root: &Root) -> bool {
         self.is_root(&root.object)
             && (self.child_inode.is_none() || !anonymous(root.object.device) || !root.mount_point)

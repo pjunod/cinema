@@ -21,6 +21,8 @@ const ROOT: &str = "PLURX_CONTAINER_RESTART_ROOT";
 const STEP: &str = "PLURX_CONTAINER_RESTART_STEP";
 /// Where a restarted daemon stops for its own kill (`container_exit::tests`).
 const STOP: &str = "PLURX_CONTAINER_RESTART_STOP";
+/// What fails in its removal (`container_exit::tests`).
+const FAIL: &str = "PLURX_CONTAINER_RESTART_FAIL";
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(90)
@@ -63,6 +65,7 @@ fn container_restart_process_entry() {
                 writer if writer.starts_with("copy") => copy(&root, moment(writer)).await,
                 "settle" => settle(&root).await,
                 "replay" => replay(&root),
+                "failed-removal" => failed_removal(&root).await,
                 held => hold(&root, held.strip_prefix("hold:").expect("a known step")).await,
             }
         });
@@ -413,6 +416,40 @@ async fn settle(root: &Path) {
     runtime.drain().expect("journal closed");
 }
 
+/// The removal fails after the first file, or the commit after the last one.
+/// The daemon starts all the same and holds the job.
+async fn failed_removal(root: &Path) {
+    let commit = std::env::var(FAIL).expect("a failure") == "commit";
+    let renditions = root.join("renditions");
+    if !commit {
+        mount(&renditions, &renditions, c"none", libc::MS_BIND);
+    }
+    let child = output_directory(root);
+    let before = listing(&child);
+    let old = first_owner(root);
+    let runtime = reopen(root);
+    runtime
+        .finish_daemon_startup()
+        .await
+        .expect("a held job never stops the daemon");
+    if commit {
+        assert!(!child.exists(), "the removal was complete");
+    } else {
+        let left = listing(&child);
+        assert_eq!(left.len() + 1, before.len(), "only the first file is gone");
+        assert!(left.iter().all(|file| before.contains(file)));
+    }
+    let accounting = runtime.accounting().expect("restored");
+    assert_eq!(accounting.unknown_held, 1);
+    assert_ne!(accounting.used, ResourceVector::default());
+    assert!(!runtime.previous_instance_settled(old));
+    assert!(runtime.has_unreconciled_custody());
+    assert!(runtime.protects_output_path(&child));
+    let (phase, holders) = row(root);
+    assert_ne!(phase, "settled");
+    assert_eq!(holders, 0);
+}
+
 /// The next start validates the whole history: the retirement and the
 /// settlement, with the rules that an older release has too.
 fn replay(root: &Path) {
@@ -646,6 +683,23 @@ fn a_copy_that_stays_held_keeps_its_reduced_charge_after_a_second_kill() {
     let (root, _first) = killed_container("copy+read");
     restart_and_kill(root.path(), "unlinked");
     restart(root.path(), "hold:foreign-file-in-a-copy");
+}
+
+#[test]
+fn a_removal_or_commit_that_fails_holds_the_job_until_the_next_start() {
+    for (writer, failure) in [
+        ("encode+write", "removal"),
+        ("copy+write", "removal"),
+        ("encode+write", "commit"),
+        ("copy+read", "commit"),
+    ] {
+        let (root, _first) = killed_container(writer);
+        let status = spawn(step(root.path(), "failed-removal").env(FAIL, failure)).wait();
+        assert!(status.success(), "{writer}: {failure} stopped the daemon");
+        restart(root.path(), "settle");
+        only_the_bystander_is_left(root.path(), writer);
+        restart(root.path(), "replay");
+    }
 }
 
 #[test]

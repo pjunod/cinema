@@ -3,7 +3,9 @@
 use super::*;
 use crate::resource_custody::codec_v2::scratch::bootstrap::*;
 use crate::resource_custody::codec_v2::scratch::*;
-use crate::resource_custody::container_exit::{closure, Closure, EndedRoot, Expected};
+use crate::resource_custody::container_exit::{
+    closure, restored, tests::break_commit, Closure, EndedRoot, Expected,
+};
 use crate::resource_custody::planning_exit::tests::init_owner;
 
 const PID: u32 = 23;
@@ -57,6 +59,7 @@ impl Job {
         if copy {
             plan.outputs.naming = OutputNamingV1::CopyRollingV1;
         }
+        plan.limits.reader_leases = 4;
         let plan = plan.clone();
         let v2::MemberPlan::SourceV1 { source, .. } = &mut manifest.members[1] else {
             unreachable!()
@@ -67,6 +70,24 @@ impl Job {
             graph_id: manifest.graph_id,
             filesystem_domain: plan.filesystem_domain.clone(),
         };
+        if copy {
+            // A rolling copy also holds its executable.
+            let mut executable = manifest.members[1].clone();
+            let v2::MemberPlan::SourceV1 { slot, source } = &mut executable else {
+                unreachable!()
+            };
+            slot.member_id = id();
+            source.member_id = slot.member_id;
+            source.holder_id = id();
+            source.planned_copies[0].copy_id = id();
+            source.planned_copies[0].acquisition_operation_id = id();
+            source.planned_copies[0].owner = v2::CopyOwner::DaemonSourceCell {
+                owner_id: manifest.owner_id,
+                graph_id: manifest.graph_id,
+                member_id: source.member_id,
+            };
+            manifest.members.push(executable);
+        }
         let v2::MemberPlan::VodOutputTaskV1 { slot, task } = &mut manifest.members[3] else {
             unreachable!()
         };
@@ -75,6 +96,7 @@ impl Job {
             task.actor = v2::VodActor::RollingCopyV1;
         }
         let task = task.clone();
+        assert_eq!(rolling_copy_scratch(&manifest).is_some(), copy);
         let v2::MemberPlan::LegacyV1 { planned: root } = &manifest.members[0] else {
             unreachable!()
         };
@@ -343,6 +365,63 @@ impl Job {
         owner
     }
 
+    /// `rolling_copy_reader_exit` writes this for a rolling copy that was read
+    /// at the crash, before the start looks at its output.
+    fn close_extinct_readers(&mut self, current: &OwnerIdentity) {
+        let fold = self.fold.take().unwrap();
+        let current = v2::Id::new(current.owner_id).unwrap();
+        let operation = id();
+        let change = AssetChangeV3 {
+            scratch_member_id: self.member,
+            asset_id: self.plan.asset_id,
+            generation_epoch: self.plan.generation_epoch,
+            previous: fold.state().asset.head,
+            event: AssetEventV3::RollingCopyReadersExtinctV1 {
+                owner_id: v2::Id::new(self.fixture.owner).unwrap(),
+                witness_owner_id: current,
+                closing_owner_id: current,
+                pending_read_id: fold.pending_read_for_extinction().unwrap(),
+            },
+        };
+        let (obligation, graph) = (self.handle.obligation_id(), fold_graph(&self.fixture));
+        super::super::scratch::bootstrap::discard_staged_fold();
+        let tx = self.fixture.storage.connection.transaction().unwrap();
+        let (json, phase): (String, String) = tx
+            .query_row("SELECT manifest_json,phase FROM obligations", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        let manifest: v2::Manifest = codec::decode(&json).unwrap();
+        let result = super::super::scratch::bootstrap::change_for_obligation(
+            &tx,
+            obligation,
+            graph,
+            operation.uuid(),
+            Phase::parse(&phase).unwrap(),
+            &manifest,
+            &change,
+        )
+        .unwrap();
+        let request = super::super::scratch::bootstrap::reader_extinction_fingerprint(
+            obligation, graph, &change,
+        );
+        let digest = super::super::request_digest(&request).unwrap();
+        super::super::insert_operation(&tx, operation.uuid(), &digest, &result).unwrap();
+        tx.commit().unwrap();
+        super::super::scratch::bootstrap::promote_staged_fold();
+        self.fold = Some(fold.apply(&self.plan, operation, &change).unwrap());
+    }
+
+    fn arm_read(&mut self, lease_id: v2::Id) {
+        self.arm(|_| AssetIoV1::ReadRange {
+            lease_id,
+            range: ByteRangeV1 {
+                start: 0,
+                end_exclusive: 100,
+            },
+        });
+    }
+
     fn snapshot(&self) -> RecoverySnapshot {
         snapshot(
             &self.fixture.storage.connection,
@@ -356,13 +435,12 @@ impl Job {
         let [record] = snapshot.obligations.as_slice() else {
             panic!("one job")
         };
-        let fold = super::super::scratch::bootstrap::restore(
+        let fold = restored(
             &self.fixture.storage.connection,
-            record.obligation_id,
-            record.graph_id,
+            record,
             self.member,
             &self.plan,
-            Some(&self.state()),
+            &self.state(),
         )
         .unwrap();
         let root = EndedRoot {
@@ -415,6 +493,10 @@ impl Job {
         self.restarted();
         assert!(self.closure().is_none(), "{name}");
     }
+}
+
+fn fold_graph(fixture: &Fixture) -> Uuid {
+    typed_manifest(fixture).graph_id.uuid()
 }
 
 #[test]
@@ -679,4 +761,103 @@ fn a_write_that_had_already_failed_stays_held() {
     );
     // Its file has the temporary name, which the record does not keep.
     assert!(job.expected().is_none());
+}
+
+/// The ordinary crash of a watched remux: the start first ends its readers and
+/// then retires the output.
+#[test]
+fn a_remux_whose_readers_were_ended_first_is_retired_and_settled() {
+    for readers in [1, 2, 3] {
+        let mut job = Job::started(true);
+        let init = job.publish(OutputKey::Init);
+        let segment = job.publish(OutputKey::Segment { index: 0 });
+        let leases: Vec<_> = [&init, &segment, &segment][..readers]
+            .iter()
+            .map(|file| job.open_reader(file))
+            .collect();
+        job.arm_read(leases[0]);
+        let owner = job.restarted();
+        job.close_extinct_readers(&owner);
+        assert_eq!(job.snapshot().obligations.len(), 1);
+        assert_eq!(job.state().asset.totals.readers, 0);
+        let closure = job.closure().unwrap();
+        job.close(owner.owner_id, &closure).unwrap();
+        assert!(job.snapshot().obligations.is_empty(), "{readers} readers");
+        assert_eq!(job.snapshot().total, Default::default());
+    }
+}
+
+/// So a start never finds a retirement that still has a reader.
+#[test]
+fn a_retirement_begins_only_without_readers() {
+    let mut job = Job::started(false);
+    let init = job.publish(OutputKey::Init);
+    job.open_reader(&init);
+    let fold = job.fold.take().unwrap();
+    let previous = fold.state().asset.head;
+    let change = AssetChangeV3 {
+        scratch_member_id: job.member,
+        asset_id: job.plan.asset_id,
+        generation_epoch: job.plan.generation_epoch,
+        previous: previous.clone(),
+        event: AssetEventV3::OutputV2 {
+            event: AssetEventV1::BeginProducerCancellation {
+                exact_head_before_cancellation: previous.unwrap(),
+            },
+        },
+    };
+    assert!(fold.apply(&job.plan, id(), &change).is_err());
+}
+
+#[test]
+fn a_job_with_an_unreadable_history_is_held() {
+    let mut job = Job::started(false);
+    let earlier = job.state();
+    job.publish(OutputKey::Init);
+    let current = job.state();
+    job.restarted();
+    let snapshot = job.snapshot();
+    let restored = |state| {
+        restored(
+            &job.fixture.storage.connection,
+            &snapshot.obligations[0],
+            job.member,
+            &job.plan,
+            state,
+        )
+    };
+    assert!(restored(&current).is_some());
+    assert!(restored(&earlier).is_none());
+}
+
+#[test]
+fn a_commit_that_fails_after_the_removal_is_repeated_by_the_next_start() {
+    let mut job = Job::started(false);
+    job.publish(OutputKey::Init);
+    let owner = job.restarted();
+    let (rows, sequence_before) = (job.rows(), sequence(&job.fixture));
+    let closure = job.closure().unwrap();
+    let mut removed = false;
+    let failed = super::super::container_exit::close(
+        &mut job.fixture.storage,
+        owner.owner_id,
+        &closure,
+        |tx, _| {
+            break_commit(tx);
+            Ok(true)
+        },
+        || {
+            removed = true;
+            true
+        },
+    );
+    assert!(failed.is_err() && removed);
+    // The journal is readable, writable and as the ended daemon left it.
+    assert_eq!(
+        (job.rows(), sequence(&job.fixture)),
+        (rows, sequence_before)
+    );
+    assert_eq!(job.snapshot().obligations.len(), 1);
+    job.close(owner.owner_id, &closure).unwrap();
+    assert!(job.snapshot().obligations.is_empty());
 }

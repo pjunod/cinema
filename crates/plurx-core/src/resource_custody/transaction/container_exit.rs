@@ -106,6 +106,11 @@ pub(in crate::resource_custody) fn close_proven(
             exit.root_member_id(),
         ) && exit.daemon_end().registered_in_order(tx))
     };
+    #[cfg(test)]
+    let proven = |tx: &Connection, witness: &storage::Witness| {
+        crate::resource_custody::container_exit::tests::process::break_commit(tx);
+        proven(tx, witness)
+    };
     close(storage, current.owner_id, closure, proven, remove)
 }
 
