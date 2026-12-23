@@ -1038,11 +1038,12 @@ async fn carry_title_aggregates(state: &ProbeDeps, scanner: &str, generation: i6
 /// until a pass runs. Run inside the maintenance turn, the pass filled the
 /// listing and the same turn then claimed a maintenance title: the first turn
 /// after every restart gave a disk's only background reader to an M7
-/// evaluation, ahead of the titles just listed for that disk (nynuc,
-/// 2026-12-23 18:52), and a node restarted often never reached them. Not gated on an idle title backlog either: a
-/// scanner change rebuilds that backlog, and an idle-only pass would never
-/// run while it drains. Work under the lane's own idle admission, released
-/// before the turn takes its own; a pass that cannot start stays due.
+/// evaluation, ahead of the titles just listed for that disk (seen
+/// 2026-12-23), and a node restarted often never reached them. Not gated on an
+/// idle title backlog either: a scanner change rebuilds that backlog, and an
+/// idle-only pass would never run while it drains. Work under the lane's own
+/// idle admission, released before the turn takes its own; a pass that cannot
+/// start stays due.
 #[cfg(target_os = "linux")]
 pub(super) async fn refresh_stale_fel_titles(state: &ProbeDeps) {
     if !state.transcode.fel_stale_pass_due()
