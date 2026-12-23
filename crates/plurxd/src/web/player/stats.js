@@ -24,6 +24,7 @@ const STATS_ROWS=Object.freeze(Object.fromEntries(PI_ALL_FIELDS.map(field=>[fiel
 const PI_GLYPH={
   check:'<circle cx="12" cy="12" r="8.5"/><path d="M8.3 12.3l2.6 2.6 4.8-5.4"/>',
   swap:'<path d="M5 9h13l-3.2-3.2M19 15H6l3.2 3.2"/>',
+  info:'<circle cx="12" cy="12" r="8.5"/><path d="M12 11.5v5M12 7.6v.4"/>',
   warn:'<path d="M12 4.5l8.5 15h-17z"/><path d="M12 10.5v4M12 17v.4"/>',
   play:'<path d="M8 5.5v13l11-6.5z" fill="currentColor"/>',
   pause:'<path d="M9 6v12M15 6v12"/>',
@@ -46,7 +47,7 @@ function piGlyph(name,role){
 function playbackInfoMethod(kind){
   return kind==="D"?{word:"Direct Play",glyph:"check",role:"ok"}
     :kind==="R"?{word:"Direct Stream",glyph:"swap",role:"info"}
-    :kind==="T"||kind==="C"?{word:"Transcode",glyph:"warn",role:"warn"}
+    :kind==="T"||kind==="C"?{word:"Transcode",glyph:"info",role:"info"}
     :kind==="O"?{word:"Offline",glyph:"check",role:"ok"}:null;
 }
 // The header state: a glyph and a word, never colour alone (reference §2).

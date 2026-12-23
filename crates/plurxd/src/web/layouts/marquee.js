@@ -284,7 +284,7 @@ function marqueePlaybackMethod(player){
   const reason=Array.isArray(player.reasons)&&player.reasons.length?String(player.reasons[0]):"";
   if(player.method==="direct_play")return {label:"Direct Play",tone:"ok",icon:"✓",reason:""};
   if(player.method==="remux")return {label:"Direct Stream",tone:"info",icon:"⇄",reason:""};
-  if(player.method==="transcode")return {label:"Transcode",tone:"warn",icon:"⚠",reason};
+  if(player.method==="transcode")return {label:"Transcode",tone:"info",icon:"ⓘ",reason};
   return null;
 }
 function marqueePlayerFacts(){

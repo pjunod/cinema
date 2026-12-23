@@ -148,7 +148,7 @@ test("switching into and out of Marquee keeps owners and leaves no residue",asyn
   assert.equal(await page.evaluate(()=>document.querySelectorAll(".mq-shell,.mq-side,.mq-bottom,.mq-top").length),0,"no Marquee chrome left");
   assert.equal(await page.evaluate(()=>!!document.querySelector("header.top")),true,"Classic header restored");
   await page.evaluate(()=>{setTheme("marquee");setTheme("classic");});
-  assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--info").trim()),"","palette residue removed");
+  assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--text-3").trim()),"","palette residue removed");
   assertClean(errors);
  }finally{await browser.close();}
 });
@@ -204,6 +204,11 @@ test("player title bar carries quality pills and the playback-method badge (synt
    await page.waitForSelector("#mq-pfacts .mq-method");
    const facts=await page.evaluate(()=>({text:document.getElementById("mq-pfacts").innerText,beside:document.getElementById("playTitle").nextElementSibling.id}));
    assert.match(facts.text,/Transcode/);assert.match(facts.text,/Dolby Vision Profile 7/);assert.match(facts.text,/4K|2160/);assert.equal(facts.beside,"mq-pfacts");
+   // A transcode is delivery information: the role's colour, not the warning's.
+   const tint=await page.evaluate(()=>{const badge=document.querySelector("#mq-pfacts .mq-method"),probe=document.createElement("i");document.body.append(probe);
+    const role=name=>{probe.style.color=`var(${name})`;return getComputedStyle(probe).color;};
+    const out={badge:getComputedStyle(badge).color,info:role("--info"),warn:role("--warn")};probe.remove();return out;});
+   assert.equal(tint.badge,tint.info);assert.notEqual(tint.badge,tint.warn);
    // The badge's taller hit area (10 px above and below) reaches no other
    // control, and a viewer on the badge stays on it when its words change.
    const reach=await page.evaluate(()=>{const b=document.querySelector("#mq-pfacts .mq-method").getBoundingClientRect();
