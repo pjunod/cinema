@@ -833,6 +833,36 @@ impl TranscodeManager {
             runtime.accounting().expect("refusals charge nothing").used,
             used
         );
+
+        // A media fact that moved at the same revision is not a graft: the
+        // held source refuses it, whichever document the row carries now.
+        let mut rescanned: serde_json::Value =
+            serde_json::from_str(inputs.probe_json.as_deref().expect("stored probe"))
+                .expect("probe JSON");
+        rescanned["streams"][0]["width"] = serde_json::json!(2);
+        let error = self
+            .collect_selected_copy_planning(
+                &inputs.file,
+                Some(&rescanned.to_string()),
+                None,
+                &options,
+            )
+            .await
+            .err()
+            .expect("a changed media fact is refused");
+        assert!(
+            crate::transcode::is_catalog_input_error(&error) && error.contains("width"),
+            "{error}"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        tokio::time::timeout_at(deadline.into(), async {
+            while runtime.accounting().expect("refused P cleanup").used != used {
+                runtime.maintain_planning_cleanup(deadline).await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the refused planning owner is refunded");
     }
 
     pub(crate) async fn selected_copy_profile_admission_regression(&self, file_id: i64) {
@@ -1233,9 +1263,16 @@ impl TranscodeManager {
         let comparison = crate::ffmpeg::compare_probe_documents(stored, report.document())
             .map_err(|error| format!("rolling copy stored probe differs: {error}"))?;
         if !comparison.same {
+            let differences = comparison.rendered_differences();
+            // A rescan replaced the document this start planned from. The next
+            // attempt plans from the new one.
+            if snapshot.probe_json.as_deref() != stored_probe {
+                return Err(catalog_input_error(format!(
+                    "rolling copy source was rescanned during its start at {differences}"
+                )));
+            }
             return Err(format!(
-                "rolling copy source requires rescan at {}",
-                comparison.rendered_differences()
+                "rolling copy source requires rescan at {differences}"
             ));
         }
         Ok(SelectedCopyPlanning {
