@@ -100,7 +100,6 @@ pub fn measured_index_read_rate() -> u64 {
 }
 const PACKET_PROBE_HEAD_PACKETS: u32 = 256;
 const PACKET_PROBE_ATTEMPT_MAX_BYTES: u64 = 1024 * 1024;
-const PACKET_PROBE_AGGREGATE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const PACKET_PROBE_TAIL_OFFSETS_SECS: [i64; 3] = [128, 512, 2_048];
 
 type IndexProgress = dyn Fn(u64, i64, usize) + Send + Sync;
@@ -597,47 +596,179 @@ fn head_packet_origin(
     Ok((origin, count))
 }
 
-fn tail_packet_end(
-    raw: &[u8],
-    stream_index: u32,
-) -> Result<Option<(i128, i128, u64)>, CompletionExpectationError> {
-    let document = packet_document(raw)?;
-    let packets = document
-        .get("packets")
-        .and_then(serde_json::Value::as_array)
-        .expect("packet_document checked the array");
-    let mut minimum: Option<i128> = None;
-    let mut maximum_end: Option<i128> = None;
-    let mut count = 0_u64;
-    for packet in packets {
-        let packet_stream = packet_integer(packet.get("stream_index"));
-        if packet_stream != Some(i128::from(stream_index)) {
-            continue;
+/// The most of one packet object, or of the document around the packets, that
+/// is held. A packet is four short fields.
+const PACKET_RECORD_MAX_BYTES: usize = 4 * 1024;
+
+/// Splits a packet probe's JSON into its packet objects as it arrives, so no
+/// more than one of them is ever held.
+#[derive(Default)]
+struct PacketFramer {
+    /// The packet object being read.
+    record: Vec<u8>,
+    /// The document without its packets, and without the whitespace and
+    /// commas between them.
+    enclosing: Vec<u8>,
+    depth: u32,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl PacketFramer {
+    fn push(
+        &mut self,
+        chunk: &[u8],
+        mut packet: impl FnMut(&[u8]) -> Result<(), CompletionExpectationError>,
+    ) -> Result<(), CompletionExpectationError> {
+        let malformed = |reason: &str| CompletionExpectationError::Unverified(reason.to_owned());
+        for &byte in chunk {
+            if !self.in_string && byte == b'{' {
+                self.depth += 1;
+            }
+            let in_packet = self.depth >= 2;
+            if in_packet || self.in_string || !(byte.is_ascii_whitespace() || byte == b',') {
+                let held = if in_packet {
+                    &mut self.record
+                } else {
+                    &mut self.enclosing
+                };
+                if held.len() == PACKET_RECORD_MAX_BYTES {
+                    return Err(malformed("a packet probe record exceeds its bound"));
+                }
+                held.push(byte);
+            }
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if byte == b'\\' {
+                    self.escaped = true;
+                } else if byte == b'"' {
+                    self.in_string = false;
+                }
+            } else if byte == b'"' {
+                self.in_string = true;
+            } else if byte == b'}' {
+                self.depth = self
+                    .depth
+                    .checked_sub(1)
+                    .ok_or_else(|| malformed("invalid packet probe JSON: unbalanced object"))?;
+                if self.depth == 1 {
+                    packet(&self.record)?;
+                    self.record.clear();
+                }
+            }
         }
-        let pts = packet_integer(packet.get("pts")).ok_or_else(|| {
-            CompletionExpectationError::Unverified(
-                "a selected-video EOF packet has no usable PTS".to_owned(),
-            )
-        })?;
-        let duration = packet_integer(packet.get("duration"))
-            .filter(|duration| *duration > 0)
-            .ok_or_else(|| {
-                CompletionExpectationError::Unverified(
-                    "a selected-video EOF packet has no positive duration".to_owned(),
-                )
-            })?;
-        let end = pts.checked_add(duration).ok_or_else(|| {
-            CompletionExpectationError::Unverified(
-                "selected-video packet end overflowed".to_owned(),
-            )
-        })?;
-        minimum = Some(minimum.map_or(pts, |current| current.min(pts)));
-        maximum_end = Some(maximum_end.map_or(end, |current| current.max(end)));
-        count = count.saturating_add(1);
+        Ok(())
     }
-    Ok(minimum
-        .zip(maximum_end)
-        .map(|(minimum, maximum)| (minimum, maximum, count)))
+
+    /// The document ended: it must be whole, and a packet array.
+    fn finish(&self) -> Result<(), CompletionExpectationError> {
+        if self.depth != 0 {
+            return Err(CompletionExpectationError::Unverified(
+                "invalid packet probe JSON: truncated document".to_owned(),
+            ));
+        }
+        packet_document(&self.enclosing).map(drop)
+    }
+}
+
+/// The selected stream's extent over an EOF probe, reduced packet by packet.
+///
+/// The probe describes every packet from a seek point to the end of the file.
+/// How many that is follows from the frame rate and the keyframe the seek
+/// landed on, not from anything wrong with the source, so it is not a limit.
+struct TailPackets {
+    stream_index: u32,
+    framer: PacketFramer,
+    /// How much the probe printed.
+    bytes: u64,
+    minimum: Option<i128>,
+    maximum_end: Option<i128>,
+    count: u64,
+    refused: Option<CompletionExpectationError>,
+}
+
+impl TailPackets {
+    fn new(stream_index: u32) -> Self {
+        Self {
+            stream_index,
+            framer: PacketFramer::default(),
+            bytes: 0,
+            minimum: None,
+            maximum_end: None,
+            count: 0,
+            refused: None,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        if self.refused.is_some() {
+            return;
+        }
+        let Self {
+            stream_index,
+            framer,
+            minimum,
+            maximum_end,
+            count,
+            ..
+        } = self;
+        let reduced = framer.push(chunk, |record| {
+            let Some((pts, end)) = tail_packet_extent(record, *stream_index)? else {
+                return Ok(());
+            };
+            *minimum = Some(minimum.map_or(pts, |current| current.min(pts)));
+            *maximum_end = Some(maximum_end.map_or(end, |current| current.max(end)));
+            *count = count.saturating_add(1);
+            Ok(())
+        });
+        self.refused = reduced.err();
+    }
+
+    /// First timestamp, last packet end and packet count, or `None` when the
+    /// probe returned no packet of the selected stream.
+    fn finish(&self) -> Result<Option<(i128, i128, u64)>, CompletionExpectationError> {
+        if let Some(refused) = &self.refused {
+            return Err(refused.clone());
+        }
+        self.framer.finish()?;
+        Ok(self
+            .minimum
+            .zip(self.maximum_end)
+            .map(|(minimum, maximum)| (minimum, maximum, self.count)))
+    }
+}
+
+/// One EOF packet's start and end, or `None` for another stream's packet.
+fn tail_packet_extent(
+    record: &[u8],
+    stream_index: u32,
+) -> Result<Option<(i128, i128)>, CompletionExpectationError> {
+    let packet: serde_json::Value = serde_json::from_slice(record).map_err(|error| {
+        CompletionExpectationError::Unverified(format!("invalid packet probe JSON: {error}"))
+    })?;
+    if packet_integer(packet.get("stream_index")) != Some(i128::from(stream_index)) {
+        return Ok(None);
+    }
+    let pts = packet_integer(packet.get("pts")).ok_or_else(|| {
+        CompletionExpectationError::Unverified(
+            "a selected-video EOF packet has no usable PTS".to_owned(),
+        )
+    })?;
+    let duration = packet_integer(packet.get("duration"))
+        .filter(|duration| *duration > 0)
+        .ok_or_else(|| {
+            CompletionExpectationError::Unverified(
+                "a selected-video EOF packet has no positive duration".to_owned(),
+            )
+        })?;
+    let end = pts.checked_add(duration).ok_or_else(|| {
+        CompletionExpectationError::Unverified("selected-video packet end overflowed".to_owned())
+    })?;
+    Ok(Some((pts, end)))
 }
 
 /// A metadata probe that produced no document. Its deadline and an external
@@ -737,19 +868,31 @@ async fn packet_probe_attempt(
     request: crate::ffmpeg::HeldPacketProbeRequest,
     timeout: Duration,
 ) -> Result<Vec<u8>, crate::ffmpeg::HeldPacketProbeError> {
+    from_the_start(
+        source,
+        crate::ffmpeg::held_source_packet_probe_json(
+            source,
+            request,
+            timeout,
+            PACKET_PROBE_ATTEMPT_MAX_BYTES,
+        ),
+    )
+    .await
+}
+
+/// Run one packet probe with the shared descriptor at its start, and leave it
+/// there for the next reader.
+async fn from_the_start<T>(
+    source: &std::fs::File,
+    probe: impl std::future::Future<Output = Result<T, crate::ffmpeg::HeldPacketProbeError>>,
+) -> Result<T, crate::ffmpeg::HeldPacketProbeError> {
     let mut view = source;
     view.seek(SeekFrom::Start(0)).map_err(|error| {
         crate::ffmpeg::HeldPacketProbeError::Source(format!(
             "positioning held source before packet probe: {error}"
         ))
     })?;
-    let result = crate::ffmpeg::held_source_packet_probe_json(
-        source,
-        request,
-        timeout,
-        PACKET_PROBE_ATTEMPT_MAX_BYTES,
-    )
-    .await;
+    let result = probe.await;
     let reset = view.seek(SeekFrom::Start(0));
     match (result, reset) {
         (_, Err(error)) => Err(crate::ffmpeg::HeldPacketProbeError::Source(format!(
@@ -757,6 +900,40 @@ async fn packet_probe_attempt(
         ))),
         (result, Ok(_)) => result,
     }
+}
+
+/// Reduce every packet from `start_seconds` to the end of the source. The
+/// extent comes back whether or not the probe finished; it is evidence only
+/// when it did.
+async fn tail_packet_probe(
+    source: &std::fs::File,
+    stream_index: u32,
+    start_seconds: i64,
+    timeout: Duration,
+) -> (TailPackets, Result<(), crate::ffmpeg::HeldPacketProbeError>) {
+    let tail = Arc::new(std::sync::Mutex::new(TailPackets::new(stream_index)));
+    let folded = Arc::clone(&tail);
+    let probed = from_the_start(
+        source,
+        crate::ffmpeg::held_source_packet_probe_fold(
+            source,
+            crate::ffmpeg::HeldPacketProbeRequest {
+                stream_index,
+                start_seconds: Some(start_seconds),
+                packet_limit: None,
+            },
+            timeout,
+            Box::new(move |chunk| lock_tail(&folded).push(chunk)),
+        ),
+    )
+    .await;
+    let reduced = std::mem::replace(&mut *lock_tail(&tail), TailPackets::new(stream_index));
+    (reduced, probed)
+}
+
+fn lock_tail(tail: &std::sync::Mutex<TailPackets>) -> std::sync::MutexGuard<'_, TailPackets> {
+    tail.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 async fn held_source_video_packet_bounds(
@@ -812,35 +989,19 @@ async fn held_source_video_packet_bounds(
                 output_bytes,
             ));
         }
-        let tail = packet_probe_attempt(
-            source,
-            crate::ffmpeg::HeldPacketProbeRequest {
-                stream_index: context.stream_index,
-                start_seconds: Some(start_seconds),
-                packet_limit: None,
-            },
-            remaining(),
-        )
-        .await
-        .map_err(|error| packet_probe_failure(error, context.stream_index, output_bytes))?;
-        output_bytes = output_bytes.saturating_add(u64::try_from(tail.len()).unwrap_or(u64::MAX));
-        if output_bytes > PACKET_PROBE_AGGREGATE_MAX_BYTES {
-            return Err(packet_probe_failure(
-                crate::ffmpeg::HeldPacketProbeError::OutputLimit,
-                context.stream_index,
-                output_bytes,
-            ));
-        }
-        let Some((tail_minimum, end_ticks, tail_packets)) =
-            tail_packet_end(&tail, context.stream_index).map_err(|error| {
-                let (CompletionExpectationError::Unverified(reason)
-                | CompletionExpectationError::Unsupported(reason)) = error;
-                let mut failure =
-                    IndexFailure::new(IndexFailureCode::IndexCompletionUnverified, reason, 0);
-                failure.diagnostic.selected_stream = Some(context.stream_index);
-                failure.diagnostic.output_bytes = Some(output_bytes);
-                failure
-            })?
+        let (tail, probed) =
+            tail_packet_probe(source, context.stream_index, start_seconds, remaining()).await;
+        output_bytes = output_bytes.saturating_add(tail.bytes);
+        probed.map_err(|error| packet_probe_failure(error, context.stream_index, output_bytes))?;
+        let Some((tail_minimum, end_ticks, tail_packets)) = tail.finish().map_err(|error| {
+            let (CompletionExpectationError::Unverified(reason)
+            | CompletionExpectationError::Unsupported(reason)) = error;
+            let mut failure =
+                IndexFailure::new(IndexFailureCode::IndexCompletionUnverified, reason, 0);
+            failure.diagnostic.selected_stream = Some(context.stream_index);
+            failure.diagnostic.output_bytes = Some(output_bytes);
+            failure
+        })?
         else {
             continue;
         };

@@ -51,10 +51,11 @@ pub fn verify_windows_source_path(
 pub use plurxd_media::ffmpeg_process::{bound_ffprobe_bin, DoviPixelProof, PacingCaps};
 use plurxd_media::ffmpeg_process::{
     burst_probe_args, classify_burst, declares_bsf, declares_filter_option, dovi_pixel_probe_args,
-    dovi_pixel_probe_graph, dovi_reshape_probe_args, hardware_main10_probe_args,
-    held_probe_outcome, hevc_main10_decode_probe_args, main10_probe_backoff, merged_output,
-    parse_pacing_caps, read_bounded_with_limit, read_packet_probe_pipe, resolve_executable_path,
-    BoundedCommandOutcome, HARDWARE_ENCODE_PROOF_RASTER,
+    dovi_pixel_probe_graph, dovi_reshape_probe_args, fold_packet_probe_pipe,
+    hardware_main10_probe_args, held_probe_outcome, hevc_main10_decode_probe_args,
+    main10_probe_backoff, merged_output, parse_pacing_caps, read_bounded_with_limit,
+    read_packet_probe_pipe, resolve_executable_path, BoundedCommandOutcome,
+    HARDWARE_ENCODE_PROOF_RASTER,
 };
 pub use plurxd_media::ffmpeg_process::{
     classify_diagnostic, dovi_pixel_probe_frames, dovi_pixel_verdict, drain_diagnostics,
@@ -995,8 +996,34 @@ pub(crate) async fn held_source_packet_probe_json(
     timeout: Duration,
     max_stdout_bytes: u64,
 ) -> Result<Vec<u8>, HeldPacketProbeError> {
-    held_source_packet_probe(source, request, timeout, max_stdout_bytes, false).await
+    let stdout = PacketProbeStdout::Retained(max_stdout_bytes);
+    held_source_packet_probe(source, request, timeout, stdout, false).await
 }
+
+/// [`held_source_packet_probe_json`] for a caller that reduces the packets as
+/// they arrive. The document is not retained, so its length is no limit: a
+/// read to EOF describes as many packets as the source has there.
+pub(crate) async fn held_source_packet_probe_fold(
+    source: &std::fs::File,
+    request: HeldPacketProbeRequest,
+    timeout: Duration,
+    fold: plurx_core::process::bounded::StdoutFold,
+) -> Result<(), HeldPacketProbeError> {
+    let stdout = PacketProbeStdout::Folded(fold);
+    held_source_packet_probe(source, request, timeout, stdout, false)
+        .await
+        .map(drop)
+}
+
+/// What a packet probe does with the document its child prints.
+enum PacketProbeStdout {
+    /// Return it, refusing one longer than this many bytes.
+    Retained(u64),
+    /// Hand it over as it arrives and return nothing.
+    Folded(plurx_core::process::bounded::StdoutFold),
+}
+
+const PACKET_PROBE_STDERR_MAX_BYTES: u64 = 64 * 1_024;
 
 /// Read packet clocks and payload identity from an independently opened held input.
 pub(crate) async fn held_source_audio_packets(
@@ -1013,7 +1040,7 @@ pub(crate) async fn held_source_audio_packets(
             packet_limit: None,
         },
         timeout,
-        max_stdout_bytes,
+        PacketProbeStdout::Retained(max_stdout_bytes),
         true,
     )
     .await
@@ -1036,7 +1063,7 @@ async fn held_source_packet_probe(
     source: &std::fs::File,
     request: HeldPacketProbeRequest,
     timeout: Duration,
-    max_stdout_bytes: u64,
+    stdout_target: PacketProbeStdout,
     payload_hash: bool,
 ) -> Result<Vec<u8>, HeldPacketProbeError> {
     #[cfg(windows)]
@@ -1121,9 +1148,13 @@ async fn held_source_packet_probe(
         .kill_on_drop(true);
 
     if let Some(input) = input {
+        let (max_stdout_bytes, fold) = match stdout_target {
+            PacketProbeStdout::Retained(max) => (max, None),
+            PacketProbeStdout::Folded(fold) => (PACKET_PROBE_STDERR_MAX_BYTES, Some(fold)),
+        };
         let cap = usize::try_from(max_stdout_bytes.saturating_add(1))
             .map_err(|error| HeldPacketProbeError::Process(error.to_string()))?;
-        let output = brokered_packet_probe_output(&mut command, timeout, cap).await;
+        let output = brokered_packet_probe(&mut command, timeout, cap, fold).await;
         // FFprobe exits successfully when its input ends early, so a failed
         // read leaves a shorter census that looks complete. The input checks
         // the source revision around every read and records any failure.
@@ -1164,8 +1195,15 @@ async fn held_source_packet_probe(
     })?;
     let collect = async {
         tokio::try_join!(
-            read_packet_probe_pipe(stdout, max_stdout_bytes),
-            read_packet_probe_pipe(stderr, 64 * 1_024),
+            async {
+                match stdout_target {
+                    PacketProbeStdout::Retained(max) => read_packet_probe_pipe(stdout, max).await,
+                    PacketProbeStdout::Folded(fold) => fold_packet_probe_pipe(stdout, fold)
+                        .await
+                        .map(|()| Vec::new()),
+                }
+            },
+            read_packet_probe_pipe(stderr, PACKET_PROBE_STDERR_MAX_BYTES),
             async {
                 child.wait().await.map_err(|error| {
                     HeldPacketProbeError::Process(format!("waiting for packet probe: {error}"))
@@ -1223,6 +1261,16 @@ pub(crate) async fn brokered_packet_probe_output(
     timeout: Duration,
     cap: usize,
 ) -> std::io::Result<plurx_core::process::bounded::Output> {
+    brokered_packet_probe(command, timeout, cap, None).await
+}
+
+/// `cap` bounds each retained pipe; with a `fold`, that is stderr alone.
+async fn brokered_packet_probe(
+    command: &mut tokio::process::Command,
+    timeout: Duration,
+    cap: usize,
+    fold: Option<plurx_core::process::bounded::StdoutFold>,
+) -> std::io::Result<plurx_core::process::bounded::Output> {
     use plurx_core::process::{bounded, source_lifetime, ChildWork};
 
     // Only the broker URL is an input. Avoid the daemon's ambient cwd for
@@ -1232,13 +1280,21 @@ pub(crate) async fn brokered_packet_probe_output(
     }
     let manifest = crate::producer_spawn::Descriptors::default()
         .prepare(command, crate::producer_spawn::ChildStdios::CAPTURED)?;
-    source_lifetime::brokered(bounded::output_command_with_descriptors(
-        command,
-        timeout,
-        cap,
-        ChildWork::background("fragment index packet probe"),
-        manifest,
-    ))
+    let work = ChildWork::background("fragment index packet probe");
+    source_lifetime::brokered(async {
+        match fold {
+            Some(fold) => {
+                bounded::output_command_folding_stdout_with_descriptors(
+                    command, timeout, cap, work, manifest, fold,
+                )
+                .await
+            }
+            None => {
+                bounded::output_command_with_descriptors(command, timeout, cap, work, manifest)
+                    .await
+            }
+        }
+    })
     .await
 }
 
