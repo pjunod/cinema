@@ -331,7 +331,11 @@ impl Custody {
                 "original native control close is uncertain",
             ));
         }
-        if self.root.try_wait()?.is_none() || !self.domain.try_close_original()? {
+        if self.root.try_wait()?.is_none() {
+            return Ok(false);
+        }
+        self.domain.root_collected();
+        if !self.domain.try_close_original()? {
             return Ok(false);
         }
         if let Some(pidfd) = self.root.pidfd.take() {
@@ -587,9 +591,12 @@ impl OwnedContainedChild {
 
     #[cfg(test)]
     pub(super) fn try_native_extinction(&mut self) -> io::Result<Option<NativeDomainExtinction>> {
-        self.custody
-            .as_mut()
-            .map_or(Ok(None), |custody| custody.domain.try_extinction())
+        self.custody.as_mut().map_or(Ok(None), |custody| {
+            if custody.root.wait_status.is_some() {
+                custody.domain.root_collected();
+            }
+            custody.domain.try_extinction()
+        })
     }
 }
 

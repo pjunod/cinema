@@ -4969,6 +4969,8 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 # Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
 # the delegated linger test adds one launching thread, two timers and a try_wait.
 "crates/plurx-core/src/process/contained_launch.rs" = 4
+# Test children: an owned exited shell and a running sleep, both waited by their test.
+"crates/plurx-core/src/process/containment/orphans.rs" = 2
 "crates/plurx-core/src/process/fixed_probe.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/macos_wasm.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
@@ -5251,6 +5253,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
 # the delegated linger test adds one launching thread, two timers and a try_wait.
 "crates/plurx-core/src/process/contained_launch.rs" = 9
+# Test-only 5 ms poll until a killed child is a zombie; collection itself has no timer.
+"crates/plurx-core/src/process/containment/orphans.rs" = 1
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 8
 "crates/plurx-core/src/process/fixed_planning_engine/native.rs" = 4
 "crates/plurx-core/src/process/fixed_planning_engine/native/planner.rs" = 3
@@ -7970,6 +7974,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 9
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
+# Test-only: the isolated re-exec, an owned shell, a running sleep and the shell that leaves an orphan.
+"crates/plurx-core/src/process/containment/orphans.rs" = 4
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 1
 "crates/plurx-core/src/process/fixed_probe.rs" = 5
 "crates/plurx-core/src/process/fixed_probe/fixtures.rs" = 1
@@ -8174,6 +8180,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
 # the delegated linger test adds one launching thread, two timers and a try_wait.
 "crates/plurx-core/src/process/contained_launch.rs" = 4
+# Test-only: the same four short-lived children, each waited by its test.
+"crates/plurx-core/src/process/containment/orphans.rs" = 4
 "crates/plurx-core/src/process/fixed_probe.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/fixtures.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/macos_wasm.rs" = 1
@@ -9255,6 +9263,8 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 # Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
 # the delegated linger test adds one launching thread, two timers and a try_wait.
 "crates/plurx-core/src/process/contained_launch.rs" = 8
+# Test-only: owners kill and wait their own children after orphans were collected.
+"crates/plurx-core/src/process/containment/orphans.rs" = 3
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 3
 "crates/plurx-core/src/process/fixed_planning_engine/native.rs" = 2
 "crates/plurx-core/src/process/fixed_planning_engine/native/planner.rs" = 1
@@ -9749,6 +9759,8 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurx-core/src/process/bounded.rs" = 5
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
 "crates/plurx-core/src/process/contained_launch.rs" = 4
+# One production waitid, which collects a leaf's proven orphans as PID 1; one test-only kill of an orphan.
+"crates/plurx-core/src/process/containment/orphans.rs" = 2
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 2
 "crates/plurx-core/src/process/fixed_probe.rs" = 4
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1

@@ -36,6 +36,8 @@ impl NativeDomainLimits {
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod orphans;
+#[cfg(target_os = "linux")]
 pub use linux::{
     NativeDomainCreateFailure, NativeDomainExtinction, NativeDomainIdentity, NativeDomainRoot,
     NativeFactoryCleanupSummary, OwnedNativeDomain,

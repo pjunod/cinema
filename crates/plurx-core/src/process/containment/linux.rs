@@ -1,4 +1,4 @@
-use super::NativeDomainLimits;
+use super::{orphans, NativeDomainLimits};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
@@ -804,6 +804,7 @@ impl CreatedDirectory {
             namespace_identity: self.namespace_identity,
             limits,
             state: EntryState::Ready,
+            root_collected: false,
         }
     }
 }
@@ -1393,6 +1394,7 @@ struct NativeDomainCore {
     namespace_identity: ObjectIdentity,
     limits: NativeDomainLimits,
     state: EntryState,
+    root_collected: bool,
 }
 
 /// A sealed domain has no kernel tasks. Residual charged memory can remain;
@@ -1527,13 +1529,45 @@ impl NativeDomainCore {
         self.empty().map(|_| ())
     }
 
+    /// Whether orphans of this leaf were collected, so that another look at it
+    /// may now find it empty. Entry is sealed and its one root has already been
+    /// collected by that root's owner, so every child of the daemon still in
+    /// this leaf was adopted and has no owner. Until then the root alone keeps
+    /// the leaf occupied, and collecting could take its status.
+    fn collect_orphans(&self) -> io::Result<bool> {
+        if !self.root_collected {
+            return Ok(false);
+        }
+        let mut directory = [0; MAX_CGROUP_PATH_BYTES];
+        let collected =
+            descriptor_path(&self.directory.directory, &mut directory).and_then(|directory| {
+                orphans::collect_as_init(|pid| {
+                    let membership =
+                        read_original(orphans::membership(pid)?, MEMBERSHIP_READ_LIMIT)?;
+                    let name = self.directory.name.to_bytes();
+                    Ok(orphans::names_leaf(&membership, directory, name))
+                })
+            });
+        match collected {
+            Ok(collected) => Ok(collected > 0),
+            Err(error) if lost_close(&error) => Err(error),
+            // This proves nothing about the leaf: it stays occupied and is
+            // looked at again, exactly as if no orphan had been there.
+            Err(error) => {
+                tracing::debug!(target: "plurx_core::adaptive_resources", %error,
+                    "orphans of a native domain were not collected");
+                Ok(false)
+            }
+        }
+    }
+
     pub fn try_extinction(&mut self) -> io::Result<Option<NativeDomainExtinction>> {
         if self.state != EntryState::Sealed {
             return Err(refuse("native entry must be sealed before extinction"));
         }
         self.verify()?;
         self.files.verify_limits(self.limits)?;
-        if !self.empty()? {
+        if !self.empty()? && !(self.collect_orphans()? && self.empty()?) {
             return Ok(None);
         }
         Ok(Some(NativeDomainExtinction {
@@ -1702,6 +1736,13 @@ impl OwnedNativeDomain {
     }
     pub(in crate::process) fn seal_entry(&mut self) {
         self.core_mut().seal_entry();
+    }
+    /// Only the owner of this domain's one root calls this, after its own wait
+    /// returned that root's status.
+    pub(in crate::process) fn root_collected(&mut self) {
+        if let Some(core) = self.core.as_mut() {
+            core.root_collected = true;
+        }
     }
     pub fn request_termination(&mut self) -> io::Result<()> {
         let result = self
