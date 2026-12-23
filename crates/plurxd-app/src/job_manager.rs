@@ -9049,7 +9049,21 @@ impl JobManager {
                 .await
             {
                 Ok(Some(request)) => request,
-                Ok(None) => break,
+                Ok(None) => {
+                    let claimant = plurx_core::store::reader_turns::AnalysisClaimant {
+                        node_id: node_id.clone(),
+                        pipeline_version: engine.clone(),
+                        targeted_only,
+                        cross_node,
+                        excluded_video_identities: excluded,
+                        mode,
+                        now_ms: now,
+                    };
+                    if let Err(error) = self.store.want_reader_for_analysis(claimant).await {
+                        tracing::debug!(%error, "analysis reader want not recorded");
+                    }
+                    break;
+                }
                 Err(error) => {
                     tracing::warn!(%error, "claiming an analysis request");
                     break;

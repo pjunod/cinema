@@ -1390,7 +1390,8 @@ pub(crate) fn remove_empty_post_migration_extensions(connection: &rusqlite::Conn
         }
     }
     // The family handlers depend on the encoded-output ledger that is
-    // removed below. Rewind the maintenance indexes (v168), the unused
+    // removed below. Rewind the reader turns (v169), the
+    // maintenance indexes (v168), the unused
     // unconfirmed binding columns (v167),
     // the empty DV active-area table (v166), the indexes (v165–v163), and
     // the empty native identity (v162). Then rewind DVR paging (v161) and

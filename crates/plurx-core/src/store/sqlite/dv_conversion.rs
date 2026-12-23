@@ -1864,6 +1864,9 @@ mod tests {
             // v168 adds only the maintenance indexes; the source-tail rewind
             // drops them first.
             "CREATE INDEX background_job_waiters_retry_due",
+            // v169 adds the reader turn tables and their charge trigger; the
+            // source-tail rewind drops them first.
+            "CREATE TABLE reader_turn_wants",
         ];
 
         assert!(

@@ -616,6 +616,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("subtitle_translation_index_count", STARTUP),
     ("has_waiter_consumer_index", STARTUP),
     ("has_maintenance_indexes", STARTUP),
+    ("reader_turn_schema", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
     ("dv_active_area_schema", STARTUP),

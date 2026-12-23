@@ -1901,6 +1901,24 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the v169 reader turns. A want lasts a minute and a charge only as
+/// long as wants do, so the rewind discards no durable state.
+fn rewind_reader_turns_to_v168(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("reader turn ordinal");
+    if version != 169 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP TRIGGER reader_turn_charge;
+         DROP TABLE reader_turn_wants;
+         DROP TABLE reader_turn_service;
+         PRAGMA user_version=168;",
+    )
+    .expect("rewind the reader turns");
+}
+
 /// Remove the v168 queue maintenance indexes. Indexes hold no data, so the
 /// rewind discards nothing.
 fn rewind_maintenance_indexes_to_v167(conn: &rusqlite::Connection) {
@@ -2017,6 +2035,7 @@ fn rewind_subtitle_indexes_to_v162(conn: &rusqlite::Connection) {
 /// fixture, after the newer unconfirmed binding columns and subtitle indexes.
 pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
     within_fixture_savepoint(conn, || {
+        rewind_reader_turns_to_v168(conn);
         rewind_maintenance_indexes_to_v167(conn);
         rewind_confirmed_bindings_to_v166(conn);
         rewind_empty_dv_active_area_to_v165(conn);
@@ -2044,8 +2063,8 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: the queue maintenance
-    // indexes (v168), unconfirmed bindings (v167), the DV active-area table (v166), the waiter consumer index
+    // Rewind appended extensions in reverse order: the reader
+    // turns (v169), the queue maintenance indexes (v168), unconfirmed bindings (v167), the DV active-area table (v166), the waiter consumer index
     // (v165), the subtitle scheduling indexes (v164, v163), native identity
     // (v162), then DVR paging (v161) and dispatch (v160), the Activity
     // later-run indexes (v159), then terminal history sweep version 2 (v158),

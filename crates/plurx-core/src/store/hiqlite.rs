@@ -2566,6 +2566,7 @@ impl HiqliteAuthStore {
         store.install_waiter_consumer_index(None).await?;
         store.install_dv_active_area_schema(None).await?;
         store.install_maintenance_indexes(None).await?;
+        store.install_reader_turn_schema(None).await?;
         Ok(store)
     }
 
@@ -2820,7 +2821,8 @@ impl HiqliteAuthStore {
                     self.install_subtitle_translation_indexes(admission).await?;
                     self.install_waiter_consumer_index(admission).await?;
                     self.install_dv_active_area_schema(admission).await?;
-                    return self.install_maintenance_indexes(admission).await;
+                    self.install_maintenance_indexes(admission).await?;
+                    return self.install_reader_turn_schema(admission).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -6212,6 +6214,48 @@ impl HiqliteAuthStore {
         installed?;
         Err(StoreError::Migration(
             "maintenance index install did not settle".into(),
+        ))
+    }
+
+    async fn has_reader_turn_schema(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: every claim reads these tables, so the committed catalog decides.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "reader_turn_schema",
+                super::reader_turns::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|row| (row.name, row.sql))
+            .collect::<Vec<_>>();
+        super::reader_turns::has_schema(&shape)
+    }
+
+    /// Turns at a full disk's readers (standalone v169): two additive tables
+    /// and a trigger on `source_leases`. Installed after the lease objects.
+    async fn install_reader_turn_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_reader_turn_schema().await? {
+            return Ok(());
+        }
+        let statements = super::reader_turns::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.has_reader_turn_schema().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "reader turn schema install did not settle".into(),
         ))
     }
 

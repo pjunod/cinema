@@ -900,8 +900,9 @@ async fn v6_rebuild_preserves_everything() {
     // v166 records each Dolby Vision title's Level 5 active-area outcome.
     // v167 lets AI subtitles bind a digest-holding asset unconfirmed.
     // v168 indexes the queue maintenance pass by what is due.
+    // v169 records turns at a full disk's readers.
     assert_eq!(
-        version, 168,
+        version, 169,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

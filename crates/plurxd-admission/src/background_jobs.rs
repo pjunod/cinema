@@ -437,6 +437,19 @@ impl Drop for BackgroundControllerPayload {
     }
 }
 
+/// Tell the Store that this node could run `jobs` but for taken readers, so
+/// their group gets its turn (`plurx_core::store::reader_turns`). Pass only
+/// jobs this node can execute. A want is a hint: failing to record one costs
+/// a pass, not the work.
+pub async fn want_reader(store: &dyn Store, node_id: &str, jobs: &[String]) {
+    let Ok(now_ms) = unix_ms() else {
+        return;
+    };
+    if let Err(error) = store.want_reader_for_jobs(jobs, node_id, now_ms).await {
+        tracing::debug!(target: "plurxd::background_jobs", %error, "reader want not recorded");
+    }
+}
+
 /// A failed RPC is not a failed claim. Resolve the same identity while the
 /// caller continues holding its local permit; do not try another candidate
 /// merely because the first acknowledgement disappeared.
@@ -452,6 +465,7 @@ pub async fn claim_with_resolution(
     request: ClaimJob,
 ) -> Result<Option<(BackgroundJob, Instant)>, StoreError> {
     let kind = request.kind;
+    let node_id = request.node_id.clone();
     let issued = Instant::now();
     let queue_age = request
         .now_ms
@@ -459,6 +473,11 @@ pub async fn claim_with_resolution(
         .max(0) as u64;
     let mut path = None;
     let result = claim_with_resolution_inner(store, request, &mut path).await;
+    if matches!(result, Ok(None)) {
+        // The caller holds this node's capacity for the job, so a refusal
+        // for want of a reader is the only thing in its way.
+        want_reader(store, &node_id, std::slice::from_ref(&candidate.id)).await;
+    }
     if let Some(ClaimPath::Skipped(block)) = path {
         metrics::claim_skipped(kind, block);
         return result;
@@ -3178,7 +3197,45 @@ pub async fn claim_fragment(
             break;
         }
     }
+    want_fragment_reader(store.as_ref(), node, &eligible_kinds, excluded, worker).await?;
     Ok(None)
+}
+
+/// The listing above leaves out what no reader is free for. Ask for a reader
+/// when the first page of queued work holds something this node can build.
+async fn want_fragment_reader(
+    store: &dyn Store,
+    node: &str,
+    kinds: &[plurx_core::store::background_jobs::JobKind],
+    excluded: &[String],
+    worker: &impl FragmentCompatibility,
+) -> Result<(), StoreError> {
+    use plurx_core::store::background_jobs::{CandidateQuery, JobPayload, MAX_PAGE_SIZE};
+    let page = store
+        .job_candidates(CandidateQuery {
+            node_id: node.into(),
+            kinds: kinds.to_vec(),
+            after: None,
+            now_ms: unix_ms()?,
+            limit: MAX_PAGE_SIZE,
+            admissible_only: false,
+        })
+        .await?;
+    let mut jobs = Vec::new();
+    for candidate in page.jobs {
+        let Ok(payload) = candidate.supported_payload() else {
+            continue;
+        };
+        if let JobPayload::FragmentIndexBuild { cache_key, .. } = &payload {
+            if !excluded.contains(cache_key)
+                && fragment_candidate_compatible(store, &payload, worker).await?
+            {
+                jobs.push(candidate.id);
+            }
+        }
+    }
+    want_reader(store, node, &jobs).await;
+    Ok(())
 }
 
 /// The queued builds of a fragment's other copy identities: same file, same
@@ -3926,6 +3983,45 @@ pub async fn claim_subtitle(
         if cursor.is_none() {
             break;
         }
+    }
+    // The listing leaves out what no reader is free for. A viewer's own
+    // request is live demand and needs no turn.
+    if request_filter.is_none() {
+        let page = store
+            .job_candidates(CandidateQuery {
+                node_id: node.into(),
+                kinds: vec![JobKind::SubtitleExtract],
+                after: None,
+                now_ms: unix_ms()?,
+                limit: MAX_PAGE_SIZE,
+                admissible_only: false,
+            })
+            .await?;
+        let mut jobs = Vec::new();
+        for job in page.jobs {
+            let Ok(JobPayload::SubtitleExtract {
+                file_id,
+                track: None,
+                pipeline_digest: expected,
+                ..
+            }) = job.supported_payload()
+            else {
+                continue;
+            };
+            if expected != pipeline_digest {
+                continue;
+            }
+            let Some(file) = store.get_file(file_id).await? else {
+                continue;
+            };
+            if tokio::fs::File::open(&file.path).await.is_ok() {
+                jobs.push(job.id);
+            }
+            if jobs.len() == 16 {
+                break;
+            }
+        }
+        want_reader(store.as_ref(), node, &jobs).await;
     }
     Ok(None)
 }

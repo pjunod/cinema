@@ -631,6 +631,8 @@ pub(crate) fn install_for_fixture(conn: &rusqlite::Connection) {
         .expect("fixture root resume");
     conn.execute_batch(legacy_root_admission!(published))
         .expect("fixture legacy root admission");
+    conn.execute_batch(super::reader_turns::SCHEMA)
+        .expect("fixture reader turns");
     if !retention {
         conn.execute_batch(
             "DROP TRIGGER background_job_enqueue_command; DROP TRIGGER background_job_maintenance_command;",

@@ -109,7 +109,7 @@ pub(crate) fn analysis_source_capacity_terms(
     now: &str,
     node: &str,
     exclude_self: bool,
-) -> [(&'static str, String); 3] {
+) -> [(&'static str, String); 4] {
     let own = if exclude_self {
         " AND NOT (held.owner_kind='analysis' AND held.work_id=analysis_requests.request_id)"
     } else {
@@ -139,6 +139,27 @@ pub(crate) fn analysis_source_capacity_terms(
                 super::source_leases::maintenance_reader_except(key, node, now, own)
             ),
         ),
+        // Another group of background work is due the reader. Decided once,
+        // at the claim: a read that has started is not taken back.
+        (
+            "background_reader_turn",
+            if exclude_self {
+                "0".to_owned()
+            } else {
+                format!(
+                    r#"(NOT EXISTS (SELECT 1 FROM background_job_waiters viewer
+              WHERE viewer.request_scope = 'playback-analysis'
+                AND viewer.job_id = analysis_requests.request_id
+                AND viewer.state = 'pending' AND viewer.deadline_ms > {now})
+          AND {})"#,
+                    super::reader_turns::other_groups_turn(
+                        key,
+                        super::reader_turns::ANALYSIS_GROUP,
+                        now
+                    )
+                )
+            },
+        ),
     ]
 }
 
@@ -146,14 +167,15 @@ pub(crate) fn analysis_source_capacity_terms(
 /// on `node`. Both Store backends place it in candidate selection and the
 /// fenced claim mutation.
 pub(crate) fn analysis_source_capacity_clause(now: &str, node: &str) -> String {
-    let [foreground, readers, background] =
+    let [foreground, readers, background, turn] =
         analysis_source_capacity_terms(now, node, false).map(|(_, term)| term);
     format!(
         "NOT EXISTS (SELECT 1 FROM analysis_required_resources required
       WHERE required.request_id = analysis_requests.request_id AND (
         {foreground}
         OR {readers}
-        OR {background}))"
+        OR {background}
+        OR {turn}))"
     )
 }
 

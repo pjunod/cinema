@@ -659,6 +659,7 @@ paths = [
   "crates/plurx-core/tests/store_contract.rs",
   "crates/plurx-core/tests/store_contract/dv_title_jobs.rs",
   "crates/plurx-core/tests/store_contract/dv_refit_jobs.rs",
+  "crates/plurx-core/tests/store_contract/reader_turns.rs",
   "crates/plurx-core/tests/store_contract/dv_title_probe_provenance.rs",
   "crates/plurx-core/tests/store_contract/background_jobs.rs",
   "crates/plurx-core/tests/store_contract/formal_publication.rs",
@@ -729,6 +730,7 @@ paths = [
   "crates/plurx-core/src/store/background_job_dispatch.rs",
   "crates/plurx-core/src/store/background_job_dispatch_expand.sql",
   "crates/plurx-core/src/store/background_job_maintenance_indexes.rs",
+  "crates/plurx-core/src/store/reader_turns.rs",
   "crates/plurx-core/src/store/background_job_waiter_indexes.rs",
   "crates/plurxd/tests/cluster_activation.rs",
 ]

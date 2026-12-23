@@ -75,6 +75,9 @@ pub(super) struct RefitTask {
     file_id: i64,
     probe_pipeline: String,
     probe_after: Option<CandidateCursor>,
+    /// The spool of a full fit, which keeps what it decoded and so can give
+    /// its reader up part way. A quick fit keeps nothing and runs through.
+    progress: Option<Spool>,
 }
 
 /// The two fits of a title. They differ in what the helper decodes and in
@@ -543,6 +546,7 @@ impl RefitTask {
             file_id: 0,
             probe_pipeline: String::new(),
             probe_after: None,
+            progress: None,
         }
     }
 
@@ -563,6 +567,18 @@ impl RefitTask {
             if !disk_needs_fit {
                 // Existing stop/execute ownership reaps and yields with the
                 // spool intact. Re-enabling can resume the same identity.
+                return Ok(true);
+            }
+        }
+        if let Some(spool) = &self.progress {
+            // Other background work is due this disk's reader. The next
+            // attempt resumes at the last whole scene.
+            if state
+                .store
+                .reader_turn_is_over(&self.job_id, now_ms())
+                .await?
+                && spool.run_has_new_scene().await
+            {
                 return Ok(true);
             }
         }
@@ -790,6 +806,7 @@ impl RefitLane for NodeLane<'_> {
         let source = claimed_source(source, &job)?;
         let cancel = CancellationToken::new();
         let file_id = file.id;
+        let progress = (Method::of(&source) == Method::Full).then(|| spool_of(state, &source));
         let work = execute(
             state.clone(),
             file,
@@ -813,6 +830,7 @@ impl RefitLane for NodeLane<'_> {
             file_id,
             probe_pipeline: self.probe_pipeline.clone(),
             probe_after: None,
+            progress,
         }))
     }
 }
@@ -898,6 +916,17 @@ pub(super) async fn settle_run(
     }
 }
 
+fn spool_of(state: &ProbeDeps, source: &RefitSource) -> Spool {
+    Spool::new(
+        Spool::root(state.transcode.runtime_cache_dir()),
+        source.file_id,
+        source.source_size,
+        source.source_mtime,
+        source.video_index,
+        &source.helper_identity,
+    )
+}
+
 /// How an interrupted attempt settles. A preemption that kept new scenes
 /// yields (the next attempt resumes there); one that kept nothing new adds
 /// to a stall count, and past [`MAX_STALLED_YIELDS`] it retries instead. A
@@ -960,14 +989,7 @@ pub(super) async fn execute(
     let admission = Arc::new(admission);
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
-    let spool = Spool::new(
-        Spool::root(state.transcode.runtime_cache_dir()),
-        source.file_id,
-        source.source_size,
-        source.source_mtime,
-        source.video_index,
-        &source.helper_identity,
-    );
+    let spool = spool_of(&state, &source);
     let kept_before = spool.partial().await.len();
     let source_version = crate::fragment_index_cluster::inspect_source(&file)
         .await

@@ -93,6 +93,46 @@ impl Pair {
         job.id
     }
 
+    /// The same film, in a library of its own, on both stores.
+    async fn film(&self) -> i64 {
+        use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
+        let mut ids = Vec::new();
+        for store in [
+            &self.sqlite as &dyn plurx_core::store::Store,
+            &self.replica as &dyn plurx_core::store::Store,
+        ] {
+            let library = store
+                .create_library(&NewLibrary {
+                    name: "Turns".into(),
+                    paths: vec!["/turns".into()],
+                    kind: LibraryKind::Movies,
+                    anime: false,
+                })
+                .await
+                .expect("library");
+            let item = store
+                .insert_item(&NewItem {
+                    library_id: library.id,
+                    kind: ItemKind::Movie,
+                    parent_id: None,
+                    title: "Turns".into(),
+                    year: None,
+                    season_number: None,
+                    episode_number: None,
+                })
+                .await
+                .expect("item");
+            ids.push(
+                store
+                    .upsert_file(item, "/turns/film.mkv", 100, 1, &ProbeResult::default())
+                    .await
+                    .expect("file"),
+            );
+        }
+        assert_eq!(ids[0], ids[1], "both stores number the film alike");
+        ids[0]
+    }
+
     async fn hold_source(&self, job: &str) {
         self.raw(&format!(
             "INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,
@@ -286,6 +326,31 @@ async fn scenario(root: &Path) {
     .await;
     pair.assert_blocked(&claim(&job, 0, fragment), ClaimBlock::MaintenanceReader)
         .await;
+
+    // Another group of background work wants the disk and had less of it.
+    let film = pair.film().await;
+    let turn = pair.job(film).await;
+    let key: String = pair
+        .db
+        .query_row(
+            "SELECT resource_key FROM background_job_required_resources WHERE job_id=?1 AND resource_key LIKE 'source_io:%'",
+            [&turn],
+            |row| row.get(0),
+        )
+        .expect("the film's disk");
+    pair.raw("DELETE FROM source_leases WHERE owner_kind='job'")
+        .await;
+    pair.raw(&format!(
+        "INSERT INTO reader_turn_wants VALUES('{key}','dv',{NOW})"
+    ))
+    .await;
+    pair.raw(&format!(
+        "INSERT INTO reader_turn_service VALUES('{key}','analysis',1)"
+    ))
+    .await;
+    pair.assert_blocked(&claim(&turn, 0, fragment), ClaimBlock::Turn)
+        .await;
+    pair.raw("DELETE FROM reader_turn_wants").await;
 
     // Admissible: both propose, and both win.
     pair.raw("DELETE FROM source_leases WHERE owner_kind='job'")

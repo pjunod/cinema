@@ -1186,6 +1186,18 @@ macro_rules! claim_maintenance_admission {
             concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ")")), ")") };
 }
 
+/// Kinds of background work take turns at a full root or domain
+/// (`reader_turns`). Work with live demand ignores them.
+macro_rules! claim_turn_admission {
+    ($job:literal) => { concat!(
+        "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
+        " AND ",
+        super::reader_turns::claim_reader_turn!("required.resource_key",
+            super::reader_turns::reader_turn_group!("background_jobs.kind"), "json_extract($1,'$.now_ms')"),
+        " AND NOT ",
+        live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current), ")") };
+}
+
 pub(super) const CLAIM_SQL: &str = concat!(
     r#"
 UPDATE background_jobs SET
@@ -1221,6 +1233,8 @@ WHERE "#,
   -- durable consumer ownership, never the job's caller-supplied priority.
   AND "#,
     claim_maintenance_admission!("json_extract($1, '$.job_id')"),
+    "\n  AND ",
+    claim_turn_admission!("json_extract($1, '$.job_id')"),
     "\n"
 );
 
@@ -1353,15 +1367,18 @@ pub enum ClaimBlock {
     SourceHolders,
     /// The last node/domain reader is reserved for live demand.
     MaintenanceReader,
+    /// Another group of background work wants the reader and had less of it.
+    Turn,
 }
 
 impl ClaimBlock {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::State,
         Self::KindDemand,
         Self::ForegroundWindow,
         Self::SourceHolders,
         Self::MaintenanceReader,
+        Self::Turn,
     ];
 
     #[must_use]
@@ -1372,6 +1389,7 @@ impl ClaimBlock {
             Self::ForegroundWindow => "foreground_window",
             Self::SourceHolders => "source_holders",
             Self::MaintenanceReader => "maintenance_reader",
+            Self::Turn => "turn",
         }
     }
 }
@@ -1414,7 +1432,10 @@ const CLAIM_VERDICT_SQL: &str = concat!(
     r#"), 0) AS holders_ok,
   COALESCE(("#,
     claim_maintenance_admission!("json_extract($1, '$.job_id')"),
-    r#"), 0) AS reader_ok
+    r#"), 0) AS reader_ok,
+  COALESCE(("#,
+    claim_turn_admission!("json_extract($1, '$.job_id')"),
+    r#"), 0) AS turn_ok
 FROM background_jobs
 WHERE id = json_extract($1, '$.job_id')
   AND kind = json_extract($1, '$.kind') AND payload_version = json_extract($1, '$.payload_version')
@@ -1424,7 +1445,7 @@ WHERE id = json_extract($1, '$.job_id')
   AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'internal.cluster_job_owner_removed.' || json_extract($1, '$.node_id')))
 SELECT json_object('block', CASE WHEN NOT state_ok THEN 'state' WHEN NOT kind_ok THEN 'kind_demand'
     WHEN NOT foreground_ok THEN 'foreground_window' WHEN NOT holders_ok THEN 'source_holders'
-    WHEN NOT reader_ok THEN 'maintenance_reader' END,
+    WHEN NOT reader_ok THEN 'maintenance_reader' WHEN NOT turn_ok THEN 'turn' END,
   'kind_demand', json(CASE WHEN kind_ok THEN 'true' ELSE 'false' END)) AS result_json
 FROM groups"#
 );
@@ -1449,8 +1470,36 @@ const CANDIDATE_ADMISSION_SQL: &str = concat!(
     claim_holder_admission!("background_jobs.id"),
     "\n  AND ",
     claim_maintenance_admission!("background_jobs.id"),
+    "\n  AND ",
+    claim_turn_admission!("background_jobs.id"),
     ")"
 );
+
+/// The keys on which the asked jobs (`$1.jobs`) wait for a reader, with
+/// their group, for [`BackgroundJobStore::want_reader_for_jobs`]: due work
+/// this node could claim but for taken readers or another group's turn.
+/// Keys whose want is fresh are left out.
+fn wanted_job_keys_sql() -> String {
+    let now = "json_extract($1,'$.now_ms')";
+    let group = super::reader_turns::reader_turn_group!("background_jobs.kind");
+    let key = "required.resource_key";
+    format!(
+        "SELECT DISTINCT json_object('key',{key},'grp',{group}) AS result_json
+        FROM background_jobs JOIN background_job_required_resources required ON required.job_id=background_jobs.id
+        WHERE background_jobs.id IN (SELECT value FROM json_each($1,'$.jobs')) AND {group} IS NOT NULL
+          AND {blocked} AND {stale} AND NOT {live} AND {admissible}",
+        blocked = super::reader_turns::blocked_key(key, group, "json_extract($1,'$.node_id')", now),
+        stale = super::reader_turns::want_is_stale(key, group, now),
+        live = live_job_interest!("background_jobs.id", "0", "json_extract($1,'$.now_ms')", current),
+        admissible = concat!(
+            claim_kind_demand!(),
+            "\n  AND ",
+            claim_state!(),
+            "\n  AND ",
+            claim_foreground_admission!("background_jobs.id")
+        ),
+    )
+}
 
 /// What every listing requires of a job, on either backend and whether or
 /// not the caller asked for an admissible listing: the subtitle-extraction
@@ -4524,6 +4573,24 @@ pub trait BackgroundJobStore: Send + Sync {
         node_id: &str,
         now_ms: i64,
     ) -> Result<Option<ClaimVerdict>, StoreError>;
+    /// Record that this node could run the asked jobs but for taken readers,
+    /// so their group gets its turn (`reader_turns`). Ask only for jobs this
+    /// node can execute: a want holds a free reader for up to a minute.
+    /// Whether anything was recorded.
+    async fn want_reader_for_jobs(
+        &self,
+        jobs: &[String],
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// [`Self::want_reader_for_jobs`] for the analysis requests this node's
+    /// claim would take. Asked after a claim that found none.
+    async fn want_reader_for_analysis(
+        &self,
+        claimant: super::reader_turns::AnalysisClaimant,
+    ) -> Result<bool, StoreError>;
+    /// Whether a running job has used up its turn at a contended reader.
+    async fn reader_turn_is_over(&self, job_id: &str, now_ms: i64) -> Result<bool, StoreError>;
     /// Read the durable claim predicates for one operator-requested job and node.
     async fn explain_job_claim(
         &self,
@@ -7617,6 +7684,42 @@ LIMIT 1
         };
         request.validate()?;
         Ok(local_claim_verdict(self, &encode(&request)?).await)
+    }
+
+    async fn want_reader_for_jobs(
+        &self,
+        jobs: &[String],
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        if jobs.is_empty() {
+            return Ok(false);
+        }
+        if jobs.len() > MAX_PAGE_SIZE
+            || jobs.iter().any(|job| uuid::Uuid::parse_str(job).is_err())
+            || !identifier(node_id)
+            || now_ms < 0
+        {
+            return Err(invalid("invalid reader want"));
+        }
+        super::reader_turns::record(
+            self,
+            wanted_job_keys_sql(),
+            &serde_json::json!({"jobs": jobs, "node_id": node_id, "now_ms": now_ms}),
+            now_ms,
+        )
+        .await
+    }
+
+    async fn want_reader_for_analysis(
+        &self,
+        claimant: super::reader_turns::AnalysisClaimant,
+    ) -> Result<bool, StoreError> {
+        super::reader_turns::want_for_analysis(self, claimant).await
+    }
+
+    async fn reader_turn_is_over(&self, job_id: &str, now_ms: i64) -> Result<bool, StoreError> {
+        super::reader_turns::slice_over(self, job_id, now_ms).await
     }
 
     async fn explain_job_claim(

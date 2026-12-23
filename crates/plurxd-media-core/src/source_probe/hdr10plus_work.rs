@@ -168,6 +168,12 @@ impl Hdr10PlusTask {
             .await?
             .is_some_and(|verdict| verdict.block.is_some())
         {
+            crate::background_jobs::want_reader(
+                state.store.as_ref(),
+                &state.node_id,
+                std::slice::from_ref(&job.id),
+            )
+            .await;
             return Ok(None);
         }
         let Some((job, deadline)) = claim_with_resolution(

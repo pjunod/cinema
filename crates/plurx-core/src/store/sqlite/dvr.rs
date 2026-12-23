@@ -1756,7 +1756,10 @@ mod recording_page_tests {
                 // and core schema (v167), the empty
                 // DV active-area table (v166), and the indexes through v161.
                 connection.execute_batch(
-                    "DROP INDEX background_job_waiters_retry_due;
+                    "DROP TRIGGER reader_turn_charge;
+                     DROP TABLE reader_turn_wants;
+                     DROP TABLE reader_turn_service;
+                     DROP INDEX background_job_waiters_retry_due;
                      DROP INDEX background_job_waiters_receipt_due;
                      DROP INDEX background_job_waiters_settled_at;
                      DROP INDEX background_job_waiters_delivery;
