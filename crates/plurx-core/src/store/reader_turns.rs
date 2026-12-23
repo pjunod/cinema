@@ -25,20 +25,25 @@ pub const WANT_REFRESH_MS: i64 = 20_000;
 /// A group is charged at most this much above the least-served group that
 /// wants the key.
 pub const MAX_LEAD_MS: i64 = 1_800_000;
+/// What starting to read costs, whatever the work's length.
+pub const START_MS: i64 = 10_000;
 /// A full F+ fit held this long gives the reader up when it is another
 /// group's turn.
 pub const SLICE_MS: i64 = 1_200_000;
 
 /// The scheduling group of a job kind: the Activity page's group, for the
 /// three groups whose workers record wants. `NULL` for the others, which are
-/// neither charged nor refused: a library scan has turns of its own, and
-/// output preparation learns of work only once a reader is free.
+/// neither charged nor refused: a library scan has turns of its own, output
+/// preparation learns of work only once a reader is free, and a probe of a
+/// new file is seconds long and may already interrupt Dolby Vision work.
 macro_rules! reader_turn_group {
     ($kind:literal) => {
         concat!(
-            "NULLIF(NULLIF(NULLIF(",
+            "(CASE WHEN ",
+            $kind,
+            "='media_probe' THEN NULL ELSE NULLIF(NULLIF(NULLIF(",
             $crate::store::background_jobs_observation::job_group_sql!($kind),
-            ",'library'),'prep'),'housekeeping')"
+            ",'library'),'prep'),'housekeeping') END)"
         )
     };
 }
@@ -80,9 +85,46 @@ pub(crate) fn other_groups_turn(key: &str, group: &str, now: &str) -> String {
 /// The group of analysis requests, as an SQL literal.
 pub(crate) const ANALYSIS_GROUP: &str = "'analysis'";
 
-/// The charge uses only the lease's own times, so every replica computes the
-/// same rows. The tail of an abandoned lease is never renewed and never
-/// charged. With nobody else waiting, a key keeps no record.
+/// One charge of `$ms` to the owner of lease `NEW`. It uses only the lease's
+/// own times, so every replica computes the same rows. The tail of an
+/// abandoned lease is never renewed and never charged. With nobody else
+/// waiting, a key keeps no record. The last statement keeps every group, not
+/// only the holder, within the lead of the least-served other group that
+/// waits, so a group that starts waiting late is not owed the whole past.
+macro_rules! reader_turn_charge {
+    ($ms:literal) => {
+        concat!(
+            r#"
+  DELETE FROM reader_turn_wants WHERE wanted_at_ms<=NEW.renewed_at_ms-60000;
+  DELETE FROM reader_turn_service WHERE NOT EXISTS(
+    SELECT 1 FROM reader_turn_wants want WHERE want.resource_key=reader_turn_service.resource_key);
+  INSERT INTO reader_turn_service(resource_key,grp,served_ms)
+  SELECT held.resource_key,held.grp,held.ms FROM (
+    SELECT lease_key.value AS resource_key,
+      CASE NEW.owner_kind WHEN 'analysis' THEN 'analysis' ELSE "#,
+            reader_turn_group!("json_extract(NEW.owner_json,'$.job_kind')"),
+            r#" END AS grp,
+      "#,
+            $ms,
+            r#" AS ms
+    FROM json_each(NEW.resource_keys_json) lease_key) held
+  WHERE held.grp IS NOT NULL AND held.resource_key LIKE 'source_io:%'
+    AND EXISTS(SELECT 1 FROM reader_turn_wants want
+      WHERE want.resource_key=held.resource_key AND want.grp!=held.grp)
+  ON CONFLICT(resource_key,grp) DO UPDATE SET served_ms=reader_turn_service.served_ms+excluded.served_ms;
+  UPDATE reader_turn_service SET served_ms=MIN(served_ms,COALESCE(
+    1800000+(SELECT MIN(COALESCE(other.served_ms,0)) FROM reader_turn_wants want
+      LEFT JOIN reader_turn_service other ON other.resource_key=want.resource_key AND other.grp=want.grp
+      WHERE want.resource_key=reader_turn_service.resource_key AND want.grp!=reader_turn_service.grp),served_ms))
+  WHERE resource_key IN (SELECT value FROM json_each(NEW.resource_keys_json));
+END;
+"#
+        )
+    };
+}
+
+/// A start costs [`START_MS`] and a renewal the time since the last one, so
+/// work that ends before its first renewal is not free.
 pub(crate) const SCHEMA: &str = concat!(
     r#"
 CREATE TABLE reader_turn_wants (
@@ -99,32 +141,18 @@ CREATE TABLE reader_turn_service (
   PRIMARY KEY(resource_key,grp)
 ) STRICT;
 -- next statement
+CREATE TRIGGER reader_turn_start AFTER INSERT ON source_leases
+WHEN NEW.phase='active' AND NEW.owner_kind IN ('job','analysis')
+  AND EXISTS(SELECT 1 FROM reader_turn_wants)
+BEGIN"#,
+    reader_turn_charge!("10000"),
+    r#"-- next statement
 CREATE TRIGGER reader_turn_charge AFTER UPDATE OF renewed_at_ms ON source_leases
 WHEN OLD.phase='active' AND NEW.phase='active' AND NEW.owner_kind IN ('job','analysis')
   AND NEW.renewed_at_ms>OLD.renewed_at_ms
   AND EXISTS(SELECT 1 FROM reader_turn_wants)
-BEGIN
-  DELETE FROM reader_turn_wants WHERE wanted_at_ms<=NEW.renewed_at_ms-60000;
-  DELETE FROM reader_turn_service WHERE NOT EXISTS(
-    SELECT 1 FROM reader_turn_wants want WHERE want.resource_key=reader_turn_service.resource_key);
-  INSERT INTO reader_turn_service(resource_key,grp,served_ms)
-  SELECT held.resource_key,held.grp,held.ms FROM (
-    SELECT lease_key.value AS resource_key,
-      CASE NEW.owner_kind WHEN 'analysis' THEN 'analysis' ELSE "#,
-    reader_turn_group!("json_extract(NEW.owner_json,'$.job_kind')"),
-    r#" END AS grp,
-      MIN(NEW.renewed_at_ms-OLD.renewed_at_ms,300000) AS ms
-    FROM json_each(NEW.resource_keys_json) lease_key) held
-  WHERE held.grp IS NOT NULL AND held.resource_key LIKE 'source_io:%'
-    AND EXISTS(SELECT 1 FROM reader_turn_wants want
-      WHERE want.resource_key=held.resource_key AND want.grp!=held.grp)
-  ON CONFLICT(resource_key,grp) DO UPDATE SET served_ms=MIN(
-    reader_turn_service.served_ms+excluded.served_ms,
-    1800000+(SELECT MIN(COALESCE(other.served_ms,0)) FROM reader_turn_wants want
-      LEFT JOIN reader_turn_service other ON other.resource_key=want.resource_key AND other.grp=want.grp
-      WHERE want.resource_key=excluded.resource_key AND want.grp!=excluded.grp));
-END;
-"#
+BEGIN"#,
+    reader_turn_charge!("MIN(NEW.renewed_at_ms-OLD.renewed_at_ms,300000)"),
 );
 
 /// The SQLite schema version whose migration creates the objects.
@@ -135,7 +163,7 @@ pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE nam
 /// The table the trigger fires on.
 const DEPENDENCIES: &str = "CREATE TABLE source_leases(owner_kind TEXT,owner_json TEXT,resource_keys_json TEXT,phase TEXT,renewed_at_ms INTEGER);";
 
-const _: () = assert!(WANT_MS == 60_000 && MAX_LEAD_MS == 1_800_000);
+const _: () = assert!(WANT_MS == 60_000 && MAX_LEAD_MS == 1_800_000 && START_MS == 10_000);
 
 #[cfg(any(feature = "hiqlite-store", test))]
 pub(crate) fn statements() -> Vec<String> {
@@ -208,6 +236,20 @@ pub(crate) fn want_is_stale(key: &str, group: &str, now: &str) -> String {
     )
 }
 
+/// The keys on which `group` has to wait now and has no fresh want, as the
+/// table `wanted(resource_key)`. Only a key someone holds or was charged for
+/// can be one, so an idle fleet reads a handful of leases and stops here.
+pub(crate) fn wanted_keys_cte(group: &str, node: &str, now: &str) -> String {
+    format!(
+        "contended AS (SELECT held_key.value AS resource_key FROM source_leases held,json_each(held.resource_keys_json) held_key
+            UNION SELECT resource_key FROM source_lease_effective_resources
+            UNION SELECT resource_key FROM reader_turn_service),
+          wanted AS MATERIALIZED (SELECT resource_key FROM contended WHERE {} AND {})",
+        blocked_key("contended.resource_key", group, node, now),
+        want_is_stale("contended.resource_key", group, now),
+    )
+}
+
 #[derive(serde::Deserialize)]
 struct Blocked {
     key: String,
@@ -267,14 +309,13 @@ pub struct AnalysisClaimant {
     pub now_ms: i64,
 }
 
-/// The blocking keys of one request the claimant's claim would take but for
+/// The blocking keys of the requests the claimant's claim would take but for
 /// a reader. The filter is the claim's own, so nothing it could not run
 /// records a want.
 fn wanted_analysis_keys_sql(claimant: &AnalysisClaimant) -> String {
     use super::fragment_index_cluster as analysis;
     let now = "json_extract($1,'$.now_ms')";
     let node = "json_extract($1,'$.node_id')";
-    let key = "required.resource_key";
     let engine = "json_extract($1,'$.pipeline_version')";
     let untargeted = if claimant.targeted_only {
         "0"
@@ -286,25 +327,20 @@ fn wanted_analysis_keys_sql(claimant: &AnalysisClaimant) -> String {
     } else {
         "0".to_owned()
     };
-    let wanted = format!(
-        "{} AND {}",
-        blocked_key(key, ANALYSIS_GROUP, node, now),
-        want_is_stale(key, ANALYSIS_GROUP, now)
-    );
     format!(
-        "SELECT json_object('key',{key},'grp',{ANALYSIS_GROUP}) AS result_json
-        FROM analysis_required_resources required
-        WHERE {wanted} AND required.request_id=(SELECT request_id FROM analysis_requests
+        "WITH {wanted}
+        SELECT json_object('key',wanted.resource_key,'grp',{ANALYSIS_GROUP}) AS result_json FROM wanted
+        WHERE EXISTS (SELECT 1 FROM analysis_requests
           WHERE (target_node_id = {node} OR {untargeted} OR {cross})
             AND {component} AND state = 'queued' AND not_before_ms <= {now}
             AND ({engine} IS NULL OR component <> 'fragment_index' OR pipeline_version = {engine})
             AND pipeline_version NOT LIKE 'coordination-contract:%'
+            AND EXISTS (SELECT 1 FROM analysis_required_resources required
+              WHERE required.request_id = analysis_requests.request_id AND required.resource_key = wanted.resource_key)
             AND {turn} AND {exclusion} AND {unpaused} AND NOT {viewer}
             AND NOT EXISTS (SELECT 1 FROM analysis_required_resources required
-              WHERE required.request_id = analysis_requests.request_id AND {foreground})
-            AND EXISTS (SELECT 1 FROM analysis_required_resources required
-              WHERE required.request_id = analysis_requests.request_id AND {wanted})
-          LIMIT 1)",
+              WHERE required.request_id = analysis_requests.request_id AND {foreground}))",
+        wanted = wanted_keys_cte(ANALYSIS_GROUP, node, now),
         component = claimant.mode.component_clause(),
         turn = analysis::analysis_file_turn_clause(now),
         exclusion = analysis::analysis_executor_exclusion_clause(
@@ -314,7 +350,7 @@ fn wanted_analysis_keys_sql(claimant: &AnalysisClaimant) -> String {
         unpaused =
             super::background_jobs_observation::analysis_lane_unpaused_sql("analysis_requests", now),
         viewer = analysis::analysis_live_viewer_clause(now),
-        foreground = super::source_leases::foreground_window(key, now),
+        foreground = super::source_leases::foreground_window("required.resource_key", now),
     )
 }
 
@@ -376,4 +412,134 @@ pub(super) async fn slice_over<T: QueueSql + ?Sized>(
         .map(|row| decode(row))
         .transpose()
         .map(Option::unwrap_or_default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DISK: &str = "source_io:disk";
+
+    struct Disk {
+        conn: rusqlite::Connection,
+        now: i64,
+    }
+
+    impl Disk {
+        fn new() -> Self {
+            let conn = rusqlite::Connection::open_in_memory().expect("fixture");
+            conn.execute_batch(DEPENDENCIES).expect("leases");
+            conn.execute_batch(SCHEMA).expect("reader turns");
+            Self { conn, now: 1 }
+        }
+
+        fn want(&self, group: &str) {
+            self.conn
+                .execute(
+                    "INSERT INTO reader_turn_wants VALUES(?1,?2,?3)
+                     ON CONFLICT DO UPDATE SET wanted_at_ms=excluded.wanted_at_ms",
+                    rusqlite::params![DISK, group, self.now],
+                )
+                .expect("want");
+        }
+
+        /// `kind` holds the reader for `ms`, renewing every 10 s.
+        fn hold(&mut self, kind: &str, ms: i64, waiting: &[&str]) {
+            for group in waiting {
+                self.want(group);
+            }
+            self.conn
+                .execute(
+                    "INSERT INTO source_leases VALUES('job',json_object('job_kind',?1),json_array(?2),'active',?3)",
+                    rusqlite::params![kind, DISK, self.now],
+                )
+                .expect("claim");
+            let end = self.now + ms;
+            while self.now + 10_000 <= end {
+                self.now += 10_000;
+                for group in waiting {
+                    self.want(group);
+                }
+                self.conn
+                    .execute("UPDATE source_leases SET renewed_at_ms=?1", [self.now])
+                    .expect("renew");
+            }
+            self.now = end;
+            self.conn
+                .execute("DELETE FROM source_leases", [])
+                .expect("release");
+        }
+
+        fn served(&self, group: &str) -> i64 {
+            self.conn
+                .query_row(
+                    "SELECT COALESCE(SUM(served_ms),0) FROM reader_turn_service WHERE grp=?1",
+                    [group],
+                    |row| row.get(0),
+                )
+                .expect("served")
+        }
+
+        fn refused(&self, group: &str) -> bool {
+            let sql = format!(
+                "SELECT {}",
+                other_groups_turn(&format!("'{DISK}'"), &format!("'{group}'"), &self.now.to_string())
+            );
+            self.conn
+                .query_row(&sql, [], |row| row.get(0))
+                .expect("turn")
+        }
+    }
+
+    #[test]
+    fn a_group_that_waits_late_is_owed_only_the_lead() {
+        let mut disk = Disk::new();
+        for _ in 0..24 {
+            disk.hold("dv_refit", 1_800_000, &["analysis"]);
+            disk.hold("fragment_index_build", 1_800_000, &["dv"]);
+        }
+        assert!(disk.served("dv") > MAX_LEAD_MS && disk.served("analysis") > MAX_LEAD_MS);
+        disk.hold("subtitle_extract", 10_000, &["dv", "analysis", "subtitles"]);
+        let behind = disk.served("subtitles");
+        for group in ["dv", "analysis"] {
+            assert!(disk.refused(group), "{group} waits for the newcomer");
+            assert_eq!(disk.served(group), behind + MAX_LEAD_MS, "{group}");
+        }
+        disk.hold(
+            "subtitle_extract",
+            MAX_LEAD_MS + 20_000,
+            &["dv", "analysis", "subtitles"],
+        );
+        assert!(!disk.refused("dv"), "the lead is the longest exclusion");
+    }
+
+    #[test]
+    fn work_shorter_than_a_renewal_is_charged_its_start() {
+        let mut disk = Disk::new();
+        disk.hold("dv_levels_scan", 60_000, &["analysis"]);
+        assert!(disk.refused("dv"));
+        let mut starts = 0;
+        while disk.refused("dv") {
+            disk.hold("fragment_index_build", 5_000, &["dv", "analysis"]);
+            starts += 1;
+            assert!(starts < 20, "short builds starve the other group");
+        }
+        assert_eq!(starts, 6);
+    }
+
+    #[test]
+    fn exempt_kinds_and_uncontended_disks_keep_no_record() {
+        let mut disk = Disk::new();
+        for kind in ["media_probe", "library_scan", "encoded_output_prepare"] {
+            disk.hold(kind, 60_000, &["dv"]);
+        }
+        disk.hold("dv_refit", 60_000, &["dv"]);
+        let rows: i64 = disk
+            .conn
+            .query_row("SELECT count(*) FROM reader_turn_service", [], |row| {
+                row.get(0)
+            })
+            .expect("service rows");
+        assert_eq!(rows, 0);
+    }
 }

@@ -1062,17 +1062,33 @@ async fn stalled_yields_are_bounded() {
         }),
         _ => None,
     };
-    assert_eq!(stalled(interrupted(&job, 0, 0)), Some(1));
+    assert_eq!(stalled(interrupted(&job, "node-a", 0, 0)), Some(1));
     job.checkpoint = Some(serde_json::json!({ "refit_stalled_yields": 3 }));
     assert_eq!(
-        stalled(interrupted(&job, 2, 5)),
+        stalled(interrupted(&job, "node-a", 2, 5)),
         Some(0),
         "progress resets it"
     );
-    assert_eq!(stalled(interrupted(&job, 2, 2)), Some(4));
+    let JobSettlement::Yield { checkpoint, .. } = interrupted(&job, "node-a", 2, 5) else {
+        panic!("progress yields");
+    };
+    let mut kept = job.clone();
+    kept.checkpoint = checkpoint;
+    let now = now_ms();
+    assert!(
+        kept_elsewhere(&kept, "node-b", now),
+        "another node would decode the kept scenes again"
+    );
+    assert!(!kept_elsewhere(&kept, "node-a", now));
+    assert!(
+        !kept_elsewhere(&kept, "node-b", now + 3 * 60 * 60 * 1000),
+        "a node that stays away does not keep the job"
+    );
+    assert!(!kept_elsewhere(&job, "node-b", now));
+    assert_eq!(stalled(interrupted(&job, "node-a", 2, 2)), Some(4));
     job.checkpoint = Some(serde_json::json!({ "refit_stalled_yields": MAX_STALLED_YIELDS }));
     assert!(matches!(
-        interrupted(&job, 2, 2),
+        interrupted(&job, "node-a", 2, 2),
         JobSettlement::Retry { error_code, .. } if error_code == "refit_preempted"
     ));
     active.finish().await;
@@ -2049,7 +2065,7 @@ async fn a_titles_full_fit_waits_for_its_delayed_quick_one_but_not_for_ever() {
     let quick = quick_source(&quick_demand(&fx.store, file.id).await.expect("demand"));
     let (job, active) = attempt(&fx.store, &quick).await;
     let before = now_ms();
-    let settlement = interrupted(&job, 0, 0);
+    let settlement = interrupted(&job, "node-a", 0, 0);
     let JobSettlement::Yield { not_before_ms, .. } = &settlement else {
         panic!("{settlement:?}");
     };
@@ -2087,7 +2103,7 @@ async fn a_titles_full_fit_waits_for_its_delayed_quick_one_but_not_for_ever() {
     for stalled in [MAX_STALLED_YIELDS, 500] {
         job.checkpoint = Some(serde_json::json!({ "refit_stalled_yields": stalled }));
         let before = now_ms();
-        let settlement = interrupted(&job, 0, 0);
+        let settlement = interrupted(&job, "node-a", 0, 0);
         let JobSettlement::Yield {
             not_before_ms,
             checkpoint,

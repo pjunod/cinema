@@ -167,7 +167,25 @@ async fn kinds_of_background_work_take_turns_at_a_full_disk_on_every_backend() {
             !want(store, &not_due, START).await,
             "{backend}: work that is not due reserves nothing"
         );
+        let waiting = |now_ms: i64| async move {
+            store
+                .jobs_waiting_for_reader(JobKind::FragmentIndexBuild, NODE, now_ms)
+                .await
+                .expect("waiting jobs")
+                .into_iter()
+                .map(|wait| wait.job.id)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(
+            waiting(START).await,
+            [index.clone(), later.clone()].into(),
+            "{backend}: due builds on the full disk"
+        );
         assert!(want(store, &index, START).await, "{backend}");
+        assert!(
+            waiting(START).await.is_empty(),
+            "{backend}: a fresh want ends the search"
+        );
         assert!(
             !want(store, &later, START + WANT_REFRESH_MS - 1).await,
             "{backend}: a group writes a fresh want once"
@@ -235,28 +253,36 @@ async fn kinds_of_background_work_take_turns_at_a_full_disk_on_every_backend() {
 async fn analysis_requests_take_turns_and_a_viewer_does_not_wait_on_every_backend() {
     for_each_backend(|store, backend| async move {
         let disk = film(&store, "request-turns").await;
+        let elsewhere = film(&store, "request-elsewhere").await;
         let store = store.as_ref();
         let index = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
         let levels = queue(store, JobKind::DvLevelsScan, disk, START).await;
-        let request = store
-            .enqueue_analysis_request(&NewAnalysisRequest {
-                request_id: "turn-request".into(),
-                file_id: disk,
+        let second = queue(store, JobKind::DvLevelsScan, elsewhere, START).await;
+        let request = |name: &str, file_id: i64| NewAnalysisRequest {
+                request_id: name.into(),
+                file_id,
                 source_size: 10_000,
                 source_mtime: 1,
                 component: "fragment_index".into(),
                 pipeline_version: "b".repeat(64),
                 video_identity: String::new(),
-                requested_generation: "turn-request".into(),
+                requested_generation: name.into(),
                 priority: "normal".into(),
                 trigger: "background".into(),
                 force_rebuild: false,
                 target_node_id: NODE.into(),
                 not_before_ms: START,
                 created_at_ms: START,
-            })
+        };
+        store
+            .enqueue_analysis_request(&request("turn-elsewhere", elsewhere))
+            .await
+            .expect("request on the second disk");
+        let request = store
+            .enqueue_analysis_request(&request("turn-request", disk))
             .await
             .expect("request");
+        let _second = claim(store, &second, START).await.expect("second disk");
         let claimant = |now_ms: i64, pipeline: &str| AnalysisClaimant {
             node_id: NODE.into(),
             pipeline_version: Some(pipeline.repeat(64)),
@@ -280,6 +306,13 @@ async fn analysis_requests_take_turns_and_a_viewer_does_not_wait_on_every_backen
                 .await
                 .expect("want"),
             "{backend}"
+        );
+        assert!(
+            !store
+                .want_reader_for_analysis(claimant(START, "b"))
+                .await
+                .expect("want"),
+            "{backend}: one pass asks on every full disk"
         );
         assert!(want(store, &levels, START).await, "{backend}");
         let token = renew(store, token, START + 20_000).await;

@@ -1501,6 +1501,47 @@ fn wanted_job_keys_sql() -> String {
     )
 }
 
+/// At most [`WAITING_JOBS_PER_KEY`] queued jobs of `$1.kind` for each key that
+/// kind has to wait on, for [`BackgroundJobStore::jobs_waiting_for_reader`].
+fn waiting_jobs_sql() -> String {
+    let now = "json_extract($1,'$.now_ms')";
+    format!(
+        "WITH {wanted}
+        SELECT json_object('key',wanted_key,'job',{JOB_JSON}) AS result_json FROM (
+          SELECT background_jobs.*,wanted.resource_key AS wanted_key,
+            ROW_NUMBER() OVER (PARTITION BY wanted.resource_key ORDER BY created_at_ms,id) AS nth
+          FROM wanted CROSS JOIN background_jobs
+          WHERE kind=json_extract($1,'$.kind') AND payload_version=1 AND state='queued'
+            AND EXISTS (SELECT 1 FROM background_job_required_resources required
+              WHERE required.job_id=background_jobs.id AND required.resource_key=wanted.resource_key)
+            AND NOT {live} AND {admissible})
+        WHERE nth<={WAITING_JOBS_PER_KEY} ORDER BY wanted_key,nth",
+        wanted = super::reader_turns::wanted_keys_cte(
+            super::reader_turns::reader_turn_group!("json_extract($1,'$.kind')"),
+            "json_extract($1,'$.node_id')",
+            now
+        ),
+        live = live_job_interest!("background_jobs.id", "0", "json_extract($1,'$.now_ms')", current),
+        admissible = concat!(
+            claim_kind_demand!(),
+            "\n  AND ",
+            claim_state!(),
+            "\n  AND ",
+            claim_foreground_admission!("background_jobs.id")
+        ),
+    )
+}
+
+/// Jobs one key offers to [`BackgroundJobStore::jobs_waiting_for_reader`].
+const WAITING_JOBS_PER_KEY: usize = 8;
+
+/// A queued job and a key with no reader for it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReaderWait {
+    pub key: String,
+    pub job: BackgroundJob,
+}
+
 /// What every listing requires of a job, on either backend and whether or
 /// not the caller asked for an admissible listing: the subtitle-extraction
 /// demand the listing has always applied.
@@ -4583,6 +4624,16 @@ pub trait BackgroundJobStore: Send + Sync {
         node_id: &str,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    /// Queued jobs of `kind` that wait for a reader and whose group has no
+    /// fresh want, a few for each key: the caller picks one this node can
+    /// execute and passes it to [`Self::want_reader_for_jobs`]. This
+    /// process's own rows, and none while nothing is contended.
+    async fn jobs_waiting_for_reader(
+        &self,
+        kind: JobKind,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<ReaderWait>, StoreError>;
     /// [`Self::want_reader_for_jobs`] for the analysis requests this node's
     /// claim would take. Asked after a claim that found none.
     async fn want_reader_for_analysis(
@@ -7709,6 +7760,27 @@ LIMIT 1
             now_ms,
         )
         .await
+    }
+
+    async fn jobs_waiting_for_reader(
+        &self,
+        kind: JobKind,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<ReaderWait>, StoreError> {
+        if !identifier(node_id) || now_ms < 0 {
+            return Err(invalid("invalid reader wait query"));
+        }
+        self.queue_sql(
+            waiting_jobs_sql(),
+            encode(&serde_json::json!({"kind": kind, "node_id": node_id, "now_ms": now_ms}))?,
+            false,
+            false,
+        )
+        .await?
+        .iter()
+        .map(|row| decode(row))
+        .collect()
     }
 
     async fn want_reader_for_analysis(

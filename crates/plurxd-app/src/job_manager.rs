@@ -9033,6 +9033,7 @@ impl JobManager {
             let cross_node = transcode.pretranscode_worker_idle();
             let now = clock_ms();
             let excluded = self.analysis_executor_exclusions(now);
+            let viewers_only = transcode.admissions().live_is_waiting();
             let request = match self
                 .store
                 .claim_analysis_request_for_capacity_in_mode(
@@ -9040,7 +9041,7 @@ impl JobManager {
                     engine.as_deref(),
                     now,
                     now.saturating_add(retry_policy.lease_ms),
-                    transcode.admissions().live_is_waiting(),
+                    viewers_only,
                     targeted_only,
                     cross_node,
                     &excluded,
@@ -9049,6 +9050,8 @@ impl JobManager {
                 .await
             {
                 Ok(Some(request)) => request,
+                // The claim took no background work, so ask for none.
+                Ok(None) if viewers_only => break,
                 Ok(None) => {
                     let claimant = plurx_core::store::reader_turns::AnalysisClaimant {
                         node_id: node_id.clone(),

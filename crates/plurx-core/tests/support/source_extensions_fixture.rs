@@ -971,8 +971,10 @@ fn published_statement(migration: &str, opening: &str) -> String {
 // Inventory every lease-owned object (including foreign-named indexes/triggers)
 // and every existing object the rewind replaces. Validate before any DROP can
 // hide hostile drift from the older extensions' own strict validators.
+// The reader turns charge from two triggers on `source_leases` and are
+// rewound on their own.
 pub(crate) const SOURCE_LEASE_REWIND_SHAPE_SQL: &str = "SELECT type,name,sql FROM sqlite_master
- WHERE sql IS NOT NULL AND (
+ WHERE sql IS NOT NULL AND name NOT GLOB 'reader_turn_*' AND (
  name GLOB 'source_lease*' OR tbl_name GLOB 'source_lease*'
  OR name IN (
  'background_job_required_resources','analysis_required_resources',
@@ -1912,6 +1914,7 @@ fn rewind_reader_turns_to_v168(conn: &rusqlite::Connection) {
     }
     conn.execute_batch(
         "DROP TRIGGER reader_turn_charge;
+         DROP TRIGGER reader_turn_start;
          DROP TABLE reader_turn_wants;
          DROP TABLE reader_turn_service;
          PRAGMA user_version=168;",

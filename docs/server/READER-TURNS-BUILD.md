@@ -34,27 +34,31 @@ kind was starved on disks that had a reader free.
 ## 2. The rule
 
 Three groups of the Activity page take turns: `analysis` (index requests,
-chapter markers, index builds and soundtrack comparison), `dv` (title scans,
+chapter markers, index builds and soundtrack comparison, but not `media_probe`), `dv` (title scans,
 refits, levels scans, HDR10+) and `subtitles` (extraction, transcription and
 translation).
 
 The other groups are neither charged nor refused. Library scans have a turn
 mechanism of their own (`dispatch_turn_*`). Output preparation learns of work
 only when a reader is already free, so it could not ask for its turn, and it
-keeps today's first-come rule.
+keeps today's first-come rule. A probe of a new file takes seconds and may
+already interrupt Dolby Vision work, so it is outside too.
 
 1. **Want.** A worker that is ready to run, and whose due work is refused only
    because readers are taken or it is not its turn, records a want for its
    group on the blocking key. A want lasts 60 s. It is rewritten only when it
    is older than 20 s, whichever node sees it.
 2. **Service.** While any other group wants a key, a group is charged for the
-   time it holds a reader on it, at each lease renewal. When no other group
-   wants the key, its service records are cleared.
+   time it holds a reader on it: 10 s at the start, then the time since the
+   last renewal at each renewal. When no group wants the key, its service
+   records are cleared.
 3. **Turn.** A background claim by group G on a key is refused (`turn`) while
    another group wants that key and has been charged less than G.
 4. **Slice.** A full `dv_refit` that has held its lease for 20 minutes yields
    when it is another group's turn, once it has kept at least one new scene.
-   It resumes from there. No other kind is interrupted.
+   It resumes from there. The kept scenes are on that node's disk, so for two
+   hours after any interruption that kept some, the other nodes leave the job
+   to it. No other kind is interrupted.
 
 Work a viewer is waiting on ignores the rule. A job an administrator moved to
 the front is still background work and waits its turn, within the bounds
@@ -66,8 +70,8 @@ below. The reader limits do not change.
 |---|---|
 | Turn unit | milliseconds of reader time per key |
 | Turn bound | a wanting group gets the next free reader for which it is the least-served; the wait is the longest running hold (a 20-minute slice plus one scene, or one unsliced job) per group ahead of it, plus one poll of at most 30 s |
-| Idle bound | a free reader is withheld from a ready worker for at most 60 s, when the group it was kept for has stopped asking |
-| Banked service | a group is never charged more than 30 minutes above the least-served wanting group, so a long hold is not repaid with hours of exclusion |
+| Idle bound | a free reader is withheld from a ready worker for at most 60 s, when the group it was kept for has stopped asking or cannot use it. That includes a job that needs a second key which stays full, possible only where a root allows fewer readers than its domain |
+| Banked service | no group's charge stays more than 30 minutes above that of the least-served other group that waits. It is enforced for every group at each charge, so a long hold, or a group that starts waiting late, is not repaid with hours of exclusion |
 | Failed start | a start that fails is charged only for the time it held the reader; it renews its want only if a capacity refusal is again its only obstacle |
 | Writes | at most one small write per group, key and 20 s, and only while a reader is contended |
 
@@ -76,21 +80,24 @@ records no want and so reserves nothing.
 
 ## 4. Storage
 
-Two tables and one trigger, added by migration on SQLite and by an idempotent
+Two tables and two triggers, added by migration on SQLite and by an idempotent
 install step on Hiqlite. The names start `reader_turn_`: older binaries
 compare every object named `source_lease*` and `dispatch_turn_*` with their own
 text and refuse to start on a difference.
 
 - `reader_turn_wants(resource_key, grp, wanted_at_ms)`
 - `reader_turn_service(resource_key, grp, served_ms)`
-- `reader_turn_charge`, after a lease renewal. It uses only the lease's own
+- `reader_turn_start` and `reader_turn_charge`, after a lease starts and after
+  it is renewed. They use only the lease's own
   timestamps, so every replica computes the same result.
 
 The generic `source_io` key overlaps every root and is exempt.
 
 **Rolling upgrade.** Older binaries are charged, because the trigger runs for
 any writer. They neither record wants nor obey turns until they are upgraded.
-The tables are installed before a new binary claims.
+A voter installs the tables when it starts on the new binary. A learner that
+starts on it first refuses to open the store until a voter has, as it does for
+the HDR10+ extension.
 
 ## 5. Proof
 

@@ -3200,43 +3200,39 @@ pub async fn claim_fragment(
             break;
         }
     }
-    want_fragment_reader(store.as_ref(), node, &eligible_kinds, excluded, worker).await?;
+    if eligible_kinds.contains(&JobKind::FragmentIndexBuild) {
+        want_fragment_reader(store.as_ref(), node, excluded, worker).await?;
+    }
     Ok(None)
 }
 
-/// The listing above leaves out what no reader is free for. Ask for a reader
-/// when the first page of queued work holds something this node can build.
+/// The listing above leaves out what no reader is free for. For each full
+/// disk, ask for a reader when a queued build there is one this node can make.
 async fn want_fragment_reader(
     store: &dyn Store,
     node: &str,
-    kinds: &[plurx_core::store::background_jobs::JobKind],
     excluded: &[String],
     worker: &impl FragmentCompatibility,
 ) -> Result<(), StoreError> {
-    use plurx_core::store::background_jobs::{CandidateQuery, JobPayload, MAX_PAGE_SIZE};
-    let page = store
-        .job_candidates(CandidateQuery {
-            node_id: node.into(),
-            kinds: kinds.to_vec(),
-            after: None,
-            now_ms: unix_ms()?,
-            limit: MAX_PAGE_SIZE,
-            admissible_only: false,
-        })
+    use plurx_core::store::background_jobs::{JobKind, JobPayload};
+    let waits = store
+        .jobs_waiting_for_reader(JobKind::FragmentIndexBuild, node, unix_ms()?)
         .await?;
-    let mut jobs = Vec::new();
-    for candidate in page.jobs {
-        let Ok(payload) = candidate.supported_payload() else {
+    let mut asked = std::collections::BTreeMap::new();
+    for wait in waits {
+        if asked.contains_key(&wait.key) {
+            continue;
+        }
+        let Ok(payload) = wait.job.supported_payload() else {
             continue;
         };
-        if let JobPayload::FragmentIndexBuild { cache_key, .. } = &payload {
-            if !excluded.contains(cache_key)
-                && fragment_candidate_compatible(store, &payload, worker).await?
-            {
-                jobs.push(candidate.id);
-            }
+        if matches!(&payload, JobPayload::FragmentIndexBuild { cache_key, .. } if !excluded.contains(cache_key))
+            && fragment_candidate_compatible(store, &payload, worker).await?
+        {
+            asked.insert(wait.key, wait.job.id);
         }
     }
+    let jobs = asked.into_values().collect::<Vec<_>>();
     want_reader(store, node, &jobs).await;
     Ok(())
 }
@@ -3990,40 +3986,31 @@ pub async fn claim_subtitle(
     // The listing leaves out what no reader is free for. A viewer's own
     // request is live demand and needs no turn.
     if request_filter.is_none() {
-        let page = store
-            .job_candidates(CandidateQuery {
-                node_id: node.into(),
-                kinds: vec![JobKind::SubtitleExtract],
-                after: None,
-                now_ms: unix_ms()?,
-                limit: MAX_PAGE_SIZE,
-                admissible_only: false,
-            })
-            .await?;
-        let mut jobs = Vec::new();
-        for job in page.jobs {
+        let mut asked = std::collections::BTreeMap::new();
+        for wait in store
+            .jobs_waiting_for_reader(JobKind::SubtitleExtract, node, unix_ms()?)
+            .await?
+        {
             let Ok(JobPayload::SubtitleExtract {
                 file_id,
                 track: None,
                 pipeline_digest: expected,
                 ..
-            }) = job.supported_payload()
+            }) = wait.job.supported_payload()
             else {
                 continue;
             };
-            if expected != pipeline_digest {
+            if expected != pipeline_digest || asked.contains_key(&wait.key) {
                 continue;
             }
             let Some(file) = store.get_file(file_id).await? else {
                 continue;
             };
             if tokio::fs::File::open(&file.path).await.is_ok() {
-                jobs.push(job.id);
-            }
-            if jobs.len() == 16 {
-                break;
+                asked.insert(wait.key, wait.job.id);
             }
         }
+        let jobs = asked.into_values().collect::<Vec<_>>();
         want_reader(store.as_ref(), node, &jobs).await;
     }
     Ok(None)

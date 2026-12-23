@@ -2653,6 +2653,12 @@ impl HiqliteAuthStore {
                 "authored HDR10+ extension has not been committed by a voter".into(),
             ));
         }
+        // Every background claim reads the reader turns.
+        if !store.has_reader_turn_schema().await? {
+            return Err(StoreError::Migration(
+                "reader turns have not been committed by a voter".into(),
+            ));
+        }
         Ok(store)
     }
 

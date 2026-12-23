@@ -974,6 +974,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "claim_verdict",
     "scans_behind_subtitles",
     // Reader turns: tests/store_contract/reader_turns.rs, on both backends.
+    "jobs_waiting_for_reader",
     "want_reader_for_jobs",
     "want_reader_for_analysis",
     "reader_turn_is_over",
@@ -13919,7 +13920,18 @@ async fn replicated_source_lease_rewind(client: &Client) -> Option<Vec<String>> 
             "expanded owner facts cannot be discarded by fixture contract"
         );
     }
-    let mut plan = expanded.map_or_else(Vec::new, |witness| witness.contract.clone());
+    // The reader turns charge from a trigger on the lease table.
+    let mut plan = [
+        "DROP TRIGGER IF EXISTS reader_turn_start;",
+        "DROP TRIGGER IF EXISTS reader_turn_charge;",
+        "DROP TABLE IF EXISTS reader_turn_wants;",
+        "DROP TABLE IF EXISTS reader_turn_service;",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if let Some(witness) = expanded {
+        plan.extend(witness.contract.iter().cloned());
+    }
     plan.extend(source_lease_rewind_plan());
     Some(
         plan.iter()
@@ -14795,7 +14807,7 @@ async fn replicated_reader_turns_install_and_reopen() {
             .await
             .expect("bootstrap with the reader turns"),
     );
-    assert_eq!(objects().await, 3, "bootstrap installs both tables and the trigger");
+    assert_eq!(objects().await, 4, "bootstrap installs both tables and both triggers");
 
     let run = |statements: &'static [&'static str]| {
         let client = client.clone();
@@ -14810,18 +14822,25 @@ async fn replicated_reader_turns_install_and_reopen() {
         }
     };
     run(&[
+        "DROP TRIGGER reader_turn_start",
         "DROP TRIGGER reader_turn_charge",
         "DROP TABLE reader_turn_wants",
         "DROP TABLE reader_turn_service",
     ])
     .await;
+    assert!(
+        HiqliteAuthStore::open(client.clone(), &telemetry)
+            .await
+            .is_err(),
+        "a learner waits for a voter: its claims read these tables"
+    );
     for _ in 0..2 {
         drop(
             HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
                 .await
                 .expect("voter installs the reader turns"),
         );
-        assert_eq!(objects().await, 3);
+        assert_eq!(objects().await, 4);
     }
     run(&["DROP TRIGGER reader_turn_charge"]).await;
     assert!(
@@ -24090,14 +24109,15 @@ fn contract_inventory_matches_every_store_method() {
     // in MEDIA_METHODS, covered on both backends by
     // fresh_index_files_follow_publication_and_settle_fenced. No new trait or
     // supertrait of `Store`.
-    // 705 -> 708: reader turns (E-FEC6AF02B6): `want_reader_for_jobs`,
+    // 705 -> 709: reader turns (E-FEC6AF02B6): `jobs_waiting_for_reader`,
+    // `want_reader_for_jobs`,
     // `want_reader_for_analysis` and `reader_turn_is_over` share a full
     // disk's readers between kinds of background work. Named in
     // BACKGROUND_JOB_METHODS, covered on both backends by
     // reader_turns::kinds_of_background_work_take_turns_at_a_full_disk_on_every_backend
     // and analysis_requests_take_turns_and_a_viewer_does_not_wait_on_every_backend.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 708, "review the Store method count");
+    assert_eq!(declared.len(), 709, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

@@ -1757,6 +1757,7 @@ mod recording_page_tests {
                 // DV active-area table (v166), and the indexes through v161.
                 connection.execute_batch(
                     "DROP TRIGGER reader_turn_charge;
+                     DROP TRIGGER reader_turn_start;
                      DROP TABLE reader_turn_wants;
                      DROP TABLE reader_turn_service;
                      DROP INDEX background_job_waiters_retry_due;
