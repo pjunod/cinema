@@ -298,7 +298,9 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # The root layout cleanup renames exempt globs only (docker/, formal/,
 # tests/workspaces/; brand/, swarm/ and the root example config are gone):
 # no unit input or harness file changes.
-RELOCATED_RUST_INPUTS_SHA256 = '0bef529dfc25bd2d23e299f327b7cd6f33835df7b7fd79d65b082100bd9c0b76'
+# scripts/ci-source-times joins the manifest's harness: the Cargo cache action runs it
+# before the tests are built (docs/ci/CARGO-SOURCE-TIMES.md). No unit input changes.
+RELOCATED_RUST_INPUTS_SHA256 = '977c7880c76a264b5f2a0dbbc970447504496e72a2515f2d34cd9b0243f0068a'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
