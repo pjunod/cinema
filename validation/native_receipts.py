@@ -165,10 +165,11 @@ BUILD_SPECS = {
     # to tests/workspaces/ (manifest paths and comments only); no native
     # recipe changes.
     # Season air dates add their Node test to web-unit-check, and the slow-apply
-    # stage tests join cluster-wal-check; no native recipe changes.
+    # stage tests join cluster-wal-check. container-restart-check is a target of
+    # its own; no native recipe changes.
     # cluster-daemon-check also runs the two-node adaptive test; no
     # native recipe changes.
-    'Makefile': '24949d6cfe7caa400d16e50dab09a5df1b012f09a482b177b8a69cdc5629d011',
+    'Makefile': '3cbc8f89f8736362e30ef2bbb2e36c8c65c5c581508007145788b3f9a8754e11',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
