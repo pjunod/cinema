@@ -278,21 +278,25 @@ async fn tile_levels(fixture: &Fixture, count: u32) -> Vec<u8> {
             .expect("sheet");
         let path = fixture.source.with_extension(format!("{index}.jpg"));
         std::fs::write(&path, jpeg).expect("copy");
-        // The mean of every cell, in tile order.
         let output = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
             .args(["-nostdin", "-loglevel", "error", "-i"])
             .arg(&path)
-            .args([
-                "-vf",
-                "scale=5:5:flags=area,format=rgb24",
-                "-f",
-                "rawvideo",
-                "-",
-            ])
+            .args(["-vf", "format=gray", "-f", "rawvideo", "-"])
             .output()
             .expect("decode the sheet");
-        assert_eq!(output.stdout.len(), 75);
-        levels.extend(output.stdout.into_iter().step_by(3));
+        // The mean of every pixel of a cell. A scaler would do it in one step,
+        // but some builds blend in lines of the cell below.
+        let (width, height) = (320, 136);
+        let stride = width * COLUMNS as usize;
+        assert_eq!(output.stdout.len(), stride * height * ROWS as usize);
+        for cell in 0..TILES_PER_SHEET as usize {
+            let (row, column) = (cell / COLUMNS as usize, cell % COLUMNS as usize);
+            let sum: usize = (row * height..(row + 1) * height)
+                .flat_map(|line| &output.stdout[line * stride + column * width..][..width])
+                .map(|level| usize::from(*level))
+                .sum();
+            levels.push(u8::try_from(sum / (width * height)).expect("a level"));
+        }
     }
     levels.truncate(count as usize);
     levels

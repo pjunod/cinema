@@ -1325,6 +1325,109 @@ async fn jellyfin_direct_range_head_and_stop_preserve_native_authority_and_final
         .expect("late range");
     assert_eq!(late.status(), StatusCode::CONFLICT);
 }
+/// plurx grafts measurements onto the stored probe at any time. One landing
+/// after PlaybackInfo must not end the play, while a changed FFprobe fact at
+/// the same path, size and mtime must.
+#[tokio::test]
+async fn jellyfin_play_survives_a_grafted_measurement_and_refuses_a_changed_probe_fact() {
+    let f = playback_fixture().await;
+    let info = negotiate(&f).await;
+    let play = info["PlaySessionId"].as_str().expect("play");
+    let url = without_key(
+        &mounted(
+            info["MediaSources"][0]["DirectStreamUrl"]
+                .as_str()
+                .expect("direct URL"),
+        ),
+        &f.token,
+    );
+    let file = f
+        .state
+        .store
+        .files_for_item(f.native_item)
+        .await
+        .expect("files")
+        .remove(0);
+    assert!(f
+        .state
+        .store
+        .merge_file_probe_hevc_parameter_sets(
+            file.id,
+            file.size,
+            file.mtime,
+            r#"{"verdict":"constant"}"#,
+        )
+        .await
+        .expect("graft"));
+
+    // Activation, media and progress each re-read the source.
+    let (status, bytes) = status_of(&f, request("GET", &url, Some(&f.token), json!({}))).await;
+    assert_eq!(
+        (status, bytes.as_slice()),
+        (StatusCode::OK, &b"0123456789abcdef"[..])
+    );
+    for (route, position) in [
+        ("/jellyfin/Sessions/Playing", 1000),
+        ("/jellyfin/Sessions/Playing/Progress", 5000),
+    ] {
+        assert_eq!(
+            play_event(&f, route, play, Some(position)).await,
+            StatusCode::NO_CONTENT,
+            "{route}"
+        );
+    }
+
+    let snapshot = f
+        .state
+        .store
+        .playback_planning_snapshot(file.id, &[])
+        .await
+        .expect("snapshot")
+        .expect("source");
+    let mut probe: Value =
+        serde_json::from_str(snapshot.probe_json.as_deref().expect("probe")).expect("probe JSON");
+    assert!(probe["plurx_hevc_parameter_sets"].is_object());
+    probe["streams"][1]["level"] = json!(52);
+    let source = snapshot.file;
+    f.state
+        .store
+        .upsert_file(
+            f.native_item,
+            source.path.to_str().expect("path"),
+            source.size,
+            source.mtime,
+            &plurx_core::domain::ProbeResult {
+                duration_ms: source.duration_ms,
+                container: source.container,
+                video_codec: source.video_codec,
+                video_codec_tag: source.video_codec_tag,
+                video_profile: source.video_profile,
+                width: source.width,
+                height: source.height,
+                bit_depth: source.bit_depth,
+                bitrate: source.bitrate,
+                audio_streams: source.audio_streams,
+                raw_json: Some(probe.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("changed probe");
+    let (status, body) = status_of(
+        &f,
+        request(
+            "POST",
+            "/jellyfin/Sessions/Playing/Progress",
+            Some(&f.token),
+            json!({"UserId":f.user,"ItemId":f.item,"MediaSourceId":f.source,"PlaySessionId":play,
+                "PlayMethod":"DirectPlay","PositionTicks":6000 * 10_000}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("play probe changed"), "{body}");
+}
 async fn status_of(f: &PlaybackFixture, r: Request<Body>) -> (StatusCode, Vec<u8>) {
     let response = f.app.clone().oneshot(r).await.expect("response");
     let status = response.status();

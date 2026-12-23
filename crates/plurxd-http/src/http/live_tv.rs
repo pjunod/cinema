@@ -510,7 +510,7 @@ pub(crate) async fn issue_start(
     }
     let request = LiveTvStartRequest {
         expected_owner_node_id: config.owner_node_id,
-        source_node_id: state.node_id,
+        source_node_id: state.node_id.clone(),
         user_id: user.id,
         user_name: user.username,
         request_id,

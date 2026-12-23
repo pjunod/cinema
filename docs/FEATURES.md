@@ -256,6 +256,9 @@ apps use the same server data ([section 14](#5a-native-clients-at-a-glance--whic
 - **Home hubs:** Continue watching, Next up, Recently added, Watchlist and
   Favorites, plus a best-first row per library. **Customize Home** reorders or
   hides rows and adds rows built from custom tags.
+- **Hold menu (iPhone, iPad, Apple TV):** touch and hold a title card, or hold
+  Select, for Play or Resume, Details, watched and Watchlist without opening
+  the page. Shared libraries' cards do not have it.
 - **Library view:** the whole library loads in pages and shows as **Rows** or a
   **Grid** (remembered per browser). **Sort:** Title, Recently added, Date
   recorded, Year, Resolution. **Show:** Everything, Unwatched, In progress,

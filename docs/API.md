@@ -810,6 +810,10 @@ applied at startup; `encoder_selected` and `tone_map` report what its probes
 actually selected. `hwaccel_requested` is the saved node preference, and
 `hwaccel_restart_required` distinguishes a pending change from active state.
 
+`decode_probe_identity` reports the node's current FFprobe binding. Its
+`state` is `bound` or `missing`. While missing, `reason` describes the discovery
+phase or failure. The `build_digest` is present once discovery succeeds.
+
 `resource_limits` reports node-local `available_threads`, `cpu_ns_per_second`,
 `memory_ceiling_bytes`, `open_file_ceiling` and `age_ms`. Dimensioned values use
 `{"state":"known","value":123}` or `{"state":"unknown","value":"reason"}`;
@@ -5029,6 +5033,11 @@ returns `learner_route_ineligible` (§3.2).
 | GET | `/readyz` | none | Readiness |
 | GET | `/metrics` | none | Prometheus text exposition |
 
+A live `/healthz` response includes `x-plurx-ffprobe-identity` (`bound` or
+`missing`). For a missing binding it also includes
+`x-plurx-ffprobe-identity-reason`. The response still uses liveness status and
+the `ok` body.
+
 Every asset is embedded in the binary — the single-binary, works-offline
 promise, no CDN.
 
@@ -5523,9 +5532,12 @@ only.
 PlaybackInfo evaluates each direct profile independently, including bounded codec
 and container predicates, against the selected audio and coherent native probe.
 Unknown constraints refuse; missing known facts follow the pinned reference's
-required/optional rule. The stored exact probe is rechecked during admission
-and durable progress, so a rescan cannot change the negotiation's constraint
-basis while preserving size and modification time. Transcoded URLs are not
+required/optional rule. The FFprobe facts of the stored probe are rechecked
+during admission and durable progress, so a rescan cannot change the
+negotiation's constraint basis while preserving size and modification time.
+Measurements plurx adds to that document itself (its `plurx_` fields) do not
+end a play. One that also reclassifies the file, such as finding Dolby Vision
+in a file catalogued without it, does. Transcoded URLs are not
 advertised by this profile slice.
 
 Mapped artwork needs no login while the switch is on (approved 2026-10-03):
