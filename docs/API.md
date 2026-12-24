@@ -2480,7 +2480,11 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   delivered picture carries (`crates/plurx-core/src/playback/enhancement.rs`):
   `{active: ["FEL","RPU","DYN"], details: [{badge, active, text}],
   requires_effective_processing?: true}`. `active` lists the badges of the
-  active enhancements only, in display order; `details` has one plain sentence
+  active enhancements only, in display order. A badge is active only for
+  Cinema's own work: the server applied the enhancement itself, or it reaches
+  the display because the server converted or rebuilt the stream. The source's
+  own Dolby Vision delivered unchanged (direct play or a copy) has `details`
+  that say it is delivered unchanged for the display to apply, and an empty `active`. `details` has one plain sentence
   per enhancement that applies to the source — what it is when active, why it
   is unused when not. Clients render it rather than reconstructing the route:
   one pill per `active` badge after the dynamic-range badge, and an

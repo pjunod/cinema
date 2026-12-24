@@ -3352,75 +3352,83 @@ fn the_hdr10_rungs_master_gets_pq_and_hevc_codecs_from_the_existing_rule() {
     assert!(!sdr.contains("CODECS="), "{sdr}");
 }
 
-#[test]
-fn high_tier_hevc_without_native_subtitles_uses_the_media_playlist() {
-    let bitmap_only = hls_file(vec![sub(
-        "hdmv_pgs_subtitle",
-        "eng",
-        "English",
-        false,
-        false,
-    )]);
-    let michael = hls_context("hvc1.2.4.H153.90,mp4a.40.2", None);
-    assert!(should_serve_high_tier_media_playlist(
-        &bitmap_only,
-        &michael
-    ));
+/// A High-tier HDR title with no native text subtitle gets the same real
+/// master as one with a subtitle. A bare media playlist here carried no
+/// `FRAME-RATE`, so an Apple TV matching content played 24 fps at 60 Hz.
+#[tokio::test]
+async fn high_tier_hdr_without_native_subtitles_serves_a_complete_master() {
+    for (id, hdr, supplemental) in [
+        ("high-tier-hdr10", "hdr10", None),
+        ("high-tier-dv", "dolby_vision", Some("dvh1.08.06/db1p")),
+    ] {
+        let dir = crate::test_tempdir().expect("segment directory");
+        let mut fixture = HlsDeliveryFixture::publish(dir.path(), id).await;
+        fixture.make_segment_window_servable().await;
+        fixture
+            .edit_frozen_presentation(id, |file, context| {
+                file.hdr = Some(hdr.into());
+                file.subtitle_streams =
+                    vec![sub("hdmv_pgs_subtitle", "eng", "English", false, false)];
+                context.codecs = "hvc1.2.4.H150.90,mp4a.40.2".into();
+                context.supplemental_codecs = supplemental.map(str::to_owned);
+                context.frame_rate = Some(24.0);
+            })
+            .await;
+        // The declared tier must be the one the init itself carries.
+        let mut init = valid_hevc_init();
+        let hvcc = init
+            .windows(4)
+            .position(|window| window == b"hvcC")
+            .expect("fixture hvcC");
+        init[hvcc + 5] |= 0x20;
+        tokio::fs::write(dir.path().join("init.mp4"), &init)
+            .await
+            .expect("High-tier init");
 
-    let main_tier = hls_context("hvc1.2.4.L153.B0,mp4a.40.2", None);
-    assert!(!should_serve_high_tier_media_playlist(
-        &bitmap_only,
-        &main_tier
-    ));
+        let response = master_playlist_response(
+            State(fixture.state.clone()),
+            AxPath(id.to_owned()),
+            Query(PlaylistQuery::default()),
+            HeaderMap::new(),
+        )
+        .await
+        .expect("master response");
+        let body = axum::body::to_bytes(response.into_body(), 16_384)
+            .await
+            .expect("master body");
+        let master = std::str::from_utf8(&body).expect("master UTF-8");
+        assert!(master.contains("#EXT-X-STREAM-INF:"), "{master}");
+        assert!(master.contains(",FRAME-RATE=24.000"), "{master}");
+        assert!(master.contains(",VIDEO-RANGE=PQ"), "{master}");
+        let codec = hevc_codec_from_init(&init, "hvc1").expect("init codec");
+        assert!(codec.contains(".H"), "the fixture must be High tier: {codec}");
+        assert!(
+            master.contains(&format!("CODECS=\"{codec},mp4a.40.2\"")),
+            "{master}"
+        );
+        assert_eq!(
+            master.contains("SUPPLEMENTAL-CODECS=\"dvh1.08.06/db1p\""),
+            supplemental.is_some(),
+            "{master}"
+        );
+        assert!(!master.contains("#EXTINF"), "{master}");
 
-    let mut sdr_high_tier = bitmap_only.clone();
-    sdr_high_tier.hdr = None;
-    assert!(!should_serve_high_tier_media_playlist(
-        &sdr_high_tier,
-        &michael
-    ));
-
-    let native_text = hls_file(vec![sub("subrip", "eng", "English", false, false)]);
-    assert!(!should_serve_high_tier_media_playlist(
-        &native_text,
-        &michael
-    ));
-
-    let high_profile_h264 = hls_context("avc1.640034,mp4a.40.2", None);
-    assert!(!should_serve_high_tier_media_playlist(
-        &bitmap_only,
-        &high_profile_h264
-    ));
-}
-
-#[test]
-fn high_tier_hdr_init_is_relabelled_for_apple_hls() {
-    let file = hls_file(vec![sub(
-        "hdmv_pgs_subtitle",
-        "eng",
-        "English",
-        false,
-        false,
-    )]);
-    // hvcC version 1, Main 10, High tier, compatibility 4, level 153.
-    let mut init = vec![0, 0, 0, 21];
-    init.extend_from_slice(b"hvcC");
-    init.extend_from_slice(&[1, 0x22, 0x20, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 153]);
-    assert_eq!(
-        hevc_codec_from_init(&init, "hvc1").as_deref(),
-        Some("hvc1.2.4.H153.90")
-    );
-    assert!(normalize_high_tier_hevc_init(&file, &mut init));
-    assert_eq!(
-        hevc_codec_from_init(&init, "hvc1").as_deref(),
-        Some("hvc1.2.4.L153.90")
-    );
-    assert!(!normalize_high_tier_hevc_init(&file, &mut init));
-
-    let mut sdr = file;
-    sdr.hdr = None;
-    init[9] |= 0x20;
-    assert!(!normalize_high_tier_hevc_init(&sdr, &mut init));
+        let served = segment(
+            State(fixture.state.clone()),
+            AxPath((id.to_owned(), "init.mp4".to_owned())),
+            HeaderMap::new(),
+        )
+        .await
+        .expect("init response");
+        let served = axum::body::to_bytes(served.into_body(), 1 << 20)
+            .await
+            .expect("init body");
+        assert_eq!(
+            hevc_codec_from_init(&served, "hvc1").as_deref(),
+            Some(codec.as_str()),
+            "the init keeps the tier the master declares"
+        );
+    }
 }
 
 fn hls_context_with(codecs: &str, supplemental: Option<&str>) -> crate::transcode::HlsContext {
@@ -4152,9 +4160,9 @@ fn subtitle_playlist_and_vtt_mirror_video_segments_at_resume_timeline() {
     assert!(!first.contains("future"));
 
     let second = String::from_utf8(slice_webvtt(source, 10.0, 4.0, 10.0, 0)).expect("utf8");
-    assert!(second.contains("X-TIMESTAMP-MAP=MPEGTS:360000,LOCAL:00:00:00.000"));
+    assert!(second.contains("X-TIMESTAMP-MAP=MPEGTS:360000,LOCAL:00:00:04.000"));
     assert!(!second.contains("crossing"));
-    assert!(second.contains("00:00:01.250 --> 00:00:02.500"));
+    assert!(second.contains("00:00:05.250 --> 00:00:06.500"));
 
     // A copy from the film's start has film zero ten seconds into its media.
     let mut context = sdr_context();
@@ -4472,11 +4480,9 @@ fn a_cue_spanning_a_segment_boundary_keeps_its_authored_end() {
     // than being cut off at the boundary. Clipping it there is what tore
     // a line of dialogue in half and flickered at every 6 s seam.
     assert!(first.contains("00:00:05.000 --> 00:00:08.000"), "{first}");
-    // The trailing copy still starts at the window edge, because cue
-    // times in this scheme are segment-local and WebVTT cannot spell a
-    // negative one. Its identifier is what lets a player reconcile the
-    // two.
-    assert!(second.contains("00:00:00.000 --> 00:00:02.000"), "{second}");
+    // The trailing copy is the same cue, not one that starts at the window
+    // edge: a player draws copies that differ as separate captions.
+    assert!(second.contains("00:00:05.000 --> 00:00:08.000"), "{second}");
     assert!(second.contains("span"), "{second}");
 }
 

@@ -3276,6 +3276,29 @@ fn frozen_frame_rate_prefers_average_and_rejects_zero_denominator() {
     );
 }
 
+/// A TV that matches its mode to the content has no 23.992 Hz mode. Rounded
+/// Matroska timestamps and a long last MP4 frame both produce such averages.
+#[test]
+fn frozen_frame_rate_declares_the_cadence_a_rounded_average_stands_for() {
+    let rate = |average: &str| {
+        let probe = serde_json::json!({
+            "streams": [{"codec_type": "video", "avg_frame_rate": average}]
+        })
+        .to_string();
+        frozen_video_frame_rate(Some(&probe)).expect("a declared rate")
+    };
+    assert_eq!(rate("11444/477"), 24.0);
+    assert_eq!(rate("176889856/7372987"), 24.0);
+    assert_eq!(rate("1000000/41667"), 24.0);
+    assert_eq!(rate("24000/1001"), 24_000.0 / 1_001.0);
+    assert_eq!(rate("23976/1000"), 24_000.0 / 1_001.0);
+    assert_eq!(rate("30000/1001"), 30_000.0 / 1_001.0);
+    assert_eq!(rate("60/1"), 60.0);
+    // Genuinely irregular content keeps its measurement.
+    assert_eq!(rate("47/2"), 23.5);
+    assert_eq!(rate("15/1"), 15.0);
+}
+
 #[test]
 fn media_response_publication_maps_attempt_objects_without_url_inference() {
     use crate::playback_control::RollingResponseObject;

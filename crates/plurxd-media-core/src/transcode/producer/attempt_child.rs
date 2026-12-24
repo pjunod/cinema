@@ -234,6 +234,36 @@ pub(super) fn encoded_vod_presentation_file(
     file
 }
 
+/// The nominal cadence a measured average stands for.
+///
+/// `avg_frame_rate` is frames over duration, so a container with rounded
+/// timestamps or a long last frame reports 23.992 for a 24 fps title. HLS
+/// `FRAME-RATE` picks the TV's display mode, and no mode is 23.992. The
+/// tolerance is half the 24000/1001-to-24 gap, so the two never swap; a rate
+/// near no standard cadence is reported as measured.
+fn nominal_frame_rate(measured: f64) -> f64 {
+    const TOLERANCE: f64 = 0.000_499;
+    const CADENCES: [f64; 13] = [
+        24_000.0 / 1_001.0,
+        24.0,
+        25.0,
+        30_000.0 / 1_001.0,
+        30.0,
+        48_000.0 / 1_001.0,
+        48.0,
+        50.0,
+        60_000.0 / 1_001.0,
+        60.0,
+        100.0,
+        120_000.0 / 1_001.0,
+        120.0,
+    ];
+    CADENCES
+        .into_iter()
+        .find(|cadence| (measured / cadence - 1.0).abs() < TOLERANCE)
+        .unwrap_or(measured)
+}
+
 pub(super) fn frozen_video_frame_rate(probe_json: Option<&str>) -> Option<f64> {
     fn fraction(raw: &str) -> Option<f64> {
         let (numerator, denominator) = raw.split_once('/')?;
@@ -258,6 +288,7 @@ pub(super) fn frozen_video_frame_rate(probe_json: Option<&str>) -> Option<f64> {
                             .and_then(serde_json::Value::as_str)
                             .and_then(fraction)
                     })
+                    .map(nominal_frame_rate)
             })
             .flatten()
     })

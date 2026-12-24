@@ -3997,31 +3997,97 @@ pub enum InBandParameterSets {
     DifferFromSampleEntry,
 }
 
+/// What one fragment's in-band HEVC parameter sets say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampledParameterSets {
+    /// The sets of the types the sample entry configures, against it.
+    pub against_entry: InBandParameterSets,
+    /// The sets of the types it does not configure, without trailing zero
+    /// bytes. One fragment cannot judge these: a copy promotes its opening
+    /// fragment's into the `hvcC`, so they are compared across the film.
+    pub unconfigured: Vec<Vec<u8>>,
+}
+
+impl From<InBandParameterSets> for SampledParameterSets {
+    fn from(against_entry: InBandParameterSets) -> Self {
+        Self {
+            against_entry,
+            unconfigured: Vec::new(),
+        }
+    }
+}
+
+impl SampledParameterSets {
+    /// Whether this fragment changes an unconfigured set, given the fragments
+    /// before it in film order. Each type is held against the first earlier
+    /// fragment that carries it, the one a copy would promote.
+    pub fn redefines_unconfigured(&self, earlier: &[SampledParameterSets]) -> bool {
+        self.unconfigured.iter().any(|nal| {
+            let kind = hevc_nal_type(nal);
+            earlier
+                .iter()
+                .find(|sample| {
+                    sample
+                        .unconfigured
+                        .iter()
+                        .any(|known| hevc_nal_type(known) == kind)
+                })
+                .is_some_and(|first| !first.unconfigured.contains(nal))
+        })
+    }
+}
+
+/// Whether any of `fragment`'s video samples carries an in-band HEVC
+/// parameter set. False for a stream that is not HEVC.
+pub fn carries_in_band_parameter_sets(init: &Init, fragment: &Fragment) -> bool {
+    let Some(video) = init
+        .video()
+        .filter(|video| video.codec == Some(VideoCodec::Hevc))
+    else {
+        return false;
+    };
+    let Some(track) = fragment.track(video.id) else {
+        return false;
+    };
+    track.runs.iter().any(|run| {
+        let mut start = run.data_offset;
+        run.samples.iter().any(|sample| {
+            let end = start.saturating_add(sample.size as usize);
+            let found = fragment.bytes.get(start..end).is_some_and(|bytes| {
+                !hevc_parameter_set_nals(bytes, video.nal_length_size).is_empty()
+            });
+            start = end;
+            found
+        })
+    })
+}
+
 /// Compare every in-band VPS/SPS/PPS in `fragment`'s video samples with the
 /// definitions in the sample entry's `hvcC`.
 ///
 /// Byte comparison of the NAL units, ignoring trailing zero bytes (which a
 /// muxer may pad or trim without changing a definition). A type the record
-/// does not configure is not compared: filling a missing array is what
-/// promotion is for, and that path already keeps what it needs.
-pub fn compare_in_band_parameter_sets(
+/// does not configure has nothing here to be compared with, so its sets are
+/// returned for the caller to compare across fragments.
+pub fn sampled_parameter_sets(
     init: &Init,
     fragment: &Fragment,
-) -> Result<InBandParameterSets, Fmp4Error> {
+) -> Result<SampledParameterSets, Fmp4Error> {
     let Some(video) = init.video() else {
-        return Ok(InBandParameterSets::Absent);
+        return Ok(InBandParameterSets::Absent.into());
     };
     if video.codec != Some(VideoCodec::Hevc) || video.nal_length_size == 0 {
-        return Ok(InBandParameterSets::Absent);
+        return Ok(InBandParameterSets::Absent.into());
     }
     let Some(location) = locate_configuring_hvcc(&init.bytes)? else {
-        return Ok(InBandParameterSets::Absent);
+        return Ok(InBandParameterSets::Absent.into());
     };
     let configured = hvcc_parameter_set_nals(&init.bytes[location.payload])?;
     let Some(track) = fragment.track(video.id) else {
-        return Ok(InBandParameterSets::Absent);
+        return Ok(InBandParameterSets::Absent.into());
     };
-    let mut seen = false;
+    let mut against_entry = InBandParameterSets::Absent;
+    let mut unconfigured: Vec<Vec<u8>> = Vec::new();
     for run in &track.runs {
         let mut start = run.data_offset;
         for sample in &run.samples {
@@ -4033,25 +4099,28 @@ pub fn compare_in_band_parameter_sets(
                 })?;
             for nal in hevc_parameter_set_nals(&fragment.bytes[start..end], video.nal_length_size) {
                 let kind = hevc_nal_type(nal);
+                let nal = without_trailing_zero_bytes(nal);
                 if !configured.iter().any(|known| hevc_nal_type(known) == kind) {
+                    if !unconfigured.iter().any(|known| known == nal) {
+                        unconfigured.push(nal.to_vec());
+                    }
                     continue;
                 }
-                seen = true;
-                let nal = without_trailing_zero_bytes(nal);
                 if !configured
                     .iter()
                     .any(|known| without_trailing_zero_bytes(known) == nal)
                 {
-                    return Ok(InBandParameterSets::DifferFromSampleEntry);
+                    against_entry = InBandParameterSets::DifferFromSampleEntry;
+                } else if against_entry == InBandParameterSets::Absent {
+                    against_entry = InBandParameterSets::MatchSampleEntry;
                 }
             }
             start = end;
         }
     }
-    Ok(if seen {
-        InBandParameterSets::MatchSampleEntry
-    } else {
-        InBandParameterSets::Absent
+    Ok(SampledParameterSets {
+        against_entry,
+        unconfigured,
     })
 }
 
