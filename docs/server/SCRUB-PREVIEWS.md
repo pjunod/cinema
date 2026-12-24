@@ -94,8 +94,11 @@ It does not wait for an idle node, because its viewer may scrub any moment:
   does not queue, such as a restart after a seek or a prepared change of quality,
   and stays away for 10 s. It also stops when an offline download waits and for
   an upgrade. A start that fits beside it does not stop it.
-- It reads the media root only while playback of that root has buffered enough
-  to leave it alone.
+- It reads the media root only while every stream of that root either says it
+  can leave the source alone, or was seen in the last 15 s with more than its low
+  mark buffered (48 s for a copied film). Other background work needs the first:
+  a stream that ffmpeg reads never says so, and would keep pictures away for the
+  whole film.
 - It waits its turn for the background lane, at most 15 s at a time, behind the
   job that has it, and keeps that turn for up to 5 s while the store and the
   storage answer. It does not stop the job in the lane.
