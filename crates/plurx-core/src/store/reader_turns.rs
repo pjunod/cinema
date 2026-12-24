@@ -483,7 +483,11 @@ mod tests {
         fn refused(&self, group: &str) -> bool {
             let sql = format!(
                 "SELECT {}",
-                other_groups_turn(&format!("'{DISK}'"), &format!("'{group}'"), &self.now.to_string())
+                other_groups_turn(
+                    &format!("'{DISK}'"),
+                    &format!("'{group}'"),
+                    &self.now.to_string()
+                )
             );
             self.conn
                 .query_row(&sql, [], |row| row.get(0))

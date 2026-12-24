@@ -14808,7 +14808,11 @@ async fn replicated_reader_turns_install_and_reopen() {
             .await
             .expect("bootstrap with the reader turns"),
     );
-    assert_eq!(objects().await, 4, "bootstrap installs both tables and both triggers");
+    assert_eq!(
+        objects().await,
+        4,
+        "bootstrap installs both tables and both triggers"
+    );
 
     let run = |statements: &'static [&'static str]| {
         let client = client.clone();
