@@ -339,10 +339,10 @@ async function saveHevcCopy(btn){
 
 function presentNodesCard(settings){
   const enabled=!!settings.cluster_present_nodes;
-  return setCard(`${cardHead("Show individual nodes","Clients see each cluster node as well as the server. Off shows one server.",`<span class="pill">${enabled?"Each node":"One server"}</span>`)}
+  return setCard(`${cardHead("Show individual nodes","Clients can see and choose each cluster node. Off shows one server.",`<span class="pill">${enabled?"Each node":"One server"}</span>`)}
     ${togRow("present-nodes","Show individual nodes","Applies on every node without a restart.",enabled)}
     <details class="setdetails"><summary>Details</summary><div class="setdetails-body">
-    <div class="hint">On, Plex apps list each node as its own server. A server that is not in a cluster looks the same either way. Plex apps may need to find the server again after a change.</div>
+    <div class="hint">Plex-compatible clients such as Kodi show the nodes instead of the server while this is on, and need the server chosen again after a change. A server that is not in a cluster looks the same either way.</div>
     </div></details>
     <div class="err" id="present-nodes-error" role="alert"></div>${setCardFoot("savePresentNodes")}`,{id:"present-nodes-card"});
 }

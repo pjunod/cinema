@@ -611,13 +611,17 @@ async fn bind_listener(bind: SocketAddr) -> anyhow::Result<tokio::net::TcpListen
 fn start_discovery<S: discovery::StandingSource>(
     config: &Config,
     identity: discovery::Identity,
+    present_nodes: bool,
     advertiser: MdnsAdvertiser,
     standing: S,
 ) -> Option<discovery::Owner> {
     let lan = !config.server.bind.ip().is_loopback();
     let gdm = gdm_responder_port(lan, config.server.bind).map(|port| discovery::Gdm {
         identity: identity.clone(),
-        name: config.server.name.clone(),
+        advertised: discovery::Advertised {
+            name: config.server.name.clone(),
+            present_nodes,
+        },
         http_port: config.server.bind.port(),
         port,
     });
@@ -1915,7 +1919,7 @@ async fn gdm_responder<S: discovery::StandingSource>(
     standing: S,
 ) -> anyhow::Result<()> {
     let socket = gdm_socket(gdm.port).await?;
-    discovery::gdm_serve(&socket, gdm, &standing).await
+    discovery::gdm_run(&socket, gdm, &standing).await
 }
 
 /// Bind the GDM port and join the group Plex clients search on.
@@ -2236,8 +2240,18 @@ pub async fn boot_observing(
         deployed: state
             .cluster
             .deployment_enabled(state.cluster_advertisement),
-        applied: state.applied.clone(),
+        store: Arc::clone(&state.store),
+        cluster: state.cluster.clone(),
     };
+    let present_nodes = plurx_core::store::stored_switch(
+        state
+            .store
+            .get_setting(keys::CLUSTER_PRESENT_NODES)
+            .await
+            .context("reading whether nodes are shown")?
+            .as_deref(),
+        false,
+    );
     let jellyfin_standard_port = Arc::clone(&state.jellyfin_standard_port);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let desktop_server = if let Some(desktop) = &desktop {
@@ -2283,7 +2297,13 @@ pub async fn boot_observing(
     #[cfg(windows)]
     report_listener_ready()?;
     trigger_shutdown_registration_failpoint("after-listener-bind");
-    let mdns = start_discovery(&config, discovery_identity, advertiser, discovery_standing);
+    let mdns = start_discovery(
+        &config,
+        discovery_identity,
+        present_nodes,
+        advertiser,
+        discovery_standing,
+    );
     let jellyfin = JellyfinStandardListener::open(
         config.server.jellyfin_bind(),
         &app,

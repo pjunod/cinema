@@ -1311,11 +1311,14 @@ async fn gdm_answers_a_search_and_ignores_everything_else() {
         .expect("bind server");
     let server_addr = server.local_addr().expect("addr");
     let responder = tokio::spawn(async move {
-        let _ = discovery::gdm_serve(
+        let _ = discovery::gdm_run(
             &server,
             discovery::Gdm {
                 identity: standalone_identity(),
-                name: "Living Room".to_owned(),
+                advertised: discovery::Advertised {
+                    name: "Living Room".to_owned(),
+                    present_nodes: false,
+                },
                 http_port: 32400,
                 port: 0,
             },
@@ -1975,6 +1978,7 @@ async fn a_loopback_server_starts_no_discovery_at_all() {
         start_discovery(
             &config,
             standalone_identity(),
+            false,
             advertiser_that_fails,
             standalone_discovery()
         )
@@ -2465,6 +2469,7 @@ async fn a_lan_server_answers_plex_searches_on_the_configured_port() {
     let discovery = start_discovery(
         &config,
         standalone_identity(),
+        false,
         advertiser_that_fails,
         standalone_discovery(),
     )
@@ -2696,7 +2701,10 @@ async fn a_gdm_port_that_cannot_be_bound_is_a_warning_not_a_failure() {
         || None,
         Some(discovery::Gdm {
             identity: standalone_identity(),
-            name: config.server.name.clone(),
+            advertised: discovery::Advertised {
+                name: config.server.name.clone(),
+                present_nodes: false,
+            },
             http_port: config.server.bind.port(),
             port: taken,
         }),
@@ -3421,7 +3429,8 @@ fn standalone_identity() -> discovery::Identity {
         instance_id: "instance-1".to_owned(),
         node_id: "node-1".to_owned(),
         deployed: false,
-        applied: plurx_core::store::AppliedView::authority(Arc::new(store)),
+        store: Arc::new(store),
+        cluster: crate::cluster::Cluster::local(),
     }
 }
 

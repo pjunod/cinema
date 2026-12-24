@@ -5933,7 +5933,9 @@ async fn run_departing_voter_never_campaigns_case() -> Result<()> {
 
 /// M3d: real voter processes must converge on one logical name. By default GDM
 /// presents one shared server and names each node beside it, while Bonjour
-/// keeps one record per node.
+/// keeps one record per node. These harness voters run no HTTP or GDM server,
+/// so this proves the replicated facts and the wire format. `plurxd`'s
+/// `cluster_activity` test drives the served answers of three real daemons.
 async fn prove_cluster_discovery(cluster: &mut ClusterProcesses) -> Result<()> {
     let seeds = ["Living Room", "wrong-node-two", "wrong-node-three"];
     let mut node_ids = BTreeSet::new();
@@ -10832,19 +10834,12 @@ async fn handle_request(
             let name = store_ref(store)?
                 .get_or_init_setting(plurx_core::store::keys::SERVER_NAME, &seed_name)
                 .await?;
-            let present_nodes = plurx_core::store::stored_switch(
-                store_ref(store)?
-                    .get_setting(plurx_core::store::keys::CLUSTER_PRESENT_NODES)
-                    .await?
-                    .as_deref(),
-                false,
-            );
             let node_id = harness_node_identity(launch.node_id);
             let advertisement = plurx_compat_plex::gdm::Advertisement {
                 instance_id: INSTANCE_ID,
                 name: &name,
                 node_id: Some(&node_id),
-                present_nodes,
+                present_nodes: false,
             };
             let gdm = String::from_utf8(plurx_compat_plex::gdm::response_for(
                 &advertisement,

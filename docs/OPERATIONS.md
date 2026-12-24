@@ -3547,11 +3547,12 @@ logical id in `Logical-Identifier` and the node's own id in `Node-Identifier`.
 To list each node as its own Plex server, turn on Settings → Developer → Show
 individual nodes (`cluster.present_nodes`, off by default): members then
 present their node id in both places. The switch and a server rename reach GDM
-and the facade without a restart; the Bonjour record keeps the name it was
-registered with until the process restarts. Native `/api/v1/server` continues
+and the facade without a restart. A Bonjour record follows a rename only after
+that node's process restarts. Native `/api/v1/server` continues
 to expose the logical `instance_id` for grouping all voters, and reports the
 switch as `present_nodes`. A never-joined install keeps the legacy
-single-record bytes. Do not expose UDP 5353 to the internet.
+single-record format with no cluster fields; its GDM `Name:` is the current
+server name, so those bytes change when the server is renamed. Do not expose UDP 5353 to the internet.
 
 The Compose companion shares the host's UTS namespace only to read its
 hostname. On a never-joined install, if the durable server name is the generic

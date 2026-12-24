@@ -1878,6 +1878,40 @@ fn two_voter_config(
     config
 }
 
+/// How a test's voters listen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Loopback,
+    /// All interfaces, which is what starts a node's GDM responder. It takes
+    /// the UDP port with the HTTP port's number; Bonjour stays off the LAN.
+    Discoverable,
+}
+
+fn spawn_voter(reach: Reach, http: u16, config: &Path, log: PathBuf, hostname: &str) -> Daemon {
+    if reach == Reach::Discoverable {
+        let loopback = std::fs::read_to_string(config).expect("voter config");
+        let wildcard = loopback.replace(
+            &format!("bind = \"127.0.0.1:{http}\"\n"),
+            &format!("bind = \"0.0.0.0:{http}\"\njellyfin_port = 0\n"),
+        );
+        assert_ne!(loopback, wildcard, "the HTTP bind is rewritten");
+        std::fs::write(config, wildcard).expect("discoverable voter config");
+    }
+    Daemon::spawn_with(
+        config,
+        log,
+        hostname,
+        SchedulerCadence::Production,
+        |command| {
+            if reach == Reach::Discoverable {
+                command
+                    .env("PLURX_GDM_PORT", http.to_string())
+                    .env("PLURX_MDNS_ADVERTISE", "0");
+            }
+        },
+    )
+}
+
 fn two_voter_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
@@ -1899,6 +1933,14 @@ struct TwoVoters {
 }
 
 async fn start_two_voters(client: &reqwest::Client, root: &Path) -> TwoVoters {
+    start_two_voters_reaching(client, root, Reach::Loopback).await
+}
+
+async fn start_two_voters_reaching(
+    client: &reqwest::Client,
+    root: &Path,
+    reach: Reach,
+) -> TwoVoters {
     let mut reserved = reserved_ports(6);
     let [a_http, a_raft, a_api, b_http, b_raft, b_api] =
         std::array::from_fn(|index| reserved[index].port);
@@ -1915,7 +1957,13 @@ async fn start_two_voters(client: &reqwest::Client, root: &Path) -> TwoVoters {
     for port in &mut reserved[..3] {
         port.release();
     }
-    let mut node_a = Daemon::spawn(&a_config, root.join("node-a.log"), "plurx-node-a");
+    let mut node_a = spawn_voter(
+        reach,
+        a_http,
+        &a_config,
+        root.join("node-a.log"),
+        "plurx-node-a",
+    );
     wait_ready(client, &mut node_a, a_http).await;
     let a_base = format!("http://127.0.0.1:{a_http}");
     let setup = client
@@ -1957,7 +2005,13 @@ async fn start_two_voters(client: &reqwest::Client, root: &Path) -> TwoVoters {
     for port in &mut reserved[3..] {
         port.release();
     }
-    let mut node_b = Daemon::spawn(&b_config, root.join("node-b.log"), "plurx-node-b");
+    let mut node_b = spawn_voter(
+        reach,
+        b_http,
+        &b_config,
+        root.join("node-b.log"),
+        "plurx-node-b",
+    );
     wait_ready(client, &mut node_b, b_http).await;
     let b_base = format!("http://127.0.0.1:{b_http}");
     let roster = wait_for_voters(client, &mut node_a, &a_base, &token, 2).await;
@@ -2145,6 +2199,7 @@ async fn join_voter(
     root: &Path,
     voters: &TwoVoters,
     name: &str,
+    reach: Reach,
 ) -> (Daemon, String) {
     let mut reserved = reserved_ports(3);
     let [http, raft, api] = std::array::from_fn(|index| reserved[index].port);
@@ -2175,7 +2230,9 @@ async fn join_voter(
     for port in &mut reserved {
         port.release();
     }
-    let mut daemon = Daemon::spawn(
+    let mut daemon = spawn_voter(
+        reach,
+        http,
         &config,
         root.join(format!("{name}.log")),
         &format!("plurx-{name}"),
@@ -2200,8 +2257,12 @@ struct ThreeVoters {
 
 impl ThreeVoters {
     async fn start(client: &reqwest::Client, root: &Path) -> Self {
-        let mut voters = start_two_voters(client, root).await;
-        let (node_c, c_base) = join_voter(client, root, &voters, "node-c").await;
+        Self::start_reaching(client, root, Reach::Loopback).await
+    }
+
+    async fn start_reaching(client: &reqwest::Client, root: &Path, reach: Reach) -> Self {
+        let mut voters = start_two_voters_reaching(client, root, reach).await;
+        let (node_c, c_base) = join_voter(client, root, &voters, "node-c", reach).await;
         let roster =
             wait_for_voters(client, &mut voters.node_a, &voters.a_base, &voters.token, 3).await;
         let mut bases = Vec::new();
@@ -2802,6 +2863,145 @@ async fn an_operator_removes_a_killed_follower_from_three_voters() {
     cluster
         .remove_target(&client, &retryable, Duration::from_secs(150))
         .await;
+}
+
+/// One GDM answer, by header.
+async fn gdm_search(base: &str) -> std::collections::BTreeMap<String, String> {
+    let port: u16 = base
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.parse().ok())
+        .expect("GDM port");
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("GDM client");
+    client.connect(("127.0.0.1", port)).await.expect("connect");
+    let mut buf = [0; 2048];
+    for _ in 0..20 {
+        // A responder that has not bound yet refuses the datagram.
+        let _ = client.send(b"M-SEARCH * HTTP/1.0\r\n\r\n").await;
+        if let Ok(Ok(read)) =
+            tokio::time::timeout(Duration::from_millis(500), client.recv(&mut buf)).await
+        {
+            return String::from_utf8_lossy(&buf[..read])
+                .lines()
+                .filter_map(|line| line.split_once(": "))
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no GDM answer from {base}");
+}
+
+/// The `machineIdentifier` a Plex client reads at `path`.
+async fn plex_identifier(client: &reqwest::Client, base: &str, path: &str) -> String {
+    let response = client
+        .get(format!("{base}{path}"))
+        .header("X-Plex-Product", "cluster-proof")
+        .send()
+        .await
+        .expect("Plex facade");
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    let body = response.text().await.expect("Plex facade body");
+    body.split_once("machineIdentifier=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .unwrap_or_else(|| panic!("no machineIdentifier in {body}"))
+        .0
+        .to_owned()
+}
+
+/// Three real voters are one server to a Plex client: their GDM answers and
+/// `/identity` carry the cluster id. The admin's switch makes every node its
+/// own server and back, and a rename reaches GDM, with no restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_voters_present_one_server_until_the_admin_shows_nodes() {
+    let root = canonical_tempdir();
+    let client = two_voter_client();
+    let mut cluster = ThreeVoters::start_reaching(&client, root.path(), Reach::Discoverable).await;
+    let bases = cluster.bases.clone();
+    let mut nodes = Vec::new();
+    let mut clusters = std::collections::BTreeSet::new();
+    for base in &bases {
+        let info: Value = client
+            .get(format!("{base}/api/v1/server"))
+            .send()
+            .await
+            .expect("server info")
+            .json()
+            .await
+            .expect("server info JSON");
+        assert_eq!(info["present_nodes"], false, "{info}");
+        clusters.insert(info["instance_id"].as_str().expect("cluster id").to_owned());
+        nodes.push(info["node_id"].as_str().expect("node id").to_owned());
+    }
+    assert_eq!(clusters.len(), 1, "one cluster id: {clusters:?}");
+    let cluster_id = clusters.pop_first().expect("cluster id");
+    assert_eq!(
+        nodes
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3,
+        "three node ids: {nodes:?}"
+    );
+
+    // Off by default, on through a follower, off through another node.
+    for (step, (present_nodes, through)) in [
+        (None, 0),
+        (Some(true), cluster.target_index),
+        (Some(false), 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("Cinema {step}");
+        let mut body = json!({"server_name": name});
+        if let Some(present_nodes) = present_nodes {
+            body["cluster_present_nodes"] = json!(present_nodes);
+        }
+        let saved = client
+            .put(format!("{}/api/v1/settings", bases[through]))
+            .bearer_auth(&cluster.voters.token)
+            .json(&body)
+            .send()
+            .await
+            .expect("save settings");
+        assert_eq!(saved.status(), StatusCode::OK);
+        for (base, node_id) in bases.iter().zip(&nodes) {
+            let expected = if present_nodes == Some(true) {
+                node_id
+            } else {
+                &cluster_id
+            };
+            // Each replica applies the save in its own time.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let answer = gdm_search(base).await;
+                assert_eq!(answer["Logical-Identifier"], cluster_id, "{answer:?}");
+                assert_eq!(&answer["Node-Identifier"], node_id, "{answer:?}");
+                let identity = plex_identifier(&client, base, "/identity").await;
+                let capabilities = plex_identifier(&client, base, "/").await;
+                if [&answer["Resource-Identifier"], &identity, &capabilities]
+                    .iter()
+                    .all(|shown| *shown == expected)
+                    && answer["Name"] == name
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "step {step}: {base} shows {answer:?}, /identity {identity}, / {capabilities}; \
+                     expected {expected}\n{}",
+                    cluster.diagnostics()
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    for index in 0..3 {
+        cluster.daemon(index).assert_running("after the switch");
+    }
 }
 
 // ---------------------------------------------------------------------------
