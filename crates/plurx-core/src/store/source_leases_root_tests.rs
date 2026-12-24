@@ -1495,7 +1495,7 @@ async fn the_preview_sweep_makes_way_only_on_the_root_a_viewer_waits_for() {
     sql(
         &store,
         "INSERT INTO background_job_waiters(request_scope,request_id,request_digest,job_id,consumer_kind,consumer_ref,priority,state,receipt_expires_ms,created_at_ms,updated_at_ms,deadline_ms)
-         VALUES('playback-analysis','viewer','digest','awaited-analysis','playback_fragment','awaited-analysis',100,'pending',90000,5001,5001,9000)",
+         VALUES('playback-analysis','viewer','digest','awaited-analysis','playback_fragment','awaited-analysis',3,'pending',90000,5001,5001,9000)",
     )
     .await;
     assert!(!background_may_continue(&store, readers[1].clone(), 5_002)
