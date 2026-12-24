@@ -124,14 +124,16 @@ async fn native_copy_fixture(
     resources.handles = u64::from(request.output.live_handles) + 9 + handles;
     resources.peak_memory_bytes = copy_memory + memory;
     let charged = *resources;
-    request.demand.limit_epoch = runtime
-        .refresh_admission_capacity(deadline())
+    let (epoch, sample) = runtime
+        .refresh_admission_capacity_held(deadline())
         .await
         .expect("real node capacity and task observation");
+    request.demand.limit_epoch = epoch;
     let owner = runtime
         .prepare_copy_vod(request, deadline())
         .await
         .expect("contained copy R");
+    drop(sample);
     let charged_now = runtime.accounting().unwrap();
     assert_eq!(charged_now.used, charged);
     assert_eq!(charged_now.unknown_peak_producers, 0);
