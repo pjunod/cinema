@@ -77,9 +77,9 @@ const HDR10_4K_MAX_LUMA_SAMPLES: i64 = 8_912_896;
 /// keys on an `hvc1`/`hev1`/`dvh1`/`dvhe` prefix and is deliberately not
 /// duplicated here.
 ///
-/// Note the **H**igh tier: `should_serve_high_tier_media_playlist` already
-/// collapses a High-tier HDR master to its media rendition for AVPlayer, and
-/// this rung inherits that unchanged.
+/// Note the **H**igh tier: the master declares it as measured. AVPlayer
+/// accepts it, and the multivariant playlist is what carries `FRAME-RATE` and
+/// `VIDEO-RANGE` to a TV that matches its display mode to the content.
 const HDR10_HLS_CODEC: &str = "hvc1.2.4.H120.90";
 /// VAAPI's non-packed constraint is set as well: measured from the production
 /// Jellyfin 8.1.3 graph on lab6, rather than inherited from the QSV/x265 point.

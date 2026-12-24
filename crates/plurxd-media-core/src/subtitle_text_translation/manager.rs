@@ -529,6 +529,9 @@ pub async fn worker_pass(
         let admission = if file_id.is_some() {
             let started = std::time::Instant::now();
             let transcode = state.local.transcode;
+            if viewer {
+                transcode.note_viewer_text();
+            }
             let admitted = if viewer_text_preempts(
                 viewer,
                 fresh,

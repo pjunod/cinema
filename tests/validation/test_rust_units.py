@@ -65,7 +65,10 @@ def main_promotion_gate(**outputs):
                   PREFLIGHT_RESULT="success",
                   WORKER_CONTROL_RESULT="success", WORKER_CONTROL_REQUIRED="true",
                   RUST_UNITS_REQUIRED="true", RUST_UNITS_RESULT="success",
-                  RUST_RESULT="skipped", WEB_RESULT="skipped", APPLE_RESULT="skipped", ANDROID_RESULT="skipped")
+                  RUST_REQUIRED="false", RUST_REUSE_RESULT="skipped", RUST_REUSED="",
+                  RUST_RESULT="skipped", WEB_RESULT="skipped", ANDROID_RESULT="skipped",
+                  APPLE_REQUIRED="false", DESKTOP_MACOS_REQUIRED="false", APPLE_RESULT="skipped",
+                  APPLE_RECEIPTS_RESULT="skipped", APPLE_ALL_ADOPTED="")
     values.update(outputs)
     environment = os.environ.copy()
     for name, value in values.items():
@@ -2303,6 +2306,45 @@ class TestDiskTests(unittest.TestCase):
         self.assertLess(alias, step.index("export TMPDIR"))
         self.assertLess(step.index("export TMPDIR"), step.index("cargo nextest run"))
         self.assertIn('rm -rf -- "$(dirname -- "$TMPDIR")"', step)
+
+    @staticmethod
+    def merge_base_step():
+        workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
+        baseline = workflow.split("\n  rust_units_baseline:\n", 1)[1].split("\n  gate:\n", 1)[0]
+        step = baseline.split("Run the failing tests at the merge-base and classify them", 1)[1]
+        return step.split("      - name:", 1)[0]
+
+    def test_the_merge_base_listing_selects_the_features_its_run_does(self):
+        # Ported from #2691 (effort E-0EB3856BCA). A listing built without the
+        # run's features does not compile plurxd-media-core's tests, so the
+        # step could not classify a failure (lane run 17120).
+        step = self.merge_base_step()
+        self.assertEqual(step.count('cargo nextest list --locked --workspace --exclude plurx-cluster-check '
+                                    '"${features[@]}"'), 1)
+        self.assertEqual(step.count('cargo nextest run --locked --workspace --exclude plurx-cluster-check '
+                                    '"${features[@]}"'), 1)
+        self.assertEqual(step.count("--features plurxd/cluster"), 1)
+        self.assertLess(step.index("features=()"), step.index("cargo nextest list"))
+        self.assertEqual(ru.LANE_FEATURES, ("plurxd/cluster",))
+
+    def test_the_merge_base_features_follow_the_merge_base_tree(self):
+        # Read from the merge-base's own plurxd manifest: one with no cluster
+        # feature (before the split) gets no --features argument at all.
+        step = self.merge_base_step()
+        start = step.index("          features=()\n")
+        end = step.index("          fi\n", start) + len("          fi\n")
+        snippet = textwrap.dedent(step[start:end])
+        for manifest, expected in (("[features]\ncluster = [\"plurx-core/hiqlite-store\"]\n",
+                                    ["--features", "plurxd/cluster"]),
+                                   ("[features]\ndefault = []\n", [])):
+            with tempfile.TemporaryDirectory() as tree:
+                (Path(tree) / "crates/plurxd").mkdir(parents=True)
+                (Path(tree) / "crates/plurxd/Cargo.toml").write_text(manifest)
+                out = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c",
+                                      snippet + 'printf "%s\\n" "${#features[@]}" "${features[@]}"'],
+                                     cwd=tree, stdout=subprocess.PIPE, text=True, check=True).stdout
+                count, *args = out.splitlines()
+                self.assertEqual((int(count), args), (len(expected), expected), manifest)
 
     def test_test_scratch_is_named_through_a_symlink_on_the_same_disk(self):
         # Darwin reaches its temporary directory through /var -> /private/var

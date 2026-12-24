@@ -633,6 +633,9 @@ function doctor(options) {
   const checks = [];
   const add = (name, ok, detail) => checks.push({ name, ok, detail });
   add("Node >= 22", Number(process.versions.node.split(".")[0]) >= 22, process.version);
+  if (process.platform === "linux" && new Set(["chrome", "edge"]).has(browser)) {
+    add("python3", commandExists("python3", "--version"), findOnPath(["python3"]) || "not found (starts the browser)");
+  }
   add("Node WebSocket", typeof WebSocket === "function", typeof WebSocket);
   add("ffmpeg", commandExists("ffmpeg", "-version"), findOnPath(["ffmpeg"]) || "not found");
   add("ffprobe", commandExists("ffprobe", "-version"), findOnPath(["ffprobe"]) || "not found");
@@ -1997,6 +2000,29 @@ function fragmentIndexTargets(files, filenames) {
   }).filter(eligible);
 }
 
+// Audio codecs that players in this lab can receive as a copy.
+const COPIED_AUDIO_CODECS = new Set(["aac", "ac3", "eac3", "flac", "mp3", "opus"]);
+
+// An indexed copy that carries audio starts as rolling until this server has
+// verified that audio stream once, and the refused start is what begins the
+// verification. Suites that require VOD play prepared titles, so ask for each
+// copied stream here until its create is a VOD session.
+async function requireCopiedAudio(targets, request, wait = waitFor) {
+  for (const file of targets) {
+    for (const stream of file.audio_streams || []) {
+      if (!COPIED_AUDIO_CODECS.has(stream.codec)) continue;
+      await wait(async () => {
+        const session = await request(`/files/${file.id}/hls/sessions`, {
+          method: "POST",
+          body: { playback_id: `playback-lab-prepare-${file.id}-${stream.index}`, copy: true, audio: stream.index },
+        });
+        await request(`/hls/${session.session_id}`, { method: "DELETE" });
+        return session.vod === true;
+      }, 180_000, `copied audio of file ${file.id} stream ${stream.index}`, 1_000);
+    }
+  }
+}
+
 async function startServer(options, fixtureDirectory) {
   // A throwaway daemon owns three listeners. Reserving all three together
   // prevents concurrent Forgejo jobs from sharing the default Raft/API ports
@@ -2125,10 +2151,15 @@ async function startServer(options, fixtureDirectory) {
         itemId => api(baseUrl, `/items/${itemId}`, { token })),
       180_000, "VOD fragment index readiness", 1_000,
     );
+    const indexReadyAt = performance.now();
+    if (requested.length && targets.length) {
+      process.stdout.write("AUDIO   verify the copied audio of indexed fixtures\n");
+      await requireCopiedAudio(targets, (route, request) => api(baseUrl, route, { token, ...request }));
+    }
     preparation.cache_condition.fragment_index_at_playback = needsIndex ? "local" : "not_applicable";
     preparation.source_indexing = {
       wall_status: needsIndex ? "measured" : "not_required",
-      wall_ms: needsIndex ? Math.round(performance.now() - indexStartedAt) : null,
+      wall_ms: needsIndex ? Math.round(indexReadyAt - indexStartedAt) : null,
       bytes_read_status: "unavailable",
       bytes_read: null,
       reason: needsIndex
@@ -2183,6 +2214,17 @@ function cdpBrowserArgs(options, baseUrl, profile) {
   ].filter(Boolean);
 }
 
+// Heavy CI jobs share the runner's network namespace, where Chromium aborts its
+// open requests whenever another job's container adds or removes an interface.
+// On Linux it therefore starts without netlink. The filter is installed in the
+// browser's own process, which exec keeps as this spawn's child: plurxd lists
+// interfaces for itself and must not inherit it. A snap Chromium cannot start
+// this way, because the filter also forbids gaining privileges; pass --chrome.
+function cdpBrowserCommand(executable, args) {
+  if (process.platform !== "linux") return [executable, args];
+  return ["python3", [path.join(ROOT, "scripts/playwright-node"), "--exec", executable, ...args]];
+}
+
 async function findOrCreateCdpPageTarget(jsonBase, baseUrl, request = fetch) {
   const response = await request(`${jsonBase}/json/list`, {
     signal: AbortSignal.timeout(CDP_JSON_TIMEOUT_MS),
@@ -2228,7 +2270,7 @@ class CdpDriver {
     const args = cdpBrowserArgs(this.options, this.baseUrl, profile);
     const logPath = path.join(this.runtime, "browser.log");
     this.log = fs.createWriteStream(logPath, { flags: "a" });
-    this.child = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"] });
+    this.child = spawn(...cdpBrowserCommand(executable, args), { stdio: ["ignore", "pipe", "pipe"] });
     this.child.stdout.pipe(this.log);
     let stderr = "";
     this.child.stderr.on("data", (chunk) => {
@@ -6197,6 +6239,7 @@ module.exports = {
   enforceCaseResult,
   expandCases,
   findChrome,
+  requireCopiedAudio,
   requireFragmentIndexes,
   fixturesForBuild,
   isMediaPath,

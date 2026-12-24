@@ -13,6 +13,7 @@ pub mod genres;
 pub mod local;
 pub mod omdb;
 pub mod ratings;
+pub mod title_logo;
 pub mod tmdb;
 
 use std::collections::{BTreeMap, HashSet};

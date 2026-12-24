@@ -77,7 +77,8 @@ function playbackFileSuffix(suffix){
   if(new RegExp(`^subs/${index}(?:\\.vtt)?$`).test(suffix)
     ||new RegExp(`^subs/${index}/overlay\\.json$`).test(suffix)
     ||new RegExp(`^subs/${index}/overlay/[a-f0-9]{64}/objects/[a-f0-9]{64}\\.png$`).test(suffix)
-    ||new RegExp(`^chapters/${index}/thumb$`).test(suffix)) return suffix;
+    ||new RegExp(`^chapters/${index}/thumb$`).test(suffix)
+    ||/^scrub-previews(?:\/[a-f0-9]{16}\/(?:0|[1-9][0-9]{0,3}))?$/.test(suffix)) return suffix;
   playbackFileReject();
 }
 // Only local files may start AI work or change their stored subtitle tracks.
@@ -98,7 +99,7 @@ function localPlaybackFileWorkSuffix(suffix){
 function sharedPlaybackFileSuffix(suffix){
   if(typeof suffix==="string"&&/^(?:captions|captions\/[a-f0-9]{64}\/(?:manifest|segments\/[a-f0-9]{64}))$/.test(suffix))return suffix;
   playbackFileSuffix(suffix);
-  const index=/^(?:subs|chapters)\/([0-9]+)/.exec(suffix);
+  const index=/^(?:subs|chapters|scrub-previews\/[a-f0-9]{16})\/([0-9]+)/.exec(suffix);
   if(index&&Number(index[1])>4095) playbackFileReject();
   return suffix;
 }

@@ -11,12 +11,8 @@ stage's select, shard, verdict and gate jobs, and the same kind of job in
 `ci.yml`, `effort-ci.yml` and the smaller workflows. For any agent (Claude,
 GPT, OpenRouter) or person.
 
-> **Not yet in force.** The workflows on this change are written for an image
-> built from the current `ci` stage. That image has not been published: the
-> pinned digest is still the one from 2026-09-30, which has Python 3.11 and no
-> npm. On it the preflight and web jobs fail (they do not skip), so the lane
-> cannot go green until `ci-image.yml` has run and its digest is pinned. See
-> [What the first dispatch has to prove](#what-the-first-dispatch-has-to-prove).
+The pinned digest was published from the current `ci` stage by `ci-image.yml`
+run 19525 on 2026-12-23, and its probe passed.
 
 ## Why
 
@@ -56,7 +52,8 @@ Each job carries the block the shards carry, byte for byte:
 and ends with `Restore persistent runner workspace ownership`, because the
 container writes the runner's bind-mounted workspace as root.
 
-- **One digest.** The workflows are the only place it is written;
+- **One digest.** The workflows declare it, and four other files repeat it
+  ([Publishing a new digest](#publishing-a-new-digest));
   `test_every_general_lane_job_runs_in_the_pinned_ci_image` reads it from the
   shard job and refuses a second value anywhere in `.github/workflows`.
 - **One resource shape.** The options are the fleet's general-job budget
@@ -87,15 +84,13 @@ The `ci` stage of `Dockerfile` is the definition. Its build asserts each row.
 | Rust | rustup with 1.97.1, rustfmt, clippy, llvm-tools |
 | Native headers | OpenSSL, GTK4, D-Bus; `dbus-daemon` |
 | FFmpeg | Jellyfin FFmpeg 8 as `ffmpeg` / `ffprobe` |
+| FFmpeg 9 headers | static libavformat 63 and its companions from the published DV build dependencies, for tests that compile C against libavcodec |
+| Display | `xvfb-run` with `xauth`, for headed browser checks |
+| Offline packages | under `/opt/plurx-ci`: an npm cache with the TypeScript that `tools/web-types` locks, and the pinned NumPy wheel as a file (x86_64; NumPy itself is not installed). A Firecracker guest cannot download either. Changing either pin needs a new digest before a VM job can use it. |
 | Other | git, curl, jq, openssl, tar, xz, gzip, perl, procps, mkvmerge, dovi_tool, Chromium for Playwright |
 
 Not in it: cargo-audit (so `rust-audit.yml` stays on the host) and cargo-fuzz
 (the nightly fuzz jobs' existing step compiles it per run).
-
-The digest pinned today, published 2026-09-30, differs from the stage (read
-from its layers): Python 3.11, no npm, no Docker client, no autoconf or
-automake, no OpenSSL/GTK4/D-Bus headers. `tests/operations/test_contracts.py`
-does not even import on its Python.
 
 ## Publishing a new digest
 
@@ -115,17 +110,24 @@ branch that changed the stage:
    does, and runs `scripts/ci-image-probe`: all of `tests/validation` and
    `tests/operations` on the image's `python3`. It fails on a test failure,
    on an error, and on any skip that `tests/ci-image-skips.toml` does not
-   carry with a reason. That file is empty: nothing in either suite is meant
-   to skip in the image. An entry whose test did not skip also fails, so the
+   carry with a reason. An entry whose test did not skip also fails, so the
    list cannot outlive its reasons.
 
 Pin only a digest whose second job passed: replace the digest in every job
-that names `plurx-ci@sha256:` (the contract test refuses two values). That
-replacement is the whole change. A new digest changes every Rust unit crate's
+that names `plurx-ci@sha256:` (the contract test refuses two values), in
+`validation/fanout/driver.py`, `validation/nextest_shard_continuation.py` and
+the two contract tests that spell it, and review the recipe pins
+([RECIPE-PINS.md](RECIPE-PINS.md), "only moves the CI image"). Leave the image
+in `validation/fanout/executor-image.json` alone: it records what the AMI was
+baked from. A new digest changes every Rust unit crate's
 content key ([RUST-UNIT-FANOUT.md](RUST-UNIT-FANOUT.md) §6), so the next lane
 runs the whole unit suite once. The 2026-09-30 digest was published by hand
 ([SERVICE-LIMITS-CHILD-PRIORITIES-AND-BUILD-HYGIENE.md](SERVICE-LIMITS-CHILD-PRIORITIES-AND-BUILD-HYGIENE.md));
 that sequence is history, not the path.
+
+A preflight pass already recorded for an open pull request is kept across a new
+digest: those receipts compare the test's source, not its image. The probe job
+is what runs every one of those tests on the new image.
 
 A skip is fixed where it comes from. A missing tool goes into the stage. A
 test that skipped because the suite runs as root now drops privileges itself
@@ -148,40 +150,12 @@ different label set and are not part of this rule.
 
 ## Timeouts
 
-None of these is measured in the image yet; each is a bound with its basis,
-to be replaced by the figure from the first run named beside it.
+Each is a bound with its basis, to be replaced by a figure from the run named
+beside it.
 
 | Job | Timeout | Basis | Measured by |
 |---|---|---|---|
-| Jobs that had 2 to 5 minutes (scope, gates, mobile version, Store shard union, effort web) | 10 min | A runner whose janitor aged the image out pulls it inside the job's timeout; the old digest is about 1.3 GB compressed. | the probe job of the first `ci-image.yml` run (start to first step is a cold pull of the new layers) |
+| Jobs that had 2 to 5 minutes (scope, gates, mobile version, Store shard union, effort web) | 10 min | A runner whose janitor aged the image out pulls it inside the job's timeout; the old digest is about 1.3 GB compressed. | the probe job of a `ci-image.yml` run (start to first step is a cold pull of the new layers) |
 | `main-fast-lane.yml` / `ci.yml` preflight | 30 min (unchanged) | On a host: 1872 tests in about 193 s, history audit up to 7 min. Now under 3 CPUs / 7 GiB. | the first full lane on the pinned digest |
 | `effort-ci.yml` preflight | 30 min (was 15) | The same work as above plus a possible cold pull; 15 left no room for both. | the first `Effort development gate` dispatch |
-| `lint.yml` | 40 min (was 10) | Workspace Clippy took 6.7 min warm at 4 CPUs and 10.5 to 12.1 min at `-j1` ([RUST-GATE-IMAGE.md](RUST-GATE-IMAGE.md)); this job has 3 CPUs, a cache that starts cold in the new environment, and an apt step until the new digest is pinned. | its first dispatch |
-
-## What the first dispatch has to prove
-
-Nothing below has run. One `paperwork` job ran in the old image on the draft
-lane (36 to 55 s, against 26 to 66 s on the host for the five pull requests
-before it); that is the only observation.
-
-1. The changed `ci` stage builds on the pinned base: the apt set, the Python
-   download and checksum, the venv, the npm links, the Docker client copy.
-2. The smoke passes in the built image and the push as `fleet` succeeds under
-   a new tag.
-3. `container.image: ${{ needs.publish.outputs.image }}` starts the probe job
-   on a `general` runner; its start-to-first-step time is the cold pull.
-4. Both suites pass in the image as root on Python 3.12.15 with **zero
-   skips**: the four Docker/compose tests, the two autoconf tests, the janitor
-   test under dropped privileges, `test_root_preserves_nonroot_data_owner_for_daemon_replay`
-   (which needs root and never ran on the hosts), and the OpenSSL Ed25519
-   fixtures in `test_desktop_release.py`.
-5. After the digest is pinned, one full lane: scope, preflight, web, the
-   Rust unit select / verdict / gate jobs and the promotion gate in the
-   image, with the timings for the table above.
-
-Still unexercised after that, because a pull-request lane does not start
-them: `ci.yml`, `effort-ci.yml`, `lint.yml`, `fix-evidence.yml`, the nightly
-fuzz jobs, `release-readiness.yml` `tag`, `mobile-channels.yml` `scope` and
-`store-shards.yml` `aggregate`. Each needs one dispatch (or its next
-scheduled or tag run) on the pinned digest before its conversion counts as
-observed.
+| `lint.yml` | 40 min (was 10) | Workspace Clippy took 6.7 min warm at 4 CPUs and 10.5 to 12.1 min at `-j1` ([RUST-GATE-IMAGE.md](RUST-GATE-IMAGE.md)); this job has 3 CPUs, and a cache that starts cold in the new environment. | its first dispatch |

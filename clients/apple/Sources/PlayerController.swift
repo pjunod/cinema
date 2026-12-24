@@ -65,6 +65,15 @@ final class PlayerController: ObservableObject {
                 toleranceBefore: .zero, toleranceAfter: .zero
             )
         }
+        #if os(tvOS)
+        var display: @MainActor (AVPlayerItem, () -> Bool) async -> Void = {
+            await PlaybackDisplayCriteria.match(asset: $0.asset, isCurrent: $1)
+        }
+        /// Asks for the mode of an attached item; false until it is ready.
+        var applyDisplay: @MainActor (AVPlayerItem) -> Bool = {
+            PlaybackDisplayCriteria.apply(item: $0, itemIsCurrent: true, openIsCurrent: true)
+        }
+        #endif
     }
 
     struct SeekPreparationOwner {
@@ -755,7 +764,20 @@ final class PlayerController: ObservableObject {
     /// This attachment has presented a frame (or, without a local picture,
     /// progressed). Playback info's Starting phase reads this, not TTFF.
     var hasPresentedFirstOutput: Bool { firstOutput.presented }
-    @Published private var firstOutput = PlaybackFirstOutputFact()
+    @Published private var firstOutput = PlaybackFirstOutputFact() {
+        // After the first picture, so asking never competes with the start.
+        didSet { if firstOutput.presented, !oldValue.presented { openScrubPreviews() } }
+    }
+    /// The seek bar's pictures. A downloaded film has none: its player makes
+    /// no requests, and shows the time alone.
+    let scrubPreviews = ScrubPreviews()
+    private func openScrubPreviews() {
+        #if os(iOS)
+        guard offlineId == nil else { return }
+        #endif
+        guard let model, let fileContext else { return }
+        scrubPreviews.open(ScrubPreviews.Source(model: model, context: fileContext))
+    }
     /// Which sessions' first status answer was a finished, admitted encode.
     /// Recorded with the panel's poll, which publishes in the same change.
     private var cachedTranscodes = CachedTranscodeDecisions()
@@ -1382,7 +1404,13 @@ final class PlayerController: ObservableObject {
     /// can expire the override without trusting `timeControlStatus`.
     private var controlEvidencePositionMs: Int?
     private var sessionId: String?
-    private var activeMediaPath: String?
+    private var activeMediaPath: String? {
+        // Its control channel, session and transfer measurements are bound to
+        // the API origin, so the origin stays put while a delivery is open.
+        // Media keeps its own per-stream failover.
+        didSet { originHold = activeMediaPath == nil ? nil : (originHold ?? Session.shared.holdOrigin()) }
+    }
+    private var originHold: Session.OriginHold?
     private var activeMediaAuthenticated = false
     /// The native subtitle selection the *current item* was opened with. When
     /// the viewer's choice is burned into the transcode this is nil, and a
@@ -3956,12 +3984,8 @@ final class PlayerController: ObservableObject {
 
     private func applyDisplayCriteria(for item: AVPlayerItem, generation: Int) {
         #if os(tvOS)
-        let applied = PlaybackDisplayCriteria.apply(
-            item: item,
-            itemIsCurrent: player.currentItem === item,
-            openIsCurrent: !isSuperseded(generation)
-        )
-        if applied {
+        guard player.currentItem === item, !isSuperseded(generation) else { return }
+        if itemPreparation.applyDisplay(item) {
             NSLog("plurx display_criteria_applied %@", String(describing: item.asset.preferredDisplayCriteria))
         }
         #endif
@@ -3987,6 +4011,7 @@ final class PlayerController: ObservableObject {
         requestedSeekGeneration = nil
         resetSurface()
         surfaceLifecycleObservation.removeAll()
+        scrubPreviews.close()
         let wasStarted = started
         manualQualityRetention.clear()
         qualityChangeRetained = false
@@ -4983,8 +5008,9 @@ final class PlayerController: ObservableObject {
                     guard Self.isTransportPlaybackFailure(error: error as NSError,
                               eventDomain: nil, eventStatus: httpStatus),
                           let path = activeMediaPath,
-                          let successor = Session.shared.nextMediaFailoverURL(path,
+                          let successor = await ClusterFailover.nextMediaURL(path,
                               authenticated: activeMediaAuthenticated) else { throw error }
+                    guard !isSuperseded(generation), started, !Task.isCancelled else { return }
                     url = successor
                 }
             }
@@ -5023,6 +5049,18 @@ final class PlayerController: ObservableObject {
         // iOS uses it for system presentation metadata; tvOS uses our custom
         // player chrome and does not need item-level external metadata.
         item.externalMetadata = [titleMetadata(title)]
+        #endif
+        #if os(tvOS)
+        // Nothing drives a Match Content switch for a paused item, so the
+        // display has to be ready before a paused reopen attaches one.
+        if !wantsPlayback {
+            await itemPreparation.display(item) { [self] in started && !isSuperseded(generation) }
+            guard !isSuperseded(generation) else { return }
+            guard started else {
+                isChangingStream = false
+                return
+            }
+        }
         #endif
         retireItemObserver()
         pgsOverlayItemGeneration &+= 1
@@ -7933,7 +7971,7 @@ final class PlayerController: ObservableObject {
         lastItemFailureDetail = nil
     }
 
-    private func installItemObserver(for item: AVPlayerItem) {
+    func installItemObserver(for item: AVPlayerItem) {
         installAutoTransferMetrics(for: item)
         let observer = AVPlayerItemObserver(item: item, player: player)
         itemObserver = observer
@@ -7953,6 +7991,15 @@ final class PlayerController: ObservableObject {
                     // The existing recovery evidence poll owns the stall
                     // policy; this notification is never a terminal rung.
                     break
+                case .status(.readyToPlay):
+                    // A growing session that starts at zero attaches and plays
+                    // without waiting for readiness, so its open asked for the
+                    // display mode too early and got nothing. While a newer
+                    // open prepares its successor, this item no longer decides
+                    // the mode.
+                    guard !self.isChangingStream || !self.isSuperseded(self.surfaceAttachedGeneration)
+                    else { break }
+                    self.applyDisplayCriteria(for: item, generation: self.openGeneration)
                 case .newErrorLogEntry, .timeControl, .interruption, .routeLost, .status:
                     break
                 }
@@ -8239,6 +8286,12 @@ final class PlayerController: ObservableObject {
             )
             reportedFailure = true
             if await retryMediaOnNextNode(item) { return }
+            // Asking a node who it is may have suspended. "No other node" and
+            // "this failure is no longer ours" both answer false, and only
+            // the first may go on to replace or blame the player's item.
+            guard attemptStillCurrent(failureAttempt, fence: .itemFailureAfterNodeRetry),
+                  player.currentItem === item,
+                  !isChangingStream else { return }
         }
         // Evaluated before anything recovers, because the log has to go out
         // before the ladder's own reopen replaces this item. An established
@@ -8319,12 +8372,17 @@ final class PlayerController: ObservableObject {
         #if os(iOS)
         if offlineId != nil { return false }
         #endif
+        let attempt = snapshotAttempt()
         guard player.currentItem === failedItem,
               let path = activeMediaPath,
-              let url = Session.shared.nextMediaFailoverURL(
+              let url = await ClusterFailover.nextMediaURL(
                 path,
                 authenticated: activeMediaAuthenticated
-              ) else { return false }
+              ),
+              // Verifying a node may have suspended; a stop or another open
+              // that happened meanwhile owns the player now.
+              attemptStillCurrent(attempt, fence: .mediaNodeRetryVerified),
+              player.currentItem === failedItem, activeMediaPath == path else { return false }
         openGeneration &+= 1
         let generation = openGeneration
         // A growing session's playlist cannot be resumed by seeking to a film
