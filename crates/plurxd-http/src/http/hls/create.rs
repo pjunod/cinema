@@ -1514,6 +1514,42 @@ pub(super) async fn cancel_deferred_fel_origin(
         .await;
 }
 
+/// The typed refusal for a [`candidate_refusal_reason`]. The code is the
+/// contract a client and a diagnostic report name the refusal by; a legacy
+/// `{error}` body carried it only as a sentence, so a report could say no more
+/// than "409". Typed, a client can also tell a stale candidate (for example
+/// after this server's build changed) from other conflicts and plan again.
+fn candidate_refusal(reason: &'static str) -> ApiError {
+    let (status, code, message) = match reason {
+        "catalogue_authority_unavailable" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "quality_candidate_authority_unavailable",
+            "The quality catalogue could not be confirmed with the cluster; try again",
+        ),
+        "identity_absent" => (
+            StatusCode::CONFLICT,
+            "candidate_identity_absent",
+            "The selected quality is no longer offered for this title",
+        ),
+        "decoder_incompatible" => (
+            StatusCode::CONFLICT,
+            "candidate_decoder_incompatible",
+            "This device cannot decode the selected quality",
+        ),
+        "recipe_unavailable" => (
+            StatusCode::CONFLICT,
+            "candidate_recipe_unavailable",
+            "The selected quality cannot be produced right now",
+        ),
+        _ => (
+            StatusCode::CONFLICT,
+            "candidate_encode_route_unavailable",
+            "No encode route can produce this title for this device",
+        ),
+    };
+    ApiError::typed(status, code, message)
+}
+
 /// Classify a refused catalog without changing candidate selection.
 fn candidate_refusal_reason(
     catalog: &[plurx_core::playback::candidate::QualityCandidate],
@@ -2178,9 +2214,10 @@ impl CreateSession {
         source: &MediaFile,
         caps: &plurx_core::playback::DeviceCaps,
         copy_scope: Option<(bool, bool)>,
+        dv_hdr_processing: bool,
     ) -> crate::media_pool::QualityCatalogRequest {
         let audio_claim = self
-            .copy_audio_claim(source, caps, copy_scope)
+            .copy_audio_claim(source, caps, copy_scope, dv_hdr_processing)
             .ok()
             .flatten();
         let copy_audio = audio_claim.as_ref().map(|claim| {
@@ -2228,6 +2265,7 @@ impl CreateSession {
         source: &MediaFile,
         caps: &plurx_core::playback::DeviceCaps,
         copy_scope: Option<(bool, bool)>,
+        dv_hdr_processing: bool,
     ) -> Result<Option<plurx_core::playback::audio::AudioClaim>, &'static str> {
         let split_requested = self.split_audio.unwrap_or_else(|| caps.plays_split_av());
         muxed_catalog_audio_claim(
@@ -2238,6 +2276,7 @@ impl CreateSession {
             split_requested,
             copy_scope,
             self.native_fel_eligible(caps),
+            dv_hdr_processing,
         )
     }
 
@@ -2598,6 +2637,18 @@ pub(crate) fn normalize_catalog_selection(
     Ok(())
 }
 
+/// The saved Dolby Vision HDR processing choice of one planning snapshot.
+fn dv_hdr_processing(snapshot: &plurx_core::store::PlaybackPlanningSnapshot) -> bool {
+    plurx_core::store::stored_switch(
+        snapshot
+            .settings
+            .get(plurx_core::store::keys::DV_HDR_PROCESSING)
+            .map(String::as_str),
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // one create's worth of inputs
 pub(crate) fn muxed_catalog_audio_claim(
     file: &MediaFile,
     caps: &plurx_core::playback::DeviceCaps,
@@ -2606,6 +2657,7 @@ pub(crate) fn muxed_catalog_audio_claim(
     split_requested: bool,
     copy_scope: Option<(bool, bool)>,
     native_fel: bool,
+    dv_hdr_processing: bool,
 ) -> Result<Option<plurx_core::playback::audio::AudioClaim>, &'static str> {
     use plurx_core::playback::audio::AudioClaim;
 
@@ -2615,9 +2667,13 @@ pub(crate) fn muxed_catalog_audio_claim(
     // admission (`crate::transcode::native_fel_eligible`) the worker applies.
     let muxed = match copy_scope {
         Some((_, true)) => !native_fel,
-        // Ordinary split VOD is AVC-only. Preserving Dolby Vision already
-        // requires a muxed copy, including on multi-soundtrack titles.
-        Some((preserve, false)) => preserve || !split_requested,
+        // Preserving Dolby Vision already requires a muxed copy, including
+        // on multi-soundtrack titles.
+        Some((preserve, false)) => {
+            preserve
+                || !split_requested
+                || !split_preference_holds(file, caps, audio_index, offset_ms, dv_hdr_processing)?
+        }
         None => false,
     };
     if muxed {
@@ -2625,6 +2681,47 @@ pub(crate) fn muxed_catalog_audio_claim(
     } else {
         AudioClaim::from_caps(caps)
     }
+}
+
+/// Whether a split preference outranks the muxed copy of a soundtrack that
+/// needs its own sample entry (TrueHD, DTS). The preference is about how the
+/// title is packaged; it must not cost a client the source audio its muxed
+/// presentation carries (SPLIT-HLS-RENDITION-CONTRACT section 7). It holds where:
+///
+/// - this copy of a Dolby Vision title's HDR10 base layer has a picture
+///   upgrade to move to: Dolby Vision processing is on (`dv_hdr_processing`),
+///   it supports the source, and the client plays its output and names the
+///   audio its output route takes, as the upgrade requires. Only a split
+///   soundtrack lets the picture change under a running player, and audio
+///   never changes a picture decision.
+/// - the split itself carries the soundtrack: AVC video and an admitted
+///   prepared TrueHD rendition. No split rendition carries DTS.
+fn split_preference_holds(
+    file: &MediaFile,
+    caps: &plurx_core::playback::DeviceCaps,
+    audio_index: Option<i64>,
+    offset_ms: i64,
+    dv_hdr_processing: bool,
+) -> Result<bool, &'static str> {
+    use plurx_core::playback::audio::AudioClaim;
+
+    let claim = AudioClaim::from_caps(caps)?;
+    if claim.is_some()
+        && caps.accepts_hvc1_fmp4_hls()
+        && plurx_core::transcode::dv_processing::base_copy_upgrade_admitted(
+            dv_hdr_processing,
+            &file.dolby_vision,
+        )
+    {
+        return Ok(true);
+    }
+    if !crate::transcode::split_copy_carries_video(file) {
+        return Ok(false);
+    }
+    let Some(stream) = selected_copy_audio(file, audio_index) else {
+        return Ok(true);
+    };
+    Ok(claim.is_some_and(|claim| claim.admits_split_truehd(stream, offset_ms)))
 }
 
 /// One selected-track/offset resolver for catalog Copy identity and execution.
@@ -2655,18 +2752,14 @@ pub(crate) fn reconcile_request_audio(
     use crate::transcode::SessionKind;
     use plurx_core::playback::audio::AudioClaim;
 
-    // Preserved Dolby Vision is muxed. Conversion has already ruled out native FEL.
-    // Retire the generic split preference before resolving the actual recipe.
-    if matches!(
-        request.kind,
-        SessionKind::Copy {
-            preserve_dolby_vision: true,
-            ..
-        }
-    ) && request
-        .audio_claim
-        .as_ref()
-        .is_some_and(|claim| claim.muxed_copy.is_some())
+    // The claim carries muxed authority only where the split preference does
+    // not hold (`muxed_catalog_audio_claim`), and conversion has already ruled
+    // out native FEL. Retire the preference before resolving the actual recipe.
+    if matches!(request.kind, SessionKind::Copy { .. })
+        && request
+            .audio_claim
+            .as_ref()
+            .is_some_and(|claim| claim.muxed_copy.is_some())
     {
         request.split_audio = false;
     }
@@ -3788,6 +3881,10 @@ async fn resolve_plan_for_principal_with_local_evidence(
     let mut candidate_copy = false;
     // Freeze provenance before even the geometry fallback can change body.copy.
     let original_copy_scope = body.reviewed_copy_scope(review.as_ref());
+    // Without a snapshot the saved choice is unknown and the picture upgrade is
+    // assumed possible. Only a prepared successor plans a source so, and it
+    // asks for `split_audio=false`, which settles the claim before this does.
+    let dv_hdr_processing = snapshot.is_none_or(dv_hdr_processing);
     if body.copy == Some(true) {
         if let (Some(source), Some(caps)) = (
             source,
@@ -3887,7 +3984,12 @@ async fn resolve_plan_for_principal_with_local_evidence(
                     .candidate_audio_index(source, body.audio)
                     .await
             };
-            let catalog_request = body.selection_catalog_request(source, caps, original_copy_scope);
+            let catalog_request = body.selection_catalog_request(
+                source,
+                caps,
+                original_copy_scope,
+                dv_hdr_processing,
+            );
             let catalogue_result = if stored_catalogue_only {
                 state
                     .media_pool
@@ -4159,26 +4261,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
                     candidate_count = catalog.len().min(256),
                     "quality candidate refused at session creation"
                 );
-                if reason == "catalogue_authority_unavailable" {
-                    ApiError::ServiceUnavailable(
-                        "quality_candidate_authority_unavailable".to_owned(),
-                    )
-                } else {
-                    // Typed, so a client can tell a stale candidate (for
-                    // example after this server's build changed) from other
-                    // conflicts and plan again instead of failing playback.
-                    let code = match reason {
-                        "identity_absent" => "candidate_identity_absent",
-                        "decoder_incompatible" => "candidate_decoder_incompatible",
-                        "recipe_unavailable" => "candidate_recipe_unavailable",
-                        _ => "candidate_encode_route_unavailable",
-                    };
-                    ApiError::typed(
-                        StatusCode::CONFLICT,
-                        code,
-                        "the requested quality candidate is not available here",
-                    )
-                }
+                candidate_refusal(reason)
             })?;
             candidate_route = Some(candidate.route);
             selected_candidate = Some(candidate.clone());
@@ -4302,7 +4385,9 @@ async fn resolve_plan_for_principal_with_local_evidence(
         .caps
         .as_ref()
         .map(|caps| match source {
-            Some(source) => body.copy_audio_claim(source, caps, original_copy_scope),
+            Some(source) => {
+                body.copy_audio_claim(source, caps, original_copy_scope, dv_hdr_processing)
+            }
             None => plurx_core::playback::audio::AudioClaim::from_caps(caps),
         })
         .transpose()
@@ -4321,7 +4406,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
         source.zip(body.caps.as_ref()).map(|(file, caps)| {
             (
                 caps.clone(),
-                body.selection_catalog_request(file, caps, original_copy_scope),
+                body.selection_catalog_request(file, caps, original_copy_scope, dv_hdr_processing),
             )
         })
     } else {
@@ -9832,8 +9917,12 @@ async fn plan_source_playback(
     );
     let hdr10_requested = review.hdr10;
     let processed_upgrade = body.processed_upgrade;
-    let processed_query =
-        body.selection_catalog_request(&file, caps, body.reviewed_copy_scope(Some(&review)));
+    let processed_query = body.selection_catalog_request(
+        &file,
+        caps,
+        body.reviewed_copy_scope(Some(&review)),
+        dv_hdr_processing(&snapshot),
+    );
     let mut resolved = resolve_plan_for_principal(
         FilePlanInputs {
             snapshot: Some(&snapshot),
@@ -10121,7 +10210,7 @@ mod funded_origin_response_tests {
             future: Some(Box::pin(CompletedActivation {
                 output: Some(ApiError::typed_detail(
                     StatusCode::CONFLICT,
-                    "original-activation",
+                    "startup_timeout",
                     "same rich output",
                     serde_json::json!({"reason": "x".repeat(4096)}),
                 )),
@@ -10169,7 +10258,7 @@ mod funded_origin_response_tests {
             plurx_core::adaptive_resources::runtime::attempt_root::bookkeeping_fixture().await;
         let error = ApiError::TypedRetry {
             status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "activation-retry",
+            code: "transcode_capacity_pending",
             message: "same original error".into(),
             retry_after_seconds: 3,
         };
@@ -10196,7 +10285,7 @@ mod funded_origin_response_tests {
             .to_bytes();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&body).expect("same wire shape"),
-            serde_json::json!({"code": "activation-retry", "message": "same original error"})
+            serde_json::json!({"code": "transcode_capacity_pending", "message": "same original error"})
         );
         drop(body);
         let oversized = ApiError::ServiceUnavailable(
