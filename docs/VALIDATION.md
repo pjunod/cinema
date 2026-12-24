@@ -867,8 +867,7 @@ run tests, history or operations audits, or point-specific checks. Run
 `make validate-staged` explicitly when you need evidence selected from the
 staged diff.
 
-It skips Cargo when the staged change keeps the fast Rust gate's key
-(`validation/rust_gate.py staged`).
+Cargo runs only when a Rust input is staged.
 
 ## Behavior fixes — prove the test distinguishes the correction
 
