@@ -618,14 +618,20 @@ class ContractTests(unittest.TestCase):
         self.assertIn(f'"{check.REFUSAL}; finite producers run uncontained"', self.runtime)
         self.assertEqual(proof.REFUSAL, check.REFUSAL)
 
-    def test_a_used_root_is_refused_only_with_leaf_limits_and_never_swept(self):
+    def test_a_used_root_is_refused_only_with_leaf_limits_and_swept_only_at_startup(self):
         """The rule behind `setup reset` and the check's leaf-limits line."""
         self.assertIn("root.leaf_limits.is_some(),\n        ) {", self.runtime)
         self.assertIn("if require_clean_parent {\n            require_clean_finite_parent(", self.linux)
-        # Every removal acts on a directory this process created and still holds.
+        # Every removal acts on a directory this process created and still holds,
+        # but one: before its first launch, the empty leaves of earlier daemons.
         production = self.linux[: self.linux.index("\nmod tests {")]
-        self.assertNotIn("read_dir", production)
+        self.assertEqual(production.count("read_dir"), 1)
         self.assertNotIn("getdents", production)
+        sweep = production[production.index("fn remove_ended_leaves("):]
+        sweep = sweep[: sweep.index("\n    }\n")]
+        self.assertIn("read_dir", sweep)
+        self.assertIn("Uuid::try_parse", sweep)
+        self.assertEqual(self.runtime.count("remove_ended_leaves("), 1)
 
     def test_a_replaced_root_is_refused_and_never_bypassed(self):
         """The rule behind the check's same-root line and the needrestart rule."""

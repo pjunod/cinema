@@ -558,7 +558,7 @@ class Proof:
     def build(self, title: int, leftover: str = "", height: int = 480) -> dict:
         """One real build by the running daemon, seen inside its own leaf.
 
-        `leftover` names a dead daemon's leaf that is expected to stay."""
+        `leftover` names an empty leaf that is expected to stay."""
         daemon = self.ready()
         file = self.library()[title]
         # Linux 6.12 resets memory.peak for this open file alone, so what an
@@ -727,7 +727,7 @@ class Proof:
         self.run("systemctl", "daemon-reload")
         self.run("systemctl", "daemon-reexec")
         self.accepted()
-        # What a daemon killed in the middle of a build leaves behind.
+        # An empty leaf that no daemon named: its start must build beside it.
         leftover = Path(NATIVE, "plurx-proof-leftover")
         leftover.mkdir()
         os.chown(leftover, UID, UID)

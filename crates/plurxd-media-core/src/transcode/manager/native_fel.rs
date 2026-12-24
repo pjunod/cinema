@@ -229,7 +229,11 @@ impl TranscodeManager {
             .try_clone()
             .map_err(|error| error.to_string())?;
         let probe = self
-            .probe_vod_source_once(file, Arc::new(held))
+            .probe_vod_source_once(
+                file,
+                Arc::new(held),
+                self.decode_probe_identity.settled().await,
+            )
             .await?
             .ok_or("native FEL head requires a sealed source probe")?;
         let probe = probe.document;

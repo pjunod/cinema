@@ -164,26 +164,27 @@ pub async fn work_one(
     transcode: &TranscodeManager,
     node: &str,
 ) -> Result<(), StoreError> {
-    if !transcode.fragment_worker_may_start() {
+    if transcode.background_yield_reason().is_some() {
         return Ok(());
     }
-    let now = crate::clock::clock_ms();
-    let candidates = store
-        .job_candidates(CandidateQuery {
+    let candidates = || {
+        store.job_candidates(CandidateQuery {
             node_id: node.into(),
             kinds: vec![KIND, JobKind::AudioPacketPrepare],
             after: None,
-            now_ms: now,
+            now_ms: crate::clock::clock_ms(),
             limit: 16,
             admissible_only: true,
         })
-        .await?;
-    if candidates.jobs.is_empty() {
+    };
+    if candidates().await?.jobs.is_empty() {
         return Ok(());
     }
     let Some(admission) = transcode.admit_split_truehd().await else {
         return Ok(());
     };
+    // The turn can take hours to come; claim what is waiting now.
+    let candidates = candidates().await?;
     static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let boot = BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string());
     for candidate in candidates.jobs {
@@ -296,6 +297,7 @@ async fn prepare_with_pressure(
     admission: &FragmentAdmission,
 ) -> io::Result<()> {
     let lost = fence.loss_token();
+    let started = std::time::Instant::now();
     if transcode.fragment_must_yield(admission)
         || !fence
             .source_may_continue()
@@ -311,7 +313,7 @@ async fn prepare_with_pressure(
         let mut tick = tokio::time::interval(Duration::from_millis(300));
         loop {
             tick.tick().await;
-            if transcode.fragment_must_yield(admission)
+            if transcode.soundtrack_must_yield(admission, started)
                 || !fence.source_may_continue().await.unwrap_or(false)
             {
                 return;

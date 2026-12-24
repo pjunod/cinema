@@ -811,7 +811,53 @@ pub(crate) async fn claim<B: Backend>(
     statements.push(format!("INSERT INTO media_sessions(incarnation_id,session_id,user_id,playback_id,request_fingerprint,owner_node_id,owner_epoch,lease_expires_at_ms,state,recipe_json,response_json,publication_ready_at_ms,updated_at_ms,recovery_epoch{columns}) VALUES({},{},{user},{},{},{},{},{},'starting','{{}}','{{}}',{},{},{}{values})",quote(&key.route_incarnation_id.to_string()),quote(&key.session_id.to_string()),quote(&binding.playback_id),quote(&binding.request_fingerprint),quote(&key.worker_node_id),key.owner_epoch,binding.original_deadline_ms,crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,input.context.now_ms,quote(&binding.recovery_epoch.to_string())));
     statements.push(format!("INSERT INTO job_leases(resource,owner_node_id,fence,revision,expires_at_ms,updated_at_ms) VALUES({},{},{},1,{},{})",quote(&format!("session:{}",key.route_incarnation_id)),quote(&key.worker_node_id),key.owner_epoch,binding.original_deadline_ms,input.context.now_ms));
     statements.push(schema::assertion(&format!("EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases l ON l.resource='session:'||s.incarnation_id WHERE s.incarnation_id={} AND s.session_id={} AND s.state='starting' AND s.owner_node_id={} AND s.owner_epoch={} AND s.publication_ready_at_ms={} AND s.lease_expires_at_ms={} AND l.owner_node_id=s.owner_node_id AND l.fence=s.owner_epoch AND l.expires_at_ms=s.lease_expires_at_ms)",quote(&key.route_incarnation_id.to_string()),quote(&key.session_id.to_string()),quote(&key.worker_node_id),key.owner_epoch,crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,binding.original_deadline_ms)));
-    execute(store, &operation, statements).await
+    match execute(store, &operation, statements).await {
+        Err(error) => fenced_worker_refusal(store, &operation, error).await,
+        result => result,
+    }
+}
+
+/// Whether SQLite answered that one of this transaction's own assertions
+/// failed, so this copy of it changed nothing. An earlier copy of the same
+/// operation may still have committed. SQLite versions differ in how they
+/// print the constraint.
+pub fn assertion_failed(error: &StoreError) -> bool {
+    matches!(error, StoreError::Database(message)
+        if message.contains("CHECK constraint failed: passed=1")
+            || message.contains("CHECK constraint failed: passed = 1"))
+}
+
+/// Name a Claim that the worker's durable outage fence refused.
+///
+/// Only a failed assertion proves that this transaction rolled back. A
+/// transport error leaves its outcome unknown: the submitted Claim may still
+/// reach the log, so it stays an error and the origin replays or holds it.
+/// After an assertion the fence is read first and this operation's receipt
+/// second, because an earlier copy of the same Claim may have committed
+/// before the fence. Any other failure keeps its original error.
+async fn fenced_worker_refusal<B: Backend>(
+    store: &B,
+    operation: &Operation<'_>,
+    error: StoreError,
+) -> Result<AttemptMutation, StoreError> {
+    if store.attempt_outage_fence() != schema::OutageFence::Replicated || !assertion_failed(&error)
+    {
+        return Err(error);
+    }
+    let fenced = store
+        .attempt_read(format!(
+            "SELECT json_quote(NOT({})) AS payload",
+            schema::worker_unfenced_guard(&operation.key.worker_node_id)
+        ))
+        .await;
+    if !matches!(fenced.as_deref(), Ok([value]) if value == "1") {
+        return Err(error);
+    }
+    match replay(store, operation).await {
+        Ok(None) => Ok(AttemptMutation::Refused(AttemptRefusal::WorkerFenced)),
+        Ok(Some(committed)) => Ok(committed),
+        Err(_) => Err(error),
+    }
 }
 
 pub(crate) async fn prepared<B: Backend>(
@@ -1228,7 +1274,9 @@ pub(crate) async fn close_adopted<B: Backend>(
     let playback = quote(&binding.playback_id);
     let request_fingerprint = quote(&binding.request_fingerprint);
     let recovery_epoch = quote(&binding.recovery_epoch.to_string());
-    let ended = format!("EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases l ON l.resource={lease} WHERE s.incarnation_id={route} AND s.session_id={session} AND {route_owner}={owner} AND s.user_id={user} AND s.playback_id={playback} AND s.request_fingerprint={request_fingerprint} AND s.recovery_epoch={recovery_epoch} AND s.owner_node_id={node} AND s.owner_epoch={owner_epoch} AND s.state='ended' AND s.publication_ready_at_ms={} AND s.lease_expires_at_ms<={now} AND s.updated_at_ms<={now} AND l.owner_node_id={node} AND l.fence={owner_epoch} AND l.expires_at_ms<={now}) AND NOT EXISTS(SELECT 1 FROM media_playback_pointers WHERE current_incarnation_id={route})",crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED);
+    // `ended` is final. An End blocks publication, and completing its terminal
+    // projection later clears that again, so publication proves nothing here.
+    let ended = format!("EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases l ON l.resource={lease} WHERE s.incarnation_id={route} AND s.session_id={session} AND {route_owner}={owner} AND s.user_id={user} AND s.playback_id={playback} AND s.request_fingerprint={request_fingerprint} AND s.recovery_epoch={recovery_epoch} AND s.owner_node_id={node} AND s.owner_epoch={owner_epoch} AND s.state='ended' AND s.lease_expires_at_ms<={now} AND s.updated_at_ms<={now} AND l.owner_node_id={node} AND l.fence={owner_epoch} AND l.expires_at_ms<={now}) AND NOT EXISTS(SELECT 1 FROM media_playback_pointers WHERE current_incarnation_id={route})");
     let rows = store
         .attempt_read(format!(
             "SELECT CASE WHEN ({}) THEN json_quote(({ended})) ELSE 'unavailable' END AS payload",

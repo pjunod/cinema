@@ -312,7 +312,7 @@ Status of the original list, 2026-12-18. None of the open items is scheduled her
 
 - ○ **ASS/SSA styled subtitles** — only the burn-in path exists; no client renders them with libass.
 - ○ **OIDC sign-in, parental controls, per-user library permissions** — not built. An optional household login delegated to Curator is built and was awaiting main qualification ([CURATOR-LOGIN-STATUS.md](features/CURATOR-LOGIN-STATUS.md)).
-- ◐ **Trickplay, theme music, extras UX** — chapter thumbnails exist; scrubbing tiles (BIF), theme music and extras UX are not built.
+- ◐ **Trickplay, theme music, extras UX** — chapter thumbnails and scrub previews ([SCRUB-PREVIEWS.md](server/SCRUB-PREVIEWS.md)) are built; theme music and extras UX are not.
 - ✅ **Jellyfin-compat façade** — built for Infuse 8.5.6 and Jellyfin for Android TV 0.19.10, experimental and off by default; physical qualification open ([CLIENTS.md](CLIENTS.md) §3).
 - ○ **plex.tv-emulation Tier 2** — still deferred; no revisit planned.
 - ◐ **Packaging:** macOS (Apple Silicon) and Windows x64 server builds shipped; Synology/NAS native packages and a Helm chart not built.

@@ -1,0 +1,1 @@
+- **2026-12-22 · F+ curves sooner:** Claude (E-7EDD818603). The refit lane alternates between recently played or added titles and the file-order backlog. A quick fit from random access pictures serves a title until its full fit replaces it. The four F+ switches stay off by default and nothing is deployed. [Ledger](../streaming/FEL-RPU-REFIT-QUICK.md).

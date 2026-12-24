@@ -1662,6 +1662,17 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
             "/internal/media/fragment-index/abc123def456abc123def456abc123de",
         ),
         (Method::GET, "/internal/media/subtitle-source/7/2/webvtt"),
+        // Scrub previews: the peer reads, and the two viewer reads.
+        (Method::GET, "/internal/media/scrub-previews/7"),
+        (
+            Method::GET,
+            "/internal/media/scrub-previews/7/00112233aabbccdd/0",
+        ),
+        (Method::GET, "/api/v1/files/8/scrub-previews"),
+        (
+            Method::GET,
+            "/api/v1/files/8/scrub-previews/00112233aabbccdd/0",
+        ),
         (Method::POST, crate::subtitle_ranges::PATH),
         // The DV active-area timeline: a replica read, and a miss's levels
         // enqueue is a store write the learner's client sends to the leader.
@@ -4350,6 +4361,11 @@ async fn health_endpoints() {
         .await
         .expect("resp");
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-plurx-ffprobe-identity"], "missing");
+    assert_eq!(
+        resp.headers()["x-plurx-ffprobe-identity-reason"],
+        "not_configured"
+    );
     let resp = app.oneshot(get("/readyz", None)).await.expect("resp");
     assert_eq!(resp.status(), StatusCode::OK);
 }
@@ -10445,6 +10461,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "subtitle_cluster_sources",
             "subtitle_backfill",
             "chapter_thumbnails",
+            "scrub_previews",
             "dolby_vision_convert",
             "dolby_vision_hdr_processing",
             "dolby_vision_display_target",
@@ -10495,7 +10512,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
     for (id, evidence) in [
         (
             "refit_coverage",
-            "0 of 0 Profile 7 FEL titles fitted for their current source (0 keep identity curves, 0 refused by the helper). Fits run in the background while a switch is on.".to_owned(),
+            "0 of 0 Profile 7 FEL titles fitted for their current source (0 keep identity curves, 0 refused by the helper). 0 more serve quick curves until their full fit. Fits run in the background while a switch is on.".to_owned(),
         ),
         (
             "refit_spool",
@@ -10565,6 +10582,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
                     | "local_cache"
                     | "free_space"
                     | "chapter_thumbs_cache_space"
+                    | "scrub_previews_colour"
                     | "output_node_idle"
                     | "output_storage_ownership"
                     | "retention_same_filesystem"
@@ -10701,6 +10719,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "remote_placements",
             "rolling_contract_built",
             "runtime",
+            "scrub_previews_work",
             "server_preparation_is_real",
             "serving_cross_node",
             "serving_domain_readers",
@@ -11539,8 +11558,13 @@ async fn system_info_is_admin_only() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let admin = setup_admin(&app).await;
-    let (status, body) = call(&app, get("/api/v1/system", Some(&admin))).await;
+    let (status, body) = call_text(&app, get("/api/v1/system", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.matches(r#""decode_probe_identity":"#).count(), 1);
+    let body: Value = serde_json::from_str(&body).expect("system info JSON");
+    assert_eq!(body["decode_probe_identity"]["state"], "missing");
+    assert_eq!(body["decode_probe_identity"]["reason"], "not_configured");
+    assert!(body["ffprobe_build_digest"].is_null());
     assert!(body["version"].is_string());
     assert!(body["encoders"].is_object());
     assert!(
@@ -17400,6 +17424,176 @@ async fn progressive_remux_delivers_first_playable_video_and_selected_audio() {
     }
 }
 
+/// A node whose finite trial lane is held by a real registration, and a
+/// request for the progressive remux of a file it can deliver.
+#[cfg(target_os = "linux")]
+struct RemuxBesideTrial {
+    app: Router,
+    admissions: crate::admission::Admissions,
+    trial: crate::admission::PlaybackTrialLane,
+    uri: String,
+    admin: String,
+    _producer: crate::admission::SwPermit,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(target_os = "linux")]
+impl RemuxBesideTrial {
+    async fn new() -> Self {
+        use plurx_core::testfixtures::{ffmpeg, require_ffmpeg, run};
+
+        require_ffmpeg();
+        let (app, state) = test_state();
+        let admin = setup_admin(&app).await;
+        let seed = seed_content(&state).await;
+        let dir = crate::test_tempdir().expect("remux fixture");
+        let source = dir.path().join("film.mkv");
+        run(std::process::Command::new(ffmpeg())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=96x64:r=8:d=1",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=f=440:r=48000:d=1"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .args(["-threads", "1"])
+            .arg(&source));
+        let scan = plurx_core::scan::probe::probe(&source)
+            .await
+            .expect("scan source");
+        let metadata = std::fs::metadata(&source).expect("metadata");
+        let mtime = metadata
+            .modified()
+            .expect("modified")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("mtime");
+        let file = state
+            .store
+            .upsert_file(
+                seed.movie,
+                source.to_str().expect("UTF-8 fixture path"),
+                metadata.len() as i64,
+                mtime.as_secs() as i64,
+                &scan,
+            )
+            .await
+            .expect("catalogue fixture");
+
+        let admissions = state.transcode.admissions();
+        let producer = admissions
+            .try_admit_software(4, 1, crate::admission::Priority::Live)
+            .expect("the trial's own producer");
+        let epoch = admissions.capture_trial_epoch().expect("idle epoch");
+        let exclusion = state
+            .store
+            .local_dvr_trial_exclusion(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("capture census")
+            .expect("no capture obligations");
+        let trial = producer
+            .try_acquire_playback_trial_lane(epoch.with_exclusion(exclusion, None))
+            .expect("a running trial");
+        Self {
+            app,
+            admissions,
+            trial,
+            uri: format!("/api/v1/files/{file}/stream.mp4?vcodec=h264&acodec=aac&container=mp4"),
+            admin,
+            _producer: producer,
+            _dir: dir,
+        }
+    }
+
+    /// The request, driven until it has preempted the trial and is waiting.
+    async fn waiting_request(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response>>> {
+        let app = self.app.clone();
+        let request = get(&self.uri, Some(&self.admin));
+        let mut response: std::pin::Pin<Box<dyn std::future::Future<Output = Response>>> =
+            Box::pin(async move { app.oneshot(request).await.expect("infallible router") });
+        let stop = self.trial.stop_token();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !stop.is_cancelled() {
+                tokio::select! {
+                    biased;
+                    early = &mut response => {
+                        panic!("answered {} instead of waiting", early.status())
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+            }
+        })
+        .await
+        .expect("the remux preempts the trial");
+        assert!(
+            futures_util::poll!(&mut response).is_pending(),
+            "a yielding trial is waited out, not answered with a refusal"
+        );
+        response
+    }
+}
+
+/// A remux that arrives while a finite trial is yielding waits for it and then
+/// plays. It used to answer 503 at once, which Android treats as a failure.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn progressive_remux_waits_out_a_yielding_trial_and_starts() {
+    let node = RemuxBesideTrial::new().await;
+    let response = node.waiting_request().await;
+    node.trial.known_finished();
+    let response = tokio::time::timeout(Duration::from_secs(30), response)
+        .await
+        .expect("the settled trial lets the remux start");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("remux body")
+        .to_bytes();
+    assert_eq!(&body[4..8], b"ftyp", "real fragmented MP4 bytes");
+}
+
+/// A trial that never proves its cleanup still ends in a 503, well inside a
+/// seek's allowance, and the refused remux leaves no lane registered.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn progressive_remux_refuses_a_trial_that_never_settles() {
+    let node = RemuxBesideTrial::new().await;
+    let response = tokio::time::timeout(Duration::from_secs(30), node.waiting_request().await)
+        .await
+        .expect("the wait is bounded");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // The configured bound, not wall-clock time on a loaded runner: half of a
+    // client's eight-second seek allowance stays for the start itself.
+    const {
+        assert!(super::stream::PROGRESSIVE_TRIAL_YIELD_WAIT.as_secs() < 4);
+    }
+    node.trial.known_finished();
+    assert!(
+        node.admissions.capture_trial_epoch().is_some(),
+        "the refused remux holds no protected lane"
+    );
+}
+
+/// A client that leaves during the wait takes its registration with it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn progressive_remux_dropped_while_waiting_leaves_no_protected_lane() {
+    let node = RemuxBesideTrial::new().await;
+    let response = node.waiting_request().await;
+    drop(response);
+    node.trial.known_finished();
+    assert!(
+        node.admissions.capture_trial_epoch().is_some(),
+        "the abandoned remux holds no protected lane"
+    );
+}
+
 /// A caller-selected audio track must replace the policy default before
 /// capability evaluation. This is the retained regression for #265: with
 /// the production selection handling removed, the second request silently
@@ -22220,6 +22414,7 @@ async fn store_current_fragment_index(state: &AppState, file_id: i64) {
         .put_fragment_index(file_id, &index)
         .await
         .expect("store fixture fragment index");
+    state.transcode.prepare_copied_audio_fixture(&file).await;
 }
 
 /// The §3.3 contract: the first request extracts and files the VTT under
@@ -23046,9 +23241,23 @@ async fn seed_mixed_subtitles(state: &AppState, hdr: Option<&str>) -> i64 {
         ],
         ..Default::default()
     };
+    // The file's own identity: a source read refuses one the scan disagrees with.
+    let metadata = std::fs::metadata(&path).expect("fixture metadata");
+    let mtime = metadata
+        .modified()
+        .expect("fixture mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("mtime after the epoch")
+        .as_secs() as i64;
     state
         .store
-        .upsert_file(movie, &path.to_string_lossy(), 8_888, 3, &probe)
+        .upsert_file(
+            movie,
+            &path.to_string_lossy(),
+            metadata.len() as i64,
+            mtime,
+            &probe,
+        )
         .await
         .expect("file")
 }

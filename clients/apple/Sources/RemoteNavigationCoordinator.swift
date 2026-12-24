@@ -133,8 +133,11 @@ final class RemoteNavigationCoordinator: ObservableObject {
     var hasOwnedModal: Bool { modal != nil }
     var ownedModalIdentity: UUID? { modal?.id }
     @Published private(set) var requestedPlaybackItem: Int?
+    /// Open a title and play it. The phone remote checks for a restricted
+    /// surface before it asks; a card's own menu is the viewer acting on the
+    /// screen, and may still be closing when its action runs.
     func requestPlayback(itemID: Int) {
-        guard itemID > 0, !snapshot().blocked else { return }
+        guard itemID > 0 else { return }
         requestedPlaybackItem = itemID
         navigate(to: .item(itemID))
     }

@@ -1,6 +1,6 @@
 # The container native root kit
 
-**Status:** built · opt-in, and part of no default install · run once in a VM: 10 of 11 phases proven · unproven on real hardware · **Written:** 2026-12-22.
+**Status:** built · opt-in, and part of no default install · all 11 phases proven in a VM · unproven on real hardware · **Written:** 2026-12-22.
 
 plurxd can start each finite producer (an FFmpeg that builds one rendition) in
 its own cgroup, with a memory and task ceiling the kernel enforces. It needs a
@@ -189,8 +189,7 @@ process asleep.
 `plurx-cinema.slice` to the daemon's uid. systemd's guide asks others not to
 write to cgroups it manages. The kernel rule above leaves no other way with
 the `systemd` driver, and the slice is the kit's own. That systemd leaves the
-owner alone is expected, not proven: the VM proof checks it across a reload and
-a re-execution.
+owner alone held in the VM proof across a reload and a re-execution.
 
 **Boot.** The service is ordered before `docker.service` but not tied to it.
 If it fails, Docker and plurxd start as usual and the daemon runs uncontained.
@@ -200,11 +199,12 @@ If it fails, Docker and plurxd start as usual and the daemon runs uncontained.
 A recreated or restarted container keeps using the same root; the root itself
 is recreated at boot.
 
-The daemon never sweeps the root. A leaf's name and handle live only in the
-process that made it, so an unclean death leaves its leaf directory behind.
-Its processes are gone, because they shared the container's PID namespace.
-This is harmless by default: the daemon demands a clean root only when
-`PLURX_NATIVE_CGROUP_LEAF_LIMITS` is set. To clear leftovers:
+An unclean death leaves its leaf directories behind. Their processes are gone,
+because they shared the container's PID namespace. The next daemon start removes
+the empty ones that carry the daemon's own names (`plurx-` and a UUID), and
+nothing else. A leaf that stays is harmless by default: the daemon demands a
+clean root only when `PLURX_NATIVE_CGROUP_LEAF_LIMITS` is set. To clear the root
+by hand:
 
 ```sh
 docker compose stop plurxd
@@ -319,20 +319,23 @@ run had 69. The proof counts them in the image it is given and refuses above the
 A daemon that cannot be made to build is a failed phase with the reason, and
 the result then reads `not proven`.
 
-### The first run
+### The runs so far
 
-2026-12-23, in a VM with 4 CPUs and 6 GiB (Debian 13, Linux 6.12, systemd 257,
-Docker 29.10): **10 of 11 phases proven, so the verdict was `not proven`.**
-`contained_producers` failed. 11 of its then 13 kernel tests passed; two timed out:
+Both on 2026-12-23, in a VM with 4 CPUs and 6 GiB (Debian 13, Linux 6.12,
+systemd 257, Docker 29.10).
 
-- `strict_drop_retains_original_domain_until_descendants_close`
-- `strict_root_exit_does_not_prove_descendant_extinction`
+1. 10 of 11 phases. `contained_producers` failed: two kernel tests timed out.
+   Each kills a process that outlived its parent. In a container it is handed to
+   PID 1, and plurxd did not collect such a process then. It stayed a zombie and
+   held its leaf.
+2. **11 of 11 phases, so the verdict was `proven`**, with plurxd as PID 1
+   collecting the orphans of a leaf when it checks whether the leaf is empty.
+   Two builds with that change deliberately broken failed its tests.
 
-Each kills a process that outlived its parent. In a container it is handed to
-PID 1, and the test binary, like plurxd then, did not collect such a process. It
-stayed a zombie and held its leaf. plurxd as PID 1 now collects the orphans of a
-leaf when it checks whether the leaf is empty. **The kernel tests and the proof
-have not been run with that change yet.**
+The second run was made before the daemon removed ended leaves at its start.
+That removal has its own tests, run in the same VM (`make
+container-restart-check`); the two have not run together in a VM. In both runs
+the leftover that `recreate` plants does not carry a daemon's name, so it stays.
 
 It cannot prove your hardware: your kernel's security modules, GPU access
 under the dropped capabilities, `make docker-up` with your override, or a

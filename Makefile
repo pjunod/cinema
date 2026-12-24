@@ -180,6 +180,13 @@ bind-mount-check: # Privileged Linux: run the opt-in mount-namespace scratch tes
 	PLURX_RUN_BIND_MOUNT_TEST=1 $(CARGO) test --locked -p plurx-core \
 	  fs_secure::tests:: -- --nocapture
 
+# The restart tests that kill a daemon in a PID and mount namespace of its own.
+# No CI job runs them: its containers refuse namespaces, and here that is a
+# failure, not a skip. BINARY names a prebuilt plurx-core test binary.
+.PHONY: container-restart-check
+container-restart-check: # Linux with namespaces: run the ignored container restart tests
+	CARGO="$(CARGO)" scripts/container-restart-check $(BINARY)
+
 .PHONY: storage-pressure-check
 storage-pressure-check: # Root Linux: prove a real ENOSPC cache/scratch device preserves authority
 	@test "$$(uname -s)" = Linux || { echo >&2 "storage-pressure-check requires Linux"; exit 1; }
@@ -282,6 +289,9 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	PLURX_EXPECT_TEST_COUNT=2 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  store::state_machine::sqlite::state_machine::writer_plan_contracts:: --lib
+	PLURX_EXPECT_TEST_COUNT=2 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  stages_ --lib
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::frame_io::tests::raw_write_frame_stays_idle_after_transport_recovers_until_an_explicit_flush \
@@ -1389,11 +1399,13 @@ cluster-transport-recovery-check: cluster-transport-recovery-contracts # Run ful
 	  fi
 
 .PHONY: cluster-daemon-check
-cluster-daemon-check: # Run real-daemon activation and activity contracts
+cluster-daemon-check: # Run real-daemon activation, activity and two-node adaptive contracts
 	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
 	  --test cluster_activation -- --nocapture
 	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
 	  --test cluster_activity -- --nocapture --test-threads=1
+	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
+	  --test adaptive_two_node -- --nocapture --test-threads=1
 
 .PHONY: live-tv-hardware-check
 live-tv-hardware-check: # Accept Live TV against a real HDHomeRun (set DEVICE=<tuner ipv4>, optional TUNERS=n)
@@ -1708,6 +1720,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	# resume point. One failed session used to erase it for good.
 	@node --test tests/web/progress-never-presented.test.js
 	@node --test tests/web/seek-telemetry.test.js
+	# The picture over the seek bar: tile mapping, one load at a time, no part in a seek.
+	@node --test tests/web/scrub-preview.test.js
 	# Continuous quality: protocol refusals, adapter reservations, fMP4 inspection.
 	@node --test tests/web/continuous-quality.test.js tests/web/continuous-adapter.test.js tests/web/continuous-media.test.js
 	@node tests/web/nav-keyboard.test.js

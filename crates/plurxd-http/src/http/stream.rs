@@ -39,14 +39,30 @@ pub(crate) use crate::admission::relay_lifetime::RelayLifetime;
 #[cfg(target_os = "linux")]
 pub(crate) use crate::admission::relay_lifetime::{protect_body, ProtectedOriginalWork};
 
+/// How long a remux start waits for a finite trial it has preempted: the
+/// adoption allowance, the cleanup a trial had to show to qualify, and half a
+/// second of slack. Neither part is enforced on a running trial, so a slower
+/// one still ends in a refusal. The shared five-second queue wait would not
+/// fit: a client gives a seek eight seconds to show a picture, and the
+/// media-origin probe, the source open and the first fragment all come after
+/// this wait.
 #[cfg(target_os = "linux")]
-fn try_acquire_protected_original(
+pub(crate) const PROGRESSIVE_TRIAL_YIELD_WAIT: std::time::Duration =
+    plurx_core::resource_policy::LOCAL_TRIAL_ADOPTION_ALLOWANCE
+        .saturating_add(plurx_core::resource_policy::LOCAL_TRIAL_CLEANUP_BOUND)
+        .saturating_add(std::time::Duration::from_millis(500));
+
+/// Register this remux as protected playback, waiting out a finite trial that
+/// is yielding to it. Dropping the wait unregisters the lane.
+#[cfg(target_os = "linux")]
+async fn acquire_protected_original(
     state: &AppState,
 ) -> Result<std::sync::Arc<ProtectedOriginalWork>, ApiError> {
     let lane = state
         .transcode
         .admissions()
-        .try_acquire_protected_playback_lane()
+        .acquire_protected_playback_lane(std::time::Instant::now() + PROGRESSIVE_TRIAL_YIELD_WAIT)
+        .await
         .map_err(|reason| ApiError::ServiceUnavailable(reason.into()))?;
     Ok(ProtectedOriginalWork::new(lane))
 }
@@ -2817,7 +2833,7 @@ async fn serve_stream_mp4(
         ));
     }
     #[cfg(target_os = "linux")]
-    let protection = try_acquire_protected_original(&state)?;
+    let protection = acquire_protected_original(&state).await?;
     #[cfg(target_os = "linux")]
     let probe_json = {
         let keeper: std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
@@ -4152,22 +4168,35 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
 
     // Probe after the remux starts opening the source, matching the HLS copy
     // path: the work overlaps instead of adding its full latency to startup.
-    // `make_zero` makes the preceding keyframe local time zero, so the
-    // requested seek is not an accurate source-time origin for copied video.
+    // `make_zero` makes the earliest packet local time zero, so the requested
+    // seek is not an accurate source-time origin for copied video.
     let start_seconds = start.unwrap_or(0.0).max(0.0);
+    let origin_file = {
+        let mut file = media.clone();
+        file.path = path.to_owned();
+        file.audio_offset_ms = audio_offset_ms;
+        file
+    };
     #[cfg(target_os = "linux")]
     let origin = {
         let keeper: std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
             protection.clone();
         let cancellation = tokio_util::sync::CancellationToken::new();
         let cancel_on_drop = cancellation.clone().drop_guard();
-        let path = path.to_owned();
+        let audio_delivery = audio_delivery.cloned();
         let worker = tokio::spawn(async move {
             plurx_core::process::bounded::with_original_work_keeper(
                 keeper,
                 plurx_core::process::bounded::cancellable(
                     cancellation,
-                    crate::transcode::probe_media_origin(&path, start_seconds),
+                    crate::transcode::probe_media_zero(crate::transcode::CopyOriginRequest {
+                        file: &origin_file,
+                        start_seconds,
+                        audio_index: Some(audio_index),
+                        transcode_audio,
+                        audio: audio_delivery.as_ref(),
+                        keeps_track_starts: false,
+                    }),
                 ),
             )
             .await
@@ -4178,7 +4207,14 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         }
     };
     #[cfg(not(target_os = "linux"))]
-    let origin = crate::transcode::probe_media_origin(path, start_seconds);
+    let origin = crate::transcode::probe_media_zero(crate::transcode::CopyOriginRequest {
+        file: &origin_file,
+        start_seconds,
+        audio_index: Some(audio_index),
+        transcode_audio,
+        audio: audio_delivery,
+        keeps_track_starts: false,
+    });
     let media_origin_seconds = tokio::select! {
         origin = bounded_progressive_media_origin(
             start_seconds,

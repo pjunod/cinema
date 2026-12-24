@@ -185,7 +185,7 @@ title = "Risk-weighted browser playback matrix"
 command = "make playback-smoke"
 profiles = ["full", "nightly"]
 platforms = ["darwin", "linux"]
-requires = ["cargo", "ffmpeg", "node"]
+requires = ["cargo", "ffmpeg", "node", "python3"]
 missing = "fail"
 timeout_seconds = 3600
 
@@ -446,7 +446,7 @@ title = "Every browser playback fixture, quality, and restart case"
 command = "make playback-full"
 profiles = ["nightly"]
 platforms = ["darwin", "linux"]
-requires = ["cargo", "ffmpeg", "node"]
+requires = ["cargo", "ffmpeg", "node", "python3"]
 missing = "fail"
 timeout_seconds = 7200
 
@@ -456,7 +456,7 @@ title = "Auto quality changes seamlessly through the accepted bandwidth cliff"
 command = "make playback-stall-recovery"
 profiles = ["nightly"]
 platforms = ["darwin", "linux"]
-requires = ["cargo", "ffmpeg", "node"]
+requires = ["cargo", "ffmpeg", "node", "python3"]
 missing = "fail"
 timeout_seconds = 1800
 
@@ -569,6 +569,9 @@ paths = [
   "crates/plurx-core/src/adaptive_resources/runtime.rs",
   "crates/plurx-core/src/adaptive_resources/runtime/operations/finite_vod.rs",
   "crates/plurx-core/src/adaptive_resources/runtime/**",
+  "crates/plurx-core/src/pid_namespace_fixture.rs",
+  "scripts/container-restart-check",
+  "tests/operations/test_container_restart_check.py",
   "crates/plurx-core/src/resource_custody.rs",
   "crates/plurx-core/src/resource_custody/**",
   "crates/plurx-core/src/store/mod.rs",
@@ -728,6 +731,7 @@ paths = [
   "crates/plurx-core/src/store/analysis_history_sweep_v2.sql",
   "crates/plurx-core/src/store/background_job_dispatch.rs",
   "crates/plurx-core/src/store/background_job_dispatch_expand.sql",
+  "crates/plurx-core/src/store/background_job_maintenance_indexes.rs",
   "crates/plurx-core/src/store/background_job_waiter_indexes.rs",
   "crates/plurxd/tests/cluster_activation.rs",
 ]
@@ -1311,6 +1315,7 @@ paths = [
   "crates/plurxd/src/storage_startup.rs",
   "crates/plurxd/src/main.rs",
   "crates/plurxd-http/src/state.rs",
+  "crates/plurxd-http/src/state/handle_tests.rs",
   "crates/plurxd-app/src/{lib,media,settings,state}.rs",
   "crates/plurxd-media-core/src/cachekeep.rs",
   "crates/plurxd-media-core/src/logbuf.rs",
@@ -1345,6 +1350,12 @@ paths = [
   # cache, counted for the Developer card. Runtime work with no producer.
   "crates/plurxd-http/src/http/chapter_thumbs.rs",
   "crates/plurxd-media-core/src/playback_cache/chapter_thumbs.rs",
+  "crates/plurxd-http/src/http/scrub_previews.rs",
+  "crates/plurxd-http/src/http/scrub_previews/tests.rs",
+  "crates/plurxd-media-core/src/scrub_previews.rs",
+  "crates/plurxd-media-core/src/scrub_previews/sweep.rs",
+  "crates/plurxd-media-core/src/scrub_previews/sweep_tests.rs",
+  "crates/plurxd-media-core/src/still_picture.rs",
   "crates/plurxd-http/src/http/{cluster,background_jobs,internal_media_sessions,peer_transport}.rs",
   "deploy/plurx.example.toml",
 ]
@@ -1394,6 +1405,7 @@ paths = [
   # gives probed rows the token the scanner writes for the same document.
   "crates/plurx-core/src/store/field_order_backfill.rs",
   "crates/plurxd-app/src/state/backfill_tests.rs",
+  "crates/plurxd-app/src/state/fragment_index_validation_tests.rs",
   "crates/plurx-core/src/store/sqlite/library.rs",
   "crates/plurx-core/src/store/sqlite/media.rs",
   "crates/plurxd-http/src/http/{browse,comingsoon,images,images_worker,items,libraries,offload,photos,scan}.rs",
@@ -1542,6 +1554,9 @@ paths = [
   "crates/plurxd-media-core/src/ffmpeg/linux_dolby.rs",
   "crates/plurxd-media-core/src/ffmpeg/output_pipe.rs",
   "crates/plurx-core/src/fmp4.rs",
+  "crates/plurx-core/src/fmp4/copied_audio.rs",
+  "crates/plurx-core/src/fmp4/copied_audio/evidence.rs",
+  "crates/plurx-core/src/fmp4/copied_audio/tests.rs",
   "crates/plurx-core/src/fmp4/child_iter.rs",
   "crates/plurx-core/src/fmp4/dts_core.rs",
   "crates/plurx-core/src/fmp4/init_view.rs",
@@ -1609,6 +1624,7 @@ paths = [
   "crates/plurx-core/examples/dv_target_fixtures.rs",
   "crates/plurxd-media-core/src/dv_report_lifetime.rs",
   "crates/plurx-pgs/**",
+  "crates/plurx-object-render/**",
   "fuzz/**",
   "scripts/fuzz-campaign",
   "scripts/fuzz-seeds",
@@ -1986,6 +2002,7 @@ paths = [
   "scripts/web-hls-startup-browser-check",
   "scripts/subtitle-readiness-browser-check",
   "scripts/js-check",
+  "scripts/playwright-node",
   "scripts/web-jsconfig",
   "scripts/web-shape-check",
   "scripts/web-types",
@@ -2163,6 +2180,7 @@ paths = [
   "scripts/ci-cache-prune",
   "scripts/ci-buildkit-prune",
   "scripts/k08-build-measure",
+  "scripts/check-macos-cross",
   "scripts/check-standalone-graph",
   "scripts/ci-require-disk",
   "scripts/ci-runner-cache-audit",

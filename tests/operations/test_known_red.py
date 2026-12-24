@@ -3,6 +3,7 @@ import pathlib
 import tempfile
 import unittest
 
+from tests.operations.test_container_restart_check import check as container_restart_check
 from validation.known_red import (
     IgnoredTest,
     KnownRedError,
@@ -261,6 +262,9 @@ class KnownRedContractTest(unittest.TestCase):
             "crates/plurx-core/src/process/containment/linux.rs::"
             "process::containment::linux::tests::strict_native_empty_domain_configures_limits_and_proves_extinction":
                 "requires explicit writable delegated cgroup2 root; run with PLURX_TEST_CGROUP_ROOT and --ignored",
+            "crates/plurxd/tests/adaptive_two_node.rs::"
+            "adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_be_proved":
+                "requires Linux and, on x86-64, two clean delegated cgroup v2 roots, non-root clone3, Landlock ABI6 and the packaged FFmpeg",
             "crates/plurxd/tests/adaptive_two_node/cold_fel.rs::"
             "cold_fel::cold_auto_fel_keeps_origin_until_verified_peer_commit":
                 "requires qualified FEL hardware, the real renderer, and built redistributable controls",
@@ -309,6 +313,27 @@ class KnownRedContractTest(unittest.TestCase):
             "singleton_trial::three_voter_dvr_intent_closes_original_native_trial_before_capture_opens":
                 "requires native trial prerequisites and isolated IPv4 tuner fixture ports",
         }
+        # The restart tests that the lane's containers refuse. Exactly the ones
+        # that the opt-in target runs name it.
+        needs = "a PID and mount namespace"
+        for source, tests, reason in (
+            ("adaptive_resources/runtime/direct_source/tests.rs",
+             container_restart_check.NAMESPACE_TESTS[:1], needs),
+            ("adaptive_resources/runtime/operations/copy_vod/container_restart_tests.rs",
+             container_restart_check.NAMESPACE_TESTS[1:], needs),
+            ("adaptive_resources/runtime/operations/copy_vod/container_restart_tests.rs",
+             container_restart_check.CONTAINED_TESTS[1:], needs + " and a delegated cgroup"),
+            ("process/containment/linux.rs",
+             container_restart_check.CONTAINED_TESTS[:1], "a delegated cgroup"),
+        ):
+            for test in tests:
+                adaptive_environment_reasons[f"crates/plurx-core/src/{source}::{test}"] = (
+                    f"needs {reason}; run by make container-restart-check"
+                )
+        self.assertEqual(
+            {item.cargo_name for item in ignored if "make container-restart-check" in item.reason},
+            {*container_restart_check.NAMESPACE_TESTS, *container_restart_check.CONTAINED_TESTS},
+        )
         self.assertEqual(
             {
                 item.identity: item.reason
@@ -424,6 +449,11 @@ class KnownRedContractTest(unittest.TestCase):
             "crates/plurxd-media-core/src/source_probe/fel_qualification.rs::source_probe::fel_qualification::tests::"
             "actual_vendor_fel_qualification_measures_and_stores_its_own_recipe"
         ] = "requires an actual P7 FEL source, deployed renderer and actual GPU/driver"
+        # The object renderer's real-sample check (E-292F8E56AD) decodes a
+        # private elementary TrueHD Atmos stream that no runner carries.
+        additional_fixture_reasons[
+            "crates/plurx-object-render/src/lib.rs::tests::renders_a_real_atmos_sample"
+        ] = "needs PLURX_TRUEHD_ATMOS_SAMPLE"
         additional_fixtures = tuple(
             item for item in ignored if item.identity in additional_fixture_reasons
         )
@@ -431,13 +461,13 @@ class KnownRedContractTest(unittest.TestCase):
             {item.identity: item.reason for item in additional_fixtures},
             additional_fixture_reasons,
         )
-        self.assertEqual(len(additional_fixtures), 16)
+        self.assertEqual(len(additional_fixtures), 17)
         # HDR/DV and the explicit Mac graph check are operator-run fixtures.
         # Explicitly registered CGNAT and private F+ acceptance fixtures are
         # excluded from this unchanged unadmitted-identity bound; each has an
         # exact identity, owner, input requirements and opt-in command above.
         # They are not known-red exemptions.
-        self.assertEqual(len(tuple(item for item in ignored if item.identity not in admitted_identities)), 40)
+        self.assertEqual(len(tuple(item for item in ignored if item.identity not in admitted_identities)), 41)
         validate_listed_tests(public_wires, (public_wire.cargo_name,))
         with self.assertRaisesRegex(KnownRedError, "absent"):
             validate_listed_tests(public_wires, ())

@@ -58,7 +58,7 @@ FILES = (PROGRAM, SLICE_UNIT, SERVICE_UNIT, NEEDRESTART)
 MIN_MEMORY = 96 * 1024 * 1024
 MIN_PIDS = 16
 # The daemon holds at most 16 leaves at once (containment/linux.rs,
-# MAX_NATIVE_DOMAINS) and never removes what an unclean death leaves behind.
+# MAX_NATIVE_DOMAINS) and removes what an unclean death left only at a start.
 # Room for 16 such sets, so that only a runaway creator meets the limit.
 DAEMON_LEAVES = 16
 MAX_LEAVES = 16 * DAEMON_LEAVES

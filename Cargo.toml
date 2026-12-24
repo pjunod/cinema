@@ -8,6 +8,7 @@ members = [
     "crates/plurx-compat-plex",
     "crates/plurx-compat-jellyfin",
     "crates/plurx-pgs",
+    "crates/plurx-object-render",
     "crates/plurxd",
     "crates/plurxd-admission",
     "crates/plurxd-app",
