@@ -133,6 +133,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import signal
 import socket
@@ -146,6 +147,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+PLAYWRIGHT_NODE = runpy.run_path(str(ROOT / "scripts/playwright-node"), run_name="playwright_node")
 
 # The committed half of the golden. Lives under tests/ rather than target/
 # precisely because it is portable: nothing in it is a pixel, a path or a
@@ -1620,7 +1622,8 @@ def counted_api_calls(name, route, api_calls):
 # Keep the real response and its schema, including new cards/requirements. The
 # two physical delivery-qualification rows are deliberately NOT in this list.
 # Sources: http/developer.rs macos_video_processing, macos_hevc_output,
-# subtitle_cluster_sources, subtitle_stored_sources and chapter_thumbnails.
+# subtitle_cluster_sources, subtitle_stored_sources, chapter_thumbnails and
+# scrub_previews.
 READINESS_HOST_FACTS = {
     "macos_video_processing": frozenset({
         "effective_encoder", "sdr_scale", "hdr10_metal", "hlg_metal",
@@ -1634,6 +1637,7 @@ READINESS_HOST_FACTS = {
         "stored_source_local_cache", "stored_source_free_space",
     }),
     "chapter_thumbnails": frozenset({"chapter_thumbs_cache_space"}),
+    "scrub_previews": frozenset({"scrub_previews_colour"}),
 }
 READINESS_FIXTURE_EVIDENCE = (
     "UI layout fixture: this capture does not observe the host's runtime "
@@ -2276,6 +2280,10 @@ def run_capture(base_url, token, routes, args, out_dir):
     dom_dump = {}
     pixels = {}
     failures = []
+    # The server is already running and keeps its own view of the interfaces.
+    # From here only Playwright and Chromium start, and an interface that some
+    # other job's container adds to this host is not theirs to react to.
+    PLAYWRIGHT_NODE["deny_netlink"]()
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             executable_path=executable,

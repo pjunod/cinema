@@ -82,6 +82,11 @@ impl Hdr10PlusTask {
         {
             return Ok(None);
         }
+        // Another job has the slot, so no title can start. Walking on would
+        // move the cursor past a title whose scan is only between turns.
+        if state.transcode.background_worker_in_use() {
+            return Ok(None);
+        }
         let page = state
             .store
             .hdr10plus_generation_candidates(*after, VERSION, PAGE)

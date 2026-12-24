@@ -103,6 +103,7 @@ mod tests {
             encoded_frame_ticks: Some(1),
             encoded_audio_anchor: Some(0),
             source_audio: None,
+            copied_audio: None,
             encoded_video_origin: Some(48),
             identity,
             start_entry: 1,
@@ -247,6 +248,7 @@ mod tests {
             encoded_frame_ticks: Some(1001),
             encoded_audio_anchor: None,
             source_audio: None,
+            copied_audio: None,
             encoded_video_origin: Some(48048),
             identity: InitIdentity::establish(&init, Default::default())
                 .expect("authored identity"),
@@ -380,6 +382,7 @@ mod tests {
             encoded_frame_ticks: Some(1001),
             encoded_audio_anchor: None,
             source_audio: None,
+            copied_audio: None,
             encoded_video_origin: None,
             identity,
             start_entry: 0,
@@ -483,6 +486,8 @@ mod tests {
         }
         assert!(resampled > 0);
     }
+
+    mod merged_landing;
 
     /// A sink that remembers what it was handed and can start refusing.
     #[derive(Default)]
@@ -1318,6 +1323,200 @@ mod tests {
         out
     }
 
+    /// A copy rendition with muxed TrueHD restarted at every planned entry,
+    /// each time by a seek one entry earlier, as the generation contract
+    /// requires: every entry it materializes is byte-identical to the
+    /// continuous generation's. The units a millisecond source clock makes
+    /// the seek skip or the muxer flush early are found, verified and cut by
+    /// the plan instead of by ffmpeg's fragments.
+    #[tokio::test]
+    async fn restarted_copied_truehd_materializes_the_continuous_entries() {
+        restarted_copied_audio_materializes_the_continuous_entries(
+            testfixtures::source_with_truehd(),
+            0,
+        )
+        .await;
+    }
+
+    /// The same with TrueHD read 1 s later than its film time: each restart
+    /// seeks back by the offset for the units it owns.
+    #[tokio::test]
+    async fn restarted_delayed_copied_truehd_materializes_the_continuous_entries() {
+        restarted_copied_audio_materializes_the_continuous_entries(
+            testfixtures::source_with_truehd(),
+            1_000,
+        )
+        .await;
+    }
+
+    /// The same with TrueHD 0.5 s ahead of its film time, past the first
+    /// picture's composition offset: hundreds of units precede film zero,
+    /// so even unit 1 is observed before it.
+    #[tokio::test]
+    async fn restarted_leading_copied_truehd_materializes_the_continuous_entries() {
+        restarted_copied_audio_materializes_the_continuous_entries(
+            testfixtures::source_with_truehd(),
+            -500,
+        )
+        .await;
+    }
+
+    /// The same at 96 kHz, where an access unit lasts 80 samples.
+    #[tokio::test]
+    async fn restarted_copied_96khz_truehd_materializes_the_continuous_entries() {
+        restarted_copied_audio_materializes_the_continuous_entries(
+            testfixtures::source_with_truehd_at(96_000),
+            0,
+        )
+        .await;
+    }
+
+    /// The source's first video packet, as the landing-origin probe reads it.
+    fn first_video_packet(source: &std::path::Path) -> crate::m7_copy::LandingPacket {
+        let probe = |entries: &str, extra: &[&str]| {
+            let out = testfixtures::run(
+                std::process::Command::new(testfixtures::ffprobe())
+                    .args(["-v", "error", "-select_streams", "v:0"])
+                    .args(extra)
+                    .args(["-show_entries", entries, "-of", "csv=p=0"])
+                    .arg(source),
+            );
+            String::from_utf8(out)
+                .expect("ffprobe text")
+                .trim()
+                .to_owned()
+        };
+        let time_base = probe("stream=time_base", &[]);
+        let (num, den) = time_base.split_once('/').expect("time base");
+        let packet = probe("packet=pts", &["-read_intervals", "%+#1"]);
+        crate::m7_copy::LandingPacket {
+            pts: packet.parse().expect("pts"),
+            duration: 0,
+            time_base: (num.parse().expect("num"), den.parse().expect("den")),
+        }
+    }
+
+    async fn restarted_copied_audio_materializes_the_continuous_entries(
+        source: std::path::PathBuf,
+        audio_offset_ms: i64,
+    ) {
+        let mut command = std::process::Command::new(testfixtures::ffmpeg());
+        command
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&source)
+            .args(["-map_chapters", "-1", "-map", "0:v:0?", "-an", "-sn"])
+            .args(["-c:v", "copy", "-tag:v", "hvc1"])
+            .args(["-bsf:v", "filter_units=remove_types=32-34"])
+            .args(["-avoid_negative_ts", "make_zero"])
+            .args([
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+            ])
+            .args(["-use_editlist", "0", "-f", "mp4", "pipe:1"]);
+        let index = match index_stream(
+            std::io::Cursor::new(testfixtures::run(&mut command)),
+            SourceIdentity::new(1, 1, "fingerprint"),
+            None,
+            DolbyVisionPass::Untouched,
+        )
+        .await
+        {
+            IndexOutcome::Built(index) => *index,
+            other => panic!("the fixture must index: {other:?}"),
+        };
+        let policy = CutPolicy::new(1, 1, 48_000_000, 15, index.timescale);
+        let plan = plurx_core::segplan::plan_copy(
+            &index,
+            &policy,
+            &TrackDurations {
+                video_ms: 12_000,
+                audio_ms: 12_000,
+                audio_bits_per_second: 3_000_000,
+            },
+        );
+        let feed = testfixtures::copied_audio_pipe_with_offset(&source, 0.0, audio_offset_ms);
+        let mut init = muxer_init(&feed);
+        sanitize_stale_dolby_brand(&mut init);
+        let identity =
+            InitIdentity::establish(&init, index.promotion.clone()).expect("establishing identity");
+        let evidence = testfixtures::source_audio_evidence(&source, [1; 32]);
+        let origin = crate::vodserve::copied_audio::copied_audio_origin(
+            evidence.header(),
+            first_video_packet(&source),
+            &index,
+            audio_offset_ms,
+        )
+        .expect("the origin");
+        let clock = plurx_core::fmp4::CopiedAudioClock::new(evidence, origin);
+        let generation = |start_entry: u32| Generation {
+            hdr10plus: None,
+            convert_dolby_vision: false,
+            dv_refit: None,
+            hdr10plus_copy: None,
+            retain_hevc_parameter_sets: false,
+            plan: plan.clone(),
+            index: Some(index.clone()),
+            landing_clock: None,
+            encoded_audio_anchor: None,
+            source_audio: None,
+            copied_audio: Some(clock.clone()),
+            encoded_frame_ticks: None,
+            encoded_video_origin: None,
+            identity: identity.clone(),
+            start_entry,
+            policy,
+            parser_input_bytes: copy_parser_input_bytes(&plan),
+        };
+        let continuous = MemSink::default();
+        let outcome = run(&feed[..], generation(0), &continuous, "truehd").await;
+        let continuous = continuous.taken();
+        assert!(
+            matches!(outcome, Outcome::Ran { produced_through: Some(last) } if last as usize + 1 == plan.len()),
+            "{outcome:?}"
+        );
+        assert_eq!(continuous.len(), plan.len());
+        let videos: Vec<_> = plan
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == PlanEntryKind::Video)
+            .collect();
+        assert!(
+            videos.len() >= 4,
+            "the fixture has boundaries to restart at"
+        );
+        for target in &videos[1..] {
+            let seek = crate::vodserve::copied_audio::generation_seek_entry(
+                &plan,
+                target.index,
+                Some(audio_offset_ms),
+            );
+            let earlier = plan.entry(seek).expect("seek entry");
+            let seconds = earlier.start_ticks as f64 / f64::from(plan.timescale);
+            let sink = MemSink::default();
+            let outcome = run(
+                &testfixtures::copied_audio_pipe_with_offset(&source, seconds, audio_offset_ms)[..],
+                generation(target.index),
+                &sink,
+                "truehd-restart",
+            )
+            .await;
+            assert!(
+                matches!(outcome, Outcome::Ran { .. }),
+                "entry {}: {outcome:?}",
+                target.index
+            );
+            let restarted = sink.taken();
+            assert_eq!(restarted.len(), plan.len() - target.index as usize);
+            for (entry, bytes) in restarted {
+                assert!(
+                    bytes == continuous[entry as usize].1,
+                    "entry {entry} restarted at {} differs from the continuous generation",
+                    target.index
+                );
+            }
+        }
+    }
+
     fn generation_for(film: &Film, start_entry: u32) -> Generation {
         generation(film, start_entry)
     }
@@ -1334,6 +1533,7 @@ mod tests {
             landing_clock: None,
             encoded_audio_anchor: None,
             source_audio: None,
+            copied_audio: None,
             encoded_frame_ticks: None,
             encoded_video_origin: None,
             identity: film.identity.clone(),
@@ -1852,6 +2052,7 @@ mod tests {
             landing_clock: None,
             encoded_audio_anchor: None,
             source_audio: None,
+            copied_audio: None,
             encoded_frame_ticks: None,
             encoded_video_origin: None,
             identity,

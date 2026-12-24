@@ -460,7 +460,7 @@ async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
         .expect("media file");
     let (manager, _work, _cache) = cached_manager(&store);
     assert!(
-        manager.decode_probe_identity.is_none(),
+        manager.decode_probe_identity.identity().is_none(),
         "the node under test has no bound FFprobe"
     );
     let mut options = manager.options_for_tone_map(
@@ -516,6 +516,45 @@ async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
         .await
         .expect("a probe fallback keeps the normalized rendition producible");
     assert_eq!(fallback, catalog);
+
+    // While discovery is still running the node does not yet know which plan it
+    // will key renditions by, so a start waits instead of planning unbound.
+    let (binding, discoverer) = crate::system_info::DecodeProbeBinding::discovering();
+    let manager = manager.with_decode_probe_binding(binding);
+    let held = Arc::new(std::fs::File::open(placeholder_source()).expect("open held source"));
+    // Background planning holds the shared producer lane while it waits, so a
+    // cancelled job leaves at once.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let abandoned = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.resolve_held_movie_plan(
+            &file,
+            &options,
+            Encoder::Software,
+            BoundPlanCaller::Pretranscode
+                .decode_fact_source(Arc::clone(&held), Arc::new(tokio::sync::Semaphore::new(1))),
+            Instant::now() + Duration::from_secs(60),
+            Some(&cancelled),
+        ),
+    )
+    .await
+    .expect("a cancelled job does not wait for discovery");
+    assert_eq!(abandoned.expect("catalog plan"), catalog);
+
+    let start = manager.resolve_vod_movie_plan(&file, &options, Encoder::Software, held);
+    tokio::pin!(start);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut start)
+            .await
+            .is_err(),
+        "a start planned before FFprobe discovery settled"
+    );
+    discoverer.complete(Err(
+        crate::decode_facts::DecodePlanFallbackReason::ProbeFailed,
+    ));
+    let settled = start.await.expect("a settled failure plans from the catalog");
+    assert_eq!(settled, catalog);
 }
 
 #[cfg(unix)]
@@ -795,6 +834,144 @@ async fn channel_playback_repair_installs_normalized_native_hls_retry() {
         .is_none(),
         "the native muxer cannot replace Plurx's in-process RPU conversion"
     );
+}
+
+/// 2026-12-20: a core copy that was still publishing was ended by its startup
+/// deadline 30 s after it began, because nothing reported its progress.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_publishing_core_copy_outlives_startup_and_a_full_window() {
+    use plurx_core::adaptive_resources::runtime::copy_vod::CopyProducerProgress;
+
+    let (control, mut registration) =
+        crate::playback_control::RollingControlHandle::spawn_prepublication_producer_for_test(
+            "core-copy-progress",
+        );
+    registration.register().await.expect("register executor");
+    control
+        .bind_response_publication_contract(
+            "frozen-presentation".into(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("bind frozen presentation");
+    let attempt = control
+        .begin_initial_producer_attempt(crate::playback_control::InitialProducerPolicy::copy(
+            "frozen-presentation".into(),
+            CORE_COPY_PROGRESS_STALL,
+            None,
+        ))
+        .await
+        .expect("install copy policy");
+    let (sender, receiver) = tokio::sync::watch::channel(CopyProducerProgress::default());
+    let observed = control.clone();
+    let observer = tokio::spawn(async move {
+        observe_core_copy_progress(&observed, attempt, receiver).await;
+    });
+
+    // Produce past the 30 s startup budget at real time, the slowest pace
+    // that sustains playback, with the longest admitted keyframe interval.
+    for step in 1..=16_i64 {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(control.renew_media("segment").await, "live at step {step}");
+        if step % 4 == 0 {
+            sender.send_modify(|progress| progress.received_ms = step * 4_000);
+        }
+    }
+    // A full window stops the parser on purpose, for longer than the
+    // progress budget.
+    sender.send_modify(|progress| progress.waiting_for_room = true);
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(control.renew_media("segment").await);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), registration.next_decision())
+            .await
+            .is_err(),
+        "a producing or deliberately held copy was ended"
+    );
+
+    // Once it has room again, a copy that stops producing is still caught.
+    sender.send_modify(|progress| progress.waiting_for_room = false);
+    let decision = tokio::time::timeout(CORE_COPY_PROGRESS_STALL * 2, registration.next_decision())
+        .await
+        .expect("a wedged copy is still ended");
+    let crate::playback_control::RollingProducerExecutorPoll::Decision(decision) = decision else {
+        panic!("a wedged copy did not produce a decision");
+    };
+    assert_eq!(
+        decision.as_ref().reason(),
+        crate::playback_control::ProducerDecisionReason::ProgressDeadline
+    );
+    drop(sender);
+    observer.await.expect("observer ends with its producer");
+}
+
+/// A core copy that reached its end was failed five seconds later, because
+/// the actor completes a copy only on a real process exit as well.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_finished_core_copy_completes_only_with_its_real_exit() {
+    use crate::playback_control::{
+        CopyProducerExitClassification, InitialProducerPolicy, ProducerDecisionReason,
+        RollingControlHandle, RollingProducerCompletionDisposition, RollingProducerExecutorPoll,
+    };
+    use std::os::unix::process::ExitStatusExt as _;
+
+    for exited in [true, false] {
+        let (control, mut registration) =
+            RollingControlHandle::spawn_prepublication_producer_for_test("core-copy-completion");
+        registration.register().await.expect("register executor");
+        control
+            .bind_response_publication_contract(
+                "frozen-presentation".into(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("bind frozen presentation");
+        let attempt = control
+            .begin_initial_producer_attempt(InitialProducerPolicy::copy(
+                "frozen-presentation".into(),
+                CORE_COPY_PROGRESS_STALL,
+                None,
+            ))
+            .await
+            .expect("install copy policy");
+        settle_core_copy_result(
+            &control,
+            attempt,
+            CopyProducerExitClassification::Completed,
+            exited.then(|| std::process::ExitStatus::from_raw(0)),
+        )
+        .await
+        .expect("the parser's verdict is accepted");
+        let poll = tokio::time::timeout(Duration::from_secs(10), registration.next_decision())
+            .await
+            .expect("a finished copy is settled");
+        match poll {
+            RollingProducerExecutorPoll::ClassifyExit(probe) if exited => {
+                let evidence = completion_playlist_evidence(
+                    probe.probe_sequence,
+                    probe.producer_attempt,
+                    Some(b"#EXTM3U\n#EXTINF:6.000,\nseg00000.m4s\n#EXT-X-ENDLIST\n"),
+                );
+                assert_eq!(
+                    control
+                        .classify_producer_exit_before(evidence, probe.deadline)
+                        .await
+                        .expect("completion evidence is current"),
+                    RollingProducerCompletionDisposition::CompleteUnverifiedDuration
+                );
+            }
+            RollingProducerExecutorPoll::Decision(decision) if !exited => assert_eq!(
+                decision.as_ref().reason(),
+                ProducerDecisionReason::ExitClassificationDeadline,
+                "completion is never inferred from the parser alone"
+            ),
+            _ => panic!("unexpected settlement when exited={exited}"),
+        }
+    }
 }
 
 #[tokio::test]

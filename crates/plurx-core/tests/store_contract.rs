@@ -639,6 +639,7 @@ const MEDIA_METHODS: &[&str] = &[
     "merge_file_probe_content_encoding",
     "merge_file_probe_dv_levels",
     "files_missing_audio_equivalence",
+    "video_files_before",
     "files_missing_dv_levels",
     "files_missing_probe",
     "library_file_paths",
@@ -14690,6 +14691,72 @@ async fn replicated_subtitle_indexes_install_and_reopen() {
     }
 }
 
+/// A voter adds the queue maintenance indexes (standalone v168) to a catalog
+/// that predates them or holds one with other text, and reopening leaves
+/// all of them, none with the other text.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_maintenance_indexes_install_and_reopen() {
+    const NAMES: &str = "('background_job_waiters_retry_due','background_job_waiters_receipt_due','background_job_waiters_settled_at','background_job_waiters_delivery','background_jobs_retry_due','background_jobs_settled_at')";
+    const REPLACED: &str = "CREATE INDEX background_jobs_settled_at ON background_jobs(id)";
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("maintenance index client");
+    let telemetry = cluster._root.path().join("maintenance-indexes.db");
+    let indexes = || async {
+        let rows: Vec<I64Value> = client
+            .query_consistent_map(
+                format!("SELECT COUNT(*) AS value FROM sqlite_master WHERE type='index' AND name IN {NAMES} AND sql<>$1"),
+                hiqlite::params!(REPLACED),
+            )
+            .await
+            .expect("read the maintenance indexes");
+        rows[0].value
+    };
+    drop(
+        HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+            .await
+            .expect("bootstrap with the maintenance indexes"),
+    );
+    assert_eq!(indexes().await, 6, "bootstrap installs every index");
+
+    for (older, remaining) in [
+        (&["DROP INDEX background_job_waiters_retry_due"][..], 5),
+        (&["DROP INDEX background_jobs_settled_at", REPLACED][..], 5),
+    ] {
+        client
+            .txn(older.iter().map(|sql| (*sql, hiqlite::params!())))
+            .await
+            .expect("restore an older catalog")
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("commit the older catalog");
+        drop(
+            HiqliteAuthStore::open(client.clone(), &telemetry)
+                .await
+                .expect("strict open reads a catalog without the indexes"),
+        );
+        assert_eq!(indexes().await, remaining);
+        for _ in 0..2 {
+            drop(
+                HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+                    .await
+                    .expect("voter installs the maintenance indexes"),
+            );
+            assert_eq!(indexes().await, 6);
+        }
+    }
+}
+
 /// A voter adds the waiter consumer index (standalone v165) to a catalog that
 /// predates it, replaces a same-named index with other text, and reopening
 /// leaves exactly the committed statement.
@@ -20164,12 +20231,20 @@ async fn replicated_analysis_handoff_is_atomic_and_fenced() {
         .submit_fragment_index_analysis(&replacement_claim, &replacement_job, 31)
         .await
         .expect("submit replacement source identity"));
+    // The replacement is submitted and its job has not finished: the settle
+    // that finds nothing due must not make every node apply an empty update.
+    let before_idle_settle = contract_applied_index(&client).await;
     assert_eq!(
         store
             .settle_analysis_requests(32)
             .await
             .expect("settle replacement request"),
         0
+    );
+    assert_eq!(
+        contract_applied_index(&client).await,
+        before_idle_settle,
+        "a settle with nothing due must replicate nothing"
     );
 
     store
@@ -23940,11 +24015,75 @@ fn contract_inventory_matches_every_store_method() {
     // in MEDIA_METHODS, covered on both backends by
     // fresh_index_files_follow_publication_and_settle_fenced. No new trait or
     // supertrait of `Store`.
-    assert_eq!(declared.len(), 705, "review the Store method count");
+    // 705 -> 706: `video_files_before` pages the catalogue newest first for
+    // the scrub preview sweep (E-DD5EFED2C1). Named in MEDIA_METHODS, covered
+    // on both backends by video_files_page_newest_first_with_a_picture_and_a_length.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 706, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
     );
+}
+
+#[tokio::test]
+async fn video_files_page_newest_first_with_a_picture_and_a_length() {
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Pages".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/pages".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Page fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let mut ids = Vec::new();
+        for (path, codec, duration_ms) in [
+            ("/pages/a.mkv", Some("h264"), Some(60_000)),
+            ("/pages/sound.flac", None, Some(60_000)),
+            ("/pages/unknown.mkv", Some("h264"), None),
+            ("/pages/b.mkv", Some("hevc"), Some(60_000)),
+            ("/pages/c.mkv", Some("hevc"), Some(60_000)),
+        ] {
+            let probe = ProbeResult {
+                video_codec: codec.map(Into::into),
+                duration_ms,
+                ..Default::default()
+            };
+            let id = store
+                .upsert_file(item, path, 10, 20, &probe)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"));
+            ids.push(id);
+        }
+        let page = |before: i64, limit: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                let files = store
+                    .video_files_before(before, limit)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: page: {error}"));
+                files.iter().map(|file| file.id).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(page(i64::MAX, 2).await, [ids[4], ids[3]], "{backend}");
+        assert_eq!(page(ids[3], 2).await, [ids[0]], "{backend}");
+        assert!(page(ids[0], 2).await.is_empty(), "{backend}");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -26169,6 +26308,125 @@ async fn dv_packet_sample_candidates_and_writes_are_exactly_fenced() {
     .await;
 }
 
+/// A film stored as HDR10 whose own probe shows a separate enhancement track
+/// is a candidate, and its promotion stores the layer choice, not a packet
+/// sample.
+#[tokio::test]
+async fn a_stored_two_track_title_is_promoted_from_its_own_record() {
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Two tracks".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/dvtracks".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Two-track fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let base = serde_json::json!({
+            "index": 0, "codec_type": "video", "codec_name": "hevc",
+            "pix_fmt": "yuv420p10le", "color_range": "tv",
+            "color_transfer": "smpte2084", "color_primaries": "bt2020",
+            "width": 3840, "height": 2160
+        });
+        let enhancement = serde_json::json!({
+            "index": 1, "codec_type": "video", "codec_name": "hevc",
+            "pix_fmt": "yuv420p10le", "color_transfer": "smpte2084",
+            "width": 1920, "height": 1080,
+            "side_data_list": [{
+                "side_data_type": "DOVI configuration record", "dv_profile": 7,
+                "dv_level": 6, "rpu_present_flag": 1, "el_present_flag": 1,
+                "bl_present_flag": 0, "dv_bl_signal_compatibility_id": 6
+            }]
+        });
+        // As an earlier scanner stored it: the whole document, read as its
+        // base picture alone.
+        let mut probe = plurx_core::scan::probe::parse_probe_json(
+            &serde_json::json!({"streams": [base.clone()]}),
+        );
+        assert_eq!(probe.hdr.as_deref(), Some("hdr10"));
+        probe.raw_json = Some(serde_json::json!({"streams": [base, enhancement]}).to_string());
+        probe.container = Some("mkv".into());
+        let id = store
+            .upsert_file(item, "/dvtracks/a.mkv", 10, 20, &probe)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: file: {error}"));
+
+        let page = store
+            .files_awaiting_dv_packet_sample(0, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: page: {error}"));
+        assert_eq!(page.len(), 1, "{backend}");
+        let promotion = plurx_core::scan::probe::promote_from_packet_sample(
+            &page[0].probe_json,
+            &plurx_core::scan::probe::PacketSampleRead {
+                frame: serde_json::json!({"frames": [{}]}),
+                graft: None,
+            },
+        )
+        .expect("promotion");
+        assert!(store
+            .set_file_packet_sample_dolby_vision(&page[0], &promotion, 1_000)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: write: {error}")));
+        let stored = store
+            .get_file(id)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+            .expect("stored file");
+        assert_eq!(stored.hdr.as_deref(), Some("dolby_vision"), "{backend}");
+        assert_eq!(stored.dolby_vision, promotion.dolby_vision, "{backend}");
+        assert!(
+            plurx_core::playback::dolby_vision_layers_are_split(&stored),
+            "{backend}"
+        );
+        let text = store
+            .get_file_probe_json(id)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: probe: {error}"))
+            .expect("probe");
+        let document: serde_json::Value = serde_json::from_str(&text).expect("document");
+        // The disk conversion reads both layers out of one stream.
+        assert!(
+            !store
+                .dv_conversion_eligible(id)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: eligibility: {error}")),
+            "{backend}"
+        );
+        assert!(document[plurx_core::scan::dv_layers::LAYERS_FIELD].is_object());
+        assert!(document
+            .get(plurx_core::scan::probe::PACKET_SAMPLE_FIELD)
+            .is_none());
+        assert_eq!(
+            plurx_core::scan::dv_layers::playable_enhancement_track(&text),
+            Some(1),
+            "{backend}"
+        );
+        assert!(
+            store
+                .files_awaiting_dv_packet_sample(0, 16)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: final page: {error}"))
+                .is_empty(),
+            "{backend}: promoted once"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn rendition_plan_contract_runs_through_dyn_store() {
     for_each_backend(|store, backend| async move {
@@ -27009,6 +27267,243 @@ async fn read_lease_job(
         .await
         .unwrap_or_else(|error| panic!("{backend}: read job: {error}"))
         .unwrap_or_else(|| panic!("{backend}: the job row exists"))
+}
+
+/// An engine change also strands a request whose build is already queued: the
+/// build's digest covers the retired engine, so no worker takes it. The
+/// request moves to the live engine and the build goes with it, unless another
+/// request still waits on it. A build a worker owns and a viewer who is still
+/// waiting both hold the request where it is.
+#[tokio::test]
+async fn an_unclaimed_build_of_a_retired_engine_is_replaced() {
+    for_each_backend(|store, backend| async move {
+        let (live, retired) = ("a".repeat(64), "b".repeat(64));
+        let inventory = plurx_core::store::LiveAnalysisEngines {
+            engines: [("build-node".to_owned(), live.clone())].into(),
+            members: Some(["build-node".to_owned(), "build-peer".to_owned()].into()),
+        };
+        // (name, targets sharing one build, forced, something holds the request)
+        for (name, targets, forced, held) in [
+            ("watched", &["build-node"][..], false, true),
+            ("waiting", &["build-node"][..], false, false),
+            ("forced", &["build-node"][..], true, false),
+            ("shared", &["build-node", "build-peer"][..], false, false),
+            ("running", &["build-node"][..], false, true),
+        ] {
+            let (_, file_id) = seed_file(&store, &format!("stranded-build-{name}")).await;
+            let source_sha256 = "c".repeat(64);
+            let pipeline_sha256 = "d".repeat(64);
+            let request = |id: String, engine: &str, target: &str, at: i64| NewAnalysisRequest {
+                request_id: id,
+                file_id,
+                source_size: 10_000,
+                source_mtime: 1,
+                component: "fragment_index".to_owned(),
+                pipeline_version: engine.to_owned(),
+                video_identity: String::new(),
+                requested_generation: format!("{name}-{}", &engine[..8]),
+                priority: if forced { "forced" } else { "normal" }.to_owned(),
+                trigger: if forced { "admin" } else { "background" }.to_owned(),
+                force_rebuild: forced,
+                target_node_id: target.to_owned(),
+                not_before_ms: at,
+                created_at_ms: at,
+            };
+            let cache_key = if forced {
+                plurx_core::store::cluster_fragment_index_generation_key(
+                    file_id,
+                    10_000,
+                    1,
+                    &source_sha256,
+                    &pipeline_sha256,
+                    &format!("{name}-{}", &retired[..8]),
+                )
+            } else {
+                cluster_fragment_index_key(file_id, 10_000, 1, &source_sha256, &pipeline_sha256)
+            }
+            .expect("cache key");
+            for target in targets {
+                store
+                    .enqueue_analysis_request(&request(
+                        format!("{name}-{target}"),
+                        &retired,
+                        target,
+                        10,
+                    ))
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: enqueue {name}: {error}"));
+                let claimed = store
+                    .claim_analysis_request(target, 10, 1_010)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: claim {name}: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: {name} claim"));
+                assert_eq!(claimed.request_id, format!("{name}-{target}"), "{backend}");
+                let job = NewClusterFragmentIndexJob {
+                    cache_key: cache_key.clone(),
+                    file_id,
+                    source_size: 10_000,
+                    source_mtime: 1,
+                    source_sha256: source_sha256.clone(),
+                    pipeline_sha256: pipeline_sha256.clone(),
+                    priority: claimed.priority.clone(),
+                    trigger: claimed.trigger.clone(),
+                    target_node_id: claimed.target_node_id.clone(),
+                    not_before_ms: 11,
+                    created_at_ms: 11,
+                };
+                assert!(
+                    store
+                        .submit_fragment_index_analysis(&claimed, &job, 11)
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: submit {name}: {error}")),
+                    "{backend}: {name}"
+                );
+            }
+            if name == "watched" {
+                // The viewer joins the submitted request, so it waits on the
+                // build and not on the request.
+                assert!(
+                    store
+                        .join_analysis_viewer(
+                            plurx_core::store::background_jobs::AnalysisViewerInterest {
+                                analysis_request_id: "watched-build-node".to_owned(),
+                                requested_generation: format!("watched-{}", &retired[..8]),
+                                pipeline_version: retired.clone(),
+                                video_identity: String::new(),
+                                target_node_id: "build-node".to_owned(),
+                                principal:
+                                    plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                                        user_id: 1,
+                                    },
+                                playback_id: "watched-playback".to_owned(),
+                                now_ms: 12,
+                            },
+                        )
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: join viewer: {error}")),
+                    "{backend}"
+                );
+            }
+            if name == "running" {
+                store
+                    .fixture_claim_cluster_fragment_index("build-node", &[], 11, 1_011)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: claim build: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: build claim"));
+            }
+            let old = store
+                .analysis_request(&format!("{name}-build-node"))
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: read {name}: {error}"))
+                .unwrap_or_else(|| panic!("{backend}: {name} row"));
+            assert_eq!(old.state, "submitted", "{backend}: {name}");
+            assert_eq!(
+                inventory.remedy(&old),
+                Some(plurx_core::store::StrandedRemedy::TargetEngine(
+                    live.clone()
+                )),
+                "{backend}: {name}"
+            );
+            let successor = request(format!("{name}-successor"), &live, "build-node", 20);
+            let replaced = store
+                .reconcile_analysis_request(&old, &successor, 20)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: reconcile {name}: {error}"));
+            assert_eq!(replaced, !held, "{backend}: {name}");
+            assert!(
+                !store
+                    .reconcile_analysis_request(&old, &successor, 21)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: repeat {name}: {error}")),
+                "{backend}: {name} is replaced once"
+            );
+            let state = |id: String| {
+                let store = Arc::clone(&store);
+                async move {
+                    store
+                        .analysis_request(&id)
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: read {id}: {error}"))
+                        .map(|row| (row.state, row.force_rebuild))
+                }
+            };
+            let expected = if held { "submitted" } else { "cancelled" };
+            assert_eq!(
+                state(format!("{name}-build-node")).await,
+                Some((expected.to_owned(), forced)),
+                "{backend}: {name}"
+            );
+            assert_eq!(
+                state(format!("{name}-successor")).await,
+                (!held).then(|| ("queued".to_owned(), forced)),
+                "{backend}: {name}"
+            );
+            let build = store
+                .cluster_fragment_index_job(&cache_key, targets.last().expect("target"))
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: read build {name}: {error}"))
+                .map(|job| job.state);
+            match name {
+                "shared" => {
+                    assert_eq!(build.as_deref(), Some("queued"), "{backend}: a peer waits");
+                    assert_eq!(
+                        state("shared-build-peer".to_owned()).await,
+                        Some(("submitted".to_owned(), false)),
+                        "{backend}"
+                    );
+                }
+                "running" => assert_eq!(build.as_deref(), Some("running"), "{backend}"),
+                "watched" => {
+                    assert_eq!(build.as_deref(), Some("queued"), "{backend}");
+                    let expired = 10_000_000;
+                    assert!(
+                        store
+                            .reconcile_analysis_request(&old, &successor, expired)
+                            .await
+                            .unwrap_or_else(|error| panic!("{backend}: expired viewer: {error}")),
+                        "{backend}: a viewer holds the request only until its deadline"
+                    );
+                }
+                _ => assert!(
+                    !matches!(build.as_deref(), Some("queued" | "running")),
+                    "{backend}: {name} build {build:?}"
+                ),
+            }
+            if name == "waiting" {
+                let attempts = store
+                    .analysis_attempts("waiting-build-node", 10)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: attempts: {error}"));
+                assert_eq!(
+                    attempts
+                        .iter()
+                        .map(|attempt| (attempt.phase.as_str(), attempt.terminal_code.as_str()))
+                        .collect::<Vec<_>>(),
+                    [("canceled", "request_reconciled")],
+                    "{backend}"
+                );
+                // Rolling the engine back can queue the file again.
+                let again = store
+                    .enqueue_analysis_request(&request(
+                        "waiting-rollback".to_owned(),
+                        &retired,
+                        "build-node",
+                        30,
+                    ))
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: rollback: {error}"));
+                assert_eq!(again.state, "queued", "{backend}: rollback");
+            }
+            // Leave nothing for the next case's claims.
+            for id in ["build-node", "build-peer", "successor", "rollback"] {
+                store
+                    .cancel_analysis_request_admin(&format!("{name}-{id}"), 40)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: clear {name}: {error}"));
+            }
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -29863,6 +30358,14 @@ async fn hiqlite_settle_retires_requests_of_a_node_membership_removed() {
             .expect("row")
             .state,
         "queued"
+    );
+    // Nothing is owed now, though the removed node is still on record.
+    let before_idle_settle = contract_applied_index(&raw).await;
+    store.settle_analysis_requests(21).await.expect("settle");
+    assert_eq!(
+        contract_applied_index(&raw).await,
+        before_idle_settle,
+        "a settle with no removed node's request must replicate nothing"
     );
 }
 

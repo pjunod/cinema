@@ -672,6 +672,8 @@ pub async fn system_info(
         info: {
             let mut info = (*state.system).clone();
             info.tone_map.census = Some(tone_map_census_view(&state).await);
+            // Proved after boot when the startup probe failed.
+            info.hdr10_passthrough_vaapi = state.transcode.hdr10_passthrough_vaapi();
             info
         },
     }))
@@ -735,11 +737,11 @@ pub async fn optimize_transcoder(
         ));
     }
     crate::transcoder_optimization::start(
-        state.store,
-        state.node_id,
-        state.runtime_cache_dir,
-        state.system,
-        state.transcode,
+        state.store.clone(),
+        state.node_id.clone(),
+        state.runtime_cache_dir.clone(),
+        state.system.clone(),
+        state.transcode.clone(),
     )
     .await
     .map_err(ApiError::Conflict)?;
@@ -2720,6 +2722,9 @@ pub struct SettingsDto {
     /// On by default; off answers the thumbnail route 404 and runs no
     /// ffmpeg. The Developer tab's readiness rows are advisory.
     pub chapter_thumbnails: bool,
+    /// Make scrub preview sets while this server is idle, for the picture
+    /// shown while a viewer drags the seek bar. On by default.
+    pub scrub_previews: bool,
     /// What the subtitle-source store occupies on this node and what its
     /// producer is doing: the footprint its last sweep measured, its cap, the
     /// ride-alongs running now and the verdicts since this process started.
@@ -3251,6 +3256,10 @@ async fn settings_dto(
             setting(keys::CHAPTER_THUMBNAILS).as_deref(),
             true,
         ),
+        scrub_previews: plurx_core::store::stored_switch(
+            setting(keys::SCRUB_PREVIEWS).as_deref(),
+            true,
+        ),
         subtitle_store: subtitle_store_diagnostics(
             state,
             plurx_core::store::stored_switch(
@@ -3558,6 +3567,7 @@ pub struct UpdateSettings {
     pub subtitle_cluster_sources: Option<bool>,
     pub subtitle_backfill: Option<bool>,
     pub chapter_thumbnails: Option<bool>,
+    pub scrub_previews: Option<bool>,
     /// Playback language defaults. ISO 639 codes ("eng"); mode is
     /// "auto" | "always" | "off".
     pub default_audio_lang: Option<String>,
@@ -3736,6 +3746,7 @@ impl UpdateSettings {
             || self.subtitle_cluster_sources.is_some()
             || self.subtitle_backfill.is_some()
             || self.chapter_thumbnails.is_some()
+            || self.scrub_previews.is_some()
             || self.live_tv_deinterlace_output.is_some()
             || self.default_audio_lang.is_some()
             || self.default_sub_lang.is_some()
@@ -4529,6 +4540,12 @@ pub async fn update_settings(
         state
             .store
             .put_setting(keys::CHAPTER_THUMBNAILS, if on { "1" } else { "0" })
+            .await?;
+    }
+    if let Some(on) = req.scrub_previews {
+        state
+            .store
+            .put_setting(keys::SCRUB_PREVIEWS, if on { "1" } else { "0" })
             .await?;
     }
     if let Some(name) = server_name {

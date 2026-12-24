@@ -705,6 +705,12 @@ pub struct Track {
     /// the Dolby configuration and RPUs while leaving the file-level `dby1`
     /// compatible brand behind.
     pub dolby_vision_config: bool,
+    /// Each sample holds an RPU that came from a separate metadata track
+    /// (`metadata_track`), so FFmpeg's own packet for it is that much shorter.
+    pub joined_rpus: bool,
+    /// The `hvcC` record is there and empty.
+    /// Refused everywhere but in a metadata track (`metadata_track`).
+    pub empty_hvcc: bool,
     /// Bytes of the length prefix on each NAL unit inside a sample, from
     /// `hvcC`/`avcC`. Zero when the track has no such record.
     pub nal_length_size: u8,
@@ -1250,12 +1256,15 @@ pub struct FragmentReader {
     tracks: Vec<Track>,
     saw_trailer: bool,
     reject_reinitialization: bool,
+    /// A Dolby Vision metadata track this reader folds into the picture.
+    metadata: Option<metadata_track::MetadataTrack>,
 }
 
 mod bounded_reader;
 mod child_iter;
 mod init_view;
 mod memory;
+mod metadata_track;
 pub use bounded_reader::{BoundedFragmentReader, FragmentReaderBounds};
 use child_iter::iter_children;
 pub use init_view::BorrowedInit;
@@ -1332,6 +1341,25 @@ impl FragmentReader {
     /// one segment's worth is a bug, not a busy moment.
     pub fn buffered(&self) -> usize {
         self.buf.len() - self.pos
+            + self
+                .metadata
+                .as_ref()
+                .map_or(0, metadata_track::MetadataTrack::held)
+    }
+
+    /// A fragment framed outside this reader, with the RPUs of its own
+    /// metadata track moved into the picture as [`Self::next_unit`] does;
+    /// `None` while its pictures wait for theirs.
+    pub fn join_metadata(&mut self, fragment: Fragment) -> Result<Option<Fragment>, Fmp4Error> {
+        match &mut self.metadata {
+            Some(metadata) => metadata.accept(fragment),
+            None => Ok(Some(fragment)),
+        }
+    }
+
+    /// Whether this reader's stream has a metadata track to join.
+    pub fn joins_metadata(&self) -> bool {
+        self.metadata.is_some()
     }
 
     /// The next complete unit, or `Ok(None)` when more bytes are needed.
@@ -1405,9 +1433,13 @@ impl FragmentReader {
                         self.pos = end;
                         self.init_done = true;
                         self.init_start = None;
+                        // The full table: a metadata track's own samples
+                        // still have to resolve before they are folded in.
                         self.tracks = tracks.clone();
                         self.compact();
-                        return Ok(Some(Unit::Init(Init { bytes, tracks })));
+                        let (init, metadata) = metadata_track::detach(Init { bytes, tracks })?;
+                        self.metadata = metadata;
+                        return Ok(Some(Unit::Init(init)));
                     }
                     // `free`/`skip` padding before the real boxes is legal and
                     // must not become part of `init.mp4`.
@@ -1462,10 +1494,16 @@ impl FragmentReader {
                     };
                     self.pos = end;
                     self.compact();
+                    let Some(fragment) = self.join_metadata(fragment)? else {
+                        continue;
+                    };
                     return Ok(Some(Unit::Fragment(fragment)));
                 }
                 b"mfra" => {
                     self.pos += hdr.size;
+                    if let Some(metadata) = &self.metadata {
+                        metadata.finish()?;
+                    }
                     self.saw_trailer = true;
                     self.compact();
                     return Ok(Some(Unit::Trailer));
@@ -1702,6 +1740,8 @@ fn parse_trak(payload: &[u8]) -> Result<Track, Fmp4Error> {
         has_edit_list: false,
         codec: None,
         dolby_vision_config: false,
+        joined_rpus: false,
+        empty_hvcc: false,
         nal_length_size: 0,
         default_sample_duration: 0,
         default_sample_size: 0,
@@ -1813,6 +1853,14 @@ fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<(), Fmp4Error> {
                     (b"hvcC", VideoCodec::Hevc) => {
                         // Byte 21 of the HEVCDecoderConfigurationRecord packs
                         // lengthSizeMinusOne into its low two bits.
+                        //
+                        // An empty record is how FFmpeg writes a filtered
+                        // stream whose source record has no parameter sets.
+                        // Only a metadata track may be so (`metadata_track`).
+                        if rec.is_empty() {
+                            track.empty_hvcc = true;
+                            continue;
+                        }
                         if rec.len() < 22 {
                             return malformed("hvcC too short");
                         }
@@ -6117,6 +6165,19 @@ pub fn hevc_sample_cbs_annex_b_len(sample: &[u8], length_size: u8) -> Result<usi
     Ok(len)
 }
 
+/// The length of the one RPU a sample carries, or `None` for any other count.
+pub(crate) fn sole_rpu_len(sample: &[u8], length_size: u8) -> Option<u64> {
+    let (mut found, mut count) = (0, 0usize);
+    visit_length_prefixed_hevc_nals(sample, length_size, |framed, kind| {
+        if kind == Some(62) {
+            found = framed.len() - usize::from(length_size);
+            count += 1;
+        }
+    })
+    .ok()?;
+    (count == 1).then_some(found as u64)
+}
+
 /// Visit each NAL unit of a length-prefixed HEVC sample as FFmpeg's CBS
 /// writer frames it in Annex B: the start code it writes (`00 00 00 01` for
 /// the access unit's first unit and for VPS/SPS/PPS, whose `zero_byte`
@@ -6942,6 +7003,9 @@ struct MediaTime {
     /// Video ticks to add to every `tfdt`. Learned from the first fragment
     /// that carries video; `None` until one arrives.
     delta: Option<i64>,
+    /// Learned from a lead-in fragment's indexed time, so the first planned
+    /// picture must still be found exactly at `start_ticks`.
+    check_start: bool,
 }
 
 /// The boundaries a plan already decided, in film time.
@@ -7219,9 +7283,19 @@ impl PlannedAudioSegmenter {
     }
 }
 
+mod copied_audio;
 mod finish_budget;
+mod gop_split;
+#[cfg(any(test, feature = "fixtures"))]
+pub use gop_split::regrouped_fragment;
+pub use gop_split::split_merged_gops;
 mod finite_segmenter;
 mod prefix_budget;
+pub use copied_audio::{
+    CopiedAudioClock, CopiedAudioCodec, CopiedAudioEvidence, EvidenceError, EvidenceHeader,
+    EvidenceStream, EvidenceUnit, EvidenceWriter, UnitRecord, COPIED_AUDIO_MISMATCH,
+    EVIDENCE_HEADER_BYTES, EVIDENCE_VERSION, MIN_LOCATE_RUN,
+};
 pub use finite_segmenter::FiniteSegmenterLimits;
 
 /// Existing segment presentation rule, shared without changing legacy EXTINF.
@@ -7450,6 +7524,7 @@ pub struct Segmenter {
     media_time: Option<MediaTime>,
     boundaries: Option<Boundaries>,
     encoded_audio_boundaries: bool,
+    copied_audio: Option<copied_audio::CopiedAudio>,
     counts: SegmentCounts,
     retain_hevc_parameter_sets: bool,
     payload_order: PayloadOrder,
@@ -7471,6 +7546,7 @@ impl Segmenter {
             media_time: None,
             boundaries: None,
             encoded_audio_boundaries: false,
+            copied_audio: None,
             counts: SegmentCounts::default(),
             retain_hevc_parameter_sets: false,
             payload_order: PayloadOrder::TrackOrder,
@@ -7637,6 +7713,7 @@ impl Segmenter {
         segmenter.media_time = Some(MediaTime {
             start_ticks,
             delta: None,
+            check_start: false,
         });
         Ok(segmenter)
     }
@@ -7723,7 +7800,8 @@ impl Segmenter {
                 ));
             }
         }
-        self.on_film_time(&mut fragment)?;
+        self.on_film_time_at(&mut fragment, None)?;
+        self.place_copied_audio(&mut fragment)?;
         let class = classify(&fragment, &self.init);
         self.counts.fragments += 1;
         if class == CutClass::Unparseable {
@@ -7738,6 +7816,13 @@ impl Segmenter {
         });
         let published = match cut {
             Some(reason) => {
+                let carry = match self.boundaries.as_ref() {
+                    Some(plan) if self.copied_audio.is_some() => {
+                        let boundary = plan.starts[self.entry_after(plan)];
+                        self.split_copied_audio(&mut fragment, boundary)?
+                    }
+                    _ => Vec::new(),
+                };
                 if self.encoded_audio_boundaries {
                     let plan = self.boundaries.as_ref().expect("encoded plan");
                     let boundary = plan.starts[self.entry_after(plan)];
@@ -7779,7 +7864,12 @@ impl Segmenter {
                         self.pending.push(prefix);
                     }
                 }
-                Some(self.flush(reason)?)
+                let published = self.flush(reason)?;
+                for units in carry {
+                    self.pending_bytes += units.len();
+                    self.pending.push(units);
+                }
+                Some(published)
             }
             None => None,
         };
@@ -7884,7 +7974,7 @@ impl Segmenter {
 
     /// A fragment's video decode time, on the film's timeline.
     ///
-    /// After [`Segmenter::on_film_time`] the fragment already carries it; this
+    /// After [`Segmenter::on_film_time_at`] the fragment already carries it; this
     /// only picks the video track out.
     fn film_time_of(&self, fragment: &Fragment) -> Option<u64> {
         self.init
@@ -7947,6 +8037,7 @@ impl Segmenter {
     /// video remains intact, every encoded sample is copied verbatim, and the
     /// tail stays within the same duration ceiling as the rest of the stream.
     pub fn finish(&mut self) -> Result<Vec<Published>, Fmp4Error> {
+        self.finish_copied_audio()?;
         if self.pending.is_empty() {
             return Ok(Vec::new());
         }
@@ -8028,12 +8119,24 @@ impl Segmenter {
     /// leading audio-only fragments on ffmpeg's clock inside a segment whose
     /// video is on the film's is a multi-second A/V split that [`merge`]'s
     /// discontinuity repair would partly absorb and partly not count.
-    fn on_film_time(&mut self, fragment: &mut Fragment) -> Result<(), Fmp4Error> {
+    ///
+    /// `anchor` is the indexed film time of a lead-in fragment's video, used
+    /// in place of `start_ticks`; every later picture must then agree with it.
+    fn on_film_time_at(
+        &mut self,
+        fragment: &mut Fragment,
+        anchor: Option<u64>,
+    ) -> Result<(), Fmp4Error> {
         let Some(media) = self.media_time else {
             return Ok(());
         };
         let learned = match media.delta {
-            Some(delta) => delta,
+            Some(delta) => {
+                // The anchor need not carry every track: a track whose first
+                // samples arrive in a later fragment is held to the same rule.
+                self.refuse_if_any_track_lands_before_zero(fragment, delta)?;
+                delta
+            }
             None => {
                 let video = self
                     .init
@@ -8047,7 +8150,7 @@ impl Segmenter {
                 // the wire: a source whose decode times sit above 2^63 would
                 // otherwise overflow the subtraction and place the whole
                 // generation at a time of the wrong sign.
-                let delta = i128::from(media.start_ticks) - i128::from(base);
+                let delta = i128::from(anchor.unwrap_or(media.start_ticks)) - i128::from(base);
                 let delta = i64::try_from(delta).map_err(|_| {
                     Fmp4Error::Unsupported(format!(
                         "this generation's first decode time is {base}, which is \
@@ -8059,8 +8162,13 @@ impl Segmenter {
                 self.refuse_if_any_track_lands_before_zero(fragment, delta)?;
                 if let Some(media) = self.media_time.as_mut() {
                     media.delta = Some(delta);
+                    media.check_start = anchor.is_some();
                 }
-                // Everything that arrived before the anchor moves with it.
+                // Everything that arrived before the anchor moves with it,
+                // and is refused on the same terms.
+                for earlier in &self.pending {
+                    self.refuse_if_any_track_lands_before_zero(earlier, delta)?;
+                }
                 let mut pending = std::mem::take(&mut self.pending);
                 for earlier in &mut pending {
                     self.shift(earlier, delta);
@@ -8070,18 +8178,40 @@ impl Segmenter {
             }
         };
         self.shift(fragment, learned);
-        Ok(())
+        let Some(placed) = self.film_time_of(fragment) else {
+            return Ok(());
+        };
+        let expected = match (anchor, self.media_time.as_mut()) {
+            (Some(anchor), _) => Some(anchor),
+            (None, Some(media)) if media.check_start => {
+                media.check_start = false;
+                Some(media.start_ticks)
+            }
+            _ => None,
+        };
+        match expected {
+            Some(expected) if expected != placed => Err(Fmp4Error::Unsupported(format!(
+                "a picture placed at film time {placed} is indexed at {expected}; the \
+                 lead-in and the plan disagree"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// Add one generation's shift to every track of one fragment.
     fn shift(&self, fragment: &mut Fragment, delta: i64) {
+        let copied = self.copied_audio.as_ref().map(|audio| audio.track_id());
         for track in &mut fragment.tracks {
             let shift = scale_signed(
                 delta,
                 self.video_timescale,
                 self.timescale_of(track.track_id),
             );
-            track.base_decode_time = track.base_decode_time.saturating_add_signed(shift);
+            // Copied audio keeps the muxer's times until its clock places it:
+            // they may lie before film zero, which no `tfdt` can hold.
+            if Some(track.track_id) != copied {
+                track.base_decode_time = track.base_decode_time.saturating_add_signed(shift);
+            }
         }
     }
 
@@ -8111,7 +8241,13 @@ impl Segmenter {
         fragment: &Fragment,
         delta: i64,
     ) -> Result<(), Fmp4Error> {
-        for track in &fragment.tracks {
+        let copied = self.copied_audio.as_ref().map(|audio| audio.track_id());
+        // Copied audio is placed by its clock, which owns film zero.
+        for track in fragment
+            .tracks
+            .iter()
+            .filter(|track| Some(track.track_id) != copied)
+        {
             let shift = scale_signed(
                 delta,
                 self.video_timescale,

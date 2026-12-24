@@ -1662,6 +1662,17 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
             "/internal/media/fragment-index/abc123def456abc123def456abc123de",
         ),
         (Method::GET, "/internal/media/subtitle-source/7/2/webvtt"),
+        // Scrub previews: the peer reads, and the two viewer reads.
+        (Method::GET, "/internal/media/scrub-previews/7"),
+        (
+            Method::GET,
+            "/internal/media/scrub-previews/7/00112233aabbccdd/0",
+        ),
+        (Method::GET, "/api/v1/files/8/scrub-previews"),
+        (
+            Method::GET,
+            "/api/v1/files/8/scrub-previews/00112233aabbccdd/0",
+        ),
         (Method::POST, crate::subtitle_ranges::PATH),
         // The DV active-area timeline: a replica read, and a miss's levels
         // enqueue is a store write the learner's client sends to the leader.
@@ -4350,6 +4361,11 @@ async fn health_endpoints() {
         .await
         .expect("resp");
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-plurx-ffprobe-identity"], "missing");
+    assert_eq!(
+        resp.headers()["x-plurx-ffprobe-identity-reason"],
+        "not_configured"
+    );
     let resp = app.oneshot(get("/readyz", None)).await.expect("resp");
     assert_eq!(resp.status(), StatusCode::OK);
 }
@@ -10445,6 +10461,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "subtitle_cluster_sources",
             "subtitle_backfill",
             "chapter_thumbnails",
+            "scrub_previews",
             "dolby_vision_convert",
             "dolby_vision_hdr_processing",
             "dolby_vision_display_target",
@@ -10495,7 +10512,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
     for (id, evidence) in [
         (
             "refit_coverage",
-            "0 of 0 Profile 7 FEL titles fitted for their current source (0 keep identity curves, 0 refused by the helper). Fits run in the background while a switch is on.".to_owned(),
+            "0 of 0 Profile 7 FEL titles fitted for their current source (0 keep identity curves, 0 refused by the helper). 0 more serve quick curves until their full fit. Fits run in the background while a switch is on.".to_owned(),
         ),
         (
             "refit_spool",
@@ -10565,6 +10582,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
                     | "local_cache"
                     | "free_space"
                     | "chapter_thumbs_cache_space"
+                    | "scrub_previews_colour"
                     | "output_node_idle"
                     | "output_storage_ownership"
                     | "retention_same_filesystem"
@@ -10701,6 +10719,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "remote_placements",
             "rolling_contract_built",
             "runtime",
+            "scrub_previews_work",
             "server_preparation_is_real",
             "serving_cross_node",
             "serving_domain_readers",
@@ -11539,8 +11558,13 @@ async fn system_info_is_admin_only() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let admin = setup_admin(&app).await;
-    let (status, body) = call(&app, get("/api/v1/system", Some(&admin))).await;
+    let (status, body) = call_text(&app, get("/api/v1/system", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.matches(r#""decode_probe_identity":"#).count(), 1);
+    let body: Value = serde_json::from_str(&body).expect("system info JSON");
+    assert_eq!(body["decode_probe_identity"]["state"], "missing");
+    assert_eq!(body["decode_probe_identity"]["reason"], "not_configured");
+    assert!(body["ffprobe_build_digest"].is_null());
     assert!(body["version"].is_string());
     assert!(body["encoders"].is_object());
     assert!(
@@ -22220,6 +22244,7 @@ async fn store_current_fragment_index(state: &AppState, file_id: i64) {
         .put_fragment_index(file_id, &index)
         .await
         .expect("store fixture fragment index");
+    state.transcode.prepare_copied_audio_fixture(&file).await;
 }
 
 /// The §3.3 contract: the first request extracts and files the VTT under
@@ -23046,9 +23071,23 @@ async fn seed_mixed_subtitles(state: &AppState, hdr: Option<&str>) -> i64 {
         ],
         ..Default::default()
     };
+    // The file's own identity: a source read refuses one the scan disagrees with.
+    let metadata = std::fs::metadata(&path).expect("fixture metadata");
+    let mtime = metadata
+        .modified()
+        .expect("fixture mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("mtime after the epoch")
+        .as_secs() as i64;
     state
         .store
-        .upsert_file(movie, &path.to_string_lossy(), 8_888, 3, &probe)
+        .upsert_file(
+            movie,
+            &path.to_string_lossy(),
+            metadata.len() as i64,
+            mtime,
+            &probe,
+        )
         .await
         .expect("file")
 }

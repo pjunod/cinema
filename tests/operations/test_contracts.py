@@ -2096,7 +2096,7 @@ assert.equal(context.ACT_TIMER, null);
     def test_effort_compile_pool_checks_real_bounds_before_compilation(self):
         job = workflow_job_blocks(".forgejo/workflows/effort-ci.yml")["rust_compile"]
         header = job.split("    steps:", 1)[0]
-        self.assertEqual(self_hosted_label_sets(header), [("ci-nonvoter-compile-amd64",)])
+        self.assertEqual(runner_fleet_module.workflow_label_sets(header), [("ci-fleet-plurx-heavy-v1",)])
         self.assertIn("options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096", header)
         steps = workflow_step_blocks(job)
         bound_check = steps["Verify effective nonvoter resource bounds"]
@@ -2147,7 +2147,7 @@ assert.equal(context.ACT_TIMER, null);
         )[0]
         self.assertIn("name: fast Rust gate", fast_rust)
         self.assertIn("timeout-minutes: 60", fast_rust)
-        compiler_pool = "runs-on: [ci-nonvoter-compile-amd64]"
+        compiler_pool = "runs-on: [ci-fleet-plurx-heavy-v1]"
         for compiler_job in (
             metadata_jobs["rust_compile"],
             workflow_job_blocks(".forgejo/workflows/effort-ci.yml")["rust_compile"],
@@ -3020,7 +3020,7 @@ assert.equal(context.ACT_TIMER, null);
         # The toolchain is baked into the pinned image; the job proves it.
         image_check = effort_rust_steps["Require the gate image built from this tree"]
         self.assertIn("rustc --version | grep -F 'rustc 1.97.1 '", image_check)
-        self.assertIn("rustup-init -y --no-modify-path --profile minimal \\\n        --default-toolchain 1.97.1 --component rustfmt,clippy", read("docker/Dockerfile.rust-gate"))
+        self.assertIn("rustup-init -y --no-modify-path --profile minimal \\\n        --default-toolchain 1.97.1 --component rustfmt,clippy \\\n        --target aarch64-apple-darwin", read("docker/Dockerfile.rust-gate"))
         self.assertEqual(
             workflow_step_literal(
                 effort_rust_steps["Compile every Rust target without executing tests"],
@@ -3038,6 +3038,7 @@ assert.equal(context.ACT_TIMER, null);
                 "Install the pinned FFmpeg",
                 "Restore the main fast Rust cache",
                 "Run the Rust gate",
+                "Type-check the macOS release binaries",
                 "Record the pass for reuse",
                 "Publish the pass for reuse",
                 "Report the build's memory use",
@@ -3708,7 +3709,7 @@ assert.equal(context.ACT_TIMER, null);
             "--mount type=bind,src=/proc/sys/kernel/random/boot_id,dst=/run/plurx-host-boot-id,readonly",
             options,
         )
-        self.assertIn("--memory 20g --memory-swap 20g --cpus 4", options)
+        self.assertIn("--memory 16g --memory-swap 16g --cpus 4", options)
         self.assertIn("--cpuset-cpus 0-3 --pids-limit 4096", options)
         self.assertIn("      PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe", job)
         steps = workflow_step_blocks(job)
@@ -3754,12 +3755,10 @@ assert.equal(context.ACT_TIMER, null);
     def test_full_unit_suite_has_dedicated_bounded_resident_capacity(self):
         job = workflow_job_blocks(".forgejo/workflows/ci.yml")["check"]
         header = job.split("    steps:\n", 1)[0]
-        self.assertEqual(
-            self_hosted_label_sets(header),
-            [("ci-nonvoter-heavy-amd64",), ("ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64")],
-        )
+        # Every partition runs in a one-job VM of the heavy label class.
+        self.assertEqual(runner_fleet_module.workflow_label_sets(header), [("ci-fleet-plurx-heavy-v1",)])
         self.assertIn(
-            "      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096\n",
+            "      options: --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096\n",
             header,
         )
         self.assertIn('    env:\n      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "2"\n', header)
@@ -3954,23 +3953,10 @@ assert.equal(context.ACT_TIMER, null);
         check = jobs["check"]
         self.assertIn("name: Rust unit and SQLite contracts", check)
         self.assertIn("matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}", check)
-        self.assertEqual(len(runner_fleet_module.RUST_PARTITION_RUNS_ON.findall(check)), 1)
-        core_and_store, stock_docker = self_hosted_label_sets(check)
-        heavy = ("ci-nonvoter-heavy-amd64",)
-        stock = (*heavy, "ci-nonvoter-compile-amd64")
-        for mode, partition, expected in (("official-image", "core", heavy),
-                                          ("official-image", "store", heavy),
-                                          ("official-image", "daemon-0", stock),
-                                          ("official-image", "daemon-1", stock),
-                                          ("official-image", "daemon-2", stock),
-                                          ("official-image", "future", stock),
-                                          ("legacy", None, stock), ("accelerated", None, stock)):
-            with self.subTest(mode=mode, partition=partition):
-                selected = (core_and_store if mode == "official-image" and partition in ("core", "store")
-                            else stock_docker)
-                self.assertEqual(selected, expected)
-                self.assertTrue(runner_fleet_module.eligible(set(stock), set(selected)))
-                self.assertEqual(runner_fleet_module.eligible(set(heavy), set(selected)), expected == heavy)
+        # Every partition and execution mode selects the one heavy label class:
+        # the daemon partitions' multicast test no longer needs a stock Docker
+        # carrier (bc2f4f4878).
+        self.assertEqual(runner_fleet_module.workflow_label_sets(check), [("ci-fleet-plurx-heavy-v1",)])
         steps = workflow_step_blocks(check)
         self.assertIn("!matrix.partition && inputs.workspace_rust_evidence == ''",
                       steps["Run format, Clippy, unit, and SQLite contracts"])
@@ -5444,6 +5430,9 @@ assert.equal(context.ACT_TIMER, null);
             (".forgejo/workflows/effort-ci.yml", "web_static"),
         }
         light = "    runs-on: [ci-fleet-plurx-light-v1]"
+        # Container-bounded heavy and compile jobs run in a one-job VM of the
+        # heavy label class.
+        heavy = "    runs-on: [ci-fleet-plurx-heavy-v1]"
         ffmpeg6 = local("Linux", "X64", "lab", "general", "ffmpeg-6")
         high_cpu_ffmpeg6 = local(
             "Linux", "X64", "lab", "general", "high-cpu", "ffmpeg-6"
@@ -5484,19 +5473,24 @@ assert.equal(context.ACT_TIMER, null);
                     and name == "apple_compile"
                 ):
                     expected = apple
-                elif path == ".forgejo/workflows/effort-ci.yml" and name == "preflight":
-                    # It can stage NumPy from PyPI, so it stays off the class too.
+                elif path in (
+                    ".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml"
+                ) and name == "preflight":
+                    # They can stage NumPy from PyPI, so they stay off the class too.
                     expected = release_high_cpu
-                elif path == ".forgejo/workflows/ci.yml" and name == "check":
-                    self.assertIsNotNone(runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch(runs_on.group(0)))
-                    continue
-                elif path == ".forgejo/workflows/ci.yml" and name == "cluster_daemon":
-                    # The pinned image retains shipped FFmpeg 8; placement is
-                    # the bounded nonvoter compile pool.
-                    expected = "    runs-on: [ci-nonvoter-compile-amd64]"
+                elif path == ".forgejo/workflows/ci.yml" and name in {
+                    "check", "cluster_daemon"
+                }:
+                    # Container-bounded heavy jobs run in a one-job CI Fleet VM
+                    # of the heavy label class. The daemon suite's pinned image
+                    # retains shipped FFmpeg 8.
+                    expected = heavy
                 elif path == ".forgejo/workflows/ci.yml" and name in {
                     "web_layout", "vod_web"
                 }:
+                    # web_layout installs xvfb at run time from a mirror a class
+                    # guest cannot reach; vod_web's Cargo cache demands 45 GB
+                    # free, more than the class's 40 GiB guest disk.
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif path == ".forgejo/workflows/ci.yml" and name == "rust_coverage":
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
@@ -5545,7 +5539,7 @@ assert.equal(context.ACT_TIMER, null);
                     }
                     and name == "rust_compile"
                 ):
-                    expected = "    runs-on: [ci-nonvoter-compile-amd64]"
+                    expected = heavy
                 elif path == ".forgejo/workflows/ci.yml" and name in {
                     "android_jvm",
                     "android_apks",
@@ -5633,7 +5627,7 @@ assert.equal(context.ACT_TIMER, null);
         for workflow in ("ci", "effort-ci", "main-fast-lane"):
             with self.subTest(workflow=workflow):
                 job = workflow_job_blocks(f".forgejo/workflows/{workflow}.yml")["rust_compile"]
-                self.assertEqual(self_hosted_label_sets(job), [("ci-nonvoter-compile-amd64",)])
+                self.assertEqual(runner_fleet_module.workflow_label_sets(job), [("ci-fleet-plurx-heavy-v1",)])
                 self.assertNotIn("Install Rust gate prerequisites", workflow_step_blocks(job))
         image = read("docker/Dockerfile.rust-gate")
         self.assertIn("node-v22.23.4-linux-x64.tar.xz", image)
@@ -5904,6 +5898,42 @@ assert.equal(context.ACT_TIMER, null);
         with self.assertRaises(ValueError):
             runner_fleet_module.label_classes({"label_classes": [row, row]})
 
+    def test_a_class_job_whose_cargo_cache_outgrows_the_guest_disk_is_refused(self):
+        # vod_web's Cargo cache refuses to start below 45 GB free; a 40 GiB heavy
+        # guest also holds the unpacked image, so every attempt would fail.
+        row = {"label": "ci-fleet-plurx-heavy-v1", "max_vcpus": 4, "max_memory_mib": 22528,
+               "max_disk_gib": 40, "guest_overhead_mib": 2048}
+
+        def job(name, inputs):
+            return (f"  {name}:\n    runs-on: [ci-fleet-plurx-heavy-v1]\n    container:\n"
+                    f"      image: example\n      options: --memory 20g --cpus 4\n    steps:\n"
+                    f"      - uses: ./.github/actions/cargo-cache\n        with:\n          lane: x\n{inputs}")
+
+        workflow = runner_fleet_module.parse_workflow(".forgejo/workflows/example.yml", "jobs:\n" + "".join((
+            job("default", ""),
+            job("fits", "          disk-gb: '28' # measured\n"),
+            # The guest's 4 GiB root image leaves 29 GB free of a 40 GiB budget.
+            job("edge", '          disk-gb: "30"\n'),
+            job("grown", '          disk-gb: "45" # browser\n'),
+            job("expression", "          disk-gb: ${{ inputs.disk }}\n"),
+            job("commented", '          disk-gb: "45"\n').replace("cargo-cache\n", "cargo-cache # c\n"),
+            job("quoted", '          disk-gb: "45"\n').replace("./.github/actions/cargo-cache", '"./.github/actions/cargo-cache"'),
+            job("inline", "").replace("with:\n          lane: x\n", 'with: {lane: x, disk-gb: "45"}\n'),
+            job("inline_step", "").replace("- uses: ./.github/actions/cargo-cache\n        with:\n          lane: x\n",
+                                           "- {uses: ./.github/actions/cargo-cache, with: {lane: x}}\n"),
+        )))
+        found = runner_fleet_module.class_ceiling_breaches([workflow], {"label_classes": [row]})
+        by_job = {re.search(r"job `(\w+)`", entry)[1]: entry for entry in found}
+        self.assertEqual(len(found), len(by_job), found)
+        self.assertEqual(set(by_job), {"edge", "grown", "expression", "commented", "quoted", "inline", "inline_step"})
+        for part in ("demands 45 GB free", "needs a 57 GiB disk", "maximum is 40 GiB"):
+            self.assertIn(part, by_job["grown"])
+        for name in ("commented", "quoted"):
+            self.assertIn("demands 45 GB free", by_job[name])
+        self.assertIn("is not a whole number", by_job["expression"])
+        self.assertIn("is not one plain `disk-gb:` line", by_job["inline"])
+        self.assertIn("is not one plain `uses:` line", by_job["inline_step"])
+
     def test_an_ephemeral_selector_cannot_be_reused_by_a_quoted_job(self):
         profile = next(profile for profile in runner_fleet()["ephemeral_jobs"]
                        if profile["job"] == "validation-markers")
@@ -6044,7 +6074,7 @@ assert.equal(context.ACT_TIMER, null);
         # for the rest. Never swap: the VM has none, and ci-fleet's catalog
         # refuses it.
         self.assertEqual(
-            "--memory 4096m --memory-swap 4096m --cpus 2 --cpuset-cpus 0-1 --pids-limit 4096",
+            "--memory 4096m --memory-swap 4096m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096",
             expected.group(2),
         )
         general_container = expected.group(0).replace(
@@ -6089,7 +6119,6 @@ assert.equal(context.ACT_TIMER, null);
             if re.fullmatch(r"\[[^\]]+\]", value):
                 return [tuple(part.strip().strip("\"'") for part in value[1:-1].split(","))]
             if (value == "${{ fromJSON(matrix.runs_on) }}"
-                    or runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch("    runs-on: " + value)
                     or runner_fleet_module.ARCHIVE_RUNS_ON.fullmatch("    runs-on: " + value)):
                 found = runner_fleet_module.workflow_label_sets(block)
             elif value == "${{ matrix.runner }}":

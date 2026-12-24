@@ -104,6 +104,26 @@ function sessionMediaOriginMs(session){
   if(Number.isFinite(seconds)) return Math.max(0,Math.round(seconds*1000));
   return 0;
 }
+// How far into its own media a session's first picture is.
+//
+// `media_origin_ms` is that picture's film time, which is what a native HLS
+// player calls zero. hls.js calls the media's earliest packet zero, usually
+// audio kept from before the picture, so its film origin is this much earlier.
+// The server writes it as a playlist comment: only hls.js needs it, and the
+// playlist reaches it on every route that attaches a session.
+function hlsPictureLeadMs(details){
+  const found=/^#PLURX-PICTURE-LEAD-MS:(\d{1,6})\r?$/m.exec(String(details&&details.m3u8||""));
+  return found?Number(found[1]):0;
+}
+// Every reload of a growing playlist repeats the lead. It applies once.
+function onHlsPictureLead(hls,current,apply){
+  let known=false;
+  if(Hls.Events.LEVEL_LOADED) hls.on(Hls.Events.LEVEL_LOADED,(_,d)=>{
+    if(known||!current()) return;
+    known=true;
+    apply(hlsPictureLeadMs(d&&d.details));
+  });
+}
 // Film time from a player's local time. The commit boundary is expressed in
 // film time, so a handoff that reasons in local time lands the viewer at the
 // wrong second and reads as a seek bug rather than an alignment bug.
@@ -534,6 +554,8 @@ function preparedHlsAttach(p,state,spare){
     incumbentElement.addEventListener(name,listener);
   hls.loadSource(state.playlistUrl);
   hls.attachMedia(spare);
+  // `offeredOriginMs` stays the server's own number: the commit must name it.
+  onHlsPictureLead(hls,current,ms=>{state.mediaOriginMs-=ms;});
   hls.on(Hls.Events.MANIFEST_PARSED,()=>{
     if(!current()) return;
     notePreparedMetadata(p,state);

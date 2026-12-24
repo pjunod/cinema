@@ -325,6 +325,12 @@ pub struct Generation {
     /// warm at the cut. Its origin is a film-global 1024-sample boundary.
     pub encoded_audio_anchor: Option<u64>,
     pub source_audio: Option<crate::transcode::VodSourceAudio>,
+    /// A copy generation's muxed copied audio, verified unit by unit against
+    /// its prepared source evidence and cut by its canonical clock. Its seek
+    /// must start at least one entry before `start_entry`: the landing then
+    /// discards whole fragments, and units the target entry owns are kept
+    /// from them ([`crate::fmp4::Segmenter::lead_in`]).
+    pub copied_audio: Option<crate::fmp4::CopiedAudioClock>,
     /// Frozen output cadence; copy generations have no encoded grid.
     pub encoded_frame_ticks: Option<u32>,
     /// Explicit reconstructed video phase on the encoder's AAC-preroll
@@ -849,7 +855,44 @@ impl<S: Sink> GenerationRun<'_, S> {
         }
     }
 
+    /// Hand the generation one fragment per GOP, as its index counts them.
+    ///
+    /// A copy generation is placed and verified by weighing each fragment
+    /// against one index row, and the index pipe carries video alone, so its
+    /// fragments are single GOPs. This pipe's muxer also waits for audio
+    /// before it writes anything (`delay_moov`), and a keyframe that arrives
+    /// while it waits starts no fragment: a landing GOP shorter than the
+    /// audio's lag behind the seek is written together with the next one.
+    /// Such a fragment weighs two rows and matches neither, so it is cut back
+    /// into the fragments the index describes before anything measures it.
     async fn on_fragment(&mut self, fragment: Fragment) -> Result<(), Outcome> {
+        // Only until the generation has landed: the muxer then holds a sample
+        // of every track, and each fragment answers to its own index row.
+        if self.segmenter.is_some() {
+            return self.on_gop_fragment(fragment).await;
+        }
+        let (Some(_), Some(served), Some(video_id), None) = (
+            self.generation.index.as_ref(),
+            self.served.as_ref(),
+            self.video_id,
+            self.audio_segmenter.as_ref(),
+        ) else {
+            return self.on_gop_fragment(fragment).await;
+        };
+        let pieces = crate::fmp4::split_merged_gops(fragment, &served.tracks, video_id).map_err(
+            |error| {
+                Outcome::Failed(Failure::Stream(format!(
+                    "a fragment holding several GOPs could not be separated: {error}"
+                )))
+            },
+        )?;
+        for piece in pieces {
+            self.on_gop_fragment(piece).await?;
+        }
+        Ok(())
+    }
+
+    async fn on_gop_fragment(&mut self, fragment: Fragment) -> Result<(), Outcome> {
         self.check_fragment_retention(&fragment)?;
         // Before anything measures it. The landing matcher compares video
         // byte counts against the index, and the index for a converting
@@ -1465,7 +1508,23 @@ impl<S: Sink> GenerationRun<'_, S> {
             .served
             .take()
             .expect("the landing buffer fills only after the init");
-        let placed = if let Some(limits) = self.memory_limits {
+        let placed = if let Some(clock) = self.generation.copied_audio.take() {
+            if self.memory_limits.is_some()
+                || self.generation.index.is_none()
+                || self.generation.encoded_audio_anchor.is_some()
+            {
+                return Err(landing_failed(
+                    "copied audio is verified only on an ordinary indexed copy".into(),
+                ));
+            }
+            Segmenter::following_copied_audio(
+                init,
+                self.generation.policy,
+                u64::from(start_entry),
+                starts,
+                clock,
+            )
+        } else if let Some(limits) = self.memory_limits {
             let following = if self.finite_indexed {
                 Segmenter::following_copy_bounded
             } else {
@@ -1551,8 +1610,9 @@ impl<S: Sink> GenerationRun<'_, S> {
     /// One fragment after the landing: keep verifying the candidate index,
     /// including after earlier segments were published, drop it while the
     /// discard to the target entry is unfinished, and otherwise cut it.
-    async fn feed_landed(&mut self, fragment: Fragment) -> Result<(), Outcome> {
+    async fn feed_landed(&mut self, mut fragment: Fragment) -> Result<(), Outcome> {
         let video_bytes = self.video_bytes_of(&fragment);
+        let mut film_dts = None;
         if let (Some(bytes), Some(row)) = (video_bytes, self.verify_row) {
             let expected = self
                 .generation
@@ -1567,11 +1627,35 @@ impl<S: Sink> GenerationRun<'_, S> {
                      {expected:?}"
                 )));
             }
+            let indexed = self
+                .generation
+                .index
+                .as_ref()
+                .and_then(|index| index.rows.get(row));
+            film_dts = indexed.map(|row| row.dts);
             self.verify_row = Some(row + 1);
+            if let (Some(segmenter), Some(indexed)) = (self.segmenter.as_ref(), indexed) {
+                if segmenter.copies_audio() {
+                    segmenter
+                        .restore_first_picture(&mut fragment, indexed.duration)
+                        .map_err(|error| landing_failed(format!("copied audio: {error}")))?;
+                }
+            }
         }
         if self.discard_remaining > 0 {
             if video_bytes.is_some() {
                 self.discard_remaining -= 1;
+            }
+            let segmenter = self
+                .segmenter
+                .as_mut()
+                .expect("only called once the landing built the segmenter");
+            if segmenter.copies_audio() {
+                segmenter
+                    .lead_in(fragment, film_dts)
+                    .map_err(|error| landing_failed(format!("copied audio lead-in: {error}")))?;
+                let held = segmenter.pending_bytes();
+                self.check_memory_bound(MemoryPartition::Segment, held, 0)?;
             }
             return Ok(());
         }

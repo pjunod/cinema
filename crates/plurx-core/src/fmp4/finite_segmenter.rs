@@ -165,6 +165,8 @@ mod tests {
                 has_edit_list: false,
                 codec: Some(VideoCodec::H264),
                 dolby_vision_config: false,
+                joined_rpus: false,
+                empty_hvcc: false,
                 nal_length_size: 4,
                 default_sample_duration: 0,
                 default_sample_size: 0,
