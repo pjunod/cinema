@@ -68,7 +68,10 @@ struct DiscoveredCluster: Identifiable {
         return DiscoveredServer.withoutAddress(first.pickerLabel ?? first.name)
     }
 
-    static func group(_ servers: [DiscoveredServer]) -> [DiscoveredCluster] {
+    /// Rows keep the order of `servers`. Inside a row the nodes go by
+    /// `arrival`, when each was first seen: names are the advertiser's to
+    /// choose, so a name must not put a newcomer in front.
+    static func group(_ servers: [DiscoveredServer], arrival: [String] = []) -> [DiscoveredCluster] {
         var order: [String] = []
         var members: [String: [DiscoveredServer]] = [:]
         for server in servers {
@@ -76,7 +79,16 @@ struct DiscoveredCluster: Identifiable {
             if members[key] == nil { order.append(key) }
             members[key, default: []].append(server)
         }
-        return order.map { DiscoveredCluster(id: $0, clusterId: members[$0]?.first?.clusterId, nodes: members[$0] ?? []) }
+        return order.map {
+            DiscoveredCluster(id: $0, clusterId: members[$0]?.first?.clusterId, nodes: sorted(members[$0] ?? [], by: arrival))
+        }
+    }
+
+    static func sorted(_ servers: [DiscoveredServer], by arrival: [String]) -> [DiscoveredServer] {
+        let rank = Dictionary(arrival.enumerated().map { ($1, $0) }, uniquingKeysWith: min)
+        return servers.enumerated().sorted {
+            (rank[$0.element.id] ?? .max, $0.offset) < (rank[$1.element.id] ?? .max, $1.offset)
+        }.map(\.element)
     }
 
     /// Discovered services that may be the saved cluster: those announcing its
@@ -108,7 +120,9 @@ enum ServerDiscoveryError: Error, LocalizedError {
 @MainActor
 final class ServerDiscovery: ObservableObject {
     @Published private(set) var servers: [DiscoveredServer] = []
-    var clusters: [DiscoveredCluster] { DiscoveredCluster.group(servers) }
+    /// Service ids in the order this app run first saw them. A rescan keeps it.
+    private var arrival: [String] = []
+    var clusters: [DiscoveredCluster] { DiscoveredCluster.group(servers, arrival: arrival) }
     @Published private(set) var isSearching = false
     @Published private(set) var errorMessage: String?
 
@@ -193,16 +207,18 @@ final class ServerDiscovery: ObservableObject {
             try? await Task.sleep(nanoseconds: intervalMs * 1_000_000)
             waitedMs += intervalMs
         }
-        return servers
+        return DiscoveredCluster.sorted(servers, by: arrival)
     }
 
     private func update(_ results: Set<NWBrowser.Result>) {
-        servers = results
+        let found = results
             .compactMap(DiscoveredServer.init)
             .sorted {
                 let byName = $0.name.localizedCaseInsensitiveCompare($1.name)
                 return byName == .orderedSame ? $0.id < $1.id : byName == .orderedAscending
             }
+        arrival += found.map(\.id).filter { !arrival.contains($0) }
+        servers = found
     }
 
     private func update(_ state: NWBrowser.State) {

@@ -47,7 +47,7 @@ struct SharedSharingManagementClient {
             request.httpBody = data; request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         let (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: transport, refuseRedirects: true); try requireCurrent()
-        guard let http = response as? HTTPURLResponse, http.url == url else { throw APIError.badURL }
+        guard let http = response as? HTTPURLResponse, Session.shared.answered(http.url, for: url) else { throw APIError.badURL }
         if http.statusCode == 401 || http.statusCode == 403 { SharedSharingSecretDraft.retireAuthorization(generation: auth.generation) }
         guard data.count <= ((path == "libraries" || path == "users" || path.hasSuffix("/assignments")) ? 4_194_304 : 131_072) else { throw APIError.badURL }
         guard (200...299).contains(http.statusCode) else {

@@ -55,7 +55,7 @@ struct SharedLibraryClient {
         }
         let (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: transport, refuseRedirects: true)
         try requireCurrent()
-        guard let response = response as? HTTPURLResponse, response.url == url,
+        guard let response = response as? HTTPURLResponse, Session.shared.answered(response.url, for: url),
               data.count <= 4_194_304 else { throw APIError.badURL }
         guard (200...299).contains(response.statusCode) else {
             struct Refusal: Decodable { let code: String; let message: String }
@@ -226,7 +226,10 @@ final class SharedArtworkSubject {
         try Task.checkCancellation(); try requireCurrent(); try descriptor.validate(reference: reference)
         guard descriptors.contains(descriptor) else { throw APIError.badURL }
         let admission = try SharedArtworkBudget.compressed.acquire(SharedArtworkBudget.assetLimit)
-        guard let url = URL(string: origin + descriptor.url) else { throw APIError.badURL }
+        // The node serving this sign-in now, which may not be the captured one.
+        let serving = Session.shared.playbackAuthorization
+        guard serving.token == token, serving.generation == generation,
+              let url = URL(string: serving.origin + descriptor.url) else { throw APIError.badURL }
         var request = URLRequest(url: url); request.timeoutInterval = 30
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let plan = SharedArtworkRequest(request: request, configuration: configuration, admission: admission, current: { [self] in try requireCurrent() })

@@ -118,19 +118,32 @@ final class ReadAfterHTTP: @unchecked Sendable {
 
     /// A GET or HEAD that could not reach its node is retried at the next
     /// verified one, each node at most once. A mutation is never replayed: the
-    /// node may have applied it before the connection died.
+    /// node may have applied it before the connection died. For a short while
+    /// after no node answered, a read fails as soon as its own node has failed
+    /// a quick probe.
     func data(for original: URLRequest, using session: URLSession, refuseRedirects: Bool = false) async throws -> (Data, URLResponse) {
         var request = relocated(original)
         var tried = Set<String>()
         var firstFailure: Error?
+        if relocate != nil, Self.isRead(request), let captured = Self.boundAuthorization(of: request),
+           let origin = request.url.flatMap(Session.origin(of:)),
+           Session.shared.walkWasFruitless(from: origin, generation: captured.generation) {
+            guard await ClusterFailover.worthAsking(origin, generation: captured.generation) else {
+                try Task.checkCancellation()
+                throw URLError(.cannotConnectToHost)
+            }
+            request = relocated(request)
+        }
         while true {
-            do { return try await exchangeOnce(request, using: session, refuseRedirects: refuseRedirects) }
-            catch {
+            do {
+                let result = try await exchangeOnce(request, using: session, refuseRedirects: refuseRedirects)
+                if relocate != nil, Self.boundAuthorization(of: request) != nil { Session.shared.forgetFruitlessWalk() }
+                return result
+            } catch {
                 guard Self.isNodeFailure(error) else { throw error }
                 let failure = firstFailure ?? error
                 firstFailure = failure
-                let method = request.httpMethod?.uppercased() ?? "GET"
-                guard relocate != nil, method == "GET" || method == "HEAD",
+                guard relocate != nil, Self.isRead(request),
                       let captured = Self.boundAuthorization(of: request), let url = request.url,
                       let failed = Session.origin(of: url),
                       let next = await ClusterFailover.successor(after: failed, generation: captured.generation, tried: &tried),
@@ -139,6 +152,10 @@ final class ReadAfterHTTP: @unchecked Sendable {
                 request = rebound(request, to: target)
             }
         }
+    }
+
+    private static func isRead(_ request: URLRequest) -> Bool {
+        ["GET", "HEAD"].contains(request.httpMethod?.uppercased() ?? "GET")
     }
 
     private func exchangeOnce(_ original: URLRequest, using session: URLSession, refuseRedirects: Bool) async throws -> (Data, URLResponse) {

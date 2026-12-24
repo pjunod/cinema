@@ -94,27 +94,46 @@ enum ClusterFailover {
     static func successor(after failed: String, generation: UInt64, tried: inout Set<String>,
                           session: Session = .shared) async -> String? {
         tried.insert(failed)
+        guard !session.walkWasFruitless(from: failed, generation: generation) else { return nil }
         // Another read is already looking for this node's replacement.
         if let running = walk, running.failed == failed, running.generation == generation {
             let result = await running.task.value
             tried.formUnion(result.refused)
             return result.origin.flatMap { tried.contains($0) ? nil : $0 }
         }
-        guard let candidates = session.failoverCandidates(after: failed, generation: generation),
+        let pinned = session.pinnedFailureCandidates(after: failed, generation: generation)
+        guard let candidates = pinned ?? session.failoverCandidates(after: failed, generation: generation),
               let current = session.canonicalPrimaryOrigin else { return nil }
         // Another read already moved the session.
         if current != failed { return tried.contains(current) ? nil : current }
         let remaining = candidates.filter { !tried.contains($0) }
         let task = Task { @MainActor () -> (origin: String?, refused: Set<String>) in
-            var refused = Set<String>()
+            var refused = Set<String>(), answered = false
+            if pinned != nil {
+                // Pinned, but not there yet: the pinned node is the one to use.
+                if session.pinMove != nil {
+                    await followPin(session: session)
+                    if let moved = session.canonicalPrimaryOrigin, moved != failed { return (moved, refused) }
+                }
+                // The pinned node cannot say that the pin stopped applying.
+                guard await nodesAreHidden(accordingTo: remaining, session: session) else {
+                    if !remaining.isEmpty { session.recordFruitlessWalk(from: failed, generation: generation) }
+                    return (nil, Set(remaining))
+                }
+                session.releasePin()
+            }
             for candidate in remaining {
-                guard let proof = await prove(candidate, session: session),
-                      session.moveOrigin(from: failed, to: proof.origin, generation: generation) else {
+                guard let proof = await prove(candidate, session: session) else {
                     refused.insert(candidate)
                     continue
                 }
-                return (session.canonicalPrimaryOrigin, refused)
+                answered = true
+                if session.moveOrigin(from: failed, to: proof.origin, generation: generation) {
+                    return (session.canonicalPrimaryOrigin, refused)
+                }
+                refused.insert(candidate)
             }
+            if !answered, !remaining.isEmpty { session.recordFruitlessWalk(from: failed, generation: generation) }
             return (nil, refused)
         }
         walk = Walk(failed: failed, generation: generation, task: task)
@@ -122,6 +141,39 @@ enum ClusterFailover {
         if walk?.task == task { walk = nil }
         tried.formUnion(result.refused)
         return result.origin
+    }
+
+    /// Ask the other nodes, without credentials, whether the cluster stopped
+    /// presenting its nodes. The first of them that knows decides.
+    static func nodesAreHidden(accordingTo nodes: [String], session: Session = .shared) async -> Bool {
+        for node in nodes {
+            if let presents = await prove(node, session: session)?.info.presentNodes { return !presents }
+        }
+        return false
+    }
+
+    /// Take the session to the node it is pinned to, now if nothing holds the
+    /// origin and otherwise when the last holder lets go. A pinned node that
+    /// cannot be verified leaves the session where it is.
+    static func followPin(session: Session = .shared) async {
+        guard let move = session.pinMove, let proof = await prove(move.to, session: session) else { return }
+        _ = session.moveOrigin(from: move.from, to: proof.origin, generation: move.generation, toPin: true)
+    }
+
+    private static var recheck: (origin: String, generation: UInt64, task: Task<Bool, Never>)?
+
+    /// Shortly after a walk found no node, a read asks its own node whether it
+    /// is back, once for all the reads waiting, before it commits to a full
+    /// request timeout. True when the read should go ahead.
+    static func worthAsking(_ origin: String, generation: UInt64, session: Session = .shared) async -> Bool {
+        guard session.walkWasFruitless(from: origin, generation: generation) else { return true }
+        if let recheck, recheck.origin == origin, recheck.generation == generation { return await recheck.task.value }
+        let task = Task { @MainActor in await prove(origin, session: session) != nil }
+        recheck = (origin, generation, task)
+        let back = await task.value
+        if recheck?.task == task { recheck = nil }
+        if back { session.forgetFruitlessWalk() }
+        return back
     }
 
     /// The next node for one media path. A URL that carries the account token

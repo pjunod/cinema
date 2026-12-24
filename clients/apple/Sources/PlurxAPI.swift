@@ -393,13 +393,29 @@ struct PlurxAPI {
         guard let url = makeURL("server") else { throw APIError.badURL }
         return try await run(URLRequest(url: url))
     }
-    /// Which cluster does this address belong to? Both requests are public and
+    private var probeTransport: URLSession {
+        #if DEBUG
+        if let testTransport { return testTransport }
+        #endif
+        return Self.probeSession
+    }
+    /// Who is at an address that nobody has chosen? The public identity route
+    /// itself, exactly as announced: it never redirects, so nothing here
+    /// follows one, and unlike every other request it does not let the host
+    /// enrol a private certificate (`ServerTrust.allowFirstUse`).
+    func publicIdentity() async -> ServerInfo? {
+        guard let url = URL(string: origin + "/api/v1/server"),
+              let (data, response) = try? await ReadAfterHTTP.shared.data(
+                for: URLRequest(url: url), using: probeTransport, refuseRedirects: true),
+              (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 65_536 else { return nil }
+        return try? Self.decoder.decode(ServerInfo.self, from: data)
+    }
+    /// Which cluster does this address belong to? Asked only of an address the
+    /// person chose or a node of the saved cluster, because it may enrol the
+    /// host's private certificate. Both requests are public and
     /// carry no credential; nil means it did not answer.
     func clusterProof() async -> ClusterProof? {
-        var transport = Self.probeSession
-        #if DEBUG
-        if let testTransport { transport = testTransport }
-        #endif
+        let transport = probeTransport
         guard let resolved = try? await connectionOrigin(using: transport) else { return nil }
         var api = self
         if resolved != origin {

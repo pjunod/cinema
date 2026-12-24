@@ -288,13 +288,15 @@ final class AppModel: ObservableObject {
                 phase = .needLogin
             } catch {
                 guard generation == authenticationGeneration else { return }
-                let message = ServerTrust.shared.failureMessage(for: savedOrigin) ?? error.localizedDescription
-                if !transientAuthentication, pin == nil {
+                let changed = ServerTrust.shared.failureMessage(for: savedOrigin)
+                if !transientAuthentication, await mayUseAnyNode(generation: generation) {
                     showReconnectFailure(searching: true)
                     if await recoverSavedSession(from: savedOrigin, token: nil, generation: generation) { return }
                     guard ownsRecovery(generation) else { return }
                 }
-                authError = message
+                guard generation == authenticationGeneration else { return }
+                if changed == nil, !transientAuthentication, settings.pinInForce != nil { return showPinnedFailure() }
+                authError = changed ?? error.localizedDescription
                 phase = .reconnectFailed
             }
             return
@@ -315,11 +317,12 @@ final class AppModel: ObservableObject {
                 guard Session.shared.recordProof(resolved, instanceId: server.instanceId, clusterId: expected) else {
                     // The address was given to something else. The cluster may
                     // still be answering at its other nodes.
-                    if !transientAuthentication, pin == nil {
+                    if !transientAuthentication, await mayUseAnyNode(generation: generation) {
                         showReconnectFailure(searching: true)
                         if await recoverSavedSession(from: savedOrigin, token: savedToken, generation: generation) { return }
                         guard ownsRecovery(generation) else { return }
                     }
+                    guard generation == authenticationGeneration else { return }
                     authError = "This address no longer identifies your saved server. Your sign-in is still saved."
                     phase = .reconnectFailed
                     return
@@ -384,10 +387,7 @@ final class AppModel: ObservableObject {
             }
             #endif
             // A pinned server has one node, and it did not answer.
-            guard settings.pinInForce == nil else {
-                showPinnedFailure()
-                return
-            }
+            guard await mayUseAnyNode(generation: generation) else { return }
             // This may probe several unavailable hosts. Keep recovery
             // controls on screen while it searches the network.
             showReconnectFailure(searching: true)
@@ -408,13 +408,39 @@ final class AppModel: ObservableObject {
     /// will do: each is asked, without credentials, until one answers with the
     /// row's cluster id. Naming a node instead pins the saved server to it, and
     /// choosing the row again unpins it. Returns the last address tried.
+    ///
+    /// Anyone on the network can announce a cluster id. Addresses this app got
+    /// from the cluster itself therefore go before any that were only
+    /// announced, and an announced one is asked who it is before it is treated
+    /// as chosen (`connect`, which may enrol its certificate).
     @discardableResult
     func connect(to cluster: DiscoveredCluster, node: DiscoveredServer? = nil) async -> String? {
-        let generation = beginAuthentication()
+        var generation = beginAuthentication()
         authError = nil
         busy = true
         defer { if generation == authenticationGeneration { busy = false } }
         var tried: String?
+        /// Nil when a newer sign-in took over.
+        func attempt(_ address: String) async -> Bool? {
+            tried = address
+            let connected = await connect(address, expecting: cluster.clusterId, pinLabel: node.map { discovery.label(of: $0) })
+            // `connect` is an authentication of its own; adopt it unless
+            // another one began meanwhile.
+            guard authenticationGeneration == generation &+ 1 else { return nil }
+            generation = authenticationGeneration
+            busy = !connected
+            return connected
+        }
+        if node == nil, let clusterId = cluster.clusterId {
+            for held in heldNodes(of: clusterId) {
+                // The short probe first, so a dead one does not cost a full timeout.
+                let proof = await makeAPI(held.url).clusterProof()
+                guard generation == authenticationGeneration else { return tried }
+                guard proof?.info.instanceId?.lowercased() == clusterId else { continue }
+                guard let connected = await attempt(held.url) else { return tried }
+                if connected { return tried }
+            }
+        }
         for candidate in node.map({ [$0] }) ?? cluster.nodes {
             let address: String
             do { address = try await resolve(candidate) }
@@ -426,29 +452,35 @@ final class AppModel: ObservableObject {
             guard generation == authenticationGeneration else { return tried }
             tried = address
             if let clusterId = cluster.clusterId {
-                let proof = await makeAPI(address).clusterProof()
+                let info = await makeAPI(address).publicIdentity()
                 guard generation == authenticationGeneration else { return address }
-                guard proof?.info.instanceId?.lowercased() == clusterId else {
-                    authError = ServerTrust.shared.failureMessage(for: address)
-                        ?? "Couldn't reach \(node.map { discovery.label(of: $0) } ?? discovery.title(of: cluster))"
+                guard info?.instanceId?.lowercased() == clusterId else {
+                    authError = "Couldn't reach \(node.map { discovery.label(of: $0) } ?? discovery.title(of: cluster))"
                     continue
                 }
             }
-            await connect(address, expecting: cluster.clusterId, pinLabel: node.map { discovery.label(of: $0) })
-            return address
+            guard let connected = await attempt(address) else { return tried }
+            if connected { return tried }
         }
         return tried
     }
 
+    /// The nodes a signed-in session learned from this cluster itself.
+    private func heldNodes(of clusterId: String) -> [ClusterNode] {
+        if settings.instanceId?.lowercased() == clusterId, !settings.clusterNodes.isEmpty { return settings.clusterNodes }
+        return knownNodes[clusterId] ?? []
+    }
+
     /// Learn a row's server name and whether its nodes may be shown: one public
-    /// request per cluster, to the first node that answers.
+    /// request per cluster, to the first node that answers. Nobody has chosen
+    /// these hosts, so none of them may enrol a certificate by being listed.
     func describe(_ cluster: DiscoveredCluster) async {
         guard let clusterId = cluster.clusterId, discovery.facts[clusterId] == nil else { return }
         for node in cluster.nodes {
             guard let address = try? await resolve(node), !Task.isCancelled else { continue }
-            guard let proof = await makeAPI(address).clusterProof(),
-                  proof.info.instanceId?.lowercased() == clusterId else { continue }
-            discovery.describe(clusterId, name: proof.info.name, presentsNodes: proof.info.presentNodes == true)
+            guard let info = await makeAPI(address).publicIdentity(),
+                  info.instanceId?.lowercased() == clusterId else { continue }
+            discovery.describe(clusterId, name: info.name, presentsNodes: info.presentNodes == true)
             return
         }
     }
@@ -471,9 +503,11 @@ final class AppModel: ObservableObject {
         return try await discovery.resolve(server)
     }
 
-    func connect(_ raw: String, expecting clusterId: String? = nil, pinLabel: String? = nil) async {
+    /// Returns whether the login screen for that server is up.
+    @discardableResult
+    func connect(_ raw: String, expecting clusterId: String? = nil, pinLabel: String? = nil) async -> Bool {
         let normalized = Self.normalizeOrigin(raw)
-        guard !normalized.isEmpty else { return }
+        guard !normalized.isEmpty else { return false }
         let generation = beginAuthentication()
         transientAuthentication = false
         authError = nil
@@ -492,10 +526,10 @@ final class AppModel: ObservableObject {
         let a = makeAPI(normalized)
         do {
             let resolved = try await a.connectionOrigin()
-            guard generation == authenticationGeneration else { return }
+            guard generation == authenticationGeneration else { return false }
             let connectedAPI = makeAPI(resolved)
             let info = try await connectedAPI.serverInfo()
-            guard generation == authenticationGeneration else { return }
+            guard generation == authenticationGeneration else { return false }
             if let clusterId, info.instanceId?.lowercased() != clusterId.lowercased() {
                 throw APIError.transport("Another server answered")
             }
@@ -515,10 +549,12 @@ final class AppModel: ObservableObject {
             configureCluster(id: info.instanceId)
             Session.shared.pin(settings.pinInForce)
             phase = .needLogin
+            return true
         } catch {
-            guard generation == authenticationGeneration else { return }
+            guard generation == authenticationGeneration else { return false }
             authError = ServerTrust.shared.failureMessage(for: normalized)
                 ?? "Couldn't reach a Cinema server at \(normalized)"
+            return false
         }
     }
 
@@ -932,6 +968,9 @@ final class AppModel: ObservableObject {
         // reach the login screen. The in-memory `origin` deliberately stays as
         // the connect screen's manual-entry prefill — it is an address, not a
         // credential, and both copies of the credential are gone.
+        if let clusterId = settings.instanceId?.lowercased(), !settings.clusterNodes.isEmpty {
+            knownNodes[clusterId] = settings.clusterNodes
+        }
         settings.clearServer()
         Session.shared.setCredentials(origin: origin, token: nil)
         configureCluster(id: nil)
@@ -954,7 +993,8 @@ final class AppModel: ObservableObject {
             identity: id == nil || transientAuthentication ? nil : settings.identityOrigin,
             // An acceptance launch must stay on the proxy it was given.
             failover: !transientAuthentication,
-            probe: { await makeAPI($0).clusterProof() }
+            probe: { await makeAPI($0).clusterProof() },
+            pinReleased: { [weak self] in self?.settings.presentNodes = false }
         )
     }
 
@@ -980,7 +1020,23 @@ final class AppModel: ObservableObject {
         let pin = settings.pinInForce
         Session.shared.pin(pin)
         guard let pin, Session.canonicalOrigin(pin.url) != Session.canonicalOrigin(answered) else { return answered }
-        return await ClusterFailover.prove(pin.url)?.origin
+        guard let origin = await ClusterFailover.prove(pin.url)?.origin,
+              ClusterNode.mayReplace(answered, with: origin) else { return nil }
+        return origin
+    }
+
+    /// The saved origin failed. Without a pin in force any node will do. With
+    /// one, only the pinned node was asked, and it cannot say that the cluster
+    /// stopped presenting its nodes, so the other saved nodes are asked that
+    /// (publicly, without credentials) while the screen names the pinned one.
+    private func mayUseAnyNode(generation: UInt64) async -> Bool {
+        guard let pin = settings.pinInForce else { return true }
+        showPinnedFailure()
+        let others = ClusterNode.recoveryOrder(after: pin.url, nodes: settings.clusterNodes)
+        guard await ClusterFailover.nodesAreHidden(accordingTo: others), ownsRecovery(generation) else { return false }
+        settings.presentNodes = false
+        Session.shared.pin(nil)
+        return true
     }
 
     private func ownsRecovery(_ generation: UInt64) -> Bool {
@@ -989,7 +1045,9 @@ final class AppModel: ObservableObject {
 
     /// The last origin that worked did not answer. Try the nodes the cluster
     /// last listed, then what Bonjour finds of it. Each has to answer with the
-    /// saved cluster id before it is used. Returns whether the attempt is
+    /// saved cluster id before it is used, and none may be cleartext when the
+    /// saved origin was not. Something only announced is asked who it is before
+    /// any request that could enrol its certificate. Returns whether the attempt is
     /// settled: signed in, at the login screen, or no longer this one's.
     private func recoverSavedSession(from savedOrigin: String, token: String?, generation: UInt64) async -> Bool {
         let expected = settings.instanceId
@@ -1007,6 +1065,10 @@ final class AppModel: ObservableObject {
             guard ownsRecovery(generation) else { return true }
             guard let address = try? await resolve(service) else { continue }
             guard ownsRecovery(generation) else { return true }
+            let info = await makeAPI(address).publicIdentity()
+            guard ownsRecovery(generation) else { return true }
+            guard Self.matchesSavedServer(candidateInstanceId: info?.instanceId, expectedInstanceId: expected,
+                                          savedOrigin: savedOrigin) else { continue }
             if await resumeSavedSession(at: address, savedOrigin: savedOrigin, token: token, generation: generation) {
                 return true
             }
@@ -1033,6 +1095,11 @@ final class AppModel: ObservableObject {
             }
             return false
         }
+        // Checked on the address that would be used: Bonjour names an HTTP one,
+        // which an HTTPS server has upgraded by now. This id proves nothing
+        // about who sent it, so it must not bring the token onto cleartext.
+        guard ClusterNode.mayReplace(savedOrigin, with: proof.origin),
+              ClusterNode.mayReplace(settings.origin, with: proof.origin) else { return false }
         if expected?.isEmpty != false { configureCluster(id: instanceId) }
         Session.shared.recordProof(proof.origin, instanceId: instanceId, clusterId: instanceId)
         guard let serving = await honourPin(proof.info, at: proof.origin) else {
@@ -1115,6 +1182,8 @@ final class AppModel: ObservableObject {
             }
             settings.presentNodes = info.presentNodes == true
             Session.shared.pin(settings.pinInForce)
+            await ClusterFailover.followPin()
+            guard generation == authenticationGeneration else { return }
         }
         adoptFacts(info)
         if let node = try? await requireAPI().serverNode(), generation == authenticationGeneration {
@@ -1140,9 +1209,9 @@ final class AppModel: ObservableObject {
         if !transientAuthentication {
             settings.clusterNodes = members
             if let clusterId = settings.instanceId?.lowercased() { knownNodes[clusterId] = members }
-            // The answering node comes first, so this names the pinned one.
-            if var pin = settings.pinInForce, let label = members.first?.label {
-                pin.label = label
+            if var pin = settings.pinInForce,
+               let member = members.first(where: { $0.url == Session.canonicalOrigin(pin.url) }) {
+                pin.label = member.label
                 settings.pinnedNode = pin
                 Session.shared.pin(pin)
             }

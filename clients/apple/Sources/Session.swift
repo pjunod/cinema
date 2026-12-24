@@ -37,6 +37,11 @@ final class Session: @unchecked Sendable {
     /// one of these follows the session instead of asking a dead node.
     private var movedFrom = Set<String>()
     private var originHolds = 0
+    /// A walk of the node list that found nobody, so the reads right behind it
+    /// do not each repeat it. See `ClusterFailover.successor`.
+    private var fruitless: (failed: String, generation: UInt64, until: ContinuousClock.Instant)?
+    var fruitlessWalkMemory: Duration = .seconds(20)
+    private var pinReleased: (@MainActor () -> Void)?
     private var moveObservers: [UUID: @MainActor (String, String) -> Void] = [:]
 
     var credentials: (origin: String, token: String?) {
@@ -88,6 +93,7 @@ final class Session: @unchecked Sendable {
         let changed = credentialOrigin != origin || credentialToken != token
         if changed { credentialGeneration += 1; readAfterPeers = [] }
         if credentialOrigin != origin { movedFrom = [] }
+        fruitless = nil
         credentialOrigin = origin; credentialToken = token
         let generation = credentialGeneration
         let observers = changed ? Array(authorizationObservers.values) : []
@@ -194,7 +200,10 @@ final class Session: @unchecked Sendable {
     /// Name the cluster this session belongs to. Proof gathered for another
     /// cluster id does not survive the change. `failover` is off for a launch
     /// that must stay on the address it was given.
-    func configureCluster(id: String?, identity: String? = nil, failover: Bool = true, probe: Probe? = nil) {
+    /// `pinReleased` hears that the cluster stopped presenting its nodes while
+    /// the pinned one was down.
+    func configureCluster(id: String?, identity: String? = nil, failover: Bool = true, probe: Probe? = nil,
+                          pinReleased: (@MainActor () -> Void)? = nil) {
         let id = id.flatMap { $0.isEmpty ? nil : $0.lowercased() }
         nodeLock.lock(); defer { nodeLock.unlock() }
         if clusterId != id {
@@ -204,17 +213,69 @@ final class Session: @unchecked Sendable {
         clusterId = id
         self.identity = identity
         self.probe = probe
+        self.pinReleased = pinReleased
         failoverEnabled = failover
+        fruitless = nil
     }
 
     /// The pin in force, or nil for ordinary cluster behaviour. The caller
-    /// applies the server's `present_nodes` switch.
+    /// applies the server's `present_nodes` switch, and then
+    /// `ClusterFailover.followPin` to take the session to that node.
     func pin(_ node: ClusterNode?) {
         nodeLock.lock(); defer { nodeLock.unlock() }
+        if pinned?.url != node?.url { fruitless = nil }
         pinned = node
         let primary = Self.canonicalOrigin(credentialOrigin)
         mediaFailoverOrigins = node == nil ? nodeOrigins.filter { $0 != primary } : []
         mediaFailoverIndex = 0
+    }
+
+    /// The move a pin asks for: from here to the pinned node. Nil when there is
+    /// no pin, the session is already there, or something holds the origin.
+    var pinMove: (from: String, to: String, generation: UInt64)? {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        return originHolds == 0 ? wantedPinMove : nil
+    }
+
+    /// Caller holds `nodeLock`.
+    private var wantedPinMove: (from: String, to: String, generation: UInt64)? {
+        guard failoverEnabled, clusterId != nil, credentialToken != nil,
+              let target = pinned.flatMap({ Self.canonicalOrigin($0.url) }),
+              let primary = Self.canonicalOrigin(credentialOrigin), primary != target else { return nil }
+        return (primary, target, credentialGeneration)
+    }
+
+    /// The nodes to ask whether the pin still applies, once the pinned one did
+    /// not answer. Nil when there is no pin or the session may not move.
+    func pinnedFailureCandidates(after failed: String, generation: UInt64) -> [String]? {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        guard pinned != nil, mayMove(generation: generation, pinned: true),
+              failed == Self.canonicalOrigin(credentialOrigin) else { return nil }
+        return nodeOrigins.filter { $0 != failed }
+    }
+
+    /// The cluster no longer presents its nodes: the pin stays stored, and is
+    /// not in force.
+    @MainActor
+    func releasePin() {
+        pin(nil)
+        nodeLock.lock(); let released = pinReleased; nodeLock.unlock()
+        released?()
+    }
+
+    func recordFruitlessWalk(from failed: String, generation: UInt64) {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        guard generation == credentialGeneration, failed == Self.canonicalOrigin(credentialOrigin) else { return }
+        fruitless = (failed, generation, .now + fruitlessWalkMemory)
+    }
+    func walkWasFruitless(from origin: String, generation: UInt64) -> Bool {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        guard let fruitless else { return false }
+        return fruitless.failed == origin && fruitless.generation == generation && fruitless.until > .now
+    }
+    /// A node answered.
+    func forgetFruitlessWalk() {
+        nodeLock.lock(); fruitless = nil; nodeLock.unlock()
     }
 
     /// The label a failure at this origin is reported by, when it is pinned.
@@ -261,11 +322,28 @@ final class Session: @unchecked Sendable {
             || movedFrom.contains(origin) || verifiedOrigins.contains(origin)
     }
 
+    /// The same rule for a client that carries its own origin and token. A token
+    /// that is not this session's belongs to the address it was captured with.
+    func mayReceive(_ token: String, at origin: String) -> Bool {
+        credentials.token != token || mayReceiveToken(origin)
+    }
+
+    /// Whether `response` answers a request made for `url`: the same address,
+    /// or the same path at the node this sign-in moved to while it was asked.
+    func answered(_ response: URL?, for url: URL) -> Bool {
+        guard let response else { return false }
+        if response == url { return true }
+        guard let origin = Self.origin(of: response), isSameServer(origin),
+              let asked = Self.origin(of: url), isSameServer(asked) else { return false }
+        return Self.rebase(url, onto: origin) == Self.rebase(response, onto: origin)
+    }
+
     /// Whether `origin` is where this sign-in is, or was, served. Compare the
     /// credential generation as well: it changes with the account or server.
     func isSameServer(_ origin: String) -> Bool {
         nodeLock.lock(); defer { nodeLock.unlock() }
-        return origin == credentialOrigin || Self.canonicalOrigin(origin).map(movedFrom.contains) == true
+        guard let canonical = Self.canonicalOrigin(origin) else { return origin == credentialOrigin }
+        return canonical == Self.canonicalOrigin(credentialOrigin) || movedFrom.contains(canonical)
     }
 
     /// The nodes a read that failed at `failed` may move to, in the server's
@@ -280,8 +358,8 @@ final class Session: @unchecked Sendable {
     }
 
     /// Caller holds `nodeLock`.
-    private func mayMove(generation: UInt64) -> Bool {
-        failoverEnabled && pinned == nil && originHolds == 0 && clusterId != nil
+    private func mayMove(generation: UInt64, pinned toPin: Bool = false) -> Bool {
+        failoverEnabled && (pinned == nil || toPin) && originHolds == 0 && clusterId != nil
             && credentialToken != nil && generation == credentialGeneration
     }
 
@@ -290,10 +368,10 @@ final class Session: @unchecked Sendable {
     /// read-after receipts, whose index is the cluster's commit index and
     /// means the same thing at every voter.
     @MainActor
-    func moveOrigin(from failed: String, to origin: String, generation: UInt64) -> Bool {
+    func moveOrigin(from failed: String, to origin: String, generation: UInt64, toPin: Bool = false) -> Bool {
         guard let target = Self.canonicalOrigin(origin) else { return false }
         nodeLock.lock()
-        guard mayMove(generation: generation), let primary = Self.canonicalOrigin(credentialOrigin),
+        guard mayMove(generation: generation, pinned: toPin), let primary = Self.canonicalOrigin(credentialOrigin),
               primary == failed, target != primary,
               verifiedOrigins.contains(target), ClusterNode.mayReplace(primary, with: target) else {
             nodeLock.unlock()
@@ -303,8 +381,9 @@ final class Session: @unchecked Sendable {
         movedFrom.remove(target)
         credentialOrigin = target
         readAfterPeers = Array(Set(readAfterPeers + [primary]).subtracting([target])).sorted()
-        mediaFailoverOrigins = nodeOrigins.filter { $0 != target }
+        mediaFailoverOrigins = pinned == nil ? nodeOrigins.filter { $0 != target } : []
         mediaFailoverIndex = 0
+        fruitless = nil
         let observers = Array(moveObservers.values)
         nodeLock.unlock()
         // Same main-actor turn, so no screen can see the two halves disagree.
@@ -356,7 +435,14 @@ final class Session: @unchecked Sendable {
             self.session = session
             session.nodeLock.lock(); session.originHolds += 1; session.nodeLock.unlock()
         }
-        deinit { session.nodeLock.lock(); session.originHolds -= 1; session.nodeLock.unlock() }
+        deinit {
+            session.nodeLock.lock()
+            session.originHolds -= 1
+            let pinWaits = session.originHolds == 0 && session.wantedPinMove != nil
+            session.nodeLock.unlock()
+            // A pin made while this was open could not move the session then.
+            if pinWaits { Task { @MainActor [session] in await ClusterFailover.followPin(session: session) } }
+        }
     }
     func holdOrigin() -> OriginHold { OriginHold(self) }
 
