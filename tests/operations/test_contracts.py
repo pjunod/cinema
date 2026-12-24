@@ -198,60 +198,48 @@ class OperationsContractCase(unittest.TestCase):
             ],
         )
 
-    def test_public_oracle_fetch_keeps_deadline_checksum_and_size_bounds(self):
-        import hashlib
+    def test_public_oracle_provisions_from_committed_archives_without_network(self):
+        # A 5 s connect timeout to static.crates.io once cost a pull request a
+        # whole lane. Everything needed is committed, so any attempt to start a
+        # downloader or open a socket is a regression, not something to retry.
         provision = runpy.run_path(str(ROOT / "scripts/provision-hiqlite-upstream"))
-        payload = b"a pinned public archive fixture"
-        provision["CRATES"]["hiqlite"] = hashlib.sha256(payload).hexdigest()
-
-        def fetched(command, **options):
-            if command == ["curl", "-q", "--version"]:
-                return subprocess.CompletedProcess(command, 0, "curl 8.4.0 test fixture")
-            self.assertEqual(command[:2], ["curl", "-q"])
-            self.assertEqual(options, {"check": True, "timeout": 25})
-            self.assertNotIn("--insecure", command)
-            for flag, value in (("--max-time", "20"), ("--connect-timeout", "5"),
-                                ("--max-filesize", str(provision["ARCHIVE_LIMIT"])),
-                                ("--proto", "=https"), ("--proto-redir", "=https")):
-                self.assertEqual(command[command.index(flag) + 1], value)
-            self.assertEqual(command[-1],
-                             "https://static.crates.io/crates/hiqlite/hiqlite-0.14.0.crate")
-            Path(command[command.index("--output") + 1]).write_bytes(payload)
-
-        with mock.patch("subprocess.run", side_effect=fetched):
-            self.assertEqual(provision["archive_bytes"]("hiqlite", None), payload)
-        payload = b"substituted archive"
-        with mock.patch("subprocess.run", side_effect=fetched):
-            with self.assertRaisesRegex(ValueError, "registry checksum mismatch"):
-                provision["archive_bytes"]("hiqlite", None)
-        payload = b"x" * (provision["ARCHIVE_LIMIT"] + 1)
-        with mock.patch("subprocess.run", side_effect=fetched):
-            with self.assertRaisesRegex(ValueError, "exceeds its bound"):
-                provision["archive_bytes"]("hiqlite", None)
-
-    def test_public_oracle_refuses_curl_without_unknown_length_size_enforcement(self):
-        provision = runpy.run_path(str(ROOT / "scripts/provision-hiqlite-upstream"))
-        for version in ("curl 8.3.0 test fixture", "unrecognized curl"):
-            with self.subTest(version=version), mock.patch(
-                    "subprocess.run", return_value=subprocess.CompletedProcess([], 0, version)) as run:
-                with self.assertRaisesRegex(ValueError, "curl >= 8.4.0"):
-                    provision["archive_bytes"]("hiqlite", None)
-                self.assertEqual(run.call_count, 1)
-                self.assertEqual(run.call_args.args[0], ["curl", "-q", "--version"])
-
-    def test_public_oracle_download_failure_cannot_publish_a_fixture(self):
-        provision = runpy.run_path(str(ROOT / "scripts/provision-hiqlite-upstream"))
+        offline = AssertionError("the public oracle must not leave the checkout")
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "fixture"
             with mock.patch.object(sys, "argv", ["provision", str(destination)]), \
-                    mock.patch("subprocess.run", side_effect=[
-                        subprocess.CompletedProcess([], 0, "curl 8.4.0 test fixture"),
-                        subprocess.TimeoutExpired("curl", 25),
-                    ]):
-                with self.assertRaises(subprocess.TimeoutExpired):
+                    mock.patch("subprocess.Popen", side_effect=offline) as popen, \
+                    mock.patch("socket.socket", side_effect=offline) as connection, \
+                    mock.patch("socket.getaddrinfo", side_effect=offline) as lookup, \
+                    mock.patch("builtins.print"):
+                provision["main"]()
+            # An attempt whose failure was swallowed still counts.
+            for attempt in (popen, connection, lookup):
+                attempt.assert_not_called()
+            for crate in ("hiqlite", "hiqlite-wal"):
+                self.assertTrue((destination / f"{crate}-0.14.0/src/lib.rs").is_file())
+
+    def test_public_oracle_refuses_wrong_oversized_or_missing_archives(self):
+        provision = runpy.run_path(str(ROOT / "scripts/provision-hiqlite-upstream"))
+        name = "hiqlite-0.14.0.crate"
+        genuine = (provision["ARCHIVES"] / name).read_bytes()
+        cases = (
+            (genuine[:-1] + bytes([genuine[-1] ^ 1]), ValueError, "registry checksum mismatch"),
+            (b"x" * (provision["ARCHIVE_LIMIT"] + 1), ValueError, "exceeds its bound"),
+            (None, FileNotFoundError, name),
+        )
+        for payload, error, message in cases:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as temporary:
+                # The committed, genuine copy exists throughout: a refused
+                # archive must not be replaced by it or by a second read.
+                archives = Path(temporary) / "archives"
+                archives.mkdir()
+                if payload is not None:
+                    (archives / name).write_bytes(payload)
+                destination = Path(temporary) / "fixture"
+                argv = ["provision", str(destination), "--archive-dir", str(archives)]
+                with mock.patch.object(sys, "argv", argv), self.assertRaisesRegex(error, message):
                     provision["main"]()
-            self.assertFalse(destination.exists())
-            self.assertEqual(list(Path(temporary).iterdir()), [])
+                self.assertEqual(list(Path(temporary).iterdir()), [archives])
 
     def test_decoder_artifact_hash_opens_once_and_enforces_the_stream_ceiling(self):
         source = read("crates/plurxd-media/src/decoder_health.rs")

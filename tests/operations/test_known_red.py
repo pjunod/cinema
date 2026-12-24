@@ -3,6 +3,7 @@ import pathlib
 import tempfile
 import unittest
 
+from tests.operations.test_container_restart_check import check as container_restart_check
 from validation.known_red import (
     IgnoredTest,
     KnownRedError,
@@ -258,6 +259,9 @@ class KnownRedContractTest(unittest.TestCase):
             "crates/plurx-core/src/process/containment/linux.rs::"
             "process::containment::linux::tests::strict_native_empty_domain_configures_limits_and_proves_extinction":
                 "requires explicit writable delegated cgroup2 root; run with PLURX_TEST_CGROUP_ROOT and --ignored",
+            "crates/plurxd/tests/adaptive_two_node.rs::"
+            "adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_be_proved":
+                "requires Linux and, on x86-64, two clean delegated cgroup v2 roots, non-root clone3, Landlock ABI6 and the packaged FFmpeg",
             "crates/plurxd/tests/adaptive_two_node/cold_fel.rs::"
             "cold_fel::cold_auto_fel_keeps_origin_until_verified_peer_commit":
                 "requires qualified FEL hardware, the real renderer, and built redistributable controls",
@@ -306,6 +310,27 @@ class KnownRedContractTest(unittest.TestCase):
             "singleton_trial::three_voter_dvr_intent_closes_original_native_trial_before_capture_opens":
                 "requires native trial prerequisites and isolated IPv4 tuner fixture ports",
         }
+        # The restart tests that the lane's containers refuse. Exactly the ones
+        # that the opt-in target runs name it.
+        needs = "a PID and mount namespace"
+        for source, tests, reason in (
+            ("adaptive_resources/runtime/direct_source/tests.rs",
+             container_restart_check.NAMESPACE_TESTS[:1], needs),
+            ("adaptive_resources/runtime/operations/copy_vod/container_restart_tests.rs",
+             container_restart_check.NAMESPACE_TESTS[1:], needs),
+            ("adaptive_resources/runtime/operations/copy_vod/container_restart_tests.rs",
+             container_restart_check.CONTAINED_TESTS[1:], needs + " and a delegated cgroup"),
+            ("process/containment/linux.rs",
+             container_restart_check.CONTAINED_TESTS[:1], "a delegated cgroup"),
+        ):
+            for test in tests:
+                adaptive_environment_reasons[f"crates/plurx-core/src/{source}::{test}"] = (
+                    f"needs {reason}; run by make container-restart-check"
+                )
+        self.assertEqual(
+            {item.cargo_name for item in ignored if "make container-restart-check" in item.reason},
+            {*container_restart_check.NAMESPACE_TESTS, *container_restart_check.CONTAINED_TESTS},
+        )
         self.assertEqual(
             {
                 item.identity: item.reason
