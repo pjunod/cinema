@@ -95,7 +95,11 @@ for(const layout of ["classic","catalog","theater","meridian"])test(`a Shared pl
     assert.deepEqual([s.mode,s.fits,s.hash],["slot",true,href(1)]);
     assert.match(s.title,/Episode 2/);assert.match(s.head,/Shared libraries[\s\S]*Episode 2/);
 
-    await page.evaluate(()=>{PLAYER={};return closePlayer();});
+    await page.evaluate(()=>{PLAYER={fileId:"120"};const report=reportProgress;
+      reportProgress=()=>new Promise(resolve=>{window.finishProgress=()=>{reportProgress=report;resolve();};});void closePlayer();});
+    s=await state();
+    assert.deepEqual([s.catalogue,s.hash,await page.locator("#shared-catalogue button").count()],[true,href(2),0],"no stale buttons while progress saves");
+    await page.evaluate(()=>window.finishProgress());
     await page.waitForFunction(()=>document.querySelector("#shared-catalogue h1")?.textContent==="Episode 2");
     s=await state();
     assert.deepEqual([s.open,s.mode,s.catalogue,s.hash,s.head],[false,null,true,href(2),""],"closing returns to the last episode's own page");
@@ -112,6 +116,7 @@ for(const layout of ["classic","catalog","theater","meridian"])test(`a Shared pl
     await page.waitForFunction(()=>WATCH?.shared&&document.getElementById("modal").classList.contains("open"));
     s=await state();
     assert.deepEqual([s.mode,s.larger,s.fits,s.catalogue],["slot","Smaller",true,false]);
+    assert.match(s.title,/1h 0m left/,"the file's own length stands in for a missing runtime");
     assert.match(s.head,/Shows[\s\S]*Episode 2/,"with the library's own breadcrumb");
     assert.ok(!reads.some(r=>/^\/items\//.test(r)),"never a local item read");
     assert.deepEqual(errors,[]);

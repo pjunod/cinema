@@ -1533,6 +1533,7 @@ function closePlayer(options={}){
   // gives the page its space back.
   if(closingWatch?.channelStage&&!options.keepChannelStage)closingWatch.channelStage.remove();
   const sharedMoved=closingWatch?.sharedBrowser?watchUnmountShared(closingWatch,options.routeLeave):false;
+  const sharedAuth=sharedMoved?AUTH_GENERATION:null;
   const closingGeneration=WATCH_GENERATION;
   const closingRoute=location.hash;
   let settleClose;
@@ -1633,7 +1634,7 @@ function closePlayer(options={}){
   const current=()=>WATCH_CLOSE_PROMISE===closingPromise&&WATCH_GENERATION===closingGeneration&&!WATCH&&location.hash===closingRoute;
   Promise.resolve(finalProgress).then(async()=>{
     if(options.routeLeave||!current())return;
-    if(closingWatch?.shared){if(sharedMoved)await viewSharedCatalogue();if(current())restoreFocus();return;}
+    if(closingWatch?.shared){if(sharedMoved){if(sharedAuth!==AUTH_GENERATION)return;await viewSharedCatalogue();}if(current())restoreFocus();return;}
     const id=closingWatch?(closingWatch.accepted||(closingWatch.page?exactWireId(closingWatch.page.item):null)):
       (location.hash.startsWith("#/item/")?location.hash.split("/")[2]:null);
     if(id){await viewItem(id,current);if(current())restoreFocus();}

@@ -319,7 +319,7 @@ async function sharedCatalogueLaunch(reference,fileId,stillCurrent,fromStart=fal
   if(!Number.isSafeInteger(position)||position<0||!Number.isSafeInteger(duration)||duration<0)throw new Error("Shared timeline unavailable.");
   const resume=fromStart?0:playbackResumeMs(watch,duration);
   return play(selected.context.source_file_id,fresh.detail.item.title||"Shared item",resume,duration,
-    {...fresh.detail.item,fileContext:selected.context,sharedReference:ref,...(crumbs?{sharedCrumbs:crumbs}:{})});
+    {...fresh.detail.item,runtime_ms:fresh.detail.item.presentation?.runtime_ms||duration,fileContext:selected.context,sharedReference:ref,...(crumbs?{sharedCrumbs:crumbs}:{})});
 }
 // B-private explicit watched state; the server takes the next history
 // sequence, so a beat sent before this click cannot restore the old position.

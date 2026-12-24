@@ -130,6 +130,9 @@ function watchUnmountShared(w,routeLeave){
   if(routeLeave||!w.accepted||route===w.route)return false;
   history.replaceState(history.state,"",route);
   LAST_ROUTE=route;
+  // The first episode's page must not stand under the new address while the
+  // final progress is saved: its buttons belong to the old route.
+  if(catalogue)catalogue.innerHTML='<div class="empty">Loading…</div>';
   return true;
 }
 // The channels page repaints its own content (refresh timer, favourites,
