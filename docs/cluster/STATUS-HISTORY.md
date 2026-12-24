@@ -11,14 +11,6 @@ describes the state on the day it was written, and
 `tests/operations/test_status_pr_claims.py` keeps holding it to the same
 merged-pull-request rule it held in `STATUS.md`.
 
-## 2026-10-21 · Worker refinement
-
-- **2026-10-21 · Worker refinement:** [live ledger](../cluster/WORKER-REFINEMENT-STATUS.md); seven Rust schedules pass; two complete workers, reviewed correspondence and observation projection built. Qualification and landing receipt: [PR #1251](http://forge.lan:3000/noirr/plurx/pulls/1251). Owner: Codex coordinator.
-
-## 2026-10-21 · Operation progress
-
-- **2026-10-21 · Operation progress:** [live ledger](../cluster/OPERATION-PROGRESS-STATUS.md); wait map/model/checker built and qualified; Fable approved; live promotion and landing are in PR #1249. Owner: Codex coordinator.
-
 ## 2026-09-08 · The transport-recovery campaign asserted a property the system does not have
 
 **Decided and built; the lane that has been red on `main` and every PR since
