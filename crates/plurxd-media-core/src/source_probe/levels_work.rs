@@ -28,7 +28,7 @@ use super::ProbeDeps;
 use crate::source_input::SourceInput;
 
 use super::dv_title::{
-    selected_video_frame, selected_video_index, source_read, SourceRead, TitleScanError,
+    rpu_stream_index, selected_video_frame, source_read, SourceRead, TitleScanError,
 };
 
 /// The pass streams the whole selected video stream, so it gets the title
@@ -362,7 +362,7 @@ async fn read_levels(
         .ok_or_else(|| TitleScanError::SourceInterrupted("probe document withdrawn".into()))?;
     let document: serde_json::Value =
         serde_json::from_str(&document).map_err(|error| error.to_string())?;
-    let index = selected_video_index(&document).ok_or("unknown selected video stream")?;
+    let index = rpu_stream_index(&document).ok_or("unknown selected video stream")?;
     // Neither decides whether the levels can be read: without them the
     // levels are still recorded and only the active area is refused.
     let geometry = selected_video_frame(&document)

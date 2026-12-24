@@ -129,9 +129,9 @@ async function activityLoadDetail(generation){
     else try{dvrSetOverview(d.dvr);ACTIVITY_DVR.rows=d.dvr.active||[];}
     catch(e){ACTIVITY_DVR.rows=[];ACTIVITY_DVR.error=e.message||String(e);}
     ACTIVITY_DVR.loaded=true;
-    paintActivity(activityPillSummary());
+    activityPaintPill();
     loadDvrRecent(generation);
-  }catch(e){if(e&&e.status===401)return;if(epoch===ACTIVITY_EPOCH&&activityCurrent(generation))s.detailError=e.message||String(e);}
+  }catch(e){if(e&&e.status===401)return;if(epoch===ACTIVITY_EPOCH&&activityCurrent(generation)){s.detailError=e.message||String(e);activityPaintPill();}}
   finally{if(epoch===ACTIVITY_EPOCH){s.detailBusy=false;ACTIVITY_DETAIL_BUSY=0;activityRepaint();}}
 }
 // Recordings and Live TV ask Activity to refresh after acting on a capture.
@@ -142,8 +142,8 @@ function dvrDetailRoute(){return location.hash.startsWith("#/recordings");}
 async function activityLoadOverview(generation){
   const s=ACTIVITY_DATA,epoch=ACTIVITY_EPOCH;if(s.overviewBusy)return;
   s.overviewBusy=true;
-  try{const o=await api("/cluster/jobs/overview");if(epoch!==ACTIVITY_EPOCH||!activityCurrent(generation))return;s.overview=o;s.overviewAt=Date.now();s.overviewError=null;}
-  catch(e){if(epoch===ACTIVITY_EPOCH&&activityCurrent(generation))s.overviewError=e.message||String(e);}
+  try{const o=await api("/cluster/jobs/overview");if(epoch!==ACTIVITY_EPOCH||!activityCurrent(generation))return;s.overview=o;s.overviewAt=Date.now();s.overviewError=null;activityPaintPill();}
+  catch(e){if(epoch===ACTIVITY_EPOCH&&activityCurrent(generation)){s.overviewError=e.message||String(e);activityPaintPill();}}
   finally{if(epoch===ACTIVITY_EPOCH){s.overviewBusy=false;activityRepaint();}}
 }
 // A recording's timeline is read for a live capture (rec:<id>) and for one that

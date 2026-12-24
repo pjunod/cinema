@@ -152,7 +152,7 @@ Still in the trust base, as for the lane's own receipts:
 - Main changing `compile.yml` or any other harness file between the check and
   the lane re-keys everything; the lane then runs the tests. So does merging
   main into the branch after the check when main changed any crate.
-- The check's VM has 20 GiB; a lane shard has 7 GiB. Resource-dependent
+- The check's VM has 20 GiB; a lane shard has 3 GiB. Resource-dependent
   outcomes can differ, as between the lane's general runners.
 - Doctests are not run by either.
 
