@@ -3,6 +3,8 @@ mod assets;
 #[cfg(any(target_os = "linux", test))]
 pub(in crate::resource_custody) mod container_exit;
 mod direct_exit;
+#[cfg(any(target_os = "linux", test))]
+pub(in crate::resource_custody) mod ended_processes;
 mod inventory;
 mod live_typed_settlement;
 mod membership;

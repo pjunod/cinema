@@ -209,13 +209,22 @@ Startup proves that an earlier daemon has ended when it was init of a destroyed
 PID namespace (above) or ran on an earlier boot. It then charges nothing for
 that daemon's direct sources and read domains, which were only its own
 descriptors and threads. After a reboot the same holds for its fixed planning
-graphs. The change is ledger-only (`resource_custody/ended_processes.rs`): the
-journal keeps those rows unsettled and every start derives the answer again,
-because an older release refuses a journal that settles with a proof it does not
-know. They still count toward the journal's limit of 1,024 active obligations.
-At that limit the journal refuses new work; it always opens. Startup warns with
-the count and the limit, and `resource_ownership.ended_custody` in the system
-report shows both, because `unreconciled_custody` leaves these rows out.
+graphs (`resource_custody/ended_processes.rs`).
+
+Since 2026-12-24 that start also settles those direct sources and read domains
+in the journal, all in one transaction. Until then every crash left one row for
+each open direct play and one for their read domain, and the rows used up the
+journal's limit of 1,024 active obligations for good. The rows are ordinary
+physical settlements, because an older release refuses a journal that settles
+with a proof it does not know. They record the kernel's close of a dead daemon's
+descriptor as `actual_owned_close`, so only the log tells who wrote them.
+
+No ordinary settlement fits a planning graph that a reboot ended. The journal
+keeps its rows unsettled, every start derives the answer again, and they still
+count toward the limit. At that limit the journal refuses new work; it always
+opens. Startup warns with the count and the limit, and
+`resource_ownership.ended_custody` in the system report shows both, because
+`unreconciled_custody` leaves these rows out.
 Every proof from a later daemon relies on `.plurxd.lock`: a later daemon on the
 same data directory proves that the earlier one let go of the lock, and so
 ended. A data directory on a filesystem without working locks is unsafe. Two

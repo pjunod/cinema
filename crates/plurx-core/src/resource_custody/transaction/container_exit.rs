@@ -116,7 +116,8 @@ pub(in crate::resource_custody) fn close_proven(
     close(storage, current.owner_id, closure, proven, remove)
 }
 
-fn record(
+/// The operation of one row that a restarted daemon writes about an ended one.
+pub(super) fn record(
     tx: &Transaction<'_>,
     operation: Uuid,
     closure: &Closure,
@@ -129,7 +130,9 @@ fn record(
     insert_operation(tx, operation, &request_digest(&request)?, result)
 }
 
-fn settle(
+/// Write the settlement of `closure`, under the validation that any other
+/// writer's settlement gets.
+pub(super) fn settle(
     tx: &Transaction<'_>,
     manifest: &v2::Manifest,
     closure: &Closure,
