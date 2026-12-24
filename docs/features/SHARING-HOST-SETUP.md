@@ -1,6 +1,6 @@
 # Sharing host setup — configure the private connection when sharing is enabled
 
-**Status:** native source implemented; broader qualification open · **Updated:** 2026-12-18
+**Status:** native source implemented; broader qualification open · **Updated:** 2026-12-24
 
 Companion to [the sharing implementation](SHARED-LIBRARIES-IMPLEMENTATION.md)
 (peer authority and transport) and [operations](../OPERATIONS.md#sharing-cinema-addresses--set-up-before-creating-invitations)
@@ -157,6 +157,40 @@ grows with the cluster. One QR code holds 2331 bytes at medium error correction
 and 2953 at low; web, iOS and Android use low correction only for an invitation
 that does not fit at medium. Long node names can still exceed 2953 bytes, and
 then only the invitation text is offered.
+
+### Compact QR payload — readers first, drawn in a later release
+
+The v1 text wraps base64 in base64, which costs most of that room. A second
+form exists only inside a QR code:
+
+```
+cinema-connect-qr1:<invitation JSON>
+<network JSON>
+```
+
+It is the raw JSON of the `cinema-connect-v1` text on two lines. A synthetic
+four-node invitation with 50-character Tailscale codes takes 1,731 bytes
+instead of 2,854, so it fits at medium correction (`invitation_qr` in
+`tests/sharing/protocol-cases.json`; no real invitation was measured).
+
+**Built 2026-12-24: every scanner reads it.** Web, iOS and Android camera
+scans and image uploads refuse more than 2,953 bytes (the most one QR code
+holds), restore the v1 text and hand that to the existing v1 checks. The
+draft, the copied text and every API request stay v1, and pasted text must be
+v1. Only printable ASCII is accepted, because QR decoders guess differently
+at the encoding of anything else. **Nothing draws the form yet.**
+
+**Later release: draw it.** An app from before this reader refuses the compact
+form, so switch only once the web, iOS and Android releases that read it are
+the ones recipients run. Then, on each of the three clients:
+
+1. Derive the QR text from the `cinema-connect-v1` text on the screen; never
+   build the two separately. A `cinema-share-v1` text stays as it is.
+2. Escape every character outside printable ASCII in the invitation JSON as
+   `\uXXXX`. The server reads that as the same name.
+3. Read the result back with the scanner's own function. If the name needed
+   no escaping it must equal the v1 text exactly; otherwise draw the v1 text.
+4. Keep the correction rule above, medium first, and keep copying v1.
 
 The legacy `cinema-share-v1` format remains readable. Callers explicitly using
 `include_network: false` retain the already-connected private-network path.

@@ -822,6 +822,52 @@ mod connection_invitation_tests {
         invitation.network[0].ts_fqdn = "other.tail123.ts.net".into();
         assert!(invitation.encode().is_err());
     }
+    /// `tests/sharing/protocol-cases.json` `invitation_qr`: the QR-only compact
+    /// form the web, Swift and Kotlin scanners read is this encoder's own JSON
+    /// without its two base64 layers, so each restores the text byte for byte.
+    #[test]
+    fn combined_invitation_matches_the_compact_qr_rows() {
+        use base64::Engine;
+        let decode = |text: &str| {
+            String::from_utf8(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(text)
+                    .expect("fixture base64"),
+            )
+            .expect("fixture text")
+        };
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/sharing/protocol-cases.json"))
+                .expect("synthetic sharing fixture");
+        let rows = fixture["invitation_qr"]["accepted"]
+            .as_array()
+            .expect("accepted rows");
+        assert!(!rows.is_empty());
+        for row in rows {
+            let text = Secret::from_cleartext(row["invitation"].as_str().expect("text").into());
+            let parsed = ConnectionInvitation::parse(&text).expect("fixture invitation");
+            assert_eq!(
+                parsed.encode().expect("combined invitation").expose(),
+                text.expose()
+            );
+            let inner = Invitation::parse(&parsed.invitation).expect("inner invitation");
+            // An escaped name is the one spelling the server reads but does not write.
+            assert_eq!(
+                inner.encode().expect("inner invitation").expose() == parsed.invitation.expose(),
+                row["server_spelling"].as_bool().expect("server_spelling")
+            );
+            let wire = decode(&text.expose()["cinema-connect-v1:".len()..]);
+            let (invitation, network) = wire
+                .strip_prefix("{\"version\":1,\"invitation\":\"cinema-share-v1:")
+                .and_then(|rest| rest.strip_suffix('}'))
+                .and_then(|rest| rest.split_once("\",\"network\":"))
+                .expect("envelope field order");
+            assert_eq!(
+                row["qr"],
+                format!("cinema-connect-qr1:{}\n{network}", decode(invitation))
+            );
+        }
+    }
     #[test]
     fn combined_invitation_rejects_oversize_nested_and_unknown_wire_data() {
         use base64::Engine;
