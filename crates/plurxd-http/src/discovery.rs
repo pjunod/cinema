@@ -2,7 +2,8 @@
 use std::future::Future;
 
 use anyhow::Context;
-use plurx_core::store::{keys, AppliedView, StoreError};
+use plurx_core::error::StoreError;
+use plurx_core::store::{keys, AppliedView};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
