@@ -176,11 +176,10 @@ by this milestone.
 A generated certificate also names `cluster.advertise_host` when that is set,
 because the node's client origin does
 ([Cluster ingress, drain, and recovery](#cluster-ingress-drain-and-recovery)).
-The stored `sans` do not show it; the active certificate's names do. A
-certificate generated before `advertise_host` was set, or by an older release,
-keeps serving without the name and logs a warning at startup: replace it as
-below to gain the name. A certificate that names a previous `advertise_host`
-is a SAN change and must be replaced before HTTPS starts again.
+The stored `sans` do not show it; the active certificate's names do. Setting,
+changing or clearing `advertise_host` later never stops HTTPS and never
+replaces the certificate. While the certificate does not name the current
+host, the node logs a warning at startup: replace it as below to gain the name.
 
 Generated certificates retain the exact leaf and key through restart and
 off/on. They last 365 days and never renew silently. If expiry or SAN changes
@@ -1751,6 +1750,10 @@ The reverse order is safe: a learner still on the old binary is refused by the
 same check the moment the voters move ahead of *it*, and the same fix applies —
 move the learner forward. Either way the fix is forward, so keep the voters at
 or ahead of every learner.
+
+The same order covers additions that do not raise the schema version. A learner
+that needs a membership table or column no voter has installed yet refuses to
+start and names it in a warning; it too starts once a voter is upgraded.
 
 ### Measuring page-route latency
 

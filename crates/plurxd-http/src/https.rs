@@ -59,8 +59,9 @@ impl Identity {
     /// first-enable intent. Disabled HTTPS never opens retained material.
     ///
     /// A generated identity also names `advertise_host`
-    /// (`cluster.advertise_host`). One generated without it stays valid and is
-    /// never replaced here: the operator replaces it to gain the name.
+    /// (`cluster.advertise_host`). One generated without it, or while the node
+    /// advertised another host, stays valid with a warning and is never
+    /// replaced here: the operator replaces it to gain the name.
     pub fn load_for_host(
         settings: &HttpsConfig,
         advertise_host: &str,
@@ -104,8 +105,8 @@ impl Identity {
                 "managed HTTPS identity must contain exactly one certificate and private key"
             );
             let identity = Self::from_pem(&blocks[0].1, &blocks[1].1, now, "generated")?;
-            let unadvertised = identity.facts.sans == settings.sans;
-            if unadvertised && identity.facts.sans != sans {
+            anyhow::ensure!(names_settings_and_at_most_one_host(&identity.facts.sans, &settings.sans), "managed HTTPS SANs differ from desired SANs; stop, edit intent/revision, back up/remove identity.pem, restart and re-trust");
+            if !sans.iter().all(|san| identity.facts.sans.contains(san)) {
                 tracing::warn!(
                     advertise_host,
                     "the generated HTTPS certificate does not name cluster.advertise_host, so \
@@ -113,7 +114,6 @@ impl Identity {
                      remove identity.pem, restart and re-trust, or set cluster.client_url"
                 );
             }
-            anyhow::ensure!(unadvertised || identity.facts.sans == sans, "managed HTTPS SANs differ from desired SANs; stop, edit intent/revision, back up/remove identity.pem, restart and re-trust");
             Ok(Some(identity))
         } else {
             let chain = read_regular(&settings.cert_file, false, false)
@@ -389,6 +389,12 @@ fn validate_managed_directory(directory: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// Whether a generated certificate still fits its settings: it carries exactly
+/// the stored SANs, or those and one more name, the host the node advertised
+/// when the certificate was generated. Both lists are sorted and unique.
+fn names_settings_and_at_most_one_host(certificate: &[String], settings: &[String]) -> bool {
+    certificate.len() <= settings.len() + 1 && settings.iter().all(|san| certificate.contains(san))
+}
 fn generate_bundle(sans: &[String], now: i64) -> Result<Zeroizing<Vec<u8>>> {
     let key = rcgen::KeyPair::generate().context("cannot generate HTTPS signing key")?;
     let mut params = rcgen::CertificateParams::new(sans.to_vec())
@@ -466,10 +472,23 @@ mod tests {
                 .sha256,
             advertised.facts.sha256
         );
-        assert!(
-            load(&dir, "media2.lan").is_err(),
-            "a name the certificate no longer needs is an explicit replacement"
-        );
+        // A changed or cleared host never stops HTTPS or replaces the identity.
+        for host in ["media2.lan", ""] {
+            let kept = load(&dir, host)
+                .expect("synthetic HTTPS fixture")
+                .expect("synthetic HTTPS fixture");
+            assert_eq!(kept.facts.sha256, advertised.facts.sha256, "{host}");
+            assert!(!kept.facts.sans.contains(&"media2.lan".to_owned()));
+        }
+        // Two names beyond the stored SANs are a SAN change, as is a missing one.
+        let named = directory();
+        let mut wider = settings.clone();
+        wider.sans.push("media3.lan".into());
+        wider.sans.sort();
+        Identity::load_for_host(&wider, "media1.lan", named.path(), NOW, true)
+            .expect("synthetic HTTPS fixture");
+        assert!(load(&named, "media1.lan").is_err());
+        assert!(Identity::load_for_host(&wider, "media1.lan", dir.path(), NOW, true).is_err());
         // An identity from before the node advertised a host keeps serving.
         let older = directory();
         let first = load(&older, "")

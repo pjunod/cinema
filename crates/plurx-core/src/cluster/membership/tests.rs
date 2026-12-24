@@ -7557,6 +7557,47 @@ fn the_capability_proof_can_only_be_skipped_by_a_validation_build() {
     );
 }
 
+/// Every role publishes its client origin at startup, so a promoted learner is
+/// listed without a restart, but only after its schema step; never during
+/// pending clock observation, before an upgrading voter has the table.
+#[test]
+fn every_role_publishes_its_client_origin_after_its_schema_step() {
+    let source = production_source();
+    let method = |start: &str, end: &str| {
+        source
+            .split_once(start)
+            .expect("method start")
+            .1
+            .split_once(end)
+            .expect("method end")
+            .0
+            .to_owned()
+    };
+    for body in [
+        method(
+            "    async fn initialize(&self)",
+            "    async fn require_learner_schema(",
+        ),
+        method(
+            "    async fn initialize_startup(",
+            "    async fn construct_replicated(",
+        ),
+    ] {
+        assert_eq!(body.matches("self.publish_client_origin()").count(), 1);
+        let (branch, common) = body
+            .split_once("\n        }\n")
+            .expect("the end of the role branch");
+        assert!(branch.contains("self.require_learner_schema()"));
+        assert!(branch.contains("self.install_membership_schema"));
+        assert!(common.contains("self.publish_client_origin()"));
+    }
+    assert!(!method(
+        "    pub async fn clock_observation(",
+        "    pub async fn require_clock_observation_identity("
+    )
+    .contains("publish_client_origin"));
+}
+
 /// This module's own source, so a text-shape assertion cannot be satisfied
 /// by the string literal that states it.
 fn production_source() -> String {

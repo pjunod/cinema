@@ -5574,7 +5574,7 @@ impl MembershipManager {
     ) -> Result<(), MembershipError> {
         let inner = self.replicated_inner()?;
         if inner.role.is_learner() {
-            self.require_membership_schema().await?;
+            self.require_learner_schema().await?;
         } else {
             self.install_membership_schema_only_admitted(Some(original))
                 .await?;
@@ -5724,7 +5724,7 @@ impl MembershipManager {
             // safe. It still has to prove the cluster's membership schema is
             // one it understands, so it takes the read and refuses on a
             // mismatch rather than skipping the question.
-            self.require_membership_schema().await?;
+            self.require_learner_schema().await?;
         } else {
             self.install_membership_schema().await?;
         }
@@ -5733,6 +5733,24 @@ impl MembershipManager {
         self.refresh_activity_public_keys().await?;
         self.publish_http_url().await?;
         self.publish_client_origin().await
+    }
+
+    /// [`Self::require_membership_schema`], and the client-origin table the
+    /// roster reads. Only for a learner: an upgrading voter meets the shared
+    /// check before the point where it installs this table itself.
+    async fn require_learner_schema(&self) -> Result<(), MembershipError> {
+        self.require_membership_schema().await?;
+        let (table, column) = ("cluster_node_client_origin", "origin");
+        if !self.membership_column_exists(table, column).await? {
+            tracing::warn!(
+                table,
+                column,
+                "refusing to start: no voter has installed a membership table this binary \
+                 requires; upgrade a voter first"
+            );
+            return Err(MembershipError::Incompatible);
+        }
+        Ok(())
     }
 
     async fn require_membership_schema(&self) -> Result<(), MembershipError> {
@@ -5755,7 +5773,10 @@ impl MembershipManager {
         // heartbeat as an opaque `no such column: role`, which tells an
         // operator nothing about what to do.
         for column in MEMBERSHIP_ADDITIVE_COLUMNS {
-            if !self.membership_column_exists(column).await? {
+            if !self
+                .membership_column_exists(column.table, column.column)
+                .await?
+            {
                 tracing::warn!(
                     table = column.table,
                     column = column.column,
@@ -5771,7 +5792,8 @@ impl MembershipManager {
     /// Whether one additive membership column is present in replicated SQL.
     async fn membership_column_exists(
         &self,
-        column: &AdditiveColumn,
+        table: &str,
+        column: &str,
     ) -> Result<bool, MembershipError> {
         let inner = self.replicated_inner()?;
         let rows = inner
@@ -5779,7 +5801,7 @@ impl MembershipManager {
             .query_consistent_map::<CountRow, _>(
                 "membership_column_exists",
                 "SELECT COUNT(*) AS count FROM pragma_table_info($1) WHERE name = $2",
-                params!(column.table, column.column),
+                params!(table, column),
             )
             .await?;
         Ok(rows.first().is_some_and(|row| row.count > 0))
@@ -5808,7 +5830,10 @@ impl MembershipManager {
         for _ in 0..3 {
             let mut pending = Vec::new();
             for column in MEMBERSHIP_ADDITIVE_COLUMNS {
-                if !self.membership_column_exists(column).await? {
+                if !self
+                    .membership_column_exists(column.table, column.column)
+                    .await?
+                {
                     pending.push((column.statement.to_owned(), params!()));
                 }
             }
@@ -7656,6 +7681,8 @@ impl MembershipManager {
 
     /// Publish where household clients reach this node, or withdraw it. Once
     /// at startup, like the HTTP URL: every input applies only at a restart.
+    /// A learner publishes too, so a promotion needs no further write; the
+    /// roster rule keeps it from clients until it is a voter.
     /// Never during pending clock observation, which precedes both this
     /// node's schema work and its right to be offered to clients.
     async fn publish_client_origin(&self) -> Result<(), MembershipError> {
