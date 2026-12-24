@@ -289,9 +289,9 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
             self.assertIn(f"{name}={value}" if " " not in value else f"'{name}={value}'", block)
 
     UNITS_JOB = (".forgejo/workflows/rust-units.yml", "shard")
-    UNITS_VM_CAPS = {"--memory": "4096m", "--memory-swap": "4096m", "--cpus": "3",
+    UNITS_VM_CAPS = {"--memory": "3072m", "--memory-swap": "3072m", "--cpus": "3",
                      "--cpuset-cpus": "0-2", "--pids-limit": "4096"}
-    UNITS_VM_EFFECTIVE = {"memory.max": "4294967296", "memory.swap.max": "0",
+    UNITS_VM_EFFECTIVE = {"memory.max": "3221225472", "memory.swap.max": "0",
                           "cpu.max": "300000 100000", "cpuset.cpus.effective": "0-2",
                           "pids.max": "4096"}
 

@@ -5189,6 +5189,10 @@ pub struct Activity {
     pub detail: Option<String>,
     /// 0–100 when a meaningful percentage exists.
     pub percent: Option<u8>,
+    /// How many viewers or jobs a summary row stands for, so a client can add
+    /// rows up without reading its label. Absent on rows about one thing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
 }
 
 /// Result of the optional clustered half of an activity read. Ordinary
@@ -6019,10 +6023,7 @@ pub async fn activity(
             .sum::<usize>(),
         PeerActivityRead::LocalOnly | PeerActivityRead::DirectoryUnavailable => 0,
     };
-    let local = state.transcode.active_sessions().await
-        + state.streams.list().len()
-        + state.direct_plays.list().len();
-    let streams = local.saturating_add(remote);
+    let streams = local_streams(&state).await.saturating_add(remote);
     let live_tv = clustered_live_tv(state.live_tv.activities(), &peers);
     activities.retain(|activity| activity.kind != "live_tv");
     if !live_tv.is_empty() {
@@ -6035,12 +6036,12 @@ pub async fn activity(
             ),
             detail: None,
             percent: None,
+            count: Some(live_tv.len()),
         });
     }
 
-    // The historical local HLS-only summary would double count clustered
-    // streams. Replace it with the complete direct/remux/HLS total while
-    // retaining the established scan -> stream -> background-work ordering.
+    // The local row counts this node only. Replace it with the cluster total
+    // while retaining the established scan -> stream -> background-work order.
     activities.retain(|activity| activity.kind != "stream");
     if streams > 0 {
         let channel_context = crate::http::library_channels::active_contexts(
@@ -6068,6 +6069,7 @@ pub async fn activity(
                 },
                 detail: stream_detail,
                 percent: None,
+                count: Some(streams),
             },
         );
     }
@@ -6079,6 +6081,7 @@ pub async fn activity(
                 label: "Activity incomplete".to_owned(),
                 detail: Some(detail),
                 percent: None,
+                count: None,
             },
         );
     }
@@ -6088,14 +6091,21 @@ pub async fn activity(
 
 /// The header pill's count of durable background jobs running anywhere in
 /// the cluster: one grouped count over the shared queue, the same read the
-/// Background jobs page makes. `None` when nothing runs or the queue cannot
-/// be read; the pill is a hint and must not fail the indicator.
+/// Background jobs page makes. `None` when nothing runs. A queue that cannot
+/// be read must not fail the indicator, but it is not an idle one either, so
+/// it says the picture is incomplete.
 async fn background_jobs_activity(state: &AppState) -> Option<Activity> {
     let counts = match state.store.job_counts(crate::state::clock_ms()).await {
         Ok(counts) => counts,
         Err(error) => {
             tracing::debug!(%error, "background job counts unavailable for the activity pill");
-            return None;
+            return Some(Activity {
+                kind: "cluster_degraded",
+                label: "Activity incomplete".to_owned(),
+                detail: Some("Background jobs could not be counted".to_owned()),
+                percent: None,
+                count: None,
+            });
         }
     };
     running_jobs_activity(&counts)
@@ -6118,6 +6128,7 @@ fn running_jobs_activity(
         },
         detail: None,
         percent: None,
+        count: usize::try_from(running).ok(),
     })
 }
 
@@ -6139,6 +6150,14 @@ fn dvr_activity_detail(recording: &crate::live_tv::dvr::DvrActivity) -> String {
     format!("{} · {minutes} min left", channel.trim())
 }
 
+/// Every stream this node is delivering: HLS sessions, remuxes and direct
+/// plays, the same rows Activity lists as deliveries.
+async fn local_streams(state: &AppState) -> usize {
+    state.transcode.active_sessions().await
+        + state.streams.list().len()
+        + state.direct_plays.list().len()
+}
+
 async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
     let mut activities = Vec::new();
 
@@ -6151,6 +6170,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             label: format!("Recording {}", recording.title),
             detail: Some(dvr_activity_detail(&recording)),
             percent: recording.percent,
+            count: None,
         });
     }
 
@@ -6165,6 +6185,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             },
             detail: None,
             percent: None,
+            count: Some(live_tv.len()),
         });
     }
 
@@ -6213,10 +6234,11 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             label,
             detail,
             percent,
+            count: None,
         });
     }
 
-    let streams = state.transcode.active_sessions().await;
+    let streams = local_streams(state).await;
     if streams > 0 {
         let channel_context = crate::http::library_channels::active_contexts(
             &state.transcode.active_session_ids().await,
@@ -6241,6 +6263,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             },
             detail,
             percent: None,
+            count: Some(streams),
         });
     }
 
@@ -6257,6 +6280,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             // report a percentage and inventing one would be a lie that reads
             // like a measurement.
             percent: None,
+            count: None,
         });
     }
 
@@ -6289,6 +6313,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
                 ))
             },
             percent: (!sending).then_some(work.percent).flatten(),
+            count: None,
         });
     }
 
@@ -6298,6 +6323,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             label,
             detail,
             percent: None,
+            count: None,
         });
     }
 

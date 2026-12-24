@@ -21580,6 +21580,16 @@ async fn a_direct_play_is_one_viewer_however_many_ranges_it_takes() {
         "the sessions array still means HLS sessions: {page}"
     );
 
+    // The header pill counts viewers, so a direct play is one of them.
+    let (_, pill) = call(&app, get("/api/v1/activity", Some(&admin))).await;
+    let watching = pill
+        .as_array()
+        .expect("activities")
+        .iter()
+        .find(|row| row["kind"] == "stream")
+        .expect("a direct play is somebody watching");
+    assert_eq!(watching["count"], 1, "{pill}");
+
     // Two beats of silence is a quiet player, not a gone one.
     state
         .direct_plays
