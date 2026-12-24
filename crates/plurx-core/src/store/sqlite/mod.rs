@@ -258,6 +258,11 @@ const _: () = assert!(migration_is(
     MAINTENANCE_INDEXES_VERSION,
     super::background_job_maintenance_indexes::SCHEMA
 ));
+const QUEUE_UPKEEP_VERSION: i64 = 175;
+const _: () = assert!(migration_is(
+    QUEUE_UPKEEP_VERSION,
+    super::background_queue_upkeep::SCHEMA
+));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
     super::source_leases::JOB_RESOURCES_MIGRATION
@@ -1615,6 +1620,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v174: watch-signal object set version 3: a `holder` only for a regular
     // episode, never a special Curator refuses.
     super::watch_signal::SQLITE_V3_MIGRATION,
+    // v175: the queue maintenance write visits only the rows a reader found.
+    super::background_queue_upkeep::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

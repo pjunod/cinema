@@ -1883,6 +1883,9 @@ mod tests {
             // v174 replaces two watch-signal triggers. The shared binge v3
             // rewind steps it back first.
             "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, 3)",
+            // v175 adds the queue upkeep command. The shared watch-signal v3
+            // rewind drops it first.
+            "CREATE TABLE queue_upkeep_commands",
         ];
 
         assert!(

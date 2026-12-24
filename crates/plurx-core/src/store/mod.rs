@@ -114,6 +114,7 @@ pub(crate) mod apply_indexes;
 mod background_job_dispatch;
 mod background_job_maintenance_indexes;
 mod background_job_waiter_indexes;
+mod background_queue_upkeep;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;

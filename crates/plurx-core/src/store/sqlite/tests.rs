@@ -908,8 +908,9 @@ async fn v6_rebuild_preserves_everything() {
     // version 3).
     // v174 sends holders only for regular episodes (watch-signal object set
     // version 3).
+    // v175 tells the queue maintenance write which rows are due.
     assert_eq!(
-        version, 174,
+        version, 175,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

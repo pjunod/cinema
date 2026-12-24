@@ -1457,11 +1457,25 @@ pub(super) fn rewind_watch_signals_to_v168(conn: &rusqlite::Connection) {
     .expect("remove watch signals");
 }
 
+/// Remove the v175 queue upkeep command. Its table keeps no rows, and dropping
+/// it drops its triggers.
+fn rewind_queue_upkeep_to_v174(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("queue upkeep ordinal");
+    if version != 175 {
+        return;
+    }
+    conn.execute_batch("DROP TABLE queue_upkeep_commands; PRAGMA user_version=174;")
+        .expect("remove the queue upkeep command");
+}
+
 /// Step the v174 watch-signal object set (version 3) back: its insert and
 /// update triggers go and the marker returns to version 2. The version-2
 /// bodies are not restored, because every caller continues past v171, whose
 /// rewind drops them; triggers hold no data.
 fn rewind_watch_signal_v3_to_v173(conn: &rusqlite::Connection) {
+    rewind_queue_upkeep_to_v174(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("watch signal v3 ordinal");
@@ -2244,7 +2258,8 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: binge and watch signals
+    // Rewind appended extensions in reverse order: the queue upkeep command
+    // (v175), binge and watch signals
     // (v174 through v169), the queue maintenance indexes (v168), unconfirmed
     // bindings (v167), the DV active-area table (v166), the waiter consumer
     // index (v165), the subtitle scheduling indexes (v164, v163), native

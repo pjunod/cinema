@@ -6956,7 +6956,19 @@ LIMIT 1
         {
             return Ok(reconciled || refreshed);
         }
-        self.queue_sql(MAINTENANCE_SQL.to_owned(), request, true, true)
+        let due = self
+            .queue_sql(
+                super::background_queue_upkeep::CANDIDATES_SQL.to_owned(),
+                request.clone(),
+                false,
+                false,
+            )
+            .await?;
+        let (command, request) = match due.into_iter().next() {
+            Some(request) => (super::background_queue_upkeep::UPKEEP_SQL, request),
+            None => (MAINTENANCE_SQL, request),
+        };
+        self.queue_sql(command.to_owned(), request, true, true)
             .await?;
         Ok(true)
     }
