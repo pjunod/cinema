@@ -46,8 +46,7 @@ impl GrowingActivity {
         now.saturating_duration_since(*self.0.lock().expect("Source growing activity"))
     }
     pub(crate) fn expired_at(&self, now: Instant) -> bool {
-        self.idle_at(now)
-            >= Duration::from_millis(u64::from(GROWING_LEASE_TIMEOUT_MS))
+        self.idle_at(now) >= Duration::from_millis(u64::from(GROWING_LEASE_TIMEOUT_MS))
     }
 }
 

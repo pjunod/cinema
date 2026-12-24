@@ -19,8 +19,8 @@ use plurx_core::metadata::genres::GenreBackfillReport;
 use plurx_core::store::{keys, Store};
 use serde::{Deserialize, Serialize};
 
-use super::auth::LoginResponse;
 use super::activity_shared::SharedPlayback;
+use super::auth::LoginResponse;
 use super::error::ApiError;
 use super::extract::{AdminUser, AuthUser};
 use super::internal_activity::{
@@ -5270,13 +5270,13 @@ impl ClusterDelivery {
         // A peer's session rows stop by their one-way session id, as local
         // ones do; a sessionless row carries its own handle (or none, from a
         // peer that predates it, which then offers no Stop).
-        let (stop_kind, stop_id) =
-            match (&delivery.shared, &delivery.stop_id, &delivery.session_id) {
-                (Some(shared), _, _) => (Some("shared"), Some(shared.stop_id.clone())),
-                (None, Some(stop_id), _) => (Some("direct"), Some(stop_id.clone())),
-                (None, None, Some(session_id)) => (Some("session"), Some(session_id.clone())),
-                (None, None, None) => (None, None),
-            };
+        let (stop_kind, stop_id) = match (&delivery.shared, &delivery.stop_id, &delivery.session_id)
+        {
+            (Some(shared), _, _) => (Some("shared"), Some(shared.stop_id.clone())),
+            (None, Some(stop_id), _) => (Some("direct"), Some(stop_id.clone())),
+            (None, None, Some(session_id)) => (Some("session"), Some(session_id.clone())),
+            (None, None, None) => (None, None),
+        };
         Self {
             stop_kind,
             stop_id,

@@ -88,10 +88,7 @@ fn a_shared_row_crosses_the_peer_wire_without_a_stop_id_an_older_node_refuses() 
     assert!(decoded.shared.expect("facts").bounded());
 
     let mut older = wire;
-    older
-        .as_object_mut()
-        .expect("row object")
-        .remove("shared");
+    older.as_object_mut().expect("row object").remove("shared");
     let decoded: ActivityDelivery = serde_json::from_value(older).expect("an older peer's row");
     assert!(decoded.shared.is_none());
     assert!(
@@ -105,13 +102,34 @@ fn shared_facts_from_a_peer_are_bounded() {
     let good = shared("3F9A000000000001");
     assert!(good.bounded());
     for bad in [
-        SharedPlayback { stop_id: "direct-1".into(), ..good.clone() },
-        SharedPlayback { viewer: "3F9A".into(), ..good.clone() },
-        SharedPlayback { viewer: "<b>3F9A000000<".into(), ..good.clone() },
-        SharedPlayback { title: "x".repeat(MAX_TITLE_BYTES + 1), ..good.clone() },
-        SharedPlayback { recipient_name: "x".repeat(MAX_USER_BYTES + 1), ..good.clone() },
-        SharedPlayback { library: Some("x".repeat(MAX_USER_BYTES + 1)), ..good.clone() },
-        SharedPlayback { upgrade: Some("x".repeat(MAX_UPGRADE_BYTES + 1)), ..good },
+        SharedPlayback {
+            stop_id: "direct-1".into(),
+            ..good.clone()
+        },
+        SharedPlayback {
+            viewer: "3F9A".into(),
+            ..good.clone()
+        },
+        SharedPlayback {
+            viewer: "<b>3F9A000000<".into(),
+            ..good.clone()
+        },
+        SharedPlayback {
+            title: "x".repeat(MAX_TITLE_BYTES + 1),
+            ..good.clone()
+        },
+        SharedPlayback {
+            recipient_name: "x".repeat(MAX_USER_BYTES + 1),
+            ..good.clone()
+        },
+        SharedPlayback {
+            library: Some("x".repeat(MAX_USER_BYTES + 1)),
+            ..good.clone()
+        },
+        SharedPlayback {
+            upgrade: Some("x".repeat(MAX_UPGRADE_BYTES + 1)),
+            ..good
+        },
     ] {
         assert!(!bad.bounded(), "{bad:?}");
     }

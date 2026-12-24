@@ -84,8 +84,8 @@ impl SourceViewerPayload {
             return None;
         };
         let current = self.state.lock().expect("Source worker state");
-        let published = matches!(current.start, Some(Ok(_)))
-            || matches!(current.direct_start, Some(Ok(_)));
+        let published =
+            matches!(current.start, Some(Ok(_))) || matches!(current.direct_start, Some(Ok(_)));
         if !published || current.finished || current.retirement_requested {
             return None;
         }

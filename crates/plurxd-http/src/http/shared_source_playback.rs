@@ -4687,10 +4687,10 @@ async fn build_real_source_start_fixture_with_custody(
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 #[path = "shared_source_activity_tests.rs"]
 mod activity_tests;
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 #[path = "sharing_source_adapter_tests.rs"]
