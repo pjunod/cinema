@@ -380,6 +380,8 @@ struct EpisodeCard: View {
     var width: CGFloat = shelfLandscapeWidth
     var isStarting = false
     var remoteShelf: String? = nil
+    /// The episode's binge state, when its show has a plan.
+    var badge: BingeBadge? = nil
     let onPlay: () -> Void
 
     var body: some View {
@@ -393,20 +395,12 @@ struct EpisodeCard: View {
             .posterButtonStyle()
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(episodeCardPlayAccessibilityLabel(item))
-            .accessibilityValue(tvEpisodeCardAccessibilityValue(item, isStarting: isStarting))
+            .accessibilityValue(withBingeBadge(tvEpisodeCardAccessibilityValue(item, isStarting: isStarting)))
             .accessibilityIdentifier("episode-card:\(item.id)")
             .modifier(RemoteEpisodePlayModifier(shelf: remoteShelf, item: item, onPlay: onPlay))
-            // Select plays; a long press offers the details page. One focus
-            // stop per episode instead of a second button under every card.
-            .contextMenu {
-                Button {
-                    navigation.navigate(to: .item(item.id))
-                } label: {
-                    Label("Episode details", systemImage: "info.circle")
-                }
-                .accessibilityLabel(episodeCardDetailsAccessibilityLabel(item))
-                .accessibilityIdentifier("episode-details:\(item.id)")
-            }
+            // Select plays; a long press offers the details page and the rest.
+            // One focus stop per episode, not a second button under each card.
+            .titleQuickActions(item, pressPlays: true)
         }
         .frame(width: width, alignment: .leading)
         // The phone remote's details key stays registered and still
@@ -442,10 +436,11 @@ struct EpisodeCard: View {
                 .buttonStyle(.plain)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(episodeCardDetailsAccessibilityLabel(item))
-                .accessibilityValue(episodeCardDetailsAccessibilityValue(item))
+                .accessibilityValue(withBingeBadge(episodeCardDetailsAccessibilityValue(item)))
             }
         }
         .frame(width: width, alignment: .leading)
+        .titleQuickActions(item, pressPlays: true)
         #endif
     }
 
@@ -541,8 +536,20 @@ struct EpisodeCard: View {
                 .lineLimit(1)
 
             EpisodeMediaSummary(badges: episodeMediaSummaryBadges(item))
+
+            if let badge {
+                BingeEpisodeBadgeView(badge: badge)
+                    .accessibilityIdentifier("binge-badge:\(item.id)")
+            }
         }
         .frame(width: width, alignment: .leading)
+    }
+
+    /// The card is one accessibility element, so its binge state is part of
+    /// the value it reads.
+    private func withBingeBadge(_ value: String) -> String {
+        guard let badge else { return value }
+        return value.isEmpty ? badge.text : value + ", " + badge.text
     }
 
     private func perform(_ action: EpisodeCardAction) {
@@ -764,6 +771,8 @@ struct MediaRow: View {
     var landscapeCopyStyle: LandscapeCardCopyStyle = .plain
     var startingEpisodeID: Int?
     var onPlayEpisode: ((Item) -> Void)?
+    /// An episode's binge badge, matched by number from the show's plan.
+    var episodeBadge: ((Item) -> BingeBadge?)? = nil
 
     var body: some View {
         if !items.isEmpty || destination != nil {
@@ -812,6 +821,7 @@ struct MediaRow: View {
                                 }
                                 .id(item.id)
                                 .posterButtonStyle()
+                                .titleQuickActions(item)
                                 .modifier(RemoteShelfItemModifier(shelf: remoteShelf, item: item))
                             case .landscape:
                                 NavigationLink(value: Route.item(item.id)) {
@@ -824,6 +834,7 @@ struct MediaRow: View {
                                 }
                                 .id(item.id)
                                 .posterButtonStyle()
+                                .titleQuickActions(item)
                                 .modifier(RemoteShelfItemModifier(shelf: remoteShelf, item: item))
                             case .episode:
                                 EpisodeCard(
@@ -834,6 +845,7 @@ struct MediaRow: View {
                                         itemID: item.id
                                     ),
                                     remoteShelf: remoteShelf,
+                                    badge: episodeBadge?(item),
                                     onPlay: { onPlayEpisode?(item) }
                                 ).id(item.id)
                             }

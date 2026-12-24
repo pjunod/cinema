@@ -797,6 +797,10 @@ struct DetailView: View {
     /// Set once, the first time this item's detail lands. See the `.task`.
     @State private var hasClaimedTVFocus = false
     #endif
+    /// The show's binge plan, read for its show, season and episode pages.
+    @StateObject private var binge = BingeShowModel()
+    @StateObject private var bingeDialogs = BingeDialogController()
+    @Environment(\.scenePhase) private var bingeScenePhase
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -841,6 +845,12 @@ struct DetailView: View {
             #endif
         }
         .background(Palette.bg.ignoresSafeArea())
+        // Read while the page is on screen and the app is in front; the task
+        // ends (and the poll with it) when either stops being true.
+        .task(id: BingePollKey(showId: detail.flatMap(Self.bingeShowId), active: bingeScenePhase == .active)) {
+            await pollBinge()
+        }
+        .bingeDialogHost(bingeDialogs) { [binge] _, outcome in await Self.bingeDialogSettled(outcome, binge: binge) }
 
         .onAppear { updateRemoteDetailOrder() }
         .onChange(of: remoteDetailKeys) { _, _ in updateRemoteDetailOrder() }
@@ -868,6 +878,9 @@ struct DetailView: View {
         .toolbar(.hidden, for: .tabBar)
         #endif
         .task(id: itemId) {
+            // Taken before anything can fail or be cancelled: a request that
+            // could not play now must not play when the title is next opened.
+            let playsOnArrival = remoteNavigation.consumePlaybackRequest(itemId)
             do {
                 #if os(tvOS)
                 let authorizationGeneration = Session.shared.playbackAuthorization.generation
@@ -891,13 +904,13 @@ struct DetailView: View {
                 } else {
                     seriesPlayback = nil
                 }
-                if remoteNavigation.consumePlaybackRequest(itemId) {
+                if playsOnArrival, !Task.isCancelled {
                     if let seriesPlayback { play = seriesPlayback }
                     else if loaded.item.isPlayable, !loaded.item.isBook,
-                            let file = Self.playbackFile(in: loaded, positionMs: loaded.item.watch?.positionMs ?? 0), file.available != false {
-                        let position = loaded.item.watch?.positionMs ?? 0
+                            let file = Self.playbackFile(in: loaded, positionMs: loaded.item.resumeMs), file.available != false {
+                        let position = loaded.item.resumeMs
                         play = primaryPlayContext(item: loaded.item, file: file, durationMs: file.durationMs ?? loaded.item.runtimeMs ?? 0,
-                                                  resumeMs: position, canResume: position > 3_000)
+                                                  resumeMs: position, canResume: position > 0)
                     }
                 }
                 #if os(tvOS)
@@ -939,6 +952,9 @@ struct DetailView: View {
             EnhancementWorkView(jobId: job.id) { workJob = nil }.environmentObject(model)
         }
         #endif
+        .onTitleChange { changed in
+            Task { await refreshAfterChange(to: changed) }
+        }
         .fullScreenCover(item: $play, onDismiss: {
             // Finishing an episode changes Continue Watching and Next Up, and
             // nothing else ever asked the server about it: leaving the player
@@ -1097,6 +1113,7 @@ struct DetailView: View {
             keys += ["detail:watchlist", "detail:favorite"]
         }
         #endif
+        keys += bingeRemoteKeys(detail)
         #if os(tvOS)
         keys += (detail.children ?? []).flatMap { item in
             item.kind == "episode" ? ["detail:children:item:\(item.id)", "detail:children:details:\(item.id)"] : ["detail:children:item:\(item.id)"]
@@ -1427,6 +1444,7 @@ struct DetailView: View {
                     #endif
                 }
                 if let actionError { Text(actionError).foregroundStyle(Palette.accent) }
+                if item.kind == "episode" { BingeSkipControl(binge: binge, itemId: item.id) }
                 if let file {
                     VStack(alignment: .leading, spacing: 16) {
                         HairlineDivider()
@@ -1582,6 +1600,9 @@ struct DetailView: View {
                 .padding(.top, 18)
             }
 
+            bingeStrip(detail)
+                .padding(.top, 18)
+
             if let children = detail.children, !children.isEmpty {
                 MediaRow(
                     title: childrenHeading(item.kind),
@@ -1589,7 +1610,8 @@ struct DetailView: View {
                     items: children,
                     style: Self.seriesChildStyle(for: item.kind),
                     startingEpisodeID: startingEpisodeID,
-                    onPlayEpisode: playEpisodeFromSeason
+                    onPlayEpisode: playEpisodeFromSeason,
+                    episodeBadge: bingeEpisodeBadge
                 )
                     .padding(.top, 18)
             }
@@ -1767,6 +1789,9 @@ struct DetailView: View {
                 .padding(.top, 18)
             }
 
+            bingeStrip(detail)
+                .padding(.top, 18)
+
             if let children = detail.children, !children.isEmpty {
                 MediaRow(
                     title: childrenHeading(item.kind),
@@ -1774,7 +1799,8 @@ struct DetailView: View {
                     items: children,
                     style: Self.seriesChildStyle(for: item.kind),
                     startingEpisodeID: startingEpisodeID,
-                    onPlayEpisode: playEpisodeFromSeason
+                    onPlayEpisode: playEpisodeFromSeason,
+                    episodeBadge: bingeEpisodeBadge
                 )
                     .padding(.top, 18)
             }
@@ -1866,6 +1892,9 @@ struct DetailView: View {
                             .foregroundColor(Palette.muted)
                             .padding(.top, 10)
                     }
+                    if item.kind == "episode" {
+                        BingeEpisodeStatus(binge: binge, itemId: item.id).padding(.top, 10)
+                    }
                 }
                 .padding(.leading, 80)
                 .padding(.trailing, 80)
@@ -1882,6 +1911,9 @@ struct DetailView: View {
                 .padding(.top, 18)
             }
 
+            bingeStrip(detail)
+                .padding(.top, 18)
+
             if let children = detail.children, !children.isEmpty {
                 MediaRow(
                     title: childrenHeading(item.kind),
@@ -1889,7 +1921,8 @@ struct DetailView: View {
                     items: children,
                     style: Self.seriesChildStyle(for: item.kind),
                     startingEpisodeID: startingEpisodeID,
-                    onPlayEpisode: playEpisodeFromSeason
+                    onPlayEpisode: playEpisodeFromSeason,
+                    episodeBadge: bingeEpisodeBadge
                 )
                     .padding(.top, 8)
             }
@@ -2024,6 +2057,19 @@ struct DetailView: View {
                 guard !watchBusy else { return }
                 Task { await toggleWatched(item, watched: watched) }
             })
+        }
+        if item.kind == "episode" {
+            if bingeSkipped(binge.status, itemId: item.id) {
+                choices.append(RemoteChoice(id: "binge-unskip", label: BingeCopy.text("act.undo_skip"), selected: false) {
+                    let id = item.id
+                    Task { await binge.act(.unskip, success: BingeCopy.text("toast.unskipped")) { try await $0.bingeUnskip(episodeId: id) } }
+                })
+            } else if bingeCanSkip(binge.status, binge.viewer) {
+                choices.append(RemoteChoice(id: "binge-skip", label: BingeCopy.text("act.skip"), selected: false) {
+                    let id = item.id
+                    Task { await binge.act(.skip) { try await $0.bingeSkip(episodeId: id) } }
+                })
+            }
         }
         if let current = annotations, item.kind == "movie" || item.kind == "show" {
             let on = current.favorite == true
@@ -2255,6 +2301,9 @@ struct DetailView: View {
             // up from episodes at the far-right end of the horizontal shelf.
             .tvNavigationFocusSection()
 
+            bingeStrip(detail)
+                .padding(.top, 8)
+
             if !children.isEmpty {
                 MediaRow(
                     title: childrenHeading(item.kind),
@@ -2262,7 +2311,8 @@ struct DetailView: View {
                     items: children,
                     style: Self.seriesChildStyle(for: item.kind),
                     startingEpisodeID: startingEpisodeID,
-                    onPlayEpisode: playEpisodeFromSeason
+                    onPlayEpisode: playEpisodeFromSeason,
+                    episodeBadge: bingeEpisodeBadge
                 )
                 .padding(.top, 4)
             }
@@ -2793,10 +2843,23 @@ struct DetailView: View {
     }
 
     private func isWatched(_ item: Item) -> Bool {
-        if let rollup = item.rollup, rollup.leaves > 0 {
-            return rollup.watched >= rollup.leaves
+        item.isFullyWatched
+    }
+
+    /// A title in one of this page's rows was marked from its card. The page's
+    /// own progress and next episode come from those titles, so read it again.
+    private func refreshAfterChange(to changed: Item) async {
+        guard let shown = detail, shown.item.id != changed.id,
+              ((shown.children ?? []) + (shown.editions ?? [])).contains(where: { $0.id == changed.id }) else { return }
+        detail?.children = shown.children?.applyingReaderState(of: changed)
+        detail?.editions = shown.editions?.applyingReaderState(of: changed)
+        guard let loaded = try? await model.itemDetail(shown.item.id), detail?.item.id == loaded.item.id else { return }
+        detail = loaded
+        if loaded.item.kind == "show" || loaded.item.kind == "season" {
+            let next = await model.seriesPlayback(loaded)
+            guard detail?.item.id == loaded.item.id else { return }
+            seriesPlayback = next
         }
-        return item.watch?.watched == true
     }
 
     private func toggleWatched(_ item: Item, watched: Bool) async {
@@ -2806,7 +2869,9 @@ struct DetailView: View {
         if isSeries { seriesPlayback = nil; resolvingSeries = true }
         do {
             try await model.setWatched(itemId: item.id, watched: !watched)
-            detail = try await model.itemDetail(item.id)
+            let loaded = try await model.itemDetail(item.id)
+            detail = loaded
+            model.publishTitleChange(loaded.item)
             await model.loadHome()
             if isSeries, let detail { seriesPlayback = await model.seriesPlayback(detail) }
         } catch {
@@ -3358,6 +3423,78 @@ struct DetailView: View {
         return parts.isEmpty ? nil : parts.joined(separator: "  ·  ")
     }
 
+    // MARK: Binge
+
+    /// The show whose binge this page shows: the show itself, or the parent
+    /// show of a regular season or episode. Films and specials have none.
+    static func bingeShowId(_ detail: ItemDetail) -> Int? {
+        let item = detail.item
+        if item.kind == "show" { return item.id }
+        guard item.kind == "season" || item.kind == "episode", (item.seasonNumber ?? 0) > 0 else { return nil }
+        return detail.ancestors?.first(where: { $0.kind == "show" })?.id
+    }
+
+    private func pollBinge() async {
+        let showId = detail.flatMap(Self.bingeShowId)
+        binge.bind(showId: showId, userId: model.userId, api: { model.requireAPI() },
+                   authFailure: { _ = model.noteAuthFailure($0) })
+        guard showId != nil, bingeScenePhase == .active else { return }
+        await binge.poll()
+    }
+
+    /// The strip, on a show page and a regular season page.
+    @ViewBuilder
+    private func bingeStrip(_ detail: ItemDetail) -> some View {
+        let item = detail.item
+        if item.kind == "show" || (item.kind == "season" && (item.seasonNumber ?? 0) > 0) {
+            BingeStrip(binge: binge, showTitle: bingeShowTitle(detail), dialogBusy: bingeDialogs.busy) { openBinge($0) }
+        }
+    }
+
+    private func bingeShowTitle(_ detail: ItemDetail) -> String {
+        detail.item.kind == "show" ? detail.item.title : (detail.ancestors?.first(where: { $0.kind == "show" })?.title ?? "")
+    }
+
+    private func bingeEpisodeBadge(_ episode: Item) -> BingeBadge? {
+        guard episode.kind == "episode", let season = episode.seasonNumber, let number = episode.episodeNumber else { return nil }
+        return bingeBadge(binge.status, season: season, episode: number, itemId: episode.id, people: binge.people)
+    }
+
+    /// The strip's (or an episode's Skip) remote keys, in reading order.
+    private func bingeRemoteKeys(_ detail: ItemDetail) -> [String] {
+        let item = detail.item
+        if item.kind == "episode" {
+            #if os(tvOS)
+            return []
+            #else
+            if bingeSkipped(binge.status, itemId: item.id) { return ["binge:unskip"] }
+            return bingeCanSkip(binge.status, binge.viewer) ? ["binge:skip"] : []
+            #endif
+        }
+        guard item.kind == "show" || (item.kind == "season" && (item.seasonNumber ?? 0) > 0) else { return [] }
+        return BingeStripContent.make(binge.status, viewer: binge.viewer, people: binge.people,
+                                      showTitle: bingeShowTitle(detail), now: Int(Date().timeIntervalSince1970)).keys
+    }
+
+    private func openBinge(_ request: BingeDialogRequest) {
+        bingeDialogs.open(request, scope: "item:\(itemId):binge", navigation: remoteNavigation)
+    }
+
+    /// A dialog's result, said in the strip, and the re-read it waits for:
+    /// the page keeps its binge controls disabled until the re-read lands.
+    /// The dialog may already be closed; the page still is the place.
+    private static func bingeDialogSettled(_ outcome: BingeDialogOutcome, binge: BingeShowModel) async {
+        switch outcome {
+        case .done(let message):
+            if let message { binge.say(message, isError: false) } else { binge.notice = nil }
+        case .refused(let text):
+            binge.say(text, isError: true)
+        case .reread:
+            break
+        }
+        await binge.refresh()
+    }
+
     private func childrenHeading(_ kind: String) -> String {
         switch kind {
         case "show": return "Seasons"
@@ -3516,6 +3653,7 @@ extension DetailView {
                         .foregroundStyle(Palette.accent)
                         .lineLimit(2)
                 }
+                if item.kind == "episode" { BingeEpisodeStatus(binge: binge, itemId: item.id) }
                 if let file, item.isPlayable, !item.isBook {
                     if file.available == false {
                         Text(Self.unavailableFileNotice)
@@ -3531,6 +3669,7 @@ extension DetailView {
                 if let editions = detail.editions, !editions.isEmpty {
                     MediaRow(title: "Other editions", items: editions)
                 }
+                bingeStrip(detail)
                 if let children = detail.children, !children.isEmpty {
                     MediaRow(
                         title: childrenHeading(item.kind),
@@ -3538,7 +3677,8 @@ extension DetailView {
                         items: children,
                         style: Self.seriesChildStyle(for: item.kind),
                         startingEpisodeID: startingEpisodeID,
-                        onPlayEpisode: playEpisodeFromSeason
+                        onPlayEpisode: playEpisodeFromSeason,
+                    episodeBadge: bingeEpisodeBadge
                     )
                 }
             },
@@ -3670,6 +3810,7 @@ extension DetailView {
                 listButtons(item)
                 trackChoiceRow(item: item, file: file)
                 if let actionError { Text(actionError).font(.callout).foregroundStyle(Palette.accent) }
+                if item.kind == "episode" { BingeSkipControl(binge: binge, itemId: item.id) }
                 if let overview = item.overview, !overview.isEmpty {
                     Text(overview)
                         .font(.body)

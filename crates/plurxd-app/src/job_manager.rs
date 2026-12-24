@@ -1531,7 +1531,7 @@ impl AnalysisRetryPolicy {
 /// A census request has no copy recipe yet. Its versioned identity gives it
 /// a stable generation independent of both provisional and canonical recipes.
 /// Advance this when a new census regime must reopen historical requests.
-const HEVC_CENSUS_ANALYSIS_IDENTITY: &str = "hevc-census/v1";
+const HEVC_CENSUS_ANALYSIS_IDENTITY: &str = "hevc-census/v2";
 
 /// Why a cluster-job attestation did not produce a usable source.
 ///
@@ -2368,6 +2368,14 @@ impl JobManager {
     /// Revalidate one bounded node-local page every interval. This deliberately
     /// does not take cluster job authority: both SQLite and hiqlite route the
     /// index rows through this process's local database, never through Raft.
+    ///
+    /// Ends once no row is left. Finding that out reads the whole table,
+    /// packed indexes included, so repeating it for the life of the process
+    /// is not free. `put` marks each new index as it stores it. One whose
+    /// stored form does not read back identically stays unmarked, and so
+    /// shows as unverified, until the next start; playback never reads the
+    /// marker. Another revision ships in another build, which starts the pass
+    /// again.
     pub async fn fragment_index_validation_loop(self: Arc<Self>, shutdown: CancellationToken) {
         let mut ticker = tokio::time::interval(FRAGMENT_INDEX_VALIDATION_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2393,6 +2401,9 @@ impl JobManager {
                             remaining = report.remaining,
                             "validated a node-local fragment-index page"
                         );
+                    }
+                    if report.remaining == 0 {
+                        break;
                     }
                 }
                 Err(error) => {
@@ -3401,7 +3412,11 @@ impl JobManager {
         match stats.el_kind {
             TitleConstant::Consistent(TitleElKind::Mel) => Ok(None),
             TitleConstant::Consistent(TitleElKind::Fel) => {
-                let table = self.store.dv_refit_curves(file_id).await?;
+                // A quick fit's table says nothing about discarding the EL.
+                let table = self.store.dv_refit_curves(file_id).await?.filter(|table| {
+                    table.title.fit_version
+                        != plurx_core::transcode::dv_refit_quick::QUICK_FIT_VERSION
+                });
                 if table
                     .as_ref()
                     .is_some_and(|table| refit_keeps_el(&table.title))
@@ -5675,9 +5690,7 @@ impl JobManager {
                 ];
                 let before = crate::background_jobs::accepted_claims(&kinds);
                 #[cfg(unix)]
-                if transcode.fragment_worker_may_start()
-                    && !self.split_truehd_working.swap(true, Ordering::AcqRel)
-                {
+                if !self.split_truehd_working.swap(true, Ordering::AcqRel) {
                     let jobs = Arc::clone(&self);
                     let transcode = Arc::clone(&transcode);
                     tokio::spawn(async move {
@@ -10143,14 +10156,20 @@ impl JobManager {
                 code: "source_unavailable",
                 charge_attempt: true,
             })?;
-        let memo = self
-            .store
-            .fragment_index_source(node_id, file.id, &object_version)
-            .await
-            .map_err(|_| AnalysisResolutionError::Retry {
-                code: "source_catalog_read_failed",
-                charge_attempt: true,
-            })?;
+        // A peer that read the same object in full has already answered this;
+        // without its record, or this node's own, the read below is the file.
+        let memo = crate::peer_attestation::copy_source_memo(
+            self.store.as_ref(),
+            node_id,
+            &file,
+            &object_version,
+            None,
+        )
+        .await
+        .map_err(|_| AnalysisResolutionError::Retry {
+            code: "source_catalog_read_failed",
+            charge_attempt: true,
+        })?;
         // The claim admitted this read; ask the same rule again before the
         // first source byte, now that the request holds its reservation.
         self.admit_background_source(request, lost).await?;
@@ -11082,12 +11101,18 @@ impl JobManager {
                 return false;
             }
         };
-        let memo = self
-            .store
-            .fragment_index_source(&node_id, file.id, &object_version)
-            .await
-            .ok()
-            .flatten();
+        // The hasher and the builder are often different nodes. A peer's
+        // digest is reused only when it is the one this job was queued for.
+        let memo = crate::peer_attestation::copy_source_memo(
+            self.store.as_ref(),
+            &node_id,
+            &file,
+            &object_version,
+            Some(&job.source_sha256),
+        )
+        .await
+        .ok()
+        .flatten();
         // See the analysis path: the verify stage is denominated in the
         // sample it reads, and the build below restores the file's own size.
         self.set_analysis_progress_totals(
@@ -13325,6 +13350,10 @@ mod tests;
 #[cfg(test)]
 #[path = "state/backfill_tests.rs"]
 mod backfill_tests;
+
+#[cfg(test)]
+#[path = "state/fragment_index_validation_tests.rs"]
+mod fragment_index_validation_tests;
 
 #[cfg(test)]
 #[path = "state/output_preparation_drain_tests.rs"]

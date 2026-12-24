@@ -519,7 +519,7 @@ a major. `tests/operations/test_contracts.py` enforces the two-major
 arrangement, the full-sweep image digest, and the retained fast-lane
 `make unit` coverage.
 
-### Base syncs — convention keeps the qualified tree current
+### Base syncs — merge `main` before qualification, not after it
 
 The private repository's current account plan does not expose branch
 protection or rulesets, so GitHub cannot require an up-to-date head. Before
@@ -529,11 +529,12 @@ review and recovery work.
 
 `Main promotion gate` tests the Forgejo candidate tree at the base current when
 the run starts and records that exact tree. Immediately before it writes a
-qualification receipt, it fetches the live head and base refs and compares
-both with the event-time SHAs. If either moved, the finished run remains useful
-diagnostic evidence but cannot issue a current-candidate success receipt. The
-operator merges current `main` into the effort and qualifies again. This is
-presently the "pretty please" rule: Paul controls every merge and does not
+qualification receipt, it fetches the live refs. The head must be unmoved and
+live `main` must still contain the tested base; otherwise the run is only
+diagnostic evidence. Once the scope job has bound the run, a `main` that only
+moves forward voids nothing and needs no merge or new run
+([DEVELOPMENT_PIPELINE.md §5](DEVELOPMENT_PIPELINE.md)).
+This is presently the "pretty please" rule: Paul controls every merge and does not
 merge a pending, red, or stale candidate. If strict branch protection becomes
 available, the same aggregate becomes the one required status check without
 changing the workflow contract.
@@ -865,6 +866,8 @@ lint, Rust formatting and Clippy, and embedded JavaScript syntax. It does not
 run tests, history or operations audits, or point-specific checks. Run
 `make validate-staged` explicitly when you need evidence selected from the
 staged diff.
+
+Cargo runs only when a Rust input is staged.
 
 ## Behavior fixes — prove the test distinguishes the correction
 

@@ -71,7 +71,7 @@ pub(crate) enum OutputKey {
 }
 impl OutputKey {
     /// The published name of this output inside its rendition directory.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn file_name(self) -> String {
         match self {
             Self::Init => "init.mp4".into(),

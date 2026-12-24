@@ -59,6 +59,8 @@ patched = [
     "src/store/state_machine/sqlite/writer.rs",
     "src/tls.rs",
     "src/transport_status.rs",
+    "src/store/state_machine/sqlite/apply_stages.rs",
+    "src/store/state_machine/sqlite/mod.rs",
 ]
 
 # Carry Plurx changes no row owns yet. A disclosed gap that may only shrink.
@@ -81,7 +83,6 @@ patched = [
 "src/store/logs/memory.rs" = "722807d80a1a2def460f22391c05d65bcb8e8656b4b4140be176dd83972553a3"
 "src/store/state_machine/memory/mod.rs" = "693c3695fcc4643d5ae0215e2552dbab531d62504eae51ab6a54e27b30b5e9b2"
 "src/store/state_machine/memory/state_machine.rs" = "f4a0a05b604f694c0f0808130612d26e94d63883bdb32301a1fe62ca3b4dc439"
-"src/store/state_machine/sqlite/mod.rs" = "7df2f8f0fa5ba7e14237b3c87aa4efc71bbf0bea0d7776decc9b020a64cf82e9"
 "src/store/state_machine/sqlite/transaction_env.rs" = "661a5a8a098b98a9df4a7771db8262ef380d0313e15e0795806ae886d24011ab"
 "src/store/state_machine/sqlite/transaction_variable.rs" = "d7ed874e203121929b92b730f39c0d9b3009ddafddb65ea368898e2f5b16ec11"
 

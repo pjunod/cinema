@@ -91,14 +91,14 @@ struct RowItemsPage: Decodable {
 
 /// One Home section in the order the reader chose.
 enum HomeSection: Hashable {
-    case continueWatching, nextUp, watchlist, favorites, recentlyAdded, comingSoon
+    case continueWatching, nextUp, binging, watchlist, favorites, recentlyAdded, comingSoon
     case row(Int)
 }
 
 enum HomeSectionOrder {
     /// The order Home has always drawn.
     static let standard: [HomeSection] = [
-        .continueWatching, .nextUp, .watchlist, .favorites, .recentlyAdded, .comingSoon,
+        .continueWatching, .nextUp, .binging, .watchlist, .favorites, .recentlyAdded, .comingSoon,
     ]
 
     /// Sections to draw. `nil` (no answer, 404, or an error) is today's Home.
@@ -112,6 +112,7 @@ enum HomeSectionOrder {
             switch entry.key {
             case "continue_watching": out.append(.continueWatching)
             case "next_up": out.append(.nextUp)
+            case "binging": out.append(.binging)
             case "watchlist": out.append(.watchlist)
             case "favorites": out.append(.favorites)
             case "recently_added": out.append(.recentlyAdded)
@@ -373,6 +374,7 @@ struct CustomRowRail: View {
                                 PosterCard(item: item, width: model.posterSize.posterWidth)
                             }
                             .posterButtonStyle()
+                            .titleQuickActions(item)
                         }
                         if body_.total > body_.items.count {
                             NavigationLink {
@@ -432,6 +434,7 @@ struct CustomRowGrid: View {
                         PosterCard(item: item, width: model.posterSize.posterWidth)
                     }
                     .posterButtonStyle()
+                    .titleQuickActions(item)
                     .onAppear { if item.id == items.last?.id { Task { await loadMore() } } }
                 }
             }
@@ -441,6 +444,7 @@ struct CustomRowGrid: View {
         }
         .background(Palette.bg.ignoresSafeArea())
         .navigationTitle(title)
+        .onTitleChange { items = items.applyingReaderState(of: $0) }
         .task { if items.isEmpty { await loadMore() } }
     }
 

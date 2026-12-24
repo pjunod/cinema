@@ -139,14 +139,16 @@ A selected missing CVVDP RGB16 packing case requires its pinned NumPy 2.2.6
 wheel on CPython 3.12 on Linux x86_64. Preparation verifies the official wheel and
 complete package closure, stages it under `target/validation/python-deps`, and
 checks the actual import before any selected test body. Only the operations
-process receives that NumPy namespace; no global install, image change or model
-runtime is involved. The execution markers and qualification artifact retain
+process receives that NumPy namespace; no global install or model runtime is
+involved. The CI image carries the wheel as a file, so a VM runner needs no
+download; without that file it comes from the official URL. The execution markers and qualification artifact retain
 the actual interpreter/package identity. An unavailable dependency fails
 preparation instead of crediting a skip. Default unenrolled execution is unchanged.
 
 The source-gate provider uses unchanged `rust_units.Keys` with one closed
 metadata projection: only the scope step's API-token env plumbing is removed.
-Original compile/test recipe bytes must match their reviewed digest. Actual
+Original compile/test recipe bytes must match their
+[reviewed pins](RECIPE-PINS.md). Actual
 workflow hashes and projected recipe hashes are both retained in the completion
 witness. Standard Rust selector/cache keys and ordinary branch behavior are
 unchanged; no projected key is published as a standard crate receipt.
@@ -180,12 +182,12 @@ The stage is six jobs (names are part of receipt authentication):
    shard for a small change, about 15 for the whole suite; §8 says why shards are
    this small).
 3. **`Rust units shard i`** (matrix from the plan, each in a fresh one-job
-   CI Fleet Firecracker VM of 2 vCPU and 6 GiB on the non-voter slots the
+   CI Fleet Firecracker VM of 3 vCPU and 5 GiB on the non-voter slots the
    `ci-fleet-plurx-shards-v1` policy lists, the same `plurx-ci` image in a
-   container of 2 CPUs and 4 GiB without swap, which a first step checks;
+   container of 3 CPUs and 3 GiB without swap, which a first step checks;
    sized from measured shard VMs, see the workflow).
    Runs `cargo-nextest nextest run --archive-file …
-   --partition slice:i/N --profile ci --test-threads 2` with the plan's
+   --partition slice:i/N --profile ci --test-threads 3` with the plan's
    filtersets. Shard 1 also runs `make vodencode-restart-check`'s two ignored
    real-FFmpeg restart tests serially. The shard reads a fresh nextest JUnit
    report for each invocation and checks that its case outcomes, totals and
@@ -440,7 +442,9 @@ from the executor VMs through DynamoDB. The executor image, the executor role
 and the `plurx-fanout-ci` key (Forgejo secrets `AWS_FANOUT_CI_KEY_ID` and
 `AWS_FANOUT_CI_SECRET`, given only to that step) join the trusted base.
 `validation/fanout/**` is a harness input, so a change to the fan-out code or
-image re-keys every crate. The AWS side (bucket, table, executor VPC and
+image re-keys every crate. The pinned CI image may move while the fan-out is off;
+a launch then refuses the older AMI until `bake` has run and its record is
+committed. The AWS side (bucket, table, executor VPC and
 template, roles, the CI user and a guard that ends any fan-out VM older than
 two hours) is `validation/fanout/stack.yaml`.
 
@@ -455,13 +459,13 @@ reclaimed VMs replaced without a lost batch.
 
 ## 6. Known constraints carried over
 
-- Environment: the `plurx-ci@sha256:6a989b4d…` image (Jellyfin FFmpeg 8, Rust
+- Environment: the pinned `plurx-ci` image (Jellyfin FFmpeg 8, Rust
   1.97.1), the same as ci.yml's full Rust lane, not the fast Rust gate's Ubuntu
   24.04 / FFmpeg 6. A change of image is a change of every key.
 - `hiqlite-store`: kept by building the whole unit workspace (§1).
   `plurx-cluster-check`, `cluster-integration-tests` and `hiqlite-contract-tests`
   stay in their ci.yml lanes.
-- Memory: two test threads per shard inside the shard VM's 4 GiB container; the
+- Memory: three test threads per shard inside the shard VM's 3 GiB container; the
   `unit-memory-*` labels remain reserved for coverage.
 - Pre-existing failures: the merge-base check diagnoses their origin; it never
   authorizes promotion. Every failing case remains due until a valid positive

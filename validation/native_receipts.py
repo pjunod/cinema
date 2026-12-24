@@ -1,7 +1,9 @@
 """Authenticate original native passes and retain them for unchanged inputs.
 
-This emits adoption evidence, never a replacement native pass. The current
-Apple job still verifies its pinned tools. A successful original job and its
+This emits adoption evidence, never a replacement native pass. It reads git and
+the forge's API only, so the lane runs it on Linux first and starts the Apple
+job when something is left to run; that job verifies its pinned tools and runs
+this again before it executes anything. A successful original job and its
 reviewed producer bind both build and test operations to the unchanged inputs.
 Whole-suite adoption still requires a successful original job. A separate
 case planner retains authenticated native passes from failed original jobs;
@@ -29,7 +31,7 @@ import urllib.request
 import zipfile
 import zlib
 
-from validation import mirror_guard
+from validation import mirror_guard, recipe_pins
 from validation.apple_simulator_runtime import runtime_identifier
 from validation.main_preflight_adoption import (
     UNADOPTABLE, read_workflow, api_context, bind_event, commit_available, git, input_digest,
@@ -57,6 +59,9 @@ RETENTION90_JOB_SHA256 = '7edf7a8e71d8096ce3f51b11afcab6184b6d91b51148d1668f055b
 # The same producer before it waited on the structural gate instead of
 # preflight: only its `needs`, condition and that condition's comment differ.
 PREFLIGHT_GATED_JOB_SHA256 = 'f5b2b114ccc2a74deee85edc19907ce76a0fc8209eb335e07a14c8084b9a38a9'
+# The same producer before a Linux lookup could stand it down: only its `needs`,
+# condition and that condition's comment differ.
+UNCONDITIONAL_JOB_SHA256 = '6200c36e97be09bcc7ef10e880c85a72064432b31db1dc8fc632e87581c646c1'
 MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_EXPANDED = 2 * 1024 * 1024 * 1024
 MAX_MEMBERS = 50000
@@ -83,90 +88,10 @@ APPLE_EXTERNAL_INPUTS = [
     'tests/playback/playback-surface-contract.json', 'tests/playback/live-tv-guide-cases.json',
     'tests/playback/live-tv-start-cases.json', 'tests/playback/pgs-overlay-cases.json',
     'tests/playback/dvr-visibility-cases.json', 'tests/sharing/protocol-cases.json',
+    'tests/contracts/binge/**',
 ]
 BUILD_SPECS = {
-    # Reviewed #1552 arm64-only desktop recipes combined with main's #1550
-    # fast-rust-gate/paperwork-fix targets and offload web-test registration.
-    # Recipe changes still require review; project-counter normalization below
-    # does not authorize different recipe bytes or transfer native passes.
-    # #1653 removed only `@scripts/knowledge lint --scope pilot --body-env`
-    # #1653 removed only `@scripts/knowledge lint --scope pilot --body-env`
-    # from the validation-lint recipe (the retired knowledge pilot), PR #1586
-    # adds only the web curator-login-browser-check target, and A6 M3 adds the
-    # vendor hiqlite `applied_mark::watch_tests` run to cluster-wal-check; no
-    # native build recipe changed.
-    # PR #1666 adds only `node --test tests/playback/prepared-successor-chase.test.js`
-    # to the web-unit-check recipe (a Node web test); no native recipe changes.
-    # P49 adds only `node --test tests/playback/audio-alternation.test.js` to
-    # the web-unit-check recipe (a Node playback-lab observer test); no native
-    # recipe changes.
-    # #1866 changes only cluster-wal-check's exact `snapshot_metrics` hiqlite
-    # test count from 13 to 17 (four landed snapshot recovery contracts).
-    # Derived build numbers remove only the `apple-build-bump` target, reword
-    # the paperwork help and comment, and make android-release hand the
-    # host-derived build number to Gradle as a project property; no native
-    # recipe changes.
-    # C4 pre-vote (#1904) changes only cluster-wal-check: eight exact vendored
-    # hiqlite pre-vote tests, the vendored OpenRaft pre-vote module, and the
-    # OpenRaft snapshot regression run from vendor/openraft instead of the
-    # registry package located through cargo metadata; no native recipe changes.
-    # PR #1907 adds only `node --test tests/web/dv-version-facts.test.js` to
-    # the web-unit-check recipe (a Node web test); no native recipe changes.
-    # Effort E-DE100CBAEC: web-unit-check also runs tests/web/dv-provenance-rows.test.js;
-    # no native recipe changes.
-    # plurx#1953 changes only cluster-transport-recovery-contracts' expected
-    # test count from 76 to 79; no native recipe changes.
-    # P62 S1 adds only `node --test tests/playback/server-metrics.test.js`
-    # to the web-unit-check recipe (a Node playback-lab test); no native
-    # recipe changes.
-    # plurx#1979 changes only the docker-up deploy recipe (fleet-image
-    # pull/push around `docker compose up`) and its comment; no native recipe
-    # changes.
-    # AI subtitles extends the Node inventory. The Raft stream ledger
-    # changes the transport and WAL recipes. Native recipes stay unchanged.
-    # The HDR10+ row and pending-enhancement chip add Node tests.
-    # PR #2145 adds slow-apply diagnostics to cluster-wal-check.
-    # PR #2179 runs the Google TV feature gate in android and android-release.
-    # PR #2195 adds only the cluster features test to web-unit-check.
-    # PR #2203 adds the Activity cluster-path Node test to web-unit-check.
-    # PR #2259 adds two Node tests to web-unit-check and the separate
-    # activity-browser-check target; no native recipe changes.
-    # The Library channel stage fix adds library-channel-stage-browser-check;
-    # no native recipe changes.
-    # PR #2318 adds two Marquee Node tests to web-unit-check and the Marquee
-    # browser journey to the browser recipe; no native recipe changes.
-    # The standalone storage and Store query changes add Rust checks.
-    # The Store query-efficiency change adds the vendored writer page-cache
-    # contract to cluster-wal-check; no native recipe changes.
-    # plurx#1988 renames that helper to scripts/shared-image and rewords the
-    # docker-up comment; no native recipe changes.
-    # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
-    # native recipe changes.
-    # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
-    # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
-    # library (`-p plurxd --lib`); no native recipe changes.
-    # The plurxd-cluster crate (split C1) points the serving_fence exact runs of
-    # cluster-wal-check at `-p plurxd-cluster --lib`; no native recipe changes.
-    # HTTP extraction changes only the package for 64 cluster-wal-check tests.
-    # Only build stamp comments changed in the Makefile.
-    # The SQLite promotion adds `--features cluster` to the daemon unit recipes,
-    # which build replicated fixtures; no native recipe changes.
-    # Playback info adds its page-model Node test to web-unit-check and the
-    # separate playback-info-browser-check target, whose fixture lives in a
-    # private mktemp directory; no native recipe changes.
-    # Playback info also runs android-test's Kotlin compiler out of process
-    # (one GRADLE_OPTS line; the gradlew line is unchanged); no native recipe
-    # changes.
-    # The HDR10+ delivered attribute adds its Node test to web-unit-check; no
-    # native recipe changes.
-    # The standalone default build chooses the daemon variant in the docker
-    # and docker-up recipes; no native recipe changes.
-    # The root layout cleanup moves the isolated Cargo workspaces from spikes/
-    # to tests/workspaces/ (manifest paths and comments only); no native
-    # recipe changes.
-    # Season air dates add their Node test to web-unit-check; no native recipe
-    # changes.
-    'Makefile': '3f80dde42d5a38bf1b76baf6d9af0261cdd795337cb9f0cc123bd023e8b56410',
+    # The Makefile is pinned by recipe in validation/recipe-pins, not here.
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -180,8 +105,11 @@ BUILD_SPECS = {
     # and the UITests/Fixtures/navigation.mp4 resource to plurx-iOSUITests;
     # all are in-tree under clients/apple/UITests, which plurx-tvOSUITests
     # already builds whole. No script, flag, package or outside path changes.
-    # release: v0.12.0 changes only MARKETING_VERSION "0.11.0" -> "0.12.0".
-    'clients/apple/project.yml': '9521525ec8edf052ef4574363c6cf37d3f87c8ab418f4016d062b15cf0c90671',
+    # Binge adds the tests/contracts/binge fixture folder as a resource of the
+    # two Apple test targets (one folder entry each, read by the shared binge
+    # contract tests); it joins APPLE_EXTERNAL_INPUTS. No script, flag or
+    # package changes.
+    'clients/apple/project.yml': 'eb9e76210e8d1b5f626bced910d72e6af61502a398c843d9a700c1f0474c3667',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -203,18 +131,19 @@ INPUTS = {
 }
 
 
-def native_block(workflow):
+def native_block(workflow, raw=False):
     matches = list(re.finditer(r'(?ms)^  apple_compile:\n.*?(?=^  [A-Za-z0-9_]+:|\Z)', workflow))
     require(len(matches) == 1, 'Ambiguous Apple workflow producer')
-    return matches[0].group()
+    return matches[0].group() if raw else recipe_pins.without_next_comment(matches[0].group())
 
 
 def producer(commit, current):
-    old = native_block(mirror_guard.strip(read_workflow(commit, WORKFLOW, git)))
+    origin = mirror_guard.strip(read_workflow(commit, WORKFLOW, git))
+    old, original = native_block(origin), native_block(origin, raw=True)
     now = native_block(mirror_guard.strip(read_workflow(current, WORKFLOW, git)))
-    require(hashlib.sha256(old.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
-                                                         RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256,
-                                                         COMBINED_TV_JOB_SHA256)
+    require(hashlib.sha256(original.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
+                                                              RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256,
+                                                              COMBINED_TV_JOB_SHA256, UNCONDITIONAL_JOB_SHA256)
             or old == now,
             'Unknown native workflow producer')
     # The adapter's own adoption records are deliberately never accepted as
@@ -224,11 +153,17 @@ def producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "4aad98ce3bc74453103eee782edb9a58723e51b6510d68d3aa4e62ed8b2e43bc"
+APPLE_PROJECT_SHAPE = "f060db35b1676a49ccc66c4c68f336379a7dace44201f9ac35e3f3e3f7dcfffb"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 
 def reviewed_build_spec(path, data):
+    if path == 'Makefile':
+        try:
+            recipe_pins.require_reviewed_makefile(data, recipe_pins.NATIVE_RULES)
+        except ReceiptError:
+            return False
+        return True
     if hashlib.sha256(data).hexdigest() == BUILD_SPECS[path]:
         return True
     if path != 'clients/apple/project.yml':
@@ -595,7 +530,8 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # Reviewed required-journey addition: Playback info topics, paging and Back
 # keep native focus. Selection, parsing and simulator are unchanged; the
 # Makefile pin already separates receipts from before this runner.
-CASE_RUNNER_SHA256 = 'b679c8b7d78055ffa6fcb88bb3aeb2680f7f2e32730a0934607dc6ebf567136a'
+# The hold menu journey is the same kind of addition.
+CASE_RUNNER_SHA256 = 'bb13b03b1dd893e0a069e0aa542678d944761fd585ae6c206cc54214af5050eb'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing

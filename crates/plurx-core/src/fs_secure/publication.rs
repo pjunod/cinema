@@ -82,6 +82,11 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+/// The name that the output `name` has until its bytes are complete.
+pub(crate) fn temporary_file_name(name: &str, io_id: uuid::Uuid) -> String {
+    format!(".{name}.{io_id}.tmp")
+}
+
 /// Logical validation before moving an actual directory. This native request is
 /// NOT a journal permit or physical proof; its caller owes the durable binding.
 pub struct PublicationRequest {
@@ -146,7 +151,7 @@ impl PublicationRequest {
     fn validated(name: &str, payload: Vec<u8>, io_id: uuid::Uuid) -> io::Result<Self> {
         let logical_end = u64::try_from(payload.len()).map_err(io::Error::other)?;
         Ok(Self {
-            temporary_name: CString::new(format!(".{name}.{io_id}.tmp"))
+            temporary_name: CString::new(temporary_file_name(name, io_id))
                 .expect("canonical name and UUID contain no NUL"),
             destination_name: CString::new(name).expect("canonical name contains no NUL"),
             replacement: None,

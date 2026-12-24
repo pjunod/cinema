@@ -416,6 +416,82 @@ function sideSheetSurfaces(viewport){
 test("at 1280 px the side sheet leaves the fault notice and the buffering indicator visible",sideSheetSurfaces({width:1280,height:720}));
 test("at 700 px the side sheet leaves the fault notice and the buffering indicator visible",sideSheetSurfaces({width:700,height:500}));
 
+// A paired phone (or the television's CEC remote) reads an open panel: the
+// direction pad moves through it and Back closes it. Nothing else is offered.
+const remoteState=page=>page.evaluate(()=>{const s=cinemaRemoteSafeState();
+  return {route:s.route,blocked:s.blocked,caps:s.capabilities,label:s.focused_label,playback:s.playback};});
+// The receiver's own two steps: the capability check, then the dispatch.
+const fromPhone=(page,action,state=null)=>page.evaluate(({action,state})=>{const s=cinemaRemoteSafeState();
+  return cinemaRemoteSemanticCheck(action,s)||CinemaRemote.dispatch(action,{...(state||s),source:"network"});},{action,state});
+const reading={route:"playback",blocked:false,caps:["navigate","back"],label:null,playback:null};
+const restricted={route:"restricted",blocked:true,caps:[],label:null,playback:null};
+async function readsFromPhone(page,panel){
+  const read=()=>page.evaluate(panel=>{const b=document.querySelector(panel+" .pi-body");
+    return {top:b.scrollTop,end:b.scrollHeight-b.clientHeight,behind:scrollY};},panel);
+  const context=()=>page.evaluate(()=>CinemaRemote.snapshot().context_revision),held=await context();
+  let now=await read();
+  assert.ok(now.end>1,`the page is longer than the panel (${JSON.stringify(now)})`);
+  for(let i=0;i<60&&now.top<now.end-1;i++){assert.equal(await fromPhone(page,{type:"navigate",direction:"down"}),"applied");now=await read();}
+  assert.ok(now.top>=now.end-1,`Down reads to the end (${JSON.stringify(now)})`);
+  for(let i=0;i<60&&now.top>0;i++){assert.equal(await fromPhone(page,{type:"navigate",direction:"up"}),"applied");now=await read();}
+  assert.deepEqual([now.top,now.behind],[0,0],"Up reads back, and the page behind never moved");
+  // The phone stops a held direction when the screen's context changes, so the
+  // panel's own refresh, once a second, must not change it.
+  await page.waitForTimeout(1300);
+  assert.equal(await context(),held,"a held direction keeps reading");
+}
+function longPageByPhone(viewport,form){
+  return async()=>{
+    const {browser,page,errors}=await openPlayer(viewport);
+    try{
+      // Minted before the panel opened, so it must not act on the panel.
+      const old=await page.evaluate(()=>CinemaRemote.snapshot());
+      await page.evaluate(()=>{playerActivity();toggleStats();playbackInfoGo(PI_PLAYER,"diagnostics");});
+      assert.equal(await page.evaluate(()=>PI_PLAYER.form),form);
+      assert.deepEqual(await remoteState(page),reading);
+      assert.equal(await fromPhone(page,{type:"back"},old),"stale_context");
+      const before=await geometry(page);
+      // Also with focus on the transport beside a docked panel.
+      if(form==="dock")await page.evaluate(()=>document.getElementById("pbplay").focus());
+      await readsFromPhone(page,"#statsov");
+      // A pending seek is answered before the panel, and not from a phone.
+      if(form==="dock"){
+        await page.evaluate(()=>{document.getElementById("pseek").focus();PLAYER._seekPending=50;});
+        assert.deepEqual(await remoteState(page),restricted);
+        assert.equal(await fromPhone(page,{type:"back"}),"restricted_surface");
+        assert.deepEqual(await page.evaluate(()=>[PLAYER._seekPending,PI_PLAYER.open]),[50,true]);
+        await page.evaluate(()=>{cancelPendingSeek();document.getElementById("pbplay").focus();});
+        assert.deepEqual(await remoteState(page),reading);
+      }
+      // A phone reads; it cannot press what the page offers, or anything else.
+      await page.evaluate(()=>{window.copied=0;document.querySelector('#statsov [data-pi-action="copy"]').addEventListener("click",()=>{window.copied++;});
+        document.querySelector('#statsov [data-pi-action="copy"]').focus();});
+      for(const action of [{type:"select"},{type:"home"},{type:"stop"},{type:"set_playing",playing:false},{type:"seek_relative",seconds:30},{type:"open_tracks",kind:"audio"}]){
+        assert.equal(await fromPhone(page,action),"unsupported",action.type);
+        assert.equal(await page.evaluate(action=>CinemaRemote.dispatch(action,{...CinemaRemote.snapshot(),source:"local_cec"}),action),"restricted_surface",action.type);
+      }
+      assert.equal(await page.evaluate(()=>window.copied),0);
+      assert.deepEqual(await remoteState(page),reading,"a focused control's text is never published");
+      // Anything on top of the panel still locks the phone out.
+      await page.evaluate(()=>{const d=document.createElement("dialog");d.id="over";d.innerHTML="<button>One</button>";document.body.append(d);d.showModal();});
+      assert.deepEqual(await remoteState(page),restricted);
+      assert.equal(await fromPhone(page,{type:"back"}),"restricted_surface");
+      await page.evaluate(()=>{document.getElementById("over").close();document.getElementById("over").remove();});
+      assert.deepEqual(await remoteState(page),reading);
+      assert.equal(await fromPhone(page,{type:"back"}),"applied");
+      assert.equal(await page.evaluate(()=>PI_PLAYER.open),false);
+      const after=await geometry(page);
+      assert.equal(after.active,"statsbtn");
+      assert.equal(after.paused,false);
+      assert.ok(after.time>=before.time&&after.time-before.time<15,"reading does not seek");
+      const open=await remoteState(page);
+      assert.ok(open.caps.includes("set_playing")&&open.playback,"closing the panel gives the phone its player controls back");
+      assert.deepEqual(errors,[]);
+    }finally{await browser.close();}
+  };
+}
+test("a paired phone reads a long page and closes it in the docked panel",longPageByPhone({width:1440,height:640},"dock"));
+test("a paired phone reads a long page and closes it in the bottom sheet",longPageByPhone({width:420,height:860},"bottom"));
 // Live TV: the panel opened from the page slot follows the picture into
 // fullscreen and back, and beside it the Live TV hotkeys still work.
 test("Live TV: the open panel follows the picture into fullscreen and back to the page",async()=>{
@@ -484,6 +560,14 @@ test("Live TV: the open panel follows the picture into fullscreen and back to th
     await page.keyboard.press("End");
     const sheet=await page.evaluate(()=>{const b=document.querySelector("#live-tv-stats .pi-body");return {top:b.scrollTop,end:b.scrollHeight-b.clientHeight,behind:scrollY};});
     assert.ok(sheet.end>1&&sheet.top>=sheet.end-1&&sheet.behind===0,`End reads the sheet, not the page behind (${JSON.stringify(sheet)})`);
+    await page.evaluate(()=>{document.querySelector("#live-tv-stats .pi-body").scrollTop=0;});
+    assert.deepEqual(await remoteState(page),reading);
+    // Meridian's navigation, which a phone may drive, does not open over it.
+    await page.evaluate(()=>meridianOpenPanel(document.getElementById("main")));
+    assert.equal(await page.locator(".md-panel").count(),0,"navigation stays closed under an open panel");
+    assert.deepEqual(await remoteState(page),reading);
+    await readsFromPhone(page,"#live-tv-stats");
+    await page.evaluate(()=>document.activeElement.blur());
     // Modified keys stay the browser's, and a dialog on top keeps its own.
     await page.keyboard.press("Alt+ArrowUp");
     assert.equal(await page.evaluate(()=>document.getElementById("live-tv-stats").contains(document.activeElement)),false);
@@ -515,6 +599,12 @@ test("Live TV: the open panel follows the picture into fullscreen and back to th
     assert.equal((await liveTop()).top,0);
     for(let i=0;i<6;i++)await page.keyboard.press("ArrowDown");
     assert.ok((await liveTop()).top>0,"Down reads on in the Live TV panel");
+    await page.evaluate(()=>{document.querySelector("#live-tv-stats .pi-body").scrollTop=0;});
+    await readsFromPhone(page,"#live-tv-stats");
+    assert.equal(await fromPhone(page,{type:"back"}),"applied");
+    assert.deepEqual(await page.evaluate(()=>[PI_LIVE.open,!!document.fullscreenElement]),[false,true],"Back closes the panel, not the picture");
+    await page.evaluate(()=>openLiveTvStats());
+    await page.waitForFunction(()=>PI_LIVE.open);
     // Docked beside the fullscreen picture the panel is not modal: with focus
     // outside it, M mutes as it does without the panel.
     await page.evaluate(()=>{document.activeElement?.blur();const v=document.getElementById("live-tv-video");v.muted=false;});

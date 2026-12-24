@@ -880,7 +880,7 @@ test_anchor = "fun liveTvServerStateReadsTheServersFourPhasesAndNothingElse()"
 id = "android.playback-info-review-20261213"
 commits = ["3406d74875b01e5e1ca7790ab435c2b7b4185dc2"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "firstFrame.rendered(playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs)"
+source_anchor = "firstFrame.rendered(renderedAtMs)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/FirstFrameRecordTest.kt"
 test_anchor = "fun aSeekAfterTheFirstFrameStaysPlayingAndKeepsStartedIn()"
 
@@ -2108,7 +2108,7 @@ id = "apple.self-signed-http-upgrade-before-credentials"
 commits = []
 supplements = "apple.self-signed-server-identity"
 source = "clients/apple/Sources/PlurxAPI.swift"
-source_anchor = "func connectionOrigin() async throws -> String"
+source_anchor = "func connectionOrigin(using transport: URLSession? = nil) async throws -> String"
 test = "clients/apple/Tests/AuthSessionSafetyTests.swift"
 test_anchor = "func testConnectPromotesHTTPBeforeLoginAndNoRedirectAPIReads"
 
@@ -3197,7 +3197,7 @@ test_anchor = "hlsSessionOriginDrivesTheControllerTimeline"
 id = "android.perf2-n0-telemetry-wiring"
 commits = ["995fde9"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "playbackTelemetry.firstFrame(monotonicNowMs())"
+source_anchor = "playbackTelemetry.firstFrame(renderedAtMs)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackTelemetryTest.kt"
 test_anchor = "controllerWiringPostsResumeTtffFromStartThroughFirstFrame"
 
@@ -9157,7 +9157,7 @@ id = "apple.growing-preparation-retains-ingress-recovery"
 commits = []
 supplements = "apple.growing-master-waits-for-media-child"
 source = "clients/apple/Sources/PlayerController.swift"
-source_anchor = "let successor = Session.shared.nextMediaFailoverURL(path,"
+source_anchor = "let successor = await ClusterFailover.nextMediaURL(path,"
 test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
 test_anchor = "func testGrowingPreparationRecoversIngressAndCannotAttachAfterStop()"
 
@@ -9629,7 +9629,7 @@ test_anchor = "func testTabMovementDefersContentFocusWhileSameTabBackRestoresBoo
 id = "apple.tv-recovery-visible-during-discovery"
 commits = ["b1067e120b2b24ee56ab277f6468d66f35ed70b1"]
 source = "clients/apple/Sources/AppModel.swift"
-source_anchor = "guard generation == authenticationGeneration, phase == .reconnectFailed else { return }"
+source_anchor = "generation == authenticationGeneration && phase == .reconnectFailed && !Task.isCancelled"
 test = "clients/apple/UITests/TVConnectionNavigationTests.swift"
 test_anchor = "func testSavedConnectionRecoveryReportAndRetryKeepCredentials()"
 

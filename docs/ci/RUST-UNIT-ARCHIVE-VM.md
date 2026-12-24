@@ -22,11 +22,16 @@ AWS overflow guide, "The archive pool").
 Why: on the compile pool the build used to run one Cargo job in a 20 GiB
 container (a two-job attempt was OOM-killed there on 2026-12-04, effort
 E-8982542C21, while plurxd was one crate). After the plurxd crate split the
-archive profile gives that container 4 jobs: three cold builds of the
+archive profile gives that container 2 jobs: three cold builds of the
 workspace tests in 20 GiB / 4 CPUs took 15m53s at 2 jobs, 12m45s at 3 and
-12m08s at 4 on 2026-12-13, with no OOM kill, against ~47 minutes at one job. A build of the whole graph, which is what
-every harness edit and every change to a low crate costs, then takes about 30
-minutes. On the VM the job's container has 56 GiB and 16 CPUs, and
+12m08s at 4 on 2026-12-13, with no OOM kill, against ~47 minutes at one job.
+It gave 4 until 2026-12-23, when a cold four-job build (run 19218) ran
+plurx-core's test build (9.8 GiB) beside both plurxd-media-core targets
+(4.9 and 4.0 GiB) and a fourth crate: 19.7 GiB of anonymous memory, no room
+for page cache, and no crate finished in 68 minutes. Three jobs can meet the
+same three compilers; the largest pair is 17.8 GiB. A build of the whole
+graph is what every harness edit and every change to a low crate costs. On
+the VM the job's container has 56 GiB and 16 CPUs, and
 `scripts/ci-cargo-jobs --profile archive` gives Cargo 16 jobs. Two cold
 builds measured 2026-12-03 on that VM type took 10.2 and 11.5 minutes. Those
 and two cached builds peaked at 23.0 to 25.4 GiB of anonymous memory.
@@ -48,7 +53,7 @@ stays on.
 |---|---|---|
 | Runner label | `ci-nonvoter-compile-amd64` | `ci-nonvoter-archive-amd64` |
 | Container | 20 GiB, no swap, 4 CPUs (0-3), 4096 pids | 56 GiB, no swap, 16 CPUs (0-15), 8192 pids |
-| Cargo jobs | 1 | 16 |
+| Cargo jobs | 2 | 16 |
 | Cargo target directory | the runner's persistent `rust-units` lane | empty: every build is cold |
 
 - **The variable is read where it is used.** The runner label, the

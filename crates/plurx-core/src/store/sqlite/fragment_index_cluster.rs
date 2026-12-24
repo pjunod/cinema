@@ -3,11 +3,13 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::SqliteStore;
 use crate::error::StoreError;
-use crate::store::fragment_index_cluster::ANALYSIS_CANONICAL_CTE;
 use crate::store::fragment_index_cluster::{
     analysis_request_id_is_valid, analysis_status_summary_sql, bounded_analysis_backoff_base_secs,
     bounded_analysis_backoff_max_secs, bounded_analysis_max_attempts,
     new_analysis_request_id_is_valid, valid_subtitle_source_publication,
+};
+use crate::store::fragment_index_cluster::{
+    ANALYSIS_CANONICAL_CTE, ANALYSIS_HISTORY_COLS, ANALYSIS_HISTORY_PAGE_COLS,
 };
 use crate::store::fragment_index_cluster::{
     SUBTITLE_BACKFILL_CANDIDATES, SUBTITLE_BACKFILL_DIAGNOSTICS,
@@ -102,40 +104,6 @@ const REQUEST_COLS: &str = "request_id, file_id, source_size, source_mtime, comp
     COALESCE(lease_expires_ms, 0), attempts, not_before_ms,
     COALESCE(result_cache_key, ''), COALESCE(last_error_code, ''),
     cancel_requested, created_at_ms, updated_at_ms";
-
-const HISTORY_COLS: &str = "row_key, request_id, job_id, file_id, item_id, title,
-    component, force_rebuild, target_node_id, request_state, job_state, state, disposition,
-    action, owner_node_id, claim_epoch, lease_expires_ms, attempts, not_before_ms, request_error_code,
-    job_error_code, created_at_ms, updated_at_ms, pipeline_version, requested_generation,
-    priority, trigger, cancel_requested, phase, source_size, job_attempt_errors,
-    index_retry_deadline_ms, index_diagnostic_json";
-
-const HISTORY_PAGE_COLS: &str = "COALESCE(page.row_key, '') AS row_key,
-    COALESCE(page.request_id, '') AS request_id, COALESCE(page.job_id, '') AS job_id,
-    COALESCE(page.file_id, 0) AS file_id, COALESCE(page.item_id, 0) AS item_id,
-    COALESCE(page.title, '') AS title, COALESCE(page.component, '') AS component,
-    COALESCE(page.force_rebuild, 0) AS force_rebuild,
-    COALESCE(page.target_node_id, '') AS target_node_id,
-    COALESCE(page.request_state, '') AS request_state,
-    COALESCE(page.job_state, '') AS job_state, COALESCE(page.state, '') AS state,
-    COALESCE(page.disposition, '') AS disposition, COALESCE(page.action, 'none') AS action,
-    COALESCE(page.owner_node_id, '') AS owner_node_id,
-    COALESCE(page.claim_epoch, 0) AS claim_epoch,
-    COALESCE(page.lease_expires_ms, 0) AS lease_expires_ms,
-    COALESCE(page.attempts, 0) AS attempts, COALESCE(page.not_before_ms, 0) AS not_before_ms,
-    COALESCE(page.request_error_code, '') AS request_error_code,
-    COALESCE(page.job_error_code, '') AS job_error_code,
-    COALESCE(page.created_at_ms, 0) AS created_at_ms,
-    COALESCE(page.updated_at_ms, 0) AS updated_at_ms,
-    COALESCE(page.pipeline_version, '') AS pipeline_version,
-    COALESCE(page.requested_generation, '') AS requested_generation,
-    COALESCE(page.priority, '') AS priority, COALESCE(page.trigger, '') AS trigger,
-    COALESCE(page.cancel_requested, 0) AS cancel_requested,
-    COALESCE(page.phase, '') AS phase,
-    COALESCE(page.source_size, 0) AS source_size,
-    COALESCE(page.job_attempt_errors, '') AS job_attempt_errors,
-    COALESCE(page.index_retry_deadline_ms, 0) AS index_retry_deadline_ms,
-    COALESCE(page.index_diagnostic_json, '') AS index_diagnostic_json";
 
 fn request_from_row(row: &Row<'_>) -> rusqlite::Result<AnalysisRequest> {
     Ok(AnalysisRequest {
@@ -709,10 +677,11 @@ impl ClusterFragmentIndexStore for SqliteStore {
                           AND component = ?5 AND pipeline_version = ?6
                           AND video_identity = ?7
                           AND requested_generation = ?8 AND target_node_id = ?12
-                      -- A coordinator retired as stranded was never worked;
-                      -- it does not use up its generation.
+                      -- A coordinator retired as stranded was never worked, nor
+                      -- was a request replaced under another engine or target;
+                      -- neither uses up its generation.
                       AND NOT (state = 'cancelled'
-                        AND last_error_code = 'coordination_stranded'))
+                        AND last_error_code IN ('coordination_stranded', 'request_reconciled')))
                     ))
                  ON CONFLICT DO NOTHING"
                 ),
@@ -919,6 +888,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
         let pipeline_version = pipeline_version.map(str::to_owned);
         self.with_conn(move |conn| {
             let capacity = super::super::fragment_index_cluster::analysis_source_capacity_clause("?3", "?1");
+            let file_turn = super::super::fragment_index_cluster::analysis_file_turn_clause("?3");
             let viewer = if viewer_only {
                 super::super::fragment_index_cluster::analysis_live_viewer_clause("?3")
             } else { "1".to_owned() };
@@ -993,7 +963,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
                             AND state = 'queued' AND not_before_ms <= ?3
                             AND (?5 IS NULL OR component <> 'fragment_index' OR pipeline_version = ?5)
                             AND pipeline_version NOT LIKE 'coordination-contract:%'
-                            AND {capacity} AND {viewer} AND {exclusion} AND {unpaused}
+                            AND {capacity} AND {file_turn} AND {viewer} AND {exclusion} AND {unpaused}
                           ORDER BY {order} LIMIT 1"
                     ),
                     params![
@@ -1021,7 +991,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
                     AND {component}
                     AND (?6 IS NULL OR component <> 'fragment_index' OR pipeline_version = ?6)
                             AND pipeline_version NOT LIKE 'coordination-contract:%'
-                    AND {capacity} AND {viewer} AND {unpaused}"),
+                    AND {capacity} AND {file_turn} AND {viewer} AND {unpaused}"),
                 params![
                     node_id,
                     lease_expires_ms,
@@ -1506,17 +1476,17 @@ impl ClusterFragmentIndexStore for SqliteStore {
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         use super::super::fragment_index_cluster::{
-            reconciliation_parameters, ANALYSIS_RECONCILE_SQL,
+            reconciliation_applied, reconciliation_parameters, ANALYSIS_RECONCILE_SQL,
         };
         let (old, new) = reconciliation_parameters(expected, replacement)?;
         self.with_conn(move |conn| {
             let transaction = conn.unchecked_transaction()?;
-            let mut changed = 0;
+            let mut changed = Vec::new();
             for sql in ANALYSIS_RECONCILE_SQL.split("\n-- next\n") {
-                changed = transaction.execute(sql, params![old, new, now_ms])?;
+                changed.push(transaction.execute(sql, params![old, new, now_ms])?);
             }
             transaction.commit()?;
-            Ok(changed == 1)
+            Ok(reconciliation_applied(&changed))
         })
         .await
     }
@@ -2199,7 +2169,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
                         WHEN state = 'cancelled' THEN 'canceled'
                         ELSE state END || ',') > 0)
                  ), page AS (
-                   SELECT {HISTORY_COLS}, sort_rank FROM matching
+                   SELECT {ANALYSIS_HISTORY_COLS}, sort_rank FROM matching
                     WHERE ?5 < 0 OR sort_rank > ?5
                        OR (sort_rank = ?5 AND updated_at_ms < ?6)
                        OR (sort_rank = ?5 AND updated_at_ms = ?6 AND row_key > ?7)
@@ -2208,7 +2178,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
                  ), totals AS (
                    SELECT COUNT(*) AS filtered_total FROM matching
                  )
-                 SELECT {HISTORY_PAGE_COLS}, COALESCE(page.sort_rank, -1) AS sort_rank,
+                 SELECT {ANALYSIS_HISTORY_PAGE_COLS}, COALESCE(page.sort_rank, -1) AS sort_rank,
                         totals.filtered_total
                    FROM totals LEFT JOIN page ON 1 = 1
                   ORDER BY page.sort_rank, page.updated_at_ms DESC, page.row_key"
@@ -2425,6 +2395,45 @@ impl ClusterFragmentIndexStore for SqliteStore {
             )
             .optional()
             .map_err(Into::into)
+        })
+        .await
+    }
+
+    async fn fragment_index_peer_sources(
+        &self,
+        node_id: &str,
+        file_id: i64,
+    ) -> Result<Vec<FragmentIndexSourceObservation>, StoreError> {
+        let node_id = node_id.to_owned();
+        self.with_read(move |conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT node_id, file_id, object_version, source_size, source_mtime,
+                        source_sha256, observed_at_ms
+                   FROM cluster_fragment_index_sources
+                  WHERE file_id = ?1 AND node_id != ?2
+                    AND object_version LIKE 'hevc-full-v1:%'
+                  ORDER BY observed_at_ms DESC, node_id
+                  LIMIT ?3",
+            )?;
+            let rows = statement.query_map(
+                params![
+                    file_id,
+                    node_id,
+                    crate::store::fragment_index_cluster::FRAGMENT_INDEX_PEER_SOURCE_LIMIT
+                ],
+                |row| {
+                    Ok(FragmentIndexSourceObservation {
+                        node_id: row.get(0)?,
+                        file_id: row.get(1)?,
+                        object_version: row.get(2)?,
+                        source_size: row.get(3)?,
+                        source_mtime: row.get(4)?,
+                        source_sha256: row.get(5)?,
+                        observed_at_ms: row.get(6)?,
+                    })
+                },
+            )?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         })
         .await
     }

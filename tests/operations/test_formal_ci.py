@@ -97,11 +97,11 @@ class FormalWorkflowContracts(unittest.TestCase):
                 self.assertIsNotNone(selector)
                 # A VM entrypoint gets the CI Fleet light class's whole 3 vCPUs
                 # (its container's `--cpus 3` sizes the VM), so none runs on a
-                # smaller guest. The effort preflight can stage NumPy from PyPI,
-                # which a guest cannot reach, so it needs a high-cpu host.
+                # smaller guest. The effort and full preflights can stage NumPy from
+                # PyPI, which a guest cannot reach, so they need a high-cpu host.
                 self.assertEqual(
                     "self-hosted, Linux, X64, lab, general, high-cpu"
-                    if path.endswith("effort-ci.yml") else "ci-fleet-plurx-light-v1",
+                    if path.endswith(("effort-ci.yml", "/ci.yml")) else "ci-fleet-plurx-light-v1",
                     selector.group(1),
                 )
                 options = re.search(r"^      options: (.+)$", preflight, re.MULTILINE)

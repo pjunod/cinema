@@ -3540,11 +3540,10 @@ host-network companion. The companion fetches the public server identity at
 `http://127.0.0.1:32400`, then publishes that same `_plurx._tcp` service on the
 physical LAN. In cluster mode each Bonjour record has the shared logical `id`
 and name plus its local `node_id`, node-derived hostname, and distinct service
-label. GDM likewise publishes the node id as Plex `Resource-Identifier`, keeps
-the logical id in `Logical-Identifier`, and returns that node id from the Plex
-`/identity` facade. Native `/api/v1/server` continues to expose the logical
-`instance_id` for grouping all voters. A never-joined install keeps the legacy
-single-record bytes. Do not expose UDP 5353 to the internet.
+label. By default GDM and the Plex facade present one server per cluster. For
+the switch that shows each node, what each client sees, and what follows a
+rename, read [CLUSTER-IDENTITY-OPERATIONS.md](cluster/CLUSTER-IDENTITY-OPERATIONS.md).
+Do not expose UDP 5353 to the internet.
 
 The Compose companion shares the host's UTS namespace only to read its
 hostname. On a never-joined install, if the durable server name is the generic
@@ -5602,7 +5601,7 @@ curl -s $HOST/metrics | grep plurx_live_tv
 | Metric | Read it as |
 |---|---|
 | `plurx_live_tv_enabled` | the replicated runtime setting, not "is it working" |
-| `plurx_live_tv_device_ready` | whether this node last proved the device |
+| `plurx_live_tv_device_ready` | whether this node proved the device within the last 30 s (freshness of its lineup snapshot, not health: any node may be a channel worker) |
 | `plurx_live_tv_lineup_channels{support="ready"\|"drm_unsupported"}` | how much of the lineup is playable at all |
 | `plurx_live_tv_sessions{state="starting"\|"active"}` | process-local: read it on each node |
 | `plurx_live_tv_starts_total{outcome="created"\|"recovered"\|"failed"}` | a climbing `failed` with a flat `created` is the shape of a device problem |
