@@ -400,6 +400,10 @@ const SETTINGS_METHODS: &[&str] = &[
     // The replica-local read the idle observers use to decide whether a
     // consistent read is owed; `local_setting_hint_reads_this_replicas_copy`.
     "local_setting_hint",
+    // A family of records kept as settings, listed and removed by key;
+    // `prefixed_settings_are_listed_and_removed_by_key`.
+    "settings_with_prefix",
+    "delete_settings",
     "put_setting",
     "put_setting_if_absent",
     "put_setting_if_absent_if_artwork_repair_current",
@@ -2953,6 +2957,64 @@ async fn local_setting_hint_reads_this_replicas_copy() {
             None,
             "{backend}: one key's value is not another's hint"
         );
+    })
+    .await;
+}
+
+/// Records kept as settings under one key prefix are listed without their
+/// neighbours, and removing named ones is repeatable and leaves the rest.
+#[tokio::test]
+async fn prefixed_settings_are_listed_and_removed_by_key() {
+    for_each_backend(|store, backend| async move {
+        for (key, value) in [
+            ("contract.family.a", "1"),
+            ("contract.family.b", "2"),
+            ("contract.family", "parent"),
+            ("contract.family/", "neighbour"),
+            ("contract.famine", "other"),
+        ] {
+            store
+                .put_setting(key, value)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: write {key}: {error}"));
+        }
+        let listed = || async {
+            store
+                .settings_with_prefix("contract.family.")
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: list: {error}"))
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            listed().await,
+            [
+                ("contract.family.a".to_owned(), "1".to_owned()),
+                ("contract.family.b".to_owned(), "2".to_owned()),
+            ],
+            "{backend}"
+        );
+        for _ in 0..2 {
+            store
+                .delete_settings(&["contract.family.a", "contract.family.absent"])
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: delete: {error}"));
+            assert_eq!(
+                listed().await,
+                [("contract.family.b".to_owned(), "2".to_owned())],
+                "{backend}"
+            );
+        }
+        for kept in ["contract.family", "contract.family/", "contract.famine"] {
+            assert!(
+                store
+                    .get_setting(kept)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: read {kept}: {error}"))
+                    .is_some(),
+                "{backend}: {kept} is outside the family"
+            );
+        }
     })
     .await;
 }
@@ -24019,7 +24081,13 @@ fn contract_inventory_matches_every_store_method() {
     // the scrub preview sweep (E-DD5EFED2C1). Named in MEDIA_METHODS, covered
     // on both backends by video_files_page_newest_first_with_a_picture_and_a_length.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 706, "review the Store method count");
+    // 706 -> 708: `settings_with_prefix` lists a family of records kept as
+    // settings and `delete_settings` removes named ones; the sharing key
+    // holder keeps its Tailscale share records there. Named in
+    // SETTINGS_METHODS, covered on both backends by
+    // prefixed_settings_are_listed_and_removed_by_key. No new trait or
+    // supertrait of `Store`.
+    assert_eq!(declared.len(), 708, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
