@@ -80,6 +80,8 @@ pub(crate) struct Clock {
     pub(crate) native_raster: (u32, u32),
     pub(crate) rate: (u32, u32),
     pub(crate) origin: Instant,
+    /// The source's separate enhancement track, if it has one.
+    pub(crate) enhancement_index: Option<u8>,
 }
 
 impl Clock {
@@ -123,6 +125,7 @@ impl Clock {
             native_raster: raster,
             rate,
             origin,
+            enhancement_index: plurx_core::scan::dv_layers::enhancement_index(document),
         })
     }
 
@@ -153,7 +156,7 @@ pub(crate) fn helper_args(
     let fd = |n: u8| format!("/proc/self/fd/{n}");
     let ((start, sd), (end, ed)) = window;
     let (origin, od) = clock.origin;
-    vec![
+    let mut args = vec![
         fd(3),
         fd(4),
         clock.video_index.to_string(),
@@ -174,7 +177,11 @@ pub(crate) fn helper_args(
         export.into(),
         "--held-source-origin".into(),
         format!("{origin}/{od}"),
-    ]
+    ];
+    if let Some(index) = clock.enhancement_index {
+        args.extend(["--enhancement-track".into(), index.to_string()]);
+    }
+    args
 }
 
 /// The route's actual encode of a composed window: the helper's
@@ -3987,6 +3994,7 @@ while True:
                             native_raster: (64, 64),
                             rate: (24, 1),
                             origin: (0, 1),
+                            enhancement_index: None,
                         },
                         duration_ms: 2000,
                         envelope: plurx_core::transcode::EnhancementRateEnvelope::resolve(
@@ -4165,6 +4173,7 @@ while True:
                 native_raster: (64, 64),
                 rate: (24, 1),
                 origin: (0, 1),
+                enhancement_index: None,
             },
             duration_ms: 2_000,
             envelope: plurx_core::transcode::EnhancementRateEnvelope::resolve(
