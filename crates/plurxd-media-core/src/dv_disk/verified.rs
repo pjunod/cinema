@@ -61,8 +61,7 @@ pub async fn verified_conversion(file: &MediaFile) -> Result<VerifiedConversion,
     describe(&require_owned_scratch(&paths, file, None).await?).await
 }
 
-/// Whether the film is in the scratch, with nothing in its place and its
-/// replacement not moved yet.
+/// Whether the film is in the scratch with nothing in its place.
 pub(super) async fn original_is_only_staged(
     file: &MediaFile,
     scratch: &OwnedScratch,
@@ -72,13 +71,12 @@ pub(super) async fn original_is_only_staged(
     Ok(scratch.owner.rollback_reason.is_none()
         && !scratch.owner.discard_pending
         && child_exists(&scratch.directory, "source.p7.original").await?
-        && child_exists(&scratch.directory, "replacement.mkv").await?
         && !child_exists(&folder, &film).await?)
 }
 
 /// Put a film back that a stopped publication had moved into the scratch
-/// before any replacement took its place, so that the publication is decided
-/// from the start. A replacement that was out on trial goes back first. Whatever film that is goes back: a changed one is told by
+/// while nothing is in its place, so that the publication is decided from the
+/// start. A replacement that was out on trial goes back first. Whatever film that is goes back: a changed one is told by
 /// the check that follows. `false` when there is none.
 pub async fn return_unpublished_original(
     file: &MediaFile,
@@ -92,6 +90,16 @@ pub async fn return_unpublished_original(
     let film = path_child_name(&file.path, "media source")?;
     return_rehearsed_replacement(&paths, &mut scratch, &folder, None, node_id, loss).await?;
     if !original_is_only_staged(file, &scratch).await? {
+        // A stop just before the film moved leaves a record of it.
+        if scratch.owner.staged == Some(true)
+            && scratch.owner.rollback_reason.is_none()
+            && original_in_scratch(&paths, &directory).await?.is_none()
+            && child_exists(&folder, &film).await?
+            && bind_recorded_source(&mut scratch, &folder, &film, node_id, loss).await?
+        {
+            scratch.owner.staged = Some(false);
+            write_scratch_owner(&directory, &scratch.owner).await?;
+        }
         return Ok(false);
     }
     let staged = child_identity(&directory, "source.p7.original").await?;
@@ -110,9 +118,57 @@ pub async fn return_unpublished_original(
     let recorded = &scratch.owner.source.local;
     if recorded.node_id == node_id && recorded.identity == staged {
         scratch.owner.source.rebaseline(node_id, returned);
-        write_scratch_owner(&directory, &scratch.owner).await?;
+    }
+    scratch.owner.staged = Some(false);
+    write_scratch_owner(&directory, &scratch.owner).await?;
+    Ok(true)
+}
+
+/// Whether the film at its path is the one that was converted.
+async fn bind_recorded_source(
+    scratch: &mut OwnedScratch,
+    folder: &SecureDirectory,
+    film: &str,
+    node_id: &str,
+    loss: &CancellationToken,
+) -> Result<bool, String> {
+    let expected = scratch.owner.source.clone();
+    let role = "film at its path";
+    let Some((source, rebound)) =
+        bind_matching_content(None, folder, film, &expected, node_id, loss, role).await?
+    else {
+        return Ok(false);
+    };
+    if rebound {
+        scratch.owner.source.rebaseline(node_id, source.local);
+        write_scratch_owner(&scratch.directory, &scratch.owner).await?;
     }
     Ok(true)
+}
+
+/// Whether the replacement disappeared before it was published, with the film
+/// at its path: `returned` just now, or by an earlier pass that then stopped.
+pub async fn replacement_is_lost(
+    file: &MediaFile,
+    node_id: &str,
+    returned: bool,
+    loss: &CancellationToken,
+) -> Result<bool, String> {
+    let paths = ConversionPaths::for_file(file)?;
+    let mut scratch = require_owned_scratch(&paths, file, None).await?;
+    if scratch.owner.rollback_reason.is_some()
+        || scratch.owner.discard_pending
+        || child_exists(&scratch.directory, "replacement.mkv").await?
+        || original_in_scratch(&paths, &scratch.directory)
+            .await?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    let folder = open_parent(&file.path, "media source").await?;
+    let film = path_child_name(&file.path, "media source")?;
+    Ok(child_exists(&folder, &film).await?
+        && (returned || bind_recorded_source(&mut scratch, &folder, &film, node_id, loss).await?))
 }
 
 /// What the catalogue must say about a film that a rollback put back.
@@ -303,6 +359,28 @@ pub(super) async fn original_in_scratch(
     Ok(None)
 }
 
+/// Why nothing of a scratch may be deleted, if so. What is seen in it is not
+/// enough: the manifest may say more, and a film that is not at its path may
+/// be anywhere.
+pub(super) async fn may_hold_original(
+    paths: &ConversionPaths,
+    file: &MediaFile,
+    scratch: &OwnedScratch,
+) -> Result<Option<String>, String> {
+    if let Some(original) = original_in_scratch(paths, &scratch.directory).await? {
+        return Ok(Some(format!("the original is at {}", original.display())));
+    }
+    let owner = &scratch.owner;
+    // An older manifest does not say whether its rollback was completed.
+    let staged = owner.staged.unwrap_or(owner.rollback_reason.is_some());
+    if staged || owner.discard_pending {
+        return Ok(Some("by its record the original may still be here".into()));
+    }
+    let folder = open_parent(&file.path, "media source").await?;
+    let film = path_child_name(&file.path, "media source")?;
+    Ok((!child_exists(&folder, &film).await?).then(|| "the film is not at its path".to_owned()))
+}
+
 /// Where the original of an unfinished publication is while it is not at the
 /// film's own path.
 pub async fn held_original(file: &MediaFile) -> Option<PathBuf> {
@@ -352,6 +430,7 @@ pub(super) async fn unquarantine_original(
     .await?
     .ok_or("a staged original appeared beside the quarantined one")?;
     context.scratch.owner.discard_pending = false;
+    context.scratch.owner.staged = Some(true);
     context.rebaseline_source(staged).await?;
     Ok(true)
 }

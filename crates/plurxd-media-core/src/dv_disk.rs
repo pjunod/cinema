@@ -16,14 +16,16 @@ use capacity::{
     MKVMERGE_THREADS, TITLE_SCANNER_THREADS, WORKER_THREADS,
 };
 pub use capacity::{ConversionError, DvDiskCapacity, ToolDemand};
-pub use exclusive_rename::{drop_large_files, exclusive_rename_refused, publication_refusal};
+pub use exclusive_rename::{
+    drop_large_files, exclusive_rename_refused, film_filesystem, publication_refusal,
+};
 use exclusive_rename::{return_rehearsed_replacement, undo_placement, PublicationRefusal};
 pub use verified::{
-    held_original, keep_verified_original, replaced_after_rollback, return_unpublished_original,
-    rolled_back_film, verified_conversion, verified_source_change, FitBasis, RolledBackFilm,
-    VerifiedConversion,
+    held_original, keep_verified_original, replaced_after_rollback, replacement_is_lost,
+    return_unpublished_original, rolled_back_film, verified_conversion, verified_source_change,
+    FitBasis, RolledBackFilm, VerifiedConversion,
 };
-use verified::{original_in_scratch, original_is_only_staged};
+use verified::{may_hold_original, original_is_only_staged};
 
 #[cfg(unix)]
 use std::ffi::CString;
@@ -537,6 +539,11 @@ struct ScratchOwner {
     /// The last attempt to publish had to put the film back.
     #[serde(default)]
     publication_refused: Option<PublicationRefusal>,
+    /// The film was, or was about to be, moved into this scratch. Written
+    /// before it moves, and `false` once it is back or kept elsewhere. Absent
+    /// in the manifest of a build that did not record it.
+    #[serde(default)]
+    staged: Option<bool>,
 }
 
 impl ScratchOwner {
@@ -560,6 +567,7 @@ impl ScratchOwner {
             publication_checked: true,
             fit: None,
             publication_refused: None,
+            staged: None,
         })
     }
 
@@ -2268,6 +2276,9 @@ async fn remove_owned_scratch(
         return Ok(());
     }
     let scratch = require_owned_scratch(paths, file, expected_source).await?;
+    if let Some(why) = may_hold_original(paths, file, &scratch).await? {
+        return Err(format!("nothing is removed: {why}"));
+    }
     let identity = scratch
         .directory
         .identity()
@@ -4525,6 +4536,7 @@ async fn retain_original_before_commit(
                 paths.retained_original.display()
             ));
         };
+        context.scratch.owner.staged = Some(false);
         context.rebaseline_source(retained_local).await?;
     }
     let source_parent = context.source_parent.clone();
@@ -4592,6 +4604,7 @@ async fn finalize_verified_original_inner(
             .source
             .rebaseline(&context.node_id, pending_local);
         context.scratch.owner.discard_pending = true;
+        context.scratch.owner.staged = Some(false);
         if loss.is_cancelled() {
             return Err(
                 "conversion lease was lost before recording original quarantine".to_owned(),
@@ -4849,6 +4862,8 @@ async fn rollback_published(
             write_scratch_owner(&context.scratch.directory, &context.scratch.owner).await?;
         }
         if public_is_restore && staged.is_none() {
+            context.scratch.owner.staged = Some(false);
+            write_scratch_owner(&context.scratch.directory, &context.scratch.owner).await?;
             if quarantined_exists {
                 let directory = context.scratch.directory.clone();
                 let quarantined = context
@@ -4971,6 +4986,7 @@ async fn rollback_published(
             .source
             .rebaseline(&context.node_id, restored_local);
     }
+    context.scratch.owner.staged = Some(false);
     write_scratch_owner(&context.scratch.directory, &context.scratch.owner).await?;
     let directory = context.source_parent.clone();
     let source_name = context.source_name.clone();
@@ -5069,6 +5085,7 @@ async fn abort_raced_source_staging(
     if let Some(restore) = context.scratch.owner.rollback_restore.as_mut() {
         restore.rebaseline(&context.node_id, restored_local);
     }
+    context.scratch.owner.staged = Some(false);
     write_scratch_owner(&context.scratch.directory, &context.scratch.owner).await?;
     if child_exists(&context.scratch.directory, "replacement.mkv").await? {
         let directory = context.scratch.directory.clone();
@@ -5221,6 +5238,7 @@ async fn place_replacement(
             return Err("source changed while the replacement was made durable".to_owned());
         }
         // A manifest that cannot be written must fail before the film moves.
+        context.scratch.owner.staged = Some(true);
         write_scratch_owner(&context.scratch.directory, &context.scratch.owner).await?;
         let Some(staged_local) = rename_expected_noreplace_between(
             &context.source_parent,
@@ -5553,10 +5571,8 @@ async fn remove_failed_scratch(file: &MediaFile, loss: &CancellationToken) -> Re
     // An original here is crash-recovery state, never scratch. It may be the
     // only one after an interrupted verified finalization, which only the
     // verified recovery path may interpret.
-    if original_in_scratch(&paths, &scratch.directory)
-        .await?
-        .is_some()
-    {
+    if let Some(why) = may_hold_original(&paths, file, &scratch).await? {
+        tracing::warn!(file_id = file.id, %why, "keeping a Dolby Vision conversion scratch");
         return reconciled;
     }
     let removed = match reconciled {
@@ -6008,7 +6024,8 @@ pub async fn remove_orphan_recovery_scratch(
         if logical_child_exists(&scratch.directory, PUBLIC_PROOF_FILE).await? {
             return Err("refusing to remove recovery scratch before its guard".to_owned());
         }
-        if logical_child_exists(&scratch.directory, "source.p7.original").await?
+        if scratch.owner.staged == Some(true)
+            || logical_child_exists(&scratch.directory, "source.p7.original").await?
             || logical_child_exists(&scratch.directory, DISCARD_PENDING_FILE).await?
         {
             return Err("refusing orphan scratch that still contains an original".to_owned());
@@ -6770,7 +6787,7 @@ fn modified_seconds(metadata: &std::fs::Metadata) -> i64 {
 #[cfg(all(unix, any(test, feature = "test-support")))]
 mod exclusive_rename_refusal;
 #[cfg(all(unix, any(test, feature = "test-support")))]
-pub use exclusive_rename_refusal::RefusedExclusiveRenames;
+pub use exclusive_rename_refusal::{RefusedExclusiveRenames, SeparateFilesystem};
 
 #[cfg(any(test, feature = "test-support"))]
 mod recovery_guard_fixture;

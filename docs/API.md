@@ -3798,10 +3798,12 @@ A `queued` or `running` row whose `error` starts with "Not started" waits
 without any work or space spent on it. Before a conversion begins, an empty file
 is moved from the film's folder into a directory and back. If the filesystem
 refuses renames that never replace a file, as the Linux NFS client is expected
-to, the result could not be published, so nothing starts. Each pass asks again,
-and the conversion starts by itself once the move works. Such a film does not
-take the turn of another. An answer that failed for another reason also waits,
-with that reason.
+to, the result could not be published, so nothing starts. Each node asks a
+refusing filesystem again after an hour, or after its restart, and the
+conversion starts by itself once the move works. Until then nothing is written
+in the library, and such a film does not take the turn of another. A check that
+failed for another reason also waits, with that reason, and is repeated on every
+pass.
 
 A `verified` row has a finished replacement that is not committed yet. While
 something holds it, its `error` says what, and where the original film is if
@@ -3812,15 +3814,20 @@ replacement takes the film's place, these are decided again on every pass:
   continues when the mode is `manual` or `auto`. Off does not abandon it.
 - **The filesystem refuses renames that never replace a file:** publishing there
   is not supported yet. The film stays as it is, and a replacement finished
-  earlier stays in its working directory and uses its space. Each pass asks
-  again as above, and reads neither.
+  earlier stays in its working directory and uses its space. It is asked again
+  as above, and neither is read.
 - **The replacement could not take the film's place:** the film is put back in
   the same pass. It is not moved again for an hour, and then only after the
-  replacement alone has made that move to a hidden name and back. If the film
-  cannot be put back, it stays in the working directory and every pass tries.
+  replacement alone has made that move to a hidden name and back; a refused
+  trial starts another hour. If the film cannot be put back, it stays in the
+  working directory, the row names the path, and every pass tries. A node whose
+  own mount refuses the move cannot put it back.
+- **The replacement disappeared:** the film is put back if it was moved aside,
+  and the row becomes `failed`.
 - **The film changed** (other bytes, size or modification time, or the file is
   gone): the row becomes `failed` with the reason and its working directory is
-  removed. Storage that cannot be read, or a lost lease, only holds the row.
+  removed, but not while no film is at the path. Storage that cannot be read, or
+  a lost lease, only holds the row.
 - **The F+ fit or helper of an FEL film is no longer current:** it also becomes
   `failed`, because the replacement carries the older fit. Retry it.
 - **Keep original:** the original is kept if the setting was on when the
@@ -3842,7 +3849,9 @@ instead, the conversion becomes `failed` and that film and any original stay as
 they are. A film that cannot be read only holds the row.
 
 Where renames are refused, the working directory of an ended conversion cannot
-be removed automatically. Its large files are, unless it holds the original.
+be removed automatically, but its large files are. Nothing is deleted anywhere
+while the original is in the working directory, its record says that it may be,
+or no film is at the path.
 
 `GET /api/v1/dv-conversions` has two shapes. With `?file_ids=` (comma
 separated, at most **256** ids and 6 KiB of raw input, each malformed token

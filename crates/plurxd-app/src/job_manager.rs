@@ -494,6 +494,9 @@ pub struct JobManager {
     /// Permanent-media conversion is a bounded queue, but one slow disc may
     /// outlive many scheduler ticks. Keep exactly one local drain loop.
     dv_disk_working: std::sync::atomic::AtomicBool,
+    /// The filesystems, as this node mounts them, that refused an exclusive
+    /// rename, and when. Losing this costs one new check for each.
+    dv_disk_refusing: std::sync::Mutex<HashMap<u64, Instant>>,
     #[cfg(test)]
     dv_disk_tick_finished: tokio::sync::Notify,
     /// Boot-time availability of the two pinned destructive-media tools.
@@ -2494,6 +2497,7 @@ impl JobManager {
             playback_chapter_admissions: Default::default(),
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
+            dv_disk_refusing: std::sync::Mutex::default(),
             #[cfg(test)]
             dv_disk_tick_finished: tokio::sync::Notify::new(),
             dv_disk_capabilities: crate::dv_disk::DvDiskCapabilities::default(),
@@ -2997,7 +3001,9 @@ impl JobManager {
             let mut selected = None;
             for candidate in candidates.by_ref() {
                 last_examined = candidate.file_id;
-                if self.dv_conversion_stays_off(&candidate).await {
+                if self.dv_conversion_stays_off(&candidate).await
+                    || self.dv_conversion_stays_refused(&candidate).await
+                {
                     continue;
                 }
                 match self
@@ -3931,11 +3937,18 @@ impl JobManager {
         // Another node may reach these films over another mount, and have begun
         // what this one can neither finish nor undo.
         if !crate::dv_disk::verified_conversion(file).await?.untouched
-            && crate::dv_disk::exclusive_rename_refused(file, loss).await?
+            && self.exclusive_renames_refused(file, loss).await?
         {
             return Err(DV_HELD_BEGUN_ELSEWHERE.to_owned());
         }
-        crate::dv_disk::return_unpublished_original(file, node_id, loss).await?;
+        let returned = crate::dv_disk::return_unpublished_original(file, node_id, loss).await?;
+        if crate::dv_disk::replacement_is_lost(file, node_id, returned, loss).await? {
+            let reason = "the finished replacement disappeared before it was published; the film is at its path";
+            self.end_untouched_dv_conversion(publisher, file, loss, reason)
+                .await
+                .map_err(|error| format!("{reason}; recording that: {error}"))?;
+            return Ok(false);
+        }
         let conversion = crate::dv_disk::verified_conversion(file).await?;
         let mut keep_original = conversion.keep_original;
         if conversion.untouched {
@@ -4007,10 +4020,70 @@ impl JobManager {
         {
             return Ok(Some(DV_HELD_WHILE_OFF.to_owned()));
         }
-        if crate::dv_disk::exclusive_rename_refused(file, loss).await? {
-            return Ok(Some(DV_HELD_WITHOUT_EXCLUSIVE_RENAME.to_owned()));
+        let refusal =
+            crate::dv_disk::publication_refusal(file, self.coordinator.node_id(), loss).await?;
+        if refusal.is_some() {
+            return Ok(refusal);
         }
-        crate::dv_disk::publication_refusal(file, self.coordinator.node_id(), loss).await
+        Ok(self
+            .exclusive_renames_refused(file, loss)
+            .await?
+            .then(|| DV_HELD_WITHOUT_EXCLUSIVE_RENAME.to_owned()))
+    }
+
+    /// Whether the film's filesystem refused an exclusive rename within the
+    /// last hour. Until that is over it is not asked again.
+    fn dv_refusal_is_known(&self, filesystem: u64) -> bool {
+        self.dv_disk_refusing
+            .lock()
+            .expect("refusing filesystems")
+            .get(&filesystem)
+            .is_some_and(|asked| asked.elapsed() < DV_REFUSAL_REST)
+    }
+
+    async fn exclusive_renames_refused(
+        &self,
+        file: &MediaFile,
+        loss: &CancellationToken,
+    ) -> Result<bool, String> {
+        let filesystem = crate::dv_disk::film_filesystem(file).await?;
+        if self.dv_refusal_is_known(filesystem) {
+            return Ok(true);
+        }
+        let refused = crate::dv_disk::exclusive_rename_refused(file, loss).await?;
+        let mut refusing = self.dv_disk_refusing.lock().expect("refusing filesystems");
+        if refused {
+            refusing.insert(filesystem, Instant::now());
+        } else {
+            refusing.remove(&filesystem);
+        }
+        Ok(refused)
+    }
+
+    /// Whether a row already says that its filesystem refuses the move, and
+    /// that is not to be asked again yet. It then needs no lease.
+    async fn dv_conversion_stays_refused(&self, candidate: &DvConversionCandidate) -> bool {
+        let Ok(Some(row)) = self.store.dv_conversion(candidate.file_id).await else {
+            return false;
+        };
+        let said = match row.state {
+            DvConversionState::Queued | DvConversionState::Running => {
+                [DV_NOT_STARTED_WITHOUT_EXCLUSIVE_RENAME; 2]
+            }
+            _ => [DV_HELD_WITHOUT_EXCLUSIVE_RENAME, DV_HELD_BEGUN_ELSEWHERE],
+        };
+        if !row
+            .error
+            .is_some_and(|error| said.iter().any(|said| error.starts_with(said)))
+        {
+            return false;
+        }
+        let Ok(Some(file)) = self.store.get_file(candidate.file_id).await else {
+            return false;
+        };
+        crate::dv_disk::film_filesystem(&file)
+            .await
+            .is_ok_and(|filesystem| self.dv_refusal_is_known(filesystem))
     }
 
     /// Leave a film queued whose conversion could not be published, before any
@@ -4034,7 +4107,7 @@ impl JobManager {
             return false;
         }
         let loss = lease.loss_token();
-        let reason = match crate::dv_disk::exclusive_rename_refused(&file, &loss).await {
+        let reason = match self.exclusive_renames_refused(&file, &loss).await {
             Ok(false) => None,
             Ok(true) => Some(DV_NOT_STARTED_WITHOUT_EXCLUSIVE_RENAME.to_owned()),
             Err(error) => Some(format!("Not started: {error}")),
@@ -13740,6 +13813,9 @@ const DV_HELD_WHILE_OFF: &str = "Finished, but not published: the library's Dolb
 /// Why a verified conversion waits on a filesystem that cannot refuse to
 /// replace a name.
 const DV_HELD_WITHOUT_EXCLUSIVE_RENAME: &str = "Finished, but not published: this library's filesystem refuses renames that never replace a file, and publishing there is not supported yet. The film is untouched, and the finished replacement is kept in its working directory";
+
+/// How long a filesystem that refused an exclusive rename is not asked again.
+const DV_REFUSAL_REST: Duration = Duration::from_secs(60 * 60);
 
 /// How the reasons begin that hold a conversion which has moved nothing.
 const DV_HELD_UNMOVED: &str = "Finished, but not published";

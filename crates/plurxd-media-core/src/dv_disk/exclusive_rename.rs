@@ -51,6 +51,26 @@ fn open_at(folder: i32, name: &CString, flags: i32) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
+/// The mounted filesystem a film is on, without writing to it. A filesystem
+/// mounted below a library's folder has its own.
+pub async fn film_filesystem(file: &MediaFile) -> Result<u64, String> {
+    let folder = file.path.parent().ok_or("source has no parent directory")?;
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    if let Some(id) = exclusive_rename_refusal::separate_filesystem(folder) {
+        return Ok(id);
+    }
+    let metadata = tokio::fs::metadata(folder)
+        .await
+        .map_err(|error| format!("checking the film's folder: {error}"))?;
+    #[cfg(unix)]
+    return Ok(std::os::unix::fs::MetadataExt::dev(&metadata));
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        Ok(0)
+    }
+}
+
 /// Whether this library's filesystem refuses a rename that never replaces a
 /// name, which every step of a publication needs. An empty file of our own
 /// makes the film's way: from its folder into the working directory and back.
@@ -165,6 +185,11 @@ pub async fn publication_refusal(
         Ok(None) => return Err(format!("another file has the hidden name {name}")),
         Err(error) => {
             tracing::debug!(file_id = file.id, %error, "the refused Dolby Vision move is still refused");
+            scratch.owner.publication_refused = Some(PublicationRefusal {
+                reason: refusal.reason.clone(),
+                at_ms: now_ms(),
+            });
+            write_scratch_owner(&scratch.directory, &scratch.owner).await?;
             return Ok(Some(refusal.reason));
         }
     }
@@ -257,11 +282,15 @@ pub(super) async fn undo_placement(
 }
 
 /// Free the large files of a conversion that has ended, where its working
-/// directory cannot be removed: that too needs the exclusive rename. These
-/// names never hold an original.
+/// directory cannot be removed: that too needs the exclusive rename. Nothing is
+/// deleted while an original may be among them.
 pub async fn drop_large_files(file: &MediaFile, loss: &CancellationToken) -> Result<(), String> {
     let paths = ConversionPaths::for_file(file)?;
-    let directory = require_owned_scratch(&paths, file, None).await?.directory;
+    let scratch = require_owned_scratch(&paths, file, None).await?;
+    if let Some(why) = may_hold_original(&paths, file, &scratch).await? {
+        return Err(format!("the working files are kept: {why}"));
+    }
+    let directory = scratch.directory;
     if loss.is_cancelled() {
         return Err("conversion lease was lost before freeing the working files".to_owned());
     }

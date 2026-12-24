@@ -36,6 +36,44 @@ impl Drop for RefusedExclusiveRenames {
     }
 }
 
+static SEPARATE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// A folder that stands for a mount point of its own, until this is dropped.
+pub struct SeparateFilesystem(PathBuf);
+
+impl SeparateFilesystem {
+    pub fn at(folder: &Path) -> Self {
+        let folder = folder.canonicalize().expect("folder");
+        SEPARATE.lock().expect("mounts").push(folder.clone());
+        Self(folder)
+    }
+}
+
+impl Drop for SeparateFilesystem {
+    fn drop(&mut self) {
+        SEPARATE
+            .lock()
+            .expect("mounts")
+            .retain(|folder| folder != &self.0);
+    }
+}
+
+pub(super) fn separate_filesystem(folder: &Path) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mounts = SEPARATE.lock().expect("mounts");
+    if mounts.is_empty() {
+        return None;
+    }
+    let folder = folder.canonicalize().ok()?;
+    let mount = mounts
+        .iter()
+        .filter(|mount| folder.starts_with(mount))
+        .max_by_key(|mount| mount.as_os_str().len())?;
+    let mut hasher = DefaultHasher::new();
+    mount.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 pub(super) fn applies_to(directory: i32, from: &CStr, to: &CStr) -> io::Result<bool> {
     let refusals = REFUSALS.lock().expect("refusals");
     if refusals.is_empty() {
