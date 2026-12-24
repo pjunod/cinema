@@ -684,6 +684,16 @@ impl DeviceCaps {
             .is_some_and(|entries| entries.iter().any(|entry| entry == "hev1"))
     }
 
+    /// Whether this client plays newly encoded HEVC over HLS: fMP4 segments
+    /// with an `hvc1` sample entry. Processed HDR output needs it.
+    pub fn accepts_hvc1_fmp4_hls(&self) -> bool {
+        self.hls_hevc_sample_entries
+            .as_ref()
+            .is_some_and(|entries| entries.iter().any(|entry| entry == "hvc1"))
+            && self.containers.iter().any(|container| container == "mp4")
+            && self.transports.iter().any(|transport| transport == "hls")
+    }
+
     /// True when this document claims nothing at all — the shape a client
     /// that sent only a named profile produces, which must keep taking the
     /// named-profile path rather than being read as "decodes nothing".

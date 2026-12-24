@@ -3176,11 +3176,7 @@ impl TranscodeManager {
             };
             // The converted 8.1 copy this replaces already established the
             // client's Dolby Vision HLS signalling; HDR10-E is new HEVC.
-            if !profile81
-                && !caps
-                    .hls_hevc_sample_entries
-                    .as_ref()
-                    .is_some_and(|entries| entries.iter().any(|entry| entry == "hvc1"))
+            if !profile81 && !caps.accepts_hvc1_fmp4_hls()
                 || !caps.containers.iter().any(|container| container == "mp4")
                 || !caps.transports.iter().any(|transport| transport == "hls")
             {
