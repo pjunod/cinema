@@ -102,6 +102,12 @@ internal class DeviceCaptionSession(
     var selected by mutableStateOf(false)
         private set
 
+    /**
+     * The language picked while Android was still asking for the microphone.
+     * Only the permission answer reads it; nothing draws it.
+     */
+    var languageAwaitingPermission: String? = null
+
     /** The caption on screen now, or empty. */
     var text by mutableStateOf("")
         private set

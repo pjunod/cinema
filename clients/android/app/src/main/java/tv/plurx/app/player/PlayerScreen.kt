@@ -883,11 +883,10 @@ private fun PlayerContent(
     LaunchedEffect(controller) { controller.configureDeviceCaptions() }
     // Android asks every SpeechRecognizer caller for the microphone permission;
     // ask only when the viewer chooses device captions, and say why if refused.
-    var deviceCaptionRequest by remember(controller) { mutableStateOf<String?>(null) }
     val microphonePermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted) controller.startDeviceCaptions(deviceCaptionRequest, onSubtitleChanged)
+        if (granted) controller.startDeviceCaptions(deviceCaptions.languageAwaitingPermission, onSubtitleChanged)
         else controller.showCaptionNotice(deviceCaptionPermissionNotice(
             activity?.shouldShowRequestPermissionRationale(DeviceSpeechEngine.PERMISSION) != false))
     }
@@ -2104,7 +2103,7 @@ private fun PlayerContent(
                             if (tap == DeviceCaptionTap.Start) {
                                 controller.startDeviceCaptions(picked, onSubtitleChanged)
                             } else {
-                                deviceCaptionRequest = picked
+                                deviceCaptions.languageAwaitingPermission = picked
                                 microphonePermission.launch(DeviceSpeechEngine.PERMISSION)
                             }
                             true
