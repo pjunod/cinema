@@ -4,8 +4,9 @@ use super::*;
 use crate::resource_custody::codec::ACTIVE_LIMIT;
 use crate::resource_custody::container_exit::tests::break_commit;
 use crate::resource_custody::ended_processes::{
-    closures,
+    close_proven, closures, select,
     tests::{direct_source, read_domain},
+    EndedRead, Proof,
 };
 use crate::resource_custody::planning_exit::{previous_init_exited, tests::init_owner};
 
@@ -181,6 +182,27 @@ impl Node {
         super::super::ended_processes::close(&mut self.storage, current.owner_id, |_, snapshot| {
             closures(snapshot, &current, ended)
         })
+        .map(|reads| reads.len())
+    }
+
+    /// Offer the journal another choice of rows than `closures` makes. It has
+    /// to refuse, and to leave every row as it was.
+    fn refuses(&mut self, choose: impl FnOnce(&dyn Fn() -> Vec<EndedRead>) -> Vec<EndedRead>) {
+        let (current, ended) = (self.current.clone(), self.ended());
+        let rows = |node: &Self| {
+            let rows = node.snapshot().obligations;
+            rows.into_iter()
+                .map(|row| (row.obligation_id, row.sequence, row.phase))
+                .collect::<Vec<_>>()
+        };
+        let before = rows(self);
+        let refused = super::super::ended_processes::close(
+            &mut self.storage,
+            current.owner_id,
+            |_, snapshot| Ok(choose(&|| closures(snapshot, &current, &ended).unwrap())),
+        );
+        assert!(refused.is_err());
+        assert_eq!(rows(self), before);
     }
 }
 
@@ -296,16 +318,20 @@ fn a_direct_play_that_the_journal_does_not_settle_is_settled_by_the_next_start()
     let ended = node.ended();
     let current = node.current.clone();
     let total = node.snapshot().total;
-    let failed = super::super::ended_processes::close(
+    let before = node.snapshot();
+    let after = close_proven(
         &mut node.storage,
         current.owner_id,
+        before,
         |tx, snapshot| {
             let closures = closures(snapshot, &current, &ended);
             break_commit(tx);
             closures
         },
-    );
-    assert!(failed.is_err());
+    )
+    .expect("the start goes on");
+    // The rows are still there, and still known to hold nothing.
+    assert_eq!(select(&after, &current, &ended).len(), PLAYS + 1);
     let stranger = node.earlier[0].owner_id;
     let refused = super::super::ended_processes::close(&mut node.storage, stranger, |_, _| {
         panic!("an earlier daemon is asked for nothing")
@@ -317,4 +343,73 @@ fn a_direct_play_that_the_journal_does_not_settle_is_settled_by_the_next_start()
     let ended = node.ended();
     assert_eq!(node.settle(&ended).unwrap(), PLAYS + 1);
     assert!(node.snapshot().obligations.is_empty());
+}
+
+/// `closures` puts every source before its read domain. The journal does not
+/// rely on that.
+#[test]
+fn a_read_domain_with_an_unsettled_source_is_refused() {
+    let mut node = Node::new();
+    node.play().unwrap();
+    node.crash();
+    node.refuses(|choose| {
+        let mut reads = choose();
+        reads.remove(0);
+        reads
+    });
+    node.refuses(|choose| {
+        let mut reads = choose();
+        reads.rotate_right(1);
+        reads
+    });
+}
+
+#[test]
+fn a_direct_play_is_not_settled_twice() {
+    let mut node = Node::new();
+    node.play().unwrap();
+    node.crash();
+    // The second has operation IDs of its own, so nothing else collides.
+    node.refuses(|choose| choose().into_iter().chain(choose()).collect());
+}
+
+/// The rows look like those of a live close. The digest of their operation is
+/// computed from the journal's own columns and tells them apart, with the proof.
+#[test]
+fn a_row_settled_for_an_ended_run_can_be_told_from_a_live_close() {
+    for proof in [Proof::PidNamespaceEnded, Proof::Reboot] {
+        let mut node = Node::new();
+        let handles = node.play().unwrap();
+        node.crash();
+        if matches!(proof, Proof::Reboot) {
+            node.current.os_boot = BootIdentity::Known {
+                value: Uuid::new_v4(),
+                provider: "linux_kernel_boot_id".into(),
+                version: 1,
+            };
+        }
+        let owner = node.earlier[0].owner_id;
+        assert_eq!(
+            node.settle(&BTreeSet::from([owner])).unwrap(),
+            handles.len()
+        );
+        for handle in &handles {
+            let (request, result): (String, String) = node
+                .storage
+                .connection
+                .query_row(
+                    "SELECT request_json,result_json FROM operations WHERE operation_id=(SELECT last_operation_id FROM obligations WHERE obligation_id=?1)",
+                    [handle.obligation_id.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+            let expected = serde_json::json!({"close_ended_direct_v1": {
+                "obligation": handle.obligation_id, "graph": handle.graph_id,
+                "owner": owner, "proof": proof.name(), "result": result,
+            }});
+            let recorded: String = serde_json::from_str(&request).unwrap();
+            assert_eq!(recorded, request_digest(&expected).unwrap());
+        }
+    }
 }

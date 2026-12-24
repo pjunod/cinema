@@ -216,8 +216,22 @@ in the journal, all in one transaction. Until then every crash left one row for
 each open direct play and one for their read domain, and the rows used up the
 journal's limit of 1,024 active obligations for good. The rows are ordinary
 physical settlements, because an older release refuses a journal that settles
-with a proof it does not know. They record the kernel's close of a dead daemon's
-descriptor as `actual_owned_close`, so only the log tells who wrote them.
+with a proof it does not know.
+
+For a direct source, `actual_owned_close` means that the owning descriptor no
+longer exists. The kernel may have closed it when the daemon died, and a source
+that was armed may never have been opened at all. No later validation may
+require an observation for it. The startup log names the ended run, its proof
+and up to 16 of its rows. In the journal, the request digest of a row's last
+operation tells such a row from a live close. It is the SHA-256 of the compact
+JSON, keys sorted, of `{"close_ended_direct_v1": {graph, obligation, owner,
+proof, result}}`: the row's own columns, the operation's result, and
+`pid_namespace_ended` or `reboot` as the proof.
+
+A daemon that is not PID 1 gives no proof when its container ends, for example
+under `docker run --init` or in a pod with a shared PID namespace. Its rows stay
+charged and count toward the limit until the host reboots, unless a later daemon
+in the same PID namespace proves its exit.
 
 No ordinary settlement fits a planning graph that a reboot ended. The journal
 keeps its rows unsettled, every start derives the answer again, and they still
@@ -225,6 +239,7 @@ count toward the limit. At that limit the journal refuses new work; it always
 opens. Startup warns with the count and the limit, and
 `resource_ownership.ended_custody` in the system report shows both, because
 `unreconciled_custody` leaves these rows out.
+
 Every proof from a later daemon relies on `.plurxd.lock`: a later daemon on the
 same data directory proves that the earlier one let go of the lock, and so
 ended. A data directory on a filesystem without working locks is unsafe. Two

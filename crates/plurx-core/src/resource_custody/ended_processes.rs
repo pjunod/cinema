@@ -26,7 +26,33 @@
 //! Anything with scratch, output, hardware, a tuner, a remote attempt or any
 //! other root stays fully charged for its own reconciliation.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Why no process of an earlier instance is left.
+#[derive(Clone, Copy)]
+pub(super) enum Proof {
+    /// It ran on an earlier boot of this node.
+    Reboot,
+    /// It was the init of a PID namespace that has been destroyed.
+    PidNamespaceEnded,
+}
+
+impl Proof {
+    /// Part of the recorded request digest: never change these.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Reboot => "reboot",
+            Self::PidNamespaceEnded => "pid_namespace_ended",
+        }
+    }
+}
+
+/// One row to settle, whose it was and why it can be.
+pub(super) struct EndedRead {
+    pub(super) owner: Uuid,
+    pub(super) proof: Proof,
+    pub(super) closure: container_exit::Closure,
+}
 
 fn process_only(record: &ObligationRecord, owner: &OwnerIdentity, current: &OwnerIdentity) -> bool {
     let ObligationInventory::TypedV2 { manifest, .. } = &record.inventory else {
@@ -105,7 +131,7 @@ pub(super) fn closures(
     recovered: &RecoverySnapshot,
     current: &OwnerIdentity,
     ended: &BTreeSet<Uuid>,
-) -> Result<Vec<container_exit::Closure>, CustodyError> {
+) -> Result<Vec<EndedRead>, CustodyError> {
     let selected = select(recovered, current, ended);
     let (mut sources, mut domains) = (Vec::new(), Vec::new());
     for record in &recovered.obligations {
@@ -118,17 +144,30 @@ pub(super) fn closures(
         let Ok(domain) = codec_v2::direct_daemon_scope(manifest) else {
             continue;
         };
-        let closure = container_exit::Closure {
-            obligation: record.obligation_id,
-            graph: record.graph_id,
-            prior_sequence: record.sequence,
-            changes: vec![],
-            settlement: settlement(manifest, members)?,
+        let rebooted = recovered.owners.iter().any(|owner| {
+            owner.owner_id == record.owner_id
+                && planning_exit::earlier_boot_of_same_node(owner, current)
+        });
+        let read = EndedRead {
+            owner: record.owner_id,
+            // The only two that `recovery::exited_previous_instances` accepts.
+            proof: if rebooted {
+                Proof::Reboot
+            } else {
+                Proof::PidNamespaceEnded
+            },
+            closure: container_exit::Closure {
+                obligation: record.obligation_id,
+                graph: record.graph_id,
+                prior_sequence: record.sequence,
+                changes: vec![],
+                settlement: settlement(manifest, members)?,
+            },
         };
         if domain.is_some() {
-            sources.push(closure);
+            sources.push(read);
         } else {
-            domains.push(closure);
+            domains.push(read);
         }
     }
     sources.append(&mut domains);
@@ -137,7 +176,9 @@ pub(super) fn closures(
 
 /// The kernel closed every descriptor of the daemon when it ended, so a source
 /// that may have been opened is recorded as closed. The format has no other
-/// fact for it: `DomainExtinct` is refused for a direct source.
+/// fact for it: `DomainExtinct` is refused for a direct source. For one,
+/// `ActualOwnedClose` therefore means that its descriptor no longer exists, not
+/// that it was seen open, and no validation may ask for an observation.
 fn settlement(
     manifest: &codec_v2::Manifest,
     members: &[TypedMemberRecord],
@@ -190,31 +231,35 @@ pub(super) fn close_previous(
     options: &OpenOptions,
     snapshot: RecoverySnapshot,
 ) -> Result<RecoverySnapshot, CustodyError> {
+    close_proven(
+        storage,
+        options.owner.owner_id,
+        snapshot,
+        |tx, recovered| {
+            let ended = recovery::exited_previous_instances(options, tx)?;
+            closures(recovered, &options.owner, &ended)
+        },
+    )
+}
+
+/// A refusal does not stop the start: it leaves the rows as they were.
+pub(super) fn close_proven(
+    storage: &mut storage::Storage,
+    current: Uuid,
+    snapshot: RecoverySnapshot,
+    ended: impl FnOnce(&rusqlite::Connection, &RecoverySnapshot) -> Result<Vec<EndedRead>, CustodyError>,
+) -> Result<RecoverySnapshot, CustodyError> {
     let left = snapshot.obligations.iter().any(|record| {
-        record.owner_id != options.owner.owner_id
+        record.owner_id != current
             && matches!(&record.inventory, ObligationInventory::TypedV2 { manifest, .. }
                 if codec_v2::direct_daemon_scope(manifest).is_ok())
     });
     if !left {
         return Ok(snapshot);
     }
-    let settled = transaction::ended_processes::close(
-        storage,
-        options.owner.owner_id,
-        |connection, recovered| {
-            let ended = recovery::exited_previous_instances(options, connection)?;
-            closures(recovered, &options.owner, &ended)
-        },
-    );
-    match settled {
-        Ok(0) => return Ok(snapshot),
-        Ok(rows) => {
-            tracing::info!(
-                target: "plurxd::resource_runtime",
-                rows,
-                "settled the direct reads of ended runs"
-            );
-        }
+    match transaction::ended_processes::close(storage, current, ended) {
+        Ok(reads) if reads.is_empty() => return Ok(snapshot),
+        Ok(reads) => log_settled(&reads),
         // They are not charged in any case, and the next start tries again.
         Err(error) => {
             tracing::warn!(
@@ -227,6 +272,31 @@ pub(super) fn close_previous(
     // This also settles whether an uncertain commit happened. If the journal
     // cannot be read any more, no charge is certain and no daemon may start.
     transaction::snapshot(&storage.connection, &storage.witness)
+}
+
+/// One line for each ended run, which names at most this many of its rows.
+const LOGGED_OBLIGATIONS: usize = 16;
+
+fn log_settled(reads: &[EndedRead]) {
+    let mut runs = BTreeMap::<Uuid, Vec<&EndedRead>>::new();
+    for read in reads {
+        runs.entry(read.owner).or_default().push(read);
+    }
+    for (previous_owner, reads) in runs {
+        let obligations: Vec<_> = reads
+            .iter()
+            .take(LOGGED_OBLIGATIONS)
+            .map(|read| read.closure.obligation.to_string())
+            .collect();
+        tracing::info!(
+            target: "plurxd::resource_runtime",
+            %previous_owner,
+            proof = reads[0].proof.name(),
+            rows = reads.len(),
+            ?obligations,
+            "settled the direct reads of an ended run"
+        );
+    }
 }
 
 #[cfg(test)]

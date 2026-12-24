@@ -116,8 +116,7 @@ pub(in crate::resource_custody) fn close_proven(
     close(storage, current.owner_id, closure, proven, remove)
 }
 
-/// The operation of one row that a restarted daemon writes about an ended one.
-pub(super) fn record(
+fn record(
     tx: &Transaction<'_>,
     operation: Uuid,
     closure: &Closure,
