@@ -864,7 +864,8 @@ async fn infer_window_runs_a_gpu_engine_on_its_device_and_requires_the_backend_l
     let log = concat!(
         "/bin/cat '",
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/subtitle-engine/metal-m5max.stderr' >&2\n"
+        "/../../tests/fixtures/subtitle-engine/metal-m5max.stderr",
+        "' >&2\n"
     );
     for (device, log, proven) in [
         (RecognizerDevice::Cpu, "", true),

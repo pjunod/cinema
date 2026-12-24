@@ -153,7 +153,9 @@ mod tests {
         let mut command = tokio::process::Command::new("/bin/sh");
         command.args([
             "-c",
-            "pwd -P; ulimit -c; : 2>/dev/null >created || echo refused",
+            // Not `:`, a special built-in: a POSIX shell such as dash exits
+            // when a redirection on one fails.
+            "pwd -P; ulimit -c; true 2>/dev/null >created || echo refused",
         ]);
         seal_gpu_child(&mut command);
         let output = command.output().await.expect("child");

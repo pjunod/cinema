@@ -289,7 +289,9 @@ mod local {
                         || (["/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/"]
                             .iter()
                             .any(|directory| resolved.starts_with(directory))
-                            && !resolved.contains("/../")))
+                            && !Path::new(resolved)
+                                .components()
+                                .any(|part| part == std::path::Component::ParentDir)))
             };
             if !qualified {
                 return Err("packaged_engine_dependencies_unqualified".into());
