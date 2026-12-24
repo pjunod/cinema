@@ -230,7 +230,12 @@ class Driver:
         log(f"wrote {IMAGE_FILE}; commit it so CI uses the new image")
 
     def image(self):
-        return json.loads(IMAGE_FILE.read_text())["image"]
+        """The executor AMI, only if it was baked from the image the shards run in."""
+        record = json.loads(IMAGE_FILE.read_text())
+        if record["ci_image"] != CI_IMAGE:
+            raise SystemExit(f"{record['image']} was baked from {record['ci_image']}, not the pinned {CI_IMAGE}: "
+                             "run the bake and commit executor-image.json, or leave RUST_UNITS_FANOUT off")
+        return record["image"]
 
     # -------------------------------------------------------------- source
 

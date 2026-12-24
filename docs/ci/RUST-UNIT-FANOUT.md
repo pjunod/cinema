@@ -442,7 +442,9 @@ from the executor VMs through DynamoDB. The executor image, the executor role
 and the `plurx-fanout-ci` key (Forgejo secrets `AWS_FANOUT_CI_KEY_ID` and
 `AWS_FANOUT_CI_SECRET`, given only to that step) join the trusted base.
 `validation/fanout/**` is a harness input, so a change to the fan-out code or
-image re-keys every crate. The AWS side (bucket, table, executor VPC and
+image re-keys every crate. The pinned CI image may move while the fan-out is off;
+a launch then refuses the older AMI until `bake` has run and its record is
+committed. The AWS side (bucket, table, executor VPC and
 template, roles, the CI user and a guard that ends any fan-out VM older than
 two hours) is `validation/fanout/stack.yaml`.
 
