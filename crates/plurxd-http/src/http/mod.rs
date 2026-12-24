@@ -837,6 +837,7 @@ fn http_route_group(path: &str) -> usize {
         | "/internal/media/fragment-index/{cache_key}"
         | "/internal/media/copy-index-v3/{source_key}/{blob_sha256}"
         | "/internal/media/scrub-previews/{file_id}"
+        | "/internal/media/scrub-previews/{file_id}/make"
         | "/internal/media/scrub-previews/{file_id}/{generation}/{sheet}"
         | "/internal/media/subtitle-source/{file_id}/{ordinal}/{format}" => 7,
         crate::diagnostics::PEER_PATH
@@ -2782,6 +2783,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/internal/media/scrub-previews/{file_id}",
             get(scrub_previews::peer_manifest),
+        )
+        .route(
+            "/internal/media/scrub-previews/{file_id}/make",
+            post(scrub_previews::peer_make).layer(DefaultBodyLimit::max(0)),
         )
         .route(
             "/internal/media/scrub-previews/{file_id}/{generation}/{sheet}",

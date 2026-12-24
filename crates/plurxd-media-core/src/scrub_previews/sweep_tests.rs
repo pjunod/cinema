@@ -1,5 +1,6 @@
 use super::*;
-use crate::scrub_previews::{eviction_order, SetUse};
+use crate::admission::Priority;
+use crate::scrub_previews::{eviction_order, SetUse, GROWING_MS};
 use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
 use plurx_core::store::SqliteStore;
 
@@ -58,14 +59,21 @@ fn one_node_finishes_a_set_that_two_started() {
     };
     let peer = |node: &str, set| vec![(node.to_owned(), set)];
     let done = peer("node-b", held(100, i64::MAX));
-    assert!(left_to_a_peer(&done, GENERATION, "node-a", false));
-    assert!(left_to_a_peer(&done, GENERATION, "node-a", true));
+    assert!(left_to_a_peer(&done, GENERATION, "node-a", false, false));
+    assert!(left_to_a_peer(&done, GENERATION, "node-a", true, false));
     let working = peer("node-b", held(25, 1_000));
-    assert!(left_to_a_peer(&working, GENERATION, "node-a", false));
-    assert!(!left_to_a_peer(&working, GENERATION, "node-a", true));
-    assert!(left_to_a_peer(&working, GENERATION, "node-c", true));
+    assert!(left_to_a_peer(&working, GENERATION, "node-a", false, false));
+    assert!(!left_to_a_peer(&working, GENERATION, "node-a", true, false));
+    assert!(left_to_a_peer(&working, GENERATION, "node-c", true, false));
     let abandoned = peer("node-b", held(25, ABANDONED_MS));
-    assert!(!left_to_a_peer(&abandoned, GENERATION, "node-c", false));
+    assert!(!left_to_a_peer(
+        &abandoned, GENERATION, "node-c", false, false
+    ));
+    // A viewer waits: what its maker left alone for a while does not count.
+    let paused = peer("node-b", held(25, GROWING_MS));
+    assert!(left_to_a_peer(&paused, GENERATION, "node-c", false, false));
+    assert!(!left_to_a_peer(&paused, GENERATION, "node-c", false, true));
+    assert!(left_to_a_peer(&working, GENERATION, "node-c", false, true));
     let other = peer(
         "node-b",
         HeldSet {
@@ -73,7 +81,7 @@ fn one_node_finishes_a_set_that_two_started() {
             idle_ms: 0,
         },
     );
-    assert!(!left_to_a_peer(&other, GENERATION, "node-c", false));
+    assert!(!left_to_a_peer(&other, GENERATION, "node-c", false, false));
 }
 
 fn used(name: &str, bytes: u64, at: u64) -> SetUse {
@@ -766,7 +774,7 @@ async fn a_file_a_viewer_opens_is_not_held_back_by_its_root_and_keeps_its_place(
         .taken
         .insert(root, Instant::now() + Duration::from_secs(60));
     fixture.sweep.deps.previews.want(fixture.file.id);
-    let Pick::Build(build) = fixture.sweep.pick().await.expect("catalogue") else {
+    let Pick::Build(build) = fixture.sweep.pick(false).await.expect("catalogue") else {
         panic!("the wanted file is next");
     };
     assert!(build.wanted);
@@ -793,7 +801,10 @@ async fn sets_a_viewer_wants_on_a_closed_root_leave_turns_for_other_roots() {
         .sweep
         .closed
         .insert(own, Instant::now() + Duration::from_secs(60));
-    assert!(fixture.sweep.due_aside().is_none(), "its root is closed");
+    assert!(
+        fixture.sweep.due_aside(false).is_none(),
+        "its root is closed"
+    );
     assert!(turns_until(&mut fixture, 1).await, "the other root goes on");
     let other = if begun == newer.id {
         &fixture.file
@@ -804,7 +815,7 @@ async fn sets_a_viewer_wants_on_a_closed_root_leave_turns_for_other_roots() {
     // Open again, it goes before anything nobody asked for.
     fixture.sweep.closed.clear();
     assert_eq!(
-        fixture.sweep.due_aside().map(|build| build.file.id),
+        fixture.sweep.due_aside(false).map(|build| build.file.id),
         Some(begun)
     );
 }
@@ -826,4 +837,189 @@ async fn a_set_whose_sheets_were_removed_while_it_waited_is_begun_again() {
         }
     }
     assert!(turns_until(&mut fixture, 1).await);
+}
+
+#[tokio::test]
+async fn an_opened_film_gets_its_pictures_while_it_plays_and_the_library_waits() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let transcode = Arc::clone(&fixture.sweep.deps.transcode);
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    let playing = transcode
+        .admissions()
+        .try_acquire(1, Priority::Live)
+        .expect("a film plays here");
+    assert!(!transcode.pretranscode_worker_idle());
+    let shutdown = CancellationToken::new();
+    let (_, wakeable) = fixture.sweep.turn(&shutdown).await;
+    assert!(wakeable, "opening a film cuts the wait short");
+    assert_eq!(previews.snapshot().sets_built, 0, "nobody opened it");
+    previews.want(fixture.file.id);
+    fixture.sweep.turn(&shutdown).await;
+    assert_eq!(previews.snapshot().sets_built, 1);
+    // And then nothing more while the film plays.
+    let (_, newer) = second_library(&fixture).await;
+    assert!(!turns_until(&mut fixture, 2).await);
+    assert!(previews.held(&newer).await.is_none());
+    drop(playing);
+}
+
+#[tokio::test]
+async fn an_opened_film_never_takes_a_thread_a_stream_holds() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let transcode = Arc::clone(&fixture.sweep.deps.transcode);
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    let budget = transcode.software_budget().await;
+    let playing = transcode
+        .admissions()
+        .try_admit_software(budget, budget, Priority::Live)
+        .expect("a transcode uses every thread");
+    previews.want(fixture.file.id);
+    let (pause, _) = fixture.sweep.turn(&CancellationToken::new()).await;
+    assert_eq!(pause, WANTED_BUSY);
+    assert_eq!(previews.snapshot().waiting, Some(Waiting::Node));
+    assert!(previews.held(&fixture.file).await.is_none());
+    assert!(fixture.sweep.build.is_some(), "kept for later");
+    drop(playing);
+    fixture.sweep.turn(&CancellationToken::new()).await;
+    assert_eq!(previews.snapshot().sets_built, 1);
+}
+
+#[tokio::test]
+async fn an_opened_film_leaves_for_a_start_that_lacks_capacity_only() {
+    let Some(fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let transcode = &fixture.sweep.deps.transcode;
+    let admission = transcode
+        .admit_wanted_scrub_previews(LANE_WAIT)
+        .await
+        .expect("a free lane");
+    let mut start = transcode.admissions().queue_for_slot();
+    assert!(!transcode.fragment_must_yield(&admission), "it may fit");
+    let slot = transcode.admissions().try_acquire(1, Priority::Live);
+    assert!(slot.is_some(), "and does, beside the pictures");
+    start.mark_capacity_blocked();
+    assert!(transcode.fragment_must_yield(&admission));
+    let shutdown = CancellationToken::new();
+    let never = std::future::pending::<()>();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.sweep.wait_to_yield(&admission, never, &shutdown),
+    )
+    .await
+    .expect("noticed at once");
+    drop(admission);
+    assert!(
+        transcode
+            .admit_wanted_scrub_previews(LANE_WAIT)
+            .await
+            .is_none(),
+        "and stays away while it waits"
+    );
+}
+
+#[tokio::test]
+async fn an_opened_film_stands_in_line_for_the_lane_and_stops_no_job() {
+    let Some(fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let transcode = Arc::clone(&fixture.sweep.deps.transcode);
+    let lane = transcode.background_heavy_gate();
+    let job = Arc::clone(&lane).acquire_owned().await.expect("a job");
+    assert!(transcode
+        .admit_wanted_scrub_previews(Duration::from_millis(20))
+        .await
+        .is_none());
+    let pictures = transcode.admit_wanted_scrub_previews(LANE_WAIT);
+    tokio::pin!(pictures);
+    tokio::select! {
+        biased;
+        _ = &mut pictures => panic!("the job has the lane"),
+        () = tokio::time::sleep(Duration::from_millis(20)) => {}
+    }
+    drop(job);
+    assert!(
+        Arc::clone(&lane).try_acquire_owned().is_err(),
+        "a job that only tries does not get ahead"
+    );
+    assert!(pictures.await.is_some());
+}
+
+#[tokio::test]
+async fn a_node_takes_a_film_unless_it_has_a_viewer_or_another_film() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let transcode = Arc::clone(&fixture.sweep.deps.transcode);
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    let film = fixture.file.id;
+    assert!(can_make_here(&previews, &fixture.file).await);
+    assert!(previews.is_free_for(&transcode, film));
+    let playing = transcode.admissions().try_acquire(1, Priority::Live);
+    assert!(!previews.is_free_for(&transcode, film), "a viewer is here");
+    drop(playing);
+    // The sweep's own run for nobody makes way, so it does not count.
+    let idle = transcode.admit_scrub_previews().await.expect("idle");
+    assert!(!previews.is_free_for(&transcode, film));
+    let running = Running::start(&previews);
+    assert!(previews.is_free_for(&transcode, film));
+    drop((running, idle));
+    previews.want(film);
+    assert!(previews.is_free_for(&transcode, film));
+    assert!(!previews.is_free_for(&transcode, film + 1), "one at a time");
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    fixture.sweep.turn(&stopped).await;
+    assert!(fixture.sweep.build.is_some());
+    assert!(
+        !previews.is_free_for(&transcode, film + 1),
+        "between runs too"
+    );
+    assert!(previews.is_free_for(&transcode, film));
+    let mut gone = fixture.file.clone();
+    gone.path = "/nonexistent/film.mkv".into();
+    assert!(!can_make_here(&previews, &gone).await, "no mount");
+}
+
+#[test]
+fn a_film_looks_for_a_node_once_in_a_while() {
+    let previews = ScrubPreviews::new(Path::new("/nonexistent"));
+    assert!(previews.may_place(1));
+    assert!(!previews.may_place(1));
+    assert!(previews.may_place(2));
+}
+
+#[tokio::test]
+async fn two_opened_films_take_turns() {
+    let Some(mut fixture) = fixture(3000, CLOSED_GOPS).await else {
+        return;
+    };
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    let (_base, second) = second_library(&fixture).await;
+    let first = fixture.file.id;
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    let at_hand = |sweep: &Sweep| sweep.build.as_ref().map(|build| build.file.id);
+    previews.want(first);
+    fixture.sweep.turn(&stopped).await;
+    assert_eq!(at_hand(&fixture.sweep), Some(first));
+    // Its own player asking again changes nothing.
+    previews.want(first);
+    fixture.sweep.turn(&stopped).await;
+    assert_eq!(at_hand(&fixture.sweep), Some(first));
+    assert!(fixture.sweep.aside.is_empty());
+    previews.want(second.id);
+    for turn in [second.id, first, second.id, first] {
+        fixture.sweep.turn(&stopped).await;
+        assert_eq!(at_hand(&fixture.sweep), Some(turn));
+        assert_eq!(fixture.sweep.aside.len(), 1);
+    }
+    let transcode = &fixture.sweep.deps.transcode;
+    for film in [first, second.id] {
+        assert!(previews.is_free_for(transcode, film), "kept here");
+    }
 }

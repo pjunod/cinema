@@ -1,6 +1,6 @@
-//! The idle sweep that makes scrub preview sets.
+//! The sweep that makes scrub preview sets.
 //!
-//! It is the lowest class of work on a node. A run holds one CPU thread, the
+//! For files nobody opened it is the lowest class of work on a node. A run holds one CPU thread, the
 //! node's single background lane and an idle-reader lease on the source, for
 //! at most [`RUN`]; then it lets go for [`GAP`] so any waiting job gets the
 //! lane first. Inside a run it stops, killing the frame it is decoding, when a
@@ -11,7 +11,10 @@
 //! across restarts too.
 //!
 //! Order: files a viewer opened that have no set, then the library newest
-//! first. A file a viewer opened is read as viewer preparation, so background
+//! first. A file a viewer opened does not wait for an idle node: somebody is
+//! watching it and may scrub any moment. It is made beside playback, on one
+//! thread nobody holds, and stops when a viewer's start lacks capacity. It is
+//! read as viewer preparation, so background
 //! readers make way for it as they do for a subtitle a viewer picked. A file
 //! another node holds a set for is left to that node. A file whose root has no
 //! room is put aside with what it has, and files on other roots go on.
@@ -48,6 +51,13 @@ const GAP: Duration = Duration::from_secs(30);
 const WANTED_GAP: Duration = Duration::from_secs(8);
 /// How long to wait after finding the node or the source busy.
 const BUSY: Duration = Duration::from_secs(20);
+/// The same for a file a viewer opened. Playback fills its buffer and then
+/// leaves the source alone for a while, and this has to find those times.
+const WANTED_BUSY: Duration = Duration::from_secs(10);
+/// How long a file a viewer opened stands in line for the background lane.
+const LANE_WAIT: Duration = Duration::from_secs(15);
+/// The line is short the second time, moments later, and the source is held.
+const LANE_WAIT_AGAIN: Duration = Duration::from_secs(2);
 /// How long to wait with nothing left to do, between looks for new files.
 const REST: Duration = Duration::from_secs(60);
 /// The whole library is walked again this often, for replaced files.
@@ -60,6 +70,8 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 /// A stopped child is gone well within this. One that is not hangs in the
 /// storage and uses no processor, so the lane is given back without it.
 const KILL_GRACE: Duration = Duration::from_secs(1);
+/// A node that needs longer to open a file is not the one to ask.
+const OPEN_WAIT: Duration = Duration::from_secs(1);
 const LOCAL_POLL: Duration = Duration::from_millis(100);
 const SOURCE_POLL: Duration = Duration::from_secs(2);
 /// Files looked at before a turn gives way to the clock.
@@ -109,10 +121,15 @@ pub async fn run(deps: SweepDeps, shutdown: CancellationToken) {
     loop {
         let (pause, wakeable) = sweep.turn(&shutdown).await;
         let woken = async {
-            if wakeable {
-                sweep.deps.previews.wake.notified().await;
-            } else {
+            if !wakeable {
                 std::future::pending::<()>().await;
+            }
+            // A call answered during the last turn is still pending here.
+            loop {
+                sweep.deps.previews.wake.notified().await;
+                if sweep.is_asked() {
+                    return;
+                }
             }
         };
         tokio::select! {
@@ -246,6 +263,17 @@ impl Sweep {
     /// One step, and how long to wait before the next. The flag says a file a
     /// viewer asks for may cut the wait short.
     async fn turn(&mut self, shutdown: &CancellationToken) -> (Duration, bool) {
+        let next = self.step(shutdown).await;
+        let open = self.aside.iter().map(|aside| &aside.build);
+        *super::locked(&self.deps.previews.engaged) = open
+            .chain(&self.build)
+            .filter(|build| build.wanted)
+            .map(|build| build.file.id)
+            .collect();
+        next
+    }
+
+    async fn step(&mut self, shutdown: &CancellationToken) -> (Duration, bool) {
         if !self.deps.host.enabled().await {
             self.set_building(None);
             self.set_waiting(None);
@@ -257,39 +285,49 @@ impl Sweep {
             }
             return (REST, false);
         }
-        if !self.deps.transcode.pretranscode_worker_idle() {
-            self.set_waiting(Some(Waiting::Node));
-            return (BUSY, false);
+        // The player of the file at hand asks again now and then.
+        if let Some(build) = self.build.as_ref().filter(|build| build.wanted) {
+            super::locked(&self.deps.previews.wanted).retain(|id| *id != build.file.id);
         }
-        // A file someone is about to scrub goes before one nobody opened. The
-        // sheets already written stay and are resumed later.
-        let asked = !super::locked(&self.deps.previews.wanted).is_empty();
+        // A file someone is about to scrub goes before one nobody opened, and
+        // several such files take turns, one run each. The sheets already
+        // written stay and are resumed later.
+        let asked = self.is_asked();
         let now = Instant::now();
         let urgent = asked
             || self
                 .aside
                 .iter()
                 .any(|aside| aside.build.wanted && self.ready_at(aside) <= now);
-        if urgent && self.build.as_ref().is_some_and(|build| !build.wanted) {
+        let idle = self.deps.transcode.pretranscode_worker_idle();
+        if !idle && !urgent && self.build.as_ref().is_none_or(|build| !build.wanted) {
+            self.set_waiting(Some(Waiting::Node));
+            return (BUSY, true);
+        }
+        if urgent {
             if let Some(build) = self.build.take() {
                 // Its root has room, so it goes on right after.
                 self.put_aside(build, Duration::ZERO).await;
             }
         }
         if self.build.is_none() && !asked {
-            self.build = self.due_aside();
+            self.build = self.due_aside(!idle);
         }
         // A peer may have picked the same file before either had a sheet.
         if let Some(build) = self.build.take() {
             if self.is_held_elsewhere(&build).await {
                 self.set_building(None);
-                return (GAP, false);
+                return (GAP, true);
             }
             self.build = Some(build);
         }
         if self.build.is_none() {
-            match self.pick().await {
+            match self.pick(!idle).await {
                 Ok(Pick::Build(build)) => self.build = Some(build),
+                Ok(Pick::Nothing) if !idle => {
+                    self.set_waiting(Some(Waiting::Node));
+                    return (BUSY, true);
+                }
                 Ok(Pick::More) => return (Duration::from_millis(200), false),
                 Ok(Pick::Nothing) => {
                     let next = self.aside.iter().map(|aside| self.ready_at(aside)).min();
@@ -312,7 +350,13 @@ impl Sweep {
         self.set_building(Some(&build));
         let ended = self.run_build(&mut build, shutdown).await;
         let file_id = build.file.id;
-        let gap = if build.wanted { WANTED_GAP } else { GAP };
+        // A file a viewer opens in the meantime need not wait out the gap
+        // after a run for nobody.
+        let (gap, busy, wakeable) = if build.wanted {
+            (WANTED_GAP, WANTED_BUSY, false)
+        } else {
+            (GAP, BUSY, true)
+        };
         self.set_waiting(match ended {
             Ended::Busy => Some(Waiting::Node),
             Ended::SourceTaken => Some(Waiting::Source),
@@ -322,23 +366,23 @@ impl Sweep {
             Ended::Paused => {
                 self.set_building(Some(&build));
                 self.build = Some(build);
-                return (gap, false);
+                return (gap, wakeable);
             }
             Ended::Busy => {
                 self.build = Some(build);
-                return (BUSY, false);
+                return (busy, wakeable);
             }
             Ended::SourceTaken => {
                 // Other roots may have room, so this one alone waits.
                 let root = self.root_of(&build.file).await;
-                let until = Instant::now() + BUSY;
+                let now = Instant::now();
                 if build.wanted {
-                    self.closed.insert(root.clone(), until);
+                    self.closed.insert(root.clone(), now + busy);
                 }
-                self.taken.insert(root, until);
-                self.put_aside(build, BUSY).await;
+                self.taken.insert(root, now + BUSY);
+                self.put_aside(build, busy).await;
                 self.set_building(None);
-                return (WANTED_GAP, false);
+                return (WANTED_GAP, true);
             }
             Ended::Stale => self.look_again(&build, GAP),
             Ended::Finished => {
@@ -371,7 +415,12 @@ impl Sweep {
             }
         }
         self.set_building(None);
-        (gap, false)
+        (gap, wakeable)
+    }
+
+    /// A viewer opened a file this sweep has not looked at yet.
+    fn is_asked(&self) -> bool {
+        !super::locked(&self.deps.previews.wanted).is_empty()
     }
 
     fn set_waiting(&self, why: Option<Waiting>) {
@@ -414,13 +463,14 @@ impl Sweep {
             .map_or(aside.due, |until| aside.due.max(*until))
     }
 
-    /// The set put aside that is due, one a viewer wants first.
-    fn due_aside(&mut self) -> Option<Box<Build>> {
+    /// The set put aside that is due, one a viewer wants first, or only such.
+    fn due_aside(&mut self, only_wanted: bool) -> Option<Box<Build>> {
         let now = Instant::now();
         let next = self
             .aside
             .iter()
             .enumerate()
+            .filter(|(_, aside)| !only_wanted || aside.build.wanted)
             .filter(|(_, aside)| self.ready_at(aside) <= now)
             .min_by_key(|(_, aside)| (!aside.build.wanted, aside.due))
             .map(|(at, _)| at)?;
@@ -456,6 +506,12 @@ impl Sweep {
     }
 
     fn set_building(&self, build: Option<&Build>) {
+        if let Some(build) = build.filter(|build| build.wanted) {
+            let mut engaged = super::locked(&self.deps.previews.engaged);
+            if !engaged.contains(&build.file.id) {
+                engaged.push(build.file.id);
+            }
+        }
         *super::locked(&self.deps.previews.building) = build.map(|build| {
             (
                 build.file.id,
@@ -477,7 +533,8 @@ impl Sweep {
         }
     }
 
-    async fn pick(&mut self) -> Result<Pick, plurx_core::error::StoreError> {
+    /// The next file to make a set for: any, or only one a viewer opened.
+    async fn pick(&mut self, only_wanted: bool) -> Result<Pick, plurx_core::error::StoreError> {
         for _ in 0..LOOKS_PER_TURN {
             let store = Arc::clone(&self.deps.store);
             let (file, wanted) = if let Some(id) = self.deps.previews.next_wanted() {
@@ -488,6 +545,8 @@ impl Sweep {
                         return Err(error);
                     }
                 }
+            } else if only_wanted {
+                return Ok(Pick::Nothing);
             } else if let Some(at) = self
                 .later
                 .iter()
@@ -652,7 +711,10 @@ impl Sweep {
         {
             return Look::Skip;
         }
-        if self.leave_to_a_peer(key, &dir, stored.is_some()).await {
+        if self
+            .leave_to_a_peer(key, &dir, stored.is_some(), wanted)
+            .await
+        {
             return Look::Skip;
         }
         let stored = stored.unwrap_or_else(|| Stored {
@@ -687,9 +749,15 @@ impl Sweep {
 
     /// Whether a peer has this set, or is making it and goes first. Sheets
     /// here are then a duplicate and are removed.
-    async fn leave_to_a_peer(&mut self, key: (i64, String), dir: &Path, started: bool) -> bool {
+    async fn leave_to_a_peer(
+        &mut self,
+        key: (i64, String),
+        dir: &Path,
+        started: bool,
+        wanted: bool,
+    ) -> bool {
         let peers = self.deps.host.elsewhere(key.0, &key.1).await;
-        if !left_to_a_peer(&peers, &key.1, &self.deps.node_id, started) {
+        if !left_to_a_peer(&peers, &key.1, &self.deps.node_id, started, wanted) {
             return false;
         }
         if started {
@@ -705,7 +773,7 @@ impl Sweep {
     async fn is_held_elsewhere(&mut self, build: &Build) -> bool {
         let manifest = &build.stored.manifest;
         let key = (build.file.id, manifest.generation.clone());
-        self.leave_to_a_peer(key, &build.dir, manifest.ready_tiles > 0)
+        self.leave_to_a_peer(key, &build.dir, manifest.ready_tiles > 0, build.wanted)
             .await
     }
 
@@ -743,9 +811,14 @@ impl Sweep {
         // Asked first because it costs nothing, and given back at once: the
         // store and the storage may be slow to answer, and a viewer's start
         // must never wait for them behind this lane.
-        if self.deps.transcode.admit_scrub_previews().await.is_none() {
+        let turn = tokio::select! {
+            turn = self.admit(build.wanted, LANE_WAIT) => turn,
+            () = shutdown.cancelled() => None,
+        };
+        if turn.is_none() {
             return Ended::Busy;
         }
+        drop(turn);
         let store = Arc::clone(&self.deps.store);
         let Ok(coordinator) = StoreCoordinator::new(Arc::clone(&store), self.deps.node_id.clone())
         else {
@@ -796,6 +869,16 @@ impl Sweep {
         ended
     }
 
+    /// The lane and one thread: beside playback for a file a viewer opened,
+    /// else only on a node with nothing to do.
+    async fn admit(&self, wanted: bool, wait: Duration) -> Option<FragmentAdmission> {
+        if wanted {
+            self.deps.transcode.admit_wanted_scrub_previews(wait).await
+        } else {
+            self.deps.transcode.admit_scrub_previews().await
+        }
+    }
+
     async fn make_tiles(
         &self,
         build: &mut Build,
@@ -816,9 +899,10 @@ impl Sweep {
         else {
             return Ended::Dropped("the file cannot be opened here");
         };
-        let Some(admission) = self.deps.transcode.admit_scrub_previews().await else {
+        let Some(admission) = self.admit(build.wanted, LANE_WAIT_AGAIN).await else {
             return Ended::Busy;
         };
+        let _running = Running::start(&self.deps.previews);
         let until = Instant::now() + RUN;
         // Cancelled by the watch below; every child is stopped through it.
         let stop = shutdown.child_token();
@@ -1065,23 +1149,72 @@ impl Sweep {
     }
 }
 
+/// Says that the sweep has the lane, until dropped.
+struct Running<'a>(&'a ScrubPreviews);
+
+impl<'a> Running<'a> {
+    fn start(previews: &'a ScrubPreviews) -> Self {
+        previews
+            .running
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Self(previews)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0
+            .running
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether any node could make a set for this file now: it is long enough to
+/// scrub through, has a picture, and is not still being written.
+pub fn is_worth_making(file: &MediaFile) -> bool {
+    file.duration_ms.unwrap_or(0) >= SHORTEST_MS
+        && file.video_codec.is_some()
+        && crate::clock::clock_ms() / 1000 - file.mtime >= SETTLED_SECS
+}
+
+/// Whether this node can: it has the renderer, did not fail before, and can
+/// open the file. A node whose mount is missing or asleep says no.
+pub async fn can_make_here(previews: &ScrubPreviews, file: &MediaFile) -> bool {
+    let tools = crate::still_picture::tools().await;
+    if tile_filter(file, tools).is_err() {
+        return false;
+    }
+    let dir = previews.set_dir(file.id, &generation(file));
+    if failed_recently(&failure_note(&dir, tools)).await {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(OPEN_WAIT, tokio::fs::File::open(&file.path)).await,
+        Ok(Ok(_))
+    )
+}
+
 fn same_revision(a: &MediaFile, b: &MediaFile) -> bool {
     a.size == b.size && a.mtime == b.mtime && a.path == b.path
 }
 
 /// Whether another node's set makes one here a duplicate. A finished set
 /// always does. An unfinished one does while it is being worked on; when two
-/// nodes started the same file, the one with the lower id finishes it.
+/// nodes started the same file, the one with the lower id finishes it. For a
+/// file a viewer `wanted`, a set nobody has added to lately does not count: its
+/// node may be busy for hours, and this one was asked instead.
 fn left_to_a_peer(
     peers: &[(String, HeldSet)],
     generation: &str,
     own_node: &str,
     started_here: bool,
+    wanted: bool,
 ) -> bool {
     peers.iter().any(|(node, set)| {
         set.manifest.generation == generation
             && (set.manifest.complete()
-                || (set.idle_ms < ABANDONED_MS && (!started_here || node.as_str() < own_node)))
+                || ((set.growing() || !wanted && set.idle_ms < ABANDONED_MS)
+                    && (!started_here || node.as_str() < own_node)))
     })
 }
 
