@@ -1845,6 +1845,7 @@ async fn assert_split_copy_reports_eac3(manager: &TranscodeManager, request: &Se
 #[tokio::test]
 async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     use crate::copy_analysis::{
+        packet_peers,
         packet_work::{foreground, Contract},
         truehd_work::work_one,
     };
@@ -2058,6 +2059,30 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         .expect("the prepared proof outlives its job and its mount");
         assert_eq!(kept.packets, found.packets);
     }
+    // Another member asks for the proof by the same key and gets these packets.
+    let runtime = manager.runtime_cache_dir();
+    let demand = std::fs::read_dir(runtime.join("split-truehd/receipts"))
+        .expect("receipts")
+        .map(|entry| entry.expect("receipt").file_name())
+        .next()
+        .expect("one receipt")
+        .into_string()
+        .expect("receipt name");
+    let answer = packet_peers::answer(runtime, &demand)
+        .await
+        .expect("a held proof is served");
+    let proof = packet_peers::accept(&demand, &answer).expect("a whole answer");
+    let served: Vec<_> = proof[4..]
+        .chunks_exact(36)
+        .map(|packet| {
+            (
+                <[u8; 32]>::try_from(&packet[..32]).expect("packet hash"),
+                u32::from_le_bytes(packet[32..].try_into().expect("packet size")),
+            )
+        })
+        .collect();
+    assert_eq!(served, found.packets);
+    assert!(packet_peers::answer(runtime, &"0".repeat(64)).await.is_none());
     let raw = std::fs::read(raw).expect("packet preparation fixture");
     let mut cursor = 0;
     for (hash, len) in &found.packets {
@@ -2115,6 +2140,12 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         b"truncated",
     )
     .expect("packet preparation fixture");
+    assert!(
+        packet_peers::answer(manager.runtime_cache_dir(), &demand)
+            .await
+            .is_none(),
+        "a damaged proof is never handed to another member"
+    );
     // The running process still holds the proof it verified. One that has only
     // the damaged file cannot use it.
     let restarted = TranscodeManager::new(
