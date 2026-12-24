@@ -18,6 +18,7 @@ use super::cluster_operations::{
 };
 use super::error::ApiError;
 use super::extract::{AdminUser, AuthUser};
+use crate::cluster::IngressNode;
 use crate::state::AppState;
 
 const MAINTENANCE_PREPARATION_DURATION: Duration =
@@ -88,8 +89,9 @@ pub async fn nodes(
         .map_err(api_error)
 }
 
-/// GET /api/v1/cluster/ingress — the other ingresses a signed-in client may
-/// retry a media capability through.
+/// GET /api/v1/cluster/ingress — the ingresses a signed-in client may reach
+/// this cluster through: this node first when it is a voter, then the other
+/// voters seen recently. A standalone node lists none.
 ///
 /// Deliberately its own route rather than a field on the public
 /// `/api/v1/server`: that endpoint is what a client uses to *identify* an
@@ -98,24 +100,24 @@ pub async fn nodes(
 /// prober should be able to enumerate. Every signed-in household member may
 /// read it — they already reach these hosts when a stream is placed there.
 ///
-/// Origins only. This never names a node id, a Raft address, or a private
-/// port; §7.2 forbids exposing an internal address to a client, and what an
-/// operator publishes here is the same address a browser would already use.
+/// Origins and host names only. Each origin is the one its node publishes for
+/// clients (`cluster.client_url`, or derived from `cluster.advertise_host`),
+/// not the one peers use, and each label is that node's short host name. This
+/// never names a node id, a Raft address, or a private port; §7.2 forbids
+/// exposing an internal address to a client, and what an operator publishes
+/// here is the same address a browser would already use.
 pub async fn ingress(
     _viewer: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<ClusterIngress>, ApiError> {
-    Ok(Json(ClusterIngress {
-        node_urls: state
+    Ok(Json(ClusterIngress::of(
+        state
             .cluster
             .operations()
             .ingress_targets()
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .take(MAX_ADVERTISED_INGRESSES)
-            .collect(),
-    }))
+            .unwrap_or_default(),
+    )))
 }
 
 /// Bounded on the way out. A client walks this list one entry at a time on a
@@ -123,9 +125,32 @@ pub async fn ingress(
 /// into an unbounded retry ladder.
 const MAX_ADVERTISED_INGRESSES: usize = 8;
 
+/// `node_urls` is what shipped clients decode; `nodes` is the same list, in
+/// the same order, with a name for each.
 #[derive(serde::Serialize)]
 pub struct ClusterIngress {
     pub node_urls: Vec<String>,
+    pub nodes: Vec<ClusterIngressNode>,
+}
+
+#[derive(serde::Serialize)]
+pub struct ClusterIngressNode {
+    pub url: String,
+    pub label: String,
+}
+
+impl ClusterIngress {
+    fn of(targets: Vec<IngressNode>) -> Self {
+        let nodes = targets
+            .into_iter()
+            .take(MAX_ADVERTISED_INGRESSES)
+            .map(|IngressNode { url, label }| ClusterIngressNode { url, label })
+            .collect::<Vec<_>>();
+        Self {
+            node_urls: nodes.iter().map(|node| node.url.clone()).collect(),
+            nodes,
+        }
+    }
 }
 
 /// Narrow the cluster onto the learner protocol.
@@ -594,6 +619,107 @@ mod tests {
     use plurx_core::store::SqliteStore;
 
     use super::*;
+
+    #[test]
+    fn ingress_keeps_node_urls_and_names_the_same_nodes_within_the_cap() {
+        let nodes = |count: usize| {
+            (1..=count)
+                .map(|id| IngressNode {
+                    url: format!("https://media{id}.lan:32443"),
+                    label: format!("lab{id}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            serde_json::to_value(ClusterIngress::of(nodes(2))).expect("ingress JSON"),
+            serde_json::json!({
+                "node_urls": ["https://media1.lan:32443", "https://media2.lan:32443"],
+                "nodes": [
+                    { "url": "https://media1.lan:32443", "label": "lab1" },
+                    { "url": "https://media2.lan:32443", "label": "lab2" },
+                ],
+            })
+        );
+        let capped = ClusterIngress::of(nodes(MAX_ADVERTISED_INGRESSES + 1));
+        assert_eq!(capped.node_urls.len(), MAX_ADVERTISED_INGRESSES);
+        assert_eq!(capped.nodes.len(), MAX_ADVERTISED_INGRESSES);
+        assert_eq!(
+            capped.nodes[0].label, "lab1",
+            "the answering node is first, so the cap keeps it"
+        );
+    }
+
+    /// A real voter publishes its client origin at startup and offers itself.
+    #[cfg(all(feature = "cluster", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn a_voter_lists_its_own_published_client_origin() {
+        // The replicated voter fixture overflows tokio's 2 MiB worker stack in
+        // a debug build, so run it on 8 MiB threads like the other voter tests.
+        let worker = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .thread_stack_size(8 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .expect("ingress fixture runtime")
+                    .block_on(Box::pin(voter_ingress_fixture()));
+            })
+            .expect("ingress fixture thread");
+        if let Err(panic) = worker.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[cfg(all(feature = "cluster", any(target_os = "linux", target_os = "macos")))]
+    async fn voter_ingress_fixture() {
+        const ORIGIN: &str = "https://media1.lan:32443";
+        let root = crate::test_tempdir().expect("ingress fixture");
+        let mut config = crate::owned_cluster_config(&root.path().join("database"));
+        config.cluster.client_url = ORIGIN.to_owned();
+        let selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
+            .await
+            .expect("actual replicated voter");
+        let state = AppState::from_selected_store_for_test(
+            &config,
+            &selected,
+            crate::create_dirs_for_config(&config).expect("state directories"),
+        );
+        let listed = ClusterIngress::of(
+            state
+                .cluster
+                .operations()
+                .ingress_targets()
+                .await
+                .expect("ingress targets"),
+        );
+        assert_eq!(listed.node_urls, [ORIGIN]);
+        assert_eq!(
+            listed.nodes[0].label,
+            state
+                .cluster
+                .own_hostname()
+                .unwrap_or_else(|| "media1.lan".to_owned())
+        );
+        // The replicated row is what every other voter lists this node from.
+        assert_eq!(
+            selected
+                .local_client()
+                .expect("local client")
+                .execute(
+                    "UPDATE cluster_node_client_origin SET origin = origin \
+                     WHERE node_id = $1 AND origin = $2",
+                    hiqlite::params!(selected.identity.node_id.as_str(), ORIGIN),
+                )
+                .await
+                .expect("published origin"),
+            1
+        );
+        state.shutdown.cancel();
+        drop(state);
+        selected.shutdown().await.expect("voter shutdown");
+    }
 
     #[test]
     fn propagated_peer_admission_refusals_are_service_unavailable_with_exact_codes() {

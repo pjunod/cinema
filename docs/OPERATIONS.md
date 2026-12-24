@@ -173,12 +173,21 @@ are rejected before traversal. Windows uses the repository's private-path ACL he
 at creation; Windows compilation and physical ACL acceptance are not claimed
 by this milestone.
 
+A generated certificate also names `cluster.advertise_host` when that is set,
+because the node's client origin does
+([Cluster ingress, drain, and recovery](#cluster-ingress-drain-and-recovery)).
+The stored `sans` do not show it; the active certificate's names do. A
+certificate generated before `advertise_host` was set, or by an older release,
+keeps serving without the name and logs a warning at startup: replace it as
+below to gain the name. A certificate that names a previous `advertise_host`
+is a SAN change and must be replaced before HTTPS starts again.
+
 Generated certificates retain the exact leaf and key through restart and
 off/on. They last 365 days and never renew silently. If expiry or SAN changes
 require replacement, stop the service, edit stored SANs and any controlling
 environment value, increment the local revision, securely back up and remove
 `https/identity.pem`, then restart. Removing only the identity recreates the
-old SAN coverage. Verify the replacement public fingerprint and explicitly
+stored SANs plus the current `cluster.advertise_host`. Verify the replacement public fingerprint and explicitly
 re-trust its certificate. Never install or distribute the combined private
 bundle as a public trust certificate; the admin download exports only
 the loaded public chain. Supplied renewals are loaded on restart.
@@ -2795,19 +2804,37 @@ deployed; do not infer a tighter absolute SLO from local stopwatch output.
 Ready-to-adapt HAProxy, keepalived, and Kubernetes Service/Ingress examples
 live in [`deploy/cluster-routing/`](../deploy/cluster-routing). All three use
 `/readyz`, not `/healthz`, for new traffic. Configure each voter's
-`cluster.artwork_url` as its node-specific public base even when
-`cluster.join_url` names the shared VIP or proxy; `GET /api/v1/cluster/ingress`
-returns the other currently reachable node bases to signed-in native clients as
-bounded media-only failover candidates.
+`cluster.artwork_url` as its node-specific base for other nodes even when
+`cluster.join_url` names the shared VIP or proxy.
 
-**Upgrade note.** Before this release `cluster.artwork_url` was read only by
-other nodes, fetching artwork from each other. It is now handed to every
-signed-in household client. If a voter's value names an address only the
-cluster can reach — a container name, a private interface, a management VLAN —
-change it to that node's real public base before enabling the media pool, or
-clients will spend a failover attempt on an address they cannot resolve. It is
-never given to an unauthenticated caller: `/api/v1/server`, which clients probe
-without a credential to identify an unknown server, does not carry it.
+`GET /api/v1/cluster/ingress` gives signed-in native clients the origins they
+can use when one node is down: the answering voter first, then the other
+committed voters heard from recently, at most eight, each with its host name.
+Learners are never listed. Every node publishes its own **client origin** when
+it starts:
+
+- `cluster.client_url`, when set: an http(s) origin with no path;
+- otherwise, with HTTPS enabled, `https://<advertise_host>:<HTTPS port>`, where
+  the port is `PLURX_HTTPS_REDIRECT_PORT` when that is set;
+- otherwise `http://<advertise_host>:<server port>`.
+
+A node with neither `client_url` nor `advertise_host` publishes nothing and is
+not listed. Set `client_url` when clients reach the node by another name or
+port than the cluster does — `advertise_host` is a container name, a private
+interface or a management VLAN, the HTTP port is remapped, or a supplied
+certificate names something else. A change to any of these, HTTPS included,
+takes effect at the node's next restart. `cluster.artwork_url` is no longer
+given to clients.
+
+```toml
+[cluster]
+advertise_host = "10.42.1.5"
+client_url = "https://media1.lan:32443"
+```
+
+The list is never given to an unauthenticated caller: `/api/v1/server`, which
+clients probe without a credential to identify an unknown server, does not
+carry it.
 
 Cluster features: [CLUSTER-FEATURE-VISIBILITY.md](cluster/CLUSTER-FEATURE-VISIBILITY.md).
 
@@ -3447,6 +3474,7 @@ membership addresses and token-file paths are intentionally file-only:
 | — | `cluster.advertise_host` | empty | Host or IP placed in committed peer records and the explicit membership-listener opt-in. Leave empty for an ordinary one-voter install; set it on every joining node. A sole voter whose committed address differs from this value performs one crash-recoverable local metadata readdress on restart, then its authenticated heartbeat reconciles the preserved roster row. Once any peer or remote membership exists, changing the advertised host or either listener port is refused until an online membership-reconfiguration path exists |
 | — | `cluster.join_url` | `http://<advertise_host>:<server port>` | Public plurxd base URL a fresh node uses to redeem/finalize its one-time token. Set the HTTPS proxy URL when applicable |
 | — | `cluster.artwork_url` | `http://<advertise_host>:<server port>` | Node-specific public plurxd base peers use to recover local artwork. Set an explicit per-node URL when `join_url` names a shared proxy or load balancer |
+| — | `cluster.client_url` | derived from `advertise_host` | Origin household clients use for this node, listed by `GET /api/v1/cluster/ingress`. Default: `https://<advertise_host>:<visible HTTPS port>` with HTTPS enabled, else `http://<advertise_host>:<server port>`; nothing when `advertise_host` is empty |
 | — | `cluster.join_token_file` | empty | Owner-only file containing one token on a fresh joining node. Empty bootstraps or reopens; a successful join deletes it |
 | `PLURX_CONFIG` | — | — | Explicit config-file path (must exist if set) |
 | `PLURX_COPY_MEMORY_BUDGET` | — | ⅛ of node memory | Bytes this node's verified copies may hold in plurxd's heap at once (not FFmpeg children; per node). Admission, growth and refusal: [COPY-MEMORY-BUDGET](server/COPY-MEMORY-BUDGET.md) |

@@ -12631,7 +12631,10 @@ async fn membership_manager_with_identity_artwork_url(
             api_address: local.api.clone(),
         },
         "https://shared-join-lb.invalid".to_owned(),
-        artwork_http,
+        plurx_core::cluster::membership::NodeHttpOrigins {
+            artwork: artwork_http,
+            client: None,
+        },
         JoinSecrets {
             raft: RAFT_SECRET.to_owned(),
             api: API_SECRET.to_owned(),

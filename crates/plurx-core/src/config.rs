@@ -294,6 +294,12 @@ pub struct ClusterConfig {
     /// Empty derives `http://<advertise_host>:<server port>` and deliberately
     /// does not inherit `join_url`, which may name a shared load balancer.
     pub artwork_url: String,
+    /// Origin this node's household clients use, published to them through
+    /// `GET /api/v1/cluster/ingress`. Empty derives it from `advertise_host`:
+    /// `https://` on the visible HTTPS port when HTTPS is enabled, otherwise
+    /// `http://` on the server port. With `advertise_host` empty too, the node
+    /// publishes none.
+    pub client_url: String,
     /// Single-use join-token file; empty means bootstrap/reopen one voter.
     pub join_token_file: PathBuf,
     /// Required network boundary when inter-node transport is not using TLS.
@@ -444,6 +450,7 @@ impl Default for ClusterConfig {
             advertise_host: String::new(),
             join_url: String::new(),
             artwork_url: String::new(),
+            client_url: String::new(),
             join_token_file: PathBuf::new(),
             trusted_network: String::new(),
             credential_key_file: PathBuf::new(),
@@ -877,6 +884,7 @@ mod tests {
         assert_eq!(config.cluster.api_bind.port(), DEFAULT_CLUSTER_API_PORT);
         assert!(config.cluster.join_url.is_empty());
         assert!(config.cluster.artwork_url.is_empty());
+        assert!(config.cluster.client_url.is_empty());
         assert!(config.cluster.bounded_replica_reads);
         assert_eq!(
             config.cluster.bounded_replica_max_lag_entries,

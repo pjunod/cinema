@@ -2035,6 +2035,69 @@ fn joined_store_open_retries_only_the_explicit_quorum_gap() {
 
 #[cfg(feature = "hiqlite-store")]
 #[test]
+fn client_origin_prefers_the_override_then_https_then_http() {
+    let unset = || Err(std::env::VarError::NotPresent);
+    let mut config = Config::default();
+    assert_eq!(
+        configured_client_origin(&config, unset()).expect("nothing advertised"),
+        None
+    );
+    config.cluster.advertise_host = "media1.lan".to_owned();
+    assert_eq!(
+        configured_client_origin(&config, Ok("443".to_owned()))
+            .expect("HTTPS off")
+            .as_deref(),
+        Some("http://media1.lan:32400"),
+        "a published HTTPS port means nothing while HTTPS is off"
+    );
+    config.server.https.enabled = true;
+    config.server.https.port = 32445;
+    for (published, origin) in [
+        (unset(), "https://media1.lan:32445"),
+        (Ok("8443".to_owned()), "https://media1.lan:8443"),
+        (Ok("443".to_owned()), "https://media1.lan"),
+    ] {
+        assert_eq!(
+            configured_client_origin(&config, published)
+                .expect("HTTPS on")
+                .as_deref(),
+            Some(origin)
+        );
+    }
+    assert!(configured_client_origin(&config, Ok("0".to_owned())).is_err());
+    config.cluster.advertise_host = "2001:db8::1".to_owned();
+    assert_eq!(
+        configured_client_origin(&config, unset())
+            .expect("IPv6 host")
+            .as_deref(),
+        Some("https://[2001:db8::1]:32445")
+    );
+
+    config.cluster.client_url = " https://media1.example/ ".to_owned();
+    for host in ["media1.lan", ""] {
+        config.cluster.advertise_host = host.to_owned();
+        assert_eq!(
+            configured_client_origin(&config, Ok("8443".to_owned()))
+                .expect("override")
+                .as_deref(),
+            Some("https://media1.example")
+        );
+    }
+    for invalid in [
+        "media1.example",
+        "https://media1.example/cinema",
+        "https://user:secret@media1.example",
+    ] {
+        config.cluster.client_url = invalid.to_owned();
+        assert!(
+            configured_client_origin(&config, unset()).is_err(),
+            "accepted {invalid}"
+        );
+    }
+}
+
+#[cfg(feature = "hiqlite-store")]
+#[test]
 fn join_url_preserves_reverse_proxy_prefix_but_peer_url_requires_an_origin() {
     let mut config = Config::default();
     config.cluster.join_url = "https://cluster.example/plurx/".to_owned();

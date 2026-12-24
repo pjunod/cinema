@@ -2469,7 +2469,10 @@ async fn aged_committed_learner_clock_response_fixture() {
         identity,
         local,
         config.cluster.join_url.clone(),
-        format!("http://{}", learner_ports[0]),
+        NodeHttpOrigins {
+            artwork: format!("http://{}", learner_ports[0]),
+            client: None,
+        },
         JoinSecrets {
             raft: leader.secrets.raft.clone(),
             api: leader.secrets.api.clone(),
@@ -11113,6 +11116,7 @@ fn media_route_directory_excludes_learners_when_the_route_requires_a_voter() {
             raft_id,
             last_seen_at: now,
             http_base: Some(format!("http://node-{raft_id}:32400")),
+            client_origin: None,
             bounded_read_ready: true,
             observed_at: Some(now),
         })
