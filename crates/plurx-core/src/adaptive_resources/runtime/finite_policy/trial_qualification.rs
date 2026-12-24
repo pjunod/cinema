@@ -11,7 +11,7 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 // segment: the time its writer is blocked waiting for the encoder's output
 // (the encoder's warm-up) is not plurx startup and is excluded.
 const STARTUP_BOUND: Duration = Duration::from_secs(1);
-const CLEANUP_BOUND: Duration = Duration::from_secs(1);
+const CLEANUP_BOUND: Duration = crate::resource_policy::LOCAL_TRIAL_CLEANUP_BOUND;
 const QUALIFICATION_AGE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]

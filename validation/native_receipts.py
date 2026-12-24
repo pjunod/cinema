@@ -88,6 +88,7 @@ APPLE_EXTERNAL_INPUTS = [
     'tests/playback/playback-surface-contract.json', 'tests/playback/live-tv-guide-cases.json',
     'tests/playback/live-tv-start-cases.json', 'tests/playback/pgs-overlay-cases.json',
     'tests/playback/dvr-visibility-cases.json', 'tests/sharing/protocol-cases.json',
+    'tests/contracts/binge/**',
 ]
 BUILD_SPECS = {
     # The Makefile is pinned by recipe in validation/recipe-pins, not here.
@@ -104,8 +105,11 @@ BUILD_SPECS = {
     # and the UITests/Fixtures/navigation.mp4 resource to plurx-iOSUITests;
     # all are in-tree under clients/apple/UITests, which plurx-tvOSUITests
     # already builds whole. No script, flag, package or outside path changes.
-    # release: v0.12.0 changes only MARKETING_VERSION "0.11.0" -> "0.12.0".
-    'clients/apple/project.yml': '9521525ec8edf052ef4574363c6cf37d3f87c8ab418f4016d062b15cf0c90671',
+    # Binge adds the tests/contracts/binge fixture folder as a resource of the
+    # two Apple test targets (one folder entry each, read by the shared binge
+    # contract tests); it joins APPLE_EXTERNAL_INPUTS. No script, flag or
+    # package changes.
+    'clients/apple/project.yml': 'eb9e76210e8d1b5f626bced910d72e6af61502a398c843d9a700c1f0474c3667',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -149,7 +153,7 @@ def producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "4aad98ce3bc74453103eee782edb9a58723e51b6510d68d3aa4e62ed8b2e43bc"
+APPLE_PROJECT_SHAPE = "f060db35b1676a49ccc66c4c68f336379a7dace44201f9ac35e3f3e3f7dcfffb"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 

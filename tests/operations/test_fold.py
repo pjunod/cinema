@@ -141,22 +141,34 @@ class PaperworkFoldCase(unittest.TestCase):
 
     def test_a_page_new_at_its_path_passes_only_as_the_fold_of_its_folder(self):
         """The root layout cleanup moved STATUS.md; the moved page is not a hand edit."""
-        base = self.head()
-        if subprocess.run(["git", "cat-file", "-e", f"{base}:scripts/fold"], cwd=ROOT).returncode:
-            self.skipTest("HEAD predates scripts/fold")
-        original = self.PAPERWORK._at
-        page = FOLD.STATUS_PAGE
+        # Its own repository: this checkout's page lags its folder between folds.
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        repo = Path(temporary.name)
 
-        def at(revision, path):
-            if path == page and revision is not None:
-                return ""
-            return original(revision, path)
+        def git(*arguments):
+            subprocess.run(["git", *arguments], cwd=repo, check=True, capture_output=True)
 
-        self.PAPERWORK._at = at
-        self.addCleanup(setattr, self.PAPERWORK, "_at", original)
-        if (ROOT / page).read_text(encoding="utf-8") != FOLD.render_status(ROOT):
-            self.skipTest("the working tree's status page is not folded")
-        self.assertTrue(self.PAPERWORK.check_folded_pages(base, [page], "chore(layout): move").ok)
+        for folder in ("docs/status", "scripts", "tests"):
+            (repo / folder).mkdir(parents=True)
+        shutil.copy(ROOT / "scripts/fold", repo / "scripts/fold")
+        (repo / FOLD.STATUS_DIR / "2026-11-01-new.md").write_text(
+            "- **2026-11-01 · New:** x.\n", encoding="utf-8")
+        (repo / FOLD.CLIENT_FIXES).write_text("version = 1\n", encoding="utf-8")
+        git("init", "-q", "-b", "main")
+        git("add", ".")
+        git("-c", "user.name=Fold base test", "-c", "user.email=fold@example.invalid",
+            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "no page yet")
+        self.addCleanup(setattr, self.PAPERWORK, "ROOT", self.PAPERWORK.ROOT)
+        self.PAPERWORK.ROOT = repo
+        page = repo / FOLD.STATUS_PAGE
+        page.write_text(FOLD.render_status(repo), encoding="utf-8")
+        moved = self.PAPERWORK.check_folded_pages("HEAD", [FOLD.STATUS_PAGE], "chore(layout): move")
+        self.assertTrue(moved.ok, moved.detail)
+        page.write_text(FOLD.render_status(repo) + "\nBy hand.\n", encoding="utf-8")
+        edited = self.PAPERWORK.check_folded_pages("HEAD", [FOLD.STATUS_PAGE], "chore(layout): move")
+        self.assertFalse(edited.ok)
+        self.assertIn("is not the fold of", edited.detail)
 
     def test_a_hand_added_row_is_refused_though_main_folded_more_meanwhile(self):
         temporary = tempfile.TemporaryDirectory()

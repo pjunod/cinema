@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Run the restart tests that need a real PID and mount namespace.
+
+The ordinary Rust lane ignores them, because its hosts refuse namespaces. Here
+a refusal fails the test. Each test runs in a process of its own and gets one
+line. The result is a failure unless every selected test ran and passed.
+
+Run it on Linux as root, or as a user who may create user namespaces. The tests
+of contained jobs need more: a user other than root, x86_64, and a delegated
+cgroup v2 directory in PLURX_TEST_FINITE_NATIVE_ROOT that nothing else uses.
+Without that variable they are listed as not selected.
+
+FFmpeg and FFprobe come from PLURX_FFMPEG and PLURX_FFPROBE, or from PATH.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+CRATE = ROOT / "crates/plurx-core"
+DELEGATED = "PLURX_TEST_FINITE_NATIVE_ROOT"
+BUILD = (
+    "test", "--locked", "-p", "plurx-core", "--features", "fixtures,hiqlite-store",
+    "--lib", "--no-run", "--message-format=json-render-diagnostics",
+)
+
+RESTARTS = "adaptive_resources::runtime::operations::copy_vod::container_restart_tests::"
+DIRECT = "adaptive_resources::runtime::direct_source::tests::"
+LEAVES = "process::containment::linux::tests::"
+
+NAMESPACE_TESTS = (
+    DIRECT + "a_direct_play_of_an_ended_container_or_boot_is_no_longer_charged",
+    RESTARTS + "output_of_a_killed_container_is_removed_and_its_charge_returned",
+    RESTARTS + "output_that_was_in_use_at_the_kill_is_removed_too",
+    RESTARTS + "a_removal_that_was_in_flight_at_the_kill_is_finished",
+    RESTARTS + "a_second_kill_during_the_removal_is_finished_by_the_next_start",
+    RESTARTS + "a_copy_that_stays_held_keeps_its_reduced_charge_after_a_second_kill",
+    RESTARTS + "a_removal_or_commit_that_fails_holds_the_job_until_the_next_start",
+    RESTARTS + "an_unproven_end_or_another_identity_keeps_the_output_and_its_charge",
+)
+# The first one counts the cgroups that the others can leave behind on a failure.
+CONTAINED_TESTS = (
+    LEAVES + "a_start_removes_only_the_empty_leaves_of_earlier_daemons",
+    RESTARTS + "output_of_a_killed_contained_job_is_removed_and_its_charge_returned",
+    RESTARTS + "a_contained_job_without_a_proof_of_its_end_stays_held",
+    RESTARTS + "a_contained_process_in_another_pid_namespace_is_never_recorded",
+)
+
+
+def built_binary() -> str:
+    cargo = shlex.split(os.environ.get("CARGO", "cargo"))
+    build = subprocess.run([*cargo, *BUILD], cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    if build.returncode != 0:
+        raise SystemExit(build.returncode)
+    binaries = [
+        message["executable"]
+        for message in map(json.loads, filter(lambda line: line.startswith("{"), build.stdout.splitlines()))
+        if message.get("reason") == "compiler-artifact" and message.get("executable")
+    ]
+    if len(binaries) != 1:
+        raise SystemExit(f"container-restart-check: expected one test binary, cargo built {binaries}")
+    return binaries[0]
+
+
+def ignored_tests(binary: str) -> set[str]:
+    listed = subprocess.run(
+        [binary, "--list", "--ignored", "--format=terse"],
+        cwd=CRATE, stdout=subprocess.PIPE, text=True, check=True,
+    )
+    return {line.removesuffix(": test") for line in listed.stdout.splitlines() if line.endswith(": test")}
+
+
+def run(binary: str, test: str, environment: dict[str, str]) -> tuple[bool, str]:
+    result = subprocess.run(
+        [binary, "--exact", test, "--ignored", "--test-threads=1"],
+        cwd=CRATE, env=environment, text=True, errors="replace",
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    # The daemons are test processes too and print their own results first.
+    summaries = re.findall(r"^test result: .*$", result.stdout, re.MULTILINE)
+    ran = bool(summaries) and summaries[-1].startswith("test result: ok. 1 passed; 0 failed; 0 ignored;")
+    return result.returncode == 0 and ran, result.stdout
+
+
+def main(arguments: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binary", nargs="?", help="a plurx-core test binary; built with cargo when absent")
+    parser.add_argument("--only", action="append", default=[], metavar="TEXT",
+                        help="select the tests whose name contains TEXT; can be repeated")
+    options = parser.parse_args(arguments)
+    if platform.system() != "Linux":
+        print("container-restart-check requires Linux", file=sys.stderr)
+        return 1
+
+    environment = dict(os.environ)
+    delegated = environment.get(DELEGATED)
+    if delegated:
+        environment["PLURX_TEST_CGROUP_ROOT"] = delegated
+    wanted = [
+        test for test in NAMESPACE_TESTS + CONTAINED_TESTS
+        if not options.only or any(text in test for text in options.only)
+    ]
+    selected = [test for test in wanted if delegated or test not in CONTAINED_TESTS]
+    if not selected:
+        print("container-restart-check: no test is selected", file=sys.stderr)
+        return 1
+
+    binary = str(Path(options.binary).resolve()) if options.binary else built_binary()
+    present = ignored_tests(binary)
+    failed = 0
+    for test in wanted:
+        if test not in selected:
+            print(f"not selected  {test}  (needs {DELEGATED})", flush=True)
+            continue
+        if test not in present:
+            failed += 1
+            print(f"did not run   {test}  (not in this binary)", flush=True)
+            continue
+        started = time.monotonic()
+        passed, output = run(binary, test, environment)
+        failed += not passed
+        print(f"{'ok' if passed else 'FAILED':<12}  {test}  ({time.monotonic() - started:.0f} s)", flush=True)
+        if not passed:
+            print(output, file=sys.stderr, flush=True)
+    print(f"{len(selected) - failed} of {len(selected)} selected tests passed", flush=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
