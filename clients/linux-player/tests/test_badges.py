@@ -32,7 +32,7 @@ class SourceFacts(unittest.TestCase):
 class ServerEnhancement(unittest.TestCase):
     NATIVE = {"active": ["DYN", "XYZ"], "details": [
         {"badge": "FEL", "active": False, "text": "FEL: delivered for the display to decode"},
-        {"badge": "RPU", "active": False, "text": "RPU: carried to the display, which applies it"},
+        {"badge": "RPU", "active": False, "text": "RPU: delivered unchanged for the display to apply"},
         {"badge": "DYN", "active": True, "text": "DYN: dynamic metadata reaches the display"},
         {"badge": "DYN", "text": "x" * 241}, "junk"]}
 
