@@ -2999,8 +2999,87 @@ async fn three_voters_present_one_server_until_the_admin_shows_nodes() {
             }
         }
     }
+    // The web app's address: a save through one node sends page loads on every
+    // node there, and the recovery command works through a node's own address.
+    let saved = client
+        .put(format!("{}/api/v1/settings", bases[0]))
+        .bearer_auth(&cluster.voters.token)
+        .json(&json!({"cluster_public_url": "https://cinema.example"}))
+        .send()
+        .await
+        .expect("save the public address");
+    assert_eq!(saved.status(), StatusCode::OK);
+    await_page_loads(&bases, Some("https://cinema.example/some/page?x=1")).await;
+    let token_file = root.path().join("admin-token");
+    std::fs::write(&token_file, &cluster.voters.token).expect("token file");
+    std::fs::set_permissions(
+        &token_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("owner-only token file");
+    let cleared = tokio::process::Command::new(env!("CARGO_BIN_EXE_plurxd"))
+        .args(["cluster", "clear-public-url", "--show-nodes", "--server"])
+        .arg(&bases[cluster.target_index])
+        .arg("--token-file")
+        .arg(&token_file)
+        .current_dir(root.path())
+        .output()
+        .await
+        .expect("run the recovery command");
+    assert!(cleared.status.success(), "{cleared:?}");
+    await_page_loads(&bases, None).await;
+    let settings: Value = client
+        .get(format!("{}/api/v1/settings", bases[cluster.target_index]))
+        .bearer_auth(&cluster.voters.token)
+        .send()
+        .await
+        .expect("settings")
+        .json()
+        .await
+        .expect("settings JSON");
+    assert_eq!(settings["cluster_public_url"], "");
+    assert_eq!(settings["cluster_present_nodes"], true);
+
     for index in 0..3 {
         cluster.daemon(index).assert_running("after the switch");
+    }
+}
+
+/// Wait until a browser's page load on every node is sent to `target`, or is
+/// served there when `target` is `None`.
+async fn await_page_loads(bases: &[String], target: Option<&str>) {
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("browser client");
+    for base in bases {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let response = browser
+                .get(format!("{base}/some/page?x=1"))
+                .header(header::ACCEPT, "text/html")
+                .send()
+                .await
+                .expect("page load");
+            let status = response.status();
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .map(|value| value.to_str().expect("location"));
+            let expected = if target.is_some() {
+                StatusCode::FOUND
+            } else {
+                StatusCode::OK
+            };
+            if status == expected && location == target {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{base} answered {status} {location:?}; expected {target:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 }
 
