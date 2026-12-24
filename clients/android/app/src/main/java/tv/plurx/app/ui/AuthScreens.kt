@@ -31,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -55,6 +56,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import kotlinx.coroutines.launch
+import tv.plurx.app.data.DiscoveredCluster
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.components.TvButton
@@ -98,6 +101,9 @@ private fun AuthScaffold(
 fun ConnectScreen(vm: AppViewModel, busy: Boolean, error: String?) {
     val context = LocalContext.current
     val discovery by vm.serverDiscovery.collectAsStateWithLifecycle()
+    val clusterFacts by vm.clusterFacts.collectAsStateWithLifecycle()
+    val clusters = remember(discovery.servers) { DiscoveredCluster.group(discovery.servers) }
+    var expandedCluster by rememberSaveable { mutableStateOf<String?>(null) }
     var url by rememberSaveable { mutableStateOf(vm.origin) }
     var showManual by rememberSaveable { mutableStateOf(vm.origin.isNotBlank()) }
     var permissionDenied by rememberSaveable { mutableStateOf(false) }
@@ -128,8 +134,13 @@ fun ConnectScreen(vm: AppViewModel, busy: Boolean, error: String?) {
         onDispose { vm.stopServerDiscovery() }
     }
 
+    // Ask each server for its name, and whether it presents its nodes.
+    LaunchedEffect(clusters) {
+        clusters.forEach { cluster -> launch { vm.describe(cluster) } }
+    }
+
     AuthScaffold("Servers on your network", error) {
-        if (discovery.servers.isEmpty()) {
+        if (clusters.isEmpty()) {
             Row(
                 modifier = Modifier.padding(vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -147,25 +158,41 @@ fun ConnectScreen(vm: AppViewModel, busy: Boolean, error: String?) {
             }
         } else {
             Text(
-                if (discovery.servers.size == 1) "1 Cinema server found"
-                else "${discovery.servers.size} Cinema servers found",
+                if (clusters.size == 1) "1 Cinema server found"
+                else "${clusters.size} Cinema servers found",
                 color = Muted,
                 style = MaterialTheme.typography.labelMedium,
             )
-            discovery.servers.forEach { server ->
-                TvOutlinedButton(
-                    onClick = { vm.connect(server) },
-                    enabled = !busy,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        horizontalAlignment = Alignment.Start,
-                    ) {
-                        Text(server.name, style = MaterialTheme.typography.titleSmall)
-                        Text(server.detail, color = Muted, style = MaterialTheme.typography.labelMedium)
+            clusters.forEach { cluster ->
+                val facts = cluster.clusterId?.let { clusterFacts[it] }
+                key(cluster.id) {
+                    ServerRow(
+                        title = facts?.name?.trim()?.takeIf { it.isNotEmpty() } ?: cluster.fallbackTitle,
+                        detail = if (cluster.nodes.size == 1) cluster.nodes.first().detail else "Cinema server",
+                        enabled = !busy,
+                        onClick = { vm.connect(cluster) },
+                    )
+                    // Nodes stay in the same single column as the servers, so
+                    // the remote reaches them by moving down.
+                    if (facts?.presentsNodes == true) {
+                        val expanded = expandedCluster == cluster.id
+                        TvTextButton(
+                            onClick = { expandedCluster = if (expanded) null else cluster.id },
+                            enabled = !busy,
+                        ) { Text(if (expanded) "Hide nodes" else "Choose a node", color = Muted) }
+                        if (expanded) {
+                            cluster.nodes.forEach { node ->
+                                key(node.id) {
+                                    ServerRow(
+                                        title = vm.nodeLabel(cluster, node),
+                                        detail = "Use only this node",
+                                        enabled = !busy,
+                                        onClick = { vm.connect(cluster, node) },
+                                    )
+                                }
+                            }
+                        }
                     }
-                    Text("›", color = Muted, fontSize = 24.sp)
                 }
             }
         }
@@ -263,6 +290,20 @@ fun ConnectScreen(vm: AppViewModel, busy: Boolean, error: String?) {
             },
             enabled = !busy,
         ) { Text("Scan again", color = Muted) }
+    }
+}
+
+@Composable
+private fun ServerRow(title: String, detail: String, enabled: Boolean, onClick: () -> Unit) {
+    TvOutlinedButton(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.weight(1f),
+            horizontalAlignment = Alignment.Start,
+        ) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(detail, color = Muted, style = MaterialTheme.typography.labelMedium)
+        }
+        Text("›", color = Muted, fontSize = 24.sp)
     }
 }
 
