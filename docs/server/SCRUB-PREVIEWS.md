@@ -166,6 +166,15 @@ that long, which was generated for the test.
 With the gaps between runs, the two-hour 720p set took 75 seconds from start to
 finish on an idle server. A thousand films therefore need roughly 2 to 7 GB.
 
+While a film plays, measured on 24 December 2026 on the same kind of Mac with a
+40-minute 4K HEVC film in the web player. One picture cost 0.2 s of CPU and
+about 210 MB of memory while it was decoded.
+
+| Stream | Ready after the first minute or so | Playback |
+|---|---|---|
+| Copied | 200 of 241 pictures in 75 s | 0 of 1,809 frames dropped |
+| Re-encoded to 720p | 125 of 241 in 60 s; it stepped aside twice | a jump to an unbuffered place played after 1.4 s |
+
 Decoding exactly to each mark instead of taking the keyframe cost 0.9 to 1.9 s
 of CPU per tile on the same 4K files. Not measured: a full-length commercial
 film, a library on a NAS (one seek and one keyframe are read per tile), and a
