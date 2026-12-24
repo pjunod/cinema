@@ -85,7 +85,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // The DV active-area table checks its committed shape: one more.
     // Fresh index files (E-D92D1C5E0C) check their shape and marker: two more.
     // The queue maintenance indexes check their committed statements.
-    ("hiqlite.rs", 122),
+    // Reader turns check their two tables and two triggers: one more.
+    ("hiqlite.rs", 123),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.

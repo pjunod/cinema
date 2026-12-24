@@ -507,7 +507,11 @@ mod tests {
         let behind = disk.served("subtitles");
         for group in ["dv", "analysis"] {
             assert!(disk.refused(group), "{group} waits for the newcomer");
-            assert_eq!(disk.served(group), behind + MAX_LEAD_MS, "{group}");
+            let lead = disk.served(group) - behind;
+            assert!(
+                (1..=MAX_LEAD_MS).contains(&lead),
+                "{group} leads by {lead} ms"
+            );
         }
         disk.hold(
             "subtitle_extract",

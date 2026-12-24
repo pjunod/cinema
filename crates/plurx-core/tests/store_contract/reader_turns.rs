@@ -10,10 +10,11 @@ use std::sync::Arc;
 const NODE: &str = "node-a";
 const START: i64 = 1_000_000;
 
-/// A film on a disk of its own that allows one background reader.
+/// A Dolby Vision film on a disk of its own that allows one background reader.
 async fn film(store: &Arc<dyn Store>, disk: &str) -> i64 {
     let (_, file_id) = seed_file(store, disk).await;
     let file = store.get_file(file_id).await.expect("file").expect("file");
+    super::dv_title_jobs::reprobe(store, &file).await;
     let item = store
         .get_item(file.item_id)
         .await
@@ -76,7 +77,10 @@ async fn queue(store: &dyn Store, kind: JobKind, file_id: i64, not_before_ms: i6
         })
         .await
         .expect("enqueue");
-    assert!(matches!(outcome, EnqueueOutcome::Accepted { .. }));
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{kind:?}: {outcome:?}"
+    );
     id
 }
 
