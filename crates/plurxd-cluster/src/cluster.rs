@@ -3112,6 +3112,9 @@ pub mod calls {
     pub struct PeerTransport {
         signer: Signer,
         client: Result<reqwest::Client, String>,
+        /// Where [`Self::for_custody`] takes an assignment's own connections.
+        #[cfg(feature = "cluster")]
+        pools: Option<plurx_core::cluster::membership::PeerHttpClient>,
         outcomes: std::sync::Arc<PeerOutcomes>,
     }
 
@@ -3121,12 +3124,32 @@ pub mod calls {
         /// membership shares one connection pool, however many callers make one.
         #[cfg(feature = "cluster")]
         pub(super) fn new(membership: MembershipManager) -> Self {
-            let client = membership.peer_http().into_result();
+            let pools = membership.peer_http();
             Self {
                 signer: Signer::Raft(membership),
-                client,
+                client: pools.shared(),
+                pools: Some(pools),
                 outcomes: std::sync::Arc::new(PeerOutcomes::default()),
             }
+        }
+
+        /// This transport over the connections of one playback assignment, for
+        /// requests that make the peer register the connection they arrive on.
+        /// The peer closes those connections when the assignment retires, so
+        /// no other request may share them. Requests that register nothing,
+        /// End included, use the shared pool.
+        #[must_use]
+        pub fn for_custody(&self, incarnation: uuid::Uuid) -> Self {
+            #[cfg(feature = "cluster")]
+            if let Some(pools) = &self.pools {
+                return Self {
+                    client: pools.custody_lane(incarnation),
+                    ..self.clone()
+                };
+            }
+            // A standalone node has no peer and so no connection to separate.
+            let _ = incarnation;
+            self.clone()
         }
 
         /// A standalone node's transport: it has no peer, so it has no
@@ -3136,6 +3159,8 @@ pub mod calls {
             Self {
                 signer: Signer::Local(clock),
                 client: Err("a standalone node has no peer to call".to_owned()),
+                #[cfg(feature = "cluster")]
+                pools: None,
                 outcomes: std::sync::Arc::new(PeerOutcomes::default()),
             }
         }
