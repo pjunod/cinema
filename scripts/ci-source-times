@@ -72,6 +72,8 @@ from pathlib import Path
 MANIFEST_NAME = ".plurx-source-times.json"
 FORMAT = 3
 SECOND_NS = 1_000_000_000
+# How many crates the restore report names; a build log line stays readable.
+MOVED_SHOWN = 12
 # Files a tool finds by their presence rather than by a path Cargo records.
 PRESENCE_CONFIG = {"clippy.toml", ".clippy.toml"}
 
@@ -272,6 +274,16 @@ def distrust(previous: dict | None, root: Path, tree: Tree, tools: str, built: l
     return None
 
 
+def owning_crate(name: str) -> str:
+    """The crate a tracked path belongs to, for the restore report."""
+    parts = name.split("/")
+    if len(parts) > 2 and parts[0] == "crates":
+        return parts[1]
+    if len(parts) > 2 and parts[0] == "vendor":
+        return f"vendor/{parts[1]}"
+    return "outside crates"
+
+
 def restore(root: Path, target: Path) -> None:
     previous = load(target)
     tree = Tree(root)
@@ -286,6 +298,8 @@ def restore(root: Path, target: Path) -> None:
     for _, recorded, _ in known_dirs.values():
         floor = max(floor, recorded)
     new_time = max(filesystem_now_ns(target), floor + SECOND_NS)
+    # For the report only: which commit this target is built from now.
+    commit = git(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False).strip() or None
 
     # Open before any time changes: a job that dies from here on leaves a
     # manifest the next job discards.
@@ -296,6 +310,7 @@ def restore(root: Path, target: Path) -> None:
         "root": str(root),
         "sealed": False,
         "job": job_identity(),
+        "commit": commit,
         "clock_floor_ns": new_time,
         "environment": tools,
         "presence": tree.presence,
@@ -306,6 +321,7 @@ def restore(root: Path, target: Path) -> None:
     store(target, data)
 
     kept = 0
+    moved: dict[str, int] = {}
     for name, blob in tree.blobs.items():
         entry = known.get(name)
         when = entry[1] if entry is not None and entry[0] == blob else new_time
@@ -318,7 +334,11 @@ def restore(root: Path, target: Path) -> None:
         except OSError:
             continue
         files[name] = [blob, when, changed]
-        kept += when != new_time
+        if when != new_time:
+            kept += 1
+        else:
+            owner = owning_crate(name)
+            moved[owner] = moved.get(owner, 0) + 1
     # After the files: nothing above moves a directory's time, and nothing
     # below may create or remove an entry.
     for name in tree.dirs:
@@ -339,6 +359,18 @@ def restore(root: Path, target: Path) -> None:
         say(f"every source is new to this target ({reason}); {len(files)} files recorded")
     else:
         say(f"{kept} of {len(files)} source files keep the time this target last saw")
+        if moved:
+            # One new time in a crate is enough for Cargo to rebuild it and
+            # every crate that depends on it, so name where they fell.
+            ranked = sorted(moved.items(), key=lambda item: (-item[1], item[0]))
+            shown = ", ".join(f"{owner} {count}" for owner, count in ranked[:MOVED_SHOWN])
+            rest = len(ranked) - MOVED_SHOWN
+            more = f", and {rest} more" if rest > 0 else ""
+            say(f"files with a new time, by crate: {shown}{more}")
+            last = previous.get("commit")
+            if isinstance(last, str) and commit:
+                # Tells a main that moved on from two branches taking turns.
+                say(f"the target last saw commit {last[:10]}; this is {commit[:10]}")
 
 
 def seal(root: Path, target: Path) -> None:

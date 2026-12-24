@@ -21,8 +21,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import tv.plurx.app.data.Session
 import tv.plurx.app.player.PlayerRole
 import tv.plurx.app.player.PlurxPlayerBuilder
 import tv.plurx.app.player.DisplayModeMatchResult
@@ -131,6 +133,10 @@ class LiveTvPlayer private constructor(context: Context) {
     @Volatile private var retain = false
     private val mutableState = MutableStateFlow(LiveTvPlayerState())
     val state = mutableState.asStateFlow()
+    init {
+        // The tuned session's lease and control calls name one origin.
+        scope.launch { Session.holdOriginWhile(mutableState.map { it.watching != null }) }
+    }
     var player: ExoPlayer? = null
         private set
 

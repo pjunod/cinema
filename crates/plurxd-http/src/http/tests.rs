@@ -5914,14 +5914,45 @@ async fn scans_and_notifications_are_counted_by_what_asked_for_them() {
 
 #[tokio::test]
 async fn repeated_metrics_scrapes_do_not_record_store_operations() {
-    let (app, _) = test_state();
-    let before = plurx_core::store::prometheus_store_operations();
-    for _ in 0..3 {
-        let (status, body) = call_text(&app, get("/metrics", None)).await;
+    // Counted in a scope of this test's own: the process-wide store series
+    // also move with every other test sharing the process. The route is
+    // mounted bare because the daemon's attribution layer opens a scope per
+    // request, which would take these counts instead.
+    let (_, state) = test_state();
+    let app = Router::new()
+        .route("/metrics", axum::routing::get(system::metrics))
+        .with_state(state);
+    let counts = plurx_core::store::HttpStoreOperationCounts::default();
+    plurx_core::store::scope_http_store_operations(counts.clone(), async {
+        for _ in 0..3 {
+            let (status, body) = call_text(&app, get("/metrics", None)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("plurx_raft_metric_sample_valid{source=\"local\"} 0"));
+        }
+    })
+    .await;
+    assert_eq!(counts.snapshot(), [0; 3]);
+    assert_eq!(counts.method_snapshot(), Vec::new());
+    assert_eq!(counts.watch_reads(), 0);
+    assert_eq!(counts.index_status_calls(), 0);
+    assert_eq!(counts.cluster_index_availability_calls(), 0);
+}
+
+/// The scope the test above reads does see a counted replicated operation
+/// made under it, so a scrape that made one would not read as zero.
+#[tokio::test]
+async fn a_scoped_route_counts_the_store_operations_it_makes() {
+    let (_, state) = test_state();
+    let app = Router::new()
+        .route("/metrics", axum::routing::get(recorded_store_handler))
+        .with_state(state);
+    let counts = plurx_core::store::HttpStoreOperationCounts::default();
+    plurx_core::store::scope_http_store_operations(counts.clone(), async {
+        let (status, _) = call_text(&app, get("/metrics", None)).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("plurx_raft_metric_sample_valid{source=\"local\"} 0"));
-    }
-    assert_eq!(plurx_core::store::prometheus_store_operations(), before);
+    })
+    .await;
+    assert_eq!(counts.snapshot(), [1; 3]);
 }
 
 /// The seam between "another app told us the id" and "go and enrich it".
@@ -9086,23 +9117,25 @@ async fn failed_fragment_build_admitted_by(
         .await
         .expect("read")
         .expect("job");
-    let ClaimOutcome::Claimed { job } = state
-        .store
-        .claim_job(ClaimJob {
-            job_id: id.clone(),
-            expected_revision: job.revision,
-            node_id: state.node_id.clone(),
-            boot_id: uuid::Uuid::new_v4().to_string(),
-            claim_id: uuid::Uuid::new_v4().to_string(),
-            kind: JobKind::FragmentIndexBuild,
-            payload_version: 1,
-            now_ms,
-            dispatched_at_ms: now_ms,
-        })
-        .await
-        .expect("claim")
-    else {
-        panic!("claimable");
+    let claim = ClaimJob {
+        job_id: id.clone(),
+        expected_revision: job.revision,
+        node_id: state.node_id.clone(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        kind: JobKind::FragmentIndexBuild,
+        payload_version: 1,
+        now_ms,
+        dispatched_at_ms: now_ms,
+    };
+    let outcome = state.store.claim_job(claim.clone()).await.expect("claim");
+    let ClaimOutcome::Claimed { job } = outcome else {
+        // The claim predicates as they read now (none when the claim's own
+        // first read answered) and the row then and now: the outcome alone
+        // does not say what refused.
+        let verdict = state.store.explain_job_claim(claim).await;
+        let row = state.store.background_job(&id).await;
+        panic!("claimable: {outcome:?}; verdict {verdict:?}; read {job:?}; now {row:?}");
     };
     assert!(state
         .store
