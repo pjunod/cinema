@@ -120,7 +120,7 @@ impl CurationStore for SqliteStore {
     async fn create_tag(&self, tag: &NewTag, at_ms: i64) -> Result<Option<Tag>, StoreError> {
         let tag = tag.clone();
         self.with_conn(move |conn| {
-            let id: Option<i64> = conn
+            Ok(conn
                 .query_row(
                     q::INSERT_TAG,
                     params![
@@ -131,15 +131,9 @@ impl CurationStore for SqliteStore {
                         tag.created_by,
                         at_ms
                     ],
-                    |row| row.get(0),
+                    tag_from_row,
                 )
-                .optional()?;
-            match id {
-                None => Ok(None),
-                Some(id) => Ok(conn
-                    .query_row(q::TAG_BY_ID, params![id], tag_from_row)
-                    .optional()?),
-            }
+                .optional()?)
         })
         .await
     }
@@ -149,20 +143,20 @@ impl CurationStore for SqliteStore {
         let terms = edit.suggest_terms.as_ref().map(encode).transpose()?;
         self.with_conn(move |conn| {
             let key = edit.name.as_deref().map(crate::curation::tag_key);
-            conn.execute(
-                q::UPDATE_TAG,
-                params![
-                    edit.name,
-                    key,
-                    edit.color,
-                    terms,
-                    edit.archived_at_ms.is_some(),
-                    edit.archived_at_ms.flatten(),
-                    id
-                ],
-            )?;
             Ok(conn
-                .query_row(q::TAG_BY_ID, params![id], tag_from_row)
+                .query_row(
+                    q::UPDATE_TAG,
+                    params![
+                        edit.name,
+                        key,
+                        edit.color,
+                        terms,
+                        edit.archived_at_ms.is_some(),
+                        edit.archived_at_ms.flatten(),
+                        id
+                    ],
+                    tag_from_row,
+                )
                 .optional()?)
         })
         .await
@@ -352,13 +346,12 @@ impl CurationStore for SqliteStore {
         let title = title.to_owned();
         let spec = encode(spec)?;
         self.with_conn(move |conn| {
-            let id: i64 = conn.query_row(
+            conn.query_row(
                 q::INSERT_ROW,
                 params![owner_user_id, title, spec, by, at_ms],
-                |row| row.get(0),
-            )?;
-            conn.query_row(q::ROW_BY_ID, params![id], row_from_row)?
-                .ok_or_else(|| StoreError::Database("created row unreadable".into()))
+                row_from_row,
+            )?
+            .ok_or_else(|| StoreError::Database("created row unreadable".into()))
         })
         .await
     }

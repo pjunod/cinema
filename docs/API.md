@@ -3563,8 +3563,8 @@ valid URL, the only way forward is to release and start over.
 | GET / POST | `/api/v1/tags` | bearer | Custom tags ([CUSTOM-TAGS-PLAN.md](features/CUSTOM-TAGS-PLAN.md)). GET: `{tags, can_manage_household, colors}`, household tags plus the reader's own. POST `{name, color?, scope:"household"\|"private"}` → 201 tag; household needs the `manage_tags` grant (admins hold it); 409 when the name exists in that scope |
 | PATCH / DELETE | `/api/v1/tags/{id}` | bearer, editable | PATCH `{name?, color?, archived?, suggest_terms?}`. DELETE → 204; 409 `tag_in_use` naming the rows that use it unless `?force=1`, which drops it from those rules |
 | POST | `/api/v1/tags/{id}/merge` | bearer, editable | `{into}`: memberships, rejections and rows move; same scope only |
-| GET / POST | `/api/v1/tags/{id}/items` | bearer | GET a page of the tagged titles (`offset`, `limit`, `sort`); POST (editable) `{add, remove}` item ids, ≤ 5000 |
-| GET | `/api/v1/tags/{id}/item-ids` | bearer | `{item_ids}`: every title carrying the tag |
+| GET / POST | `/api/v1/tags/{id}/items` | bearer | GET a page of the tagged titles (`offset`, `limit`, `sort`); POST (editable) `{add, remove}` item ids (numbers or exact decimal text), ≤ 5000 |
+| GET | `/api/v1/tags/{id}/item-ids` | bearer | `{item_ids}`: every title carrying the tag; `item_ids_text` repeats them as exact decimal text when one is too large for a JavaScript number |
 | GET / POST | `/api/v1/tags/{id}/suggestions` | bearer, editable | The review queue: titles whose classifier terms match the tag's `suggest_terms`, not tagged, not rejected: `{suggestions:[{item, matched}], total}`. POST `{accept?, reject?, restore?, accept_all?}`. Nothing is tagged until accepted |
 | GET | `/api/v1/tags/{id}/rejected` | bearer, editable | `{items}`: rejected suggestions, newest first |
 | GET / PUT | `/api/v1/items/{id}/tags` | bearer | `{tags}` visible on the title. PUT `{tag_ids}` sets the caller-editable subset exactly; tags the caller cannot edit are untouched; 400 for seasons and episodes |

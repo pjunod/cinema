@@ -27113,7 +27113,8 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         post(
             &format!("/api/v1/tags/{tag}/items"),
             Some(&admin),
-            json!({"add": [seed.movie]}),
+            // The web UI sends exact text; other clients send numbers.
+            json!({"add": [seed.movie.to_string()]}),
         ),
     )
     .await;

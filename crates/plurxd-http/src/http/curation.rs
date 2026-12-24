@@ -470,8 +470,23 @@ pub async fn item_tags(
     }))
 }
 
-fn taggable(kind: ItemKind) -> bool {
-    !matches!(kind, ItemKind::Season | ItemKind::Episode)
+/// Which titles a tag can be put on: the store's `taggable_titles!`, asked
+/// before the write so a title it would skip is refused instead of ignored.
+fn check_taggable(kind: ItemKind, parent_id: Option<i64>) -> Result<(), ApiError> {
+    match kind {
+        ItemKind::Movie
+        | ItemKind::Show
+        | ItemKind::Book
+        | ItemKind::Audiobook
+        | ItemKind::Video => Ok(()),
+        ItemKind::Season | ItemKind::Episode => Err(bad(
+            "Tag the show; its seasons and episodes follow it.".into(),
+        )),
+        ItemKind::Folder | ItemKind::Photo if parent_id.is_none() => Ok(()),
+        ItemKind::Folder | ItemKind::Photo => {
+            Err(bad("Tag the top folder this belongs to.".into()))
+        }
+    }
 }
 
 /// PUT /api/v1/items/{id}/tags — make the caller-*editable* tags on the
@@ -488,11 +503,7 @@ pub async fn put_item_tags(
         .get_item(id)
         .await?
         .ok_or(ApiError::NotFound("item"))?;
-    if !taggable(item.kind) {
-        return Err(bad(
-            "Tag the show; its seasons and episodes follow it.".into()
-        ));
-    }
+    check_taggable(item.kind, item.parent_id)?;
     let curate = can_curate(&state, &user).await?;
     let wanted: BTreeSet<i64> = body.tag_ids.into_iter().collect();
     let on: BTreeSet<i64> = state
@@ -639,7 +650,7 @@ pub async fn tag_item_ids(
             break;
         }
     }
-    Ok(Json(ItemIdsResponse { item_ids }))
+    Ok(Json(ItemIdsResponse::new(item_ids)))
 }
 
 #[derive(Serialize)]
