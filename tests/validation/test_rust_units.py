@@ -1090,7 +1090,7 @@ class CompileWorkflowContractTests(unittest.TestCase):
         build = self.compile.split("      - name: Build the named crates' tests into one nextest archive", 1)[1]
         build = build.split("      - name:", 1)[0]
         self.assertIn('packages+=(--package "$crate")', build)
-        self.assertIn('RUST_MIN_STACK=16777216 cargo nextest archive --locked "${packages[@]}"', build)
+        self.assertIn('RUST_MIN_STACK=33554432 cargo nextest archive --locked "${packages[@]}"', build)
         self.assertIn("-E \"$filter\"", build)
 
     def test_workspace_checks_build_the_archive_the_lane_builds(self):
@@ -2065,8 +2065,8 @@ class RepositoryContractTests(unittest.TestCase):
         archive = self.workflow.split("      - name: Build the due crates' tests into one nextest archive\n", 1)[1]
         archive = archive.split("      - name:", 1)[0]
         self.assertIn('  RUST_MIN_STACK: "8388608"', self.workflow)
-        self.assertIn("RUST_MIN_STACK=16777216 cargo nextest archive", archive)
-        self.assertEqual(self.workflow.count("RUST_MIN_STACK=16777216"), 1)
+        self.assertIn("RUST_MIN_STACK=33554432 cargo nextest archive", archive)
+        self.assertEqual(self.workflow.count("RUST_MIN_STACK=33554432"), 1)
 
     def test_unit_selection_is_independent_of_the_compile_surface_scope(self):
         lane = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()

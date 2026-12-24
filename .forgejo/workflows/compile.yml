@@ -305,7 +305,7 @@ jobs:
           esac
           echo "archive build scope: $UNITS_SCOPE (${packages[*]}), CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-unset}"
           echo "archive filterset: $filter"
-          RUST_MIN_STACK=16777216 cargo nextest archive --locked "${packages[@]}" \
+          RUST_MIN_STACK=33554432 cargo nextest archive --locked "${packages[@]}" \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           list() {
             cargo-nextest nextest list --archive-file target/rust-units/archive.tar.zst \
