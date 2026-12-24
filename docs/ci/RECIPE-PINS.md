@@ -45,7 +45,11 @@ those tests in full. The main fast lane's own receipts do not read `ci.yml`.
   `--stands-for <DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE>` to the command and
   say why in the commit message. A runner, deadline or limit change may qualify
   when the job itself verifies its new limit.
-- The change alters an image, a command, the environment, a thread count or a
+- The change only moves the CI image: set `CI_IMAGE` and `CURRENT_JOB` in
+  `workspace_rust_continuation.py` in the same change and keep `--stands-for`.
+  The pin then says the recipe does what the baseline does on that image. No
+  pass from another image is reused.
+- The change alters a command, the environment, a thread count or a
   compiler flag: leave it out. The continuation then refuses old passes until
   someone reviews a new baseline and `CURRENT_JOB` in
   `workspace_rust_continuation.py`.

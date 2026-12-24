@@ -3774,7 +3774,7 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertIn(
             FLEET_REGISTRY_EXPR + "/noirr/plurx-ci@sha256:"
-            "6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d",
+            "0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc",
             header,
         )
         self.assertEqual(
@@ -5489,8 +5489,8 @@ assert.equal(context.ACT_TIMER, null);
                 elif path == ".forgejo/workflows/ci.yml" and name in {
                     "web_layout", "vod_web"
                 }:
-                    # web_layout installs xvfb at run time from a mirror a class
-                    # guest cannot reach; vod_web's Cargo cache demands 45 GB
+                    # web_layout's first run on the class is still to be
+                    # proven; vod_web's Cargo cache demands 45 GB
                     # free, more than the class's 40 GiB guest disk.
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif path == ".forgejo/workflows/ci.yml" and name == "rust_coverage":
