@@ -8696,6 +8696,10 @@ impl Request {
     fn response_timeout(&self) -> Duration {
         match self {
             Self::SeedRecoveryImage { .. } => Duration::from_secs(900),
+            // Bootstrap builds the whole replicated schema. It takes about 4 s
+            // and has taken 11 s on a loaded host, so it is held to the start
+            // limit rather than to an ordinary request's.
+            Self::Bootstrap => START_TIMEOUT,
             Self::ForceCompaction { .. } => COMPACTION_RESPONSE_TIMEOUT,
             Self::WriteWithoutQuorum => WRITE_WITHOUT_QUORUM_RESPONSE_TIMEOUT,
             Self::ShutdownHandoff => SHUTDOWN_HANDOFF_RESPONSE_TIMEOUT,
