@@ -47,8 +47,8 @@ those tests in full. The main fast lane's own receipts do not read `ci.yml`.
   when the job itself verifies its new limit.
 - The change only moves the CI image: set `CI_IMAGE` and `CURRENT_JOB` in
   `workspace_rust_continuation.py` in the same change and keep `--stands-for`.
-  The pin then says the recipe does what the baseline does on that image. No
-  pass from another image is reused.
+  The pin then says the recipe does what the baseline does on that image, and
+  the Rust continuation reuses no pass from another one.
 - The change alters a command, the environment, a thread count or a
   compiler flag: leave it out. The continuation then refuses old passes until
   someone reviews a new baseline and `CURRENT_JOB` in

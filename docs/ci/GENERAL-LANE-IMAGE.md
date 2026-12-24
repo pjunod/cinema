@@ -52,7 +52,8 @@ Each job carries the block the shards carry, byte for byte:
 and ends with `Restore persistent runner workspace ownership`, because the
 container writes the runner's bind-mounted workspace as root.
 
-- **One digest.** The workflows are the only place it is written;
+- **One digest.** The workflows declare it, and four other files repeat it
+  ([Publishing a new digest](#publishing-a-new-digest));
   `test_every_general_lane_job_runs_in_the_pinned_ci_image` reads it from the
   shard job and refuses a second value anywhere in `.github/workflows`.
 - **One resource shape.** The options are the fleet's general-job budget
@@ -124,6 +125,10 @@ runs the whole unit suite once. The 2026-09-30 digest was published by hand
 ([SERVICE-LIMITS-CHILD-PRIORITIES-AND-BUILD-HYGIENE.md](SERVICE-LIMITS-CHILD-PRIORITIES-AND-BUILD-HYGIENE.md));
 that sequence is history, not the path.
 
+A preflight pass already recorded for an open pull request is kept across a new
+digest: those receipts compare the test's source, not its image. The probe job
+is what runs every one of those tests on the new image.
+
 A skip is fixed where it comes from. A missing tool goes into the stage. A
 test that skipped because the suite runs as root now drops privileges itself
 (`test_ci_janitor.py` runs the janitor as `nobody` over a fixture it owns).
@@ -145,12 +150,12 @@ different label set and are not part of this rule.
 
 ## Timeouts
 
-None of these is measured in the image yet; each is a bound with its basis,
-to be replaced by the figure from the first run named beside it.
+Each is a bound with its basis, to be replaced by a figure from the run named
+beside it.
 
 | Job | Timeout | Basis | Measured by |
 |---|---|---|---|
-| Jobs that had 2 to 5 minutes (scope, gates, mobile version, Store shard union, effort web) | 10 min | A runner whose janitor aged the image out pulls it inside the job's timeout; the old digest is about 1.3 GB compressed. | the probe job of the first `ci-image.yml` run (start to first step is a cold pull of the new layers) |
+| Jobs that had 2 to 5 minutes (scope, gates, mobile version, Store shard union, effort web) | 10 min | A runner whose janitor aged the image out pulls it inside the job's timeout; the old digest is about 1.3 GB compressed. | the probe job of a `ci-image.yml` run (start to first step is a cold pull of the new layers) |
 | `main-fast-lane.yml` / `ci.yml` preflight | 30 min (unchanged) | On a host: 1872 tests in about 193 s, history audit up to 7 min. Now under 3 CPUs / 7 GiB. | the first full lane on the pinned digest |
 | `effort-ci.yml` preflight | 30 min (was 15) | The same work as above plus a possible cold pull; 15 left no room for both. | the first `Effort development gate` dispatch |
 | `lint.yml` | 40 min (was 10) | Workspace Clippy took 6.7 min warm at 4 CPUs and 10.5 to 12.1 min at `-j1` ([RUST-GATE-IMAGE.md](RUST-GATE-IMAGE.md)); this job has 3 CPUs, and a cache that starts cold in the new environment. | its first dispatch |

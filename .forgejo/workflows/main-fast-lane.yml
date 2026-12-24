@@ -693,8 +693,8 @@ jobs:
       !cancelled() && needs.scope.result == 'success' &&
       needs.structure.result == 'success' &&
       (needs.scope.outputs.web_layout == 'true') )
-    # Not in the light label class: scripts/web-types installs the pinned tsc from
-    # registry.npmjs.org, which a guest's egress proxy refuses and the image lacks.
+    # Not in the light label class yet: the image now carries the pinned tsc that
+    # scripts/web-types installs, but its first run in a guest is still to be proven.
     runs-on: [self-hosted, Linux, X64, lab, general]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
