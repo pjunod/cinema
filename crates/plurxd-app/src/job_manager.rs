@@ -10156,14 +10156,20 @@ impl JobManager {
                 code: "source_unavailable",
                 charge_attempt: true,
             })?;
-        let memo = self
-            .store
-            .fragment_index_source(node_id, file.id, &object_version)
-            .await
-            .map_err(|_| AnalysisResolutionError::Retry {
-                code: "source_catalog_read_failed",
-                charge_attempt: true,
-            })?;
+        // A peer that read the same object in full has already answered this;
+        // without its record, or this node's own, the read below is the file.
+        let memo = crate::peer_attestation::copy_source_memo(
+            self.store.as_ref(),
+            node_id,
+            &file,
+            &object_version,
+            None,
+        )
+        .await
+        .map_err(|_| AnalysisResolutionError::Retry {
+            code: "source_catalog_read_failed",
+            charge_attempt: true,
+        })?;
         // The claim admitted this read; ask the same rule again before the
         // first source byte, now that the request holds its reservation.
         self.admit_background_source(request, lost).await?;
@@ -11106,12 +11112,18 @@ impl JobManager {
                 return false;
             }
         };
-        let memo = self
-            .store
-            .fragment_index_source(&node_id, file.id, &object_version)
-            .await
-            .ok()
-            .flatten();
+        // The hasher and the builder are often different nodes. A peer's
+        // digest is reused only when it is the one this job was queued for.
+        let memo = crate::peer_attestation::copy_source_memo(
+            self.store.as_ref(),
+            &node_id,
+            &file,
+            &object_version,
+            Some(&job.source_sha256),
+        )
+        .await
+        .ok()
+        .flatten();
         // See the analysis path: the verify stage is denominated in the
         // sample it reads, and the build below restores the file's own size.
         self.set_analysis_progress_totals(

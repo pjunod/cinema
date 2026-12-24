@@ -652,6 +652,8 @@ async fn request_value(
                 ("awaiting_attestation", "source_reader")
             } else if request.state == "queued" && not_before_ms > now_ms {
                 ("analysis_retry_wait", "backoff")
+            } else if request.state == "queued" && observation.film_being_read {
+                ("film_being_read", "peer_source_digest")
             } else if request.state == "queued" && !observation.shared_io_eligible {
                 ("shared_io_refused", "source_io_capacity")
             } else if request.state == "queued" && !local_capacity {

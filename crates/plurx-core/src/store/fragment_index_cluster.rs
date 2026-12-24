@@ -22,6 +22,11 @@ pub(crate) fn analysis_live_viewer_clause(now: &str) -> String {
     )
 }
 
+/// How many peers' digests one [`ClusterFragmentIndexStore::fragment_index_peer_sources`]
+/// read returns. The table holds one row per node and file, so this only
+/// bounds a cluster far larger than any supported one.
+pub const FRAGMENT_INDEX_PEER_SOURCE_LIMIT: i64 = 16;
+
 pub const CLUSTER_FRAGMENT_INDEX_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS cluster_fragment_index_sources (
     node_id          TEXT NOT NULL,
@@ -150,6 +155,45 @@ pub(crate) fn analysis_source_capacity_clause(now: &str, node: &str) -> String {
         OR {readers}
         OR {background}))"
     )
+}
+
+/// Whether a request leaves its film to a node that is already reading it.
+///
+/// Every node has its own request for a file, created together and claimed in
+/// the same order, so several nodes could hash one HEVC film side by side.
+/// The later ones take other work and reuse the digest the first one records.
+/// Nothing waits once any node has recorded a whole-file digest of this size
+/// and mtime, nor for a file whose digest is only a sample (each node reads
+/// its own). A viewer never waits, and an expired lease holds nobody back.
+/// Coordination requests keep their own receipts and are not counted.
+///
+/// Meaningful for a queued request; a running one may name its own reading.
+pub(crate) fn analysis_film_being_read_sql(now: &str) -> String {
+    let viewer = analysis_live_viewer_clause(now);
+    // `+reading.component`: without statistics SQLite would pick the
+    // component index and walk every finished request to find the few running.
+    format!(
+        "(analysis_requests.component = 'fragment_index' AND NOT {viewer}
+        AND analysis_requests.file_id IN (
+          SELECT reading.file_id FROM analysis_requests reading
+           WHERE reading.state = 'running' AND +reading.component = 'fragment_index'
+             AND reading.lease_expires_ms > {now}
+             AND reading.pipeline_version NOT LIKE 'coordination-contract:%')
+        AND EXISTS (SELECT 1 FROM files film WHERE film.id = analysis_requests.file_id
+          AND film.video_codec IN ('hevc', 'h265'))
+        AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_sources known
+          WHERE known.file_id = analysis_requests.file_id
+            AND known.source_size = analysis_requests.source_size
+            AND known.source_mtime = analysis_requests.source_mtime
+            AND known.object_version LIKE 'hevc-full-v1:%'))"
+    )
+}
+
+/// The claim's half of [`analysis_film_being_read_sql`]. Both Store backends
+/// place it in candidate selection and in the fenced claim mutation, where it
+/// settles two nodes claiming one film at once.
+pub(crate) fn analysis_file_turn_clause(now: &str) -> String {
+    format!("NOT {}", analysis_film_being_read_sql(now))
 }
 
 /// The cross-node arm of the analysis claim (`cross_node`): a fragment-index
@@ -3056,6 +3100,18 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
         file_id: i64,
         object_version: &str,
     ) -> Result<Option<FragmentIndexSourceObservation>, StoreError>;
+
+    /// Whole-file (`hevc-full-v1:`) source digests other nodes recorded for a
+    /// file, newest first, at most [`FRAGMENT_INDEX_PEER_SOURCE_LIMIT`].
+    ///
+    /// A hint, answered from the replica at hand: a missing or stale row only
+    /// costs the read it would have saved. The caller decides whether a row
+    /// names the object it holds.
+    async fn fragment_index_peer_sources(
+        &self,
+        node_id: &str,
+        file_id: i64,
+    ) -> Result<Vec<FragmentIndexSourceObservation>, StoreError>;
 
     async fn cluster_fragment_index_artifact(
         &self,

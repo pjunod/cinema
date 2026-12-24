@@ -2445,6 +2445,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         for _ in 0..8 {
             let capacity =
                 super::fragment_index_cluster::analysis_source_capacity_clause("$3", "$1");
+            let file_turn = super::fragment_index_cluster::analysis_file_turn_clause("$3");
             let viewer = if viewer_only {
                 super::fragment_index_cluster::analysis_live_viewer_clause("$3")
             } else {
@@ -2477,7 +2478,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                             AND state = 'queued' AND not_before_ms <= $3
                             AND ($4 IS NULL OR component <> 'fragment_index' OR pipeline_version = $4)
                             AND pipeline_version NOT LIKE 'coordination-contract:%'
-                            AND {capacity} AND {viewer} AND {exclusion} AND {unpaused}
+                            AND {capacity} AND {file_turn} AND {viewer} AND {exclusion} AND {unpaused}
                           ORDER BY {order} LIMIT 1"
                     ),
                     params!(
@@ -2512,7 +2513,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                         AND {component}
                         AND ($6 IS NULL OR component <> 'fragment_index' OR pipeline_version = $6)
                             AND pipeline_version NOT LIKE 'coordination-contract:%'
-                        AND {capacity} AND {viewer} AND {unpaused}"
+                        AND {capacity} AND {file_turn} AND {viewer} AND {unpaused}"
                             ),
                             params!(
                                 node_id,
@@ -3974,6 +3975,34 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .into_iter()
             .next()
             .map(|row| row.0))
+    }
+
+    async fn fragment_index_peer_sources(
+        &self,
+        node_id: &str,
+        file_id: i64,
+    ) -> Result<Vec<FragmentIndexSourceObservation>, StoreError> {
+        Ok(self
+            .client()
+            .query_map::<SourceRow, _>(
+                "fragment_index_peer_sources",
+                "SELECT node_id, file_id, object_version, source_size, source_mtime,
+                        source_sha256, observed_at_ms
+                   FROM cluster_fragment_index_sources
+                  WHERE file_id = $1 AND node_id != $2
+                    AND object_version LIKE 'hevc-full-v1:%'
+                  ORDER BY observed_at_ms DESC, node_id
+                  LIMIT $3",
+                params!(
+                    file_id,
+                    node_id,
+                    crate::store::fragment_index_cluster::FRAGMENT_INDEX_PEER_SOURCE_LIMIT
+                ),
+            )
+            .await?
+            .into_iter()
+            .map(|row| row.0)
+            .collect())
     }
 
     async fn cluster_fragment_index_artifact(
