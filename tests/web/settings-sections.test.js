@@ -1140,7 +1140,7 @@ function developerPanels(){
       shippedSource("preparedHandoffEnabled"), shippedSource("liveTvSettingsCard"),
       shippedSource("liveTvEnableCard"), shippedSource("jellyfinCompatibilityCard"),
       "const document={getElementById:()=>null};",
-      shippedSource("verifiedDecodeCard"), shippedSource("decodeRecoveryCard"), shippedSource("hevcCopyCard"), shippedSource("presentNodesCard"), shippedSource("publicUrlCard"),
+      shippedSource("verifiedDecodeCard"), shippedSource("decodeRecoveryCard"), shippedSource("hevcCopyCard"),
       // #309's sibling problem, twice over: a card or fragment `developerPanel`
       // calls has to be composed here or the panel throws on the name and this
       // whole gate reports one failure instead of checking anything.
@@ -1175,7 +1175,7 @@ function developerPanels(){
       // The fourth time (see above): `clusterBackupCard` shipped with the
       // portable backup and fenced restore and reached `developerPanel`
       // without being composed here, so this whole gate died on its name.
-      shippedSource("clusterBackupCard"),
+      shippedSource("clusterBackupCard"), shippedSource("publicUrlCard"),
       shippedSource("cinemaRemoteCard"), shippedSource("cinemaRemoteInvitationsCard"), "const cinemaRemoteLocalCards=()=>'LOCALCARDS';", shippedSource("remotesPanel"), shippedSource("accessTokensCard"), shippedSource("integrationsPanel"), shippedSource("systemPanel"),
 
       shippedSource("preparedQualityCard"), shippedSource("dvrCard"),
@@ -1199,7 +1199,7 @@ function developerPanels(){
       "const SETTINGS_DATA=null,ME={is_admin:true},PLAYER=null;",
       shippedSource("developerPanel"),
       shippedSource("liveTvPanel"),
-      "return {server:SERVER,developerPanel,remotesPanel,integrationsPanel,systemPanel,jellyfinCompatibilityCard,cinemaRemoteCard,cinemaRemoteInvitationsCard,preparedQualityCard,clusterBackupCard,liveTvPanel,dvrCard,playbackPanel,metadataPanel,analysisSettingsPanel,clusterSettingsSection};",
+      "return {server:SERVER,developerPanel,remotesPanel,integrationsPanel,systemPanel,jellyfinCompatibilityCard,cinemaRemoteCard,cinemaRemoteInvitationsCard,preparedQualityCard,clusterBackupCard,publicUrlCard,liveTvPanel,dvrCard,playbackPanel,metadataPanel,analysisSettingsPanel,clusterSettingsSection};",
     ].join("\n");
   const panels = new Function(
     "setHead", "setCard", "cardHead", "togRow", "setCardFoot", "esc", "window", "Hls",
@@ -1223,7 +1223,7 @@ function developerPanels(){
   return panels;
 }
 
-test("Developer holds five cards; everything else keeps its saves in its own section", () => {
+test("Developer holds three cards; everything else keeps its saves in its own section", () => {
   // Joined with newlines, never bare interpolation: `shippedSource` here
   // stops at the next `\nfunction `, so a fragment can end inside a trailing
   // `//` comment and swallow whatever follows it.
@@ -1253,14 +1253,14 @@ test("Developer holds five cards; everything else keeps its saves in its own sec
     dvr_reminder_lead_s: 300,
     dvr_webhook_url: "",
   };
-  // Developer is exactly five cards, each a name, one line and a control with
+  // Developer is exactly three cards, each a name, one line and a control with
   // its readiness inside a collapsed Details (2026-11-18 cleanup).
   const html = renderComposedPanel("developerPanel", () => panels.developerPanel(settings, readiness));
   assert.ok(html.startsWith("HEAD:Developer"), "the page heading comes first");
   assert.deepEqual([...html.matchAll(/CARDHEAD:([^|]*)\|/g)].map((m) => m[1]),
-    ["Mac video processing", "Mac HEVC output", "Unverified HEVC copy", "Show individual nodes", "Public address"], "Developer renders exactly these five cards");
-  assert.equal(html.split("CARD[").length - 1, 5);
-  assert.deepEqual([...html.matchAll(/TOG:([\w-]+)\|/g)].map((m) => m[1]), ["pmacosvideo", "pmacoshevc", "hevc-unverified", "present-nodes"]);
+    ["Mac video processing", "Mac HEVC output", "Unverified HEVC copy"], "Developer renders exactly these three cards");
+  assert.equal(html.split("CARD[").length - 1, 3);
+  assert.deepEqual([...html.matchAll(/TOG:([\w-]+)\|/g)].map((m) => m[1]), ["pmacosvideo", "pmacoshevc", "hevc-unverified"]);
   assert.ok(html.includes("<details"), "readiness lives in a Details");
   assert.equal((html.match(/<details[^>]*>/g) || []).every((tag) => tag === '<details class="setdetails">'), true,
     "every Details in Developer is collapsed (no open attribute)");
@@ -1483,7 +1483,7 @@ test("Developer holds five cards; everything else keeps its saves in its own sec
 
 test("unmet readiness cannot refuse the saved cluster or backfill switches", async () => {
   const writes=[];
-  const ids=["cluster-placement-enabled","cluster-takeover-enabled","bounded-catalogue-reads","cluster-clock-enforced","subcluster"];
+  const ids=["cluster-placement-enabled","cluster-takeover-enabled","bounded-catalogue-reads","cluster-clock-enforced","subcluster","present-nodes"];
   const nodes=new Map([
     ...ids.map((id,index)=>[id,{checked:index%2===0}]), ["subbackfill",{checked:true}],
     ["cluster-settings-error",{textContent:""}], ["subbackfillerr",{textContent:""}],
@@ -1508,7 +1508,7 @@ test("unmet readiness cannot refuse the saved cluster or backfill switches", asy
   // One PUT carrying every key on the list, exactly as the switches stand —
   // an unmet requirement never changes what is sent.
   const cluster={cluster_media_pool_enabled:true,cluster_session_takeover_enabled:false,bounded_replica_reads:true,
-    cluster_clock_guard_enforced:false,subtitle_cluster_sources:true};
+    cluster_clock_guard_enforced:false,subtitle_cluster_sources:true,cluster_present_nodes:false};
   assert.deepEqual(writes,[cluster,{subtitle_backfill:true}]);
   assert.equal(nodes.get("cluster-settings").outerHTML,`cluster: ${JSON.stringify(cluster)}`);
   assert.equal(nodes.get("subbackfillcard").outerHTML,"backfill: true");
@@ -1566,30 +1566,33 @@ test("late readiness success and failure update evidence without repainting move
 
 test("Cluster's settings cards fill their own mount when /settings lands, and say so when it cannot", () => {
   const card=(state,dirty)=>({outerHTML:"",dataset:{state},classList:{contains:name=>name==="dirty"&&dirty}});
-  const mounts={"cluster-settings":card("loading",false),"cluster-backup":card("loading",false)}, revealed=[];
-  const patch=new Function("applyDeveloperReadiness","esc","document","clusterSettingsSection","clusterBackupCard","clusterSettingsUnavailable","revealSettingsAnchor","SETTINGS_DATA","DEVELOPER_READINESS",`
+  const mounts={"cluster-settings":card("loading",false),"cluster-backup":card("loading",false),"public-url-card":card("loading",false)}, revealed=[];
+  const patch=new Function("applyDeveloperReadiness","esc","document","clusterSettingsSection","clusterBackupCard","publicUrlCard","clusterSettingsUnavailable","revealSettingsAnchor","SETTINGS_DATA","DEVELOPER_READINESS",`
     ${shippedConst("SETTINGS_MANIFEST")}
     ${shippedSource("patchSettingsSecondary")}
     ${shippedSource("patchSettingsSecondaryError")}
     return {ok:patchSettingsSecondary,fail:patchSettingsSecondaryError};
-  `)(()=>{},esc,{getElementById:id=>mounts[id]||null},d=>`cards:${d.settings.x}`,s=>`backup:${s.x}`,
+  `)(()=>{},esc,{getElementById:id=>mounts[id]||null},d=>`cards:${d.settings.x}`,s=>`backup:${s.x}`,s=>`address:${s.x}`,
     (message,id)=>`unavailable:${id||"cluster-settings"}:${message}`,tab=>revealed.push(tab),{settings:{x:1}},null);
   // No renderSettings: the page above is interactive while this lands, and
   // repainting it would close an open drawer or an election dialog.
   patch.ok("cluster","settings",{x:1});
   assert.equal(mounts["cluster-settings"].outerHTML,"cards:1");
   assert.equal(mounts["cluster-backup"].outerHTML,"backup:1");
+  assert.equal(mounts["public-url-card"].outerHTML,"address:1");
   assert.deepEqual(revealed,["cluster"],"a link that named a card in here lands on it once it exists");
   // A same-section reload (Refresh) carries a card with an unsaved edit across
   // as the live node; the cached settings landing behind it never redraw it.
-  mounts["cluster-settings"]=card("ready",true); mounts["cluster-backup"]=card("ready",false);
+  mounts["cluster-settings"]=card("ready",true); mounts["cluster-backup"]=card("ready",false); mounts["public-url-card"]=card("ready",true);
   patch.ok("cluster","settings",{x:1});
   assert.equal(mounts["cluster-settings"].outerHTML,"", "an unsaved edit survives the settings read");
   assert.equal(mounts["cluster-backup"].outerHTML,"backup:1", "a clean card takes the fresh values");
+  assert.equal(mounts["public-url-card"].outerHTML,"", "an unsaved address survives the settings read");
   mounts["cluster-settings"]=card("loading",false); mounts["cluster-backup"]=card("loading",false);
   patch.fail("cluster","settings",new Error("offline <now>"));
   assert.equal(mounts["cluster-settings"].outerHTML,"unavailable:cluster-settings:offline &lt;now&gt;");
   assert.equal(mounts["cluster-backup"].outerHTML,"unavailable:cluster-backup:offline &lt;now&gt;");
+  assert.equal(mounts["public-url-card"].outerHTML,"unavailable:public-url-card:offline &lt;now&gt;");
   const unavailable=new Function(`${shippedSource("clusterSettingsUnavailable")} return clusterSettingsUnavailable;`)()("offline");
   assert.match(unavailable,/data-state="error"/);
   assert.match(unavailable,/onclick="retryClusterSettings\(this\)"/,"the section retries its own read, not the page's");
@@ -2251,36 +2254,22 @@ test("HEVC override saves either choice without consulting advisory readiness", 
   }
 });
 
-test("Individual nodes save either choice, are off when unset, and keep an error in the card", async () => {
-  assert.match(developerPanels().developerPanel({}, null), /TOG:present-nodes\|[^\n]*checked=false/);
-  assert.match(developerPanels().developerPanel({cluster_present_nodes:true}, null), /TOG:present-nodes\|[^\n]*checked=true/);
-  const run = async (enabled, api) => {
-    const err={textContent:""}, card={outerHTML:""}, btn={disabled:false};
-    const save = new Function("api","document","cacheSettings","presentNodesCard","toast",
-      `${shippedSource("savePresentNodes")}\nreturn savePresentNodes;`)(api,
-      {getElementById:(id)=>id==="present-nodes-error"?err:id==="present-nodes-card"?card:{checked:enabled}},
-      ()=>{}, s=>`saved:${s.cluster_present_nodes}`, ()=>{});
-    await save(btn);
-    return {err,card,btn};
-  };
-  for (const enabled of [true, false]) {
-    const calls=[];
-    const {err,card}=await run(enabled, async (path, opts) => {calls.push([path,opts.body]);return {cluster_present_nodes:enabled};});
-    assert.deepEqual(calls, [["/settings",{cluster_present_nodes:enabled}]]);
-    assert.equal(card.outerHTML, `saved:${enabled}`);
-    assert.equal(err.textContent, "");
-  }
-  const {err,btn}=await run(true, async () => {throw new Error("offline");});
-  assert.equal(err.textContent, "offline");
-  assert.equal(btn.disabled, false, "a failed save can be retried");
+test("Individual nodes is a Cluster switch, off when unset, with no readiness to report", () => {
+  const draw=settings=>developerPanels().clusterSettingsSection({settings,developerReadiness:{items:[]}});
+  assert.match(draw({}), /<input type="checkbox" id="present-nodes" aria-label="Show individual nodes">/);
+  assert.match(draw({cluster_present_nodes:true}), /<input type="checkbox" id="present-nodes" checked aria-label="Show individual nodes">/);
+  assert.match(draw({}), /need the server chosen again after a change/);
+  assert.doesNotMatch(draw({}), /data-clchip="present-nodes"/, "the row lists no requirement, so no chip says one is unreported");
 });
 
 test("The public address saves whatever the check says, and the check is only advice", async () => {
-  assert.match(developerPanels().developerPanel({}, null), /id="public-url" type="url" value=""/);
-  assert.match(developerPanels().developerPanel({cluster_public_url:"https://cinema.example"}, null),
+  assert.match(developerPanels().publicUrlCard(undefined), /id="public-url-card" data-state="loading"/);
+  assert.match(developerPanels().publicUrlCard({}), /id="public-url" type="url" value=""/);
+  assert.match(developerPanels().publicUrlCard({cluster_public_url:"https://cinema.example"}),
     /id="public-url" type="url" value="https:\/\/cinema\.example"/);
-  const run = async (typed, api) => {
-    const err={textContent:""}, card={outerHTML:""}, status={textContent:"old"}, btn={disabled:false}, toasts=[];
+  const run = async (typed, api, seen=()=>{}) => {
+    const err={textContent:""}, card={outerHTML:"",dataset:{revision:"1"}}, status={textContent:"old"}, btn={disabled:false}, toasts=[];
+    seen(card);
     const nodes={"public-url-error":err,"public-url-card":card,"public-url-check":status,"public-url":{value:typed}};
     const save = new Function("api","document","cacheSettings","publicUrlCard","toast",
       `${shippedSource("publicUrlAdvice")}\n${shippedSource("savePublicUrl")}\nreturn savePublicUrl;`)(api,
@@ -2310,6 +2299,16 @@ test("The public address saves whatever the check says, and the check is only ad
   const refused=await run("nonsense", async (path) => {assert.equal(path,"/settings");throw new Error("not an address");});
   assert.equal(refused.err.textContent, "not an address");
   assert.equal(refused.btn.disabled, false, "a refused address can be corrected");
+  // An address typed while the save is in flight was not sent: the card and
+  // its Save stay, and the check still reports on the address that was saved.
+  const live={};
+  const edited=await run(url, async (path) => {
+    if(path==="/settings"){ live.card.dataset.revision="2"; return {cluster_public_url:url}; }
+    return {url,answer:"this_server"};
+  }, card=>{live.card=card;});
+  assert.equal(edited.card.outerHTML, "");
+  assert.equal(edited.btn.disabled, false);
+  assert.match(edited.status.textContent, /answers as this server/);
 });
 
 test("Jellyfin compatibility saves both explicit choices without a readiness veto", async () => {

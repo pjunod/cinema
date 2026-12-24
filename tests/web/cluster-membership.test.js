@@ -82,6 +82,7 @@ const BORROWED = [
   "settingsClusterEnabled",
   "setHead",
   "clusterBackupCard",
+  "publicUrlCard",
   "clusterSettingRows",
   "clusterBackupChecks",
   "clusterSettingChecks",
@@ -2393,9 +2394,9 @@ test("the healthy cluster layout combines node membership and operations evidenc
   });
   // Top to bottom: header, strip, the (empty) alert mount, the nodes table
   // with a drawer per node, then one full-width card after another: settings,
-  // the store, the features table, maintenance, backup and the log.
+  // the public address, the store, the features table, maintenance, backup and the log.
   const order = ['class="sethead"', 'class="clcard clstrip"', 'id="cluster-operations"', 'id="cluster-nodes"',
-    'id="cluster-settings"', 'id="cluster-database"', 'id="cluster-features"', 'id="cluster-maintenance"',
+    'id="cluster-settings"', 'id="public-url-card"', 'id="cluster-database"', 'id="cluster-features"', 'id="cluster-maintenance"',
     'id="cluster-backup"', 'id="cluster-log"'];
   const at = order.map((marker) => html.indexOf(marker));
   assert.ok(at.every((index) => index !== -1), `missing a region: ${order.filter((_, i) => at[i] === -1)}`);
@@ -3062,12 +3063,17 @@ test("the freshness row ages while the tab stays open", () => {
   assert.equal(ui.clusterSampleAge(ops, null), null);
 });
 
-test("standalone Cluster settings contain only the disabled message", () => {
+test("standalone Cluster settings contain only the disabled message and the public address", () => {
   for(const d of [{}, {cluster:{nodes:[{node_id:"local",is_leader:true}],capacity:{voting_nodes:1}}}]){
     const html=sandbox({clustered:false}).clusterPanel(d);
     assert.match(html,/<h1>Cluster<\/h1><p>Clustering is not enabled\.<\/p>/);
     assert.doesNotMatch(html,/button|input|select|textarea|Maintenance|Replicated|cluster-dashboard|cluster-operations/);
+    assert.match(html,/id="public-url-card" data-state="loading"/);
   }
+  // The address works without a cluster, so it is the one control here.
+  const html=sandbox({clustered:false}).clusterPanel({settings:{cluster_public_url:"https://cinema.example"}});
+  assert.deepEqual([...html.matchAll(/<input[^>]* id="([^"]+)"|<input id="([^"]+)"/g)].map(m=>m[1]||m[2]),["public-url"]);
+  assert.doesNotMatch(html,/present-nodes|cluster-settings|cluster-backup/);
 });
 
 test("configured cluster settings remain visible during membership recovery", () => {
@@ -3076,7 +3082,7 @@ test("configured cluster settings remain visible during membership recovery", ()
   assert.match(html,/class="clpage"/);
 });
 
-test("a SQLite membership refusal shows only that clustering is not enabled", () => {
+test("a SQLite membership refusal shows no cluster control", () => {
   const html=sandbox().clusterPanel({cluster:{unavailable:true,code:"membership_unavailable",nodes:[]}});
   assert.match(html,/Clustering is not enabled\./);
   assert.doesNotMatch(html,/button|input|select|textarea|SQLite|voter|Replicated|Status unavailable/);

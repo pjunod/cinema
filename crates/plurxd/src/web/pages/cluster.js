@@ -410,6 +410,9 @@ function clusterSettingRows(){ return [
       ["reachable_peer","A media peer is reachable","A holder can serve verified tracks over the authenticated private media route."],
       ["local_cache","The subtitle store is local","Keep staging and stored tracks on a local filesystem."],
       ["free_space","The store has room","Leave capacity for stored tracks and a publish stage."]]},
+  {id:"present-nodes",key:"cluster_present_nodes",title:"Show individual nodes",
+    line:"Let clients see and choose each cluster node. Off shows one server.",
+    more:"Applies on every node without a restart. Plex-compatible clients such as Kodi show the nodes instead of the server while this is on, and need the server chosen again after a change. The cluster's first node keeps the server's own identifier, so clients already using the server stay on that node. While this is on, the public address below does not redirect the web app."},
   {id:"cluster-transport-recovery",title:"Transport recovery",always:true,
     line:"Resumes interrupted cluster transfers.",
     more:"Automatic on clustered nodes; no enable switch is required. Safe use is a deployment decision, not a code gate: keep a ready voter majority, deploy one node at a time, and expose the cluster API only on the trusted cluster network. Readiness is advisory.",
@@ -475,7 +478,8 @@ function clusterChecksHtml(row,settings,readiness){
   if(!row.more) return {chip:"",more:""};
   const checks=clusterSettingChecks(row,settings,readiness);
   return {
-    chip:`<span class="system-state" data-clchip="${row.id}">${clusterChecksChip(row,checks,readiness)}</span>`,
+    // A row that lists no requirement has nothing to report about them.
+    chip:!row.reqs&&!row.checks?"":`<span class="system-state" data-clchip="${row.id}">${clusterChecksChip(row,checks,readiness)}</span>`,
     more:`<div data-clmore="${row.id}">${clusterChecksMore(row,checks)}</div>`,
   };
 }
@@ -561,6 +565,46 @@ async function saveClusterSettings(btn){
     if(card) card.outerHTML=clusterSettingsSection({settings:saved,developerReadiness:DEVELOPER_READINESS});
   }catch(error){ if(err) err.textContent=error.message; btn.disabled=false; }
 }
+// The web app's one address. It works on a server outside a cluster too, so
+// clusterPanel draws this card there as well.
+function publicUrlCard(settings){
+  const title=`<h2 id="public-url-title">Public address</h2>`;
+  if(!settings) return `<section class="card system-card" id="public-url-card" data-state="loading" aria-labelledby="public-url-title"><div class="system-heading">${title}</div><div class="empty">Loading…</div></section>`;
+  const url=settings.cluster_public_url||"";
+  return `<section class="card system-card setcard" id="public-url-card" data-state="ready" aria-labelledby="public-url-title" oninput="markSetCard(this)" onchange="markSetCard(this)"><div class="system-heading">${title}<span class="system-small${url?" system-good":" muted"}">${url?"Set":"None"}</span></div>
+    <div class="system-preference system-backup-fields"><label>The one address people use for the web app<input id="public-url" type="url" value="${esc(url)}" placeholder="https://cinema.example"></label></div>
+    <div class="hint" id="public-url-check" role="status"></div>
+    <div class="err" id="public-url-error" role="alert"></div>${setCardFoot("savePublicUrl")}
+    <div class="system-resource-rows">${clusterRow({id:"public-url-details",title:"Details",detail:`<p>While this is set and Show individual nodes is off, opening the web app at any other host name goes to this address. Apps, playback and the API keep using node addresses. This does not create the address: a DNS name, a proxy or a shared IP must already lead to a node, and a proxy must pass the original Host header. Leave it empty for no public address. If it stops working, run "plurxd cluster clear-public-url" on any node.</p>`})}</div></section>`;
+}
+// Advice after a save. The address is already stored whatever this says.
+function publicUrlAdvice(check){
+  if(!check||!check.url) return "";
+  if(check.answer==="this_server") return `${check.url} answers as this server.`;
+  if(check.answer==="redirect_loop") return `Saved, but ${check.url} keeps redirecting to itself, so the web app will not open there. The proxy is not passing the original Host header.`;
+  return check.answer==="another_server"
+    ?`Saved, but ${check.url} is not answering as this server.`
+    :`Saved, but this node got no answer from ${check.url}. Check that browsers can open it.`;
+}
+async function savePublicUrl(btn){
+  const err=document.getElementById("public-url-error"); if(err)err.textContent="";
+  const saving=document.getElementById("public-url-card"), revision=saving?saving.dataset.revision:undefined;
+  if(btn)btn.disabled=true;
+  try{
+    const saved=await api("/settings",{method:"PUT",body:{cluster_public_url:(/** @type {HTMLInputElement} */ (document.getElementById("public-url"))).value.trim()}});
+    cacheSettings(saved);
+    toast("Public address saved");
+    const card=document.getElementById("public-url-card");
+    // Something typed while this save was in flight is not in it: keep the
+    // card, its value and its Save.
+    if(card&&card.dataset.revision!==revision){ if(btn)btn.disabled=false; }
+    else if(card) card.outerHTML=publicUrlCard(saved);
+  }catch(error){if(err)err.textContent=error.message;if(btn)btn.disabled=false;return;}
+  let advice="";
+  try{ advice=publicUrlAdvice(await api("/settings/public-url")); }
+  catch(error){ advice=`Saved, but the address could not be checked: ${error.message}`; }
+  const status=document.getElementById("public-url-check"); if(status)status.textContent=advice;
+}
 // The card's own verdict: whether a run is scheduled, and whether a reported
 // check needs reading. When the last archive was published is the check's
 // evidence, not a field this page has.
@@ -611,7 +655,7 @@ async function saveClusterBackup(btn){
     if(card) card.outerHTML=clusterBackupCard(saved,DEVELOPER_READINESS);
   }catch(error){if(err)err.textContent=error.message;if(btn)btn.disabled=false;}
 }
-// The settings read failed. Both mounts say so with their own retry, so the
+// The settings read failed. Each mount says so with its own retry, so the
 // page above never reloads for it; the state marker keeps a repaint from
 // drawing "Loading…" over it.
 function clusterSettingsUnavailable(message,id="cluster-settings",title="Cluster settings"){

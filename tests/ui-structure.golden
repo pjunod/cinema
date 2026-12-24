@@ -3243,13 +3243,11 @@ catalog|settings-developer@1280x860|dom|button.px-tab[aria-expanded=false aria-c
 catalog|settings-developer@1280x860|dom|button.px-tab[type=button] > span[text]|1
 catalog|settings-developer@1280x860|dom|button.px-tab[type=button] > svg.px-ico[aria-hidden=true]|1
 catalog|settings-developer@1280x860|dom|button.settab[role=link aria-current=false text] > span.setn[text]|1
-catalog|settings-developer@1280x860|dom|details.setdetails > div.setdetails-body|4
-catalog|settings-developer@1280x860|dom|details.setdetails > summary[text]|4
+catalog|settings-developer@1280x860|dom|details.setdetails > div.setdetails-body|2
+catalog|settings-developer@1280x860|dom|details.setdetails > summary[text]|2
 catalog|settings-developer@1280x860|dom|div > h1[text]|1
-catalog|settings-developer@1280x860|dom|div > h2.section[text]|5
-catalog|settings-developer@1280x860|dom|div > input#public-url[type=url]|1
-catalog|settings-developer@1280x860|dom|div > label[text]|1
-catalog|settings-developer@1280x860|dom|div > p.sub[text]|5
+catalog|settings-developer@1280x860|dom|div > h2.section[text]|3
+catalog|settings-developer@1280x860|dom|div > p.sub[text]|3
 catalog|settings-developer@1280x860|dom|div > p[text]|1
 catalog|settings-developer@1280x860|dom|div#app > div#pxshell.px-shell|1
 catalog|settings-developer@1280x860|dom|div#hevc-copy-card.card.setcard > div#hevc-copy-error.err[role=alert]|1
@@ -3266,17 +3264,6 @@ catalog|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div#
 catalog|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div.cardhead|1
 catalog|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div.setfoot|1
 catalog|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > label.tog|1
-catalog|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > details.setdetails|1
-catalog|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div#present-nodes-error.err[role=alert]|1
-catalog|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div.cardhead|1
-catalog|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div.setfoot|1
-catalog|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > label.tog|1
-catalog|settings-developer@1280x860|dom|div#public-url-card.card.setcard > details.setdetails|1
-catalog|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div#public-url-check.hint[role=status]|1
-catalog|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div#public-url-error.err[role=alert]|1
-catalog|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.cardhead|1
-catalog|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.setfields|1
-catalog|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.setfoot|1
 catalog|settings-developer@1280x860|dom|div#pxnav.px-scroll > button.ghost.px-sheetx.sm[aria-label=* type=button text]|1
 catalog|settings-developer@1280x860|dom|div#pxnav.px-scroll > div#pxlibs|1
 catalog|settings-developer@1280x860|dom|div#pxnav.px-scroll > div.px-sec[text]|1
@@ -3287,12 +3274,10 @@ catalog|settings-developer@1280x860|dom|div#pxshell.px-shell > nav.px-tabs[aria-
 catalog|settings-developer@1280x860|dom|div#setbody.adminwrap > div#hevc-copy-card.card.setcard|1
 catalog|settings-developer@1280x860|dom|div#setbody.adminwrap > div#macos-hevc-card.card.setcard|1
 catalog|settings-developer@1280x860|dom|div#setbody.adminwrap > div#macos-video-card.card.setcard|1
-catalog|settings-developer@1280x860|dom|div#setbody.adminwrap > div#present-nodes-card.card.setcard|1
-catalog|settings-developer@1280x860|dom|div#setbody.adminwrap > div#public-url-card.card.setcard|1
 catalog|settings-developer@1280x860|dom|div#setbody.adminwrap > div.sethead|1
-catalog|settings-developer@1280x860|dom|div.cardhead > div.cardtools|5
-catalog|settings-developer@1280x860|dom|div.cardhead > div|5
-catalog|settings-developer@1280x860|dom|div.cardtools > span.pill[text]|5
+catalog|settings-developer@1280x860|dom|div.cardhead > div.cardtools|3
+catalog|settings-developer@1280x860|dom|div.cardhead > div|3
+catalog|settings-developer@1280x860|dom|div.cardtools > span.pill[text]|3
 catalog|settings-developer@1280x860|dom|div.devcheck > div.devcheck-head|13
 catalog|settings-developer@1280x860|dom|div.devcheck > p.devcheck-description[text]|13
 catalog|settings-developer@1280x860|dom|div.devcheck > p.devcheck-evidence[text]|13
@@ -3313,11 +3298,10 @@ catalog|settings-developer@1280x860|dom|div.px-pop > div#profilemenu.amenu|1
 catalog|settings-developer@1280x860|dom|div.px-user > div.px-pop|1
 catalog|settings-developer@1280x860|dom|div.row > button.ghost.sm[text]|1
 catalog|settings-developer@1280x860|dom|div.setdetails-body > div.devcheck|13
-catalog|settings-developer@1280x860|dom|div.setdetails-body > div.hint[text]|4
+catalog|settings-developer@1280x860|dom|div.setdetails-body > div.hint[text]|2
 catalog|settings-developer@1280x860|dom|div.setdetails-body > div.row|1
-catalog|settings-developer@1280x860|dom|div.setfields > div|1
-catalog|settings-developer@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|5
-catalog|settings-developer@1280x860|dom|div.setfoot > span.setstate[text]|5
+catalog|settings-developer@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|3
+catalog|settings-developer@1280x860|dom|div.setfoot > span.setstate[text]|3
 catalog|settings-developer@1280x860|dom|div.sethead > div|1
 catalog|settings-developer@1280x860|dom|div.setlayout > div#setbody.adminwrap|1
 catalog|settings-developer@1280x860|dom|div.setlayout > nav.settabs[aria-label=*]|1
@@ -3326,8 +3310,7 @@ catalog|settings-developer@1280x860|dom|form#header-search.search[role=search] >
 catalog|settings-developer@1280x860|dom|label.tog > input#hevc-unverified[type=checkbox]|1
 catalog|settings-developer@1280x860|dom|label.tog > input#pmacoshevc[type=checkbox]|1
 catalog|settings-developer@1280x860|dom|label.tog > input#pmacosvideo[type=checkbox]|1
-catalog|settings-developer@1280x860|dom|label.tog > input#present-nodes[type=checkbox]|1
-catalog|settings-developer@1280x860|dom|label.tog > span[text]|4
+catalog|settings-developer@1280x860|dom|label.tog > span[text]|3
 catalog|settings-developer@1280x860|dom|main#main > div.setlayout|1
 catalog|settings-developer@1280x860|dom|nav.px-nav[aria-label=*] > a.on[aria-current=page]|1
 catalog|settings-developer@1280x860|dom|nav.px-nav[aria-label=*] > a|6
@@ -3340,7 +3323,7 @@ catalog|settings-developer@1280x860|dom|nav.settabs[aria-label=*] > div.setgroup
 catalog|settings-developer@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
 catalog|settings-developer@1280x860|dom|span#activity.activity.on > span.idledot|1
 catalog|settings-developer@1280x860|dom|span.devcheck-status > span.pill[text]|13
-catalog|settings-developer@1280x860|dom|span[text] > small[text]|4
+catalog|settings-developer@1280x860|dom|span[text] > small[text]|3
 catalog|settings-developer@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|3
 catalog|settings-developer@1280x860|dom|svg.px-ico[aria-hidden=true] > path|12
 catalog|settings-developer@1280x860|dom|svg.px-ico[aria-hidden=true] > rect|15
@@ -3375,11 +3358,7 @@ catalog|settings-developer@1280x860|focus|027|summary "Details"
 catalog|settings-developer@1280x860|focus|028|input#pmacoshevc
 catalog|settings-developer@1280x860|focus|029|summary "Details"
 catalog|settings-developer@1280x860|focus|030|input#hevc-unverified
-catalog|settings-developer@1280x860|focus|031|input#present-nodes
-catalog|settings-developer@1280x860|focus|032|summary "Details"
-catalog|settings-developer@1280x860|focus|033|input#public-url "https://cinema.example"
-catalog|settings-developer@1280x860|focus|034|summary "Details"
-catalog|settings-developer@1280x860|focus|035|<wrap>
+catalog|settings-developer@1280x860|focus|031|<wrap>
 catalog|settings-developer@1280x860|req|GET /api/v1/activity|2
 catalog|settings-developer@1280x860|req|GET /api/v1/developer/readiness|1
 catalog|settings-developer@1280x860|req|GET /api/v1/dvr/overview|1
@@ -3408,13 +3387,11 @@ catalog|settings-developer@390x780|dom|button.px-tab[aria-expanded=false aria-co
 catalog|settings-developer@390x780|dom|button.px-tab[type=button] > span[text]|1
 catalog|settings-developer@390x780|dom|button.px-tab[type=button] > svg.px-ico[aria-hidden=true]|1
 catalog|settings-developer@390x780|dom|button.settab[role=link aria-current=false text] > span.setn[text]|1
-catalog|settings-developer@390x780|dom|details.setdetails > div.setdetails-body|4
-catalog|settings-developer@390x780|dom|details.setdetails > summary[text]|4
+catalog|settings-developer@390x780|dom|details.setdetails > div.setdetails-body|2
+catalog|settings-developer@390x780|dom|details.setdetails > summary[text]|2
 catalog|settings-developer@390x780|dom|div > h1[text]|1
-catalog|settings-developer@390x780|dom|div > h2.section[text]|5
-catalog|settings-developer@390x780|dom|div > input#public-url[type=url]|1
-catalog|settings-developer@390x780|dom|div > label[text]|1
-catalog|settings-developer@390x780|dom|div > p.sub[text]|5
+catalog|settings-developer@390x780|dom|div > h2.section[text]|3
+catalog|settings-developer@390x780|dom|div > p.sub[text]|3
 catalog|settings-developer@390x780|dom|div > p[text]|1
 catalog|settings-developer@390x780|dom|div#app > div#pxshell.px-shell|1
 catalog|settings-developer@390x780|dom|div#hevc-copy-card.card.setcard > div#hevc-copy-error.err[role=alert]|1
@@ -3431,17 +3408,6 @@ catalog|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div#m
 catalog|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div.cardhead|1
 catalog|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div.setfoot|1
 catalog|settings-developer@390x780|dom|div#macos-video-card.card.setcard > label.tog|1
-catalog|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > details.setdetails|1
-catalog|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div#present-nodes-error.err[role=alert]|1
-catalog|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div.cardhead|1
-catalog|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div.setfoot|1
-catalog|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > label.tog|1
-catalog|settings-developer@390x780|dom|div#public-url-card.card.setcard > details.setdetails|1
-catalog|settings-developer@390x780|dom|div#public-url-card.card.setcard > div#public-url-check.hint[role=status]|1
-catalog|settings-developer@390x780|dom|div#public-url-card.card.setcard > div#public-url-error.err[role=alert]|1
-catalog|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.cardhead|1
-catalog|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.setfields|1
-catalog|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.setfoot|1
 catalog|settings-developer@390x780|dom|div#pxnav.px-scroll > button.ghost.px-sheetx.sm[aria-label=* type=button text]|1
 catalog|settings-developer@390x780|dom|div#pxnav.px-scroll > div#pxlibs|1
 catalog|settings-developer@390x780|dom|div#pxnav.px-scroll > div.px-sec[text]|1
@@ -3452,12 +3418,10 @@ catalog|settings-developer@390x780|dom|div#pxshell.px-shell > nav.px-tabs[aria-l
 catalog|settings-developer@390x780|dom|div#setbody.adminwrap > div#hevc-copy-card.card.setcard|1
 catalog|settings-developer@390x780|dom|div#setbody.adminwrap > div#macos-hevc-card.card.setcard|1
 catalog|settings-developer@390x780|dom|div#setbody.adminwrap > div#macos-video-card.card.setcard|1
-catalog|settings-developer@390x780|dom|div#setbody.adminwrap > div#present-nodes-card.card.setcard|1
-catalog|settings-developer@390x780|dom|div#setbody.adminwrap > div#public-url-card.card.setcard|1
 catalog|settings-developer@390x780|dom|div#setbody.adminwrap > div.sethead|1
-catalog|settings-developer@390x780|dom|div.cardhead > div.cardtools|5
-catalog|settings-developer@390x780|dom|div.cardhead > div|5
-catalog|settings-developer@390x780|dom|div.cardtools > span.pill[text]|5
+catalog|settings-developer@390x780|dom|div.cardhead > div.cardtools|3
+catalog|settings-developer@390x780|dom|div.cardhead > div|3
+catalog|settings-developer@390x780|dom|div.cardtools > span.pill[text]|3
 catalog|settings-developer@390x780|dom|div.devcheck > div.devcheck-head|13
 catalog|settings-developer@390x780|dom|div.devcheck > p.devcheck-description[text]|13
 catalog|settings-developer@390x780|dom|div.devcheck > p.devcheck-evidence[text]|13
@@ -3478,11 +3442,10 @@ catalog|settings-developer@390x780|dom|div.px-pop > div#profilemenu.amenu|1
 catalog|settings-developer@390x780|dom|div.px-user > div.px-pop|1
 catalog|settings-developer@390x780|dom|div.row > button.ghost.sm[text]|1
 catalog|settings-developer@390x780|dom|div.setdetails-body > div.devcheck|13
-catalog|settings-developer@390x780|dom|div.setdetails-body > div.hint[text]|4
+catalog|settings-developer@390x780|dom|div.setdetails-body > div.hint[text]|2
 catalog|settings-developer@390x780|dom|div.setdetails-body > div.row|1
-catalog|settings-developer@390x780|dom|div.setfields > div|1
-catalog|settings-developer@390x780|dom|div.setfoot > button.primary.sm[disabled text]|5
-catalog|settings-developer@390x780|dom|div.setfoot > span.setstate[text]|5
+catalog|settings-developer@390x780|dom|div.setfoot > button.primary.sm[disabled text]|3
+catalog|settings-developer@390x780|dom|div.setfoot > span.setstate[text]|3
 catalog|settings-developer@390x780|dom|div.sethead > div|1
 catalog|settings-developer@390x780|dom|div.setlayout > div#setbody.adminwrap|1
 catalog|settings-developer@390x780|dom|div.setlayout > nav.settabs[aria-label=*]|1
@@ -3491,8 +3454,7 @@ catalog|settings-developer@390x780|dom|form#header-search.search[role=search] > 
 catalog|settings-developer@390x780|dom|label.tog > input#hevc-unverified[type=checkbox]|1
 catalog|settings-developer@390x780|dom|label.tog > input#pmacoshevc[type=checkbox]|1
 catalog|settings-developer@390x780|dom|label.tog > input#pmacosvideo[type=checkbox]|1
-catalog|settings-developer@390x780|dom|label.tog > input#present-nodes[type=checkbox]|1
-catalog|settings-developer@390x780|dom|label.tog > span[text]|4
+catalog|settings-developer@390x780|dom|label.tog > span[text]|3
 catalog|settings-developer@390x780|dom|main#main > div.setlayout|1
 catalog|settings-developer@390x780|dom|nav.px-nav[aria-label=*] > a.on[aria-current=page]|1
 catalog|settings-developer@390x780|dom|nav.px-nav[aria-label=*] > a|6
@@ -3505,7 +3467,7 @@ catalog|settings-developer@390x780|dom|nav.settabs[aria-label=*] > div.setgroup[
 catalog|settings-developer@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
 catalog|settings-developer@390x780|dom|span#activity.activity.on > span.idledot|1
 catalog|settings-developer@390x780|dom|span.devcheck-status > span.pill[text]|13
-catalog|settings-developer@390x780|dom|span[text] > small[text]|4
+catalog|settings-developer@390x780|dom|span[text] > small[text]|3
 catalog|settings-developer@390x780|dom|svg.px-ico[aria-hidden=true] > circle|3
 catalog|settings-developer@390x780|dom|svg.px-ico[aria-hidden=true] > path|12
 catalog|settings-developer@390x780|dom|svg.px-ico[aria-hidden=true] > rect|15
@@ -3533,18 +3495,14 @@ catalog|settings-developer@390x780|focus|020|summary "Details"
 catalog|settings-developer@390x780|focus|021|input#pmacoshevc
 catalog|settings-developer@390x780|focus|022|summary "Details"
 catalog|settings-developer@390x780|focus|023|input#hevc-unverified
-catalog|settings-developer@390x780|focus|024|input#present-nodes
-catalog|settings-developer@390x780|focus|025|summary "Details"
-catalog|settings-developer@390x780|focus|026|input#public-url "https://cinema.example"
-catalog|settings-developer@390x780|focus|027|summary "Details"
-catalog|settings-developer@390x780|focus|028|a.px-tab "Home"
-catalog|settings-developer@390x780|focus|029|a.px-tab "Channels"
-catalog|settings-developer@390x780|focus|030|a.px-tab "Recordings"
-catalog|settings-developer@390x780|focus|031|button.px-tab "Libraries"
-catalog|settings-developer@390x780|focus|032|button.px-tab "Search"
-catalog|settings-developer@390x780|focus|033|a.px-tab "Shared"
-catalog|settings-developer@390x780|focus|034|a.px-tab "Activity"
-catalog|settings-developer@390x780|focus|035|<wrap>
+catalog|settings-developer@390x780|focus|024|a.px-tab "Home"
+catalog|settings-developer@390x780|focus|025|a.px-tab "Channels"
+catalog|settings-developer@390x780|focus|026|a.px-tab "Recordings"
+catalog|settings-developer@390x780|focus|027|button.px-tab "Libraries"
+catalog|settings-developer@390x780|focus|028|button.px-tab "Search"
+catalog|settings-developer@390x780|focus|029|a.px-tab "Shared"
+catalog|settings-developer@390x780|focus|030|a.px-tab "Activity"
+catalog|settings-developer@390x780|focus|031|<wrap>
 catalog|settings-developer@390x780|req|GET /api/v1/activity|2
 catalog|settings-developer@390x780|req|GET /api/v1/developer/readiness|1
 catalog|settings-developer@390x780|req|GET /api/v1/dvr/overview|1
@@ -6623,17 +6581,15 @@ classic|settings-developer@1280x860|dom|button.ghost.profile.sm > span.pavatar[t
 classic|settings-developer@1280x860|dom|button.ghost.profile.sm > span.pname[text]|1
 classic|settings-developer@1280x860|dom|button.ghost[aria-label=* type=submit] > svg.px-ico[aria-hidden=true]|1
 classic|settings-developer@1280x860|dom|button.settab[role=link aria-current=false text] > span.setn[text]|1
-classic|settings-developer@1280x860|dom|details.setdetails > div.setdetails-body|4
-classic|settings-developer@1280x860|dom|details.setdetails > summary[text]|4
+classic|settings-developer@1280x860|dom|details.setdetails > div.setdetails-body|2
+classic|settings-developer@1280x860|dom|details.setdetails > summary[text]|2
 classic|settings-developer@1280x860|dom|div > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
 classic|settings-developer@1280x860|dom|div > button.ghost.profile.sm|1
 classic|settings-developer@1280x860|dom|div > div#lookmenu.amenu.lookmenu|1
 classic|settings-developer@1280x860|dom|div > div#profilemenu.amenu|1
 classic|settings-developer@1280x860|dom|div > h1[text]|1
-classic|settings-developer@1280x860|dom|div > h2.section[text]|5
-classic|settings-developer@1280x860|dom|div > input#public-url[type=url]|1
-classic|settings-developer@1280x860|dom|div > label[text]|1
-classic|settings-developer@1280x860|dom|div > p.sub[text]|5
+classic|settings-developer@1280x860|dom|div > h2.section[text]|3
+classic|settings-developer@1280x860|dom|div > p.sub[text]|3
 classic|settings-developer@1280x860|dom|div > p[text]|1
 classic|settings-developer@1280x860|dom|div#app > div.layout-frame|1
 classic|settings-developer@1280x860|dom|div#hevc-copy-card.card.setcard > div#hevc-copy-error.err[role=alert]|1
@@ -6650,26 +6606,13 @@ classic|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div#
 classic|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div.cardhead|1
 classic|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div.setfoot|1
 classic|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > label.tog|1
-classic|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > details.setdetails|1
-classic|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div#present-nodes-error.err[role=alert]|1
-classic|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div.cardhead|1
-classic|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div.setfoot|1
-classic|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > label.tog|1
-classic|settings-developer@1280x860|dom|div#public-url-card.card.setcard > details.setdetails|1
-classic|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div#public-url-check.hint[role=status]|1
-classic|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div#public-url-error.err[role=alert]|1
-classic|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.cardhead|1
-classic|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.setfields|1
-classic|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.setfoot|1
 classic|settings-developer@1280x860|dom|div#setbody.adminwrap > div#hevc-copy-card.card.setcard|1
 classic|settings-developer@1280x860|dom|div#setbody.adminwrap > div#macos-hevc-card.card.setcard|1
 classic|settings-developer@1280x860|dom|div#setbody.adminwrap > div#macos-video-card.card.setcard|1
-classic|settings-developer@1280x860|dom|div#setbody.adminwrap > div#present-nodes-card.card.setcard|1
-classic|settings-developer@1280x860|dom|div#setbody.adminwrap > div#public-url-card.card.setcard|1
 classic|settings-developer@1280x860|dom|div#setbody.adminwrap > div.sethead|1
-classic|settings-developer@1280x860|dom|div.cardhead > div.cardtools|5
-classic|settings-developer@1280x860|dom|div.cardhead > div|5
-classic|settings-developer@1280x860|dom|div.cardtools > span.pill[text]|5
+classic|settings-developer@1280x860|dom|div.cardhead > div.cardtools|3
+classic|settings-developer@1280x860|dom|div.cardhead > div|3
+classic|settings-developer@1280x860|dom|div.cardtools > span.pill[text]|3
 classic|settings-developer@1280x860|dom|div.devcheck > div.devcheck-head|13
 classic|settings-developer@1280x860|dom|div.devcheck > p.devcheck-description[text]|13
 classic|settings-developer@1280x860|dom|div.devcheck > p.devcheck-evidence[text]|13
@@ -6679,11 +6622,10 @@ classic|settings-developer@1280x860|dom|div.layout-frame > header.top|1
 classic|settings-developer@1280x860|dom|div.layout-frame > main#main|1
 classic|settings-developer@1280x860|dom|div.row > button.ghost.sm[text]|1
 classic|settings-developer@1280x860|dom|div.setdetails-body > div.devcheck|13
-classic|settings-developer@1280x860|dom|div.setdetails-body > div.hint[text]|4
+classic|settings-developer@1280x860|dom|div.setdetails-body > div.hint[text]|2
 classic|settings-developer@1280x860|dom|div.setdetails-body > div.row|1
-classic|settings-developer@1280x860|dom|div.setfields > div|1
-classic|settings-developer@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|5
-classic|settings-developer@1280x860|dom|div.setfoot > span.setstate[text]|5
+classic|settings-developer@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|3
+classic|settings-developer@1280x860|dom|div.setfoot > span.setstate[text]|3
 classic|settings-developer@1280x860|dom|div.sethead > div|1
 classic|settings-developer@1280x860|dom|div.setlayout > div#setbody.adminwrap|1
 classic|settings-developer@1280x860|dom|div.setlayout > nav.settabs[aria-label=*]|1
@@ -6701,8 +6643,7 @@ classic|settings-developer@1280x860|dom|header.top > span.spacer|1
 classic|settings-developer@1280x860|dom|label.tog > input#hevc-unverified[type=checkbox]|1
 classic|settings-developer@1280x860|dom|label.tog > input#pmacoshevc[type=checkbox]|1
 classic|settings-developer@1280x860|dom|label.tog > input#pmacosvideo[type=checkbox]|1
-classic|settings-developer@1280x860|dom|label.tog > input#present-nodes[type=checkbox]|1
-classic|settings-developer@1280x860|dom|label.tog > span[text]|4
+classic|settings-developer@1280x860|dom|label.tog > span[text]|3
 classic|settings-developer@1280x860|dom|main#main > div.setlayout|1
 classic|settings-developer@1280x860|dom|nav > a.active[text]|1
 classic|settings-developer@1280x860|dom|nav > a[text]|6
@@ -6712,7 +6653,7 @@ classic|settings-developer@1280x860|dom|nav.settabs[aria-label=*] > div.setgroup
 classic|settings-developer@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
 classic|settings-developer@1280x860|dom|span#activity.activity.on > span.idledot|1
 classic|settings-developer@1280x860|dom|span.devcheck-status > span.pill[text]|13
-classic|settings-developer@1280x860|dom|span[text] > small[text]|4
+classic|settings-developer@1280x860|dom|span[text] > small[text]|3
 classic|settings-developer@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|1
 classic|settings-developer@1280x860|dom|svg.px-ico[aria-hidden=true] > path|1
 classic|settings-developer@1280x860|focus|000|a.logo "cinema"
@@ -6746,11 +6687,7 @@ classic|settings-developer@1280x860|focus|027|summary "Details"
 classic|settings-developer@1280x860|focus|028|input#pmacoshevc
 classic|settings-developer@1280x860|focus|029|summary "Details"
 classic|settings-developer@1280x860|focus|030|input#hevc-unverified
-classic|settings-developer@1280x860|focus|031|input#present-nodes
-classic|settings-developer@1280x860|focus|032|summary "Details"
-classic|settings-developer@1280x860|focus|033|input#public-url "https://cinema.example"
-classic|settings-developer@1280x860|focus|034|summary "Details"
-classic|settings-developer@1280x860|focus|035|<wrap>
+classic|settings-developer@1280x860|focus|031|<wrap>
 classic|settings-developer@1280x860|req|GET /api/v1/activity|2
 classic|settings-developer@1280x860|req|GET /api/v1/developer/readiness|1
 classic|settings-developer@1280x860|req|GET /api/v1/dvr/overview|1
@@ -6766,17 +6703,15 @@ classic|settings-developer@390x780|dom|button.ghost.profile.sm > span.pavatar[te
 classic|settings-developer@390x780|dom|button.ghost.profile.sm > span.pname[text]|1
 classic|settings-developer@390x780|dom|button.ghost[aria-label=* type=submit] > svg.px-ico[aria-hidden=true]|1
 classic|settings-developer@390x780|dom|button.settab[role=link aria-current=false text] > span.setn[text]|1
-classic|settings-developer@390x780|dom|details.setdetails > div.setdetails-body|4
-classic|settings-developer@390x780|dom|details.setdetails > summary[text]|4
+classic|settings-developer@390x780|dom|details.setdetails > div.setdetails-body|2
+classic|settings-developer@390x780|dom|details.setdetails > summary[text]|2
 classic|settings-developer@390x780|dom|div > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
 classic|settings-developer@390x780|dom|div > button.ghost.profile.sm|1
 classic|settings-developer@390x780|dom|div > div#lookmenu.amenu.lookmenu|1
 classic|settings-developer@390x780|dom|div > div#profilemenu.amenu|1
 classic|settings-developer@390x780|dom|div > h1[text]|1
-classic|settings-developer@390x780|dom|div > h2.section[text]|5
-classic|settings-developer@390x780|dom|div > input#public-url[type=url]|1
-classic|settings-developer@390x780|dom|div > label[text]|1
-classic|settings-developer@390x780|dom|div > p.sub[text]|5
+classic|settings-developer@390x780|dom|div > h2.section[text]|3
+classic|settings-developer@390x780|dom|div > p.sub[text]|3
 classic|settings-developer@390x780|dom|div > p[text]|1
 classic|settings-developer@390x780|dom|div#app > div.layout-frame|1
 classic|settings-developer@390x780|dom|div#hevc-copy-card.card.setcard > div#hevc-copy-error.err[role=alert]|1
@@ -6793,26 +6728,13 @@ classic|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div#m
 classic|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div.cardhead|1
 classic|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div.setfoot|1
 classic|settings-developer@390x780|dom|div#macos-video-card.card.setcard > label.tog|1
-classic|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > details.setdetails|1
-classic|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div#present-nodes-error.err[role=alert]|1
-classic|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div.cardhead|1
-classic|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div.setfoot|1
-classic|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > label.tog|1
-classic|settings-developer@390x780|dom|div#public-url-card.card.setcard > details.setdetails|1
-classic|settings-developer@390x780|dom|div#public-url-card.card.setcard > div#public-url-check.hint[role=status]|1
-classic|settings-developer@390x780|dom|div#public-url-card.card.setcard > div#public-url-error.err[role=alert]|1
-classic|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.cardhead|1
-classic|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.setfields|1
-classic|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.setfoot|1
 classic|settings-developer@390x780|dom|div#setbody.adminwrap > div#hevc-copy-card.card.setcard|1
 classic|settings-developer@390x780|dom|div#setbody.adminwrap > div#macos-hevc-card.card.setcard|1
 classic|settings-developer@390x780|dom|div#setbody.adminwrap > div#macos-video-card.card.setcard|1
-classic|settings-developer@390x780|dom|div#setbody.adminwrap > div#present-nodes-card.card.setcard|1
-classic|settings-developer@390x780|dom|div#setbody.adminwrap > div#public-url-card.card.setcard|1
 classic|settings-developer@390x780|dom|div#setbody.adminwrap > div.sethead|1
-classic|settings-developer@390x780|dom|div.cardhead > div.cardtools|5
-classic|settings-developer@390x780|dom|div.cardhead > div|5
-classic|settings-developer@390x780|dom|div.cardtools > span.pill[text]|5
+classic|settings-developer@390x780|dom|div.cardhead > div.cardtools|3
+classic|settings-developer@390x780|dom|div.cardhead > div|3
+classic|settings-developer@390x780|dom|div.cardtools > span.pill[text]|3
 classic|settings-developer@390x780|dom|div.devcheck > div.devcheck-head|13
 classic|settings-developer@390x780|dom|div.devcheck > p.devcheck-description[text]|13
 classic|settings-developer@390x780|dom|div.devcheck > p.devcheck-evidence[text]|13
@@ -6822,11 +6744,10 @@ classic|settings-developer@390x780|dom|div.layout-frame > header.top|1
 classic|settings-developer@390x780|dom|div.layout-frame > main#main|1
 classic|settings-developer@390x780|dom|div.row > button.ghost.sm[text]|1
 classic|settings-developer@390x780|dom|div.setdetails-body > div.devcheck|13
-classic|settings-developer@390x780|dom|div.setdetails-body > div.hint[text]|4
+classic|settings-developer@390x780|dom|div.setdetails-body > div.hint[text]|2
 classic|settings-developer@390x780|dom|div.setdetails-body > div.row|1
-classic|settings-developer@390x780|dom|div.setfields > div|1
-classic|settings-developer@390x780|dom|div.setfoot > button.primary.sm[disabled text]|5
-classic|settings-developer@390x780|dom|div.setfoot > span.setstate[text]|5
+classic|settings-developer@390x780|dom|div.setfoot > button.primary.sm[disabled text]|3
+classic|settings-developer@390x780|dom|div.setfoot > span.setstate[text]|3
 classic|settings-developer@390x780|dom|div.sethead > div|1
 classic|settings-developer@390x780|dom|div.setlayout > div#setbody.adminwrap|1
 classic|settings-developer@390x780|dom|div.setlayout > nav.settabs[aria-label=*]|1
@@ -6844,8 +6765,7 @@ classic|settings-developer@390x780|dom|header.top > span.spacer|1
 classic|settings-developer@390x780|dom|label.tog > input#hevc-unverified[type=checkbox]|1
 classic|settings-developer@390x780|dom|label.tog > input#pmacoshevc[type=checkbox]|1
 classic|settings-developer@390x780|dom|label.tog > input#pmacosvideo[type=checkbox]|1
-classic|settings-developer@390x780|dom|label.tog > input#present-nodes[type=checkbox]|1
-classic|settings-developer@390x780|dom|label.tog > span[text]|4
+classic|settings-developer@390x780|dom|label.tog > span[text]|3
 classic|settings-developer@390x780|dom|main#main > div.setlayout|1
 classic|settings-developer@390x780|dom|nav > a.active[text]|1
 classic|settings-developer@390x780|dom|nav > a[text]|6
@@ -6855,7 +6775,7 @@ classic|settings-developer@390x780|dom|nav.settabs[aria-label=*] > div.setgroup[
 classic|settings-developer@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
 classic|settings-developer@390x780|dom|span#activity.activity.on > span.idledot|1
 classic|settings-developer@390x780|dom|span.devcheck-status > span.pill[text]|13
-classic|settings-developer@390x780|dom|span[text] > small[text]|4
+classic|settings-developer@390x780|dom|span[text] > small[text]|3
 classic|settings-developer@390x780|dom|svg.px-ico[aria-hidden=true] > circle|1
 classic|settings-developer@390x780|dom|svg.px-ico[aria-hidden=true] > path|1
 classic|settings-developer@390x780|focus|000|a.logo "cinema"
@@ -6888,11 +6808,7 @@ classic|settings-developer@390x780|focus|026|summary "Details"
 classic|settings-developer@390x780|focus|027|input#pmacoshevc
 classic|settings-developer@390x780|focus|028|summary "Details"
 classic|settings-developer@390x780|focus|029|input#hevc-unverified
-classic|settings-developer@390x780|focus|030|input#present-nodes
-classic|settings-developer@390x780|focus|031|summary "Details"
-classic|settings-developer@390x780|focus|032|input#public-url "https://cinema.example"
-classic|settings-developer@390x780|focus|033|summary "Details"
-classic|settings-developer@390x780|focus|034|<wrap>
+classic|settings-developer@390x780|focus|030|<wrap>
 classic|settings-developer@390x780|req|GET /api/v1/activity|2
 classic|settings-developer@390x780|req|GET /api/v1/developer/readiness|1
 classic|settings-developer@390x780|req|GET /api/v1/dvr/overview|1
@@ -10795,13 +10711,11 @@ marquee|settings-developer@1280x860|dom|button.mq-link.mq-tab[type=button] > svg
 marquee|settings-developer@1280x860|dom|button.mq-link[type=button] > span.mq-label[text]|1
 marquee|settings-developer@1280x860|dom|button.mq-link[type=button] > svg.px-ico[aria-hidden=true]|1
 marquee|settings-developer@1280x860|dom|button.settab[role=link aria-current=false text] > span.setn[text]|1
-marquee|settings-developer@1280x860|dom|details.setdetails > div.setdetails-body|4
-marquee|settings-developer@1280x860|dom|details.setdetails > summary[text]|4
+marquee|settings-developer@1280x860|dom|details.setdetails > div.setdetails-body|2
+marquee|settings-developer@1280x860|dom|details.setdetails > summary[text]|2
 marquee|settings-developer@1280x860|dom|div > h1[text]|1
-marquee|settings-developer@1280x860|dom|div > h2.section[text]|5
-marquee|settings-developer@1280x860|dom|div > input#public-url[type=url]|1
-marquee|settings-developer@1280x860|dom|div > label[text]|1
-marquee|settings-developer@1280x860|dom|div > p.sub[text]|5
+marquee|settings-developer@1280x860|dom|div > h2.section[text]|3
+marquee|settings-developer@1280x860|dom|div > p.sub[text]|3
 marquee|settings-developer@1280x860|dom|div > p[text]|1
 marquee|settings-developer@1280x860|dom|div#app > div.mq-shell|1
 marquee|settings-developer@1280x860|dom|div#hevc-copy-card.card.setcard > div#hevc-copy-error.err[role=alert]|1
@@ -10818,26 +10732,13 @@ marquee|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div#
 marquee|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div.cardhead|1
 marquee|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div.setfoot|1
 marquee|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > label.tog|1
-marquee|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > details.setdetails|1
-marquee|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div#present-nodes-error.err[role=alert]|1
-marquee|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div.cardhead|1
-marquee|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div.setfoot|1
-marquee|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > label.tog|1
-marquee|settings-developer@1280x860|dom|div#public-url-card.card.setcard > details.setdetails|1
-marquee|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div#public-url-check.hint[role=status]|1
-marquee|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div#public-url-error.err[role=alert]|1
-marquee|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.cardhead|1
-marquee|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.setfields|1
-marquee|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.setfoot|1
 marquee|settings-developer@1280x860|dom|div#setbody.adminwrap > div#hevc-copy-card.card.setcard|1
 marquee|settings-developer@1280x860|dom|div#setbody.adminwrap > div#macos-hevc-card.card.setcard|1
 marquee|settings-developer@1280x860|dom|div#setbody.adminwrap > div#macos-video-card.card.setcard|1
-marquee|settings-developer@1280x860|dom|div#setbody.adminwrap > div#present-nodes-card.card.setcard|1
-marquee|settings-developer@1280x860|dom|div#setbody.adminwrap > div#public-url-card.card.setcard|1
 marquee|settings-developer@1280x860|dom|div#setbody.adminwrap > div.sethead|1
-marquee|settings-developer@1280x860|dom|div.cardhead > div.cardtools|5
-marquee|settings-developer@1280x860|dom|div.cardhead > div|5
-marquee|settings-developer@1280x860|dom|div.cardtools > span.pill[text]|5
+marquee|settings-developer@1280x860|dom|div.cardhead > div.cardtools|3
+marquee|settings-developer@1280x860|dom|div.cardhead > div|3
+marquee|settings-developer@1280x860|dom|div.cardtools > span.pill[text]|3
 marquee|settings-developer@1280x860|dom|div.devcheck > div.devcheck-head|13
 marquee|settings-developer@1280x860|dom|div.devcheck > p.devcheck-description[text]|13
 marquee|settings-developer@1280x860|dom|div.devcheck > p.devcheck-evidence[text]|13
@@ -10862,11 +10763,10 @@ marquee|settings-developer@1280x860|dom|div.mq-status > span#activity.activity.o
 marquee|settings-developer@1280x860|dom|div.mq-top-lead > a.mq-brand.mq-top-brand|1
 marquee|settings-developer@1280x860|dom|div.row > button.ghost.sm[text]|1
 marquee|settings-developer@1280x860|dom|div.setdetails-body > div.devcheck|13
-marquee|settings-developer@1280x860|dom|div.setdetails-body > div.hint[text]|4
+marquee|settings-developer@1280x860|dom|div.setdetails-body > div.hint[text]|2
 marquee|settings-developer@1280x860|dom|div.setdetails-body > div.row|1
-marquee|settings-developer@1280x860|dom|div.setfields > div|1
-marquee|settings-developer@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|5
-marquee|settings-developer@1280x860|dom|div.setfoot > span.setstate[text]|5
+marquee|settings-developer@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|3
+marquee|settings-developer@1280x860|dom|div.setfoot > span.setstate[text]|3
 marquee|settings-developer@1280x860|dom|div.sethead > div|1
 marquee|settings-developer@1280x860|dom|div.setlayout > div#setbody.adminwrap|1
 marquee|settings-developer@1280x860|dom|div.setlayout > nav.settabs[aria-label=*]|1
@@ -10879,8 +10779,7 @@ marquee|settings-developer@1280x860|dom|header.mq-top > nav#marquee-tabs.mq-tabs
 marquee|settings-developer@1280x860|dom|label.tog > input#hevc-unverified[type=checkbox]|1
 marquee|settings-developer@1280x860|dom|label.tog > input#pmacoshevc[type=checkbox]|1
 marquee|settings-developer@1280x860|dom|label.tog > input#pmacosvideo[type=checkbox]|1
-marquee|settings-developer@1280x860|dom|label.tog > input#present-nodes[type=checkbox]|1
-marquee|settings-developer@1280x860|dom|label.tog > span[text]|4
+marquee|settings-developer@1280x860|dom|label.tog > span[text]|3
 marquee|settings-developer@1280x860|dom|main#main > div.setlayout|1
 marquee|settings-developer@1280x860|dom|nav#marquee-bottom.mq-bottom[aria-label=*] > a.mq-bar-item.mq-link|2
 marquee|settings-developer@1280x860|dom|nav#marquee-bottom.mq-bottom[aria-label=*] > button.mq-bar-item.mq-link[aria-expanded=false aria-controls=* type=button]|1
@@ -10897,7 +10796,7 @@ marquee|settings-developer@1280x860|dom|nav.settabs[aria-label=*] > div.setgroup
 marquee|settings-developer@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
 marquee|settings-developer@1280x860|dom|span#activity.activity.on > span.idledot|1
 marquee|settings-developer@1280x860|dom|span.devcheck-status > span.pill[text]|13
-marquee|settings-developer@1280x860|dom|span[text] > small[text]|4
+marquee|settings-developer@1280x860|dom|span[text] > small[text]|3
 marquee|settings-developer@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|6
 marquee|settings-developer@1280x860|dom|svg.px-ico[aria-hidden=true] > path|17
 marquee|settings-developer@1280x860|dom|svg.px-ico[aria-hidden=true] > rect|19
@@ -10933,11 +10832,7 @@ marquee|settings-developer@1280x860|focus|028|summary "Details"
 marquee|settings-developer@1280x860|focus|029|input#pmacoshevc
 marquee|settings-developer@1280x860|focus|030|summary "Details"
 marquee|settings-developer@1280x860|focus|031|input#hevc-unverified
-marquee|settings-developer@1280x860|focus|032|input#present-nodes
-marquee|settings-developer@1280x860|focus|033|summary "Details"
-marquee|settings-developer@1280x860|focus|034|input#public-url "https://cinema.example"
-marquee|settings-developer@1280x860|focus|035|summary "Details"
-marquee|settings-developer@1280x860|focus|036|<wrap>
+marquee|settings-developer@1280x860|focus|032|<wrap>
 marquee|settings-developer@1280x860|req|GET /api/v1/activity|2
 marquee|settings-developer@1280x860|req|GET /api/v1/developer/readiness|1
 marquee|settings-developer@1280x860|req|GET /api/v1/dvr/overview|1
@@ -10977,13 +10872,11 @@ marquee|settings-developer@390x780|dom|button.mq-link.mq-tab[type=button] > svg.
 marquee|settings-developer@390x780|dom|button.mq-link[type=button] > span.mq-label[text]|1
 marquee|settings-developer@390x780|dom|button.mq-link[type=button] > svg.px-ico[aria-hidden=true]|1
 marquee|settings-developer@390x780|dom|button.settab[role=link aria-current=false text] > span.setn[text]|1
-marquee|settings-developer@390x780|dom|details.setdetails > div.setdetails-body|4
-marquee|settings-developer@390x780|dom|details.setdetails > summary[text]|4
+marquee|settings-developer@390x780|dom|details.setdetails > div.setdetails-body|2
+marquee|settings-developer@390x780|dom|details.setdetails > summary[text]|2
 marquee|settings-developer@390x780|dom|div > h1[text]|1
-marquee|settings-developer@390x780|dom|div > h2.section[text]|5
-marquee|settings-developer@390x780|dom|div > input#public-url[type=url]|1
-marquee|settings-developer@390x780|dom|div > label[text]|1
-marquee|settings-developer@390x780|dom|div > p.sub[text]|5
+marquee|settings-developer@390x780|dom|div > h2.section[text]|3
+marquee|settings-developer@390x780|dom|div > p.sub[text]|3
 marquee|settings-developer@390x780|dom|div > p[text]|1
 marquee|settings-developer@390x780|dom|div#app > div.mq-shell|1
 marquee|settings-developer@390x780|dom|div#hevc-copy-card.card.setcard > div#hevc-copy-error.err[role=alert]|1
@@ -11000,26 +10893,13 @@ marquee|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div#m
 marquee|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div.cardhead|1
 marquee|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div.setfoot|1
 marquee|settings-developer@390x780|dom|div#macos-video-card.card.setcard > label.tog|1
-marquee|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > details.setdetails|1
-marquee|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div#present-nodes-error.err[role=alert]|1
-marquee|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div.cardhead|1
-marquee|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div.setfoot|1
-marquee|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > label.tog|1
-marquee|settings-developer@390x780|dom|div#public-url-card.card.setcard > details.setdetails|1
-marquee|settings-developer@390x780|dom|div#public-url-card.card.setcard > div#public-url-check.hint[role=status]|1
-marquee|settings-developer@390x780|dom|div#public-url-card.card.setcard > div#public-url-error.err[role=alert]|1
-marquee|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.cardhead|1
-marquee|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.setfields|1
-marquee|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.setfoot|1
 marquee|settings-developer@390x780|dom|div#setbody.adminwrap > div#hevc-copy-card.card.setcard|1
 marquee|settings-developer@390x780|dom|div#setbody.adminwrap > div#macos-hevc-card.card.setcard|1
 marquee|settings-developer@390x780|dom|div#setbody.adminwrap > div#macos-video-card.card.setcard|1
-marquee|settings-developer@390x780|dom|div#setbody.adminwrap > div#present-nodes-card.card.setcard|1
-marquee|settings-developer@390x780|dom|div#setbody.adminwrap > div#public-url-card.card.setcard|1
 marquee|settings-developer@390x780|dom|div#setbody.adminwrap > div.sethead|1
-marquee|settings-developer@390x780|dom|div.cardhead > div.cardtools|5
-marquee|settings-developer@390x780|dom|div.cardhead > div|5
-marquee|settings-developer@390x780|dom|div.cardtools > span.pill[text]|5
+marquee|settings-developer@390x780|dom|div.cardhead > div.cardtools|3
+marquee|settings-developer@390x780|dom|div.cardhead > div|3
+marquee|settings-developer@390x780|dom|div.cardtools > span.pill[text]|3
 marquee|settings-developer@390x780|dom|div.devcheck > div.devcheck-head|13
 marquee|settings-developer@390x780|dom|div.devcheck > p.devcheck-description[text]|13
 marquee|settings-developer@390x780|dom|div.devcheck > p.devcheck-evidence[text]|13
@@ -11044,11 +10924,10 @@ marquee|settings-developer@390x780|dom|div.mq-status > span#activity.activity.on
 marquee|settings-developer@390x780|dom|div.mq-top-lead > a.mq-brand.mq-top-brand|1
 marquee|settings-developer@390x780|dom|div.row > button.ghost.sm[text]|1
 marquee|settings-developer@390x780|dom|div.setdetails-body > div.devcheck|13
-marquee|settings-developer@390x780|dom|div.setdetails-body > div.hint[text]|4
+marquee|settings-developer@390x780|dom|div.setdetails-body > div.hint[text]|2
 marquee|settings-developer@390x780|dom|div.setdetails-body > div.row|1
-marquee|settings-developer@390x780|dom|div.setfields > div|1
-marquee|settings-developer@390x780|dom|div.setfoot > button.primary.sm[disabled text]|5
-marquee|settings-developer@390x780|dom|div.setfoot > span.setstate[text]|5
+marquee|settings-developer@390x780|dom|div.setfoot > button.primary.sm[disabled text]|3
+marquee|settings-developer@390x780|dom|div.setfoot > span.setstate[text]|3
 marquee|settings-developer@390x780|dom|div.sethead > div|1
 marquee|settings-developer@390x780|dom|div.setlayout > div#setbody.adminwrap|1
 marquee|settings-developer@390x780|dom|div.setlayout > nav.settabs[aria-label=*]|1
@@ -11061,8 +10940,7 @@ marquee|settings-developer@390x780|dom|header.mq-top > nav#marquee-tabs.mq-tabs[
 marquee|settings-developer@390x780|dom|label.tog > input#hevc-unverified[type=checkbox]|1
 marquee|settings-developer@390x780|dom|label.tog > input#pmacoshevc[type=checkbox]|1
 marquee|settings-developer@390x780|dom|label.tog > input#pmacosvideo[type=checkbox]|1
-marquee|settings-developer@390x780|dom|label.tog > input#present-nodes[type=checkbox]|1
-marquee|settings-developer@390x780|dom|label.tog > span[text]|4
+marquee|settings-developer@390x780|dom|label.tog > span[text]|3
 marquee|settings-developer@390x780|dom|main#main > div.setlayout|1
 marquee|settings-developer@390x780|dom|nav#marquee-bottom.mq-bottom[aria-label=*] > a.mq-bar-item.mq-link|2
 marquee|settings-developer@390x780|dom|nav#marquee-bottom.mq-bottom[aria-label=*] > button.mq-bar-item.mq-link[aria-expanded=false aria-controls=* type=button]|1
@@ -11079,7 +10957,7 @@ marquee|settings-developer@390x780|dom|nav.settabs[aria-label=*] > div.setgroup[
 marquee|settings-developer@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
 marquee|settings-developer@390x780|dom|span#activity.activity.on > span.idledot|1
 marquee|settings-developer@390x780|dom|span.devcheck-status > span.pill[text]|13
-marquee|settings-developer@390x780|dom|span[text] > small[text]|4
+marquee|settings-developer@390x780|dom|span[text] > small[text]|3
 marquee|settings-developer@390x780|dom|svg.px-ico[aria-hidden=true] > circle|6
 marquee|settings-developer@390x780|dom|svg.px-ico[aria-hidden=true] > path|17
 marquee|settings-developer@390x780|dom|svg.px-ico[aria-hidden=true] > rect|19
@@ -11105,15 +10983,11 @@ marquee|settings-developer@390x780|focus|018|summary "Details"
 marquee|settings-developer@390x780|focus|019|input#pmacoshevc
 marquee|settings-developer@390x780|focus|020|summary "Details"
 marquee|settings-developer@390x780|focus|021|input#hevc-unverified
-marquee|settings-developer@390x780|focus|022|input#present-nodes
-marquee|settings-developer@390x780|focus|023|summary "Details"
-marquee|settings-developer@390x780|focus|024|input#public-url "https://cinema.example"
-marquee|settings-developer@390x780|focus|025|summary "Details"
-marquee|settings-developer@390x780|focus|026|a.mq-link.mq-bar-item "Home"
-marquee|settings-developer@390x780|focus|027|button.mq-link.mq-bar-item "Libraries"
-marquee|settings-developer@390x780|focus|028|a.mq-link.mq-bar-item "Live TV"
-marquee|settings-developer@390x780|focus|029|button.mq-link.mq-bar-item "Search"
-marquee|settings-developer@390x780|focus|030|<wrap>
+marquee|settings-developer@390x780|focus|022|a.mq-link.mq-bar-item "Home"
+marquee|settings-developer@390x780|focus|023|button.mq-link.mq-bar-item "Libraries"
+marquee|settings-developer@390x780|focus|024|a.mq-link.mq-bar-item "Live TV"
+marquee|settings-developer@390x780|focus|025|button.mq-link.mq-bar-item "Search"
+marquee|settings-developer@390x780|focus|026|<wrap>
 marquee|settings-developer@390x780|req|GET /api/v1/activity|2
 marquee|settings-developer@390x780|req|GET /api/v1/developer/readiness|1
 marquee|settings-developer@390x780|req|GET /api/v1/dvr/overview|1
@@ -14591,13 +14465,11 @@ meridian|settings-developer@1280x860|dom|button.ghost[aria-label=* type=submit] 
 meridian|settings-developer@1280x860|dom|button.ghost[type=button] > span[text]|3
 meridian|settings-developer@1280x860|dom|button.ghost[type=button] > svg.px-ico[aria-hidden=true]|3
 meridian|settings-developer@1280x860|dom|button.settab[role=link aria-current=false text] > span.setn[text]|1
-meridian|settings-developer@1280x860|dom|details.setdetails > div.setdetails-body|4
-meridian|settings-developer@1280x860|dom|details.setdetails > summary[text]|4
+meridian|settings-developer@1280x860|dom|details.setdetails > div.setdetails-body|2
+meridian|settings-developer@1280x860|dom|details.setdetails > summary[text]|2
 meridian|settings-developer@1280x860|dom|div > h1[text]|1
-meridian|settings-developer@1280x860|dom|div > h2.section[text]|5
-meridian|settings-developer@1280x860|dom|div > input#public-url[type=url]|1
-meridian|settings-developer@1280x860|dom|div > label[text]|1
-meridian|settings-developer@1280x860|dom|div > p.sub[text]|5
+meridian|settings-developer@1280x860|dom|div > h2.section[text]|3
+meridian|settings-developer@1280x860|dom|div > p.sub[text]|3
 meridian|settings-developer@1280x860|dom|div > p[text]|1
 meridian|settings-developer@1280x860|dom|div#app > div.md-shell|1
 meridian|settings-developer@1280x860|dom|div#hevc-copy-card.card.setcard > div#hevc-copy-error.err[role=alert]|1
@@ -14614,26 +14486,13 @@ meridian|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div
 meridian|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div.cardhead|1
 meridian|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div.setfoot|1
 meridian|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > label.tog|1
-meridian|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > details.setdetails|1
-meridian|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div#present-nodes-error.err[role=alert]|1
-meridian|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div.cardhead|1
-meridian|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div.setfoot|1
-meridian|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > label.tog|1
-meridian|settings-developer@1280x860|dom|div#public-url-card.card.setcard > details.setdetails|1
-meridian|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div#public-url-check.hint[role=status]|1
-meridian|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div#public-url-error.err[role=alert]|1
-meridian|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.cardhead|1
-meridian|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.setfields|1
-meridian|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.setfoot|1
 meridian|settings-developer@1280x860|dom|div#setbody.adminwrap > div#hevc-copy-card.card.setcard|1
 meridian|settings-developer@1280x860|dom|div#setbody.adminwrap > div#macos-hevc-card.card.setcard|1
 meridian|settings-developer@1280x860|dom|div#setbody.adminwrap > div#macos-video-card.card.setcard|1
-meridian|settings-developer@1280x860|dom|div#setbody.adminwrap > div#present-nodes-card.card.setcard|1
-meridian|settings-developer@1280x860|dom|div#setbody.adminwrap > div#public-url-card.card.setcard|1
 meridian|settings-developer@1280x860|dom|div#setbody.adminwrap > div.sethead|1
-meridian|settings-developer@1280x860|dom|div.cardhead > div.cardtools|5
-meridian|settings-developer@1280x860|dom|div.cardhead > div|5
-meridian|settings-developer@1280x860|dom|div.cardtools > span.pill[text]|5
+meridian|settings-developer@1280x860|dom|div.cardhead > div.cardtools|3
+meridian|settings-developer@1280x860|dom|div.cardhead > div|3
+meridian|settings-developer@1280x860|dom|div.cardtools > span.pill[text]|3
 meridian|settings-developer@1280x860|dom|div.devcheck > div.devcheck-head|13
 meridian|settings-developer@1280x860|dom|div.devcheck > p.devcheck-description[text]|13
 meridian|settings-developer@1280x860|dom|div.devcheck > p.devcheck-evidence[text]|13
@@ -14649,11 +14508,10 @@ meridian|settings-developer@1280x860|dom|div.md-shell > main#main|1
 meridian|settings-developer@1280x860|dom|div.md-shell > nav.md-bottom[aria-label=*]|1
 meridian|settings-developer@1280x860|dom|div.row > button.ghost.sm[text]|1
 meridian|settings-developer@1280x860|dom|div.setdetails-body > div.devcheck|13
-meridian|settings-developer@1280x860|dom|div.setdetails-body > div.hint[text]|4
+meridian|settings-developer@1280x860|dom|div.setdetails-body > div.hint[text]|2
 meridian|settings-developer@1280x860|dom|div.setdetails-body > div.row|1
-meridian|settings-developer@1280x860|dom|div.setfields > div|1
-meridian|settings-developer@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|5
-meridian|settings-developer@1280x860|dom|div.setfoot > span.setstate[text]|5
+meridian|settings-developer@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|3
+meridian|settings-developer@1280x860|dom|div.setfoot > span.setstate[text]|3
 meridian|settings-developer@1280x860|dom|div.sethead > div|1
 meridian|settings-developer@1280x860|dom|div.setlayout > div#setbody.adminwrap|1
 meridian|settings-developer@1280x860|dom|div.setlayout > nav.settabs[aria-label=*]|1
@@ -14669,8 +14527,7 @@ meridian|settings-developer@1280x860|dom|header.md-top > span.spacer|1
 meridian|settings-developer@1280x860|dom|label.tog > input#hevc-unverified[type=checkbox]|1
 meridian|settings-developer@1280x860|dom|label.tog > input#pmacoshevc[type=checkbox]|1
 meridian|settings-developer@1280x860|dom|label.tog > input#pmacosvideo[type=checkbox]|1
-meridian|settings-developer@1280x860|dom|label.tog > input#present-nodes[type=checkbox]|1
-meridian|settings-developer@1280x860|dom|label.tog > span[text]|4
+meridian|settings-developer@1280x860|dom|label.tog > span[text]|3
 meridian|settings-developer@1280x860|dom|main#main > div.setlayout|1
 meridian|settings-developer@1280x860|dom|nav#meridian-nav.md-nav[aria-label=*] > a|3
 meridian|settings-developer@1280x860|dom|nav#meridian-nav.md-nav[aria-label=*] > button.ghost[aria-label=* type=button]|3
@@ -14683,7 +14540,7 @@ meridian|settings-developer@1280x860|dom|nav.settabs[aria-label=*] > div.setgrou
 meridian|settings-developer@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
 meridian|settings-developer@1280x860|dom|span#activity.activity.on > span.idledot|1
 meridian|settings-developer@1280x860|dom|span.devcheck-status > span.pill[text]|13
-meridian|settings-developer@1280x860|dom|span[text] > small[text]|4
+meridian|settings-developer@1280x860|dom|span[text] > small[text]|3
 meridian|settings-developer@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|3
 meridian|settings-developer@1280x860|dom|svg.px-ico[aria-hidden=true] > path|9
 meridian|settings-developer@1280x860|dom|svg.px-ico[aria-hidden=true] > rect|10
@@ -14719,11 +14576,7 @@ meridian|settings-developer@1280x860|focus|028|summary "Details"
 meridian|settings-developer@1280x860|focus|029|input#pmacoshevc
 meridian|settings-developer@1280x860|focus|030|summary "Details"
 meridian|settings-developer@1280x860|focus|031|input#hevc-unverified
-meridian|settings-developer@1280x860|focus|032|input#present-nodes
-meridian|settings-developer@1280x860|focus|033|summary "Details"
-meridian|settings-developer@1280x860|focus|034|input#public-url "https://cinema.example"
-meridian|settings-developer@1280x860|focus|035|summary "Details"
-meridian|settings-developer@1280x860|focus|036|<wrap>
+meridian|settings-developer@1280x860|focus|032|<wrap>
 meridian|settings-developer@1280x860|req|GET /api/v1/activity|2
 meridian|settings-developer@1280x860|req|GET /api/v1/developer/readiness|1
 meridian|settings-developer@1280x860|req|GET /api/v1/dvr/overview|1
@@ -14749,13 +14602,11 @@ meridian|settings-developer@390x780|dom|button.ghost[aria-label=* type=submit] >
 meridian|settings-developer@390x780|dom|button.ghost[type=button] > span[text]|3
 meridian|settings-developer@390x780|dom|button.ghost[type=button] > svg.px-ico[aria-hidden=true]|3
 meridian|settings-developer@390x780|dom|button.settab[role=link aria-current=false text] > span.setn[text]|1
-meridian|settings-developer@390x780|dom|details.setdetails > div.setdetails-body|4
-meridian|settings-developer@390x780|dom|details.setdetails > summary[text]|4
+meridian|settings-developer@390x780|dom|details.setdetails > div.setdetails-body|2
+meridian|settings-developer@390x780|dom|details.setdetails > summary[text]|2
 meridian|settings-developer@390x780|dom|div > h1[text]|1
-meridian|settings-developer@390x780|dom|div > h2.section[text]|5
-meridian|settings-developer@390x780|dom|div > input#public-url[type=url]|1
-meridian|settings-developer@390x780|dom|div > label[text]|1
-meridian|settings-developer@390x780|dom|div > p.sub[text]|5
+meridian|settings-developer@390x780|dom|div > h2.section[text]|3
+meridian|settings-developer@390x780|dom|div > p.sub[text]|3
 meridian|settings-developer@390x780|dom|div > p[text]|1
 meridian|settings-developer@390x780|dom|div#app > div.md-shell|1
 meridian|settings-developer@390x780|dom|div#hevc-copy-card.card.setcard > div#hevc-copy-error.err[role=alert]|1
@@ -14772,26 +14623,13 @@ meridian|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div#
 meridian|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div.cardhead|1
 meridian|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div.setfoot|1
 meridian|settings-developer@390x780|dom|div#macos-video-card.card.setcard > label.tog|1
-meridian|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > details.setdetails|1
-meridian|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div#present-nodes-error.err[role=alert]|1
-meridian|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div.cardhead|1
-meridian|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div.setfoot|1
-meridian|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > label.tog|1
-meridian|settings-developer@390x780|dom|div#public-url-card.card.setcard > details.setdetails|1
-meridian|settings-developer@390x780|dom|div#public-url-card.card.setcard > div#public-url-check.hint[role=status]|1
-meridian|settings-developer@390x780|dom|div#public-url-card.card.setcard > div#public-url-error.err[role=alert]|1
-meridian|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.cardhead|1
-meridian|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.setfields|1
-meridian|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.setfoot|1
 meridian|settings-developer@390x780|dom|div#setbody.adminwrap > div#hevc-copy-card.card.setcard|1
 meridian|settings-developer@390x780|dom|div#setbody.adminwrap > div#macos-hevc-card.card.setcard|1
 meridian|settings-developer@390x780|dom|div#setbody.adminwrap > div#macos-video-card.card.setcard|1
-meridian|settings-developer@390x780|dom|div#setbody.adminwrap > div#present-nodes-card.card.setcard|1
-meridian|settings-developer@390x780|dom|div#setbody.adminwrap > div#public-url-card.card.setcard|1
 meridian|settings-developer@390x780|dom|div#setbody.adminwrap > div.sethead|1
-meridian|settings-developer@390x780|dom|div.cardhead > div.cardtools|5
-meridian|settings-developer@390x780|dom|div.cardhead > div|5
-meridian|settings-developer@390x780|dom|div.cardtools > span.pill[text]|5
+meridian|settings-developer@390x780|dom|div.cardhead > div.cardtools|3
+meridian|settings-developer@390x780|dom|div.cardhead > div|3
+meridian|settings-developer@390x780|dom|div.cardtools > span.pill[text]|3
 meridian|settings-developer@390x780|dom|div.devcheck > div.devcheck-head|13
 meridian|settings-developer@390x780|dom|div.devcheck > p.devcheck-description[text]|13
 meridian|settings-developer@390x780|dom|div.devcheck > p.devcheck-evidence[text]|13
@@ -14807,11 +14645,10 @@ meridian|settings-developer@390x780|dom|div.md-shell > main#main|1
 meridian|settings-developer@390x780|dom|div.md-shell > nav.md-bottom[aria-label=*]|1
 meridian|settings-developer@390x780|dom|div.row > button.ghost.sm[text]|1
 meridian|settings-developer@390x780|dom|div.setdetails-body > div.devcheck|13
-meridian|settings-developer@390x780|dom|div.setdetails-body > div.hint[text]|4
+meridian|settings-developer@390x780|dom|div.setdetails-body > div.hint[text]|2
 meridian|settings-developer@390x780|dom|div.setdetails-body > div.row|1
-meridian|settings-developer@390x780|dom|div.setfields > div|1
-meridian|settings-developer@390x780|dom|div.setfoot > button.primary.sm[disabled text]|5
-meridian|settings-developer@390x780|dom|div.setfoot > span.setstate[text]|5
+meridian|settings-developer@390x780|dom|div.setfoot > button.primary.sm[disabled text]|3
+meridian|settings-developer@390x780|dom|div.setfoot > span.setstate[text]|3
 meridian|settings-developer@390x780|dom|div.sethead > div|1
 meridian|settings-developer@390x780|dom|div.setlayout > div#setbody.adminwrap|1
 meridian|settings-developer@390x780|dom|div.setlayout > nav.settabs[aria-label=*]|1
@@ -14827,8 +14664,7 @@ meridian|settings-developer@390x780|dom|header.md-top > span.spacer|1
 meridian|settings-developer@390x780|dom|label.tog > input#hevc-unverified[type=checkbox]|1
 meridian|settings-developer@390x780|dom|label.tog > input#pmacoshevc[type=checkbox]|1
 meridian|settings-developer@390x780|dom|label.tog > input#pmacosvideo[type=checkbox]|1
-meridian|settings-developer@390x780|dom|label.tog > input#present-nodes[type=checkbox]|1
-meridian|settings-developer@390x780|dom|label.tog > span[text]|4
+meridian|settings-developer@390x780|dom|label.tog > span[text]|3
 meridian|settings-developer@390x780|dom|main#main > div.setlayout|1
 meridian|settings-developer@390x780|dom|nav#meridian-nav.md-nav[aria-label=*] > a|3
 meridian|settings-developer@390x780|dom|nav#meridian-nav.md-nav[aria-label=*] > button.ghost[aria-label=* type=button]|3
@@ -14841,7 +14677,7 @@ meridian|settings-developer@390x780|dom|nav.settabs[aria-label=*] > div.setgroup
 meridian|settings-developer@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
 meridian|settings-developer@390x780|dom|span#activity.activity.on > span.idledot|1
 meridian|settings-developer@390x780|dom|span.devcheck-status > span.pill[text]|13
-meridian|settings-developer@390x780|dom|span[text] > small[text]|4
+meridian|settings-developer@390x780|dom|span[text] > small[text]|3
 meridian|settings-developer@390x780|dom|svg.px-ico[aria-hidden=true] > circle|3
 meridian|settings-developer@390x780|dom|svg.px-ico[aria-hidden=true] > path|9
 meridian|settings-developer@390x780|dom|svg.px-ico[aria-hidden=true] > rect|10
@@ -14867,15 +14703,11 @@ meridian|settings-developer@390x780|focus|018|summary "Details"
 meridian|settings-developer@390x780|focus|019|input#pmacoshevc
 meridian|settings-developer@390x780|focus|020|summary "Details"
 meridian|settings-developer@390x780|focus|021|input#hevc-unverified
-meridian|settings-developer@390x780|focus|022|input#present-nodes
-meridian|settings-developer@390x780|focus|023|summary "Details"
-meridian|settings-developer@390x780|focus|024|input#public-url "https://cinema.example"
-meridian|settings-developer@390x780|focus|025|summary "Details"
-meridian|settings-developer@390x780|focus|026|a "Home"
-meridian|settings-developer@390x780|focus|027|button.ghost "Libraries"
-meridian|settings-developer@390x780|focus|028|button.ghost "Search"
-meridian|settings-developer@390x780|focus|029|button.ghost "More"
-meridian|settings-developer@390x780|focus|030|<wrap>
+meridian|settings-developer@390x780|focus|022|a "Home"
+meridian|settings-developer@390x780|focus|023|button.ghost "Libraries"
+meridian|settings-developer@390x780|focus|024|button.ghost "Search"
+meridian|settings-developer@390x780|focus|025|button.ghost "More"
+meridian|settings-developer@390x780|focus|026|<wrap>
 meridian|settings-developer@390x780|req|GET /api/v1/activity|2
 meridian|settings-developer@390x780|req|GET /api/v1/developer/readiness|1
 meridian|settings-developer@390x780|req|GET /api/v1/dvr/overview|1
@@ -17987,13 +17819,11 @@ theater|settings-developer@1280x860|dom|button.ghost.profile.sm > span.pavatar[t
 theater|settings-developer@1280x860|dom|button.ghost.profile.sm > span.pname[text]|1
 theater|settings-developer@1280x860|dom|button.ghost[aria-label=* type=submit] > svg.px-ico[aria-hidden=true]|1
 theater|settings-developer@1280x860|dom|button.settab[role=link aria-current=false text] > span.setn[text]|1
-theater|settings-developer@1280x860|dom|details.setdetails > div.setdetails-body|4
-theater|settings-developer@1280x860|dom|details.setdetails > summary[text]|4
+theater|settings-developer@1280x860|dom|details.setdetails > div.setdetails-body|2
+theater|settings-developer@1280x860|dom|details.setdetails > summary[text]|2
 theater|settings-developer@1280x860|dom|div > h1[text]|1
-theater|settings-developer@1280x860|dom|div > h2.section[text]|5
-theater|settings-developer@1280x860|dom|div > input#public-url[type=url]|1
-theater|settings-developer@1280x860|dom|div > label[text]|1
-theater|settings-developer@1280x860|dom|div > p.sub[text]|5
+theater|settings-developer@1280x860|dom|div > h2.section[text]|3
+theater|settings-developer@1280x860|dom|div > p.sub[text]|3
 theater|settings-developer@1280x860|dom|div > p[text]|1
 theater|settings-developer@1280x860|dom|div#app > div.layout-frame|1
 theater|settings-developer@1280x860|dom|div#hevc-copy-card.card.setcard > div#hevc-copy-error.err[role=alert]|1
@@ -18010,26 +17840,13 @@ theater|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div#
 theater|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div.cardhead|1
 theater|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > div.setfoot|1
 theater|settings-developer@1280x860|dom|div#macos-video-card.card.setcard > label.tog|1
-theater|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > details.setdetails|1
-theater|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div#present-nodes-error.err[role=alert]|1
-theater|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div.cardhead|1
-theater|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > div.setfoot|1
-theater|settings-developer@1280x860|dom|div#present-nodes-card.card.setcard > label.tog|1
-theater|settings-developer@1280x860|dom|div#public-url-card.card.setcard > details.setdetails|1
-theater|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div#public-url-check.hint[role=status]|1
-theater|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div#public-url-error.err[role=alert]|1
-theater|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.cardhead|1
-theater|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.setfields|1
-theater|settings-developer@1280x860|dom|div#public-url-card.card.setcard > div.setfoot|1
 theater|settings-developer@1280x860|dom|div#setbody.adminwrap > div#hevc-copy-card.card.setcard|1
 theater|settings-developer@1280x860|dom|div#setbody.adminwrap > div#macos-hevc-card.card.setcard|1
 theater|settings-developer@1280x860|dom|div#setbody.adminwrap > div#macos-video-card.card.setcard|1
-theater|settings-developer@1280x860|dom|div#setbody.adminwrap > div#present-nodes-card.card.setcard|1
-theater|settings-developer@1280x860|dom|div#setbody.adminwrap > div#public-url-card.card.setcard|1
 theater|settings-developer@1280x860|dom|div#setbody.adminwrap > div.sethead|1
-theater|settings-developer@1280x860|dom|div.cardhead > div.cardtools|5
-theater|settings-developer@1280x860|dom|div.cardhead > div|5
-theater|settings-developer@1280x860|dom|div.cardtools > span.pill[text]|5
+theater|settings-developer@1280x860|dom|div.cardhead > div.cardtools|3
+theater|settings-developer@1280x860|dom|div.cardhead > div|3
+theater|settings-developer@1280x860|dom|div.cardtools > span.pill[text]|3
 theater|settings-developer@1280x860|dom|div.devcheck > div.devcheck-head|13
 theater|settings-developer@1280x860|dom|div.devcheck > p.devcheck-description[text]|13
 theater|settings-developer@1280x860|dom|div.devcheck > p.devcheck-evidence[text]|13
@@ -18040,11 +17857,10 @@ theater|settings-developer@1280x860|dom|div.layout-frame > main#main|1
 theater|settings-developer@1280x860|dom|div.layout-frame > nav.th-pills[aria-label=*]|1
 theater|settings-developer@1280x860|dom|div.row > button.ghost.sm[text]|1
 theater|settings-developer@1280x860|dom|div.setdetails-body > div.devcheck|13
-theater|settings-developer@1280x860|dom|div.setdetails-body > div.hint[text]|4
+theater|settings-developer@1280x860|dom|div.setdetails-body > div.hint[text]|2
 theater|settings-developer@1280x860|dom|div.setdetails-body > div.row|1
-theater|settings-developer@1280x860|dom|div.setfields > div|1
-theater|settings-developer@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|5
-theater|settings-developer@1280x860|dom|div.setfoot > span.setstate[text]|5
+theater|settings-developer@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|3
+theater|settings-developer@1280x860|dom|div.setfoot > span.setstate[text]|3
 theater|settings-developer@1280x860|dom|div.sethead > div|1
 theater|settings-developer@1280x860|dom|div.setlayout > div#setbody.adminwrap|1
 theater|settings-developer@1280x860|dom|div.setlayout > nav.settabs[aria-label=*]|1
@@ -18065,8 +17881,7 @@ theater|settings-developer@1280x860|dom|header.th-top > span.spacer|1
 theater|settings-developer@1280x860|dom|label.tog > input#hevc-unverified[type=checkbox]|1
 theater|settings-developer@1280x860|dom|label.tog > input#pmacoshevc[type=checkbox]|1
 theater|settings-developer@1280x860|dom|label.tog > input#pmacosvideo[type=checkbox]|1
-theater|settings-developer@1280x860|dom|label.tog > input#present-nodes[type=checkbox]|1
-theater|settings-developer@1280x860|dom|label.tog > span[text]|4
+theater|settings-developer@1280x860|dom|label.tog > span[text]|3
 theater|settings-developer@1280x860|dom|main#main > div.setlayout|1
 theater|settings-developer@1280x860|dom|nav.settabs[aria-label=*] > button.active.settab[role=link aria-current=page text]|1
 theater|settings-developer@1280x860|dom|nav.settabs[aria-label=*] > button.settab[role=link aria-current=false text]|13
@@ -18078,7 +17893,7 @@ theater|settings-developer@1280x860|dom|nav.th-pills[aria-label=*] > a[text]|6
 theater|settings-developer@1280x860|dom|span#activity.activity.on > span.activitytext[text]|1
 theater|settings-developer@1280x860|dom|span#activity.activity.on > span.idledot|1
 theater|settings-developer@1280x860|dom|span.devcheck-status > span.pill[text]|13
-theater|settings-developer@1280x860|dom|span[text] > small[text]|4
+theater|settings-developer@1280x860|dom|span[text] > small[text]|3
 theater|settings-developer@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|1
 theater|settings-developer@1280x860|dom|svg.px-ico[aria-hidden=true] > path|1
 theater|settings-developer@1280x860|focus|000|a.logo "cinema"
@@ -18112,11 +17927,7 @@ theater|settings-developer@1280x860|focus|027|summary "Details"
 theater|settings-developer@1280x860|focus|028|input#pmacoshevc
 theater|settings-developer@1280x860|focus|029|summary "Details"
 theater|settings-developer@1280x860|focus|030|input#hevc-unverified
-theater|settings-developer@1280x860|focus|031|input#present-nodes
-theater|settings-developer@1280x860|focus|032|summary "Details"
-theater|settings-developer@1280x860|focus|033|input#public-url "https://cinema.example"
-theater|settings-developer@1280x860|focus|034|summary "Details"
-theater|settings-developer@1280x860|focus|035|<wrap>
+theater|settings-developer@1280x860|focus|031|<wrap>
 theater|settings-developer@1280x860|req|GET /api/v1/activity|2
 theater|settings-developer@1280x860|req|GET /api/v1/developer/readiness|1
 theater|settings-developer@1280x860|req|GET /api/v1/dvr/overview|1
@@ -18132,13 +17943,11 @@ theater|settings-developer@390x780|dom|button.ghost.profile.sm > span.pavatar[te
 theater|settings-developer@390x780|dom|button.ghost.profile.sm > span.pname[text]|1
 theater|settings-developer@390x780|dom|button.ghost[aria-label=* type=submit] > svg.px-ico[aria-hidden=true]|1
 theater|settings-developer@390x780|dom|button.settab[role=link aria-current=false text] > span.setn[text]|1
-theater|settings-developer@390x780|dom|details.setdetails > div.setdetails-body|4
-theater|settings-developer@390x780|dom|details.setdetails > summary[text]|4
+theater|settings-developer@390x780|dom|details.setdetails > div.setdetails-body|2
+theater|settings-developer@390x780|dom|details.setdetails > summary[text]|2
 theater|settings-developer@390x780|dom|div > h1[text]|1
-theater|settings-developer@390x780|dom|div > h2.section[text]|5
-theater|settings-developer@390x780|dom|div > input#public-url[type=url]|1
-theater|settings-developer@390x780|dom|div > label[text]|1
-theater|settings-developer@390x780|dom|div > p.sub[text]|5
+theater|settings-developer@390x780|dom|div > h2.section[text]|3
+theater|settings-developer@390x780|dom|div > p.sub[text]|3
 theater|settings-developer@390x780|dom|div > p[text]|1
 theater|settings-developer@390x780|dom|div#app > div.layout-frame|1
 theater|settings-developer@390x780|dom|div#hevc-copy-card.card.setcard > div#hevc-copy-error.err[role=alert]|1
@@ -18155,26 +17964,13 @@ theater|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div#m
 theater|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div.cardhead|1
 theater|settings-developer@390x780|dom|div#macos-video-card.card.setcard > div.setfoot|1
 theater|settings-developer@390x780|dom|div#macos-video-card.card.setcard > label.tog|1
-theater|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > details.setdetails|1
-theater|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div#present-nodes-error.err[role=alert]|1
-theater|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div.cardhead|1
-theater|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > div.setfoot|1
-theater|settings-developer@390x780|dom|div#present-nodes-card.card.setcard > label.tog|1
-theater|settings-developer@390x780|dom|div#public-url-card.card.setcard > details.setdetails|1
-theater|settings-developer@390x780|dom|div#public-url-card.card.setcard > div#public-url-check.hint[role=status]|1
-theater|settings-developer@390x780|dom|div#public-url-card.card.setcard > div#public-url-error.err[role=alert]|1
-theater|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.cardhead|1
-theater|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.setfields|1
-theater|settings-developer@390x780|dom|div#public-url-card.card.setcard > div.setfoot|1
 theater|settings-developer@390x780|dom|div#setbody.adminwrap > div#hevc-copy-card.card.setcard|1
 theater|settings-developer@390x780|dom|div#setbody.adminwrap > div#macos-hevc-card.card.setcard|1
 theater|settings-developer@390x780|dom|div#setbody.adminwrap > div#macos-video-card.card.setcard|1
-theater|settings-developer@390x780|dom|div#setbody.adminwrap > div#present-nodes-card.card.setcard|1
-theater|settings-developer@390x780|dom|div#setbody.adminwrap > div#public-url-card.card.setcard|1
 theater|settings-developer@390x780|dom|div#setbody.adminwrap > div.sethead|1
-theater|settings-developer@390x780|dom|div.cardhead > div.cardtools|5
-theater|settings-developer@390x780|dom|div.cardhead > div|5
-theater|settings-developer@390x780|dom|div.cardtools > span.pill[text]|5
+theater|settings-developer@390x780|dom|div.cardhead > div.cardtools|3
+theater|settings-developer@390x780|dom|div.cardhead > div|3
+theater|settings-developer@390x780|dom|div.cardtools > span.pill[text]|3
 theater|settings-developer@390x780|dom|div.devcheck > div.devcheck-head|13
 theater|settings-developer@390x780|dom|div.devcheck > p.devcheck-description[text]|13
 theater|settings-developer@390x780|dom|div.devcheck > p.devcheck-evidence[text]|13
@@ -18185,11 +17981,10 @@ theater|settings-developer@390x780|dom|div.layout-frame > main#main|1
 theater|settings-developer@390x780|dom|div.layout-frame > nav.th-pills[aria-label=*]|1
 theater|settings-developer@390x780|dom|div.row > button.ghost.sm[text]|1
 theater|settings-developer@390x780|dom|div.setdetails-body > div.devcheck|13
-theater|settings-developer@390x780|dom|div.setdetails-body > div.hint[text]|4
+theater|settings-developer@390x780|dom|div.setdetails-body > div.hint[text]|2
 theater|settings-developer@390x780|dom|div.setdetails-body > div.row|1
-theater|settings-developer@390x780|dom|div.setfields > div|1
-theater|settings-developer@390x780|dom|div.setfoot > button.primary.sm[disabled text]|5
-theater|settings-developer@390x780|dom|div.setfoot > span.setstate[text]|5
+theater|settings-developer@390x780|dom|div.setfoot > button.primary.sm[disabled text]|3
+theater|settings-developer@390x780|dom|div.setfoot > span.setstate[text]|3
 theater|settings-developer@390x780|dom|div.sethead > div|1
 theater|settings-developer@390x780|dom|div.setlayout > div#setbody.adminwrap|1
 theater|settings-developer@390x780|dom|div.setlayout > nav.settabs[aria-label=*]|1
@@ -18210,8 +18005,7 @@ theater|settings-developer@390x780|dom|header.th-top > span.spacer|1
 theater|settings-developer@390x780|dom|label.tog > input#hevc-unverified[type=checkbox]|1
 theater|settings-developer@390x780|dom|label.tog > input#pmacoshevc[type=checkbox]|1
 theater|settings-developer@390x780|dom|label.tog > input#pmacosvideo[type=checkbox]|1
-theater|settings-developer@390x780|dom|label.tog > input#present-nodes[type=checkbox]|1
-theater|settings-developer@390x780|dom|label.tog > span[text]|4
+theater|settings-developer@390x780|dom|label.tog > span[text]|3
 theater|settings-developer@390x780|dom|main#main > div.setlayout|1
 theater|settings-developer@390x780|dom|nav.settabs[aria-label=*] > button.active.settab[role=link aria-current=page text]|1
 theater|settings-developer@390x780|dom|nav.settabs[aria-label=*] > button.settab[role=link aria-current=false text]|13
@@ -18223,7 +18017,7 @@ theater|settings-developer@390x780|dom|nav.th-pills[aria-label=*] > a[text]|6
 theater|settings-developer@390x780|dom|span#activity.activity.on > span.activitytext[text]|1
 theater|settings-developer@390x780|dom|span#activity.activity.on > span.idledot|1
 theater|settings-developer@390x780|dom|span.devcheck-status > span.pill[text]|13
-theater|settings-developer@390x780|dom|span[text] > small[text]|4
+theater|settings-developer@390x780|dom|span[text] > small[text]|3
 theater|settings-developer@390x780|dom|svg.px-ico[aria-hidden=true] > circle|1
 theater|settings-developer@390x780|dom|svg.px-ico[aria-hidden=true] > path|1
 theater|settings-developer@390x780|focus|000|a.logo "cinema"
@@ -18250,18 +18044,14 @@ theater|settings-developer@390x780|focus|020|summary "Details"
 theater|settings-developer@390x780|focus|021|input#pmacoshevc
 theater|settings-developer@390x780|focus|022|summary "Details"
 theater|settings-developer@390x780|focus|023|input#hevc-unverified
-theater|settings-developer@390x780|focus|024|input#present-nodes
-theater|settings-developer@390x780|focus|025|summary "Details"
-theater|settings-developer@390x780|focus|026|input#public-url "https://cinema.example"
-theater|settings-developer@390x780|focus|027|summary "Details"
-theater|settings-developer@390x780|focus|028|a "Home"
-theater|settings-developer@390x780|focus|029|a "Shared libraries"
-theater|settings-developer@390x780|focus|030|a "Live TV"
-theater|settings-developer@390x780|focus|031|a "Recordings"
-theater|settings-developer@390x780|focus|032|a "Library channels"
-theater|settings-developer@390x780|focus|033|a "Activity"
-theater|settings-developer@390x780|focus|034|a.on "Settings"
-theater|settings-developer@390x780|focus|035|<wrap>
+theater|settings-developer@390x780|focus|024|a "Home"
+theater|settings-developer@390x780|focus|025|a "Shared libraries"
+theater|settings-developer@390x780|focus|026|a "Live TV"
+theater|settings-developer@390x780|focus|027|a "Recordings"
+theater|settings-developer@390x780|focus|028|a "Library channels"
+theater|settings-developer@390x780|focus|029|a "Activity"
+theater|settings-developer@390x780|focus|030|a.on "Settings"
+theater|settings-developer@390x780|focus|031|<wrap>
 theater|settings-developer@390x780|req|GET /api/v1/activity|2
 theater|settings-developer@390x780|req|GET /api/v1/developer/readiness|1
 theater|settings-developer@390x780|req|GET /api/v1/dvr/overview|1
