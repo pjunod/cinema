@@ -8762,14 +8762,16 @@ final class AppleClientTests: XCTestCase {
             model: model, itemId: 1, fileId: 1, startMs: 60_000, durationMs: 600_000, title: "Title",
             initialCapabilities: Caps.snapshot(displayPeak: .nits600)
         )
-        let firstDeadline = ContinuousClock.now + .seconds(3)
+        // Activating the audio session has blocked the main thread for 3.7 s on
+        // a busy CI simulator, so these waits only bound a hang.
+        let firstDeadline = ContinuousClock.now + .seconds(30)
         while !controller.isPlaybackBlocked, ContinuousClock.now < firstDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertTrue(controller.isPlaybackBlocked)
         XCTAssertNil(controller.decision)
         controller.retryAfterPlaybackFailure()
-        let retryDeadline = ContinuousClock.now + .seconds(3)
+        let retryDeadline = ContinuousClock.now + .seconds(30)
         while controller.decision == nil, ContinuousClock.now < retryDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -8784,7 +8786,7 @@ final class AppleClientTests: XCTestCase {
 
         let finalProgress = expectation(forNotification: DecisionCaptureHTTP.progressReported, object: nil)
         controller.stop()
-        await fulfillment(of: [finalProgress], timeout: 3)
+        await fulfillment(of: [finalProgress], timeout: 30)
     }
 
     /// One `playbackDecision` through a stubbed transport; returns the caps it
