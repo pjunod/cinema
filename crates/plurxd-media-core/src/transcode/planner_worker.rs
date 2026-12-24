@@ -390,6 +390,7 @@ mod tests {
             samples: 7,
             differing: 1,
             index_attempts: 0,
+            reader: 0,
         };
         let document = serde_json::json!({
             "format": {},
