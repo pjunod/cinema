@@ -1,11 +1,13 @@
 # Apple showed every cluster node as a separate server, signed in to one node's
 # address only, and sent the sign-in token to any host it fetched from. The
-# second commit closes the gaps an independent review found.
+# second commit closes the gaps an independent review found; the third keeps a
+# failure that was abandoned while a node was being verified off the screen.
 [[fixes]]
 id = "apple.cluster-identity"
 commits = [
     "c7226f66628044f6e2ec4d80500d252c8564c95e",
     "c5c98e279f64aebc935acf0830bdd103ffbd85e6",
+    "1af076e3fec0a81892ae028346de179df101cdb4",
 ]
 source = "clients/apple/Sources/Session.swift"
 source_anchor = "func mayReceiveToken(_ origin: String) -> Bool {"
