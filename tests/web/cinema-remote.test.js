@@ -71,6 +71,23 @@ test("locally opened admin modal rejects select home back and publishes no label
   for(const type of ["select","home","back"])assert.equal(h.remote.dispatch({type},state),"restricted_surface");
   assert.equal(h.remote.snapshot().focused_label,null);assert.equal(h.context.location.hash,"#/");
 });
+test("an open Playback info panel takes only directions and Back, and a menu or dialog above it takes neither",()=>{
+  const h=harness(),moves=[];h.modal.classList.add("open");h.modal.style.display="block";
+  const panel=h.node("statsov");panel.overlay=true;h.player.children.push(panel);
+  Object.assign(h.context,{piMoveFocus:(root,direction)=>{moves.push([root.id,direction]);return true;},playerActivity:()=>{}});
+  const old=h.remote.snapshot();panel.classList.add("on");
+  assert.equal(h.remote.dispatch({type:"navigate",direction:"down"},old),"stale_context");
+  const state=h.remote.snapshot();assert.deepEqual([state.blocked,state.focused_id,state.focused_label,state.text_nonce],[false,null,"",null]);
+  assert.equal(h.dispatch({type:"navigate",direction:"down"}),"applied");assert.deepEqual(moves,[["statsov","down"]]);
+  assert.equal(h.dispatch({type:"navigate",direction:"sideways"}),"invalid");
+  for(const type of ["select","home","stop"])assert.equal(h.dispatch({type}),"restricted_surface");
+  assert.equal(h.dispatch({type:"set_playing",playing:false}),"restricted_surface");assert.deepEqual(h.calls,[]);
+  h.menu.classList.add("on");h.menu.dataset.kind="audio";assert.equal(h.dispatch({type:"back"}),"restricted_surface");h.menu.classList.remove("on");
+  const over=h.node("editwrap");over.overlay=true;assert.equal(h.dispatch({type:"back"}),"restricted_surface");over.hidden=true;
+  for(const state of ["failed","scrub"]){h.context.playerInputState=()=>state;assert.equal(h.dispatch({type:"back"}),"restricted_surface");}
+  h.context.playerInputState=()=>"info";
+  assert.equal(h.dispatch({type:"back"}),"applied");assert.deepEqual(h.calls,["close_info"]);
+});
 test("physical focus change fences an old Select",()=>{
   const h=harness();const one=h.item(1,0,100),two=h.item(2,100,100);h.remote.focusById("item:1");const old=h.remote.snapshot();two.focus();
   assert.equal(h.remote.dispatch({type:"select"},old),"stale_focus");assert.equal(h.context.location.hash,"#/");assert.notEqual(one,h.context.document.activeElement);
