@@ -12,6 +12,9 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 | Undated | Native server tray, startup policy and release upgrades | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | Undated | macOS source installation and the missing tray | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | Undated | Playback startup path: the per-read stall and the web scrim | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
+| 2026-10-28 | Dolby Vision title scan without decoding | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
+| 2026-10-27 | VOD index recovery | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
+| 2026-10-25 | Display-targeted DV Phase E: closed-form management and creative trims | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-10-11 | Startup and tone-map: fewer create-path reads, a tone-map census, lab arms | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-10-10 | HDR tone-map on Apple Silicon runs on the GPU, held to CPU parity | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-10-04 | Live TV station logos on Apple TV, iOS and Android | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
