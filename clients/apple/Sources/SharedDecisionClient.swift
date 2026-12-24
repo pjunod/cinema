@@ -17,11 +17,11 @@ struct SharedDecisionClient {
     }
     private func requireCurrent() throws {
         let current = Session.shared.playbackAuthorization
-        guard current.origin == origin, current.token == token, current.generation == generation else { throw APIError.badURL }
+        guard Session.shared.isSameServer(origin), current.token == token, current.generation == generation else { throw APIError.badURL }
     }
     private func authorize(_ request: inout URLRequest) throws {
         let current = Session.shared.readAfterAuthorization
-        guard current.origin == origin, current.token == token, current.generation == generation else { throw APIError.badURL }
+        guard Session.shared.isSameServer(origin), current.token == token, current.generation == generation else { throw APIError.badURL }
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         ReadAfterHTTP.bind(current, to: &request)
     }

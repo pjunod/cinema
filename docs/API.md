@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-20, Cinema has 514 routes declared by the ordinary listener's
+As of 2026-12-24, Cinema has 515 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 514 routes across the registered routers.
+plurx has 515 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -444,7 +444,10 @@ stranger should not read. The cluster's other ingress origins are therefore
 
 Fields: `name`, `version` (bare semver, which is what clients compare), `build`
 (git description), `built_at`, `instance_id`, `node_id`,
-`cluster_advertisement`, `uptime_seconds`, `setup_required`, `android_app`,
+`cluster_advertisement`, `present_nodes` (the replicated
+`cluster.present_nodes` switch, default `false`: whether Plex clients are
+shown each cluster node instead of one server; it has no effect on a server
+outside a cluster), `uptime_seconds`, `setup_required`, `android_app`,
 `playback_auto_abr` (always `true`: adaptive Auto is always on),
 `display_mode_match` (the replicated Android-TV cadence switch; missing storage
 is `false`). Also `decoder_compaction_contract`, `display_aware_auto_protocol`
@@ -744,6 +747,11 @@ The Developer readiness item `macos_hevc_output` reports
 `hevc_delivery_qualification` requirements. Missing
 observations mean unobserved, not supported; a pending probe means unknown.
 These observations never reject a saved choice.
+
+`cluster_present_nodes` is an admin-writable boolean (default `false`), stored
+as `cluster.present_nodes` and reported to every client as `present_nodes` on
+`GET /api/v1/server` (§4). On, each cluster member presents its node id to Plex
+clients instead of the cluster id. Saving it never depends on readiness.
 
 `hevc_unverified_copy` is an admin-writable boolean (default `false`). It
 allows new HEVC copy starts without configuration proof, including rolling and
@@ -4893,9 +4901,12 @@ of `X-Plex-Token`, `X-Plex-Client-Identifier` or `X-Plex-Product`, or an
 container; everything else gets the web app shell. (A separate User-Agent
 classifier exists for playback network priors and is not consulted here.)
 
-**The machine identifier** is the node id when the cluster advertises itself
-and the replicated instance id otherwise. It must match what GDM advertises as
-`Resource-Identifier`, because Plex clients dedupe GDM records on that field.
+**The machine identifier** is the replicated instance id, on a standalone
+server and on every node of a cluster, so a cluster is one server to a Plex
+client. `cluster.present_nodes` changes it to the node id on cluster members.
+It always matches what GDM advertises as `Resource-Identifier`, because Plex
+clients dedupe GDM records on that field; the switch reaches both without a
+restart.
 The advertised version is bare semver on purpose: several clients compare it
 numerically and a git build stamp would not parse.
 
@@ -5001,6 +5012,7 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | GET | `/internal/media/scrub-previews/{file_id}/{generation}/{sheet}` | — | One of this node's sheets as JPEG. Signed cluster read request; at most four at a time per peer and eight in all, else 429 |
 | GET | `/internal/media/fragment-index/{cache_key}` | — | Streams the verified local fragment index |
 | GET | `/internal/media/copy-index-v3/{source_key}/{blob_sha256}` | — | Streams the variant a readable v3 copy-index head points at, when this node holds it, verified against its variant row by size and SHA-256. Signed cluster read request, the fragment-index read permits (four per node, two per peer) and the 32 MiB blob bound apply. A quarantined, superseded or unknown variant is a plain 404; only a 404 whose body is `copy-index-v3-variant-absent` says this node lacks the bytes, and only that lets the caller retire this node as a holder. The source video is never opened. |
+| GET | `/internal/media/soundtrack-packets/{demand}` | — | The finished soundtrack packet proof this node holds for one demand key: 64 hex characters of witness, then the proof. Verified against its receipt before it is sent. Signed cluster read request; four responses per node at a time, else 429, and a 32 MiB bound. 404 when this node holds none. The source is never opened and no work starts. |
 | GET | `/internal/media/subtitle-source/{file_id}/{ordinal}/{format}` | — | Streams a verified local subtitle-source representation (`sup`, `webvtt`, or `matroska`) named by this node's manifest. Requires a signed cluster read request and the subtitle-cluster-sources switch; returns 404 for a missing or corrupt object so the caller can try another published holder. The source video is never opened. |
 | POST | `/internal/media/subtitle-range` | Range identity (file ID, stamp, ordinal, anchor, span and sampled source attestation) | Produces one indexed Matroska text playback window. Exact signed request and response; 4 KiB request body, 8 MiB VTT bound, two workers per node and one per requesting peer, 25 s worker deadline. Source is resolved from the catalog and checked before and after extraction. Partial ranges never become whole-track publications. |
 | POST | `/_internal/v1/live-tv/snapshot` | 16 KiB | Tuner readiness and lineup for the current generation |

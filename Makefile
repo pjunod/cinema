@@ -147,8 +147,16 @@ lint: ## Clippy for standalone and the clustered workspace, warnings are errors
 # suites. Keep this target separate from `check` and `validate-staged` so adding
 # evidence to either gate cannot silently make the local hook slow again.
 .PHONY: precommit-check
-precommit-check: validation-lint fmt-check lint # Run only pre-commit lint and syntax checks
+precommit-check: validation-lint precommit-rust # Run only pre-commit lint and syntax checks
 	@scripts/js-check
+
+# Cargo's build directory is shared by every worktree on a machine, so a commit
+# that cannot change Clippy's verdict must not queue for it. "Cannot" is the fast
+# CI gate's own key: the staged tree has HEAD's (validation/rust_gate.py). Any
+# other answer, an error included, runs both.
+.PHONY: precommit-rust
+precommit-rust:
+	@python3 -m validation.rust_gate staged || $(MAKE) --no-print-directory fmt-check lint
 
 .PHONY: rust-check
 rust-check: fmt-check lint test # Rust format, lint, and workspace tests

@@ -140,9 +140,7 @@ impl Hdr10PlusTask {
         probe_pipeline: String,
         boot: &str,
     ) -> Result<Option<Self>, StoreError> {
-        // The scan is the title scan's kind of work (software decode, no
-        // GPU), so it takes the title scan's admission.
-        let Some(admission) = state.transcode.admit_dv_title(false).await else {
+        let Some(admission) = admit_scan(&state.transcode).await else {
             return Ok(None);
         };
         // A node with a missing or stale mount leaves the job to a peer.
@@ -261,6 +259,16 @@ impl Hdr10PlusTask {
         // Reap the children before releasing the lane, as the other lanes do.
         self.work.as_mut().await
     }
+}
+
+/// Idle-node maintenance, for the threads the scan is bounded to.
+async fn admit_scan(
+    transcode: &crate::transcode::TranscodeManager,
+) -> Option<crate::transcode::FragmentAdmission> {
+    let budget = transcode.software_budget().await;
+    transcode
+        .admit_fragment(crate::hdr10plus_generation::scan_threads(budget))
+        .await
 }
 
 async fn candidate(
@@ -406,6 +414,7 @@ async fn run(
                 &std::env::temp_dir(),
                 resume.as_ref(),
                 &cancel,
+                crate::hdr10plus_generation::decoder_threads(admission.cpu_threads()),
             )
             .await;
             // A scan can take hours: it stands only for the bytes it read.
@@ -523,6 +532,56 @@ mod tests {
             format!("hdr10plus-generation:7:1000:55:{VERSION}")
         );
         assert_ne!(job_key(7, 1000, 55), job_key(7, 1001, 55));
+    }
+
+    /// The scan's child is bounded, and the job claims that bound and one
+    /// thread for its own fold. Companion work still fits beside it with a
+    /// budget of three, the default with four CPUs, but not with two.
+    #[tokio::test]
+    async fn a_scan_claims_the_threads_its_pixel_read_is_bounded_to() {
+        use plurx_core::store::{keys, SqliteStore, Store};
+        for (budget, claimed, decoders, companion) in [
+            (8, 3, "2", true),
+            (4, 3, "2", true),
+            (3, 2, "1", true),
+            (2, 2, "1", false),
+        ] {
+            let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+            store
+                .put_setting(keys::SW_POOL_THREADS, &budget.to_string())
+                .await
+                .expect("budget");
+            let work = crate::test_tempdir().expect("work");
+            let manager = crate::transcode::TranscodeManager::new(
+                store,
+                work.path().to_path_buf(),
+                plurx_core::transcode::EncoderCaps::default(),
+                plurx_core::transcode::Pipeline::Cpu,
+            );
+            let admission = admit_scan(&manager).await.expect("an idle node");
+            let admissions = manager.admissions();
+            assert_eq!(admissions.software_in_use(), claimed, "budget {budget}");
+            let beside =
+                admissions.try_admit_software(budget, 1, crate::admission::Priority::Companion);
+            assert_eq!(beside.is_some(), companion, "budget {budget}");
+
+            let args = plurx_core::transcode::hdr10plus_scan::proxy_decode_args(
+                "in",
+                0,
+                (2, 2),
+                None,
+                crate::hdr10plus_generation::decoder_threads(admission.cpu_threads()),
+            );
+            let input = args.iter().position(|arg| arg == "-i").expect("an input");
+            for bound in [["-threads", decoders], ["-filter_threads", "1"]] {
+                assert!(
+                    args[..input].windows(2).any(|pair| pair == bound),
+                    "budget {budget}: {bound:?} is missing before the input"
+                );
+            }
+            drop((beside, admission));
+            assert_eq!(admissions.software_in_use(), 0);
+        }
     }
 
     #[test]

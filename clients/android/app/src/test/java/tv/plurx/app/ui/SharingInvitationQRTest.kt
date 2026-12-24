@@ -13,7 +13,7 @@ import org.junit.Test
 
 class SharingInvitationQRTest {
     @Test fun invitationPngRoundTripPreservesTheExactSecretAtTypicalAndMaximumSizes() {
-        for (size in listOf(800, SHARING_QR_MAX_BYTES)) {
+        for (size in listOf(800, SHARING_QR_MEDIUM_BYTES, SHARING_QR_MEDIUM_BYTES + 1, SHARING_QR_MAX_BYTES)) {
             val prefix = "cinema-share-v1:"
             val invitation = prefix + "a".repeat(size - prefix.length)
             val matrix = sharingInvitationQR(invitation)

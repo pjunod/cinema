@@ -1710,6 +1710,13 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
     ] {
         assert!(!learner_route_eligible(&Method::GET, &path), "{path}");
     }
+    let packets = crate::copy_analysis::packet_peers::peer_path(&contract_key);
+    assert!(learner_route_eligible(&Method::GET, &packets));
+    assert!(!learner_route_eligible(&Method::POST, &packets));
+    assert!(!learner_route_eligible(
+        &Method::GET,
+        &format!("{packets}/extra")
+    ));
     // The prefix admits exactly one key and nothing deeper or emptier.
     for path in [
         crate::fragment_index_cluster::PEER_PATH_PREFIX,
@@ -6803,6 +6810,57 @@ async fn android_display_mode_checkbox_saves_without_live_tv_generation() {
                 .as_deref(),
             Some(if enabled { "1" } else { "0" })
         );
+    }
+}
+
+/// `cluster.present_nodes` is off until saved, is reported to every client,
+/// and changes nothing a standalone server presents — even one with a cluster
+/// address configured, which used to present its node id here.
+#[tokio::test]
+async fn present_nodes_saves_is_public_and_leaves_a_standalone_identity_alone() {
+    let mut state = test_state_without_router();
+    state.cluster_advertisement = true;
+    let app = router(state.clone());
+    let admin = setup_admin(&app).await;
+    let instance_id = state.store.instance_id().await.expect("instance id");
+    let machine_identifier = format!("machineIdentifier=\"{instance_id}\"");
+
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert_eq!(info["present_nodes"], false, "{info}");
+    for enabled in [true, false] {
+        let (status, saved) = call(
+            &app,
+            put(
+                "/api/v1/settings",
+                Some(&admin),
+                json!({"cluster_present_nodes": enabled}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["cluster_present_nodes"], json!(enabled));
+        assert_eq!(
+            state
+                .store
+                .get_setting(plurx_core::store::keys::CLUSTER_PRESENT_NODES)
+                .await
+                .expect("setting")
+                .as_deref(),
+            Some(if enabled { "1" } else { "0" })
+        );
+        let (_, info) = call(&app, get("/api/v1/server", None)).await;
+        assert_eq!(info["present_nodes"], json!(enabled), "{info}");
+
+        let response = app
+            .clone()
+            .oneshot(get("/identity", None))
+            .await
+            .expect("response");
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains(&machine_identifier), "{body}");
     }
 }
 

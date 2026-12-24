@@ -2673,6 +2673,7 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_native_macos_tray_is_independent_of_retained_mobile_evidence(self):
         def enabled(expression, *, apple, desktop, retained, tv_adopted=False, native_adopted=False,
+                    lookup="success", all_adopted=False,
                     preflight="success", structure="success", requested=True, scope_success=True,
                     cancelled=False):
             values = {"apple": apple, "desktop_macos": desktop, "retain_apple": retained,
@@ -2685,6 +2686,8 @@ assert.equal(context.ACT_TIMER, null);
                 expression)
             expression = re.sub(r"needs\.preflight\.result == '(success|skipped)'",
                                 lambda match: str(preflight == match[1]), expression)
+            expression = expression.replace("needs.apple_receipts.result != 'success'", str(lookup != "success"))
+            expression = expression.replace("needs.apple_receipts.outputs.all_adopted != 'true'", str(not all_adopted))
             expression = expression.replace("needs.scope.result == 'success'", str(scope_success))
             expression = expression.replace("needs.structure.result == 'success'", str(structure == "success"))
             expression = expression.replace("needs.preflight.outputs.apple_native_retained != 'true'",
@@ -2729,6 +2732,13 @@ assert.equal(context.ACT_TIMER, null);
                     for structure in ("failure", "skipped"):
                         self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
                                                  structure=structure))
+                    # Only a lookup that passed and adopted everything keeps it
+                    # from running; a failed one leaves the decision here.
+                    self.assertFalse(enabled(condition, apple=True, desktop=True, retained=False,
+                                             all_adopted=True))
+                    for lookup in ("failure", "cancelled", "skipped"):
+                        self.assertTrue(enabled(condition, apple=True, desktop=True, retained=False,
+                                                lookup=lookup, all_adopted=True))
                     # Apple is a requested-lane job (docs/ci/REQUESTED-LANE.md):
                     # a cheap push run never allocates the macOS runner.
                     self.assertFalse(enabled(condition, apple=True, desktop=True, retained=False,
@@ -3202,8 +3212,13 @@ assert.equal(context.ACT_TIMER, null);
             ".PHONY:", 1
         )[0]
         self.assertIn(
-            "precommit-check: validation-lint fmt-check lint",
+            "precommit-check: validation-lint precommit-rust",
             precommit_gate,
+        )
+        # Skipping is the exception a proof earns: anything else runs Cargo.
+        self.assertIn(
+            "python3 -m validation.rust_gate staged || $(MAKE) --no-print-directory fmt-check lint",
+            makefile,
         )
         self.assertIn("scripts/js-check", precommit_gate)
 
