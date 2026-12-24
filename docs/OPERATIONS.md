@@ -176,10 +176,13 @@ by this milestone.
 A generated certificate also names `cluster.advertise_host` when that is set,
 because the node's client origin does
 ([Cluster ingress, drain, and recovery](#cluster-ingress-drain-and-recovery)).
-The stored `sans` do not show it; the active certificate's names do. Setting,
-changing or clearing `advertise_host` later never stops HTTPS and never
-replaces the certificate. While the certificate does not name the current
-host, the node logs a warning at startup: replace it as below to gain the name.
+The stored `sans` do not show it; the active certificate's names do, and its
+common name records it. Setting, changing or clearing `advertise_host` later
+never stops HTTPS and never replaces the certificate; adding or removing a
+stored SAN still requires replacement. When the client origin is this HTTPS
+listener and a generated certificate does not name its host, the node logs a
+warning with the remedy at startup. The host of `cluster.client_url` is not
+added by itself: list it in `sans`.
 
 Generated certificates retain the exact leaf and key through restart and
 off/on. They last 365 days and never renew silently. If expiry or SAN changes
@@ -2820,6 +2823,9 @@ it starts:
 - otherwise, with HTTPS enabled, `https://<advertise_host>:<HTTPS port>`, where
   the port is `PLURX_HTTPS_REDIRECT_PORT` when that is set;
 - otherwise `http://<advertise_host>:<server port>`.
+
+An `advertise_host` that forms no valid origin publishes nothing and logs a
+warning at startup.
 
 A node with neither `client_url` nor `advertise_host` publishes nothing and is
 not listed. Set `client_url` when clients reach the node by another name or

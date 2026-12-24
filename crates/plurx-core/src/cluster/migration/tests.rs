@@ -2039,12 +2039,15 @@ fn client_origin_prefers_the_override_then_https_then_http() {
     let unset = || Err(std::env::VarError::NotPresent);
     let mut config = Config::default();
     assert_eq!(
-        configured_client_origin(&config, unset()).expect("nothing advertised"),
+        config
+            .published_client_origin(unset())
+            .expect("nothing advertised"),
         None
     );
     config.cluster.advertise_host = "media1.lan".to_owned();
     assert_eq!(
-        configured_client_origin(&config, Ok("443".to_owned()))
+        config
+            .published_client_origin(Ok("443".to_owned()))
             .expect("HTTPS off")
             .as_deref(),
         Some("http://media1.lan:32400"),
@@ -2058,26 +2061,40 @@ fn client_origin_prefers_the_override_then_https_then_http() {
         (Ok("443".to_owned()), "https://media1.lan"),
     ] {
         assert_eq!(
-            configured_client_origin(&config, published)
+            config
+                .published_client_origin(published)
                 .expect("HTTPS on")
                 .as_deref(),
             Some(origin)
         );
     }
-    assert!(configured_client_origin(&config, Ok("0".to_owned())).is_err());
+    assert!(config.published_client_origin(Ok("0".to_owned())).is_err());
     config.cluster.advertise_host = "2001:db8::1".to_owned();
     assert_eq!(
-        configured_client_origin(&config, unset())
+        config
+            .published_client_origin(unset())
             .expect("IPv6 host")
             .as_deref(),
         Some("https://[2001:db8::1]:32445")
     );
 
+    for unusable in ["media1.lan/cinema", "bad host", "https://media1.lan"] {
+        config.cluster.advertise_host = unusable.to_owned();
+        assert_eq!(
+            config
+                .published_client_origin(unset())
+                .expect("no startup failure"),
+            None,
+            "{unusable}"
+        );
+    }
+
     config.cluster.client_url = " https://media1.example/ ".to_owned();
     for host in ["media1.lan", ""] {
         config.cluster.advertise_host = host.to_owned();
         assert_eq!(
-            configured_client_origin(&config, Ok("8443".to_owned()))
+            config
+                .published_client_origin(Ok("8443".to_owned()))
                 .expect("override")
                 .as_deref(),
             Some("https://media1.example")
@@ -2090,7 +2107,7 @@ fn client_origin_prefers_the_override_then_https_then_http() {
     ] {
         config.cluster.client_url = invalid.to_owned();
         assert!(
-            configured_client_origin(&config, unset()).is_err(),
+            config.published_client_origin(unset()).is_err(),
             "accepted {invalid}"
         );
     }

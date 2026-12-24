@@ -111,12 +111,7 @@ pub async fn ingress(
     State(state): State<AppState>,
 ) -> Result<Json<ClusterIngress>, ApiError> {
     Ok(Json(ClusterIngress::of(
-        state
-            .cluster
-            .operations()
-            .ingress_targets()
-            .await
-            .unwrap_or_default(),
+        state.cluster.operations().ingress_targets().await,
     )))
 }
 
@@ -649,10 +644,26 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "cluster", target_os = "linux"))]
+    const INGRESS_FIXTURE_HOSTNAME: &str = "lab1";
+
     /// A real voter publishes its client origin at startup and offers itself.
     #[cfg(all(feature = "cluster", target_os = "linux"))]
     #[test]
     fn a_voter_lists_its_own_published_client_origin() {
+        // A node takes its name from the process environment, so the fixture
+        // runs in a child of its own rather than renaming every other test.
+        const HOSTNAME: &str = "PLURX_NODE_HOSTNAME";
+        if std::env::var(HOSTNAME).as_deref() != Ok(INGRESS_FIXTURE_HOSTNAME) {
+            let thread = std::thread::current();
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([thread.name().expect("test name"), "--exact", "--nocapture"])
+                .env(HOSTNAME, INGRESS_FIXTURE_HOSTNAME)
+                .status()
+                .expect("named ingress fixture");
+            assert!(status.success(), "named ingress fixture failed: {status}");
+            return;
+        }
         // The replicated voter fixture overflows tokio's 2 MiB worker stack in
         // a debug build, so run it on 8 MiB threads like the other voter tests.
         let worker = std::thread::Builder::new()
@@ -678,6 +689,7 @@ mod tests {
         let root = crate::test_tempdir().expect("ingress fixture");
         let mut config = crate::owned_cluster_config(&root.path().join("database"));
         config.cluster.client_url = ORIGIN.to_owned();
+        crate::canonicalize_storage_roots(&mut config).expect("storage preflight");
         let selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
             .await
             .expect("actual replicated voter");
@@ -686,22 +698,9 @@ mod tests {
             &selected,
             crate::create_dirs_for_config(&config).expect("state directories"),
         );
-        let listed = ClusterIngress::of(
-            state
-                .cluster
-                .operations()
-                .ingress_targets()
-                .await
-                .expect("ingress targets"),
-        );
+        let listed = ClusterIngress::of(state.cluster.operations().ingress_targets().await);
         assert_eq!(listed.node_urls, [ORIGIN]);
-        assert_eq!(
-            listed.nodes[0].label,
-            state
-                .cluster
-                .own_hostname()
-                .unwrap_or_else(|| "media1.lan".to_owned())
-        );
+        assert_eq!(listed.nodes[0].label, INGRESS_FIXTURE_HOSTNAME);
         // The replicated row is what every other voter lists this node from.
         assert_eq!(
             selected

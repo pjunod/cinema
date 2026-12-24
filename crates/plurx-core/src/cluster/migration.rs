@@ -5125,50 +5125,21 @@ fn configured_artwork_url(config: &Config) -> Result<String, StoreError> {
 fn configured_http_origins(
     config: &Config,
 ) -> Result<super::membership::NodeHttpOrigins, StoreError> {
+    let client = config
+        .published_client_origin(std::env::var(crate::config::https::HTTPS_REDIRECT_PORT_ENV))
+        .map_err(|error| StoreError::Migration(error.to_string()))?;
+    let advertise_host = config.cluster.advertise_host.trim();
+    if client.is_none() && !advertise_host.is_empty() {
+        tracing::warn!(
+            advertise_host,
+            "cluster.advertise_host does not form an http(s) origin, so clients are not told \
+             about this node; correct it or set cluster.client_url"
+        );
+    }
     Ok(super::membership::NodeHttpOrigins {
         artwork: configured_artwork_url(config)?,
-        client: configured_client_origin(
-            config,
-            std::env::var(crate::config::https::HTTPS_REDIRECT_PORT_ENV),
-        )?,
+        client,
     })
-}
-
-/// The origin household clients use for this node: `cluster.client_url`, else
-/// `advertise_host` on the visible HTTPS port, or on the HTTP port while HTTPS
-/// is off. `None` without either: a derived loopback or bind address would
-/// name nothing a client can reach.
-#[cfg(feature = "hiqlite-store")]
-fn configured_client_origin(
-    config: &Config,
-    published_https_port: Result<String, std::env::VarError>,
-) -> Result<Option<String>, StoreError> {
-    let configured = config.cluster.client_url.trim();
-    if !configured.is_empty() {
-        return super::membership::normalize_internal_http_base(configured)
-            .map(Some)
-            .ok_or_else(|| {
-                StoreError::Migration(
-                    "cluster.client_url must be an http(s) origin without credentials or a path"
-                        .to_owned(),
-                )
-            });
-    }
-    if config.cluster.advertise_host.trim().is_empty() {
-        return Ok(None);
-    }
-    let host = configured_advertise_host(config)?;
-    let https = &config.server.https;
-    let https_port = crate::config::https::visible_port(
-        https.enabled.then_some(https.port),
-        published_https_port,
-    )
-    .map_err(|error| StoreError::Migration(error.to_string()))?;
-    let origin = match https_port {
-        Some(port) => format!("https://{}", host_port(&host, port)),
-        None => format!("http://{}", host_port(&host, config.server.bind.port())),
-    };
-    Ok(super::membership::normalize_internal_http_base(&origin))
 }
 
 #[cfg(feature = "hiqlite-store")]

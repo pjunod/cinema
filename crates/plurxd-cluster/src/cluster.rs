@@ -256,28 +256,27 @@ mod operations {
         /// Where a signed-in client can reach this cluster: this node first
         /// when it is a voter, so its caller's output bound never drops it,
         /// then the other voters of [`Purpose::ClientIngress`]. A standalone
-        /// node answers none. This is a routing hint, never mutation or
-        /// peer-authentication authority.
-        pub async fn ingress_targets(&self) -> Result<Vec<IngressNode>, MembershipError> {
-            let directory = self.cluster.directory();
-            let voter = directory
-                .voters()
-                .await
-                .map_err(|error| error.0)?
-                .local_is_voter()
-                .unwrap_or(false);
+        /// node answers none. This node's own standing and origin are in
+        /// process, so an unreadable roster costs only the other voters. This
+        /// is a routing hint, never mutation or peer-authentication authority.
+        pub async fn ingress_targets(&self) -> Vec<IngressNode> {
+            let voter = self.cluster.role().standing == super::Standing::Voter;
             let own = by_backend!(&self.cluster.backend,
                 raft(raft) => raft.membership.client_origin(),
                 local(_) => None)
             .filter(|_| voter)
             .map(|url| (url, self.cluster.own_hostname()));
-            let peers = directory.targets(Purpose::ClientIngress).await?;
-            if own.is_none() && peers.is_empty() {
-                return Ok(Vec::new());
+            let peers = self
+                .cluster
+                .directory()
+                .targets(Purpose::ClientIngress)
+                .await;
+            if own.is_none() && peers.as_ref().is_ok_and(Vec::is_empty) {
+                return Vec::new();
             }
             // A name only decorates an origin; without one its host stands in.
             let names = self.cluster.node_names().await.unwrap_or_default();
-            Ok(ingress_nodes(own, peers, &names))
+            ingress_nodes(own, peers, &names)
         }
     }
 
@@ -291,12 +290,20 @@ mod operations {
     }
 
     /// `own` first, then `peers` in roster order. An origin two nodes share (a
-    /// common proxy) is listed once: a client could not tell them apart.
+    /// common proxy) is listed once: a client could not tell them apart. A
+    /// failed roster read is logged and leaves `own` alone.
     pub(super) fn ingress_nodes(
         own: Option<(String, Option<String>)>,
-        peers: Vec<ActivityPeer>,
+        peers: Result<Vec<ActivityPeer>, MembershipError>,
         names: &BTreeMap<String, String>,
     ) -> Vec<IngressNode> {
+        let peers = peers.unwrap_or_else(|error| {
+            tracing::warn!(
+                code = error.code(),
+                "cluster roster is unreadable; clients are told only about this node"
+            );
+            Vec::new()
+        });
         let peers = peers.into_iter().filter_map(|peer| {
             let label = names.get(&peer.node_id).cloned();
             peer.http_base.map(|url| (url, label))
@@ -2585,7 +2592,7 @@ mod tests {
         };
         let own = Some((origin(3), Some("lab3".to_owned())));
         assert_eq!(
-            listed(own.clone(), vec![voter(1), voter(2), voter(3)]),
+            listed(own.clone(), Ok(vec![voter(1), voter(2), voter(3)])),
             [
                 (origin(3), "lab3".to_owned()),
                 (origin(1), "lab1".to_owned()),
@@ -2594,13 +2601,19 @@ mod tests {
             "self first, a missing name falls back to the host, a repeated origin is listed once"
         );
         assert_eq!(
-            listed(None, vec![voter(1)]),
+            listed(None, Ok(vec![voter(1)])),
             [(origin(1), "lab1".to_owned())]
         );
         assert_eq!(
-            listed(Some((origin(3), None)), Vec::new()),
+            listed(Some((origin(3), None)), Ok(Vec::new())),
             [(origin(3), "media3.lan".to_owned())]
         );
+        assert_eq!(
+            listed(own, Err(MembershipError::Unavailable)),
+            [(origin(3), "lab3".to_owned())],
+            "an unreadable roster never hides the answering voter"
+        );
+        assert!(listed(None, Err(MembershipError::Unavailable)).is_empty());
     }
 
     /// `Voters` carries the voter facts of the same snapshot.
@@ -4865,14 +4878,8 @@ mod local_backend_tests {
                 raft.peers(purpose).await.expect("unreplicated peers").all()
             );
         }
-        assert_eq!(
-            code(local.operations().ingress_targets().await),
-            Ok(Vec::new())
-        );
-        assert_eq!(
-            code(raft.operations().ingress_targets().await),
-            Ok(Vec::new())
-        );
+        assert!(local.operations().ingress_targets().await.is_empty());
+        assert!(raft.operations().ingress_targets().await.is_empty());
         assert_eq!(
             code(local.operation_targets().await),
             code(raft.operation_targets().await)

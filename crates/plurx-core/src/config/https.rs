@@ -71,6 +71,18 @@ fn normalize_san(san: &str) -> Result<String, ConfigError> {
     Ok(san)
 }
 
+/// The name a generated certificate gains from `cluster.advertise_host`. `None`
+/// when that host cannot be a SAN, or is longer than the 64 bytes the
+/// certificate's common name, which records it, may hold.
+pub fn advertised_san(advertise_host: &str) -> Option<String> {
+    let host = advertise_host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    normalize_san(host).ok().filter(|host| host.len() <= 64)
+}
+
 /// The HTTPS port clients reach: `published` (the value of
 /// [`HTTPS_REDIRECT_PORT_ENV`]) when set, else the `active` listener's own.
 /// `None` while HTTPS is off, whatever is published.
@@ -99,17 +111,11 @@ pub fn visible_port(
 
 impl HttpsConfig {
     /// The names a newly generated certificate carries: the stored SANs and,
-    /// on a node with one, `cluster.advertise_host`, because the origin that
-    /// node publishes to clients names it. An advertised host that cannot be a
-    /// SAN adds nothing.
+    /// on a node with one, its [`advertised_san`], because the origin that node
+    /// publishes to clients names it.
     pub fn certificate_sans(&self, advertise_host: &str) -> Vec<String> {
-        let host = advertise_host.trim();
-        let host = host
-            .strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .unwrap_or(host);
         let mut sans = self.sans.clone();
-        sans.extend(normalize_san(host).ok());
+        sans.extend(advertised_san(advertise_host));
         sans.sort();
         sans.dedup();
         sans
@@ -437,7 +443,16 @@ mod tests {
             assert_eq!(sans.len(), settings.sans.len() + 1);
             assert!(sans.is_sorted());
         }
-        for host in ["", "localhost", "0.0.0.0", "bad host", "http://media1.lan"] {
+        let long = format!("{}.lan", "a.".repeat(40));
+        for host in [
+            "",
+            "localhost",
+            "0.0.0.0",
+            "bad host",
+            "media1.lan.",
+            "http://media1.lan",
+            long.as_str(),
+        ] {
             assert_eq!(settings.certificate_sans(host), settings.sans, "{host}");
         }
     }

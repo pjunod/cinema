@@ -494,6 +494,44 @@ impl Config {
         self.cluster.credential_key_path(&self.storage.data_dir)
     }
 
+    /// The origin household clients use for this node: `cluster.client_url`,
+    /// else `advertise_host` on the visible HTTPS port, or on the HTTP port
+    /// while HTTPS is off. `published_https_port` is the value of
+    /// [`https::HTTPS_REDIRECT_PORT_ENV`]. `None` without either setting (a
+    /// derived loopback or bind address would name nothing a client can
+    /// reach), or when `advertise_host` forms no origin.
+    pub fn published_client_origin(
+        &self,
+        published_https_port: Result<String, std::env::VarError>,
+    ) -> Result<Option<String>, ConfigError> {
+        use crate::cluster::membership_types::normalize_internal_http_base;
+        let configured = self.cluster.client_url.trim();
+        if !configured.is_empty() {
+            return normalize_internal_http_base(configured)
+                .map(Some)
+                .ok_or_else(|| ConfigError::Value {
+                    key: "cluster.client_url".to_owned(),
+                    message: "must be an http(s) origin without credentials or a path".to_owned(),
+                });
+        }
+        let host = self.cluster.advertise_host.trim();
+        if host.is_empty() {
+            return Ok(None);
+        }
+        let https = &self.server.https;
+        let (scheme, port) =
+            match https::visible_port(https.enabled.then_some(https.port), published_https_port)? {
+                Some(port) => ("https", port),
+                None => ("http", self.server.bind.port()),
+            };
+        let origin = if host.contains(':') && !host.starts_with('[') {
+            format!("{scheme}://[{host}]:{port}")
+        } else {
+            format!("{scheme}://{host}:{port}")
+        };
+        Ok(normalize_internal_http_base(&origin))
+    }
+
     /// Load configuration.
     ///
     /// Precedence (lowest → highest): built-in defaults, TOML file, `PLURX_*`
