@@ -49,6 +49,10 @@ pub struct ServerInfo {
     pub node_id: String,
     /// True when discovery publishes one record per configured cluster node.
     pub cluster_advertisement: bool,
+    /// The `cluster.present_nodes` switch: whether Plex-family clients are
+    /// shown each cluster node rather than the one server they form. It has
+    /// no effect on a server outside a cluster.
+    pub present_nodes: bool,
     /// Explicit cluster configuration or a persisted network member.
     pub cluster_enabled: bool,
     pub uptime_seconds: u64,
@@ -90,11 +94,14 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
     let name = configured_server_name(&state).await?;
     let setup_required = state.store.count_users().await? == 0;
     let android_app = super::web::android_apk_path(&state.system.data_dir).is_some();
-    let display_mode_match = state
+    let (display_mode_match, present_nodes) = state
         .applied
-        .setting(keys::PLAYBACK_DISPLAY_MODE_MATCH)
-        .await?
-        .is_some_and(|value| value.trim() == "1");
+        .setting_pair(
+            keys::PLAYBACK_DISPLAY_MODE_MATCH,
+            keys::CLUSTER_PRESENT_NODES,
+        )
+        .await?;
+    let display_mode_match = display_mode_match.is_some_and(|value| value.trim() == "1");
     Ok(Json(ServerInfo {
         capability_features: plurx_core::playback::CAPABILITY_FEATURES,
         decoder_compaction_contract: plurx_core::playback::DECODER_COMPACTION_CONTRACT,
@@ -106,6 +113,7 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
         instance_id,
         node_id: state.node_id.clone(),
         cluster_advertisement: state.cluster_advertisement,
+        present_nodes: plurx_core::store::stored_switch(present_nodes.as_deref(), false),
         cluster_enabled: state
             .cluster
             .deployment_enabled(state.cluster_advertisement),
@@ -2749,6 +2757,8 @@ pub struct SettingsDto {
     /// Off by default: the guard then only measures and reports. The
     /// Developer readiness rows are advisory and never block this switch.
     pub cluster_clock_guard_enforced: bool,
+    /// Show Plex-family clients each cluster node (`cluster.present_nodes`).
+    pub cluster_present_nodes: bool,
     /// Developer switch: which complete-output preparation a VOD start may
     /// queue — `off` (the default), `copy`, or `copy_and_encoded`.
     pub vod_output_preparation: &'static str,
@@ -3278,6 +3288,10 @@ async fn settings_dto(
         cluster_media_pool_ready,
         cluster_session_takeover_enabled,
         cluster_clock_guard_enforced,
+        cluster_present_nodes: plurx_core::store::stored_switch(
+            setting(keys::CLUSTER_PRESENT_NODES).as_deref(),
+            false,
+        ),
         vod_output_preparation,
         vod_rolling_retention: true,
         probe_retry_mins,
@@ -3613,6 +3627,7 @@ pub struct UpdateSettings {
     /// Turn the cluster clock guard's refusals on or off cluster-wide. Never
     /// refused: readiness prerequisites are advisory only.
     pub cluster_clock_guard_enforced: Option<bool>,
+    pub cluster_present_nodes: Option<bool>,
     /// `off`, `copy` or `copy_and_encoded`. Never refused by readiness;
     /// turning it off cancels queued rows of the kinds it no longer admits.
     pub vod_output_preparation: Option<String>,
@@ -3770,6 +3785,7 @@ impl UpdateSettings {
             || self.cluster_media_pool_enabled.is_some()
             || self.cluster_session_takeover_enabled.is_some()
             || self.cluster_clock_guard_enforced.is_some()
+            || self.cluster_present_nodes.is_some()
             || self.vod_output_preparation.is_some()
             || self.probe_retry_mins.is_some()
             || self.artwork_retry_mins.is_some()
@@ -4959,6 +4975,12 @@ pub async fn update_settings(
         state
             .store
             .put_setting(keys::VOD_OUTPUT_PREPARATION, mode)
+            .await?;
+    }
+    if let Some(enabled) = req.cluster_present_nodes {
+        state
+            .store
+            .put_setting(keys::CLUSTER_PRESENT_NODES, if enabled { "1" } else { "0" })
             .await?;
     }
     if let Some(enabled) = req.cluster_clock_guard_enforced {

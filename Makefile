@@ -147,8 +147,16 @@ lint: ## Clippy for standalone and the clustered workspace, warnings are errors
 # suites. Keep this target separate from `check` and `validate-staged` so adding
 # evidence to either gate cannot silently make the local hook slow again.
 .PHONY: precommit-check
-precommit-check: validation-lint fmt-check lint # Run only pre-commit lint and syntax checks
+precommit-check: validation-lint precommit-rust # Run only pre-commit lint and syntax checks
 	@scripts/js-check
+
+# Cargo's build directory is shared by every worktree on a machine, so a commit
+# that cannot change Clippy's verdict must not queue for it. "Cannot" is the fast
+# CI gate's own key: the staged tree has HEAD's (validation/rust_gate.py). Any
+# other answer, an error included, runs both.
+.PHONY: precommit-rust
+precommit-rust:
+	@python3 -m validation.rust_gate staged || $(MAKE) --no-print-directory fmt-check lint
 
 .PHONY: rust-check
 rust-check: fmt-check lint test # Rust format, lint, and workspace tests
@@ -1589,7 +1597,7 @@ cinema-remote-browser-check: # Run Cinema browser contracts with provisioned Pla
 	@export PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}"; \
 		node="$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}"; \
 		if [ "$$(uname -s)" = Linux ]; then set -- xvfb-run -a "$$node"; else set -- "$$node"; fi; \
-		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs
+		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs tests/web/title-logo.browser.cjs
 
 .PHONY: library-rows-browser-check
 library-rows-browser-check: # Test grouped library rows with the provisioned Playwright browser
@@ -1800,6 +1808,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/grid-poster-derivatives.test.js
 	@node --test tests/web/hls-seek.test.js
 	@node --test tests/web/local-search.test.js
+	@node --test tests/web/title-logo.test.js
 	@node --test tests/web/ui-baseline-capture-clamp.test.js
 	# The split shell is sixty-five plain scripts in one scope: the order they
 	# are served in is a load order. One reads them, one runs them.

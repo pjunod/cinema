@@ -5931,8 +5931,11 @@ async fn run_departing_voter_never_campaigns_case() -> Result<()> {
     Ok(())
 }
 
-/// M3d: real voter processes must converge on one logical name while exposing
-/// distinct node records through both LAN discovery projections.
+/// M3d: real voter processes must converge on one logical name. By default GDM
+/// presents one shared server and names each node beside it, while Bonjour
+/// keeps one record per node. These harness voters run no HTTP or GDM server,
+/// so this proves the replicated facts and the wire format. `plurxd`'s
+/// `cluster_activity` test drives the served answers of three real daemons.
 async fn prove_cluster_discovery(cluster: &mut ClusterProcesses) -> Result<()> {
     let seeds = ["Living Room", "wrong-node-two", "wrong-node-three"];
     let mut node_ids = BTreeSet::new();
@@ -5962,7 +5965,7 @@ async fn prove_cluster_discovery(cluster: &mut ClusterProcesses) -> Result<()> {
                     || name != "Living Room"
                     || mdns_node_id != node_id
                     || !mdns_name.starts_with("Living Room · ")
-                    || !gdm.contains(&format!("Resource-Identifier: {node_id}\r\n"))
+                    || !gdm.contains(&format!("Resource-Identifier: {INSTANCE_ID}\r\n"))
                     || !gdm.contains(&format!("Logical-Identifier: {INSTANCE_ID}\r\n"))
                     || !gdm.contains(&format!("Node-Identifier: {node_id}\r\n"))
                     || !gdm.contains("Name: Living Room\r\n")
@@ -10861,6 +10864,7 @@ async fn handle_request(
                 instance_id: INSTANCE_ID,
                 name: &name,
                 node_id: Some(&node_id),
+                present_nodes: false,
             };
             let gdm = String::from_utf8(plurx_compat_plex::gdm::response_for(
                 &advertisement,

@@ -610,16 +610,18 @@ async fn bind_listener(bind: SocketAddr) -> anyhow::Result<tokio::net::TcpListen
 /// not take down the HTTP server.
 fn start_discovery<S: discovery::StandingSource>(
     config: &Config,
-    instance_id: &str,
-    node_id: Option<&str>,
+    identity: discovery::Identity,
+    present_nodes: bool,
     advertiser: MdnsAdvertiser,
     standing: S,
 ) -> Option<discovery::Owner> {
     let lan = !config.server.bind.ip().is_loopback();
     let gdm = gdm_responder_port(lan, config.server.bind).map(|port| discovery::Gdm {
-        instance_id: instance_id.to_owned(),
-        node_id: node_id.map(str::to_owned),
-        name: config.server.name.clone(),
+        identity: identity.clone(),
+        advertised: discovery::Advertised {
+            name: config.server.name.clone(),
+            present_nodes,
+        },
         http_port: config.server.bind.port(),
         port,
     });
@@ -627,8 +629,13 @@ fn start_discovery<S: discovery::StandingSource>(
         return None;
     }
     let config = config.clone();
-    let instance_id = instance_id.to_owned();
-    let node_id = node_id.map(str::to_owned);
+    // Bonjour publishes one record per node, whatever Plex clients are shown.
+    let discovery::Identity {
+        instance_id,
+        node_id,
+        ..
+    } = identity;
+    let node_id = (!config.cluster.advertise_host.trim().is_empty()).then_some(node_id);
     Some(discovery::Owner::start(
         standing,
         move || start_bonjour(&config, &instance_id, node_id.as_deref(), advertiser, lan),
@@ -1916,23 +1923,11 @@ fn truncate_to_bytes(value: &str, budget: usize) -> String {
 /// LAN (docs/CLIENTS.md §3). Multicast is TTL-scoped to the local network, so
 /// this never answers WAN queries (avoids GDM/SSDP reflection abuse).
 async fn gdm_responder<S: discovery::StandingSource>(
-    instance_id: String,
-    node_id: Option<String>,
-    name: String,
-    http_port: u16,
-    gdm_port: u16,
+    gdm: discovery::Gdm,
     standing: S,
 ) -> anyhow::Result<()> {
-    let socket = gdm_socket(gdm_port).await?;
-    gdm_serve(
-        &socket,
-        &instance_id,
-        node_id.as_deref(),
-        &name,
-        http_port,
-        &standing,
-    )
-    .await
+    let socket = gdm_socket(gdm.port).await?;
+    discovery::gdm_run(&socket, gdm, &standing).await
 }
 
 /// Bind the GDM port and join the group Plex clients search on.
@@ -1961,43 +1956,6 @@ async fn gdm_socket(gdm_port: u16) -> anyhow::Result<tokio::net::UdpSocket> {
         .context("joining GDM multicast group")?;
     tracing::info!(port = gdm_port, "GDM discovery responder listening");
     Ok(socket)
-}
-
-/// Answer GDM searches on an already-bound socket, forever.
-///
-/// Split from the socket setup so the *protocol* half is reachable without
-/// joining a multicast group: what matters here is that only a real `M-SEARCH`
-/// draws a reply. Answering anything else would turn the server into an
-/// amplification reflector for whatever else arrives on the port.
-async fn gdm_serve<S: discovery::StandingSource>(
-    socket: &tokio::net::UdpSocket,
-    instance_id: &str,
-    node_id: Option<&str>,
-    name: &str,
-    http_port: u16,
-    standing: &S,
-) -> anyhow::Result<()> {
-    // Plex clients parse what GDM advertises, so this stays bare semver — the
-    // git build stamp would not survive their version comparisons.
-    let version = crate::version::SEMVER;
-    let mut buf = [0u8; 1024];
-    loop {
-        let (n, addr) = socket.recv_from(&mut buf).await?;
-        if discovery::visible(standing.current()) && plurx_compat_plex::gdm::is_search(&buf[..n]) {
-            let resp = plurx_compat_plex::gdm::response_for(
-                &plurx_compat_plex::gdm::Advertisement {
-                    instance_id,
-                    name,
-                    node_id,
-                },
-                version,
-                http_port,
-            );
-            if let Err(e) = socket.send_to(&resp, addr).await {
-                tracing::warn!(error = %e, "GDM response send failed");
-            }
-        }
-    }
 }
 
 fn gdm_bind_port(value: Option<&str>) -> anyhow::Result<u16> {
@@ -2357,6 +2315,24 @@ pub async fn boot_observing(
     let raft_core_fatal = Arc::new(std::sync::OnceLock::<String>::new());
     let raft_core_fatal_drain = Arc::clone(&raft_core_fatal);
     let discovery_standing = state.cluster.standing_watch();
+    let discovery_identity = discovery::Identity {
+        instance_id: instance_id.clone(),
+        node_id: node_id.clone(),
+        deployed: state
+            .cluster
+            .deployment_enabled(state.cluster_advertisement),
+        store: Arc::clone(&state.store),
+        cluster: state.cluster.clone(),
+    };
+    let present_nodes = plurx_core::store::stored_switch(
+        state
+            .store
+            .get_setting(keys::CLUSTER_PRESENT_NODES)
+            .await
+            .context("reading whether nodes are shown")?
+            .as_deref(),
+        false,
+    );
     let jellyfin_standard_port = Arc::clone(&state.jellyfin_standard_port);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let desktop_server = if let Some(desktop) = &desktop {
@@ -2402,12 +2378,10 @@ pub async fn boot_observing(
     #[cfg(windows)]
     report_listener_ready()?;
     trigger_shutdown_registration_failpoint("after-listener-bind");
-    let discovery_node_id =
-        (!config.cluster.advertise_host.trim().is_empty()).then_some(node_id.as_str());
     let mdns = start_discovery(
         &config,
-        &instance_id,
-        discovery_node_id,
+        discovery_identity,
+        present_nodes,
         advertiser,
         discovery_standing,
     );
