@@ -179,3 +179,31 @@ async fn a_node_makes_a_set_for_another_only_when_it_is_free_and_has_the_file() 
         "one film"
     );
 }
+
+#[tokio::test]
+async fn an_opened_film_goes_to_one_node_and_a_free_one_first() {
+    async fn placed(growing: Growing, free: bool, taker: bool) -> (bool, Vec<Option<String>>) {
+        let offers = std::sync::Mutex::new(Vec::new());
+        let here = belongs_here(growing, async { free }, |only| {
+            offers.lock().expect("offers").push(only);
+            std::future::ready(taker)
+        })
+        .await;
+        (here, offers.into_inner().expect("offers"))
+    }
+    let peer = || Growing::Peer("node-b".into());
+    let asked = vec![Some("node-b".to_owned())];
+    assert_eq!(placed(Growing::Here, false, true).await, (true, vec![]));
+    assert_eq!(placed(peer(), true, true).await, (false, asked.clone()));
+    assert_eq!(placed(peer(), true, false).await, (true, asked), "watched");
+    assert_eq!(placed(Growing::Nowhere, true, true).await, (true, vec![]));
+    assert_eq!(
+        placed(Growing::Nowhere, false, true).await,
+        (false, vec![None])
+    );
+    assert_eq!(
+        placed(Growing::Nowhere, false, false).await,
+        (true, vec![None]),
+        "beside its viewers"
+    );
+}

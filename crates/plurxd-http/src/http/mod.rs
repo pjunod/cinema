@@ -3174,6 +3174,7 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
             });
     if (method == Method::GET && transcode_copies::route_eligible(path))
         || (method == Method::GET && scrub_previews::peer_route_eligible(path))
+        || (method == Method::POST && scrub_previews::peer_make_eligible(path))
         || fragment_index_read
         || copy_index_read
         || subtitle_source_read

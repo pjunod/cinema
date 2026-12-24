@@ -97,17 +97,17 @@ async fn best_manifest(state: &AppState, file: &MediaFile) -> Manifest {
     if !enabled(&state.applied).await {
         return nothing;
     }
-    let mut best = state
-        .scrub_previews
-        .held(file)
-        .await
-        .map(|held| held.manifest);
-    let mut growing = None;
+    let held = state.scrub_previews.held(file).await;
+    let mut growing = match &held {
+        Some(held) if held.growing() => Growing::Here,
+        _ => Growing::Nowhere,
+    };
+    let mut best = held.map(|held| held.manifest);
     if !best.as_ref().is_some_and(Manifest::complete) {
         let generation = &nothing.generation;
         for (peer, held) in peer_sets(&state.cluster, &state.node_id, file.id, generation).await {
-            if held.growing() {
-                growing = Some(peer);
+            if held.growing() && growing == Growing::Nowhere {
+                growing = Growing::Peer(peer);
             }
             if best
                 .as_ref()
@@ -125,30 +125,50 @@ async fn best_manifest(state: &AppState, file: &MediaFile) -> Manifest {
     best
 }
 
-/// Find the node to make this file's set. `growing` already works on one, so
-/// it is asked first and only has to give it priority. Then this node if it is
-/// free, then the others in turn, and at last this one beside its viewers.
-async fn place(state: &AppState, file: &MediaFile, growing: Option<String>) {
+/// Find the node to make this file's set.
+async fn place(state: &AppState, file: &MediaFile, growing: Growing) {
     let here = &state.scrub_previews;
-    if !sweep::is_worth_making(file) {
+    let take_here = if sweep::is_worth_making(file) {
+        let free = async {
+            here.is_free_for(&state.transcode, file.id) && sweep::can_make_here(here, file).await
+        };
+        belongs_here(growing, free, |only| offer(state, file.id, only)).await
+    } else {
         // The sweep knows when to look at it again.
-        here.want(file.id);
-        return;
-    }
-    if let Some(peer) = &growing {
-        if offer(state, file.id, |id| id == peer).await {
-            return;
-        }
-    }
-    let free =
-        here.is_free_for(&state.transcode, file.id) && sweep::can_make_here(here, file).await;
-    if free || !offer(state, file.id, |id| Some(id) != growing.as_deref()).await {
+        true
+    };
+    if take_here {
         here.want(file.id);
     }
 }
 
+/// Which node is adding to the set already.
+#[derive(Debug, PartialEq, Eq)]
+enum Growing {
+    Nowhere,
+    Here,
+    Peer(String),
+}
+
+/// Whether this node makes the set, or another one took it. The node already
+/// adding to it keeps it. If that one refuses, no other would start while its
+/// set looks alive, so this node's sweep watches it and goes on if it stops.
+/// Else this node if it is free, else the first other that is, and at last
+/// this one beside its viewers.
+async fn belongs_here<F: std::future::Future<Output = bool>>(
+    growing: Growing,
+    free: impl std::future::Future<Output = bool>,
+    offer: impl Fn(Option<String>) -> F,
+) -> bool {
+    match growing {
+        Growing::Here => true,
+        Growing::Peer(peer) => !offer(Some(peer)).await,
+        Growing::Nowhere => free.await || !offer(None).await,
+    }
+}
+
 /// Ask other nodes one after the other, so at most one takes the file.
-async fn offer(state: &AppState, file_id: i64, among: impl Fn(&str) -> bool) -> bool {
+async fn offer(state: &AppState, file_id: i64, only: Option<String>) -> bool {
     let limit = tokio::time::Instant::now() + PEER_OFFER_WAIT;
     let Ok(Ok(peers)) = tokio::time::timeout_at(
         limit,
@@ -164,7 +184,8 @@ async fn offer(state: &AppState, file_id: i64, among: impl Fn(&str) -> bool) -> 
         let Some(base) = peer.http_base.as_deref() else {
             continue;
         };
-        if peer.node_id == state.node_id || !among(&peer.node_id) {
+        if peer.node_id == state.node_id || only.as_ref().is_some_and(|only| *only != peer.node_id)
+        {
             continue;
         }
         let answer = transport
@@ -366,6 +387,14 @@ async fn peer_sets(
         |(_, held)| held.manifest.complete(),
     )
     .await
+}
+
+/// `POST {PEER_PREFIX}{file_id}/make`, which a learner answers too: its sweep
+/// runs like any other node's.
+pub(crate) fn peer_make_eligible(path: &str) -> bool {
+    path.strip_prefix(PEER_PREFIX)
+        .and_then(|rest| rest.strip_suffix(MAKE)?.strip_suffix('/'))
+        .is_some_and(|id| id.parse::<i64>().is_ok_and(|id| id > 0))
 }
 
 /// `PEER_PREFIX` followed by exactly a file, or a file, generation and sheet.

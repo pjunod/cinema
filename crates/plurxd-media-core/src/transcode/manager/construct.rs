@@ -2007,21 +2007,29 @@ impl TranscodeManager {
         self.admit_source_work(1).await
     }
 
-    /// Pictures for a video somebody opened, beside whatever that viewer or
-    /// another one is playing. One thread of companion work: it takes only a
-    /// thread nobody holds, never delays a start that fits beside it, and
-    /// leaves as soon as one does not fit. It takes its turn on the heavy lane
-    /// behind the job that has it, for at most `wait`, and stops no job.
-    pub(crate) async fn admit_wanted_scrub_previews(
+    /// A turn on the heavy lane for the pictures of a video somebody opened,
+    /// behind the job that has it, for at most `wait`. It stops no job. The
+    /// turn holds no capacity, so no stream waits for it.
+    pub(crate) async fn wanted_scrub_previews_turn(
         &self,
         wait: Duration,
-    ) -> Option<FragmentAdmission> {
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
         if self.wanted_scrub_previews_must_wait() {
             return None;
         }
-        let heavy = tokio::time::timeout(wait, self.queued_maintenance_turn())
+        tokio::time::timeout(wait, self.queued_maintenance_turn())
             .await
-            .ok()??;
+            .ok()?
+    }
+
+    /// Pictures for a video somebody opened, beside whatever that viewer or
+    /// another one is playing. One thread of companion work: it takes only a
+    /// thread nobody holds, never delays a start that fits beside it, and
+    /// leaves as soon as one does not fit.
+    pub(crate) async fn admit_wanted_scrub_previews(
+        &self,
+        heavy: tokio::sync::OwnedSemaphorePermit,
+    ) -> Option<FragmentAdmission> {
         let restart_admission = self.serving_authority.try_restart_admission().await?;
         let hardware_max = self.max_hw_sessions().await;
         let software_budget = self.software_budget().await;
@@ -2056,9 +2064,15 @@ impl TranscodeManager {
             })
     }
 
-    fn wanted_scrub_previews_must_wait(&self) -> bool {
+    /// Whether the pictures of an opened video have to leave, or stay away.
+    /// Nobody waits for them, so one refused stream is enough, also a stream
+    /// that asked once and did not queue.
+    pub(crate) fn wanted_scrub_previews_must_wait(&self) -> bool {
         self.admissions.background_paused()
             || self.admissions.live_capacity_is_waiting()
+            || self
+                .admissions
+                .refused_beside_companion_within(Duration::from_secs(10))
             || *self.playback_qualification_waiters.borrow() > 0
             || self
                 .offline_waiting

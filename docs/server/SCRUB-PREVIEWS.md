@@ -90,16 +90,21 @@ It does not wait for an idle node, because its viewer may scrub any moment:
 
 - It is admitted as companion work, like a chapter thumbnail: one CPU thread
   that no stream holds. A node whose threads are all taken makes nothing.
-- It stops when a stream cannot start for lack of capacity, when an offline
-  download waits, and for an upgrade. A start that fits beside it does not stop
-  it.
+- It stops within about 0.1 s when any stream is refused capacity, also one that
+  does not queue, such as a restart after a seek or a prepared change of quality,
+  and stays away for 10 s. It also stops when an offline download waits and for
+  an upgrade. A start that fits beside it does not stop it.
 - It reads the media root only while playback of that root has buffered enough
   to leave it alone.
 - It waits its turn for the background lane, at most 15 s at a time, behind the
-  job that has it. It stops no job.
+  job that has it, and keeps that turn for up to 5 s while the store and the
+  storage answer. It does not stop the job in the lane.
+- It goes on until the set is done, also after the viewer left.
 
 Which node makes it is settled when the player asks for the manifest, at most
-once in 10 s per file. A node already adding to the set keeps it. Else it is the
+once in 10 s per file. A node already adding to the set keeps it; if that node
+says it is busy, the one that was asked looks again every 30 s and goes on once
+the set has not grown for 90 s. Else it is the
 node that was asked, if that has no viewer and no other opened video. Else the
 others are asked one after the other, and the first that is free and can open the
 file takes it. If none does, the node that was asked makes it beside its viewers.
@@ -167,7 +172,7 @@ small Intel or ARM server, where the CPU time will be several times higher.
 
 | Case | Behaviour |
 |---|---|
-| Cluster | Each node keeps its own sets; nothing is replicated. A node looks at its peers before every run on a set and leaves the file alone if one holds it. On a request, a node without a complete set asks the others (1.5 s for the manifest, 4 s for a sheet) and passes the first good answer through without storing it. If two nodes started the same set, the lower node id finishes it. A partial set untouched for an hour counts as abandoned, for a video a viewer opened after 90 s |
+| Cluster | Each node keeps its own sets; nothing is replicated. A node looks at its peers before every run on a set and leaves the file alone if one holds it. On a request, a node without a complete set asks the others (1.5 s for the manifest, 4 s for a sheet) and passes the first good answer through without storing it. If two nodes started the same set, the one that got further finishes it, or the lower node id if they are level. A partial set untouched for an hour counts as abandoned, for a video a viewer opened after 90 s |
 | Shared libraries | The receiver asks the Source for the manifest and sheets over the sharing routes, under the Source's own switch. A Source too old to know them refuses, and the time is shown alone |
 | Offline downloads | The time alone. A downloaded title asks the server for nothing while it plays, and the download does not carry tiles |
 | Recordings | Like any other file, once finished |
