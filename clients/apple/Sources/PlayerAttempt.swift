@@ -159,6 +159,15 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case stallRecovery = "stall_recovery"
     /// `handleItemFailure`: the failure ladder after its control ask.
     case itemFailureLadder = "item_failure_ladder"
+    /// `handleItemFailure`: the rest of the ladder after no other node took
+    /// the item, which may have awaited a node's identity.
+    case itemFailureAfterNodeRetry = "item_failure_after_node_retry"
+    /// `retryMediaOnNextNode`: attaching the next node after asking which
+    /// cluster it belongs to. `stop()` and every open move the open attempt.
+    /// A Pause, seek or track change does not end the retry: it reads the
+    /// transport intent and position afterwards, and a pending seek is issued
+    /// on the replacement.
+    case mediaNodeRetryVerified = "media_node_retry_verified"
     case startupSurfaceFrame = "startup_surface_frame"
     case displaySwitchObservation = "display_switch_observation"
     case displaySwitchRetry = "display_switch_retry"
@@ -250,6 +259,8 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .blackFrameDecodeFailure: return [.lifecycle, .viewerAction]
         case .stallRecovery: return [.open, .viewerAction]
         case .itemFailureLadder: return [.open, .viewerAction]
+        case .itemFailureAfterNodeRetry: return [.open, .viewerAction]
+        case .mediaNodeRetryVerified: return [.open]
         case .startupSurfaceFrame: return [.open, .viewerAction]
         case .displaySwitchObservation: return [.open, .viewerAction]
         case .displaySwitchRetry: return [.open, .viewerAction]

@@ -1,0 +1,9 @@
+# An invitation for four serving nodes is past the medium-correction capacity, so
+# no client drew its QR code.
+[[fixes]]
+id = "sharing.invitation-qr-four-nodes"
+commits = ["92eb694b0c49ac3f4aae201dc5722e88d5d75237"]
+source = "crates/plurxd/src/web/pages/sharing-qr.js"
+source_anchor = "bytes.length>2331?LOW:MEDIUM"
+test = "tests/web/sharing-management.test.js"
+test_anchor = "for(const length of [120,1300,2331,2332,2953]){"

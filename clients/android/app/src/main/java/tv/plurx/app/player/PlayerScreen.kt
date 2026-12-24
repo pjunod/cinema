@@ -184,6 +184,7 @@ import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Surface
 import tv.plurx.app.ui.theme.VideoChrome
+import tv.plurx.app.ui.theme.Palette
 
 // Each accepted load owns a new controller, even when a refreshed session's
 // decision fields match and only its newly generated HLS master has changed.
@@ -543,6 +544,10 @@ fun PlayerScreen(
     // The sleep timer, listening and the bedside view live as long as this
     // screen, through loading and every replan; the next item continues them.
     HoldPlaybackCarry()
+    // The control channel, the session and the transfer measurements of a
+    // delivery are bound to the API origin, so it stays put while this is open.
+    // Media keeps its own per-stream failover.
+    tv.plurx.app.ui.HoldApiOrigin()
     val presentationLifecycle = LocalLifecycleOwner.current
     var presentationTarget by remember(itemId, fileId) { mutableStateOf<PresentationTarget?>(null) }
     var presentationRevision by remember(itemId, fileId) { mutableLongStateOf(0L) }
@@ -2763,12 +2768,12 @@ private fun TransportButtons(
         TvIconButton(
             onClick = onPlayPause,
             modifier = modifier(PlayerControlId.PlayPause, 56.dp * scale)
-                .then(if (filled) Modifier.background(MaterialTheme.colorScheme.primary, CircleShape) else Modifier),
+                .then(if (filled) Modifier.background(Palette.accentFill, CircleShape) else Modifier),
         ) {
             Icon(
                 if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                 contentDescription = if (isPlaying) "Pause" else "Play",
-                tint = if (filled) MaterialTheme.colorScheme.onPrimary else Color.White,
+                tint = if (filled) Palette.onAccent else Color.White,
                 modifier = Modifier.size((if (filled) 32.dp else 42.dp) * scale),
             )
         }

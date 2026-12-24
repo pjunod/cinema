@@ -734,6 +734,7 @@ paths = [
   "crates/plurx-core/src/store/background_job_dispatch.rs",
   "crates/plurx-core/src/store/background_job_dispatch_expand.sql",
   "crates/plurx-core/src/store/background_job_maintenance_indexes.rs",
+  "crates/plurx-core/src/store/job_file_lookup_tests.rs",
   "crates/plurx-core/src/store/background_job_waiter_indexes.rs",
   "crates/plurxd/tests/cluster_activation.rs",
 ]
@@ -1011,6 +1012,8 @@ paths = [
   "crates/plurxd-media/src/copyseg/split.rs",
   "crates/plurxd-media-core/src/fragment_index_cluster.rs",
   "crates/plurxd-cluster/src/source_attestation.rs",
+  "crates/plurxd-media-core/src/peer_attestation.rs",
+  "crates/plurxd-media-core/src/peer_attestation/**",
   "crates/plurxd-admission/src/checkpoint_lease.rs",
   "crates/plurxd-media-core/src/source_fence.rs",
   "crates/plurxd-media/src/subtitle_source_storage.rs",

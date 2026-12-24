@@ -367,11 +367,14 @@ on, so a probe republish drops the record.
 - **Consumption.**
   - Every file read projects the graft into `MediaFile::audio_equivalence`,
     keeping only *equivalent* pairs whose identities still match the
-    probe and whose lag is at most 10 ms.
+    probe and whose lag is at most 45 ms.
+  - A copied sibling may present at most 45 ms later and 15 ms earlier than
+    the selected track, the lip-sync tolerance of ATSC IS-191.
   - A sync offset forces an encode, so the lag is tolerated, not applied.
   - Every `resolve_program_audio` call site therefore passes the same proof
     from the file it already holds, and a decision and its later re-proof
-    cannot disagree.
+    cannot disagree on one build. Nodes on different builds may, when the
+    lag limit differs between them.
   - `same_program_companions` accepts a measured sibling alongside a shared
     stream id; dispositions still exclude.
 - **Production.** A background job, `audio_equivalence_scan`, measures and
@@ -401,9 +404,11 @@ on, so a probe republish drops the record.
     under the same algorithm: a source with no candidate pair is recorded
     with no pairs, and a title too short for the windows as inconclusive.
   - A source that keeps failing is recorded as unreadable.
-- **Library evidence.** With the same thresholds, standalone algorithm 2
-  measurements matched Wicked and Bring Her Back. The Wild Robot exceeded
-  the lag limit. Published records and listening checks are still pending.
+- **Library evidence.** On 2026-12-23 one library held 98 *equivalent* and 43
+  *different* pairs. The matching siblings were 6 ms earlier to 38.1 ms
+  later, 55 of them by more than 10 ms, the limit until then. The Wild
+  Robot is *different* on two quiet blocks of 164 although its E-AC-3 is the
+  same programme, about 24 ms late. Listening checks are still pending.
   The split rendition and encoded VOD still seal the selected index.
 
 ### 3.3 Object audio and profiles as facts

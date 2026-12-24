@@ -83,13 +83,16 @@ final class RemoteClientModel: ObservableObject {
         guard foreground, enabled, model.phase == .ready,
               let userID = model.userId, let instance = SettingsStore().instanceId,
               let bearer = Session.shared.credentials.token,
-              let nextIdentity = RemoteSecretStorage.scopedIdentity(origin: model.origin, instance: instance, userID: userID) else {
+              let nextIdentity = RemoteSecretStorage.scopedIdentity(origin: model.identityOrigin, instance: instance, userID: userID) else {
             shutdown(identityChange: false)
             status = enabled ? "Waiting for an authenticated foreground Cinema session." : "Cinema remotes are disabled on this installation."
             return
         }
         let auth = Session.shared.playbackAuthorization
-        if active, identity == nextIdentity, api?.generation == auth.generation { return }
+        // The same sign-in at another node keeps its pairings and needs only a
+        // client for the new address.
+        if active, identity == nextIdentity, api?.generation == auth.generation,
+           api?.origin == Session.canonicalOrigin(model.origin) { return }
         let changedAuthorization = api != nil && api?.generation != auth.generation
         shutdown(identityChange: (identity != nil && identity != nextIdentity) || changedAuthorization)
         active = true
