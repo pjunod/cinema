@@ -6196,8 +6196,9 @@ impl HiqliteAuthStore {
     }
 
     /// The queue maintenance indexes standalone SQLite adds as v168. Indexes
-    /// change no rows and no query names one, so a catalog without them
-    /// gives the same results, only more slowly.
+    /// change no rows. Only the queue upkeep command names any, and it is not
+    /// used on a catalog without them, so such a catalog gives the same
+    /// results, only more slowly.
     async fn install_maintenance_indexes(
         &self,
         admission: SchemaMigrationAdmission<'_>,

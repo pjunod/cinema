@@ -1,6 +1,7 @@
 //! Indexes for the queue maintenance pass and the enqueue. Both backends
 //! install the same statements: standalone SQLite as migration v168, Hiqlite
-//! through an idempotent install step. No query names an index.
+//! through an idempotent install step. The queue upkeep command
+//! (`background_queue_upkeep`) names two of them and cannot run without them.
 //!
 //! One pass (`background_jobs_maintenance::MAINTENANCE_SQL`) runs a dozen
 //! searches for work that is due, and normally finds little. Most read far
@@ -39,7 +40,6 @@ CREATE INDEX background_jobs_settled_at ON background_jobs(state,updated_at_ms,i
 ";
 
 /// Each index's name and committed statement.
-#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn indexes() -> Vec<(&'static str, &'static str)> {
     SCHEMA
         .split(';')

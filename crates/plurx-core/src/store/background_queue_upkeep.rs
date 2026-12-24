@@ -8,7 +8,12 @@
 //!
 //! The reader only narrows the search. It can lag, so the write repeats every
 //! condition, the order and the page limit for each row: a stale candidate
-//! changes nothing, and a missed one is found by the next pass.
+//! changes nothing, and a missed one is found by the next pass. A row that
+//! becomes due during the pass itself is missed in the same way, except a job
+//! whose last waiter the pass has just settled. So under receipt pressure a
+//! pass may delete newer receipts than a search inside the write would have
+//! picked, when it has also finished the job of an older one. Both are
+//! receipts that pressure may delete.
 //!
 //! This is a second command beside the first because `background_job_dispatch`
 //! refuses a catalogue whose dispatch triggers differ from its own: an edited
@@ -18,17 +23,25 @@
 //! Both backends install the same statements: standalone SQLite as migration
 //! v175, Hiqlite through an idempotent install step after the maintenance
 //! indexes, which two of the searches name.
+//!
+//! The statements are frozen. Nodes of two builds that disagreed about them
+//! would each reinstall their own, so a change needs a new table name, like
+//! this one beside the first.
+
+use std::sync::LazyLock;
 
 pub(crate) const SCHEMA: &str = include_str!("background_queue_upkeep.sql");
 
-/// `$1` with the due rows added, or no row where the command is not installed
-/// yet: a replica that has not applied the install must use the first command.
+/// The time and command id in `$1` with the due rows added. No row unless the
+/// replica has every statement in `$1`'s `installed`, word for word: until
+/// then the first command must be used.
 ///
 /// The write takes one page of 128 from each list. Its earlier searches can
 /// settle rows a later list names, a page each: two before the expired
 /// waiters, one before the orphan jobs and one before the pressure receipts.
-/// Those lists carry that many spare pages, so that the write still fills its
-/// own.
+/// Those lists carry that many spare pages. Retired predictions cancel their
+/// waiters without a limit, so a pass can still come up short; the next one
+/// takes the rest.
 pub(super) const CANDIDATES_SQL: &str = r#"
 SELECT json_object('now_ms', json_extract($1, '$.now_ms'), 'command_id', json_extract($1, '$.command_id'),
   'expired_waiters', json((SELECT json_group_array(json_array(request_scope, request_id)) FROM (
@@ -66,7 +79,8 @@ SELECT json_object('now_ms', json_extract($1, '$.now_ms'), 'command_id', json_ex
     LIMIT CASE WHEN (SELECT COUNT(*) FROM background_job_waiters) >= 15360
                THEN 256 ELSE 0 END)))
 ) AS result_json
-WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queue_upkeep_commands')
+WHERE (SELECT COUNT(*) FROM sqlite_master WHERE sql IN (SELECT value FROM json_each($1, '$.installed')))
+  = json_array_length($1, '$.installed')
 "#;
 
 pub(super) const UPKEEP_SQL: &str = r#"
@@ -75,8 +89,24 @@ VALUES (json_extract($1, '$.command_id'), 'maintain', $1, '{}')
 RETURNING result_json
 "#;
 
+/// What [`CANDIDATES_SQL`] reads. `installed` is the command and the two
+/// indexes its searches name: without one of those SQLite refuses the write.
+pub(super) fn candidates_request(command_id: &str, now_ms: i64) -> serde_json::Value {
+    static INSTALLED: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+        let indexes = super::background_job_maintenance_indexes::indexes()
+            .into_iter()
+            .filter(|(name, _)| SCHEMA.contains(&format!("INDEXED BY {name}")))
+            .map(|(_, sql)| sql);
+        objects()
+            .into_iter()
+            .map(|(_, _, sql)| sql)
+            .chain(indexes)
+            .collect()
+    });
+    serde_json::json!({"command_id": command_id, "now_ms": now_ms, "installed": *INSTALLED})
+}
+
 /// Each object's type, name and committed statement, in install order.
-#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn objects() -> Vec<(&'static str, &'static str, &'static str)> {
     SCHEMA
         .split("-- next statement")

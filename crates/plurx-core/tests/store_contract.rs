@@ -14827,7 +14827,7 @@ async fn replicated_queue_upkeep_installs_and_reopens() {
         (
             &["DROP TRIGGER queue_upkeep_command", REPLACED][..],
             7,
-            "",
+            "other-text",
             "replaced",
         ),
     ] {
@@ -14842,11 +14842,9 @@ async fn replicated_queue_upkeep_installs_and_reopens() {
             .await
             .expect("strict open reads a catalog without the command");
         assert_eq!(state().await, (remaining, 0));
-        if !before.is_empty() {
-            overdue(before).await;
-            assert!(store.maintain_jobs(2_000).await.expect("first command"));
-            assert_eq!(state().await, (remaining, 0), "the first command ran");
-        }
+        overdue(before).await;
+        assert!(store.maintain_jobs(2_000).await.expect("first command"));
+        assert_eq!(state().await, (remaining, 0), "the first command ran");
         drop(store);
         for _ in 0..2 {
             drop(
@@ -14859,9 +14857,21 @@ async fn replicated_queue_upkeep_installs_and_reopens() {
         let store = HiqliteAuthStore::open(client.clone(), &telemetry)
             .await
             .expect("open with the command");
-        overdue(after).await;
-        assert!(store.maintain_jobs(2_000).await.expect("told pass"));
-        assert_eq!(state().await, (8, 0), "the told pass ran");
+        // Only the told pass can succeed while the first command refuses.
+        for sql in [
+            "CREATE TRIGGER refuse_first BEFORE INSERT ON background_job_maintenance_commands BEGIN SELECT RAISE(ABORT,'first command'); END",
+            "DROP TRIGGER refuse_first",
+        ] {
+            if sql.starts_with("DROP") {
+                overdue(after).await;
+                assert!(store.maintain_jobs(2_000).await.expect("told pass"));
+                assert_eq!(state().await, (8, 0), "the told pass ran");
+            }
+            client
+                .execute(sql, hiqlite::params!())
+                .await
+                .expect("refuse the first command for one pass");
+        }
     }
 }
 

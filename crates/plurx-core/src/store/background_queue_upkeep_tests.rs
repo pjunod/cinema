@@ -21,7 +21,8 @@ fn request(now: i64) -> String {
 }
 
 fn candidates(conn: &Connection, now: i64) -> Option<String> {
-    conn.query_row(CANDIDATES_SQL, [request(now)], |row| row.get(0))
+    let request = candidates_request("pass", now).to_string();
+    conn.query_row(CANDIDATES_SQL, [request], |row| row.get(0))
         .optional()
         .expect("due rows")
 }
@@ -59,7 +60,9 @@ fn queue(conn: &Connection) -> Vec<String> {
 
 /// Jobs in every state, most with waiters in a mix of states and dates, so
 /// that each search of a pass has rows that are due and rows that are not.
-fn seed(conn: &Connection, jobs: i64, finished: i64, receipts: i64) {
+fn seed(conn: &Connection, jobs: i64, finished: i64, receipts: i64, attempts: i64) {
+    // Enough attempts each that some have sixteen newer ones.
+    let attempted = (attempts / 40).max(20);
     conn.execute_batch(&format!(
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<{jobs})
          INSERT INTO background_jobs(id,kind,payload_version,payload_json,dedupe_key,priority,state,
@@ -96,22 +99,22 @@ fn seed(conn: &Connection, jobs: i64, finished: i64, receipts: i64) {
              printf('old%06d',i%max({finished},1)+1),'library',i,1,
              CASE i%3 WHEN 0 THEN 'succeeded' WHEN 1 THEN 'failed' ELSE 'cancelled' END,
              {NOW}+9*{DAY},i%4=0,1,{NOW}-i-{DAY} FROM n;
-         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<600)
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<{attempts})
          INSERT INTO background_job_attempts(job_id,fence,owner_node_id,owner_boot_id,claim_id,
              started_at_ms,finished_at_ms,outcome,resolve_until_ms)
-         SELECT printf('job%06d',i%20+1),i/20+100,'node','boot','attempt'||i,1,{NOW}-i,'failed',
+         SELECT printf('job%06d',i%{attempted}+1),i/{attempted}+100,'node','boot','attempt'||i,1,{NOW}-i,'failed',
              {NOW}+(i%5-3)*1000 FROM n;"
     ))
     .expect("seed the queue");
 }
 
 /// The old pass on one database, the new pass on its twin, until both settle.
-fn same_passes(jobs: i64, finished: i64, receipts: i64, analyzed: bool) {
+fn same_passes(jobs: i64, finished: i64, receipts: i64, attempts: i64, analyzed: bool) {
     let directory = tempfile::tempdir().expect("owned fixture");
     let first = current(&directory, "first.db");
     let second = current(&directory, "second.db");
     for conn in [&first, &second] {
-        seed(conn, jobs, finished, receipts);
+        seed(conn, jobs, finished, receipts, attempts);
         if analyzed {
             conn.execute_batch("ANALYZE").expect("statistics");
         }
@@ -142,13 +145,20 @@ fn same_passes(jobs: i64, finished: i64, receipts: i64, analyzed: bool) {
 #[test]
 fn a_told_pass_changes_the_same_rows_as_a_searching_one() {
     for analyzed in [false, true] {
-        same_passes(900, 400, 300, analyzed);
+        same_passes(900, 400, 300, 600, analyzed);
     }
 }
 
 #[test]
 fn a_told_pass_changes_the_same_rows_above_both_caps() {
-    same_passes(300, 9_000, 15_500, true);
+    same_passes(300, 9_000, 15_500, 600, true);
+}
+
+/// More due rows than the reader hands over, and enough attempts (39,872) for
+/// their size limit.
+#[test]
+fn a_told_pass_changes_the_same_rows_when_the_lists_are_full() {
+    same_passes(4_000, 400, 300, 40_100, true);
 }
 
 /// A replica can lag behind the write, so any candidate may be out of date.
@@ -156,7 +166,7 @@ fn a_told_pass_changes_the_same_rows_above_both_caps() {
 fn candidates_that_are_not_due_change_nothing() {
     let directory = tempfile::tempdir().expect("owned fixture");
     let conn = current(&directory, "store.db");
-    seed(&conn, 300, 100, 100);
+    seed(&conn, 300, 100, 100, 600);
     for pass in 0..20 {
         let due = candidates(&conn, NOW + pass).expect("the command is installed");
         run(&conn, UPKEEP_SQL, &due);
@@ -324,12 +334,26 @@ fn the_startup_check_does_not_see_the_upkeep_command() {
     }
 }
 
-/// Where the command is not installed there is nothing to tell it.
+/// The first command is used unless the whole command, and both indexes it
+/// names, are installed word for word.
 #[test]
-fn a_store_without_the_command_keeps_the_first_one() {
+fn an_incomplete_command_is_not_used() {
     let directory = tempfile::tempdir().expect("owned fixture");
     let conn = current(&directory, "store.db");
-    conn.execute_batch("DROP TABLE queue_upkeep_commands")
-        .expect("an older catalogue");
-    assert_eq!(candidates(&conn, NOW), None);
+    assert!(candidates(&conn, NOW).is_some());
+    for older in [
+        "DROP TABLE queue_upkeep_commands",
+        "DROP TRIGGER queue_upkeep_command",
+        "DROP TRIGGER queue_upkeep_command;
+         CREATE TRIGGER queue_upkeep_command AFTER INSERT ON queue_upkeep_commands BEGIN SELECT 1; END",
+        "DROP INDEX background_job_waiters_settled_at",
+        "DROP INDEX background_jobs_settled_at;
+         CREATE INDEX background_jobs_settled_at ON background_jobs(updated_at_ms)",
+    ] {
+        conn.execute_batch(&format!("SAVEPOINT older; {older}"))
+            .expect("an older catalogue");
+        assert_eq!(candidates(&conn, NOW), None, "{older}");
+        conn.execute_batch("ROLLBACK TO older; RELEASE older")
+            .expect("the current catalogue");
+    }
 }
