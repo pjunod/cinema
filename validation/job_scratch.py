@@ -14,7 +14,8 @@ run first removes the scratch of dead jobs of the same runner.
 Dead means the kernel says so. A scratch directory holds a lock file, and the
 command and every process it starts inherit the lock. The lock is free only
 once all of them are gone, however they died. There is no age limit to outrun
-and no process id to be reused. docs/ci/RUNNER-JOB-LEFTOVERS.md has the rest.
+and no process id to be reused. A Python program in between must start its own
+children with `close_fds=False`, or they lose the lock. docs/ci/RUNNER-JOB-LEFTOVERS.md has the rest.
 """
 from __future__ import annotations
 
@@ -29,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 
-from validation.workspace_rust_partitions import require_custody_filesystem
+from validation.custody_filesystem import require_custody_filesystem
 
 PREFIX = '.plurx-cluster-scratch.'
 # A directory gets PREFIX only once its lock is held, so a sweep can never see
@@ -46,10 +47,19 @@ def report(message):
 
 def candidates(workspace):
     """Scratch directories in this workspace and in the runner's other ones."""
-    found = list(workspace.glob(PREFIX + '*'))
+    workspaces = [workspace]
     if workspace.name == HOST_WORKSPACE:
-        found += workspace.parent.parent.glob(f'*/{HOST_WORKSPACE}/{PREFIX}*')
-    return sorted(set(found))
+        workspaces += (job / HOST_WORKSPACE for job in entries(workspace.parent.parent))
+    return sorted({entry for each in workspaces for entry in entries(each)
+                   if entry.name.startswith(PREFIX)})
+
+
+def entries(directory):
+    """List a directory. The runner may be deleting it, and that is not our failure."""
+    try:
+        return list(directory.iterdir())
+    except OSError:
+        return []
 
 
 def lock_if_dead(directory):
@@ -70,22 +80,22 @@ def lock_if_dead(directory):
 
 
 def remove(directory):
-    """Delete scratch, keeping the lock file until the rest is gone.
+    """Delete as much scratch as possible, and its lock file only with the rest.
 
-    A removal cut short then leaves a directory a later sweep still knows.
+    What cannot be deleted then stays recognizable to a later sweep.
     """
-    try:
-        for entry in directory.iterdir():
-            if entry.name == LOCK:
-                continue
-            if entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry)
-            else:
+    for entry in entries(directory):
+        if entry.name == LOCK:
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
                 entry.unlink()
-        shutil.rmtree(directory)
-    except OSError as error:
-        report(f'could not remove {directory}: {error}')
+    if any(entry.name != LOCK for entry in entries(directory)):
+        report(f'could not remove all of {directory}')
         return False
+    shutil.rmtree(directory, ignore_errors=True)
     return True
 
 

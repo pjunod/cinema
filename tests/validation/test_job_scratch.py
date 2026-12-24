@@ -111,6 +111,62 @@ class JobScratchCase(unittest.TestCase):
         self.wait_for(lambda: self.sweep(self.second) or not self.scratch(self.first))
         self.assertEqual(self.scratch(self.first), [])
 
+    def test_the_coverage_capture_passes_the_lock_on_to_cargo(self):
+        # Python closes inherited descriptors in its children unless told not
+        # to, and the coverage run puts a Python process above cargo.
+        cargo = self.work / 'bin/cargo'
+        cargo.parent.mkdir()
+        cargo.write_text('#!/bin/sh\necho $$ > "$CARGO_STARTED"\nexec sleep 60\n')
+        cargo.chmod(0o755)
+        started = self.first / 'cargo'
+        directory, descriptor = job_scratch.create(self.first)
+        capture = subprocess.Popen(
+            [sys.executable, '-m', 'validation.coverage_profiles', 'capture', '--work', str(self.work), '--', 'test'],
+            cwd=ROOT, pass_fds=(descriptor,), start_new_session=True,
+            env={**os.environ, 'CARGO_STARTED': str(started),
+                 'PATH': f'{cargo.parent}{os.pathsep}{os.environ["PATH"]}'})
+        self.addCleanup(capture.wait)
+        self.addCleanup(self.kill_group, capture.pid)
+        os.close(descriptor)
+        self.wait_for(lambda: started.exists() and started.read_text().strip())
+        capture.kill()
+        capture.wait()
+        self.assertEqual(self.sweep(self.second), [])
+        self.assertTrue(directory.exists())
+        self.kill_group(capture.pid)
+        self.wait_for(lambda: self.sweep(self.second) or not directory.exists())
+
+    def test_what_cannot_be_deleted_stays_known_and_the_rest_goes(self):
+        directory, descriptor = job_scratch.create(self.first)
+        os.close(descriptor)
+        stuck = directory / 'tmp/stuck'
+        stuck.mkdir()
+        (stuck / 'file').touch()
+        (directory / 'tmp/database').touch()
+        stuck.chmod(0o500)
+        self.addCleanup(lambda: stuck.exists() and stuck.chmod(0o700))
+        if os.getuid() == 0:
+            self.skipTest('root deletes it anyway')
+        self.assertEqual(self.sweep(self.second), [])
+        self.assertFalse((directory / 'tmp/database').exists())
+        stuck.chmod(0o700)
+        self.assertEqual(self.sweep(self.second), [directory])
+
+    def test_a_workspace_that_vanishes_mid_scan_does_not_fail_the_job(self):
+        real = Path.iterdir
+
+        def iterdir(path):
+            if path == self.first:
+                raise FileNotFoundError(path)
+            return real(path)
+
+        with mock.patch.object(Path, 'iterdir', iterdir):
+            self.assertEqual(self.run_quietly([sys.executable, '-c', 'pass'], self.second), 0)
+
+    def test_the_helper_runs_on_a_python_without_tomllib(self):
+        script = ('import sys; sys.modules["tomllib"] = None; import validation.job_scratch')
+        subprocess.run([sys.executable, '-c', script], cwd=ROOT, check=True)
+
     def test_a_polite_stop_reaches_the_command_before_the_scratch_goes(self):
         script = ('import os, signal, sys, pathlib; '
                   f'out = pathlib.Path({str(self.first / "stopped")!r}); '

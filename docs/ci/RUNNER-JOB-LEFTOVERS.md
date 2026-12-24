@@ -14,7 +14,7 @@ within budget while it filled.
 |---|---|---|---|
 | Container job workspace | Docker volumes `<32 hex>` and `<32 hex>-env` | 47 G on `gha-lab6-general-02` (one volume 36 G), 13 G on lab5, 6 G on `gha-lab4-general-01` | the Linux janitor, every pass |
 | Apple job simulators | the runner user's `CoreSimulator/Devices` | 10 G of `gha-maca-apple-01`'s last 11 G | the macOS janitor, while that user's runners are idle |
-| Cluster test databases | `/tmp/.tmp*` of a host-mode job, until 2026-12-24 | 2.7 G on x1e, 2026-12-24 | the runner, with the job's workspace; after a killed runner, the next cluster job |
+| Cluster test databases | `/tmp/.tmp*` of a host-mode job | 2.7 G on x1e, 2026-12-24 | for wrapped jobs (below), the job or its runner, else the next wrapped job |
 
 ## Container job workspace volumes
 
@@ -67,8 +67,8 @@ in a temporary directory. Two things left those behind in the host's `/tmp`:
 On x1e `/tmp` is a tmpfs, so 2.7 G of leftovers counted as memory. On
 2026-12-24 a Rust archive build beside them ran out of it (job 215149).
 
-[`validation/job_scratch.py`](../../validation/job_scratch.py) now runs those
-commands. It points `TMPDIR` at `.plurx-cluster-scratch.*` in the job's
+[`validation/job_scratch.py`](../../validation/job_scratch.py) now runs the voter and
+learner roles, the lineage job and the Store backstop. It points `TMPDIR` at `.plurx-cluster-scratch.*` in the job's
 workspace, refuses a tmpfs, and deletes the directory when the command ends.
 After a cancel the runner deletes it with the workspace.
 
@@ -78,6 +78,15 @@ scratch can be told apart: the command and everything it starts hold a kernel
 lock on it. The next cluster job on that runner removes each scratch directory
 whose lock is free. It touches nothing else in the workspace, and never a
 directory whose job still has a process.
+
+Two `ci.yml` jobs still use the host's `/tmp`: `cluster_topology`, whose
+harness starts smaller clusters, and `cluster_store_legacy`, which runs the
+lineage test when a branch is dispatched without a promotion. Other modules
+pin the exact text of both steps, so wrapping them is a separate change.
+
+A Python program between the wrapper and a cluster must start its children
+with `close_fds=False`, as `validation.coverage_profiles` does. Python drops
+the lock from them otherwise.
 
 A new job that puts a cluster on disk should run it the same way:
 
