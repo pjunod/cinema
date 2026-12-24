@@ -173,26 +173,12 @@ are rejected before traversal. Windows uses the repository's private-path ACL he
 at creation; Windows compilation and physical ACL acceptance are not claimed
 by this milestone.
 
-A generated certificate also names `cluster.advertise_host` when that is set,
-because the node's client origin does
-([Cluster ingress, drain, and recovery](#cluster-ingress-drain-and-recovery)).
-The stored `sans` do not show it; the active certificate's names do, and its
-common name records it. Setting, changing or clearing `advertise_host` later
-never stops HTTPS and never replaces the certificate; adding or removing a
-stored SAN still requires replacement. When the client origin is this HTTPS
-listener and a generated certificate does not name its host, the node logs a
-warning with the remedy at startup. The host of `cluster.client_url` is not
-added by itself: list it in `sans`.
-
-Generated certificates retain the exact leaf and key through restart and
-off/on. They last 365 days and never renew silently. If expiry or SAN changes
-require replacement, stop the service, edit stored SANs and any controlling
-environment value, increment the local revision, securely back up and remove
-`https/identity.pem`, then restart. Removing only the identity recreates the
-stored SANs plus the current `cluster.advertise_host`. Verify the replacement public fingerprint and explicitly
-re-trust its certificate. Never install or distribute the combined private
-bundle as a public trust certificate; the admin download exports only
-the loaded public chain. Supplied renewals are loaded on restart.
+Generated certificates last 365 days, survive restart and off/on unchanged and
+never renew silently. The names they carry and how to replace one:
+[CLIENT-INGRESS-ORIGINS.md](cluster/CLIENT-INGRESS-ORIGINS.md#the-generated-certificate).
+Never distribute the combined private bundle as a public trust certificate;
+the admin download exports only the loaded public chain. Supplied renewals are
+loaded on restart.
 
 To recover from enabled TLS with broken material, stop the service, set
 `PLURX_HTTPS_ENABLED=false`, and restart using existing HTTP. Repair intent
@@ -1754,9 +1740,8 @@ same check the moment the voters move ahead of *it*, and the same fix applies �
 move the learner forward. Either way the fix is forward, so keep the voters at
 or ahead of every learner.
 
-The same order covers additions that do not raise the schema version. A learner
-that needs a membership table or column no voter has installed yet refuses to
-start and names it in a warning; it too starts once a voter is upgraded.
+The same order covers
+[tables added without a schema bump](cluster/CLIENT-INGRESS-ORIGINS.md#upgrade-order).
 
 ### Measuring page-route latency
 
@@ -2809,41 +2794,14 @@ deployed; do not infer a tighter absolute SLO from local stopwatch output.
 
 Ready-to-adapt HAProxy, keepalived, and Kubernetes Service/Ingress examples
 live in [`deploy/cluster-routing/`](../deploy/cluster-routing). All three use
-`/readyz`, not `/healthz`, for new traffic. Configure each voter's
-`cluster.artwork_url` as its node-specific base for other nodes even when
+`/readyz`, not `/healthz`, for new traffic. Set each voter's
+`cluster.artwork_url` to its node-specific base for other nodes, even when
 `cluster.join_url` names the shared VIP or proxy.
 
-`GET /api/v1/cluster/ingress` gives signed-in native clients the origins they
-can use when one node is down: the answering voter first, then the other
-committed voters heard from recently, at most eight, each with its host name.
-Learners are never listed. Every node publishes its own **client origin** when
-it starts:
-
-- `cluster.client_url`, when set: an http(s) origin with no path;
-- otherwise, with HTTPS enabled, `https://<advertise_host>:<HTTPS port>`, where
-  the port is `PLURX_HTTPS_REDIRECT_PORT` when that is set;
-- otherwise `http://<advertise_host>:<server port>`.
-
-An `advertise_host` that forms no valid origin publishes nothing and logs a
-warning at startup.
-
-A node with neither `client_url` nor `advertise_host` publishes nothing and is
-not listed. Set `client_url` when clients reach the node by another name or
-port than the cluster does — `advertise_host` is a container name, a private
-interface or a management VLAN, the HTTP port is remapped, or a supplied
-certificate names something else. A change to any of these, HTTPS included,
-takes effect at the node's next restart. `cluster.artwork_url` is no longer
-given to clients.
-
-```toml
-[cluster]
-advertise_host = "10.42.1.5"
-client_url = "https://media1.lan:32443"
-```
-
-The list is never given to an unauthenticated caller: `/api/v1/server`, which
-clients probe without a credential to identify an unknown server, does not
-carry it.
+`GET /api/v1/cluster/ingress` gives signed-in apps the voters they can use when
+one node is down. Set `cluster.client_url` when apps reach a node by another
+name or port than the cluster does:
+[CLIENT-INGRESS-ORIGINS.md](cluster/CLIENT-INGRESS-ORIGINS.md).
 
 Cluster features: [CLUSTER-FEATURE-VISIBILITY.md](cluster/CLUSTER-FEATURE-VISIBILITY.md).
 
@@ -3483,7 +3441,7 @@ membership addresses and token-file paths are intentionally file-only:
 | — | `cluster.advertise_host` | empty | Host or IP placed in committed peer records and the explicit membership-listener opt-in. Leave empty for an ordinary one-voter install; set it on every joining node. A sole voter whose committed address differs from this value performs one crash-recoverable local metadata readdress on restart, then its authenticated heartbeat reconciles the preserved roster row. Once any peer or remote membership exists, changing the advertised host or either listener port is refused until an online membership-reconfiguration path exists |
 | — | `cluster.join_url` | `http://<advertise_host>:<server port>` | Public plurxd base URL a fresh node uses to redeem/finalize its one-time token. Set the HTTPS proxy URL when applicable |
 | — | `cluster.artwork_url` | `http://<advertise_host>:<server port>` | Node-specific public plurxd base peers use to recover local artwork. Set an explicit per-node URL when `join_url` names a shared proxy or load balancer |
-| — | `cluster.client_url` | derived from `advertise_host` | Origin household clients use for this node, listed by `GET /api/v1/cluster/ingress`. Default: `https://<advertise_host>:<visible HTTPS port>` with HTTPS enabled, else `http://<advertise_host>:<server port>`; nothing when `advertise_host` is empty |
+| — | `cluster.client_url` | derived from `advertise_host` | Origin apps use for this node: [CLIENT-INGRESS-ORIGINS](cluster/CLIENT-INGRESS-ORIGINS.md) |
 | — | `cluster.join_token_file` | empty | Owner-only file containing one token on a fresh joining node. Empty bootstraps or reopens; a successful join deletes it |
 | `PLURX_CONFIG` | — | — | Explicit config-file path (must exist if set) |
 | `PLURX_COPY_MEMORY_BUDGET` | — | ⅛ of node memory | Bytes this node's verified copies may hold in plurxd's heap at once (not FFmpeg children; per node). Admission, growth and refusal: [COPY-MEMORY-BUDGET](server/COPY-MEMORY-BUDGET.md) |
