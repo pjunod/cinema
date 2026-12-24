@@ -1291,7 +1291,7 @@ async fn unknown_and_unreadable_records_are_shown_and_can_be_discarded() {
     pass(&a).await;
     assert_eq!(
         jobs(&a).await.expect("records"),
-        [unknown.clone()],
+        std::slice::from_ref(&unknown),
         "an undecodable record holds up no other"
     );
     let answer = status(&b).await.expect("status");
