@@ -126,10 +126,12 @@ effort-rust-check: fmt-check spike-lock-check standalone-graph-check # Compile s
 # The fast lane's Rust gate. One all-target Clippy pass type-checks everything
 # `cargo check --all-targets` does (clippy-driver is rustc plus lints), so the
 # separate check pass the lane used to run first compiled the workspace twice.
+# The workspace pass turns on cluster-integration-tests, which includes cluster:
+# some Linux tests build only with it, and nothing else on a PR compiles them.
 .PHONY: fast-rust-gate
 fast-rust-gate: fmt-check spike-lock-check standalone-graph-check # Run Clippy for standalone, clustered workspace and vendored Hiqlite
 	$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings
-	$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster -- -D warnings
+	$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster-integration-tests -- -D warnings
 	$(MAKE) hiqlite-vendor-clippy
 
 .PHONY: bans-check license-check lint
