@@ -381,7 +381,7 @@ class InstallerCase(unittest.TestCase):
     def test_a_macos_start_slower_than_the_ordinary_wait_completes_while_its_process_lives(self):
         result = self.slow_macos_start(answers_after=5, pids="4242", env={})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("the server is still starting (process 4242, 2s so far)", result.stdout)
+        self.assertRegex(result.stdout, r"the server is still starting \(process 4242, \d+s so far\)")
         self.assertIn("ready:", result.stdout)
         self.assertNotIn("did not become ready", result.stderr)
 
@@ -396,6 +396,17 @@ class InstallerCase(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("server was still starting after 4s", result.stderr)
         self.assertNotIn("ready:", result.stdout)
+
+    def test_a_macos_start_whose_job_launchd_does_not_know_still_names_the_log(self):
+        self.host.stub("curl", "exit 7\n")
+        self.host.stub("launchctl", '[ "$1" = print ] && exit 113; exit 0\n')
+        result = self.host.run(
+            "macos", "--binary", str(self.host.fake_binary), "--prefix", str(self.tmp / "macos"),
+            "--ffmpeg-archive", str(self.host.fake_binary), env={"PLURX_INSTALL_READY_TIMEOUT": "2"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not become ready within 2s", result.stderr)
+        self.assertIn("Library/Logs/plurxd.log", result.stderr)
 
     def test_linux_uninstall_removes_the_service_and_keeps_the_data(self):
         self.host.stub("systemctl", "")

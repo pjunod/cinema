@@ -423,27 +423,29 @@ http_get() {
 ready_timeout=${PLURX_INSTALL_READY_TIMEOUT:-60}
 starting_timeout=${PLURX_INSTALL_STARTING_TIMEOUT:-600}
 launchd_pid() {
-  launchctl print "$1" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\)[[:space:]]*$/\1/p' | head -n 1
+  # No job loaded, or no process, is an empty answer.
+  { launchctl print "$1" 2>/dev/null || true; } | sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\)[[:space:]]*$/\1/p' | head -n 1 || true
 }
 wait_ready() {
-  local port=$1 log=$2 job=${3:-} tries=0 url followed="" pid
+  local port=$1 log=$2 job=${3:-} began=$SECONDS waited url followed="" pid notice=0
   url="http://127.0.0.1:$port"
   [ "$dry_run" = 1 ] && { say "would wait for $url/readyz"; return; }
   say "waiting for $url/readyz"
   while ! http_get "$url/readyz" >/dev/null 2>&1; do
-    tries=$((tries + 1))
-    if [ "$tries" -ge "$ready_timeout" ]; then
+    waited=$((SECONDS - began))
+    if [ "$waited" -ge "$ready_timeout" ]; then
       pid=""
       [ -z "$job" ] || pid=$(launchd_pid "$job")
       if [ -n "$followed" ] && [ "$pid" != "$followed" ]; then
         die "server process $followed ended before it became ready; read: $log"
       elif [ -z "$pid" ]; then
         die "server did not become ready within ${ready_timeout}s; read: $log"
-      elif [ "$tries" -ge "$starting_timeout" ]; then
+      elif [ "$waited" -ge "$starting_timeout" ]; then
         die "server was still starting after ${starting_timeout}s; read: $log"
       fi
-      if [ -z "$followed" ] || [ $(((tries - ready_timeout) % 30)) = 0 ]; then
-        say "the server is still starting (process $pid, ${tries}s so far); waiting for it to become ready"
+      if [ "$waited" -ge "$notice" ]; then
+        say "the server is still starting (process $pid, ${waited}s so far); waiting for it to become ready"
+        notice=$((waited + 30))
       fi
       followed=$pid
     fi

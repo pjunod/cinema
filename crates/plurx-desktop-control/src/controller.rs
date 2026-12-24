@@ -11,6 +11,7 @@ use crate::{
 };
 use std::{
     ffi::OsStr,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -264,7 +265,9 @@ pub(crate) fn authorize_start(store: &TransactionStore, j: &mut JournalV1) -> Re
     let me = process::inspect(std::process::id())?;
     j.worker_pid = Some(me.pid);
     j.worker_generation = Some(me.generation);
-    j.start_permit_expires = Some(crate::unix_time()?.saturating_add(90));
+    // The permit covers the whole wait it authorizes. The guard also requires
+    // this worker to be alive, and every end of the wait withdraws the permit.
+    j.start_permit_expires = Some(crate::unix_time()?.saturating_add(STARTING_WAIT.as_secs() + 30));
     store.save(j)
 }
 /// What an authenticated daemon's identity says about the start being waited for.
@@ -326,8 +329,10 @@ const STARTING_NOTICE: Duration = Duration::from_secs(30);
 enum StartView {
     /// The supervisor's process, with nothing yet showing it is the wrong one.
     Alive(process::KernelProcess),
-    /// The supervisor has no process, or the one it has is not the expected daemon.
-    Failed,
+    /// The supervisor has no process.
+    Gone,
+    /// The supervisor's process is not the daemon this start was for.
+    Wrong,
     /// The supervisor could not be asked this time.
     Unknown,
 }
@@ -342,11 +347,18 @@ enum StartVerdict {
 /// proves to be the wrong daemon, or at `STARTING_WAIT`.
 #[derive(Debug, Default)]
 struct StartWait {
+    /// What the last answered look inside `READY_WAIT` showed.
+    seen: Option<process::KernelProcess>,
     followed: Option<process::KernelProcess>,
 }
 impl StartWait {
     fn after(&mut self, elapsed: Duration, view: StartView) -> StartVerdict {
         if elapsed < READY_WAIT {
+            match view {
+                StartView::Alive(now) => self.seen = Some(now),
+                StartView::Gone | StartView::Wrong => self.seen = None,
+                StartView::Unknown => (),
+            }
             return StartVerdict::Wait;
         }
         if elapsed >= STARTING_WAIT {
@@ -356,20 +368,35 @@ impl StartWait {
             )));
         }
         match (view, &self.followed) {
-            (StartView::Unknown, Some(_)) => StartVerdict::Wait,
             (StartView::Alive(now), Some(followed)) if now == *followed => StartVerdict::Wait,
             (StartView::Alive(now), None) => {
                 self.followed = Some(now);
                 StartVerdict::Wait
             }
-            (StartView::Alive(_) | StartView::Failed, Some(followed)) => {
+            (StartView::Alive(_) | StartView::Gone, Some(followed)) => {
                 StartVerdict::GiveUp(Some(format!(
                     "the server process {} ended before it became ready",
                     followed.pid
                 )))
             }
-            (StartView::Failed | StartView::Unknown, None) => StartVerdict::GiveUp(None),
+            // One unanswered query, as a busy machine gives, decides nothing
+            // while the last answer showed a process.
+            (StartView::Unknown, followed) if followed.is_some() || self.seen.is_some() => {
+                StartVerdict::Wait
+            }
+            (StartView::Gone | StartView::Wrong | StartView::Unknown, _) => {
+                StartVerdict::GiveUp(None)
+            }
         }
+    }
+}
+/// A daemon that cannot be bound is not reachable yet, unless the refusal says
+/// the socket or its peer is not the supervisor's process.
+fn view_after_refusal(view: StartView, refusal: &Error) -> StartView {
+    if refusal.code == ErrorCode::IdentityMismatch && matches!(view, StartView::Alive(_)) {
+        StartView::Wrong
+    } else {
+        view
     }
 }
 
@@ -390,38 +417,32 @@ fn wait_bound_ready(
     let mut wait = StartWait::default();
     let mut noticed = READY_WAIT;
     loop {
-        let observed = supervisor::observe(i);
-        let mut view = match &observed {
-            Ok(observed) => observed
-                .process
-                .clone()
-                .map_or(StartView::Failed, StartView::Alive),
-            Err(_) => StartView::Unknown,
+        let unverified = |error: &Error| {
+            format!(
+                "could not verify the daemon through native control: {}",
+                error.message
+            )
         };
-        let detail = match observed.and_then(|observed| BoundDaemon::connect_observed(i, observed))
-        {
-            Ok(bound) => match readiness(
-                &i.current_version,
-                expected_commit,
-                j.expected_node_id.as_deref(),
-                &bound.identity,
-            ) {
-                Readiness::Ready => return Ok(bound),
-                Readiness::Starting(problem) => problem.to_string(),
-                Readiness::Wrong(problem) => {
-                    view = StartView::Failed;
-                    problem.to_string()
+        let (view, detail) = match supervisor::observe(i) {
+            Err(error) => (StartView::Unknown, unverified(&error)),
+            Ok(observed) => {
+                let view = observed
+                    .process
+                    .clone()
+                    .map_or(StartView::Gone, StartView::Alive);
+                match BoundDaemon::connect_observed(i, observed) {
+                    Ok(bound) => match readiness(
+                        &i.current_version,
+                        expected_commit,
+                        j.expected_node_id.as_deref(),
+                        &bound.identity,
+                    ) {
+                        Readiness::Ready => return Ok(bound),
+                        Readiness::Starting(problem) => (view, problem.to_string()),
+                        Readiness::Wrong(problem) => (StartView::Wrong, problem.to_string()),
+                    },
+                    Err(error) => (view_after_refusal(view, &error), unverified(&error)),
                 }
-            },
-            Err(error) => {
-                // Anything else is a daemon that cannot be reached yet.
-                if error.code == ErrorCode::IdentityMismatch {
-                    view = StartView::Failed;
-                }
-                format!(
-                    "could not verify the daemon through native control: {}",
-                    error.message
-                )
             }
         };
         let elapsed = started.elapsed();
@@ -433,8 +454,10 @@ fn wait_bound_ready(
             return Err(supervisor::explain_failed_start(i, detail));
         }
         if let Some(followed) = wait.followed.as_ref().filter(|_| elapsed >= noticed) {
-            // The only output of a wait that can last minutes; stdout carries the response.
-            eprintln!(
+            // The only output of a wait that can last minutes; stdout carries
+            // the response. Whoever was reading may be gone, and the wait goes on.
+            let _ = writeln!(
+                std::io::stderr(),
                 "The server is still starting (process {}, {} s so far); waiting for it to become ready.",
                 followed.pid,
                 elapsed.as_secs()
@@ -1182,7 +1205,6 @@ mod readiness_tests {
             wait.after(LATE, StartView::Alive(daemon(7))),
             StartVerdict::Wait
         );
-        // One unanswered supervisor query on a busy machine ends nothing.
         assert_eq!(wait.after(LATE, StartView::Unknown), StartVerdict::Wait);
         assert_eq!(
             wait.after(
@@ -1199,10 +1221,10 @@ mod readiness_tests {
 
     #[test]
     fn a_start_with_no_process_fails_at_the_ordinary_wait() {
-        for view in [StartView::Failed, StartView::Unknown] {
+        for last in [StartView::Gone, StartView::Wrong] {
             let mut wait = StartWait::default();
             // Launch races and a supervisor's own second attempt stay inside it.
-            assert_eq!(wait.after(EARLY, StartView::Failed), StartVerdict::Wait);
+            assert_eq!(wait.after(EARLY, StartView::Gone), StartVerdict::Wait);
             assert_eq!(
                 wait.after(EARLY, StartView::Alive(daemon(7))),
                 StartVerdict::Wait
@@ -1211,13 +1233,68 @@ mod readiness_tests {
                 wait.after(EARLY, StartView::Alive(daemon(8))),
                 StartVerdict::Wait
             );
-            assert_eq!(wait.after(READY_WAIT, view), StartVerdict::GiveUp(None));
+            assert_eq!(
+                wait.after(READY_WAIT, last.clone()),
+                StartVerdict::GiveUp(None)
+            );
+            // Nothing was alive at the last answer, so silence proves nothing.
+            let mut wait = StartWait::default();
+            assert_eq!(wait.after(EARLY, last), StartVerdict::Wait);
+            assert_eq!(
+                wait.after(READY_WAIT, StartView::Unknown),
+                StartVerdict::GiveUp(None)
+            );
         }
     }
 
     #[test]
+    fn an_unanswered_supervisor_query_as_the_ordinary_wait_ends_does_not_fail_a_live_start() {
+        let mut wait = StartWait::default();
+        assert_eq!(
+            wait.after(EARLY, StartView::Alive(daemon(7))),
+            StartVerdict::Wait
+        );
+        assert_eq!(wait.after(EARLY, StartView::Unknown), StartVerdict::Wait);
+        assert_eq!(
+            wait.after(READY_WAIT, StartView::Unknown),
+            StartVerdict::Wait
+        );
+        assert_eq!(
+            wait.after(LATE, StartView::Alive(daemon(7))),
+            StartVerdict::Wait
+        );
+        assert_eq!(wait.followed, Some(daemon(7)));
+    }
+
+    #[test]
+    fn a_followed_process_that_is_not_this_starts_daemon_ends_the_wait_as_wrong_not_as_ended() {
+        let mut wait = StartWait::default();
+        assert_eq!(
+            wait.after(READY_WAIT, StartView::Alive(daemon(7))),
+            StartVerdict::Wait
+        );
+        assert_eq!(
+            wait.after(LATE, StartView::Wrong),
+            StartVerdict::GiveUp(None)
+        );
+        let alive = StartView::Alive(daemon(7));
+        let mismatch = Error::new(ErrorCode::IdentityMismatch, "peer");
+        let closed = Error::new(ErrorCode::Unavailable, "not listening");
+        assert_eq!(
+            view_after_refusal(alive.clone(), &mismatch),
+            StartView::Wrong
+        );
+        assert_eq!(view_after_refusal(alive.clone(), &closed), alive);
+        // With no process there is nothing to call wrong.
+        assert_eq!(
+            view_after_refusal(StartView::Gone, &mismatch),
+            StartView::Gone
+        );
+    }
+
+    #[test]
     fn a_followed_start_fails_as_soon_as_its_process_ends_or_is_replaced() {
-        for view in [StartView::Failed, StartView::Alive(daemon(8))] {
+        for view in [StartView::Gone, StartView::Alive(daemon(8))] {
             let mut wait = StartWait::default();
             assert_eq!(
                 wait.after(READY_WAIT, StartView::Alive(daemon(7))),
