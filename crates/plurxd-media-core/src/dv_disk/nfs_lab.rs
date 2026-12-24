@@ -89,16 +89,23 @@ async fn nfs_client() {
         }
         "how" => {
             let parent = directory(&folder);
-            // No such name: an empty answer of the filesystem, not a move.
-            let none = c"no such film";
+            // A file that is there: for any other, the answer may be that.
+            let names = [c"refused", c"not refused"];
+            let paths = names.map(|name| folder.join(name.to_str().expect("UTF-8")));
+            std::fs::write(&paths[0], b"").expect("empty file");
             let refusal = rename_noreplace_raw(
                 parent.as_raw_fd(),
-                &none.to_owned(),
+                &names[0].to_owned(),
                 parent.as_raw_fd(),
-                &c"nor this".to_owned(),
+                &names[1].to_owned(),
             );
+            let moved = paths[1].exists();
+            for path in &paths {
+                let _ = std::fs::remove_file(path);
+            }
             let moves = how_films_move(&attach(&folder).file, &loss).await;
             say(json!({
+                "moved": moved,
                 "refusal": refusal.err().and_then(|error| error.raw_os_error()),
                 "nfs": link_move::on_nfs(parent.as_raw_fd()).expect("filesystem"),
                 "moves": moves.map_or_else(|error| error, |moves| format!("{moves:?}")),
@@ -140,7 +147,7 @@ async fn nfs_client() {
                 .iter()
                 .filter_map(|name| std::fs::File::open(name).ok())
                 .collect();
-            for prefix in [".plurx-parked-", ".plurx-move."] {
+            for prefix in [".plurx-parked-", ".plurx-settled-", ".plurx-move."] {
                 for name in film.in_scratch(prefix) {
                     held.extend(std::fs::File::open(name).ok());
                 }
@@ -153,6 +160,27 @@ async fn nfs_client() {
         "names" => {
             let names = link_move::lab::names(directory(&folder).as_raw_fd()).expect("listing");
             say(json!({"names": names}));
+        }
+        // List again and again, while one file gets one name after another.
+        "watch" => {
+            let parent = directory(&folder);
+            let mut seen: Vec<(String, u64)> = Vec::new();
+            let mut listings = 0_u64;
+            let time = Duration::from_millis(order["milliseconds"].as_u64().expect("time"));
+            say(json!({"watching": true}));
+            let started = std::time::Instant::now();
+            while started.elapsed() < time {
+                let names = link_move::lab::names(parent.as_raw_fd()).expect("listing");
+                listings += 1;
+                let mut names = names.into_iter().map(|(name, _)| name);
+                if let Some(name) = names.find(|name| name.starts_with("tick-")) {
+                    match seen.last_mut() {
+                        Some((last, times)) if *last == name => *times += 1,
+                        _ => seen.push((name, 1)),
+                    }
+                }
+            }
+            say(json!({"seen": seen, "listings": listings}));
         }
         // Link by the open film after the other client took away its name.
         "link held" => {

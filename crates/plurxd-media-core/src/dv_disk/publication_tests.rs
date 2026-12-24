@@ -949,6 +949,10 @@ async fn no_outdated_answer_costs_the_original() {
         (".plurx-parked-", TheOriginal, true),
         (".plurx-parked-", Nothing, false),
         (".plurx-parked-", Nothing, true),
+        (".plurx-settled-", TheOriginal, false),
+        (".plurx-settled-", TheOriginal, true),
+        (".plurx-settled-", Nothing, false),
+        (".plurx-settled-", Nothing, true),
         (".plurx-move.", TheOriginal, true),
         (".plurx-move.", Nothing, false),
         (".plurx-move.", Nothing, true),
@@ -1277,6 +1281,209 @@ async fn a_node_clears_only_its_own_record() {
     conversion.finish(true, outcome, "afterwards").await;
 }
 
+/// The row of a film that was put back is held, and the user deletes the film.
+/// No later pass brings it back, wherever the publication had stopped.
+#[tokio::test]
+async fn a_film_that_its_user_deleted_stays_deleted() {
+    let mut deleted = 0;
+    for step in 0.. {
+        let conversion = Conversion::new(true).await;
+        let by_links = conversion.by_links();
+        let loss = CancellationToken::new();
+        by_links.filesystem.stop_after(step, &loss);
+        let _ = conversion.publish_until(&loss).await;
+        assert!(by_links.filesystem.take_over());
+        let case = format!("stopped at step {step}");
+        let none = CancellationToken::new();
+        finish_interrupted_move(&conversion.file, &none)
+            .await
+            .expect(&case);
+        return_unpublished_original(&conversion.file, OTHER_NODE, &none)
+            .await
+            .expect(&case);
+        if std::fs::read(&conversion.source).expect("film") != conversion.original {
+            break;
+        }
+        std::fs::remove_file(&conversion.source).expect("deleted by the user");
+        let kept = !conversion.originals().is_empty();
+        for _ in 0..3 {
+            let _ = conversion.take_over().await;
+            assert!(!conversion.source.exists(), "{case}: next pass");
+        }
+        cleanup_after_failure(&conversion.file, &none).await;
+        assert!(!conversion.source.exists(), "{case}: ended");
+        let known = original_only_aside(&conversion.file).await;
+        assert_eq!(known.is_some(), kept, "{case}");
+        if let Some(known) = known {
+            deleted += 1;
+            assert_eq!(std::fs::read(&known).expect("kept"), conversion.original);
+            assert_eq!(held_original(&conversion.file).await, Some(known));
+        }
+    }
+    assert!(deleted >= 5, "{deleted}");
+}
+
+/// The same after the commit, before the cleanup has run.
+#[tokio::test]
+async fn a_committed_film_that_its_user_deleted_stays_deleted() {
+    for both in [false, true] {
+        let conversion = Conversion::new(true).await;
+        let _by_links = conversion.by_links();
+        conversion.publish().await.expect("published");
+        conversion.finalize().await.expect("finalized");
+        let retained = &conversion.paths.retained_original;
+        std::fs::remove_file(&conversion.source).expect("deleted by the user");
+        if both {
+            std::fs::remove_file(retained).expect("deleted by the user");
+        }
+        for _ in 0..3 {
+            cleanup_after_commit(&conversion.file, OTHER_NODE, &CancellationToken::new()).await;
+            assert!(!conversion.source.exists(), "{both}");
+            assert_eq!(retained.exists(), !both);
+            assert!(!conversion.originals().is_empty(), "{both}");
+        }
+        let known = original_only_aside(&conversion.file).await;
+        assert_eq!(known.is_some(), both);
+    }
+}
+
+/// Another node has settled the name since this one's listing, and then the
+/// user deleted the film.
+#[tokio::test]
+async fn an_outdated_listing_brings_no_deleted_film_back() {
+    let conversion = Conversion::new(true).await;
+    let by_links = conversion.by_links();
+    let loss = CancellationToken::new();
+    by_links.filesystem.stop_after(5, &loss);
+    let _ = conversion.publish_until(&loss).await;
+    assert!(by_links.filesystem.take_over());
+    let none = CancellationToken::new();
+    return_unpublished_original(&conversion.file, OTHER_NODE, &none)
+        .await
+        .expect("returned");
+    let settled = conversion.in_scratch(".plurx-settled-film-").pop();
+    let settled = settled.expect("settled");
+    let parked = settled.to_str().expect("path").replace("settled", "parked");
+    std::fs::remove_file(&conversion.source).expect("deleted by the user");
+    by_links
+        .filesystem
+        .remember(Path::new(&parked), Some(&settled), true);
+    finish_interrupted_move(&conversion.file, &none)
+        .await
+        .expect_err("it cannot tell");
+    assert!(!conversion.source.exists());
+    by_links.filesystem.forget();
+    finish_interrupted_move(&conversion.file, &none)
+        .await
+        .expect("nothing to do");
+    assert!(!conversion.source.exists());
+}
+
+/// A waking node takes the film that another has put back, and its cache still
+/// shows the film's other name. That is no reason to settle what it took, also
+/// if the user has linked the film to somewhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outdated_name_settles_no_film() {
+    for linked_elsewhere in [false, true] {
+        let conversion = Arc::new(Conversion::new(true).await);
+        let elsewhere = conversion.root.join("elsewhere");
+        if linked_elsewhere {
+            std::fs::hard_link(&conversion.source, &elsewhere).expect("link");
+        }
+        let by_links = Arc::new(conversion.by_links());
+        let loss = CancellationToken::new();
+        let runtime = tokio::runtime::Handle::current();
+        by_links.filesystem.meanwhile(2, {
+            let (conversion, by_links) = (Arc::clone(&conversion), Arc::clone(&by_links));
+            let loss = loss.clone();
+            move || {
+                runtime.block_on(async {
+                    let other = CancellationToken::new();
+                    finish_interrupted_move(&conversion.file, &other)
+                        .await
+                        .expect("finished");
+                    return_unpublished_original(&conversion.file, OTHER_NODE, &other)
+                        .await
+                        .expect("returned");
+                });
+                let settled = conversion.in_scratch(".plurx-settled-").pop();
+                let staged = &conversion.paths.staged_original;
+                by_links.filesystem.remember(
+                    staged,
+                    Some(&settled.expect("settled")),
+                    !linked_elsewhere,
+                );
+                by_links.filesystem.stop_after(2, &loss);
+            }
+        });
+        conversion.publish_until(&loss).await.expect_err("stopped");
+        assert!(by_links.filesystem.take_over());
+        by_links.filesystem.forget();
+        assert!(!conversion.source.exists(), "taken");
+        let _ = std::fs::remove_file(elsewhere);
+        let outcome = conversion.take_over().await.expect("published");
+        conversion.finish(true, outcome, "put back").await;
+    }
+}
+
+/// Two nodes put the same film back at once, or one dies while it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_film_is_put_back_once() {
+    for (step, dies) in [(0, false), (1, false), (0, true), (1, true)] {
+        let case = format!("step {step}, dies {dies}");
+        let conversion = Arc::new(Conversion::new(true).await);
+        let by_links = Arc::new(conversion.by_links());
+        conversion.publish().await.expect(&case);
+        // As a waking node leaves it, if it dies there.
+        let parked = conversion.paths.directory.join(".plurx-parked-film-taken");
+        std::fs::rename(&conversion.source, &parked).expect("taken");
+        let loss = CancellationToken::new();
+        if dies {
+            by_links.filesystem.stop_after(step, &loss);
+        } else {
+            let runtime = tokio::runtime::Handle::current();
+            let conversion = Arc::clone(&conversion);
+            by_links.filesystem.meanwhile(step, move || {
+                let none = CancellationToken::new();
+                runtime
+                    .block_on(finish_interrupted_move(&conversion.file, &none))
+                    .expect("put back");
+            });
+        }
+        let _ = finish_interrupted_move(&conversion.file, &loss).await;
+        assert_eq!(by_links.filesystem.take_over(), dies, "{case}");
+        assert!(by_links.filesystem.happened(), "{case}");
+        finish_interrupted_move(&conversion.file, &CancellationToken::new())
+            .await
+            .expect(&case);
+        assert!(conversion.in_scratch(".plurx-parked-").is_empty(), "{case}");
+        conversion.assert_published(&case).await;
+    }
+}
+
+/// Neither film of a committed row has a name but a parked one, and both were
+/// taken from the film's path. The converted one belongs there.
+#[tokio::test]
+async fn a_committed_row_gets_its_converted_film_back() {
+    for names in [["a", "b"], ["b", "a"]] {
+        let conversion = Conversion::new(true).await;
+        let _by_links = conversion.by_links();
+        conversion.publish().await.expect("published");
+        conversion.finalize().await.expect("finalized");
+        for settled in conversion.in_scratch(".plurx-settled-") {
+            std::fs::remove_file(settled).expect("removed");
+        }
+        for (film, name) in [&conversion.source, &conversion.paths.retained_original]
+            .into_iter()
+            .zip(names)
+        {
+            let parked = format!(".plurx-parked-film-{name}");
+            std::fs::rename(film, conversion.paths.directory.join(parked)).expect("taken");
+        }
+        conversion.assert_published("put back").await;
+    }
+}
+
 /// The original has only two parked names left, and both cleaners still see it
 /// in the library. Each is about to delete a different one.
 #[tokio::test(flavor = "multi_thread")]
@@ -1285,7 +1492,7 @@ async fn two_cleaners_never_delete_the_last_two_names() {
         let conversion = Arc::new(Conversion::new(true).await);
         let by_links = Arc::new(conversion.by_links());
         conversion.publish().await.expect("published");
-        let mut parked = conversion.in_scratch(".plurx-parked-");
+        let mut parked = conversion.in_scratch(".plurx-settled-");
         parked.retain(|path| {
             let original = std::fs::read(path).expect("parked") == conversion.original;
             if !original {
@@ -1389,6 +1596,10 @@ async fn an_answer_that_got_lost_costs_no_film() {
             let published = conversion.publish().await;
             assert!(!conversion.originals().is_empty(), "{case}");
             let lost = by_links.filesystem.answer_was_lost();
+            if operation == "rename" && lost {
+                assert!(published.is_ok(), "{case}: the new listing shows it");
+                assert!(conversion.in_scratch(".plurx-move.").is_empty(), "{case}");
+            }
             by_links.filesystem.forget();
             let outcome = match published {
                 Ok(outcome) => outcome,

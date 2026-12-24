@@ -18,14 +18,14 @@ use capacity::{
     MKVMERGE_THREADS, TITLE_SCANNER_THREADS, WORKER_THREADS,
 };
 pub use capacity::{ConversionError, DvDiskCapacity, ToolDemand};
-#[cfg(not(unix))]
-pub use exclusive_rename::finish_interrupted_move;
 pub use exclusive_rename::{
     drop_large_files, film_filesystem, how_films_move, publication_refusal, FilmMoves,
 };
+#[cfg(not(unix))]
+pub use exclusive_rename::{finish_interrupted_move, original_only_aside};
 use exclusive_rename::{return_rehearsed_replacement, undo_placement, PublicationRefusal};
 #[cfg(unix)]
-pub use link_move::finish_interrupted_move;
+pub use link_move::{finish_interrupted_move, original_only_aside};
 pub use verified::{
     held_original, keep_verified_original, replaced_after_rollback, replacement_is_lost,
     return_unpublished_original, rolled_back_film, verified_conversion, verified_source_change,
@@ -1167,7 +1167,7 @@ async fn prepare_fresh_directory(
                 .into());
             }
         }
-        remove_owned_scratch(paths, file, Some(&source), loss).await?;
+        remove_owned_scratch(paths, file, Some(&source), false, loss).await?;
     }
     create_owned_scratch(paths, &ScratchOwner::new(file, source)?).await?;
     Ok(())
@@ -2280,6 +2280,7 @@ async fn remove_owned_scratch(
     paths: &ConversionPaths,
     file: &MediaFile,
     expected_source: Option<&PersistedMediaIdentity>,
+    committed: bool,
     loss: &CancellationToken,
 ) -> Result<(), String> {
     reconcile_cleanup_quarantine(paths, file, loss).await?;
@@ -2287,8 +2288,10 @@ async fn remove_owned_scratch(
         return Ok(());
     }
     let scratch = require_owned_scratch(paths, file, expected_source).await?;
+    #[cfg(not(unix))]
+    let _ = committed;
     #[cfg(unix)]
-    link_move::drop_parked(paths, file, &scratch, loss).await?;
+    link_move::drop_parked(paths, file, &scratch, committed, loss).await?;
     if let Some(why) = may_hold_original(paths, file, &scratch).await? {
         return Err(format!("nothing is removed: {why}"));
     }
@@ -4845,10 +4848,10 @@ async fn rollback_published(
         // replacement was verified. Recording a rollback that can never be
         // carried out would stop every later pass from finishing the commit.
         return Err(match held_original(file).await {
-            Some(_) => {
+            Some(_) if !context.keep_original => {
                 format!("the original's deletion had begun, so it is not restored: {reason}")
             }
-            None => format!("no original is left to roll back to: {reason}"),
+            _ => format!("no original is left to roll back to: {reason}"),
         });
     }
     if context.scratch.owner.rollback_restore.is_none() {
@@ -5661,13 +5664,13 @@ async fn remove_failed_scratch(file: &MediaFile, loss: &CancellationToken) -> Re
     // only one after an interrupted verified finalization, which only the
     // verified recovery path may interpret.
     #[cfg(unix)]
-    link_move::drop_parked(&paths, file, &scratch, loss).await?;
+    link_move::drop_parked(&paths, file, &scratch, false, loss).await?;
     if let Some(why) = may_hold_original(&paths, file, &scratch).await? {
         tracing::warn!(file_id = file.id, %why, "keeping a Dolby Vision conversion scratch");
         return reconciled;
     }
     let removed = match reconciled {
-        Ok(()) => remove_owned_scratch(&paths, file, None, loss).await,
+        Ok(()) => remove_owned_scratch(&paths, file, None, false, loss).await,
         Err(error) => Err(error),
     };
     if removed.is_err() && path_entry_exists(&paths.directory).await? {
@@ -5707,7 +5710,7 @@ pub async fn cleanup_after_commit(file: &MediaFile, node_id: &str, loss: &Cancel
     }
     drop(scratch);
     let _ = node_id;
-    if let Err(error) = remove_owned_scratch(&paths, file, None, loss).await {
+    if let Err(error) = remove_owned_scratch(&paths, file, None, true, loss).await {
         tracing::warn!(%error, "cleaning committed Dolby Vision conversion scratch");
     }
 }

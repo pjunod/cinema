@@ -15,12 +15,13 @@ What it needs
               films belong to the ordinary user that logs in; it must not be
               root. The export is written as that user, with the same uid on
               both clients.
-  Programs    python3 on all three, and ffprobe on the clients.
+  Programs    python3 on all three, ffprobe on the clients, and exportfs on
+              the server.
   Disk        Below 100 MB on the export, and the test binary (some hundred MB)
               on each client.
-  Time        About three hours for all six ways of mounting; the restarts take
+  Time        About four hours for all six ways of mounting; the restarts take
               most of it, because an NFSv4 server waits after each. One way of
-              mounting takes about half an hour.
+              mounting takes about 40 minutes. These are estimates.
 
 How to run it
   1. On Linux, for the clients' architecture:
@@ -30,8 +31,18 @@ How to run it
      empty file `.plurx-dv-nfs-lab` in it. Without that file nothing is done.
   3. Copy dv-nfs-lab.example.json out of the repository and fill it in.
   4. scripts/dv-nfs-lab.py run --lab LAB.json [--mount v3] [--only frozen]
+  5. If this script was killed: scripts/dv-nfs-lab.py cleanup --lab LAB.json
+     Not while another run uses the same lab. It ends the processes of this
+     test on the clients, frozen ones too, unmounts our export from the
+     configured path, and with --films also deletes the films of old runs.
 
+The clients' mount directories must be empty and nothing may be mounted there.
+The server may export nothing but our directory, or its NFS is not restarted.
 It only deletes its own directory in the export. `--keep` leaves that there.
+
+It exits with 0 only if every case passed on every kind of mount, with 1 if one
+failed, and with 2 if any was skipped, not proven or not run.
+
 `"simulate": true` runs all roles in one local folder with the simulated
 refusal. That checks this script, and says nothing about NFS.
 """
@@ -40,7 +51,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
+import re
 import shlex
+import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -59,6 +74,19 @@ MOUNTS = {
 }
 EINVAL = 22
 NEWER = b"a newer film that somebody put there"
+NOT_COVERED = (
+    "a node that runs on the server and uses its disk directly",
+    "an export with `async` and a power cut of the server",
+    "soft mounts",
+)
+
+
+class Skipped(Exception):
+    """This lab cannot run the case."""
+
+
+class NotProven(Exception):
+    """The case ran, but what it is about never happened."""
 
 
 def require(condition, message):
@@ -102,6 +130,77 @@ class Host:
         done = subprocess.run(self.command(command, root), input=data, capture_output=True, timeout=timeout)
         require(done.returncode == 0, f"{command}: {done.stderr.decode(errors='replace')[-2000:]}")
         return done.stdout.decode()
+
+
+def mounts_at(target, table):
+    """Source and type of every mount at a directory, from a mountinfo."""
+    found = []
+    for line in table.splitlines():
+        before, _, after = line.partition(" - ")
+        kind, source = after.split(" ")[:2]
+        point, source = (re.sub(r"\\([0-7]{3})", lambda octal: chr(int(octal[1], 8)), text)
+                         for text in (before.split(" ")[4], source))
+        if point == target:
+            found.append((source, kind))
+    return found
+
+
+def mounted(target):
+    return mounts_at(target, Path("/proc/self/mountinfo").read_text())
+
+
+def is_ours(there, sources):
+    """Whether a directory has one mount, and that is our export."""
+    return len(there) == 1 and there[0][0] in sources and there[0][1] in ("nfs", "nfs4")
+
+
+def check_mount_directory(target):
+    require(os.path.realpath(target) == target, f"{target} leads elsewhere, to {os.path.realpath(target)}")
+    there = mounted(target)
+    require(not there, f"{target} already has a mount: {there}")
+    if os.path.lexists(target):
+        require(os.path.isdir(target) and not os.path.islink(target), f"{target} is not a directory")
+        require(not os.listdir(target), f"{target} is not empty")
+
+
+def unmount(target, sources, force=False):
+    there = mounted(target)
+    if there:
+        require(is_ours(there, sources), f"not unmounted, as this is not ours: {target} has {there}")
+        # Behind a dead proxy or server only a lazy one returns.
+        subprocess.run(["umount", *(["-f", "-l"] if force else []), target], check=True, timeout=120)
+
+
+def our_processes(driver, script, proc="/proc"):
+    """This test's clients and proxies, by their whole program paths."""
+    found = []
+    for entry in Path(proc).iterdir():
+        if entry.name.isdigit():
+            try:
+                words = (entry / "cmdline").read_bytes().decode(errors="replace").split("\0")
+            except OSError:
+                continue
+            if words[0] == driver or words[1:4] == ["-I", script, "proxy"]:
+                found.append(int(entry.name))
+    return found
+
+
+def exports(text):
+    """The options of each exported directory, from `exportfs -s`."""
+    found = {}
+    for line in text.splitlines():
+        if line.strip():
+            path, _, client = line.partition(" ")
+            options = client.strip().rpartition("(")[2].rstrip(")").split(",")
+            found.setdefault(path.replace("\\040", " "), []).append(set(options))
+    return found
+
+
+def check_exports(text, export):
+    found = exports(text)
+    require(set(found) == {export}, f"the server exports other things too, or not ours: {sorted(found)}")
+    for options in found[export]:
+        require({"rw", "sync", "insecure"} <= options, f"the export needs rw, sync and insecure: {sorted(options)}")
 
 
 class Action:
@@ -149,10 +248,19 @@ class Client:
         self.mount, self.work = settings["mount"], settings["work"]
         self.driver = lab.settings["binary"] if lab.simulate else f"{self.work}/driver"
         self.script = str(Path(__file__).resolve()) if lab.simulate else f"{self.work}/dv-nfs-lab.py"
+        server = lab.settings["server"]
+        # The second is a mount through the proxy.
+        self.sources = [f"{address}:{server['export']}" for address in (server["address"], "127.0.0.1")]
+
+    def here(self, role, *arguments, root=False):
+        """Run a part of this script there, whether it was copied or not."""
+        command = f"python3 -I - {role} {shlex.join(map(str, arguments))}"
+        return self.host.run(command, root=root, data=Path(__file__).read_bytes())
 
     def install(self):
         if self.lab.simulate:
             return
+        self.here("check-client", self.mount, self.driver, self.script)
         self.host.run(f"mkdir -p {shlex.quote(self.work)} && command -v ffprobe python3 && test $(id -u) -ne 0")
         for path, target in ((__file__, self.script), (self.lab.settings["binary"], self.driver)):
             data = Path(path).read_bytes()
@@ -169,13 +277,13 @@ class Client:
             if "vers=3" in options:
                 options += f",mountaddr={address},mountproto=tcp,nolock"
             address = "127.0.0.1"
+        self.here("check-mount", self.mount)
         source, target = shlex.quote(f"{address}:{server['export']}"), shlex.quote(self.mount)
         self.host.run(f"mkdir -p {target} && mount -t nfs -o {shlex.quote(options)} {source} {target}", root=True)
 
     def detach(self):
         if not self.lab.simulate:
-            target = shlex.quote(self.mount)
-            self.host.run(f"! mountpoint -q {target} || umount {target}", root=True)
+            self.here("unmount", self.mount, *self.sources, root=True)
 
     def path(self, folder):
         return folder if self.lab.simulate else self.mount + folder[len(self.lab.export):]
@@ -210,14 +318,17 @@ class Films:
         files = self.files()
         self.original = files["movie.mkv"]["sha256"]
         self.replacement = next(facts["sha256"] for name, facts in files.items() if name.endswith("/replacement.mkv"))
+        self.may_go, self.kept = False, set()
 
     def files(self):
         return self.lab.server_files(self.folder)
 
     def check(self, after):
         files = self.files()
-        require(any(facts["sha256"] == self.original for facts in files.values()),
+        there = {facts["sha256"] for facts in files.values()}
+        require(self.may_go or self.original in there,
                 f"{self.name}: THE ORIGINAL IS GONE after {after}: {json.dumps(files, indent=1)}")
+        require(self.kept <= there, f"{self.name}: A FILM IS GONE after {after}: {json.dumps(files, indent=1)}")
         return files
 
     def finish(self, client, after, may_roll_back=False):
@@ -251,7 +362,12 @@ class Lab:
         command = f"python3 -I {shlex.quote(self.script)} files {shlex.quote(folder)}"
         return json.loads(self.server.run(command, root=not self.simulate))
 
+    def check_exports(self):
+        if not self.simulate:
+            check_exports(self.server.run("exportfs -s", root=True), self.export)
+
     def install(self):
+        self.check_exports()
         self.server.run(f"test -f {shlex.quote(f'{self.export}/{MARKER}')}")
         for client in self.clients:
             client.install()
@@ -279,6 +395,7 @@ class Lab:
             client.attach(options)
 
     def restart_server(self):
+        self.check_exports()
         self.server.run(self.settings["server"]["restart"], root=True, timeout=600)
 
 
@@ -287,7 +404,7 @@ def refusal(lab, films):
     for client in lab.clients:
         answer = client.do("how", films("refusal").folder)
         print(f"    client {client.number}: {answer}")
-        require(answer["refusal"] == EINVAL, "the client did not refuse the exclusive rename with EINVAL")
+        require(not answer["moved"] and answer["refusal"] == EINVAL, "the client did not refuse the exclusive rename with EINVAL")
         require(answer["moves"] == "ByLinks", "moves by links were not chosen")
         require(answer["nfs"] or lab.simulate, "this is not NFS")
 
@@ -315,10 +432,45 @@ def listings(lab, films):
             require(seen == truth, f"client {client.number}, change {number}: {seen} is not {truth}")
 
 
+def judge_ticks(rounds, seen):
+    """How often a change was listed, and the next one, with the same time on
+    the directory, was then listed too. Fails if a client missed that one,
+    although it kept on listing."""
+    proven, listings = 0, dict(map(tuple, seen))
+    for number, facts in enumerate(rounds):
+        first, second = f"tick-{number}-a", f"tick-{number}-b"
+        if facts["same_time"] and first in listings:
+            require(second in listings or listings[first] < 5,
+                    f"round {number}: {second} was never listed, but {first} {listings[first]} times")
+            proven += second in listings
+    return proven
+
+
+def one_tick(lab, films):
+    """Two changes that give the directory the same time, with a listing by the
+    client in between: does its next one show the second?"""
+    client = lab.clients[1]
+    film = films("one-tick")
+    rounds = 400
+    running = client.start("watch", film.folder, milliseconds=rounds * 120 + 10_000)
+    running.expect("watching")
+    command = f"python3 -I {shlex.quote(lab.script)} ticks {shlex.quote(film.folder)} {rounds}"
+    made = json.loads(lab.server.run(command, root=not lab.simulate))
+    answer = running.expect("seen")
+    running.end()
+    same = sum(facts["same_time"] for facts in made["rounds"])
+    print(f"    the server's directory times differ by {made['granularity_ns'] / 1e6:.3f} ms or more; "
+          f"{same} of {rounds} rounds within one; {answer['listings']} listings")
+    proven = judge_ticks(made["rounds"], answer["seen"])
+    if not proven:
+        raise NotProven("the client never listed between two changes of the same time")
+    print(f"    {proven} times listed between two changes of the same time")
+
+
 def link_held(lab, films):
     """A link by the open file, while its name leads to another one by now."""
     if lab.simulate and sys.platform != "linux":
-        return print("    needs Linux")
+        raise Skipped("needs Linux")
     first, second = lab.clients
     film = films("link-held")
     held(lab, film)
@@ -395,7 +547,7 @@ def killed(lab, films):
     every_step(run)
 
 
-def interrupted(film, client, step, meanwhile, action="publish", lost=False):
+def interrupted(film, client, step, meanwhile, action="publish", lost=False, may_end=False):
     """Freeze an action at a step, and let it go on afterwards."""
     running = client.start(action, film.folder, step=step, interrupt="stop", lost=lost)
     answer = running.read()
@@ -410,6 +562,7 @@ def interrupted(film, client, step, meanwhile, action="publish", lost=False):
             answer = more
     running.end()
     film.check(f"{action} went on from step {step}")
+    require(reached or may_end, f"{action} never came to step {step}: {answer}")
     return reached, answer
 
 
@@ -426,7 +579,7 @@ def frozen(lab, films):
                 second.do("take over", film.folder)
                 film.check(f"a takeover at step {step}")
 
-            reached, _ = interrupted(film, first, step, meanwhile, lost=lost)
+            reached, _ = interrupted(film, first, step, meanwhile, lost=lost, may_end=True)
             require(not lost or "movie.mkv" in film.files(), f"step {step}: no film at the path")
             # Unaware of its loss, a node may begin a rollback, as on any disk.
             film.finish(second, f"a freeze at step {step}", may_roll_back=not lost)
@@ -443,24 +596,73 @@ def cleanup(lab, films):
             film = films(f"cleanup-{'removed' if removed else 'kept'}-{step}")
             first.do("publish", film.folder)
             second.look(film.folder)
-            if removed:
-                path = shlex.quote(first.path(film.folder) + "/movie.mkv.p7.orig")
-                first.host.run(f"rm {path}")
-                film.check("removing the kept original while its parked names are there")
-            interrupted(film, first, step, lambda: second.do("clean", film.folder), action="clean")
+
+            def meanwhile():
+                if removed:
+                    remove_name(lab, film, "movie.mkv.p7.orig")
+                second.do("clean", film.folder)
+
+            interrupted(film, first, step, meanwhile, action="clean")
             if not removed:
                 film.finish(second, "two cleanups")
+
+
+def remove_name(lab, film, name, cleaning=True):
+    """Somebody else deletes a film from the library, on the server. If that
+    leaves it one hidden name, a stopped cleaner that was about to delete that
+    one still may: then its user has deleted the film. More stay."""
+    sha256 = film.files()[name]["sha256"]
+    lab.server.run(f"rm {shlex.quote(film.folder + '/' + name)}", root=not lab.simulate)
+    left = sum(facts["sha256"] == sha256 for facts in film.files().values())
+    if left > cleaning:
+        film.kept.add(sha256)
+    elif sha256 == film.original:
+        film.may_go = True
+    print(f"    {film.name}: {left} hidden names left of {name}")
+
+
+def library_name_removed(lab, films):
+    """Somebody deletes a film from the library after a cleaner has looked for
+    it there, and before it deletes a hidden name. That one name may go; every
+    other stays, and nothing comes back."""
+    first, second = lab.clients
+    for name in ("movie.mkv", "movie.mkv.p7.orig"):
+        for step in range(3):
+            film = films(f"library-{'original' if name.endswith('orig') else 'film'}-{step}")
+            first.do("publish", film.folder)
+            second.look(film.folder)
+            interrupted(film, first, step, lambda: remove_name(lab, film, name), action="clean")
+            for client in (second, first):
+                client.do("clean", film.folder)
+                files = film.check(f"a cleanup after the removal of {name}")
+                require(name not in files, f"{name} came back")
+
+
+def deleted(lab, films):
+    """The user deletes a published film before the cleanup: it stays deleted."""
+    first, second = lab.clients
+    for names in (["movie.mkv"], ["movie.mkv", "movie.mkv.p7.orig"]):
+        film = films(f"deleted-{len(names)}")
+        first.do("publish", film.folder)
+        second.look(film.folder)
+        for name in names:
+            remove_name(lab, film, name, cleaning=False)
+        for client in (second, first, second):
+            client.do("clean", film.folder)
+            files = film.check("a cleanup after the user deleted the film")
+            require(not set(names) & set(files), f"{film.name}: came back: {sorted(files)}")
 
 
 def lost_replies(lab, films):
     """The server makes a link or a rename, but its reply never arrives, and the
     client sends it again over a new connection."""
     if lab.simulate:
-        return print("    needs NFS")
+        raise Skipped("needs NFS")
     first, second = lab.clients
     server = lab.settings["server"]["address"]
-    for operation in ("LINK", "RENAME"):
-        for number in range(1, 5):
+    # A publication makes at least this many; the last round loses none.
+    for operation, least in (("LINK", 3), ("RENAME", 6)):
+        for number in range(1, 60):
             film = films(f"lost-{operation.lower()}-{number}")
             port = 20490 + number
             first.detach()
@@ -475,13 +677,17 @@ def lost_replies(lab, films):
                 first.detach()
             finally:
                 proxy.stdin.close()
-                said = proxy.stdout.read()
+                said = proxy.stdout.read().split()
                 proxy.wait(timeout=60)
                 first.detach()
                 first.attach(lab.options)
-            require("lost" in said, f"the proxy lost no reply to {operation} {number}")
-            print(f"    {operation} {number}: {said.split()} {answer}")
+            print(f"    {operation} {number}: {said} {answer}")
             film.finish(second, f"a lost reply to {operation} {number}", may_roll_back=True)
+            if "lost" not in said:
+                require(number > least, f"only {number - 1} replies to {operation} were lost")
+                break
+        else:
+            raise AssertionError(f"no end of {operation}")
 
 
 def silly_renames(lab, films):
@@ -513,7 +719,7 @@ def other_owner(lab, films):
     """A film that this user may not link: not started, and if it turns up in
     the middle of a move, nothing is published over it."""
     if lab.simulate:
-        return print("    needs two users")
+        raise Skipped("needs two users")
     first, second = lab.clients
     film = films("other-owner")
     path = shlex.quote(film.folder + "/movie.mkv")
@@ -542,7 +748,7 @@ def other_owner(lab, films):
 def restarts(lab, films):
     """The server restarts while the first client is in the middle of a move."""
     if lab.simulate:
-        return print("    needs a server")
+        raise Skipped("needs a server")
     first, second = lab.clients
     for step in range(6):
         film = films(f"restart-{step}")
@@ -553,17 +759,44 @@ def restarts(lab, films):
 
 
 CASES = {
-    "refusal": refusal, "listings": listings, "link-held": link_held, "link-counts": link_counts,
-    "records": records, "killed": killed, "frozen": frozen, "cleanup": cleanup,
+    "refusal": refusal, "listings": listings, "one-tick": one_tick, "link-held": link_held,
+    "link-counts": link_counts, "records": records, "killed": killed, "frozen": frozen,
+    "cleanup": cleanup, "library-name-removed": library_name_removed, "deleted": deleted,
     "lost-replies": lost_replies, "silly-renames": silly_renames, "other-owner": other_owner,
     "restarts": restarts,
 }
 
 
+def run_case(lab, mount, name):
+    try:
+        CASES[name](lab, lambda film: Films(lab, f"{mount}-{film}"))
+        return "passed", ""
+    except Skipped as why:
+        return "skipped", str(why)
+    except NotProven as why:
+        return "not proven", str(why)
+    except (AssertionError, subprocess.SubprocessError, KeyError, ValueError, OSError) as error:
+        return "failed", str(error) or repr(error)
+
+
+def summary(results, simulate=False):
+    """What to print about every case on every kind of mount, and the exit code."""
+    outcomes = {(mount, name): results.get((mount, name), "not run") for mount in MOUNTS for name in CASES}
+    lines = ["", "SIMULATED: nothing below is about NFS." if simulate else "Summary"]
+    for outcome in ("passed", "failed", "skipped", "not proven", "not run"):
+        cases = [f"{mount} {name}" for (mount, name), said in outcomes.items() if said == outcome]
+        lines.append(f"  {outcome}: {len(cases)}" + (f": {', '.join(cases)}" if cases and outcome != "passed" else ""))
+    lines += ["  never covered by this test:", *(f"    - {case}" for case in NOT_COVERED)]
+    said = set(outcomes.values())
+    code = 1 if "failed" in said else 0 if said == {"passed"} and not simulate else 2
+    lines.append({0: "PASSED", 1: "FAILED", 2: "INCOMPLETE: not every required case passed"}[code])
+    return code, "\n".join(lines)
+
+
 def run_lab(arguments):
     lab = Lab(read_lab(arguments.lab))
     mounts = arguments.mount or (["v4.2"] if lab.simulate else list(MOUNTS))
-    failed = []
+    results = {}
     lab.install()
     try:
         for mount in mounts:
@@ -571,19 +804,90 @@ def run_lab(arguments):
             for name in arguments.only or CASES:
                 print(f"{mount} {name}", flush=True)
                 started = time.monotonic()
-                try:
-                    CASES[name](lab, lambda film: Films(lab, f"{mount}-{film}"))
-                    print(f"    passed in {time.monotonic() - started:.0f} s", flush=True)
-                except (AssertionError, subprocess.SubprocessError, KeyError, ValueError) as error:
-                    failed.append(f"{mount} {name}")
-                    print(f"    FAILED: {error}", flush=True)
+                outcome, why = run_case(lab, mount, name)
+                results[mount, name] = outcome
+                print(f"    {outcome} in {time.monotonic() - started:.0f} s{why and ': ' + why}", flush=True)
     finally:
-        lab.remove(arguments.keep or bool(failed))
-    if failed:
-        print(f"FAILED: {', '.join(failed)}. The films stay in {lab.root} on the server.")
-        return 1
-    print("passed")
-    return 0
+        keep = arguments.keep or "failed" in results.values()
+        lab.remove(keep)
+    code, text = summary(results, lab.simulate)
+    print(text)
+    if keep:
+        print(f"The films stay in {lab.root} on the server.")
+    return code
+
+
+def clean_up(arguments):
+    """After this script was killed. Whatever is not clearly ours is left."""
+    lab = Lab(read_lab(arguments.lab))
+    require(not lab.simulate, "a simulated lab leaves only local files")
+    failed = False
+    for client in lab.clients:
+        try:
+            # First the processes: a frozen one keeps the mount busy.
+            print(f"client {client.number}: {client.here('stop', client.driver, client.script).strip()}")
+            client.here("unmount", "--force", client.mount, *client.sources, root=True)
+            client.host.run(f"rm -f -- {shlex.quote(client.driver)} {shlex.quote(client.script)}")
+        except (AssertionError, subprocess.SubprocessError, OSError) as error:
+            failed = True
+            print(f"client {client.number}: FAILED: {error}")
+    lab.server.run(f"test -f {shlex.quote(f'{lab.export}/{MARKER}')}")
+    command = f"python3 -I - tidy-server {shlex.quote(lab.export)}" + (" --films" if arguments.films else "")
+    print(lab.server.run(command, root=True, data=Path(__file__).read_bytes()).strip())
+    return int(failed)
+
+
+def stop_processes(driver, script):
+    found = our_processes(driver, script)
+    for process in found:
+        os.kill(process, signal.SIGKILL)
+    print(f"ended {len(found)} processes")
+
+
+def old_runs(export):
+    return sorted(str(path) for path in Path(export).iterdir()
+                  if re.fullmatch(r"run-[0-9a-f]{12}", path.name) and path.is_dir() and not path.is_symlink())
+
+
+def tidy_server(export, films, copies="/var/tmp"):
+    for path in Path(copies).iterdir():
+        if re.fullmatch(r"dv-nfs-lab-[0-9a-f]{32}\.py", path.name):
+            path.unlink()
+    for run in old_runs(export):
+        if films:
+            shutil.rmtree(run)
+        print(f"{'deleted' if films else 'left, for --films'}: {run}")
+    print("the server is clean")
+
+
+def make_ticks(folder, rounds):
+    """Give one file one name after another, two at a time and close together."""
+    def changed():
+        facts = os.stat(folder)
+        return facts.st_mtime_ns, facts.st_ctime_ns
+
+    name, times = os.path.join(folder, "tick-start"), set()
+    open(name, "x").close()
+    until = time.monotonic() + 0.3
+    while time.monotonic() < until:
+        os.utime(folder)
+        times.add(os.stat(folder).st_ctime_ns)
+    ordered = sorted(times)
+    granularity = min((after - before for before, after in zip(ordered, ordered[1:])), default=0)
+    made = []
+    for number in range(rounds):
+        time.sleep(0.05)
+        facts = []
+        for part in "ab":
+            new = os.path.join(folder, f"tick-{number}-{part}")
+            os.rename(name, new)
+            name = new
+            facts.append(changed())
+            if part == "a":
+                time.sleep(random.uniform(0, min(granularity / 1e9, 0.02)))
+        made.append({"same_time": facts[0] == facts[1]})
+        time.sleep(0.05)
+    return {"granularity_ns": granularity, "rounds": made}
 
 
 def files_below(folder):
@@ -679,7 +983,7 @@ class Proxy:
                         self.seen += 1
                         if self.seen == self.number:
                             self.xid = xid
-                    elif calls and self.xid == xid:
+                    elif calls and self.xid == b"lost" + xid:
                         print("sent-again", flush=True)
                     lost = not calls and self.xid == xid
                     if lost:
@@ -712,20 +1016,49 @@ def main(arguments=None):
     run.add_argument("--mount", action="append", choices=list(MOUNTS))
     run.add_argument("--only", action="append", choices=list(CASES))
     run.add_argument("--keep", action="store_true")
-    files = actions.add_parser("files", help="used on the server")
-    files.add_argument("folder")
-    proxy = actions.add_parser("proxy", help="used on a client")
-    proxy.add_argument("server")
-    proxy.add_argument("port", type=int)
-    proxy.add_argument("operation", choices=["LINK", "RENAME"])
-    proxy.add_argument("number", type=int)
-    arguments = parser.parse_args(arguments)
-    if arguments.action == "run":
-        return run_lab(arguments)
-    if arguments.action == "files":
-        print(json.dumps(files_below(arguments.folder)))
+    clean = actions.add_parser("cleanup", help="end and unmount what a killed run left")
+    clean.add_argument("--lab", required=True)
+    clean.add_argument("--films", action="store_true", help="also delete the films of old runs")
+
+    # The parts that run on the three machines.
+    def part(name, *words, **options):
+        parser = actions.add_parser(name)
+        for word in words:
+            parser.add_argument(word, **options.get(word, {}))
+        return parser
+
+    part("files", "folder")
+    part("ticks", "folder", "rounds", rounds={"type": int})
+    part("check-client", "target", "driver", "script")
+    part("check-mount", "target")
+    part("unmount", "target", "sources", sources={"nargs": "+"}).add_argument("--force", action="store_true")
+    part("stop", "driver", "script")
+    part("tidy-server", "export").add_argument("--films", action="store_true")
+    part("proxy", "server", "port", "operation", "number",
+         port={"type": int}, number={"type": int}, operation={"choices": ["LINK", "RENAME"]})
+    given = parser.parse_args(arguments)
+    if given.action == "run":
+        return run_lab(given)
+    if given.action == "cleanup":
+        return clean_up(given)
+    if given.action == "files":
+        print(json.dumps(files_below(given.folder)))
+    elif given.action == "ticks":
+        print(json.dumps(make_ticks(given.folder, given.rounds)))
+    elif given.action == "check-client":
+        check_mount_directory(given.target)
+        found = our_processes(given.driver, given.script)
+        require(not found, f"processes of an earlier run are left: {found}; use cleanup")
+    elif given.action == "check-mount":
+        check_mount_directory(given.target)
+    elif given.action == "unmount":
+        unmount(given.target, given.sources, given.force)
+    elif given.action == "stop":
+        stop_processes(given.driver, given.script)
+    elif given.action == "tidy-server":
+        tidy_server(given.export, given.films)
     else:
-        run_proxy(arguments.server, arguments.port, arguments.operation, arguments.number)
+        run_proxy(given.server, given.port, given.operation, given.number)
     return 0
 
 

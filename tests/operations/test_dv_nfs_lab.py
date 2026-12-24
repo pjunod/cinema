@@ -2,6 +2,7 @@
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import struct
@@ -9,6 +10,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import redirect_stdout
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("dv_nfs_lab", ROOT / "scripts/dv-nfs-lab.py")
@@ -92,7 +94,145 @@ class NfsLabTests(unittest.TestCase):
                 self.assertEqual(near.recv(4096), b"" if xid == 3 else reply)
             for worker in workers:
                 worker.join(10)
-        self.assertEqual(said.getvalue().split(), ["lost"])
+            # The client connects once more and repeats the call.
+            near, client = socket.socketpair()
+            server, far = socket.socketpair()
+            with near, client, server, far:
+                worker = threading.Thread(target=proxy.forward, args=(client, server, True))
+                worker.start()
+                near.sendall(message)
+                far.settimeout(10)
+                self.assertEqual(far.recv(4096), message)
+                near.close()
+                worker.join(10)
+        self.assertEqual(said.getvalue().split(), ["lost", "sent-again"])
+
+    def test_only_our_own_mount_is_taken_away(self):
+        table = "\n".join([
+            "30 1 0:26 / /mnt/a rw shared:1 - nfs4 192.0.2.10:/srv/dv\\040lab rw,vers=4.2",
+            "31 1 0:27 / /mnt/b rw - nfs 192.0.2.10:/srv/films rw",
+            "32 1 8:1 / /mnt/c rw - ext4 192.0.2.10:/srv/dv\\040lab rw",
+            "33 1 0:28 / /mnt/d rw - nfs4 192.0.2.10:/srv/dv\\040lab rw",
+            "34 1 0:29 / /mnt/d rw - tmpfs tmpfs rw",
+        ])
+        ours = ["192.0.2.10:/srv/dv lab", "127.0.0.1:/srv/dv lab"]
+        for target, expected in (("a", True), ("b", False), ("c", False), ("d", False)):
+            there = LAB.mounts_at(f"/mnt/{target}", table)
+            with self.subTest(target), patch.object(LAB, "mounted", return_value=there), \
+                    patch.object(LAB.subprocess, "run") as run:
+                if expected:
+                    LAB.unmount(f"/mnt/{target}", ours)
+                    self.assertEqual(run.call_args.args[0], ["umount", "/mnt/a"])
+                else:
+                    with self.assertRaises(AssertionError):
+                        LAB.unmount(f"/mnt/{target}", ours)
+                    run.assert_not_called()
+        self.assertEqual(LAB.mounts_at("/mnt/none", table), [])
+
+    def test_a_used_mount_directory_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = os.path.realpath(directory) + "/mount"
+            with patch.object(LAB, "mounted", return_value=[]) as mounted:
+                LAB.check_mount_directory(target)
+                os.mkdir(target)
+                LAB.check_mount_directory(target)
+                mounted.return_value = [("server:/other", "nfs4")]
+                with self.assertRaises(AssertionError):
+                    LAB.check_mount_directory(target)
+                mounted.return_value = []
+                os.symlink(target, target + "-link")
+                with self.assertRaises(AssertionError):
+                    LAB.check_mount_directory(target + "-link")
+                with self.assertRaises(AssertionError):
+                    LAB.check_mount_directory(target + "-link/not there yet")
+                Path(target, "film.mkv").touch()
+                with self.assertRaises(AssertionError):
+                    LAB.check_mount_directory(target)
+
+    def test_another_export_or_unsafe_options_are_refused(self):
+        ours = "/srv/lab  192.0.2.0/24(sync,wdelay,hide,no_subtree_check,sec=sys,rw,insecure,root_squash)\n"
+        LAB.check_exports(ours, "/srv/lab")
+        for text in ("", ours + "/srv/films  *(sync,rw,insecure)\n", ours.replace("lab", "films"),
+                     ours.replace("(sync", "(async"), ours + "/srv/lab  *(sync,ro,insecure)\n"):
+            with self.subTest(text), self.assertRaises(AssertionError):
+                LAB.check_exports(text, "/srv/lab")
+
+    def test_nfs_is_not_restarted_beside_other_exports(self):
+        lab = LAB.Lab(LAB.read_lab(EXAMPLE))
+        commands = []
+
+        def run(command, **_):
+            commands.append(command)
+            return "/srv/films  *(sync,rw,insecure)\n"
+
+        with patch.object(lab.server, "run", run), self.assertRaises(AssertionError):
+            lab.restart_server()
+        self.assertEqual(commands, ["exportfs -s"])
+
+    def test_cleanup_finds_only_its_own_processes_and_folders(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for number, words in enumerate([
+                ["/w/driver", "--exact", "x"], ["python3", "-I", "/w/lab.py", "proxy", "s"],
+                ["vim", "/w/driver"], ["/w/driver-2"], ["python3", "/w/lab.py", "run"], [""],
+            ], 100):
+                (root / "proc" / str(number)).mkdir(parents=True)
+                (root / "proc" / str(number) / "cmdline").write_bytes("\0".join(words).encode())
+            (root / "proc/self").mkdir()
+            self.assertEqual(sorted(LAB.our_processes("/w/driver", "/w/lab.py", root / "proc")), [100, 101])
+
+            export, copies = root / "export", root / "copies"
+            for folder in ("run-0123456789ab", "run-mine", "films"):
+                (export / folder).mkdir(parents=True)
+            copies.mkdir()
+            for name in (f"dv-nfs-lab-{'a' * 32}.py", "dv-nfs-lab-notes.py"):
+                (copies / name).touch()
+            with redirect_stdout(io.StringIO()):
+                LAB.tidy_server(export, False, copies)
+                self.assertTrue((export / "run-0123456789ab").exists())
+                LAB.tidy_server(export, True, copies)
+            self.assertEqual(sorted(path.name for path in export.iterdir()), ["films", "run-mine"])
+            self.assertEqual([path.name for path in copies.iterdir()], ["dv-nfs-lab-notes.py"])
+
+    def test_a_change_within_one_tick_must_be_listed(self):
+        same, apart = {"same_time": True}, {"same_time": False}
+        self.assertEqual(LAB.judge_ticks([same, same], [["tick-0-a", 9], ["tick-0-b", 9], ["tick-1-b", 9]]), 1)
+        self.assertEqual(LAB.judge_ticks([apart], [["tick-0-a", 9], ["tick-0-b", 9]]), 0)
+        self.assertEqual(LAB.judge_ticks([same], [["tick-0-a", 1]]), 0)
+        with self.assertRaises(AssertionError):
+            LAB.judge_ticks([same], [["tick-0-a", 9]])
+
+    def test_only_a_complete_run_passes(self):
+        passed = {(mount, case): "passed" for mount in LAB.MOUNTS for case in LAB.CASES}
+        code, text = LAB.summary(passed)
+        self.assertEqual(code, 0)
+        for case in LAB.NOT_COVERED:
+            self.assertIn(case, text)
+        self.assertEqual(LAB.summary(passed, simulate=True)[0], 2)
+        one = ("v3", "restarts")
+        for outcome, expected in (("failed", 1), ("skipped", 2), ("not proven", 2), (None, 2)):
+            results = {key: value for key, value in passed.items() if key != one}
+            if outcome:
+                results[one] = outcome
+            code, text = LAB.summary(results)
+            self.assertEqual(code, expected, outcome)
+            self.assertIn(f"{outcome or 'not run'}: 1: v3 restarts", text)
+
+    def test_a_case_that_never_stopped_its_client_fails(self):
+        class Running:
+            order = {}
+
+            def read(self):
+                return None
+
+            def end(self):
+                pass
+
+        client = Mock(start=Mock(return_value=Running()))
+        film = Mock()
+        with self.assertRaises(AssertionError):
+            LAB.interrupted(film, client, 3, lambda: None)
+        self.assertFalse(LAB.interrupted(film, client, 3, lambda: None, may_end=True)[0])
 
     def test_the_client_it_starts_is_an_ignored_test(self):
         client = (ROOT / "crates/plurxd-media-core/src/dv_disk/nfs_lab.rs").read_text()

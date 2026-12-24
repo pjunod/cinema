@@ -170,6 +170,11 @@ pub async fn how_films_move(
 }
 
 #[cfg(not(unix))]
+pub async fn original_only_aside(_file: &MediaFile) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(unix))]
 pub async fn finish_interrupted_move(
     _file: &MediaFile,
     _loss: &CancellationToken,
@@ -332,7 +337,7 @@ pub async fn drop_large_files(file: &MediaFile, loss: &CancellationToken) -> Res
     let paths = ConversionPaths::for_file(file)?;
     let scratch = require_owned_scratch(&paths, file, None).await?;
     #[cfg(unix)]
-    link_move::drop_parked(&paths, file, &scratch, loss).await?;
+    link_move::drop_parked(&paths, file, &scratch, false, loss).await?;
     if let Some(why) = may_hold_original(&paths, file, &scratch).await? {
         return Err(format!("the working files are kept: {why}"));
     }

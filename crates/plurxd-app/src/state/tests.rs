@@ -5654,6 +5654,51 @@ async fn a_dv_rollback_that_ends_first_finishes_its_interrupted_move() {
     drop(links);
 }
 
+/// The film was put back and its row is held when the user deletes it. It
+/// stays deleted, and the row says where the original still is.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_film_deleted_while_its_dv_row_is_held_stays_deleted() {
+    let conversion = VerifiedDvConversion::new(true).await;
+    let folder = conversion.media.path();
+    let links = crate::dv_disk::LinkingFilesystem::below(folder);
+    let _refused = crate::dv_disk::RefusedExclusiveRenames::below(folder);
+    links.stop_after(5, &CancellationToken::new());
+    conversion.tick().await;
+    assert!(links.take_over());
+    conversion.change_manifest(|manifest| {
+        manifest.insert(
+            "publication_refused".into(),
+            serde_json::json!({"reason": "not yet", "at_ms": clock_ms()}),
+        );
+    });
+    conversion.pass().await;
+    let row = conversion.row().await;
+    assert_eq!(row.state, DvConversionState::Verified);
+    assert_eq!(row.error.as_deref(), Some("not yet"));
+    assert_eq!(
+        std::fs::read(&conversion.file.path).expect("put back"),
+        conversion.original
+    );
+
+    std::fs::remove_file(&conversion.file.path).expect("deleted by the user");
+    conversion.change_manifest(|manifest| {
+        manifest.remove("publication_refused");
+    });
+    for _ in 0..3 {
+        conversion.pass().await;
+        assert!(!conversion.file.path.exists());
+    }
+    let error = conversion.row().await.error.expect("reason");
+    let (_, original) = error
+        .split_once("The original is at ")
+        .unwrap_or_else(|| panic!("{error}"));
+    assert_eq!(
+        std::fs::read(original).expect("original"),
+        conversion.original
+    );
+}
+
 /// Another node, with exclusive renames, is about to delete the original.
 #[cfg(unix)]
 #[tokio::test]

@@ -368,7 +368,7 @@ async fn original_seen_or_recorded(
         return Ok(Some(format!("the original is at {}", original.display())));
     }
     #[cfg(unix)]
-    if let Some(why) = link_move::unsettled(&scratch.directory).await? {
+    if let Some(why) = link_move::left_behind(paths, &scratch.directory).await? {
         return Ok(Some(why));
     }
     let owner = &scratch.owner;
@@ -400,7 +400,10 @@ pub(super) async fn orphan_may_hold_original(
         return Ok(Some(why));
     }
     #[cfg(unix)]
-    if link_move::unsettled(&scratch.directory).await?.is_some() {
+    if link_move::left_behind(paths, &scratch.directory)
+        .await?
+        .is_some()
+    {
         return Ok(Some(why));
     }
     let folder = open_parent(source, "media source").await?;
@@ -439,13 +442,16 @@ pub async fn held_original(file: &MediaFile) -> Option<PathBuf> {
     if let Some(original) = original_in_scratch(&paths, &scratch.directory).await.ok()? {
         return Some(original);
     }
-    (scratch.owner.keep_original == Some(true)
+    let is_retained = scratch.owner.keep_original == Some(true)
         && scratch.owner.rollback_reason.is_none()
         && !child_exists(&scratch.directory, "replacement.mkv")
             .await
             .ok()?
-        && path_entry_exists(&paths.retained_original).await.ok()?)
-    .then_some(paths.retained_original)
+        && path_entry_exists(&paths.retained_original).await.ok()?;
+    if is_retained {
+        return Some(paths.retained_original);
+    }
+    original_only_aside(file).await
 }
 
 /// Undo the quarantine of an original whose deletion has not begun, so that a

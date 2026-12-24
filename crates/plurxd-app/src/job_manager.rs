@@ -4258,11 +4258,16 @@ impl JobManager {
         loss: &CancellationToken,
         reason: &str,
     ) -> Result<(), StoreError> {
+        // The film may be missing because its user deleted it.
+        let reason = match crate::dv_disk::original_only_aside(file).await {
+            Some(original) => format!("{reason}. The original is at {}", original.display()),
+            None => reason.to_owned(),
+        };
         // Without its intent the scratch needs no recovery, and is freed here.
         self.retire_dv_recovery_guard_intent(publisher, file.id)
             .await?;
         if !publisher
-            .mark_dv_conversion_failed(file.id, reason, clock_ms())
+            .mark_dv_conversion_failed(file.id, &reason, clock_ms())
             .await?
         {
             return Err(StoreError::Task(

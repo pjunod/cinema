@@ -3375,7 +3375,7 @@ async fn lease_loss_after_cleanup_intent_cannot_mutate_successor_cleanup() {
         action: Box::new(move || hook_loss.cancel()),
     });
 
-    let error = remove_owned_scratch(&paths, &file, None, &stale_loss)
+    let error = remove_owned_scratch(&paths, &file, None, false, &stale_loss)
         .await
         .expect_err("stale cleanup must stop after intent");
     assert!(error.contains("lease was lost before cleanup quarantine rename"));
@@ -3393,7 +3393,7 @@ async fn lease_loss_after_cleanup_intent_cannot_mutate_successor_cleanup() {
     .expect("stale intent is durable"));
 
     let successor_loss = CancellationToken::new();
-    remove_owned_scratch(&paths, &file, None, &successor_loss)
+    remove_owned_scratch(&paths, &file, None, false, &successor_loss)
         .await
         .expect("successor reconciles and cleans");
     assert!(!path_entry_exists(&paths.directory)
