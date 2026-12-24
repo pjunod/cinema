@@ -523,6 +523,26 @@ among 5.3's local runs. The main-bound fast lane would have failed on it.
 | Linux player | The packaged player composes with it (`E-6741B569E7`) |
 | 5.5 server switch | Every FEL render requests `pq-ccm001-*` (`E-8800CCED20`) |
 | 5.5 requalification | Four titles measured under both identities with no changed verdict; the F+ comparison was unchanged (`E-9D8E2CE6D2`) |
+| 5.5 served title | *Twilight* (2008) passed the complete serving test on an Intel iGPU, enhancement layer on every frame; no verdict flipped (`E-8800CCED20`) |
+
+**Served title and speed (2026-12-24).** Windows 0, 1, 2 and 360 of
+*Twilight* each carried the enhancement layer on all 48 frames. Window 1 is
+55.95 dB from the composed reference; the same frames without the enhancement
+layer are 30.6 dB from it. *Twilight* is still admitted and *Avatar: Fire and
+Ash* still refused.
+
+Render time on the same Intel iGPU (`0x46a6`) with `hevc_vaapi` running and no
+other load, 4K, 10 runs each, against the 41.7 ms a 24 fps film allows:
+
+| Composer | Median ms/frame | Range |
+|---|---:|---:|
+| Bilinear | 28.8 | 26.7–32.2 |
+| CCM 001 | 38.8 | 36.5–41.6 |
+
+It keeps up, with about 7% to spare. A busy host does not: with CI jobs sharing
+the chip's 32 W, windows from either composer took longer than they play. A
+window that misses its deadline is not served composed. Not measured: AMD and
+NVIDIA.
 
 **What moved.** `FelRecipeOutput::EXPORT` (served and measured picture), the
 gain measurement's reference render, the held render, the allowed renderer
