@@ -3284,7 +3284,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/browse.rs" = 1
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 1
 "crates/plurxd-http/src/http/cluster_operations.rs" = 1
-"crates/plurxd-http/src/http/cluster_operations/tests.rs" = 9
+# +1: cluster_operations/tests.rs parks the runtime's only blocking thread to wedge the test Store; test-only, released by its sender.
+"crates/plurxd-http/src/http/cluster_operations/tests.rs" = 10
 "crates/plurxd-http/src/http/comingsoon.rs" = 1
 "crates/plurxd-http/src/http/desktop_control.rs" = 3
 "crates/plurxd-http/src/http/desktop_control/tests.rs" = 3
@@ -5359,7 +5360,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/background_jobs/daemon_tests.rs" = 3
 "crates/plurxd-http/src/background_jobs/source_tests.rs" = 2
 "crates/plurxd-http/src/clock_offset.rs" = 21
-"crates/plurxd-http/src/cluster_feature_facts.rs" = 1
+# +1: one 2 s `timeout` bounds the background sample of the feature toggles; no task, producer or owner is added.
+"crates/plurxd-http/src/cluster_feature_facts.rs" = 2
 "crates/plurxd-http/src/desktop_control.rs" = 1
 "crates/plurxd-http/src/diagnostics/snapshot_lifecycle_tests.rs" = 2
 # discovery.rs GDM live-follow test (2026-12-23): one test-only timeout bounds each reply. No production owner is added.
@@ -5375,7 +5377,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # The outage's ownerless-attempt sweep has the inventory read's 2 s bound. It owns no worker.
 "crates/plurxd-http/src/http/cluster_operations.rs" = 16
 # One test bounds the ownerless sweep that its maintenance signal starts.
-"crates/plurxd-http/src/http/cluster_operations/tests.rs" = 18
+# -2: the cluster status test proves its reads Store-free without a time limit.
+"crates/plurxd-http/src/http/cluster_operations/tests.rs" = 16
 # Native SQLite adds one bounded inventory wait.
 "crates/plurxd-http/src/http/desktop_control.rs" = 8
 # Native SQLite adds three fixture timers.
