@@ -5351,7 +5351,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-base/src/store_result.rs" = 1
 "crates/plurxd-base/src/trakt.rs" = 12
 "crates/plurxd-cluster/src/cluster.rs" = 10
-"crates/plurxd-cluster/src/serving_fence.rs" = 12
+"crates/plurxd-cluster/src/serving_fence.rs" = 10
 "crates/plurxd-http/src/admission/tests.rs" = 1
 "crates/plurxd-http/src/artifact_integrity.rs" = 1
 # Cluster feature visibility (#2198): one 2 s deadline bounds the admin
