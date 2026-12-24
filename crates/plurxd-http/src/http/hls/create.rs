@@ -2816,12 +2816,12 @@ pub(super) fn legacy_trusted_review(
         && plurx_core::playback::file_can_convert_to_p81(file);
     let dual_layer_stays_dual_layer =
         !convert_dolby_vision && plurx_core::playback::dolby_vision_is_dual_layer(file);
-    // An in-band-only source has no configuration record for a copy to hand
-    // over, so a legacy echo of "preserve" cannot be honoured: the copy would
+    // A plain copy of an in-band-only source has no configuration record to
+    // hand over, so a legacy echo of "preserve" cannot be honoured: the copy would
     // be tagged Dolby Vision over a stream no decoder was told to read as such.
     let preserve_dolby_vision = asked_preserve_dolby_vision
         && !dual_layer_stays_dual_layer
-        && !plurx_core::playback::dolby_vision_in_band_only(file);
+        && (convert_dolby_vision || !plurx_core::playback::dolby_vision_in_band_only(file));
     let mut notes = Vec::new();
     if asked_preserve_dolby_vision && !preserve_dolby_vision {
         // Says what was *decided*, not what will be delivered. Whether the

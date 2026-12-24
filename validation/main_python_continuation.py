@@ -175,7 +175,7 @@ def prepare(api, record, binding, candidate, repository, *, inventories=None):
     invalidated = set()
     for path, witness in record['changes'].items():
         policy_path = mirror_guard.workflow_path(path, forgejo_layout=False)
-        r.require(path in nextest.TEST_INPUTS or path in nextest.RUNTIME_INPUTS or policy_path in retention.PROTOCOL_PATHS,
+        r.require(path in nextest.TEST_INPUTS or path in nextest.RUNTIME_INPUTS or retention.is_protocol_path(policy_path),
                   'Unreviewed Python implementation input')
         r.require(set(witness) == {'before', 'after', 'affected', 'reason'}
                   and isinstance(witness['reason'], str) and witness['reason'].strip(),

@@ -1900,12 +1900,12 @@ mod tests {
 
     #[tokio::test]
     async fn a05_typed_recovery_authenticates_candidate_and_spends_only_one_decoder_response() {
-        typed_recovery_controls(false).await;
+        Box::pin(typed_recovery_controls(false)).await;
     }
 
     #[tokio::test]
     async fn a05_decode_label_requires_accepted_exact_fault_without_replay_or_refresh() {
-        typed_recovery_controls(true).await;
+        Box::pin(typed_recovery_controls(true)).await;
     }
 
     async fn typed_recovery_controls(review_controls: bool) {

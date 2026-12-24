@@ -74,31 +74,7 @@ increasing host resident allocations.
 
 ### Historical effort metadata compilation
 
-The earlier effort Rust job selected the existing `unit-memory-16g` registration below,
-with its unchanged capacity-one profile: 16 GiB resident, 18 GiB combined,
-three CPUs and 4,096 PIDs. It checks every target and vendor Clippy without
-executing Rust units or topology tests. The workflow verifies actual cgroup
-limits before prerequisites, uses one Cargo job, omits development/test debug
-data and disables incremental compiler state. Metadata checking uses the
-development profile even for a test target. The target list and validation
-commands remain unchanged.
-
-The cache action supplies a bounded job-local root when the host tool-cache
-path is not mounted. This job requires that local mode and its 30 GiB budget,
-with a stable `effort-rust-16g` identity. Existing cache preparation/finalization
-and disk-floor checks still run. Current-candidate container/cache limits and
-successful completion must be observed; configuration alone is not acceptance.
-
-The separate `ci-effort-compile` registration remains capped at 8 GiB, no swap,
-four CPUs, one Cargo job and 4,096 PIDs. Its driver remains 2 GiB/one CPU.
-The full daemon test frontend exhausted that child limit, including a forced
-source-only recompile with debug and incremental state disabled. That earlier workflow did not
-select that smaller pool; its original caps and host-only credentials
-remain unchanged. Reusing the existing full-unit slot changes no registration,
-service configuration or running job and grants no topology eligibility.
-The older retired guests remain retired.
-
-The current nonvoter capacity and voter bounds below supersede this earlier recipe.
+Superseded; see [Runner disk operations](RUNNER-DISK-OPERATIONS.md#historical-effort-metadata-compilation).
 
 ### Dedicated nonvoter compiler capacity
 
@@ -123,13 +99,20 @@ those registrations and their private rollback backups.
 
 #### Compile pool: `ci-nonvoter-compile-amd64`
 
-The three `rust_compile` gates and `cluster_daemon` request this pool. Their `container.options` and first-step cgroup check pin the same
-4-CPU / 20 GiB box on any carrier, including lab1, jump1, x1e, intelmac and
-lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
-paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs, the receipt-pinned unit suite
-`check` (its job block digest is `validation/workspace_rust_continuation.py`
-`CURRENT_JOB`) and the disk-gated `web_layout`/`vod_web` pair stay on the
-heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
+Only the Rust unit build archive (`rust_units_archive`) still requests this
+pool: it needs more than the 20 GiB its container may use, so it does not fit
+the heavy label class below. The three `rust_compile` gates, `cluster_daemon`,
+the unit suite `check`, `worker_control_proof`, the
+gate-image `probe` and `rust_units_baseline` run in one-job CI Fleet
+Firecracker VMs of the `ci-fleet-plurx-heavy-v1` label class (a 4 vCPU /
+22 GiB guest with a Cargo cache disk; its row is in
+`validation/runner-fleet.toml`). Their `container.options` and first-step
+cgroup check pin a 4-CPU / 20 GiB box. The fast gate of `main-fast-lane.yml`,
+the image `probe`, `check`, `cluster_daemon` and `worker_control_proof` pin
+16 GiB instead, in an 18 GiB guest. The static carriers of the pool are lab1, jump1, x1e, intelmac and lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
+paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs, `web_layout` (it
+installs `xvfb` at run time from a Debian snapshot mirror the guest's egress proxy refuses; bake it into the CI image first)
+and `vod_web` (its Cargo cache demands 45 GB free, more than the class's 40 GiB guest disk) stay on the heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
 the dedicated `ci-nonvoter-release-amd64` pool. lab5 shares 30 GiB and cores 0-3 with other runners
 and a `plurxd`; its worker adds `--oom-score-adj=500` so the kernel picks a CI
 container before `plurxd`. Watch lab5 memory and root disk.

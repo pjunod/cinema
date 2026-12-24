@@ -167,21 +167,21 @@ jobs:
     # Scope's `worker_control` says whether the PR's base...head diff touches a
     # proof input (validation/worker_control_scope.py holds the one list, and
     # every uncertainty selects the proof). An unaffected PR never queues here
-    # on the two-slot heavy pool; the promotion gate then requires this job to
+    # for a heavy-class VM; the promotion gate then requires this job to
     # be skipped, and to succeed whenever `worker_control` is true.
     if: >-
       github.server_url != 'https://github.com' && (
       github.event.pull_request.draft == false && needs.scope.outputs.lane_requested == 'true' &&
       needs.scope.outputs.worker_control == 'true' )
-    runs-on: [ci-nonvoter-heavy-amd64]
+    runs-on: [ci-fleet-plurx-heavy-v1]
     # Kani's goto-cc preprocesses its C library with gcc. The pinned CI image
     # carries gcc 12, Python 3.12.15 and rustc 1.97.1, so the proof no longer
     # depends on what each heavy host happens to have installed (run 9326 on
-    # lab1: `execvp gcc failed`). The container carries the same 4-CPU / 20 GiB
+    # lab1: `execvp gcc failed`). The container carries the 4-CPU / 16 GiB
     # box that the first step verifies.
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      options: --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -208,7 +208,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+          for limit in memory.max=17179869184 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
@@ -279,6 +279,10 @@ jobs:
         run: |
           owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
           chown -R "$owner" "$GITHUB_WORKSPACE"
+      - name: Report the job's memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
+
 
   # The structural subset of preflight (image toolchain, runner roster) in
   # seconds, so the compile surfaces start beside preflight's long Python,
@@ -487,17 +491,18 @@ jobs:
       needs.structure.result == 'success' &&
       (needs.scope.outputs.rust == 'true') &&
       needs.rust_gate_reuse.outputs.reused != 'true' )
-    # The nonvoter compile pool, in the pinned rust-gate image: no per-run apt
-    # or toolchain downloads. The container's limits are the job's bound on
-    # either carrier; the first step verifies them and CARGO_BUILD_JOBS is
-    # derived from them. The idle high-CPU general runners are not used: a
+    # A one-job CI Fleet VM of the heavy label class, in the pinned rust-gate
+    # image: no per-run apt or toolchain downloads. The container's limits are
+    # the job's bound; the first step verifies them and CARGO_BUILD_JOBS is
+    # derived from them: two jobs in this 16 GiB, in a VM of 18. The idle
+    # high-CPU general runners are not used: a
     # 2026-11-12 probe there (media1) got memory.max but no cpu.max,
     # pids.max or swap limit from these options, so a voter would carry an
     # unbounded, swapping build. docs/ci/RUST-GATE-IMAGE.md.
-    runs-on: [ci-nonvoter-compile-amd64]
+    runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:6c84c1b2165eeefc84dd3b69414db6f04a0f3c59ab578943c26dc64364471bbb
-      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      options: --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -524,7 +529,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+          for limit in memory.max=17179869184 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"

@@ -619,7 +619,7 @@ impl TranscodeManager {
     pub(crate) async fn before_quality_catalog_ordinary(&self) {
         self.hooks.get().before_quality_catalog_ordinary().await;
     }
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
     pub(super) fn processed_hint_key(
         &self,
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
@@ -648,7 +648,7 @@ impl TranscodeManager {
     }
 
     pub fn remember_processed_candidate(&self, request: &SessionRequest) {
-        #[cfg(any(target_os = "linux", test))]
+        #[cfg(any(target_os = "linux", test, feature = "test-support"))]
         if let Some(context) = request.candidate_context.as_ref() {
             if let Some((snapshot, query)) = context
                 .planning_snapshot
@@ -661,7 +661,7 @@ impl TranscodeManager {
                 }
             }
         }
-        #[cfg(not(any(target_os = "linux", test)))]
+        #[cfg(not(any(target_os = "linux", test, feature = "test-support")))]
         let _ = request;
     }
 
@@ -670,14 +670,14 @@ impl TranscodeManager {
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
         query: &crate::media_pool::QualityCatalogRequest,
     ) -> Vec<QualityCandidate> {
-        #[cfg(any(target_os = "linux", test))]
+        #[cfg(any(target_os = "linux", test, feature = "test-support"))]
         return self
             .processed_hint_key(snapshot, query)
             .map_or_else(Vec::new, |key| {
                 self.processed_candidate_hints
                     .project(key, &self.candidate_production_proofs)
             });
-        #[cfg(not(any(target_os = "linux", test)))]
+        #[cfg(not(any(target_os = "linux", test, feature = "test-support")))]
         {
             let _ = (snapshot, query);
             Vec::new()
@@ -1096,7 +1096,7 @@ impl TranscodeManager {
         let scan_deadline = crate::media_pool::create_stage_deadline(
             crate::media_pool::QUALITY_CATALOG_DEADLINE.min(DECODE_PLAN_PROBE_BUDGET),
         );
-        #[cfg(any(target_os = "linux", test))]
+        #[cfg(any(target_os = "linux", test, feature = "test-support"))]
         let processed_hint_key = self.processed_hint_key(
             snapshot,
             &crate::media_pool::QualityCatalogRequest {
@@ -1850,7 +1850,7 @@ impl TranscodeManager {
                 }
             }
         }
-        #[cfg(any(target_os = "linux", test))]
+        #[cfg(any(target_os = "linux", test, feature = "test-support"))]
         if let Some(key) = processed_hint_key {
             let hints = self
                 .processed_candidate_hints
