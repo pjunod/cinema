@@ -2219,6 +2219,17 @@ impl TranscodeManager {
                 ));
             }
             let canonical_caps = query.caps.clone();
+            // An issued split dropped the muxed copy its request also offered,
+            // but the selected Copy was identified with it. Find it again
+            // under the claim it was discovered with.
+            let (retained_audio, retained_claim) =
+                if matches!(request.kind, SessionKind::Copy { .. })
+                    && query.offered_muxed_copy_beyond(request)
+                {
+                    (None, query.audio_claim.clone())
+                } else {
+                    (request.audio_delivery.as_ref(), request.audio_claim.clone())
+                };
             let selected = &catalog.candidate;
             if selected.id != id || !selected.identity_matches() {
                 return Err(CandidateRestoreError::Incompatible(
@@ -2246,8 +2257,8 @@ impl TranscodeManager {
                     request.subtitle_burn,
                     request.presentation,
                     retained_copy,
-                    request.audio_delivery.as_ref(),
-                    request.audio_claim.as_ref(),
+                    retained_audio,
+                    retained_claim.as_ref(),
                     None,
                     Some(selected),
                 )
@@ -5396,6 +5407,232 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             ),
             "saved choices and scanner flags cannot grant a runtime qualification"
         );
+    }
+
+    /// A request that offers a split and the muxed TrueHD copy is identified
+    /// with the muxed one. An issued split, and an encode, keep only the
+    /// ordinary claim, and both must still find their own candidate again.
+    #[tokio::test]
+    async fn a_candidate_offered_with_a_muxed_copy_restores_without_that_authority() {
+        use plurx_core::playback::audio::AudioClaim;
+
+        use plurx_core::{
+            domain::{ItemKind, LibraryKind, NewItem, NewLibrary},
+            store::SqliteStore,
+        };
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let library = store
+            .create_library(&NewLibrary {
+                name: "reorder".into(),
+                kind: LibraryKind::Movies,
+                paths: vec![],
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "synthetic".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let probe = serde_json::json!({"format":{"duration":"10.0"}, "streams":[
+            {"index":0, "codec_type":"video", "codec_name":"h264", "profile":"High",
+             "width":1920, "height":1080, "sample_aspect_ratio":"1:1", "pix_fmt":"yuv420p",
+             "avg_frame_rate":"24/1", "r_frame_rate":"24/1", "color_transfer":"bt709"},
+            {"index":1, "codec_type":"audio", "codec_name":"truehd", "channels":8,
+             "sample_rate":"48000"}
+        ]});
+        let parsed = plurx_core::scan::probe::parse_probe_json(&probe);
+        // A copy is identified with the exact source object it opens.
+        let base = crate::test_tempdir().expect("work");
+        let source = base.path().join("offers-both.mkv");
+        std::fs::write(&source, b"source").expect("source");
+        let metadata = std::fs::metadata(&source).expect("source metadata");
+        let mtime = metadata
+            .modified()
+            .expect("mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("unix mtime")
+            .as_secs() as i64;
+        let id = store
+            .upsert_file(
+                item,
+                source.to_str().expect("path"),
+                metadata.len() as i64,
+                mtime,
+                &parsed,
+            )
+            .await
+            .expect("file");
+        store
+            .put_setting(keys::HWACCEL, "software")
+            .await
+            .expect("preference");
+        let snapshot = store
+            .playback_planning_snapshot(id, &QUALITY_PLANNING_KEYS)
+            .await
+            .expect("snapshot")
+            .expect("source");
+        let manager = TranscodeManager::new(
+            Arc::clone(&store),
+            base.path().join("work"),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        )
+        .with_cache(
+            base.path().join("cache"),
+            "synthetic-ffmpeg".into(),
+            "synthetic".into(),
+        );
+        let caps: plurx_core::playback::DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v":2, "video":[{"codec":"h264", "decode":true, "present":["sdr"]}],
+            "audio":["aac", "truehd"],
+            "audio_sinks":[{"codec":"truehd", "max_channels":8, "passthrough":true,
+                "sample_rates_hz":[48000]}],
+            "hls_audio_sample_entries":["mlpa", "mp4a.A9"],
+            "hls_truehd_sample_entry":"mlpa",
+            "containers":["mp4", "hls"], "transports":["hls"]
+        }))
+        .expect("caps");
+        let offered = AudioClaim::for_muxed_copy(&caps, snapshot.file.audio_streams.first(), 0)
+            .expect("valid caps")
+            .expect("claim");
+        assert!(offered.muxed_copy.is_some());
+        let settled = offered.clone().without_muxed_copy();
+        let query = crate::media_pool::QualityCatalogRequest {
+            file_id: id,
+            source_size: snapshot.file.size,
+            source_mtime: snapshot.file.mtime,
+            caps: caps.clone(),
+            audio_index: Some(1),
+            audio_offset_ms: 0,
+            subtitle_burn: None,
+            presentation: Presentation::Vod,
+            audio_claim: Some(offered),
+            audio_delivery: None,
+            copy_contract: Some((false, false, false)),
+        };
+        let rows = manager
+            .quality_catalog_from_snapshot_progress(
+                &snapshot,
+                &caps,
+                query.audio_index,
+                0,
+                None,
+                Presentation::Vod,
+                query.copy_contract,
+                None,
+                query.audio_claim.as_ref(),
+                None,
+                None,
+            )
+            .await
+            .candidates;
+        let request = |kind| SessionRequest {
+            split_audio: matches!(kind, SessionKind::Copy { .. }),
+            vod_copy_layout: None,
+            rolling_hls_layout: None,
+            source_telemetry: None,
+            speaker_atmos_source: None,
+            dv_processing_destination: None,
+            retain_output: None,
+            dv_refit_digest: None,
+            continuous_media: None,
+            vod_only: false,
+            passive_vod: false,
+            finite_bitrate_limit_bps: None,
+            quality_catalog: None,
+            candidate_context: None,
+            accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
+            file_id: id,
+            playback_id: "offers-both".into(),
+            request_id: Some("00000000-0000-4000-8000-0000000000f3".into()),
+            control_sequence: None,
+            automatic: true,
+            previous_session_id: None,
+            reopen_reason: None,
+            kind,
+            start_seconds: 0.0,
+            audio_index: Some(1),
+            audio_delivery: None,
+            audio_claim: settled.clone(),
+            subtitle_burn: None,
+            audio_offset_ms: 0,
+            hdr10: false,
+            presentation: Presentation::Vod,
+            block_budget_secs: None,
+            transport: None,
+        };
+        for route in [CandidateRoute::Remux, CandidateRoute::Encode] {
+            let candidate = rows
+                .iter()
+                .find(|row| row.route == route)
+                .unwrap_or_else(|| panic!("{route:?} row"))
+                .clone();
+            let kind = if route == CandidateRoute::Remux {
+                // The split recipe's provisional audio, not the muxed copy's.
+                SessionKind::Copy {
+                    aac: true,
+                    preserve_dolby_vision: false,
+                    convert_dolby_vision: false,
+                    dual_layer_as_copied: false,
+                }
+            } else {
+                SessionKind::Transcode {
+                    height: i64::from(candidate.target_height),
+                }
+            };
+            let mut envelope = crate::media_sessions::RemoteStartRequest {
+                retained_output_receiver: None,
+                retained_output: None,
+                candidate_id: Some(candidate.id),
+                candidate_catalog: Some(crate::media_sessions::CandidateCatalogContext {
+                    caps: caps.clone(),
+                    candidate: candidate.clone(),
+                    binding: crate::media_pool::PlanningBinding::from_snapshot(&snapshot),
+                    catalog_query: Some(query.clone()),
+                }),
+                presentation_target: None,
+                decoder_caps: Some(
+                    crate::playback_control::DecoderCapsSnapshot::from_device_caps(&caps, 1)
+                        .expect("decoder snapshot"),
+                ),
+                protocol_version: crate::media_pool::PROTOCOL_VERSION,
+                incarnation_id: "00000000-0000-4000-8000-0000000000f3".into(),
+                principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                    user_id: 7,
+                },
+                source_size: snapshot.file.size,
+                source_mtime: snapshot.file.mtime,
+                typeless_playlist: true,
+                library_channel: None,
+                request: request(kind),
+            };
+            assert!(envelope.is_valid(), "{route:?}: the durable recipe reopens");
+            manager
+                .restore_candidate_context(&mut envelope)
+                .await
+                .unwrap_or_else(|error| panic!("{route:?}: {error:?}"));
+            let context = envelope
+                .request
+                .candidate_context
+                .as_ref()
+                .expect("context");
+            assert_eq!(context.selected_candidate.id, candidate.id, "{route:?}");
+            assert_eq!(envelope.request.audio_claim, settled, "{route:?}");
+
+            // Only that authority may differ.
+            envelope.request.audio_claim = None;
+            assert!(!envelope.is_valid(), "{route:?}: another claim is refused");
+        }
     }
 
     #[tokio::test]

@@ -2636,7 +2636,7 @@ pub(crate) fn muxed_catalog_audio_claim(
         Some((preserve, false)) => {
             preserve
                 || !split_requested
-                || !split_preference_holds(file, caps, audio_index, offset_ms, dv_hdr_processing)?
+                || !split_preference_holds(file, caps, audio_index, dv_hdr_processing)?
         }
         None => false,
     };
@@ -2658,13 +2658,14 @@ pub(crate) fn muxed_catalog_audio_claim(
 ///   audio its output route takes, as the upgrade requires. Only a split
 ///   soundtrack lets the picture change under a running player, and audio
 ///   never changes a picture decision.
-/// - the split itself carries the soundtrack: AVC video and an admitted
-///   prepared TrueHD rendition. No split rendition carries DTS.
+///
+/// An AVC title whose TrueHD a prepared split rendition can carry is not such
+/// a case: only the media owner knows whether that rendition is ready, so the
+/// request offers both ([`split_may_carry_muxed_audio`]).
 fn split_preference_holds(
     file: &MediaFile,
     caps: &plurx_core::playback::DeviceCaps,
     audio_index: Option<i64>,
-    offset_ms: i64,
     dv_hdr_processing: bool,
 ) -> Result<bool, &'static str> {
     use plurx_core::playback::audio::AudioClaim;
@@ -2682,10 +2683,28 @@ fn split_preference_holds(
     if !crate::transcode::split_copy_carries_video(file) {
         return Ok(false);
     }
-    let Some(stream) = selected_copy_audio(file, audio_index) else {
-        return Ok(true);
-    };
-    Ok(claim.is_some_and(|claim| claim.admits_split_truehd(stream, offset_ms)))
+    Ok(selected_copy_audio(file, audio_index).is_none())
+}
+
+/// Whether a split may still carry the soundtrack this request can also copy
+/// in the muxed presentation: AVC video and an admitted prepared TrueHD
+/// rendition. No split rendition carries DTS.
+///
+/// Such a request keeps its split preference beside the muxed authority. The
+/// media owner issues the split where the rendition is ready. Where it is not,
+/// it queues the preparation and serves the muxed copy, never an encode.
+fn split_may_carry_muxed_audio(
+    file: &MediaFile,
+    request: &crate::transcode::SessionRequest,
+) -> bool {
+    request.split_audio
+        && crate::transcode::split_copy_carries_video(file)
+        && selected_copy_audio(file, request.audio_index).is_some_and(|stream| {
+            request
+                .audio_claim
+                .as_ref()
+                .is_some_and(|claim| claim.admits_split_truehd(stream, request.audio_offset_ms))
+        })
 }
 
 /// One selected-track/offset resolver for catalog Copy identity and execution.
@@ -2718,17 +2737,20 @@ pub(crate) fn reconcile_request_audio(
 
     // The claim carries muxed authority only where the split preference does
     // not hold (`muxed_catalog_audio_claim`), and conversion has already ruled
-    // out native FEL. Retire the preference before resolving the actual recipe.
-    if matches!(request.kind, SessionKind::Copy { .. })
+    // out native FEL. Retire the preference before resolving the actual recipe,
+    // unless the split may turn out to carry the same source audio.
+    let copy = matches!(request.kind, SessionKind::Copy { .. });
+    let muxed = copy
         && request
             .audio_claim
             .as_ref()
-            .is_some_and(|claim| claim.muxed_copy.is_some())
-    {
+            .is_some_and(|claim| claim.muxed_copy.is_some());
+    let offers_both =
+        muxed && source.is_some_and(|file| split_may_carry_muxed_audio(file, request));
+    if muxed && !offers_both {
         request.split_audio = false;
     }
-    let copy = matches!(request.kind, SessionKind::Copy { .. });
-    if request.split_audio || !copy {
+    if (request.split_audio && !offers_both) || !copy {
         request.audio_claim = request
             .audio_claim
             .take()
@@ -2746,6 +2768,31 @@ pub(crate) fn reconcile_request_audio(
         );
         *aac = delivery.transcodes();
         request.audio_delivery = Some(delivery);
+    }
+}
+
+/// The owner issued the split of a request that offered both presentations.
+/// Its durable recipe is then the ordinary split one, without the muxed
+/// authority, exactly as a request that only ever asked for the split.
+/// Its catalog query keeps the offer: the selected candidate's identity was
+/// discovered with it (`CandidateCatalogContext::validated_catalog_query`).
+pub(super) fn settle_issued_split_audio(
+    source: Option<&MediaFile>,
+    request: &mut crate::transcode::SessionRequest,
+) {
+    use plurx_core::playback::audio::AudioClaim;
+
+    if request.split_audio
+        && request
+            .audio_claim
+            .as_ref()
+            .is_some_and(|claim| claim.muxed_copy.is_some())
+    {
+        request.audio_claim = request
+            .audio_claim
+            .take()
+            .and_then(AudioClaim::without_muxed_copy);
+        reconcile_request_audio(source, request);
     }
 }
 
@@ -4521,6 +4568,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
     {
         request.prepare_vod_copy_layout();
     }
+    request.retire_split_without_muxed_fallback();
     // Observational retained-output override follows the original intent hash
     // and full route/audio reconciliation. Advisory JSON cannot construct it.
     let candidate_cost_proof = if candidate_auto_policy && incumbent_receipt.is_some() {
@@ -7670,6 +7718,7 @@ async fn create_with_purpose_attempt(
         ));
     }
     request.split_audio = remote_request.request.split_audio;
+    settle_issued_split_audio(source.as_ref(), &mut remote_request.request);
     if let Some(layout) = info.rolling_hls_layout.clone() {
         remote_request.request.seal_rolling_delivery(
             layout,
