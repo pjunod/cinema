@@ -397,8 +397,8 @@ fn names_settings_and_at_most_one_host(certificate: &[String], settings: &[Strin
 }
 fn generate_bundle(sans: &[String], now: i64) -> Result<Zeroizing<Vec<u8>>> {
     let key = rcgen::KeyPair::generate().context("cannot generate HTTPS signing key")?;
-    let mut params = rcgen::CertificateParams::new(sans.to_vec())
-        .context("invalid generated HTTPS SANs")?;
+    let mut params =
+        rcgen::CertificateParams::new(sans.to_vec()).context("invalid generated HTTPS SANs")?;
     params.not_before = time::OffsetDateTime::from_unix_timestamp(
         now.checked_sub(300).context("invalid HTTPS clock")?,
     )?;
