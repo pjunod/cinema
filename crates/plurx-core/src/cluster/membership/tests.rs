@@ -1772,6 +1772,17 @@ async fn same_build_restart_fixture() {
         .await
         .expect("replace the older trigger");
     assert_eq!(count(&client, STALE).await, 0);
+    for (name, create) in REPLACED_MEMBERSHIP_TRIGGERS {
+        let rows = client
+            .query_consistent_map::<CountRow, _>(
+                "SELECT COUNT(*) AS count FROM sqlite_master \
+                 WHERE type = 'trigger' AND name = $1 AND sql = $2",
+                params!(name, create.replacen("IF NOT EXISTS ", "", 1)),
+            )
+            .await
+            .expect("installed trigger text");
+        assert_eq!(rows[0].count, 1, "{name}");
+    }
     assert_eq!(
         manager
             .outdated_membership_triggers()
