@@ -4329,8 +4329,8 @@ pub trait MediaStore: Send + Sync + 'static {
     ///
     /// Monotonic for one revision: an `inconclusive` record is refused (and
     /// the answer is `false`) over a record for the same revision, size and
-    /// mtime that is conclusive, or inconclusive after at least as many
-    /// index attempts. Census runs on two nodes are not serialised, so a
+    /// mtime that is conclusive, or inconclusive from a newer reader or from
+    /// the same reader after at least as many index attempts. Census runs on two nodes are not serialised, so a
     /// start that stalled must not undo another node's verdict.
     async fn merge_file_probe_hevc_parameter_sets(
         &self,
