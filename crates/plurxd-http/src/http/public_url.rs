@@ -13,7 +13,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::Json;
 use serde::Serialize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use plurx_core::cluster::membership_types::normalize_internal_http_base;
 use plurx_core::store::{keys, stored_switch};
@@ -22,10 +22,12 @@ use super::error::ApiError;
 use super::extract::AdminUser;
 use crate::state::AppState;
 
-/// How long the advisory check waits for the address to answer.
+/// How long the advisory check waits for the address, over all its requests.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// More than any `GET /api/v1/server` answer.
 const CHECK_MAX_BYTES: usize = 64 * 1024;
+/// Enough for a proxy that moves http to https and adds a port.
+const CHECK_MAX_HOPS: usize = 3;
 
 /// The stored form of an address an admin typed: an http(s) origin with no
 /// trailing slash, or empty to clear it.
@@ -59,9 +61,24 @@ fn is_page_load(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
             .filter_map(|value| value.to_str().ok())
             .any(|value| value.to_ascii_lowercase().contains("text/html"))
         && !plurx_compat_plex::looks_like_plex(headers)
-        && !uri
-            .query()
-            .is_some_and(|query| query.split('&').any(|pair| pair == "native-reader=1"))
+        && !is_native_reader(uri)
+}
+
+/// Read as the web app reads it (`NATIVE_READER_BOOT` in core/app.js): the
+/// first `native-reader` in the decoded query is `1`.
+fn is_native_reader(uri: &Uri) -> bool {
+    uri.query()
+        .and_then(|query| {
+            let mut url = reqwest::Url::parse("http://localhost").ok()?;
+            url.set_query(Some(query));
+            let value = url
+                .query_pairs()
+                .find(|(key, _)| key == "native-reader")?
+                .1
+                .into_owned();
+            Some(value == "1")
+        })
+        .unwrap_or(false)
 }
 
 /// The host name a request was sent to, spelled as `Url` spells it. `None`
@@ -159,6 +176,9 @@ pub(super) async fn page_redirect(
 pub(super) enum CheckResult {
     /// This server, on whichever node.
     ThisServer,
+    /// This server, but its page sends a browser back to the address it just
+    /// asked: a proxy there does not pass the original `Host`.
+    RedirectLoop,
     /// Something that is not this server.
     AnotherServer,
     /// Nothing this node could reach or trust.
@@ -191,33 +211,111 @@ pub(super) async fn check(
             .as_deref(),
     );
     let answer = match &url {
-        Some(url) => Some(ask(url, &state.store.instance_id().await?).await),
+        Some(url) => Some(ask(url, &state.store.instance_id().await?, CHECK_TIMEOUT).await),
         None => None,
     };
     Ok(Json(PublicUrlCheck { url, answer }))
 }
 
-async fn ask(url: &str, instance_id: &str) -> CheckResult {
-    match answering_id(url).await {
-        Err(error) => {
-            tracing::debug!(%error, "the public address did not answer");
-            CheckResult::NoAnswer
+async fn ask(url: &str, instance_id: &str, timeout: Duration) -> CheckResult {
+    let asked = async {
+        let deadline = Instant::now() + timeout;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        if answering_id(&client, url, deadline).await?.as_deref() != Some(instance_id) {
+            return Ok(CheckResult::AnotherServer);
         }
-        Ok(Some(id)) if id == instance_id => CheckResult::ThisServer,
-        Ok(_) => CheckResult::AnotherServer,
+        // The API is never redirected, so only the page shows whether a
+        // browser stays at this address.
+        let page = follow(&client, &format!("{url}/"), "text/html", deadline).await?;
+        Ok::<_, reqwest::Error>(match page {
+            Followed::Loop => CheckResult::RedirectLoop,
+            Followed::Answer(_) | Followed::Left => CheckResult::ThisServer,
+        })
+    };
+    asked.await.unwrap_or_else(|error| {
+        tracing::debug!(%error, "the public address did not answer");
+        CheckResult::NoAnswer
+    })
+}
+
+/// Where following an address's redirects ended.
+enum Followed {
+    /// An answer that is not a redirect.
+    Answer(reqwest::Response),
+    /// A redirect back to the address that was asked.
+    Loop,
+    /// A redirect this check does not follow, or too many of them.
+    Left,
+}
+
+/// GET an address, following only the hops `may_follow` allows.
+async fn follow(
+    client: &reqwest::Client,
+    address: &str,
+    accept: &'static str,
+    deadline: Instant,
+) -> Result<Followed, reqwest::Error> {
+    let Ok(asked) = reqwest::Url::parse(address) else {
+        return Ok(Followed::Left);
+    };
+    let mut url = asked.clone();
+    for _ in 0..=CHECK_MAX_HOPS {
+        let response = client
+            .get(url.clone())
+            .header(header::ACCEPT, accept)
+            .timeout(deadline.saturating_duration_since(Instant::now()))
+            .send()
+            .await?;
+        if !response.status().is_redirection() {
+            return Ok(Followed::Answer(response));
+        }
+        let Some(next) = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|location| location.to_str().ok())
+            .and_then(|location| url.join(location).ok())
+        else {
+            return Ok(Followed::Left);
+        };
+        if next == asked {
+            return Ok(Followed::Loop);
+        }
+        if !may_follow(&url, &next) {
+            return Ok(Followed::Left);
+        }
+        url = next;
     }
+    Ok(Followed::Left)
+}
+
+/// Whether the check may take a redirect: to the same host name, and never
+/// from https to http. Whatever answers at the address must not be able to
+/// point this node at another machine, or at itself.
+fn may_follow(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    from.host_str().is_some()
+        && from.host_str() == to.host_str()
+        && (to.scheme() == "https" || (to.scheme() == "http" && from.scheme() == "http"))
 }
 
 /// The `instance_id` the address reports, or `None` when what answered does
-/// not report one. A few redirects are followed, as a browser would.
-async fn answering_id(url: &str) -> Result<Option<String>, reqwest::Error> {
-    let mut response = reqwest::Client::builder()
-        .timeout(CHECK_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .build()?
-        .get(format!("{url}/api/v1/server"))
-        .send()
-        .await?;
+/// not report one.
+async fn answering_id(
+    client: &reqwest::Client,
+    url: &str,
+    deadline: Instant,
+) -> Result<Option<String>, reqwest::Error> {
+    let followed = follow(
+        client,
+        &format!("{url}/api/v1/server"),
+        "application/json",
+        deadline,
+    )
+    .await?;
+    let Followed::Answer(mut response) = followed else {
+        return Ok(None);
+    };
     // A proxy with no node to ask answers for itself.
     if response.status().is_server_error() {
         response = response.error_for_status()?;
@@ -355,6 +453,34 @@ mod tests {
                 uri: "/?native-reader=1",
                 ..case("a native app's reader", node, None)
             },
+            Case {
+                uri: "/?a=b&native%2Dreader=1&native-reader=2",
+                ..case("the reader anywhere in the query", node, None)
+            },
+            Case {
+                uri: "/?native-reader=10",
+                ..case(
+                    "another value",
+                    node,
+                    Some("https://cinema.example/?native-reader=10"),
+                )
+            },
+            Case {
+                uri: "/?native-reader=0&native-reader=1",
+                ..case(
+                    "the web app reads the first one",
+                    node,
+                    Some("https://cinema.example/?native-reader=0&native-reader=1"),
+                )
+            },
+            Case {
+                uri: "/?x-native-reader=1",
+                ..case(
+                    "another key",
+                    node,
+                    Some("https://cinema.example/?x-native-reader=1"),
+                )
+            },
             case(
                 "not a browser navigation",
                 &[("host", "10.42.0.3:32400"), ("accept", "*/*")],
@@ -438,6 +564,77 @@ mod tests {
                 "{}",
                 case.why
             );
+        }
+    }
+
+    #[test]
+    fn the_check_stays_on_the_host_it_was_given() {
+        let url = |value: &str| reqwest::Url::parse(value).expect("URL");
+        for (from, to, allowed) in [
+            ("http://cinema.example/", "https://cinema.example/", true),
+            (
+                "http://cinema.example/",
+                "https://cinema.example:8443/",
+                true,
+            ),
+            (
+                "https://cinema.example/",
+                "https://cinema.example/web",
+                true,
+            ),
+            ("http://cinema.example/", "http://cinema.example/web", true),
+            ("https://cinema.example/", "http://cinema.example/", false),
+            ("http://cinema.example/", "http://127.0.0.1/", false),
+            ("http://cinema.example/", "http://169.254.0.1/", false),
+            (
+                "http://cinema.example/",
+                "https://www.cinema.example/",
+                false,
+            ),
+            ("http://cinema.example/", "file:///etc/hosts", false),
+        ] {
+            assert_eq!(may_follow(&url(from), &url(to)), allowed, "{from} -> {to}");
+        }
+    }
+
+    /// Both bounds of the check, against an address that reports the right id.
+    #[tokio::test]
+    async fn the_check_is_bounded_in_size_and_time() {
+        use std::future::IntoFuture;
+        let listen = || async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let url = format!("http://{}", listener.local_addr().expect("address"));
+            (listener, url)
+        };
+        let (exact, exact_url) = listen().await;
+        let (large, large_url) = listen().await;
+        // Accepted by the system, never answered.
+        let (_silent, silent_url) = listen().await;
+        let answer = |padding: usize| {
+            let body = format!(
+                r#"{{"instance_id":"this","padding":"{}"}}"#,
+                "x".repeat(padding)
+            );
+            axum::Router::new().fallback(move || async move { body })
+        };
+        let long = Duration::from_secs(30);
+        let checks = async {
+            assert_eq!(ask(&exact_url, "this", long).await, CheckResult::ThisServer);
+            assert_eq!(
+                ask(&large_url, "this", long).await,
+                CheckResult::AnotherServer
+            );
+            assert_eq!(
+                ask(&silent_url, "this", Duration::from_millis(200)).await,
+                CheckResult::NoAnswer
+            );
+        };
+        tokio::select! {
+            _ = axum::serve(exact, answer(0)).into_future() => panic!("the server stopped"),
+            _ = axum::serve(large, answer(CHECK_MAX_BYTES)).into_future() => panic!("the server stopped"),
+            () = checks => {}
         }
     }
 }

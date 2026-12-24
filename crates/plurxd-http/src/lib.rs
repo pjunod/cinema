@@ -79,6 +79,7 @@ pub(crate) use plurxd_media_core::hdr10plus_generation;
 pub(crate) use plurxd_media_core::hevc_census;
 pub mod http;
 mod https;
+pub use https::managed_certificate_pem;
 pub(crate) use plurxd_base::job_lease;
 mod job_manager;
 pub(crate) use plurxd_app::library_search;

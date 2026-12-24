@@ -2290,6 +2290,7 @@ test("The public address saves whatever the check says, and the check is only ad
   };
   const url="https://cinema.example";
   for (const [answer, advice] of [["this_server", /answers as this server/], ["another_server", /^Saved, but .*not answering as this server/],
+    ["redirect_loop", /^Saved, but .*redirecting to itself.*proxy is not passing the original Host header/],
     ["no_answer", /^Saved, but .*no answer/], [new Error("offline"), /^Saved, but .*could not be checked: offline/]]) {
     const calls=[];
     const {err,card,status,toasts}=await run(` ${url} `, async (path, opts) => {

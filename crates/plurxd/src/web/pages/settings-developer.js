@@ -371,6 +371,7 @@ function publicUrlCard(settings){
 function publicUrlAdvice(check){
   if(!check||!check.url) return "";
   if(check.answer==="this_server") return `${check.url} answers as this server.`;
+  if(check.answer==="redirect_loop") return `Saved, but ${check.url} keeps redirecting to itself, so the web app will not open there. The proxy is not passing the original Host header.`;
   return check.answer==="another_server"
     ?`Saved, but ${check.url} is not answering as this server.`
     :`Saved, but this node got no answer from ${check.url}. Check that browsers can open it.`;

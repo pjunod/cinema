@@ -158,6 +158,10 @@ pub struct ServerNodeDto {
     /// otherwise the hostname — the LAN picker's rule — and the configured
     /// name only when neither exists. Clients show this as is.
     pub display_name: String,
+    /// Whether this node is a member of a cluster, by the rule that decides
+    /// whether Plex-family clients may be shown it. The web app names the node
+    /// in its header only then.
+    pub cluster_member: bool,
 }
 
 /// GET /api/v1/server/node — any signed-in user.
@@ -175,6 +179,14 @@ pub async fn server_node(
     Ok(Json(ServerNodeDto {
         display_name: plurx_core::config::server_display_name(&name, hostname.as_deref()),
         hostname,
+        cluster_member: crate::discovery::member_node_id(
+            state
+                .cluster
+                .deployment_enabled(state.cluster_advertisement),
+            state.cluster.role().standing,
+            &state.node_id,
+        )
+        .is_some(),
     }))
 }
 
@@ -3299,7 +3311,8 @@ async fn settings_dto(
             setting(keys::CLUSTER_PRESENT_NODES).as_deref(),
             false,
         ),
-        cluster_public_url: setting(keys::CLUSTER_PUBLIC_URL).unwrap_or_default(),
+        cluster_public_url: super::public_url::stored(setting(keys::CLUSTER_PUBLIC_URL).as_deref())
+            .unwrap_or_default(),
         vod_output_preparation,
         vod_rolling_retention: true,
         probe_retry_mins,

@@ -735,7 +735,7 @@ async fn dispatch(
             reset_password(&config, &username, password).await
         }
         Command::RefreshMetadata { library } => refresh_metadata(&mut config, library).await,
-        Command::Cluster { command } => cluster_command(command).await,
+        Command::Cluster { command } => cluster_command(command, &config.storage.data_dir).await,
         Command::Restore {
             archive,
             data_dir,
@@ -875,7 +875,10 @@ fn parse_restore_remaps(values: &[String]) -> anyhow::Result<Vec<(PathBuf, PathB
         .collect()
 }
 
-async fn cluster_command(command: ClusterCommand) -> anyhow::Result<()> {
+async fn cluster_command(
+    command: ClusterCommand,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<()> {
     match command {
         ClusterCommand::Backup {
             server,
@@ -911,7 +914,7 @@ async fn cluster_command(command: ClusterCommand) -> anyhow::Result<()> {
             server,
             token_file,
             show_nodes,
-        } => clear_public_url_command(&server, token_file.as_deref(), show_nodes).await,
+        } => clear_public_url_command(&server, token_file.as_deref(), data_dir, show_nodes).await,
     }
 }
 
@@ -946,25 +949,126 @@ async fn cluster_backup_command(
 async fn clear_public_url_command(
     server: &str,
     token_file: Option<&std::path::Path>,
+    data_dir: &std::path::Path,
     show_nodes: bool,
 ) -> anyhow::Result<()> {
     let mut change = serde_json::json!({ "cluster_public_url": "" });
     if show_nodes {
         change["cluster_present_nodes"] = true.into();
     }
-    cluster_api_request_method(
-        server,
-        token_file,
-        "/api/v1/settings",
-        reqwest::Method::PUT,
-        Some(change.to_string().into_bytes()),
-    )
-    .await?;
+    let token = read_owner_only_token(token_file)?;
+    let url = cluster_api_url(server, "/api/v1/settings")?;
+    let mut response = put_settings(&url, &token, data_dir, &change).await?;
+    // A node with built-in HTTPS moves plain HTTP to its own https address.
+    if response.status() == reqwest::StatusCode::TEMPORARY_REDIRECT {
+        let secure = own_https_url(
+            &url,
+            response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|location| location.to_str().ok()),
+        )
+        .ok_or_else(|| {
+            cli_exit(
+                2,
+                format!("{server} redirects this request; pass the https:// address it serves as --server"),
+            )
+        })?;
+        response = put_settings(&secure, &token, data_dir, &change).await?;
+    }
+    let status = response.status();
+    if !status.is_success() {
+        return Err(match status.as_u16() {
+            401 | 403 => cli_exit(
+                2,
+                "the public address was not cleared: the server refused the token; it must belong to a signed-in admin",
+            ),
+            _ => cli_exit(
+                3,
+                format!("the public address was not cleared: the server answered HTTP {status}"),
+            ),
+        });
+    }
     println!("public address cleared; every node serves the web app at its own address");
     if show_nodes {
         println!("individual nodes are shown");
     }
     Ok(())
+}
+
+/// The https address a node's own redirect names, when following it keeps the
+/// request on this machine. Anywhere else the admin token is not sent on.
+fn own_https_url(asked: &reqwest::Url, location: Option<&str>) -> Option<reqwest::Url> {
+    let next = reqwest::Url::parse(location?).ok()?;
+    (is_loopback(asked)
+        && asked.scheme() == "http"
+        && next.scheme() == "https"
+        && next.host_str() == asked.host_str()
+        && next.path() == asked.path()
+        && next.query().is_none()
+        && next.username().is_empty()
+        && next.password().is_none())
+    .then_some(next)
+}
+
+fn is_loopback(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    })
+}
+
+/// One settings write. This machine's own https address may answer with the
+/// certificate the node generated, so there, and only there, that certificate
+/// is trusted besides the usual ones.
+async fn put_settings(
+    url: &reqwest::Url,
+    token: &str,
+    data_dir: &std::path::Path,
+    change: &serde_json::Value,
+) -> anyhow::Result<reqwest::Response> {
+    let own_https = url.scheme() == "https" && is_loopback(url);
+    let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let mut untrusted = String::new();
+    if own_https {
+        match plurxd_http::managed_certificate_pem(data_dir)
+            .and_then(|pem| Ok(reqwest::Certificate::from_pem(&pem)?))
+        {
+            Ok(certificate) => client = client.add_root_certificate(certificate),
+            Err(error) => {
+                untrusted = format!(
+                    "; the node's own certificate could not be read from {}: {error:#}",
+                    data_dir.display()
+                );
+            }
+        }
+    }
+    let client = client
+        .build()
+        .map_err(|_| cli_exit(2, "could not initialize the HTTP client"))?;
+    client
+        .put(url.clone())
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(change.to_string())
+        .send()
+        .await
+        .map_err(|_| {
+            let origin = url.origin().ascii_serialization();
+            cli_exit(
+                3,
+                if own_https {
+                    format!(
+                        "the public address was not cleared: {origin} did not answer, or its certificate is not trusted here{untrusted}. Run it as the server's user with the server's --config, or pass --server https://<a name on the certificate you supplied>"
+                    )
+                } else {
+                    format!("the public address was not cleared: {origin} could not be reached")
+                },
+            )
+        })
 }
 
 async fn cluster_status_command(
@@ -1267,24 +1371,12 @@ async fn cluster_api_request_method(
     body: Option<Vec<u8>>,
 ) -> anyhow::Result<reqwest::Response> {
     let token = read_owner_only_token(token_file)?;
-    let mut base = reqwest::Url::parse(server)
-        .map_err(|_| cli_exit(2, "--server must be an absolute http(s) origin"))?;
-    if !matches!(base.scheme(), "http" | "https")
-        || base.host_str().is_none()
-        || !base.username().is_empty()
-        || base.password().is_some()
-        || base.query().is_some()
-        || base.fragment().is_some()
-        || !matches!(base.path(), "" | "/")
-    {
-        return Err(cli_exit(2, "--server must be an absolute http(s) origin"));
-    }
-    base.set_path(path);
+    let url = cluster_api_url(server, path)?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| cli_exit(2, "could not initialize the cluster HTTP client"))?;
-    let mut request = client.request(method, base).bearer_auth(token);
+    let mut request = client.request(method, url).bearer_auth(token);
     if let Some(body) = body {
         request = request
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -1308,6 +1400,23 @@ async fn cluster_api_request_method(
         },
         format!("cluster API refused the request with HTTP {status}"),
     ))
+}
+
+fn cluster_api_url(server: &str, path: &str) -> anyhow::Result<reqwest::Url> {
+    let mut base = reqwest::Url::parse(server)
+        .map_err(|_| cli_exit(2, "--server must be an absolute http(s) origin"))?;
+    if !matches!(base.scheme(), "http" | "https")
+        || base.host_str().is_none()
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+        || !matches!(base.path(), "" | "/")
+    {
+        return Err(cli_exit(2, "--server must be an absolute http(s) origin"));
+    }
+    base.set_path(path);
+    Ok(base)
 }
 
 fn read_owner_only_token(token_file: Option<&std::path::Path>) -> anyhow::Result<String> {

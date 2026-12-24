@@ -6822,6 +6822,19 @@ async fn public_url_is_validated_canonical_public_and_clearable() {
     assert_eq!(saved["cluster_public_url"], "");
     let (_, info) = call(&app, get("/api/v1/server", None)).await;
     assert!(info.get("public_url").is_none(), "{info}");
+    // What a save would refuse is not shown as an address either.
+    state
+        .store
+        .put_setting(
+            plurx_core::store::keys::CLUSTER_PUBLIC_URL,
+            "cinema.example",
+        )
+        .await
+        .expect("invalid value");
+    let (_, settings) = call(&app, get("/api/v1/settings", Some(&admin))).await;
+    assert_eq!(settings["cluster_public_url"], "");
+    let (status, _) = call(&app, save("")).await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(
         state
             .store
@@ -6857,6 +6870,22 @@ async fn page_loads_follow_the_public_url_until_nodes_are_shown() {
         page_load(&app, "/library/7/list?sort=added&x=a%20b", node).await,
         sent("/library/7/list?sort=added&x=a%20b")
     );
+    // On this port `/web/index.html` is the web app too, not a Jellyfin answer.
+    assert_eq!(
+        page_load(&app, "/web/index.html", node).await,
+        sent("/web/index.html")
+    );
+    for path in ["/", "/web/index.html"] {
+        let head = Request::builder()
+            .method("HEAD")
+            .uri(path)
+            .header("host", node)
+            .header("accept", "text/html")
+            .body(Body::empty())
+            .expect("request");
+        let response = app.clone().oneshot(head).await.expect("response");
+        assert!(response.headers().get("location").is_none(), "HEAD {path}");
+    }
     assert_eq!(page_load(&app, "/", "cinema.example").await, served);
     assert_eq!(
         page_load(&app, "/some/page", "cinema.example:32400").await,
@@ -6978,12 +7007,39 @@ async fn the_public_url_check_reports_who_answers() {
     let (other, other_url) = listen().await;
     let (closed, closed_url) = listen().await;
     drop(closed);
+    // A proxy that sends its node's own address as `Host`: the API answers,
+    // and every page load is sent back to the proxy.
+    let (rewriting, rewriting_url) = listen().await;
+    let node = app.clone();
+    let rewriting_app = Router::new().fallback(move |mut request: Request<Body>| {
+        let node = node.clone();
+        async move {
+            request
+                .headers_mut()
+                .insert("host", "10.42.0.3:32400".parse().expect("host"));
+            node.oneshot(request).await
+        }
+    });
+    // An address that moves its visitors to this server under the same host
+    // name, and one that moves them to it under another.
+    let moved = |to: String| {
+        Router::new().fallback(move |uri: axum::http::Uri| async move {
+            axum::response::Redirect::temporary(&format!("{to}{uri}"))
+        })
+    };
+    let (same_host, same_host_url) = listen().await;
+    let same_host_app = moved(this_url.clone());
+    let (elsewhere, elsewhere_url) = listen().await;
+    let elsewhere_app = moved(this_url.replace("127.0.0.1", "localhost"));
     let other_app = Router::new().fallback(|| async { "a router's own page" });
     let checks = async {
         for (url, answer) in [
             (&this_url, "this_server"),
             (&other_url, "another_server"),
             (&closed_url, "no_answer"),
+            (&rewriting_url, "redirect_loop"),
+            (&same_host_url, "this_server"),
+            (&elsewhere_url, "another_server"),
         ] {
             let (status, saved) = call(
                 &app,
@@ -7003,6 +7059,9 @@ async fn the_public_url_check_reports_who_answers() {
     tokio::select! {
         _ = axum::serve(this, app.clone()).into_future() => panic!("the server stopped"),
         _ = axum::serve(other, other_app).into_future() => panic!("the other server stopped"),
+        _ = axum::serve(rewriting, rewriting_app).into_future() => panic!("the proxy stopped"),
+        _ = axum::serve(same_host, same_host_app).into_future() => panic!("the redirect stopped"),
+        _ = axum::serve(elsewhere, elsewhere_app).into_future() => panic!("the redirect stopped"),
         () = checks => {}
     }
 }
@@ -7862,9 +7921,12 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     let mut state = test_state_without_router();
     state.server_name = "plurx".into();
     state.node_hostname = Some("lab6".into());
+    // An advertised address alone does not make a server a cluster member.
+    state.cluster_advertisement = true;
     let app = router(state);
 
     let (_, public) = call(&app, get("/api/v1/server", None)).await;
+    assert_eq!(public["cluster_enabled"], true, "{public}");
     assert!(public.get("hostname").is_none(), "{public}");
     assert_eq!(
         call(&app, get("/api/v1/server/node", None)).await.0,
@@ -7874,7 +7936,10 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     let token = setup_admin(&app).await;
     let (status, node) = call(&app, get("/api/v1/server/node", Some(&token))).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(node, json!({"hostname": "lab6", "display_name": "lab6"}));
+    assert_eq!(
+        node,
+        json!({"hostname": "lab6", "display_name": "lab6", "cluster_member": false})
+    );
 
     // A chosen name is kept; the hostname still says which machine.
     let (status, _) = call(
@@ -7890,7 +7955,7 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     let (_, node) = call(&app, get("/api/v1/server/node", Some(&token))).await;
     assert_eq!(
         node,
-        json!({"hostname": "lab6", "display_name": "Living Room"})
+        json!({"hostname": "lab6", "display_name": "Living Room", "cluster_member": false})
     );
 
     let (_, system) = call(&app, get("/api/v1/system", Some(&token))).await;

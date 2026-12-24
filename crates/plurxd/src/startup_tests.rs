@@ -2164,6 +2164,64 @@ fn cluster_and_wal_commands_keep_credentials_and_mutation_out_of_argv() {
     assert!(Cli::try_parse_from(["plurxd", "wal", "apply-plan"]).is_err());
 }
 
+/// The recovery command sends the admin token on only to this machine's own
+/// https address.
+#[test]
+fn the_recovery_command_follows_only_this_machines_own_https_redirect() {
+    let path = "/api/v1/settings";
+    for (server, location, followed) in [
+        (
+            "http://127.0.0.1:32400",
+            Some("https://127.0.0.1:32443/api/v1/settings"),
+            true,
+        ),
+        (
+            "http://localhost:32400",
+            Some("https://localhost/api/v1/settings"),
+            true,
+        ),
+        (
+            "http://[::1]:32400",
+            Some("https://[::1]:32443/api/v1/settings"),
+            true,
+        ),
+        ("http://127.0.0.1:32400", None, false),
+        ("http://127.0.0.1:32400", Some("/api/v1/settings"), false),
+        (
+            "http://127.0.0.1:32400",
+            Some("http://127.0.0.1:32443/api/v1/settings"),
+            false,
+        ),
+        (
+            "http://127.0.0.1:32400",
+            Some("https://cinema.example/api/v1/settings"),
+            false,
+        ),
+        (
+            "http://127.0.0.1:32400",
+            Some("https://127.0.0.1:32443/other"),
+            false,
+        ),
+        (
+            "http://10.42.0.3:32400",
+            Some("https://10.42.0.3:32443/api/v1/settings"),
+            false,
+        ),
+        (
+            "https://127.0.0.1:32443",
+            Some("https://127.0.0.1:32444/api/v1/settings"),
+            false,
+        ),
+    ] {
+        let asked = cluster_api_url(server, path).expect("server");
+        assert_eq!(
+            own_https_url(&asked, location).is_some(),
+            followed,
+            "{server} -> {location:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn cluster_token_reader_requires_the_opened_owner_only_regular_file() {

@@ -219,13 +219,15 @@ test("the header names the serving node on a cluster member only, and never bloc
     await context.loadServerNode();
     return {html: context.nodeLabelHtml(), requests};
   };
-  const member = await label({cluster_enabled: true, node_id: "node-id"}, {hostname: "lab6", display_name: "Cinema"});
+  const member = await label({cluster_enabled: true, node_id: "node-id"}, {hostname: "lab6", display_name: "Cinema", cluster_member: true});
   assert.deepEqual(member.requests, ["/server/node"]);
   assert.match(member.html, /class="nodelabel"[^>]*>lab6</);
   assert.doesNotMatch(member.html, /node-id|Cinema/);
   const alone = await label({cluster_enabled: false}, {hostname: "lab6"});
   assert.deepEqual(alone, {html: "", requests: []}, "a standalone server is not asked and shows nothing");
-  assert.equal((await label({cluster_enabled: true}, {display_name: "Cinema"})).html, "", "no hostname, no label");
+  assert.equal((await label({cluster_enabled: true}, {hostname: "lab6", cluster_member: false})).html, "",
+    "an advertised address does not make a standalone server a member");
+  assert.equal((await label({cluster_enabled: true}, {display_name: "Cinema", cluster_member: true})).html, "", "no hostname, no label");
   assert.equal((await label({cluster_enabled: true}, new Error("offline"))).html, "");
   assert.equal(shell.split("${nodeLabelHtml()}").length - 1, 5, "all five layouts show it");
 });

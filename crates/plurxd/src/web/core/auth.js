@@ -106,10 +106,12 @@ async function refreshFeatures(){
 /** @type {string|null} */
 let SERVER_NODE=null;
 async function loadServerNode(){
+  // An advertised address alone sets cluster_enabled, so the node itself says
+  // whether it is a member; without that setting it cannot be one.
   if(!SERVER||!SERVER.cluster_enabled) return;
   try{
     const node=await api("/server/node");
-    SERVER_NODE=node&&typeof node.hostname==="string"?node.hostname:null;
+    SERVER_NODE=node&&node.cluster_member===true&&typeof node.hostname==="string"?node.hostname:null;
   }catch(e){ void e; }   // a label only: without it the page is unchanged
 }
 function nodeLabelHtml(){
