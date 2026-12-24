@@ -45,6 +45,9 @@ pub(crate) struct SegmentShape {
     pub(crate) max_frames: u8,
     pub(crate) bl: (u32, u32),
     pub(crate) el: (u32, u32),
+    /// The stream with the enhancement layer and RPUs, when the source keeps
+    /// them in a track of their own.
+    pub(crate) enhancement_index: Option<u8>,
 }
 impl SegmentShape {
     fn window_frame_bytes(&self) -> Result<u64, String> {
@@ -57,6 +60,7 @@ impl SegmentShape {
                 max_frames: self.max_frames,
                 bl: self.bl,
                 el: self.bl,
+                enhancement_index: self.enhancement_index,
             }
             .frame_bytes()
         } else {
@@ -1404,6 +1408,12 @@ pub(crate) fn streaming_helper_args(
     if let Some(origin_args) = window.and_then(SegmentWindow::held_origin_args) {
         args.extend(origin_args);
     }
+    if let Some(index) = shape.enhancement_index {
+        if !windowed {
+            return Err("a separate enhancement track requires a bounded window".into());
+        }
+        args.extend(["--enhancement-track".into(), index.to_string()]);
+    }
     Ok(args)
 }
 
@@ -2274,6 +2284,7 @@ pub async fn physical_probe() {
                     max_frames,
                     bl: (64, 64),
                     el: (64, 64),
+                    enhancement_index: None,
                 },
                 source: source.clone(),
                 source_offsets: offsets.clone(),
@@ -2332,6 +2343,7 @@ pub async fn physical_probe() {
                 max_frames,
                 bl: (64, 64),
                 el: (64, 64),
+                enhancement_index: None,
             },
             source: source.clone(),
             source_offsets: offsets.clone(),
@@ -2463,6 +2475,7 @@ pub async fn physical_probe() {
                 max_frames,
                 bl: (64, 64),
                 el: (64, 64),
+                enhancement_index: None,
             },
             source: source.clone(),
             source_offsets: offsets.clone(),
@@ -2525,6 +2538,7 @@ pub async fn physical_probe() {
                     max_frames,
                     bl: (64, 64),
                     el: (32, 32),
+                    enhancement_index: None,
                 },
                 source: source.clone(),
                 source_offsets: offsets.clone(),
@@ -3171,6 +3185,7 @@ mod tests {
             max_frames: 6,
             bl: (64, 64),
             el: (32, 32),
+            enhancement_index: None,
         };
         assert_eq!(shape.validate().expect("bounded raster"), 6 * 64 * 64 * 6);
         assert_eq!(
@@ -3201,6 +3216,7 @@ mod tests {
             max_frames: 64,
             bl: (3840, 2160),
             el: (1920, 1080),
+            enhancement_index: None,
         };
         assert_eq!(
             full_interval.frame_bytes().expect("streaming raster"),
@@ -3215,6 +3231,7 @@ mod tests {
             max_frames: 64,
             bl: (3840, 2160),
             el: (0, 0),
+            enhancement_index: None,
         };
         assert_eq!(
             auto_el.window_frame_bytes().expect("observed native EL"),
@@ -3275,6 +3292,7 @@ mod tests {
             max_frames: 48,
             bl: (3840, 2160),
             el: (0, 0),
+            enhancement_index: None,
         };
         let window = SegmentWindow {
             start: (48048, 24000),
@@ -3340,6 +3358,23 @@ mod tests {
                 "0/1",
             ]
         );
+        // A separate enhancement track comes last, and names another helper.
+        let split = streaming_helper_args(
+            &SegmentShape {
+                enhancement_index: Some(1),
+                ..shape
+            },
+            Some("http://127.0.0.1:9/source"),
+            Some(window),
+            DvProcessingMode::BaseRpu,
+            Some((3840, 2160)),
+            None,
+            &tail,
+        )
+        .expect("split helper argv");
+        assert_eq!(split[..run.len()], run);
+        assert_eq!(split[run.len()..], ["--enhancement-track", "1"]);
+        assert_ne!(window_run::helper_key(&run), window_run::helper_key(&split));
         // A run window may differ only in its source reader, cap and bounds.
         let later = SegmentWindow {
             start: (96096, 24000),

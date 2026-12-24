@@ -77,7 +77,8 @@ unchanged) takes the `units` branch instead of running a command:
    with nothing adopted, narrowed to the matching tests, in one shard, and
    states the archive's size and SHA-256 as the lane's plan does;
 3. runs it with `rust_units shard` in the lane shard's harness: the same image,
-   pinned nextest, `--profile ci`, two test threads on at most three CPUs, an
+   pinned nextest, `--profile ci`, on at most three CPUs with two test threads
+   (a lane shard runs three), an
    8 MiB stack, D-Bus, the FFmpeg action and frames with checkpoints. The
    job's tokens and the Cargo target directory are withheld from the tests;
 4. in workspace scope, `devcheck-receipts` publishes one receipt per crate, named
@@ -151,7 +152,7 @@ Still in the trust base, as for the lane's own receipts:
 - Main changing `compile.yml` or any other harness file between the check and
   the lane re-keys everything; the lane then runs the tests. So does merging
   main into the branch after the check when main changed any crate.
-- The check's VM has 20 GiB; a lane shard has 7 GiB. Resource-dependent
+- The check's VM has 20 GiB; a lane shard has 3 GiB. Resource-dependent
   outcomes can differ, as between the lane's general runners.
 - Doctests are not run by either.
 

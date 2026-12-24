@@ -30,13 +30,14 @@ pub use super::background_jobs_observation::{
     summarize_activity, ActivitySummary, BlockedFacts, CauseActivity, FailureCause,
     FinishedActivity, FinishedAttempt, GroupActivity, GroupState, JobChurn, JobListCursor,
     JobListPage, JobListQuery, JobListRow, JobListState, JobOverviewObservation, JobRetry,
-    KindAttemptWindow, KindQueueObservation, NodeJobCount, RequestFailure, JOB_CAUSE_WINDOW_MS,
-    JOB_CHURN_WINDOW_MS, JOB_FINISHED_WINDOW_MS, JOB_GROUPS, JOB_PACE_WINDOW_MS,
+    KindAttemptWindow, KindQueueObservation, NodeJobCount, RequestFailure, ScanTotals,
+    JOB_CAUSE_WINDOW_MS, JOB_CHURN_WINDOW_MS, JOB_FINISHED_WINDOW_MS, JOB_GROUPS,
+    JOB_PACE_WINDOW_MS,
 };
 use super::background_jobs_observation::{
     causes_sql, job_list_sql, job_paused_sql, kind_queue_sql, latest_run_sql, request_causes_sql,
     request_failures_page_sql, ATTEMPTS_SQL, ATTEMPT_WINDOW_SQL, COUNTS_SQL, LABELS_SQL,
-    NODE_COMPLETIONS_SQL,
+    NODE_COMPLETIONS_SQL, SCAN_TOTALS_JOBS, SCAN_TOTALS_SQL,
 };
 pub use super::background_jobs_observation::{
     BackgroundJobMetrics, JobAttemptObservation, JobCount, JobLabel, NodeJobCompletions,
@@ -4185,13 +4186,13 @@ pub trait BackgroundJobStore: Send + Sync {
         output: super::dv_title_jobs::AnalysisTitleOutput,
     ) -> Result<super::dv_title_jobs::AnalysisTitleOutcome, StoreError>;
     /// Profile 7 FEL titles whose F+ fit is missing or stale for `helper`
-    /// and `fit_version`, after `after_file_id`.
+    /// and `fit_version`, one page in `walk`'s order.
     async fn dv_refit_demands(
         &self,
         helper: &str,
         fit_version: &str,
         include_all: bool,
-        after_file_id: i64,
+        walk: super::dv_refit_jobs::RefitWalk,
         limit: u32,
     ) -> Result<Vec<super::dv_refit_jobs::RefitDemand>, StoreError>;
     /// Publish a running F+ attempt's whole curve table in one replicated
@@ -5877,11 +5878,10 @@ LIMIT 1
         helper: &str,
         fit_version: &str,
         include_all: bool,
-        after_file_id: i64,
+        walk: super::dv_refit_jobs::RefitWalk,
         limit: u32,
     ) -> Result<Vec<super::dv_refit_jobs::RefitDemand>, StoreError> {
-        super::dv_refit_jobs::demands(self, helper, fit_version, include_all, after_file_id, limit)
-            .await
+        super::dv_refit_jobs::demands(self, helper, fit_version, include_all, walk, limit).await
     }
     async fn publish_dv_refit_job(
         &self,
@@ -6406,6 +6406,7 @@ LIMIT 1
             "churn_after_ms": now_ms - JOB_CHURN_WINDOW_MS,
             "node_limit": 128,
             "cause_limit": 128,
+            "scan_jobs": SCAN_TOTALS_JOBS,
         }))?;
         let kinds = self
             .queue_sql(kind_queue_sql(), body.clone(), false, false)
@@ -6413,6 +6414,21 @@ LIMIT 1
         let attempts = self
             .queue_sql(ATTEMPT_WINDOW_SQL.into(), body.clone(), false, false)
             .await?;
+        let mut attempts = attempts
+            .iter()
+            .map(|row| decode::<KindAttemptWindow>(row))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(scans) = attempts
+            .iter_mut()
+            .find(|row| row.kind == "library_scan" && row.succeeded > 0)
+        {
+            scans.scan = self
+                .queue_sql(SCAN_TOTALS_SQL.into(), body.clone(), false, false)
+                .await?
+                .first()
+                .map(|row| decode(row))
+                .transpose()?;
+        }
         let mut causes = self
             .queue_sql(causes_sql(), body.clone(), false, false)
             .await?;
@@ -6432,10 +6448,7 @@ LIMIT 1
                 .iter()
                 .map(|row| decode(row))
                 .collect::<Result<_, _>>()?,
-            attempts: attempts
-                .iter()
-                .map(|row| decode(row))
-                .collect::<Result<_, _>>()?,
+            attempts,
             causes: causes
                 .iter()
                 .map(|row| decode(row))

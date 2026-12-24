@@ -3117,6 +3117,7 @@ async fn graph_holding(
         )
         .expect("origin"),
         native_bl: (64, 64),
+        enhancement_index: None,
         source_clock: plurx_core::transcode::VodSourceClock::ReportedOrigin(0),
         source_mastering: Ok(None),
         source_mastering_minimum: Ok(None),
@@ -3635,7 +3636,7 @@ async fn release_with_unavailable_actor_settles_the_projected_release() {
 }
 
 /// The stale-FEL pass runs at most once per interval on a node, whatever the
-/// title backlog: the first maintenance turn claims it, the next one waits.
+/// title backlog. Asking does not spend it: a pass that cannot start stays due.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_stale_fel_pass_is_due_once_per_interval() {
@@ -3649,6 +3650,58 @@ fn the_stale_fel_pass_is_due_once_per_interval() {
         Pipeline::Cpu,
     );
     assert!(manager.fel_stale_pass_due());
+    assert!(manager.fel_stale_pass_due());
+    manager.fel_stale_pass_started();
     assert!(!manager.fel_stale_pass_due());
     assert!(crate::transcode::FEL_STALE_PASS_INTERVAL < crate::transcode::fel_requalification::REQUALIFY_RETRY);
+}
+
+/// A VA-API proof that failed at startup and passes later makes this node
+/// able to measure FEL without a restart.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_later_vaapi_proof_makes_the_node_fel_capable() {
+    use plurx_core::store::SqliteStore;
+    let root = crate::test_tempdir().expect("root");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let manager = TranscodeManager::new(
+        store,
+        root.path().join("transcode"),
+        EncoderCaps {
+            vaapi: true,
+            ..Default::default()
+        },
+        Pipeline::Cpu,
+    )
+    .with_hdr10_passthrough_vaapi(false);
+    assert!(!manager.fel_qualification_capable());
+    manager.fel_stale_pass_started();
+    manager.hdr10_passthrough_vaapi_proved();
+    assert!(manager.fel_qualification_capable());
+    assert!(manager.fel_stale_pass_due(), "its stale titles are listed at once");
+}
+
+/// An F+ fit never takes CPU from a playing session: it does not start while
+/// one holds a permit, even with room to spare, and starts once it ends.
+#[tokio::test]
+async fn an_fplus_fit_waits_for_live_sessions_to_end() {
+    use plurx_core::store::SqliteStore;
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "16")
+        .await
+        .expect("room for both");
+    let (mgr, _work, _cache) = cached_manager(&store);
+    let estimate = crate::admission::TranscodeResourceEstimate {
+        hardware_slot: false,
+        cpu_threads: 1,
+        decoder_threads: None,
+    };
+    let live = mgr
+        .admissions
+        .try_admit_bundle(2, 16, &estimate, crate::admission::Priority::Live)
+        .expect("live permit");
+    assert!(mgr.admit_dv_refit(3).await.is_none());
+    drop(live);
+    assert!(mgr.admit_dv_refit(3).await.is_some());
 }

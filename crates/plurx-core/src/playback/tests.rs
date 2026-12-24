@@ -858,6 +858,67 @@ fn in_band_only_dolby_vision_is_routed_by_its_base_layer() {
     assert!(!p5_decision.preserve_dolby_vision);
 }
 
+/// A Profile 7 source whose enhancement layer is a track of its own: a plain
+/// copy is its HDR10 base, and only a converting copy is Dolby Vision.
+#[test]
+fn separate_layers_are_dolby_vision_only_through_a_conversion() {
+    let mut split = file("mp4", "hevc", "aac");
+    split.hdr = Some("dolby_vision".to_owned());
+    split.hdr_format = Some("Dolby Vision · Profile 7 (HDR10-compatible)".to_owned());
+    split.dolby_vision = DolbyVisionFacts {
+        profile: Some(7),
+        level: Some(6),
+        bl_compat_id: Some(6),
+        el_present: Some(true),
+        rpu_present: Some(true),
+        in_band_only: true,
+    };
+    assert!(dolby_vision_layers_are_split(&split));
+    let client = |profiles: &[u8]| {
+        let mut profile = caps_profile(
+            vec!["mkv".into(), "mp4".into()],
+            vec!["hevc".into(), "h264".into()],
+            vec!["aac".into()],
+            None,
+            true,
+            !profiles.is_empty(),
+        );
+        profile.dolby_vision_profiles = profiles.to_vec();
+        profile
+    };
+    let converts = RenderCaps {
+        dolby_vision_convert: true,
+        ..RenderCaps::proven(true)
+    };
+
+    let off = RenderCaps {
+        dolby_vision_convert: false,
+        ..RenderCaps::proven(true)
+    };
+
+    // Profile 8 decoders are converted to, and so is a client that lists 7:
+    // no copy can hand it the source's own layers.
+    for profiles in [&[5, 8][..], &[7, 8]] {
+        let client = client(profiles);
+        assert!(!client.decodes_dolby_vision_as_copied(&split));
+        let decision = decide(&split, &client, &converts);
+        assert_eq!(decision.method, PlaybackMethod::Remux, "{profiles:?}");
+        assert!(decision.preserve_dolby_vision && decision.convert_dolby_vision);
+        // Without the conversion it is the HDR10 film it always was.
+        let decision = decide(&split, &client, &off);
+        assert_eq!(decision.method, PlaybackMethod::DirectPlay, "{profiles:?}");
+        assert!(!decision.preserve_dolby_vision && !decision.convert_dolby_vision);
+    }
+    let plain = decide(&split, &client(&[]), &converts);
+    assert_eq!(plain.method, PlaybackMethod::DirectPlay);
+    assert!(!plain.preserve_dolby_vision && !plain.convert_dolby_vision);
+
+    // One interleaved stream still goes to a Profile 7 client as it is.
+    split.dolby_vision.in_band_only = false;
+    let decision = decide(&split, &client(&[7, 8]), &converts);
+    assert!(decision.preserve_dolby_vision && !decision.convert_dolby_vision);
+}
+
 /// "I do Dolby Vision" is a claim about the format. Dual-layer needs a
 /// claim about the *profile*.
 ///

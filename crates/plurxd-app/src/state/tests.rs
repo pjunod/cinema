@@ -2561,6 +2561,7 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
         samples: 7,
         differing: 1,
         index_attempts: 0,
+        reader: 0,
     };
     assert!(store
         .merge_file_probe_hevc_parameter_sets(file_id, file.size, file.mtime, &verdict.to_json())
@@ -8141,6 +8142,7 @@ fn a_pairing_refusal_keeps_the_enhancement_layer_on_disk() {
         video_index: 0,
         probe_revision: 3,
         helper_identity: "helper".into(),
+        fit_version: plurx_core::transcode::dv_refit::FIT_VERSION.into(),
     };
     let paired = refusal(
         &source,
