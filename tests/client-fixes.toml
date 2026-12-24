@@ -2108,7 +2108,7 @@ id = "apple.self-signed-http-upgrade-before-credentials"
 commits = []
 supplements = "apple.self-signed-server-identity"
 source = "clients/apple/Sources/PlurxAPI.swift"
-source_anchor = "func connectionOrigin() async throws -> String"
+source_anchor = "func connectionOrigin(using transport: URLSession? = nil) async throws -> String"
 test = "clients/apple/Tests/AuthSessionSafetyTests.swift"
 test_anchor = "func testConnectPromotesHTTPBeforeLoginAndNoRedirectAPIReads"
 
@@ -9157,7 +9157,7 @@ id = "apple.growing-preparation-retains-ingress-recovery"
 commits = []
 supplements = "apple.growing-master-waits-for-media-child"
 source = "clients/apple/Sources/PlayerController.swift"
-source_anchor = "let successor = Session.shared.nextMediaFailoverURL(path,"
+source_anchor = "let successor = await ClusterFailover.nextMediaURL(path,"
 test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
 test_anchor = "func testGrowingPreparationRecoversIngressAndCannotAttachAfterStop()"
 
@@ -9629,7 +9629,7 @@ test_anchor = "func testTabMovementDefersContentFocusWhileSameTabBackRestoresBoo
 id = "apple.tv-recovery-visible-during-discovery"
 commits = ["b1067e120b2b24ee56ab277f6468d66f35ed70b1"]
 source = "clients/apple/Sources/AppModel.swift"
-source_anchor = "guard generation == authenticationGeneration, phase == .reconnectFailed else { return }"
+source_anchor = "generation == authenticationGeneration && phase == .reconnectFailed && !Task.isCancelled"
 test = "clients/apple/UITests/TVConnectionNavigationTests.swift"
 test_anchor = "func testSavedConnectionRecoveryReportAndRetryKeepCredentials()"
 

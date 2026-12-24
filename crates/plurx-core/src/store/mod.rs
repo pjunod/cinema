@@ -2400,6 +2400,11 @@ pub mod keys {
     /// Startup is always advisory because this replicated key is unreadable
     /// until the store is open.
     pub const CLUSTER_CLOCK_GUARD_ENFORCED: &str = "cluster.clock_guard_enforced";
+    /// Whether Plex-family clients see each cluster node instead of the one
+    /// server they form. Read with `stored_switch(.., false)`, so missing is
+    /// off: every member presents the cluster id. A server outside a cluster
+    /// presents its own id either way.
+    pub const CLUSTER_PRESENT_NODES: &str = "cluster.present_nodes";
     /// Stable unique id for this logical server. Generated on first startup,
     /// immutable thereafter; in a cluster it identifies the *cluster*, not a
     /// node (REQ-HA-5: one logical identity).
