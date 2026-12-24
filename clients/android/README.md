@@ -373,8 +373,19 @@ recomputed on every decision, because unplugging HDMI changes the answer.
   committed owner node, compatible fleet, FFmpeg, scratch space and session
   budget as advisory readiness beside the switch. [The Live TV plan](../../docs/features/HDHOMERUN-LIVE-TV-PLAN.md)
   records limits and acceptance; source tests are not physical playback proof.
-- **Connect & sign in** to any plurx server by address (`http://10.42.1.10:32400`); the
-  session is remembered so the app reconnects silently on next launch.
+- **Connect & sign in** to a server found on the network or by address
+  (`http://10.42.1.10:32400`); the session is remembered so the app reconnects
+  silently on next launch. A cluster is one server: discovery groups its nodes
+  into one row, and any of them can serve the sign-in.
+  - The last node that worked and the cluster's node list are saved. When a read
+    cannot reach its node, the app moves to the next node that answers with the
+    same cluster id. Changes are never sent twice, and an open player keeps the
+    API on its node while media fails over by itself.
+  - The account token goes only to an address that has answered, in this run of
+    the app, with the saved cluster id. A server that never named an id is
+    trusted by its address.
+  - When the server presents its nodes, *Choose a node* lists them. Choosing one
+    pins the app to it with no failover; choosing the server again unpins it.
 - **Adaptive home** with Continue Watching, Next Up, and Recently Added hubs,
   category- or library-grouped rails, poster-size controls, and layouts tuned
   for portrait phones, open foldables/tablets, and 10-foot TV screens.
@@ -628,7 +639,8 @@ This is why the Android app transcodes so rarely compared to a browser: MKV/HEVC
 
 ```
 app/src/main/java/tv/plurx/app/
-  data/        Session, wire Models, Retrofit PlurxApi, shared OkHttp (Net),
+  data/        Session, ClusterIdentity (node trust and failover), wire
+               Models, Retrofit PlurxApi, shared OkHttp (Net), ServerDiscovery,
                runtime Caps prober, DataStore SettingsStore + ViewerPreferences
   ui/          AppViewModel (session + loaders), Compose screens
                (Auth, Home, Search, Library, Detail, Photo, Settings),
@@ -641,7 +653,8 @@ app/src/main/java/tv/plurx/app/
 ```
 
 One authenticated `OkHttpClient` (`data/Net.kt`) backs **API calls, Coil image loading, and
-Media3 playback**, so posters and video streams carry the same bearer token as the API.
+Media3 playback**, so posters and video streams from the signed-in cluster carry the same bearer token as the API.
+Requests to any other host carry none.
 
 ## Verification
 

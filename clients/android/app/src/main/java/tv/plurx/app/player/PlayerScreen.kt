@@ -543,6 +543,10 @@ fun PlayerScreen(
     // The sleep timer, listening and the bedside view live as long as this
     // screen, through loading and every replan; the next item continues them.
     HoldPlaybackCarry()
+    // The control channel, the session and the transfer measurements of a
+    // delivery are bound to the API origin, so it stays put while this is open.
+    // Media keeps its own per-stream failover.
+    tv.plurx.app.ui.HoldApiOrigin()
     val presentationLifecycle = LocalLifecycleOwner.current
     var presentationTarget by remember(itemId, fileId) { mutableStateOf<PresentationTarget?>(null) }
     var presentationRevision by remember(itemId, fileId) { mutableLongStateOf(0L) }

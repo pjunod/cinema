@@ -6,8 +6,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import tv.plurx.app.data.Net
 import tv.plurx.app.data.SettingsStore
+import tv.plurx.app.data.sameCluster
 import tv.plurx.app.livetv.DvrApi
 import tv.plurx.app.livetv.DvrReminder
 
@@ -192,10 +196,18 @@ object ReminderAlarms {
         context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().remove(id).apply()
     }
 
-    /** The saved profile, for work that starts in a receiver rather than a screen. */
+    /** The saved profile, for work that starts in a receiver rather than a screen.
+     *  Null unless the saved node answers as the saved cluster: no sign-in in
+     *  this process has verified it, and the token goes nowhere else. */
     internal suspend fun profile(context: Context): Pair<String, String>? {
         val saved = runCatching { SettingsStore(context).flow.first() }.getOrNull() ?: return null
         val token = saved.token ?: return null
-        return saved.origin.takeIf { it.isNotEmpty() }?.let { it to token }
+        val origin = (saved.cluster.pinInForce?.url ?: saved.origin).takeIf { it.isNotEmpty() } ?: return null
+        val expected = saved.instanceId
+        if (!expected.isNullOrEmpty()) {
+            val answered = withContext(Dispatchers.IO) { Net.probeServer(origin)?.instance_id }
+            if (!sameCluster(expected, answered)) return null
+        }
+        return origin to token
     }
 }
