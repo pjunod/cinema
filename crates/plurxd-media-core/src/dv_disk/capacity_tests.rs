@@ -9,10 +9,16 @@ use plurx_core::store::dv_refit_jobs::{
 };
 use plurxd_cluster::serving_fence::ServingFence;
 
+use super::super::recovery_guard_fixture::{
+    bind_test_replacement, prepare_fresh_directory, publication_context,
+    stage_and_publish_without_probe,
+};
 use super::super::tests::{media_file, test_capacity, tool_run};
 use super::super::{
-    build_and_verify, hash_regular_file_exact, refit, run_tool, run_worker, DvDiskTools, HashStep,
-    PartialHash, ToolRun,
+    bind_child_fresh, build_and_verify, hash_regular_file_exact, hash_roles, publish_verified,
+    recover_published, refit, reset_hash_passes, run_tool, run_worker, verify_existing, BoundMedia,
+    ConversionPaths, DvDiskTools, HashStep, HashWorkerState, PartialHash, PublicationOutcome,
+    ToolRun, HASH_WORKER,
 };
 use sha2::{Digest, Sha256};
 
@@ -360,6 +366,16 @@ async fn an_upgrade_holds_a_verification_probe_but_not_a_publication_probe() {
     assert_eq!(capacity.test_software_threads_in_use(), 0);
 }
 
+fn worker_stop() -> WorkerStop {
+    WorkerStop::new(CancellationToken::new())
+}
+
+fn stopped() -> WorkerStop {
+    let stop = worker_stop();
+    stop.asked.cancel();
+    stop
+}
+
 /// The real pools, recording the threads of every CPU claim in order.
 struct Recorded {
     node: TranscodeManager,
@@ -520,9 +536,8 @@ async fn the_rpu_passes_stop_when_asked() {
     std::fs::write(at("rpu"), annex_b(&nal)).expect("source RPU");
     let timeline = format!("# 1/1000\n0 {}\n", hex::encode(Sha256::digest(&nal)));
     std::fs::write(at("timeline"), timeline).expect("timeline");
-    let (go, stop) = (CancellationToken::new(), CancellationToken::new());
-    stop.cancel();
-    let author = |output: &str, stop: &CancellationToken| {
+    let (go, stop) = (worker_stop(), stopped());
+    let author = |output: &str, stop: &WorkerStop| {
         refit::author(
             &at("rpu"),
             &at("timeline"),
@@ -580,7 +595,7 @@ async fn a_hash_yields_to_a_viewer_and_then_continues() {
         }
         () = viewer => {}
     }
-    assert_eq!(charged(), 0, "a dropped hash holds nothing");
+    until("the dropped hash ends", || charged() == 0).await;
 }
 
 #[test]
@@ -590,17 +605,18 @@ fn a_stopped_hash_continues_at_its_offset() {
     let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(&path, &bytes).expect("media");
     let deadline = std::time::Instant::now() + HANG;
-    let (go, stop) = (CancellationToken::new(), CancellationToken::new());
-    stop.cancel();
+    let (go, held) = (worker_stop(), CancellationToken::new());
     let file = std::fs::File::open(&path).expect("open");
     let mut partial = PartialHash::new(file, bytes.len() as u64);
     partial.size = 1_234_567;
     partial.hasher.update(&bytes[..1_234_567]);
-    let HashStep::Stopped(partial) = partial.run(&stop, &go, deadline, "media").expect("stops")
+    let HashStep::Stopped(partial) = partial
+        .run(&stopped(), &held, deadline, "media")
+        .expect("stops")
     else {
         panic!("a stopped hash finished");
     };
-    let HashStep::Finished(identity) = partial.run(&go, &go, deadline, "media").expect("goes on")
+    let HashStep::Finished(identity) = partial.run(&go, &held, deadline, "media").expect("goes on")
     else {
         panic!("nothing asked it to stop");
     };
@@ -629,15 +645,15 @@ async fn an_outage_ends_a_worker_and_drains() {
     let job = {
         let (output, starts) = (output.clone(), Arc::clone(&starts));
         let (running, release) = (Arc::clone(&running), Arc::clone(&release));
-        move |stop: &CancellationToken| {
+        move |stop: &WorkerStop| {
             std::fs::File::create_new(&output).map_err(|error| error.to_string())?;
             starts.fetch_add(1, SeqCst);
             running.store(true, SeqCst);
-            while !stop.is_cancelled() && !release.load(SeqCst) {
+            while stop.check().is_ok() && !release.load(SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
             }
             running.store(false, SeqCst);
-            Ok((!stop.is_cancelled()).then_some("finished"))
+            Ok((!stop.is_asked()).then_some("finished"))
         }
     };
     let loss = CancellationToken::new();
@@ -664,4 +680,313 @@ async fn an_outage_ends_a_worker_and_drains() {
     assert_eq!(result.expect("the second run finishes"), "finished");
     assert_eq!(starts.load(SeqCst), 2);
     assert_eq!(capacity.test_software_threads_in_use(), 0);
+}
+
+/// Lets a test's worker thread end, also when the test fails: the runtime
+/// waits for the thread.
+struct Release(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A thread keeps its whole claim for as long as it may compute, however long
+/// ago it was asked to stop. Blocked in a filesystem call it gives up the CPU
+/// at once, so a hung disk cannot refuse live starts, but not the restart
+/// admission.
+#[tokio::test]
+async fn a_worker_gives_its_cpu_back_early_only_while_a_call_blocks_it() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    /// Longer than several polls, and than any grace there used to be.
+    const LONG_ASKED: Duration = Duration::from_secs(6);
+    for blocked in [false, true] {
+        let fence = ServingFence::local();
+        let capacity = test_capacity(BUDGET)
+            .await
+            .with_serving_authority(fence.authority());
+        let charged = || capacity.test_software_threads_in_use();
+        let (busy, release) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let _release = Release(Arc::clone(&release));
+        let job = {
+            let (busy, release) = (Arc::clone(&busy), Arc::clone(&release));
+            move |stop: &WorkerStop| {
+                let hold = || {
+                    busy.store(true, SeqCst);
+                    while !release.load(SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                };
+                if blocked {
+                    let _ = stop.filesystem(hold);
+                } else {
+                    stop.check()?;
+                    hold();
+                }
+                Ok((!stop.is_asked()).then_some(()))
+            }
+        };
+        let loss = CancellationToken::new();
+        let observe = async {
+            until("the worker is busy", || busy.load(SeqCst)).await;
+            assert_eq!(charged(), WORKER_THREADS);
+            let token = fence
+                .begin_maintenance_preparation_until(deadline_ms())
+                .await
+                .expect("outage begins");
+            if blocked {
+                until("the CPU is free", || charged() == 0).await;
+            }
+            let drained = CancellationToken::new();
+            let drain = fence.wait_for_restart_admissions_until(token, &drained);
+            tokio::pin!(drain);
+            assert!(
+                tokio::time::timeout(LONG_ASKED, &mut drain).await.is_err(),
+                "the drain waits for the thread (blocked: {blocked})"
+            );
+            assert_eq!(charged(), if blocked { 0 } else { WORKER_THREADS });
+            release.store(true, SeqCst);
+            assert!(drain.await, "drained once the thread returned");
+            assert_eq!(charged(), 0);
+            fence.cancel_planned_outage_preparation(token, 0).await;
+        };
+        let work = run_worker(&capacity, "author", None, &loss, job);
+        let (result, ()) = tokio::join!(work, observe);
+        result.expect("the second run finishes");
+    }
+}
+
+/// An abandoned conversion frees neither before its thread has returned.
+#[tokio::test]
+async fn an_abandoned_worker_stays_charged_until_its_thread_returns() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    let capacity = test_capacity(BUDGET).await;
+    let (busy, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let _release = Release(Arc::clone(&release));
+    let job = {
+        let (busy, release) = (Arc::clone(&busy), Arc::clone(&release));
+        move |stop: &WorkerStop| {
+            stop.check()?;
+            busy.store(true, SeqCst);
+            while !release.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok((!stop.is_asked()).then_some(()))
+        }
+    };
+    let loss = CancellationToken::new();
+    tokio::select! {
+        _ = run_worker(&capacity, "author", None, &loss, job) => panic!("it cannot finish"),
+        () = until("the worker is busy", || busy.load(SeqCst)) => {}
+    }
+    assert_eq!(capacity.test_software_threads_in_use(), WORKER_THREADS);
+    release.store(true, SeqCst);
+    until("the thread returns", || {
+        capacity.test_software_threads_in_use() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_worker_that_keeps_being_ended_defers_like_a_tool() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let capacity = test_capacity(BUDGET).await;
+    let starts = Arc::new(AtomicUsize::new(0));
+    let job = {
+        let starts = Arc::clone(&starts);
+        move |stop: &WorkerStop| {
+            // A pass past the bound finishes, so a missing bound fails the test.
+            if starts.fetch_add(1, SeqCst) > MAX_TOOL_RESTARTS {
+                return Ok(Some(()));
+            }
+            while stop.check().is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(None)
+        }
+    };
+    let loss = CancellationToken::new();
+    let upgrades = async {
+        for run in 1..=MAX_TOOL_RESTARTS + 1 {
+            until("the worker starts", || starts.load(SeqCst) == run).await;
+            let pause = capacity.pause_background_for_upgrade();
+            until("the worker ends", || {
+                capacity.test_software_threads_in_use() == 0
+            })
+            .await;
+            drop(pause);
+        }
+    };
+    let work = run_worker(&capacity, "author", None, &loss, job);
+    let (result, ()) = tokio::join!(work, upgrades);
+    assert!(
+        matches!(result, Err(ConversionError::Deferred(_))),
+        "{result:?}"
+    );
+    assert_eq!(starts.load(SeqCst), MAX_TOOL_RESTARTS + 1);
+}
+
+/// Bind a file, and alter it while its hash is paused for a viewer.
+async fn bind_altered_while_paused(
+    alter: impl Fn(&std::fs::File),
+) -> Result<BoundMedia, ConversionError> {
+    // Sparse. Hashing it takes longer than the first look for a viewer.
+    const SIZE: u64 = 2 << 30;
+    let capacity = test_capacity(BUDGET).await;
+    let root = crate::test_tempdir().expect("bind root");
+    let file = std::fs::File::create(root.path().join("media")).expect("media");
+    file.set_len(SIZE).expect("sparse length");
+    let directory = SecureDirectory::open(root.path()).await.expect("directory");
+    let loss = CancellationToken::new();
+    let charged = || capacity.test_software_threads_in_use();
+    let viewer = async {
+        until("the hash is charged", || charged() == WORKER_THREADS).await;
+        let waiting = capacity.test_mark_live_waiting();
+        until("the hash is paused", || charged() == 0).await;
+        alter(&file);
+        drop(waiting);
+    };
+    let bind = bind_child_fresh(Some(&capacity), &directory, "media", &loss, "paused media");
+    tokio::time::timeout(HANG, async { tokio::join!(bind, viewer).0 })
+        .await
+        .expect("the bind ends")
+}
+
+#[tokio::test]
+async fn a_file_changed_while_its_hash_is_paused_is_refused() {
+    use std::os::unix::fs::FileExt;
+
+    let error = bind_altered_while_paused(|file| {
+        // Bytes the paused hash has already covered.
+        file.write_all_at(b"changed", 0).expect("change");
+    })
+    .await
+    .err()
+    .expect("a changed file is refused")
+    .to_string();
+    assert!(
+        error.contains("changed while its bytes were bound"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_file_truncated_while_its_hash_is_paused_is_refused() {
+    let error = bind_altered_while_paused(|file| file.set_len(1).expect("truncate"))
+        .await
+        .err()
+        .expect("a truncated file is refused")
+        .to_string();
+    assert!(error.contains("paused media ended after"), "{error}");
+}
+
+/// A hash that waits for another's worker slot has not started, and keeps no
+/// claim against a viewer meanwhile.
+#[tokio::test]
+async fn a_hash_waiting_for_the_worker_slot_yields_its_claim() {
+    let capacity = test_capacity(BUDGET).await;
+    let root = crate::test_tempdir().expect("hash root");
+    let path = root.path().join("media");
+    std::fs::write(&path, b"media").expect("media");
+    let file = tokio::fs::File::open(&path).await.expect("open");
+    let loss = CancellationToken::new();
+    let charged = || capacity.test_software_threads_in_use();
+    let state = HASH_WORKER.get_or_init(|| Arc::new(HashWorkerState::new()));
+    let other = Arc::clone(&state.semaphore)
+        .acquire_owned()
+        .await
+        .expect("the worker slot");
+    let viewer = async {
+        until("the hash is charged", || charged() == WORKER_THREADS).await;
+        let waiting = capacity.test_mark_live_waiting();
+        until("the CPU is free", || charged() == 0).await;
+        drop(waiting);
+        drop(other);
+    };
+    let hash = hash_regular_file_exact(Some(&capacity), &file, 5, &loss, "waiting");
+    let (identity, ()) = tokio::join!(hash, viewer);
+    assert_eq!(
+        identity.expect("hashed after the wait").sha256,
+        hex::encode(Sha256::digest(b"media"))
+    );
+}
+
+/// Publication, rollback and recovery on a node that recorded no identities
+/// hash under a viewer without waiting, and claim no CPU for it.
+#[tokio::test]
+async fn publication_rollback_and_recovery_claim_no_cpu() {
+    let capacity = Recorded {
+        node: test_capacity(BUDGET).await,
+        claims: Mutex::default(),
+    };
+    let _viewer = capacity.node.test_mark_live_waiting();
+    let loss = CancellationToken::new();
+    for step in ["publish", "recover", "verify"] {
+        let root = crate::test_tempdir().expect("conversion root");
+        let source = root.path().join("movie.mkv");
+        std::fs::write(&source, b"original profile seven").expect("source");
+        let file = media_file(source.clone());
+        let paths = ConversionPaths::for_file(&file).expect("paths");
+        prepare_fresh_directory(&paths, &file)
+            .await
+            .expect("scratch");
+        let bytes = bind_test_replacement(&paths, &file, b"profile eight", true).await;
+        if step == "recover" {
+            let mut context = publication_context(&paths, &file, bytes)
+                .await
+                .expect("context");
+            stage_and_publish_without_probe(&mut context)
+                .await
+                .expect("published by the other node");
+        }
+        if step == "publish" {
+            // The other node stopped between its two renames.
+            std::fs::rename(&source, &paths.staged_original).expect("staged");
+        }
+        reset_hash_passes();
+        // The stand-in media fails its probe, which rolls a publication back.
+        let work = async {
+            match step {
+                "publish" => {
+                    rolled_back(publish_verified(&capacity, &file, "successor", &loss, bytes).await)
+                }
+                "recover" => rolled_back(
+                    recover_published(&capacity, &file, "successor", bytes, &loss).await,
+                ),
+                _ => assert!(
+                    verify_existing(&capacity, &file, "successor", &loss, None, bytes)
+                        .await
+                        .is_err()
+                ),
+            }
+        };
+        tokio::time::timeout(HANG, work)
+            .await
+            .unwrap_or_else(|_| panic!("{step} waited for the viewer"));
+        assert!(hash_roles().len() >= 2, "{step} hashed: {:?}", hash_roles());
+        assert_eq!(
+            std::fs::read(&source).expect("public source"),
+            b"original profile seven",
+            "{step} leaves the original public"
+        );
+    }
+    assert!(capacity.claims.lock().expect("claims").is_empty());
+}
+
+fn rolled_back(outcome: Result<PublicationOutcome, String>) {
+    match outcome {
+        Ok(PublicationOutcome::SafelyRolledBack { .. }) => {}
+        Ok(PublicationOutcome::Published(_)) => panic!("stand-in media was published"),
+        Err(error) => panic!("a failed probe rolls back: {error}"),
+    }
 }

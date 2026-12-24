@@ -1400,9 +1400,10 @@ async fn delayed_hash_job_owns_its_descriptor_before_path_and_fd_reuse() {
     }
 
     let never = CancellationToken::new();
+    let stop = WorkerStop::new(never.clone());
     let step = PartialHash::new(owned, b"manifest-bound bytes".len() as u64)
         .run(
-            &never,
+            &stop,
             &never,
             std::time::Instant::now() + Duration::from_secs(5),
             "delayed owned descriptor",

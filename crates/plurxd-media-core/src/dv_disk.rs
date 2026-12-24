@@ -10,8 +10,8 @@ mod refit;
 
 use capacity::{
     admit_probe, admit_tool, demanded, try_admit_probe, yield_to_demand, yield_worker, Interrupted,
-    ToolAdmission, DOVI_TOOL_THREADS, FFMPEG_COPY_THREADS, MAX_TOOL_RESTARTS, MKVMERGE_THREADS,
-    TITLE_SCANNER_THREADS, WORKER_THREADS,
+    ToolAdmission, WorkerStop, DOVI_TOOL_THREADS, FFMPEG_COPY_THREADS, MAX_TOOL_RESTARTS,
+    MKVMERGE_THREADS, TITLE_SCANNER_THREADS, WORKER_THREADS,
 };
 pub use capacity::{ConversionError, DvDiskCapacity, ToolDemand};
 
@@ -1364,8 +1364,8 @@ where
 /// Hash held media on the node's one hash worker.
 ///
 /// With `capacity` the hash runs under a background claim like a tool. When
-/// the node wants the CPU the worker returns between chunks, giving back the
-/// claim and the worker slot, and a later run continues at the same offset.
+/// the node wants the CPU the worker returns between chunks, with its claim
+/// and the worker slot, and a later run continues at the same offset.
 ///
 /// `None` is for publication, rollback and recovery. Those may hold the only
 /// original in scratch with its public path absent, and must finish or roll
@@ -1409,10 +1409,12 @@ async fn hash_regular_file_exact(
             },
             None => slot.await?,
         };
-        let stop = CancellationToken::new();
+        let stop = WorkerStop::new(CancellationToken::new());
         let (stop_worker, loss_worker) = (stop.clone(), loss.clone());
         let (wall_deadline, role_worker) = (deadline.into_std(), role.to_owned());
+        let held = claim.as_ref().map(|(_, claim)| Arc::clone(claim));
         let run = run_bounded_hash_job(Arc::clone(&state), slot, loss, deadline, role, move || {
+            let _held = held;
             hash.run(&stop_worker, &loss_worker, wall_deadline, &role_worker)
         });
         let step = match claim {
@@ -1565,7 +1567,7 @@ impl PartialHash {
     /// Hash until the end, or until `stop` between two chunks.
     fn run(
         mut self,
-        stop: &CancellationToken,
+        stop: &WorkerStop,
         loss: &CancellationToken,
         deadline: std::time::Instant,
         role: &str,
@@ -1592,16 +1594,13 @@ impl PartialHash {
         let mut buffer = vec![0u8; 1024 * 1024];
         while self.size < expected_size {
             check()?;
-            if stop.is_cancelled() {
-                return Ok(HashStep::Stopped(self));
-            }
             let remaining = expected_size.saturating_sub(self.size);
             let ceiling = usize::try_from(remaining.min(buffer.len() as u64))
                 .map_err(|_| format!("{role} hash chunk is too large"))?;
-            let read = self
-                .file
-                .read(&mut buffer[..ceiling])
-                .map_err(|error| format!("hashing {role}: {error}"))?;
+            let Ok(read) = stop.filesystem(|| self.file.read(&mut buffer[..ceiling])) else {
+                return Ok(HashStep::Stopped(self));
+            };
+            let read = read.map_err(|error| format!("hashing {role}: {error}"))?;
             check()?;
             if read == 0 {
                 return Err(format!(
@@ -1617,10 +1616,10 @@ impl PartialHash {
         }
         check()?;
         let mut extra = [0u8; 1];
-        let extra = self
-            .file
-            .read(&mut extra)
-            .map_err(|error| format!("checking {role} hash EOF: {error}"))?;
+        let Ok(extra) = stop.filesystem(|| self.file.read(&mut extra)) else {
+            return Ok(HashStep::Stopped(self));
+        };
+        let extra = extra.map_err(|error| format!("checking {role} hash EOF: {error}"))?;
         check()?;
         if extra != 0 {
             return Err(format!(
@@ -6173,39 +6172,48 @@ async fn run_tool_with_timeout(
 }
 
 /// Run in-process work on a blocking thread under the claim a tool would have.
-/// It returns `None` once it notices `stop`, and starts over when the node is
-/// free. This is seconds of work after hours of tools, so repeated
-/// interruptions do not defer the conversion as they do for a tool.
+/// It returns `None` once it notices the stop, and starts over when the node is
+/// free, as often as a tool may.
 async fn run_worker<T: Send + 'static>(
     capacity: &dyn DvDiskCapacity,
     work: &str,
     output: Option<(&SecureDirectory, &Path)>,
     loss: &CancellationToken,
-    job: impl Fn(&CancellationToken) -> Result<Option<T>, String> + Send + Sync + 'static,
+    job: impl Fn(&WorkerStop) -> Result<Option<T>, String> + Send + Sync + 'static,
 ) -> Result<T, ConversionError> {
     let job = Arc::new(job);
-    let mut interrupted = false;
+    let mut restarts = 0;
     loop {
         let claim = admit_tool(capacity, work, WORKER_THREADS, loss).await?;
-        if let (true, Some((directory, path))) = (interrupted, output) {
+        if let (1.., Some((directory, path))) = (restarts, output) {
             // This node ended the run that left it; the file is not at fault.
             remove_partial_output(directory, path)
                 .await
                 .map_err(ConversionError::Deferred)?;
         }
         // Lease loss ends it too; the next admission then reports the loss.
-        let stop = loss.child_token();
-        let (job, stop_worker) = (Arc::clone(&job), stop.clone());
-        let worker = tokio::task::spawn_blocking(move || job(&stop_worker));
+        let stop = WorkerStop::new(loss.child_token());
+        let (job, stop_worker, held) = (Arc::clone(&job), stop.clone(), Arc::clone(&claim));
+        let worker = tokio::task::spawn_blocking(move || {
+            let _held = held;
+            job(&stop_worker)
+        });
         let finished = yield_worker(capacity, claim, &stop, worker)
             .await
             .map_err(|error| format!("joining {work}: {error}"))??;
         if let Some(finished) = finished {
             return Ok(finished);
         }
-        interrupted = true;
+        if restarts == MAX_TOOL_RESTARTS {
+            return Err(ConversionError::Deferred(format!(
+                "{work} was interrupted {} times",
+                restarts + 1
+            )));
+        }
+        restarts += 1;
         tracing::info!(
             work,
+            restarts,
             "Dolby Vision conversion step stopped for other work; it will start over"
         );
     }
