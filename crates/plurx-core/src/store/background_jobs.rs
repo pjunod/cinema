@@ -664,7 +664,7 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
           )
           AND (
             (d.terminal=1 AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan'
-              AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=d.file_id))
+              AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=+d.file_id))
             -- A viewer joins the sweep's still-queued reopen of this title,
             -- which then serves the viewer's node first (DEMAND_ROWS).
             OR (d.terminal=0 AND json_extract(body,'$.request.consumer_kind')='native_fel_head'
@@ -8125,9 +8125,9 @@ SELECT json_object(
  'versions', json((SELECT json_group_array(json_object(
    'state', j.state, 'updated_at_ms', j.updated_at_ms))
    FROM (SELECT state, updated_at_ms FROM background_jobs WHERE kind = 'transcode_prepare'
-     AND json_extract(payload_json, '$.file_id') = f.id
-     AND json_extract(payload_json, '$.source_size') = f.size
-     AND json_extract(payload_json, '$.source_mtime') = f.mtime
+     AND json_extract(payload_json, '$.file_id') = +f.id
+     AND json_extract(payload_json, '$.source_size') = +f.size
+     AND json_extract(payload_json, '$.source_mtime') = +f.mtime
      ORDER BY updated_at_ms DESC LIMIT 128) j))
 ) AS result_json FROM files f JOIN items i ON i.id = f.item_id
 JOIN libraries l ON l.id = i.library_id
