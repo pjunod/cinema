@@ -48,6 +48,41 @@ test("the palette carries the contract's values exactly",()=>{
  };
  for(const mode of ["dark","light"])for(const [key,value] of Object.entries(contract[mode]))assert.equal(THEME[mode][key],value,`${mode} ${key}`);
 });
+// Shared rules fade some text with opacity and draw some badges on a wash of
+// their own colour; both undo the ratios above, so each needs a Marquee rule
+// for the same selector. The exceptions carry no text to read, or draw white
+// text on the player's black chrome, where the ratio holds after the fade.
+const css=fs.readFileSync(path.join(__dirname,"../../crates/plurxd/src/web/app.css"),"utf8").replace(/\/\*[\s\S]*?\*\//g,"");
+const RULES=[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].flatMap(([,selectors,body])=>selectors.split(/,(?![^(\[]*[)\]])/).map(sel=>[sel.trim().replace(/\s+/g," "),body.replace(/\s+/g," ")]));
+const DECORATION=new Set([".railarrow",".shared-backdrop",".herobg",".picon",".clchip::after",".crumbs .sep",".pinfo .pimeta i",".vbadge.off .material-icon","[data-layout=catalog] .poster .artbox::before"]);
+const ON_BLACK=new Map([[".lth-sub",.86],[".lth-tech",.78],[".lth-left",.86],[".lth-card small",.8],[".lth-hints",.62],["#pbqualitymode",.76],[".pinfo .pimeta",.82],[".pinfo p",.88]]);
+test("no shared rule fades text or washes a badge in its own colour under Marquee",()=>{
+ const has=(sel,what)=>RULES.some(([s,body])=>s.replace(":not([data-layout=marquee])","")==="[data-theme=marquee]"+(sel.startsWith("[data-layout")?"":" ")+sel&&what.test(body));
+ const problems=[];let seen=0;
+ for(const [sel,body] of RULES){
+  if(/^:root|\[data-(theme|marquee)|disabled/.test(sel)||DECORATION.has(sel))continue;
+  const fill=/background(?:-color)?: ?(?:linear-gradient\([^;]*)?var\(--accent\)/.test(body);
+  if(fill&&(/(?:^|[ ;])color: ?(#fff|white)\b/i.test(body)||/button:hover$/.test(sel))&&!/--btn-ink/.test(body)){seen++;
+   if(!has(sel,/(?:^|[ ;])color: ?var\(--btn-ink\)/))problems.push(sel+" writes white on the accent fill");
+  }
+  const fade=/(?:^|[ ;])opacity: ?(0?\.\d*[1-9]\d*)/.exec(body);
+  if(fade){seen++;
+   if(ON_BLACK.has(sel))assert.equal(Number(fade[1]),ON_BLACK.get(sel),sel+" changed; recheck it on black");
+   else if(!has(sel,/opacity: ?1\b/))problems.push(sel+" fades its text to "+fade[1]);
+  }
+  const wash=/background(?:-color)?: ?color-mix\(in srgb, ?(var\(--[\w-]+\)|#\w+) [\d.]+%, ?transparent\)/.exec(body),colour=/(?:^|[ ;])color: ?([^;]+)/.exec(body);
+  if(wash&&wash[1]!=="var(--text)"&&colour&&colour[1].includes(wash[1])){seen++;
+   if(!has(sel,/background: ?(transparent|var\(--panel\))/))problems.push(sel+" washes "+wash[1]+" text in itself");
+  }
+ }
+ assert.deepEqual(problems,[],problems.join("\n"));
+ assert.ok(seen>=20,"only "+seen+" fading or washed rules found; the scan is not reading the stylesheet");
+});
+test("the Marquee rules stay inside the Marquee palette",()=>{
+ // Another palette can use the Marquee layout, and keeps its own hero scrim.
+ const scrim=RULES.filter(([sel])=>sel.endsWith(".mq-detail .herobg:after")).map(([sel,body])=>[sel.startsWith("[data-theme=marquee]"),/hero-scrim\) (\d+)%/.exec(body)[1]]);
+ assert.deepEqual(scrim,[[false,"82"],[true,"88"]]);
+});
 test("the contrast helper agrees with published WCAG reference ratios",()=>{
  assert.equal(ratio("#000000","#ffffff").toFixed(2),"21.00");
  assert.equal(ratio("#777777","#ffffff").toFixed(2),"4.48");

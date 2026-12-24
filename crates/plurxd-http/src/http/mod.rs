@@ -836,6 +836,7 @@ fn http_route_group(path: &str) -> usize {
         | "/internal/media/cache-copy/{recipe}/{digest}/{object}"
         | "/internal/media/fragment-index/{cache_key}"
         | "/internal/media/copy-index-v3/{source_key}/{blob_sha256}"
+        | "/internal/media/soundtrack-packets/{demand}"
         | "/internal/media/scrub-previews/{file_id}"
         | "/internal/media/scrub-previews/{file_id}/{generation}/{sheet}"
         | "/internal/media/subtitle-source/{file_id}/{ordinal}/{format}" => 7,
@@ -2772,6 +2773,10 @@ pub fn router(state: AppState) -> Router {
             get(internal_media::copy_index_v3),
         )
         .route(
+            "/internal/media/soundtrack-packets/{demand}",
+            get(internal_media::soundtrack_packets),
+        )
+        .route(
             crate::subtitle_ranges::PATH,
             post(internal_media::subtitle_range).layer(DefaultBodyLimit::max(4096)),
         )
@@ -3166,6 +3171,9 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
     // directory: exactly one source key and one blob digest.
     let copy_index_read =
         method == Method::GET && crate::copy_index_v3::peer_route_key(path).is_some();
+    // A learner encodes and prepares soundtracks too, so it holds proofs.
+    let soundtrack_packets_read =
+        method == Method::GET && crate::copy_analysis::packet_peers::peer_route_key(path).is_some();
     let subtitle_source_read = method == Method::GET
         && path
             .strip_prefix("/internal/media/subtitle-source/")
@@ -3179,6 +3187,7 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         || (method == Method::GET && scrub_previews::peer_route_eligible(path))
         || fragment_index_read
         || copy_index_read
+        || soundtrack_packets_read
         || subtitle_source_read
         || (method == Method::GET && path == crate::media_pool::SNAPSHOT_PATH)
         || (method == Method::POST

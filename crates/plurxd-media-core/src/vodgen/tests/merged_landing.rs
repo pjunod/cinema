@@ -173,11 +173,14 @@ async fn a_landing_gop_written_with_its_successor_lands_on_its_entry() {
     }
     let entry = film.plan.entry(short.start_entry).expect("the entry");
     assert_eq!(video_tfdt(&writes[0].1, film.video_id), entry.start_ticks);
+    // The sound leads each entry, so the pictures are its last bytes.
     let payload = video_payload_len(film, short.start_entry);
     assert!(payload > 0);
+    let of_short = mdat_payload(&writes[0].1);
+    let of_full = mdat_payload(&full[short.start_entry as usize].1);
     assert_eq!(
-        mdat_payload(&writes[0].1)[..payload],
-        mdat_payload(&full[short.start_entry as usize].1)[..payload],
+        of_short[of_short.len() - payload..],
+        of_full[of_full.len() - payload..],
         "the entry carries the film's own pictures"
     );
 }
@@ -275,10 +278,15 @@ async fn an_entry_that_begins_at_the_short_landing_gop_is_served() {
     assert_eq!(writes[0].0, start_entry);
     let entry = film.plan.entry(start_entry).expect("the entry");
     assert_eq!(video_tfdt(&writes[0].1, film.video_id), entry.start_ticks);
+    // The landing drops the sound that came with the short GOP, which leads
+    // the entry, so only the pictures at its end are the film's own.
     let payload = video_payload_len(film, start_entry);
+    assert!(payload > 0);
+    let of_landing = mdat_payload(&writes[0].1);
+    let of_full = mdat_payload(&full[start_entry as usize].1);
     assert_eq!(
-        mdat_payload(&writes[0].1)[..payload],
-        mdat_payload(&full[start_entry as usize].1)[..payload]
+        of_landing[of_landing.len() - payload..],
+        of_full[of_full.len() - payload..]
     );
     assert!(served[0] == served[1], "merged and separate pipes differ");
 }
