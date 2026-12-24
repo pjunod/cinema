@@ -105,11 +105,13 @@ impl Prepared {
             .context("HTTPS requires a valid system clock")?
             .as_secs();
         let now = i64::try_from(now).context("HTTPS system clock is out of range")?;
-        let identity =
-            tokio::task::spawn_blocking(move || Identity::load(&settings, &root, now, true))
-                .await
-                .context("HTTPS identity worker failed")??
-                .ok_or_else(|| anyhow::anyhow!("enabled HTTPS has no identity"))?;
+        let advertise_host = config.cluster.advertise_host.clone();
+        let identity = tokio::task::spawn_blocking(move || {
+            Identity::load_for_host(&settings, &advertise_host, &root, now, true)
+        })
+        .await
+        .context("HTTPS identity worker failed")??
+        .ok_or_else(|| anyhow::anyhow!("enabled HTTPS has no identity"))?;
         let address = SocketAddr::new(config.server.bind.ip(), port);
         let socket = TcpListener::bind(address)
             .await

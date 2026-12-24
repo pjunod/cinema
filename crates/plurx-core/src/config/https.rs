@@ -11,6 +11,9 @@ use std::{
 pub const DEFAULT_HTTPS_PORT: u16 = 32443;
 pub const HTTPS_SETTINGS_FILE: &str = "https-settings.json";
 pub const HTTPS_SETTINGS_LIMIT: u64 = 16 * 1024;
+/// The HTTPS port clients see when it differs from the bound one, as when
+/// Docker publishes another host port.
+pub const HTTPS_REDIRECT_PORT_ENV: &str = "PLURX_HTTPS_REDIRECT_PORT";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -38,7 +41,80 @@ fn invalid(message: &str) -> ConfigError {
         message: message.into(),
     }
 }
+/// One SAN as stored: a lower-case DNS name or a canonical IP address.
+fn normalize_san(san: &str) -> Result<String, ConfigError> {
+    let san = san.trim().to_ascii_lowercase();
+    if san.is_empty() || san.len() > 253 {
+        return Err(invalid("SANs must contain 1 through 253 bytes"));
+    }
+    if let Ok(ip) = san.parse::<IpAddr>() {
+        if ip.is_unspecified() || ip.is_multicast() {
+            return Err(invalid("SAN IPs must be concrete unicast addresses"));
+        }
+        return Ok(ip.to_string());
+    }
+    if !san.is_ascii()
+        || san.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(invalid(
+            "SANs must be DNS names or IP addresses, without URLs, ports or wildcards",
+        ));
+    }
+    Ok(san)
+}
+
+/// The HTTPS port clients reach: `published` (the value of
+/// [`HTTPS_REDIRECT_PORT_ENV`]) when set, else the `active` listener's own.
+/// `None` while HTTPS is off, whatever is published.
+pub fn visible_port(
+    active: Option<u16>,
+    published: Result<String, std::env::VarError>,
+) -> Result<Option<u16>, ConfigError> {
+    let Some(active) = active else {
+        return Ok(None);
+    };
+    let refused = |message: &str| ConfigError::Env {
+        var: HTTPS_REDIRECT_PORT_ENV.into(),
+        message: message.into(),
+    };
+    match published {
+        Err(std::env::VarError::NotPresent) => Ok(Some(active)),
+        Ok(value) => value
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .map(Some)
+            .ok_or_else(|| refused("must be a port between 1 and 65535")),
+        Err(std::env::VarError::NotUnicode(_)) => Err(refused("must be UTF-8")),
+    }
+}
+
 impl HttpsConfig {
+    /// The names a newly generated certificate carries: the stored SANs and,
+    /// on a node with one, `cluster.advertise_host`, because the origin that
+    /// node publishes to clients names it. An advertised host that cannot be a
+    /// SAN adds nothing.
+    pub fn certificate_sans(&self, advertise_host: &str) -> Vec<String> {
+        let host = advertise_host.trim();
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
+        let mut sans = self.sans.clone();
+        sans.extend(normalize_san(host).ok());
+        sans.sort();
+        sans.dedup();
+        sans
+    }
+
     pub fn generated(&self) -> bool {
         self.cert_file.as_os_str().is_empty()
     }
@@ -82,30 +158,7 @@ impl HttpsConfig {
             return Err(invalid("at most 32 SANs are allowed"));
         }
         for san in &mut self.sans {
-            *san = san.trim().to_ascii_lowercase();
-            if san.is_empty() || san.len() > 253 {
-                return Err(invalid("SANs must contain 1 through 253 bytes"));
-            }
-            if let Ok(ip) = san.parse::<IpAddr>() {
-                if ip.is_unspecified() || ip.is_multicast() {
-                    return Err(invalid("SAN IPs must be concrete unicast addresses"));
-                }
-                *san = ip.to_string();
-            } else if !san.is_ascii()
-                || san.split('.').any(|label| {
-                    label.is_empty()
-                        || label.len() > 63
-                        || label.starts_with('-')
-                        || label.ends_with('-')
-                        || !label
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                })
-            {
-                return Err(invalid(
-                    "SANs must be DNS names or IP addresses, without URLs, ports or wildcards",
-                ));
-            }
+            *san = normalize_san(san)?;
         }
         Ok(self)
     }
@@ -368,6 +421,25 @@ mod tests {
         assert!(normalized.sans.contains(&"media1.lan".into()));
         assert!(normalized.sans.contains(&"2001:db8::1".into()));
         assert!(!normalized.sans.contains(&"0.0.0.0".into()));
+    }
+    #[test]
+    fn generated_certificate_names_add_only_a_usable_advertised_host() {
+        let settings = HttpsConfig::default()
+            .normalize(bind())
+            .expect("synthetic HTTPS fixture");
+        for (host, name) in [
+            ("Media1.lan", "media1.lan"),
+            (" 10.42.1.5 ", "10.42.1.5"),
+            ("[2001:db8::1]", "2001:db8::1"),
+        ] {
+            let sans = settings.certificate_sans(host);
+            assert!(sans.contains(&name.to_owned()), "{host}");
+            assert_eq!(sans.len(), settings.sans.len() + 1);
+            assert!(sans.is_sorted());
+        }
+        for host in ["", "localhost", "0.0.0.0", "bad host", "http://media1.lan"] {
+            assert_eq!(settings.certificate_sans(host), settings.sans, "{host}");
+        }
     }
     #[test]
     fn https_env_preserves_masked_saved_fields_and_explicit_empty_paths() {

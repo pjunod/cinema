@@ -44,10 +44,26 @@ pub struct Identity {
     chain: Vec<CertificateDer<'static>>,
 }
 impl Identity {
-    /// With create=false this is read-only; an absent managed identity is valid
-    /// first-enable intent. Disabled HTTPS never opens retained material.
+    /// [`Self::load_for_host`] on a node with no advertised host.
+    #[cfg(test)]
     pub fn load(
         settings: &HttpsConfig,
+        data_dir: &Path,
+        now: i64,
+        create: bool,
+    ) -> Result<Option<Self>> {
+        Self::load_for_host(settings, "", data_dir, now, create)
+    }
+
+    /// With create=false this is read-only; an absent managed identity is valid
+    /// first-enable intent. Disabled HTTPS never opens retained material.
+    ///
+    /// A generated identity also names `advertise_host`
+    /// (`cluster.advertise_host`). One generated without it stays valid and is
+    /// never replaced here: the operator replaces it to gain the name.
+    pub fn load_for_host(
+        settings: &HttpsConfig,
+        advertise_host: &str,
         data_dir: &Path,
         now: i64,
         create: bool,
@@ -61,6 +77,7 @@ impl Identity {
             let data_dir = root.as_path();
             let directory = data_dir.join("https");
             let path = directory.join(MANAGED_IDENTITY_FILE);
+            let sans = settings.certificate_sans(advertise_host);
             if create {
                 prepare_managed_directory(&directory)?;
             } else if std::fs::symlink_metadata(&directory).is_ok() {
@@ -75,7 +92,7 @@ impl Identity {
                         anyhow::ensure!(metadata.is_dir() && !metadata.permissions().readonly(), "HTTPS data directory is not writable");
                         return Ok(None);
                     }
-                    let material = generate_bundle(settings, now)?;
+                    let material = generate_bundle(&sans, now)?;
                     publish_managed(&directory, &path, &material)?;
                     read_regular(&path, true, true)?
                 }
@@ -87,7 +104,16 @@ impl Identity {
                 "managed HTTPS identity must contain exactly one certificate and private key"
             );
             let identity = Self::from_pem(&blocks[0].1, &blocks[1].1, now, "generated")?;
-            anyhow::ensure!(identity.facts.sans == settings.sans, "managed HTTPS SANs differ from desired SANs; stop, edit intent/revision, back up/remove identity.pem, restart and re-trust");
+            let unadvertised = identity.facts.sans == settings.sans;
+            if unadvertised && identity.facts.sans != sans {
+                tracing::warn!(
+                    advertise_host,
+                    "the generated HTTPS certificate does not name cluster.advertise_host, so \
+                     clients given this node's HTTPS origin cannot verify it; stop, back up and \
+                     remove identity.pem, restart and re-trust, or set cluster.client_url"
+                );
+            }
+            anyhow::ensure!(unadvertised || identity.facts.sans == sans, "managed HTTPS SANs differ from desired SANs; stop, edit intent/revision, back up/remove identity.pem, restart and re-trust");
             Ok(Some(identity))
         } else {
             let chain = read_regular(&settings.cert_file, false, false)
@@ -363,9 +389,9 @@ fn validate_managed_directory(directory: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn generate_bundle(settings: &HttpsConfig, now: i64) -> Result<Zeroizing<Vec<u8>>> {
+fn generate_bundle(sans: &[String], now: i64) -> Result<Zeroizing<Vec<u8>>> {
     let key = rcgen::KeyPair::generate().context("cannot generate HTTPS signing key")?;
-    let mut params = rcgen::CertificateParams::new(settings.sans.clone())
+    let mut params = rcgen::CertificateParams::new(sans.to_vec())
         .context("invalid generated HTTPS SANs")?;
     params.not_before = time::OffsetDateTime::from_unix_timestamp(
         now.checked_sub(300).context("invalid HTTPS clock")?,
@@ -419,6 +445,41 @@ mod tests {
             std::fs::canonicalize(std::env::temp_dir()).expect("synthetic HTTPS fixture"),
         )
         .expect("synthetic HTTPS fixture")
+    }
+    #[test]
+    fn generated_identity_names_the_advertised_host_and_never_replaces_an_older_one() {
+        let settings = settings();
+        let load = |dir: &tempfile::TempDir, host: &str| {
+            Identity::load_for_host(&settings, host, dir.path(), NOW, true)
+        };
+        let dir = directory();
+        let advertised = load(&dir, "media1.lan")
+            .expect("synthetic HTTPS fixture")
+            .expect("synthetic HTTPS fixture");
+        assert!(advertised.facts.sans.contains(&"media1.lan".to_owned()));
+        assert!(advertised.facts.sans.contains(&"localhost".to_owned()));
+        assert_eq!(
+            load(&dir, "media1.lan")
+                .expect("synthetic HTTPS fixture")
+                .expect("synthetic HTTPS fixture")
+                .facts
+                .sha256,
+            advertised.facts.sha256
+        );
+        assert!(
+            load(&dir, "media2.lan").is_err(),
+            "a name the certificate no longer needs is an explicit replacement"
+        );
+        // An identity from before the node advertised a host keeps serving.
+        let older = directory();
+        let first = load(&older, "")
+            .expect("synthetic HTTPS fixture")
+            .expect("synthetic HTTPS fixture");
+        let kept = load(&older, "media1.lan")
+            .expect("synthetic HTTPS fixture")
+            .expect("synthetic HTTPS fixture");
+        assert_eq!(first.facts.sha256, kept.facts.sha256);
+        assert!(!kept.facts.sans.contains(&"media1.lan".to_owned()));
     }
     #[test]
     fn generated_identity_is_immutable_across_restart_disable_and_export() {

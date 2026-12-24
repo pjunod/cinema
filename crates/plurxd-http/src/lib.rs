@@ -2098,7 +2098,7 @@ pub async fn boot_observing(
             .https
             .enabled
             .then_some(config.server.https.port),
-        std::env::var("PLURX_HTTPS_REDIRECT_PORT"),
+        std::env::var(plurx_core::config::https::HTTPS_REDIRECT_PORT_ENV),
     )?;
     let Boot {
         source_activation_at_boot,
