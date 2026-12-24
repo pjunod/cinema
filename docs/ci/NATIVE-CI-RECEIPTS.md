@@ -1,6 +1,6 @@
 # Native CI receipts — retain passing tests when their inputs match
 
-**Status:** built · **Decision:** Paul, 2026-10-28 · **Scope:** main fast lane
+**Status:** built · **Decision:** Paul, 2026-10-28 · **Scope:** main fast lane; the TV journeys and tray checks of `ci.yml`
 
 Companion to [Python unit receipts](PYTHON-UNIT-PR-RECEIPTS.md) and
 [the development pipeline](../DEVELOPMENT_PIPELINE.md). This describes native
@@ -12,14 +12,15 @@ records actual qualification and remaining physical-device acceptance.
 When the Apple job runs, it verifies the current pinned tools. `validation.native_receipts`
 can retain original build and native-test successes for unchanged inputs, or
 leave those commands due when proof is unavailable. It can adopt an original
-successful main-fast-lane Apple job from the same repository. A different PR
+successful Apple job of the main fast lane or of a dispatched `ci.yml` run in
+the same repository. A different PR
 must have merged from that exact tested source, and both its source and merge
 commit must be ancestors of the current candidate. The original ready event,
 checkout, job, first attempt and artifact publication are authenticated through
 the CI API. Adoption evidence retains those original identities; it never
 rewrites the original receipt as a new execution. The retained operations name
 the original build and test commands. A TV artifact proves the reviewed job
-ran `make apple-build` before its journeys; a desktop XCTest artifact proves
+ran `make apple-build` before its journeys (`make apple-test` in `ci.yml`); a desktop XCTest artifact proves
 `make desktop-macos-check`, including both architecture builds.
 
 TV navigation requires a clean complete source snapshot, the exact required
@@ -27,6 +28,40 @@ and executed journey list, all journeys passed with no failures or skips, and
 the recorded pinned Xcode/runtime contract. Desktop adoption requires the
 original nonempty successful XCTest summary. An overall workflow failure in
 another job does not erase a successful native job.
+
+## A promotion qualification reuses its journeys
+
+`ci.yml`'s job "Apple iOS + tvOS tests" takes about 70 minutes, and about 53 of
+them are the TV journeys. It checks receipts before its first command, as the
+fast lane's job does.
+
+- **Unit tests always run.** `make apple-test` reads no receipt. The job always
+  runs and ends with its own result, so the landing rules are the same.
+- **The journeys step always runs too**, with a plan. The plan lists the
+  journeys an authenticated pass covers; the rest are due. It is authenticated
+  again right before that step. With every journey covered, the step checks
+  the plan and starts no simulator.
+- **Lost evidence costs time only.** A dispatch without a promotion, a forge
+  that does not answer or a plan that no longer holds retains nothing, and
+  the whole suite runs. It does not fail the job, because a qualification lasts
+  hours and cannot be restarted.
+- **Its passes count in both lanes.** A dispatch has no pull request event, so
+  its inputs must name the pull request, the run's own commit as head and a base
+  in that commit's history; the run's branch must be that pull request's. Its
+  job block must be one of the reviewed digests or the candidate's own.
+  Every other rule on this page applies unchanged.
+
+A run that retained every journey publishes a receipt that names no executed
+journey and has no transcript. It is refused as an origin, so every retained
+pass leads straight to the run that executed it.
+
+## Where originals are found
+
+The candidate's own earlier runs are looked up by name first: up to
+12 runs of its branch (`ci.yml`) and its pull request (fast lane) whose inputs
+still match. The repository's 16 newest native uploads follow, which is how
+another pull request's merged pass is found; those reach back only a few hours.
+Finding a candidate proves nothing. Each one is authenticated in full.
 
 ## The lookup runs on Linux; the Mac runs what is left
 

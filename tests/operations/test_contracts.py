@@ -2778,9 +2778,37 @@ assert.equal(context.ACT_TIMER, null);
                                     step_order.index(reauthentication_name))
                     self.assertLess(step_order.index(reauthentication_name),
                                     step_order.index("Require native TV navigation journeys"))
+                if path.endswith("/ci.yml"):
+                    # The qualification settles its receipts before it runs any
+                    # command they could answer for, and publishes what it decided.
+                    order = list(steps)
+                    receipts = steps["Authenticate compatible original native test receipts"]
+                    self.assertNotIn("if:", receipts)
+                    self.assertIn("fetch-depth: 0", job)
+                    self.assertLess(order.index("Preserve native adoption provenance"), order.index(desktop_name))
+                    self.assertEqual(workflow_step_scalar(steps["Preserve native adoption provenance"], "if"),
+                                     "always()")
+                    # The unit tests ignore every receipt, and the journeys step
+                    # always runs: only its plan may leave a journey out, and that
+                    # plan is authenticated again right before it.
+                    units = steps["Run the shared XCTest suite on iPhone, iPad, and Apple TV"]
+                    journeys = steps["Require native TV navigation journeys"]
+                    plan = steps["Reauthenticate original native cases before executing the pending selection"]
+                    for step in (units, journeys, plan):
+                        self.assertNotIn("native_receipts.outputs", step)
+                    self.assertEqual(workflow_step_scalar(units, "run"), "make apple-test")
+                    self.assertNotIn("PLURX_TV_NAVIGATION_PLAN", units)
+                    self.assertEqual(workflow_step_scalar(plan, "run"),
+                                     "python3 -m validation.native_receipts --verify-tv-plan")
+                    self.assertIn("PLURX_TV_NAVIGATION_PLAN: .main-preflight-receipts/native/receipt.json", journeys)
+                    self.assertEqual(order[order.index("Require native TV navigation journeys") - 1],
+                                     "Reauthenticate original native cases before executing the pending selection")
+                    for step in (receipts, plan):
+                        self.assertIn("GITHUB_TOKEN: ${{ github.token }}", step)
+                        self.assertIn("PROMOTION_BINDING: ${{ needs.scope.outputs.promotion_binding }}", step)
                 self.assertNotIn("xcodegen", steps["Verify the pinned Apple toolchain"])
                 for name, step in steps.items():
-                    if path.endswith("main-fast-lane.yml") and name in {
+                    if path.endswith(("main-fast-lane.yml", "/ci.yml")) and name in {
                         "Authenticate compatible original native test receipts",
                         "Preserve native adoption provenance",
                     }:
@@ -2840,8 +2868,7 @@ assert.equal(context.ACT_TIMER, null);
             step = workflow_step_blocks(workflow_job_blocks(path)[name])[
                 "Build and test native macOS server tray"]
             raw_commands = "\n".join(workflow_step_literal(step, "run"))
-            adoption_modes = (False, True) if path.endswith("main-fast-lane.yml") else (False,)
-            for adopted in adoption_modes:
+            for adopted in (False, True):
                 commands = raw_commands.replace(
                     "${{ steps.native_receipts.outputs.desktop_macos }}", str(adopted).lower())
                 for status in (0, 7):
