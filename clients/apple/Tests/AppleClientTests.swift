@@ -571,6 +571,9 @@ final class AppleClientTests: XCTestCase {
     func testClusterMediaFailoverUsesEachValidatedNodeWithoutMovingAccountOrigin() {
         let session = Session()
         session.setCredentials(origin: "http://primary.local:32400", token: "bearer")
+        session.configureCluster(id: "cluster-a")
+        // The account token goes only to a node that proved the cluster id.
+        XCTAssertTrue(session.recordProof("https://node-c.local", instanceId: "cluster-a", clusterId: "cluster-a"))
         session.configureNodeOrigins(
             [
                 "http://primary.local:32400",
@@ -641,6 +644,10 @@ final class AppleClientTests: XCTestCase {
     func testAnHTTPSSessionRefusesToFailOverToACleartextNode() {
         let session = Session()
         session.setCredentials(origin: "https://primary.local", token: "bearer")
+        session.configureCluster(id: "cluster-a")
+        for node in ["http://node-b.local:32400", "https://node-c.local"] {
+            XCTAssertTrue(session.recordProof(node, instanceId: "cluster-a", clusterId: "cluster-a"))
+        }
         session.configureNodeOrigins(
             ["http://node-b.local:32400", "https://node-c.local"],
             primary: session.credentials.origin
@@ -8261,7 +8268,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     func testAuthorizationHeaderUsesTheCurrentSessionToken() throws {
-        Session.shared.setCredentials(origin: Session.shared.credentials.origin, token: "bearer-token")
+        Session.shared.setCredentials(origin: "https://media.example.test", token: "bearer-token")
         var request = URLRequest(url: try XCTUnwrap(URL(string: "https://media.example.test/api/v1/me")))
 
         Session.shared.authorize(&request)

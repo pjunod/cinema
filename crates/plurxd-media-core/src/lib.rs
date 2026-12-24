@@ -46,6 +46,7 @@ pub mod meter;
 pub(crate) mod object_render_stage;
 pub mod offline;
 pub mod panics;
+pub mod peer_attestation;
 pub mod pgs_overlay;
 pub mod pipeprobe;
 pub mod playback_cache;

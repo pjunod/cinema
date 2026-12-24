@@ -351,6 +351,17 @@ impl QualityCatalogRequest {
         Some(bytes)
     }
 
+    /// Whether this query differs from `request`'s audio claim only by the
+    /// muxed source copy it also offered.
+    pub(crate) fn offered_muxed_copy_beyond(
+        &self,
+        request: &crate::transcode::SessionRequest,
+    ) -> bool {
+        self.audio_claim.as_ref().is_some_and(|claim| {
+            claim.muxed_copy.is_some() && claim.clone().without_muxed_copy() == request.audio_claim
+        })
+    }
+
     pub fn validate(&self) -> Result<(), CatalogValidationError> {
         let failure = |clause: &str, observed, limit| CatalogValidationError {
             clause: clause.to_owned(),
