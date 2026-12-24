@@ -35,10 +35,18 @@ struct PrimaryButton: View {
     var disabled: Bool = false
     let action: () -> Void
 
+    private var busyInk: Color {
+        #if os(tvOS)
+        return .white
+        #else
+        return Palette.accentInk
+        #endif
+    }
+
     var body: some View {
         Button(action: action) {
             ZStack {
-                if busy { ProgressView().tint(.white) }
+                if busy { ProgressView().tint(busyInk) }
                 Text(title).fontWeight(.semibold).opacity(busy ? 0 : 1)
             }
         }

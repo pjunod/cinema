@@ -4774,7 +4774,7 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
    line, synopsis; technical detail behind a disclosure. */
 [data-layout=marquee] .mq-detail .hero{margin:-24px -32px 24px;isolation:isolate}
 [data-layout=marquee] .mq-detail .herobg{opacity:1;filter:none}
-[data-layout=marquee] .mq-detail .herobg:after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,color-mix(in srgb,var(--hero-scrim) 88%,transparent),var(--hero-scrim) 72%)}
+[data-layout=marquee] .mq-detail .herobg:after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,color-mix(in srgb,var(--hero-scrim) 82%,transparent),var(--hero-scrim) 72%)}
 [data-layout=marquee] .mq-detail .dwrap{max-width:1180px;padding:32px 32px 0;gap:32px;grid-template-columns:220px minmax(0,1fr)}
 [data-layout=marquee] .mq-detail .dwrap>.poster .art,[data-layout=marquee] .mq-detail .dwrap>.poster .artbox{border-radius:8px}
 [data-layout=marquee] .mq-detail .dhead{min-width:0;color:var(--hero-ink)}
@@ -5018,6 +5018,12 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
    the muted colour, keeping their coloured border; what other palettes fade
    steps down to a quieter colour. marquee-contrast.test.js holds this. */
 [data-theme=marquee] .vbadge.res,[data-theme=marquee] .vbadge.hdr,[data-theme=marquee] .vbadge.dv,[data-theme=marquee] .vbadge.audio,[data-theme=marquee] .vbadge.enh,[data-theme=marquee] .vbadge.tonemap{background:var(--panel);color:var(--muted)}
+[data-theme=marquee][data-layout=marquee] .mq-detail .herobg:after{background:linear-gradient(180deg,color-mix(in srgb,var(--hero-scrim) 88%,transparent),var(--hero-scrim) 72%)}
+/* White is not readable on this palette's gold, nor on the resolution colours. */
+[data-theme=marquee] .getapp a.btn,[data-theme=marquee]:not([data-layout=marquee]) .pavatar,[data-theme=marquee] .pbtn.on,[data-theme=marquee] .pbtn.on:hover,[data-theme=marquee] .pskip button:hover,[data-theme=marquee] .ploadAct button:hover,[data-theme=marquee] .psurfAct button:hover{color:var(--btn-ink)}
+[data-theme=marquee] .poster .resbadge{background:var(--panel);color:var(--muted);box-shadow:inset 0 0 0 1px var(--line)}
+[data-theme=marquee] .specs .fact.dv .fv{color:var(--warn)}
+[data-theme=marquee][data-layout=catalog] .px-nav a .px-ico,[data-theme=marquee][data-layout=catalog] .px-nav a .px-n,[data-theme=marquee][data-layout=catalog] .px-nav a.on .px-n,[data-theme=marquee][data-layout=catalog] .px-sec,[data-theme=marquee][data-layout=catalog] .px-seeall .px-n{opacity:1}
 [data-theme=marquee] .vbadge.off .vsrc{opacity:1;color:var(--text-3)}
 [data-theme=marquee] .mode-chip.vod,[data-theme=marquee] .mode-chip.live{background:transparent}
 [data-theme=marquee] .lt-row.locked,[data-theme=marquee] .tok-dim td:not(.rowactions),[data-theme=marquee] .tag-chip.archived,[data-theme=marquee] .home-entry.hidden-entry .home-entry-name{opacity:1;color:var(--muted)}

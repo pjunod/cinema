@@ -224,40 +224,82 @@ enum StatusPalette {
 /// under Marquee the palette colours beside it are the dark ones too; its light
 /// accent and muted text are too dark to read there.
 struct MarqueeDarkGround: ViewModifier {
+    var active = true
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.schemeBehindChrome) private var behind
     func body(content: Content) -> some View {
-        content.environment(\.colorScheme, Palette.isMarquee ? .dark : scheme)
+        content
+            .environment(\.schemeBehindChrome, behind ?? scheme)
+            .environment(\.colorScheme, active && Palette.isMarquee ? .dark : scheme)
+    }
+}
+
+/// A popover or sheet opened from that chrome has its own system background,
+/// so its contents go back to the appearance the app is in.
+struct OwnGround: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.schemeBehindChrome) private var behind
+    func body(content: Content) -> some View {
+        content.environment(\.colorScheme, behind ?? scheme)
+    }
+}
+
+private struct SchemeBehindChromeKey: EnvironmentKey { static let defaultValue: ColorScheme? = nil }
+
+extension EnvironmentValues {
+    /// The colour scheme in force outside the nearest `marqueeDarkGround()`.
+    var schemeBehindChrome: ColorScheme? {
+        get { self[SchemeBehindChromeKey.self] }
+        set { self[SchemeBehindChromeKey.self] = newValue }
     }
 }
 
 extension View {
-    func marqueeDarkGround() -> some View { modifier(MarqueeDarkGround()) }
+    func marqueeDarkGround(_ active: Bool = true) -> some View { modifier(MarqueeDarkGround(active: active)) }
+    func ownGround() -> some View { modifier(OwnGround()) }
 }
 
-#if os(iOS)
 /// `.borderedProminent`, whose label is always white. Marquee's dark accent is
-/// a bright gold, so there the label takes the palette's own ink.
+/// a bright gold, so there the label takes the palette's own ink. A disabled or
+/// focused button has the system's fill, and keeps the system's ink.
 struct AccentProminentButtonStyle: PrimitiveButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         Button(role: configuration.role, action: configuration.trigger) {
-            if Palette.isMarquee {
-                configuration.label.foregroundStyle(Palette.buttonInk)
-            } else {
-                configuration.label
-            }
+            AccentProminentLabel(label: configuration.label)
         }
         .buttonStyle(.borderedProminent)
+        // The app already tints with the accent; said here too because an untinted
+        // button on a television draws a grey fill, where this ink is lost.
+        .tint(Palette.accent)
+    }
+}
+
+private struct AccentProminentLabel<Label: View>: View {
+    let label: Label
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
+
+    var body: some View {
+        if Palette.isMarquee && isEnabled && !hasSystemFocusFill {
+            label.foregroundStyle(Palette.buttonInk)
+        } else {
+            label
+        }
+    }
+
+    /// Only a television's focus replaces the accent fill.
+    private var hasSystemFocusFill: Bool {
+        #if os(tvOS)
+        return isFocused
+        #else
+        return false
+        #endif
     }
 }
 
 extension PrimitiveButtonStyle where Self == AccentProminentButtonStyle {
     static var accentProminent: AccentProminentButtonStyle { AccentProminentButtonStyle() }
 }
-#else
-extension PrimitiveButtonStyle where Self == BorderedProminentButtonStyle {
-    static var accentProminent: BorderedProminentButtonStyle { .borderedProminent }
-}
-#endif
 
 #if os(tvOS)
 /// The house tvOS button: a quiet capsule at rest that turns solid

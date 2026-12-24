@@ -494,7 +494,7 @@ private fun CompactContinueHero(
             }
             if (progress > 0f) {
                 Box(Modifier.fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = 0.2f))) {
-                    Box(Modifier.fillMaxWidth(progress).height(3.dp).background(Accent))
+                    Box(Modifier.fillMaxWidth(progress).height(3.dp).background(if (Palette.isMarquee) VideoChrome.accent else Accent))
                 }
             }
             Row(

@@ -106,6 +106,7 @@ class MarqueeContrastTest {
             assertTrue("$theme $dark fill", colors.accentFill == colors.accent)
             val ink = if (theme == ThemeId.Meridian && dark) Color(0xFF171205) else Color.White
             assertTrue("$theme $dark ink", colors.onAccent == ink)
+            assertTrue("$theme $dark Material primary", colors.materialPrimary == colors.accentFill && colors.onMaterialPrimary == colors.onAccent)
         }
     }
 }

@@ -225,9 +225,11 @@ struct TagChip: View {
         #else
         .font(.caption.weight(.semibold))
         #endif
-        .foregroundStyle(tag.swiftUIColor)
+        // A viewer picks the tag's colour, so it cannot be relied on as text:
+        // Marquee keeps it on the outline and writes the name in the text colour.
+        .foregroundStyle(Palette.isMarquee ? Palette.onBg : tag.swiftUIColor)
         .padding(.horizontal, 10).padding(.vertical, 4)
-        .background(tag.swiftUIColor.opacity(0.16), in: Capsule())
+        .background(Palette.isMarquee ? Palette.surfaceHi : tag.swiftUIColor.opacity(0.16), in: Capsule())
         .overlay(Capsule().stroke(tag.swiftUIColor.opacity(0.5), lineWidth: 1))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(tag.isPrivate ? "\(tag.name), private tag" : tag.name)

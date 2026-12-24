@@ -548,10 +548,10 @@ enum IOSDetailActionLayout {
     }
 }
 
-private struct IOSDetailPrimaryActionButtonStyle: ButtonStyle {
+struct IOSDetailPrimaryActionButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(.white)
+            .foregroundStyle(Palette.accentInk)
             .frame(maxWidth: .infinity, minHeight: IOSDetailMetrics.primaryControlHeight)
             .background(
                 Palette.accent,
@@ -3230,7 +3230,7 @@ struct DetailView: View {
                 if canResume {
                     Text(formatTime(resumeMs))
                         .font(.system(.caption, design: .monospaced).weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.72))
+                        .foregroundStyle(Palette.accentInk.opacity(Palette.textOpacity(0.72)))
                 }
             }
             .font(.subheadline.weight(.semibold))

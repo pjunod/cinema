@@ -50,6 +50,14 @@ data class ViewerColors(
      */
     val isMarquee: Boolean get() = this == MarqueeDark || this == MarqueeLight
 
+    /**
+     * Material writes text and outlined buttons in `primary` as well as filling
+     * with it. Marquee's light gold is too pale to be text, so there it is the
+     * accent-text colour; TvButton asks for the gold fill by name.
+     */
+    val materialPrimary: Color get() = if (this == MarqueeLight) accent else accentFill
+    val onMaterialPrimary: Color get() = if (this == MarqueeLight) Color.White else onAccent
+
     /** Ink on a solid [accentFill] badge or button: white, except on Marquee's gold. */
     val accentBadgeInk: Color get() = if (isMarquee) onAccent else Color.White
 }
@@ -209,7 +217,7 @@ fun PlurxTheme(
     val colors = viewerColors(theme, dark)
     val scheme = if (dark) {
         darkColorScheme(
-            primary = colors.accentFill, onPrimary = colors.onAccent,
+            primary = colors.materialPrimary, onPrimary = colors.onMaterialPrimary,
             secondary = colors.accentSecondary, secondaryContainer = colors.text, onSecondaryContainer = colors.background, background = colors.background,
             onBackground = colors.text, surface = colors.surface, onSurface = colors.text,
             surfaceVariant = colors.surfaceHigh, onSurfaceVariant = colors.muted,
@@ -217,7 +225,7 @@ fun PlurxTheme(
         )
     } else {
         lightColorScheme(
-            primary = colors.accentFill, onPrimary = colors.onAccent,
+            primary = colors.materialPrimary, onPrimary = colors.onMaterialPrimary,
             secondary = colors.accentSecondary, secondaryContainer = colors.text, onSecondaryContainer = colors.background, background = colors.background,
             onBackground = colors.text, surface = colors.surface, onSurface = colors.text,
             surfaceVariant = colors.surfaceHigh, onSurfaceVariant = colors.muted,

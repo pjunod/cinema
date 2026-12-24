@@ -277,6 +277,98 @@ final class MarqueeTests: XCTestCase {
         }
     }
 
+    /// The strongest ink in the middle of a drawn control against its most
+    /// common colour, read from the screen. Drawn, because the system chooses
+    /// some of these colours and a palette sum cannot see that.
+    private func drawnContrast<V: View>(dark: Bool, _ view: V) throws -> CGFloat {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.overrideUserInterfaceStyle = dark ? .dark : .light
+        let host = UIHostingController(rootView: view.frame(maxWidth: .infinity, maxHeight: .infinity).background(Palette.bg).ignoresSafeArea())
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let size = window.bounds.size
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let source = try XCTUnwrap(image.cgImage)
+        let box = CGRect(x: size.width / 2 - 40, y: size.height / 2 - 10, width: 80, height: 20)
+        var pixels = [UInt8](repeating: 0, count: 80 * 20 * 4)
+        let context = try XCTUnwrap(CGContext(data: &pixels, width: 80, height: 20, bitsPerComponent: 8, bytesPerRow: 320,
+                                              space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(try XCTUnwrap(source.cropping(to: box)), in: CGRect(x: 0, y: 0, width: 80, height: 20))
+        var counts: [Int: Int] = [:]
+        for i in stride(from: 0, to: pixels.count, by: 4) { counts[Int(pixels[i]) << 16 | Int(pixels[i + 1]) << 8 | Int(pixels[i + 2]), default: 0] += 1 }
+        func color(_ rgb: Int) -> Color {
+            Color(.sRGB, red: Double(rgb >> 16) / 255, green: Double(rgb >> 8 & 255) / 255, blue: Double(rgb & 255) / 255)
+        }
+        let ground = color(try XCTUnwrap(counts.max { $0.value < $1.value }).key)
+        return counts.keys.map { ratio(color($0), ground, dark: dark) }.max() ?? 1
+    }
+
+    /// Controls whose label sits on the gold, or used to be drawn in a
+    /// viewer-chosen colour, as the app draws them.
+    func testMarqueeControlsReadAsDrawn() throws {
+        let key = "plurx.theme"
+        let previous = UserDefaults.standard.string(forKey: key)
+        defer {
+            if let previous { UserDefaults.standard.set(previous, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+        UserDefaults.standard.set(ViewerTheme.marquee.rawValue, forKey: key)
+        for dark in [true, false] {
+            var measured: [(String, CGFloat)] = []
+            // Two buttons: a television focuses the first, so the second, in
+            // the middle of the screen, is at rest.
+            measured.append(("prominent", try drawnContrast(dark: dark, ZStack {
+                VStack { Button("First") {}.buttonStyle(.accentProminent); Spacer() }
+                Button("MMMMMMMM") {}.buttonStyle(.accentProminent)
+            })))
+            for tint in ["amber", "green"] {
+                measured.append(("tag \(tint)", try drawnContrast(dark: dark, TagChip(tag: PlurxTag(id: 1, name: "MMMMMMMMMM", color: tint)))))
+            }
+            #if os(iOS)
+            measured.append(("detail", try drawnContrast(dark: dark, Button("MMMMMMMM") {}.buttonStyle(IOSDetailPrimaryActionButtonStyle()))))
+            #endif
+            for (name, value) in measured {
+                XCTAssertGreaterThanOrEqual(value, 4.5, "\(name), dark=\(dark)")
+            }
+        }
+    }
+
+    /// A menu opened from the player sits on the system's own background, so
+    /// it must not keep the dark appearance its button was given.
+    func testChromeMenusReturnToTheAppsAppearance() throws {
+        final class Seen { var chrome: ColorScheme?; var menu: ColorScheme? }
+        struct Probe: View {
+            @Environment(\.colorScheme) private var scheme
+            let report: (ColorScheme) -> Void
+            var body: some View { report(scheme); return Color.clear }
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        for (theme, expected) in [(ViewerTheme.marquee, ColorScheme.dark), (.noirr, .light)] {
+            let seen = Seen()
+            withTheme(theme) {
+                let window = UIWindow(windowScene: scene)
+                window.rootViewController = UIHostingController(rootView: ZStack {
+                    Probe { seen.chrome = $0 }
+                    Probe { seen.menu = $0 }.ownGround()
+                }.marqueeDarkGround().environment(\.colorScheme, .light))
+                window.isHidden = false
+                window.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+                window.isHidden = true
+            }
+            XCTAssertEqual(seen.chrome, expected, theme.rawValue)
+            XCTAssertEqual(seen.menu, .light, theme.rawValue)
+        }
+    }
+
     /// The helpers change nothing outside Marquee.
     func testOtherThemesKeepTheirFades() {
         for theme in ViewerTheme.allCases where theme != .marquee {

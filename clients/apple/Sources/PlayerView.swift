@@ -3374,6 +3374,7 @@ private struct PlayerChrome: View {
             })
                 .padding(16)
                 .frame(minWidth: 260, maxWidth: 340, alignment: .leading)
+                .ownGround()
                 .presentationCompactAdaptation(.popover)
         }
         #else
@@ -3603,6 +3604,7 @@ private struct PlayerChrome: View {
             }
             .padding(48)
             .buttonStyle(TVReadableButtonStyle(prominent: false))
+            .ownGround()
             .diagnosticReportHost(owner: "player-more")
         }
         #endif
@@ -4093,7 +4095,7 @@ private struct PlayerOptionMenuControl: View {
         }
         .accessibilityLabel(accessibilityLabel)
         .popover(isPresented: isPresented, arrowEdge: .bottom) {
-            panel
+            panel.ownGround()
         }
     }
 

@@ -30,6 +30,7 @@ import tv.plurx.app.ui.components.audioStreamLabel
 import tv.plurx.app.ui.components.chipText
 import tv.plurx.app.ui.components.subtitleStreamLabel
 import tv.plurx.app.ui.theme.ViewerColors
+import tv.plurx.app.ui.theme.Palette
 
 /*
  * Marquee shared components (contract §5) for Android. Colours are always
@@ -43,7 +44,7 @@ private val PillShape = RoundedCornerShape(6.dp)
 @Composable
 internal fun QualityPill(fact: MediaFact, ink: Color) {
     // 0.85 is the weakest fade that keeps every Marquee ground at 4.5:1.
-    val alpha = if (fact.state == FactState.Downgraded) 0.85f else 1f
+    val alpha = if (fact.state != FactState.Downgraded) 1f else if (Palette.isMarquee) 0.85f else 0.6f
     Text(
         fact.chipText,
         color = ink.copy(alpha = alpha),
