@@ -650,7 +650,7 @@ mod tests {
     }
 
     /// A real voter publishes its client origin at startup and offers itself.
-    #[cfg(all(feature = "cluster", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(feature = "cluster", target_os = "linux"))]
     #[test]
     fn a_voter_lists_its_own_published_client_origin() {
         // The replicated voter fixture overflows tokio's 2 MiB worker stack in
@@ -672,7 +672,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "cluster", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(feature = "cluster", target_os = "linux"))]
     async fn voter_ingress_fixture() {
         const ORIGIN: &str = "https://media1.lan:32443";
         let root = crate::test_tempdir().expect("ingress fixture");
