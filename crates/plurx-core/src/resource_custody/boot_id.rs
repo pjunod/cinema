@@ -30,35 +30,57 @@ fn shown_by_the_kernel(mountinfo: &str, id: u64) -> bool {
     })
 }
 
+/// The mount that this process reads its boot id through, and its `mountinfo`.
+#[cfg(target_os = "linux")]
+fn mount_of_the_file() -> Option<(u64, String)> {
+    use std::os::fd::AsRawFd;
+    #[cfg(test)]
+    if let Some(mount) = super::container_exit::tests::process::mount_of_the_boot_id() {
+        return Some(mount);
+    }
+    let file = std::fs::File::open(format!("/proc{FILE}")).ok()?;
+    let id = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    Some((id, mountinfo))
+}
+
 /// Whether the boot id that this process reads is the running kernel's.
 #[cfg(target_os = "linux")]
 pub(super) fn is_the_kernels() -> bool {
-    use std::os::fd::AsRawFd;
-    let mount = || {
-        let file = std::fs::File::open(format!("/proc{FILE}")).ok()?;
-        let info = format!("/proc/self/fdinfo/{}", file.as_raw_fd());
-        std::fs::read_to_string(info)
-            .ok()?
-            .lines()
-            .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
-    };
-    mount().is_some_and(|id| {
-        std::fs::read_to_string("/proc/self/mountinfo")
-            .is_ok_and(|mountinfo| shown_by_the_kernel(&mountinfo, id))
-    })
+    mount_of_the_file().is_some_and(|(id, mountinfo)| shown_by_the_kernel(&mountinfo, id))
+}
+
+/// The inode of this process's time namespace.
+#[cfg(target_os = "linux")]
+fn time_namespace() -> std::io::Result<u64> {
+    #[cfg(test)]
+    if let Some(inode) = super::container_exit::tests::process::time_namespace() {
+        return Ok(inode);
+    }
+    std::fs::metadata("/proc/self/ns/time").map(|time| std::os::unix::fs::MetadataExt::ino(&time))
+}
+
+/// Whether the clocks of the time namespace are the kernel's own.
+#[cfg(any(target_os = "linux", test))]
+fn has_the_kernels_clocks(time_namespace: std::io::Result<u64>) -> bool {
+    /// `PROC_TIME_INIT_INO`, a fixed number of the kernel's interface.
+    const INITIAL: u64 = 0xEFFF_FFFA;
+    match time_namespace {
+        Ok(inode) => inode == INITIAL,
+        // A kernel without time namespaces.
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// When the running kernel started, in nanoseconds of the wall clock. A time
 /// namespace could move it, so only the initial one is accepted.
 #[cfg(target_os = "linux")]
 pub(super) fn kernel_started() -> Option<i128> {
-    /// `PROC_TIME_INIT_INO`, a fixed number of the kernel's interface.
-    const INITIAL_TIME_NAMESPACE: u64 = 0xEFFF_FFFA;
-    match std::fs::metadata("/proc/self/ns/time") {
-        Ok(time) if std::os::unix::fs::MetadataExt::ino(&time) == INITIAL_TIME_NAMESPACE => {}
-        // A kernel without time namespaces.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        _ => return None,
+    if !has_the_kernels_clocks(time_namespace()) {
+        return None;
     }
     let read = |clock| {
         let mut time = std::mem::MaybeUninit::<libc::timespec>::zeroed();
@@ -116,5 +138,18 @@ mod tests {
         }
         assert!(!shown_by_the_kernel("", 24));
         assert!(!shown_by_the_kernel("24 30 0:22", 24));
+    }
+
+    #[test]
+    fn only_the_initial_time_namespace_has_the_kernels_clocks() {
+        use std::io::{Error, ErrorKind};
+        assert!(has_the_kernels_clocks(Ok(4_026_531_834)));
+        assert!(has_the_kernels_clocks(Err(Error::from(
+            ErrorKind::NotFound
+        ))));
+        assert!(!has_the_kernels_clocks(Ok(4_026_532_800)));
+        assert!(!has_the_kernels_clocks(Err(Error::from(
+            ErrorKind::PermissionDenied
+        ))));
     }
 }

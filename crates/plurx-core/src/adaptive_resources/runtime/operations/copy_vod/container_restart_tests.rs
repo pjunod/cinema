@@ -46,6 +46,10 @@ const BOOT: &str = "PLURX_CONTAINER_RESTART_BOOT";
 /// The other boot id is only a container manager's. The kernel is the same, so
 /// what is on disk was written since it started.
 const SAME_KERNEL: &str = "PLURX_CONTAINER_RESTART_SAME_KERNEL";
+/// What the daemon finds instead of the facts of the test's own host
+/// (`container_exit::tests`).
+const BOOT_ID_MOUNT: &str = "PLURX_CONTAINER_RESTART_BOOT_ID_MOUNT";
+const TIME_NAMESPACE: &str = "PLURX_CONTAINER_RESTART_TIME_NAMESPACE";
 
 fn contained() -> Option<PathBuf> {
     std::env::var_os(CONTAINED).map(PathBuf::from)
@@ -706,7 +710,13 @@ async fn hold(root: &Path, kind: &str) {
     let renditions = root.join("renditions");
     let child = output_directory(root);
     match kind {
-        "owner-not-init" | "no-witness" | "unobserved" | "same-namespace" | "same-kernel" => {}
+        "owner-not-init"
+        | "no-witness"
+        | "unobserved"
+        | "same-namespace"
+        | "same-kernel"
+        | "boot-id-of-a-container"
+        | "clocks-of-a-container" => {}
         // Another disk has the same inodes, or the disk is not mounted yet.
         "missing-directory" => {
             std::fs::rename(&child, root.join("original")).expect("original moved away");
@@ -768,6 +778,12 @@ async fn hold(root: &Path, kind: &str) {
     let accounting = runtime.accounting().expect("restored");
     assert_eq!(accounting.unknown_held, 1, "{kind}");
     assert_ne!(accounting.used, ResourceVector::default(), "{kind}");
+    // Planning rows and direct plays lose their charge by this alone.
+    match kind {
+        "boot-id-of-a-container" => assert!(!runtime.journal.previous_instance_exited(old)),
+        "clocks-of-a-container" => assert!(runtime.journal.previous_instance_exited(old)),
+        _ => {}
+    }
     if kind == "foreign-file-in-a-copy" {
         // Its processes ended, whatever keeps its output here.
         assert_eq!(accounting.used.processes, 0);
@@ -800,7 +816,7 @@ fn undo(root: &Path, kind: &str) {
     };
     let original = root.join("original");
     match kind {
-        "same-kernel" => {}
+        "same-kernel" | "boot-id-of-a-container" | "clocks-of-a-container" => {}
         "missing-directory" => {
             std::fs::rename(&original, root.join("renditions/original-finite"))
                 .expect("the original");
@@ -1439,6 +1455,27 @@ fn a_reboot_keeps_output_that_is_not_the_recorded_one() {
             held.env(SAME_KERNEL, "1");
         }
         restart_here(held.env(BOOT, &boot));
+        undo(root.path(), kind);
+        restart_here(step(root.path(), "settle").env(BOOT, &boot));
+        only_the_bystander_is_left(root.path(), kind);
+    }
+}
+
+/// Everything else about the output says that its boot has ended.
+#[test]
+fn a_start_that_cannot_tell_a_reboot_keeps_the_output() {
+    let boot = Uuid::new_v4().to_string();
+    for (kind, fact, value) in [
+        (
+            "boot-id-of-a-container",
+            BOOT_ID_MOUNT,
+            "91 24 0:49 /boot-id /proc/sys/kernel/random/boot_id ro - tmpfs tmpfs rw",
+        ),
+        ("clocks-of-a-container", TIME_NAMESPACE, "4026532800"),
+    ] {
+        let root = killed_daemon("encode", Recorded::DaemonAlone);
+        let mut held = step(root.path(), &format!("hold:{kind}"));
+        restart_here(held.env(BOOT, &boot).env(fact, value));
         undo(root.path(), kind);
         restart_here(step(root.path(), "settle").env(BOOT, &boot));
         only_the_bystander_is_left(root.path(), kind);

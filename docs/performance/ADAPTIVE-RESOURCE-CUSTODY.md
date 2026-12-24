@@ -331,7 +331,7 @@ These stay held at every later start:
 | The process of the job was not recorded yet, or the daemon was not PID 1 | Nothing proves that every process has ended | Run the daemon as PID 1, before the crash |
 | A contained job whose daemon ended in a PID namespace that still exists | The process may be alive, and no row names its cgroup | Run the daemon as PID 1, before the crash |
 | Output that an earlier start had adopted, once that daemon ended too and no daemon in its PID namespace follows | Only the end of the first owner is compared | None |
-| After a reboot: the output directory is missing and the journal does not record its removal | A disk may have another number now, so nothing says that this is the filesystem of the output. Another disk may be mounted, or none | If the disk was not mounted, mount it and start again. Otherwise none |
+| After a reboot: the output directory is missing and the journal does not record its removal | A disk may have another number now, so nothing says that this is the filesystem of the output. Another disk may be mounted, or none. A rendition root on a tmpfs, or on a disk that is formatted at each boot, always ends like this or with another root inode. So does a start that ended between the removal and the commit. The charge and the output path stay blocked | If the disk was not mounted, mount it and start again. Otherwise none. Keep the rendition root on a disk that survives a reboot |
 | Another boot ID, but the output was written since this kernel started, or that cannot be determined | The boot ID may be one that a container manager made up, and the old process may still run | None. A reboot of the host ends every process, and the next start then removes the output |
 | The boot ID that this daemon reads is not the kernel's own file | The same. systemd-nspawn mounts a file with another ID over it | Run the daemon where `/proc/sys/kernel/random/boot_id` is the kernel's |
 
@@ -372,14 +372,19 @@ What these checks do not prove:
   already records that no output is left. Nothing is removed, but a process of
   theirs may still run. Finished output of such a daemon is removed. Its encode
   had ended, and the installation lock shows that the daemon had too.
-- A data directory that two running kernels share, or a copied one, is not
-  supported (see "Backup, copies and moves").
+- They compare with this kernel only. A data directory shared with a daemon on
+  another kernel is not supported. That is a virtual machine, or a sandbox with
+  its own kernel such as gVisor or Kata. Its daemon has another boot ID, and an
+  encode of it that has not written since this kernel started looks ended. Its
+  files could then be removed while it still runs. A copied data directory is
+  not supported either (see "Backup, copies and moves").
 
 After a reboot no device number is compared, because the disk may have another
 one. The inodes and the one filesystem have to match. Two differences allow for
 a power loss, because file contents are not synced one by one: a recorded file
-may be shorter than recorded, and it may still have its temporary name. A file that the job had already removed and that
-the power loss brought back is a foreign entry, and holds the output.
+may be shorter than recorded, and it may still have its temporary name. A file
+that the job had already removed and that the power loss brought back is a
+foreign entry, and holds the output.
 
 No supported action releases the charge of a job that is held for good. Do not
 edit or delete the journal to get it back.

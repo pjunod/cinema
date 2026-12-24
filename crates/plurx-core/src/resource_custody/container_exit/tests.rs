@@ -9,6 +9,22 @@ pub(in crate::resource_custody) mod process {
     /// `commit`, or `removal` after the first file.
     const FAIL: &str = "PLURX_CONTAINER_RESTART_FAIL";
 
+    /// The `mountinfo` line of the mount that shows the daemon its boot id.
+    const BOOT_ID_MOUNT: &str = "PLURX_CONTAINER_RESTART_BOOT_ID_MOUNT";
+    /// The inode of the daemon's time namespace.
+    const TIME_NAMESPACE: &str = "PLURX_CONTAINER_RESTART_TIME_NAMESPACE";
+
+    pub(in crate::resource_custody) fn mount_of_the_boot_id() -> Option<(u64, String)> {
+        let line = std::env::var(BOOT_ID_MOUNT).ok()?;
+        let id = line.split(' ').next().and_then(|id| id.parse().ok());
+        Some((id.expect("a mount id"), line))
+    }
+
+    pub(in crate::resource_custody) fn time_namespace() -> Option<u64> {
+        let inode = std::env::var(TIME_NAMESPACE).ok()?;
+        Some(inode.parse().expect("an inode"))
+    }
+
     fn fails(what: &str) -> bool {
         std::env::var(FAIL).is_ok_and(|fail| fail == what)
     }
