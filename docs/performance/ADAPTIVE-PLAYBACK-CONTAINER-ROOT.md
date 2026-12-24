@@ -194,6 +194,10 @@ owner alone held in the VM proof across a reload and a re-execution.
 **Boot.** The service is ordered before `docker.service` but not tied to it.
 If it fails, Docker and plurxd start as usual and the daemon runs uncontained.
 
+**One installation.** Run one plurxd per root, and so one per host: the kit
+makes a single root. With two on it, the start of one can remove the empty leaf
+that the other is about to launch into, and that launch fails.
+
 ## After a restart or a crash
 
 A recreated or restarted container keeps using the same root; the root itself
@@ -334,8 +338,9 @@ systemd 257, Docker 29.10).
 
 The second run was made before the daemon removed ended leaves at its start.
 That removal has its own tests, run in the same VM (`make
-container-restart-check`); the two have not run together in a VM. In both runs
-the leftover that `recreate` plants does not carry a daemon's name, so it stays.
+container-restart-check`); the two have not run together in a VM. `recreate`
+now also plants an ended leaf with a daemon's name, which the next start must
+remove. No run has played that step yet.
 
 It cannot prove your hardware: your kernel's security modules, GPU access
 under the dropped capabilities, `make docker-up` with your override, or a

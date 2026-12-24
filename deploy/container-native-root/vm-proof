@@ -57,6 +57,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 sys.dont_write_bytecode = True
 _loader = importlib.machinery.SourceFileLoader("plurx_native_root_check", str(Path(__file__).resolve().with_name("check")))
@@ -731,9 +732,17 @@ class Proof:
         leftover = Path(NATIVE, "plurx-proof-leftover")
         leftover.mkdir()
         os.chown(leftover, UID, UID)
+        # One with a daemon's name: the next start must remove it.
+        ended = Path(NATIVE, f"plurx-{uuid.uuid4()}")
+        ended.mkdir()
+        os.chown(ended, UID, UID)
         os.kill(new["Pid"], signal.SIGKILL)
         self.accepted(not_pid=new["Pid"])
-        swept = not leftover.exists()
+        deadline = time.monotonic() + 60
+        while ended.exists():
+            require(time.monotonic() < deadline, "the daemon's start left an ended leaf")
+            time.sleep(0.5)
+        require(leftover.exists(), "the daemon removed a leaf that it did not name")
         built = self.build(1, leftover.name)
         require(Path(NATIVE).stat().st_ino == inode, "the root was replaced")
         self.setup("reset", code=1)  # refused: the container is running
@@ -742,7 +751,7 @@ class Proof:
         require(self.leaves() == [], "reset left a leaf")
         self.compose("kit", "start")
         self.accepted()
-        return {"daemon_swept_the_leftover": swept, "build": built}
+        return {"ended_leaf_removed": True, "build": built}
 
     def replaced_root(self) -> dict:
         """The service restarted under a live daemon: refused, never uncontained."""

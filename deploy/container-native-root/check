@@ -159,7 +159,7 @@ def host_rows(host: Host) -> list[Row]:
         left = setup.MAX_LEAVES - int(census["nr_descendants"])
         return left >= setup.DAEMON_LEAVES, f"{census['nr_descendants']} leaves of at most {setup.MAX_LEAVES}"
 
-    _row(rows, "room for leaves", "stop the container, run `setup reset`, and start it again: crashes left these behind", room)
+    _row(rows, "room for leaves", "stop the container, run `setup reset`, and start it again: the daemon removes its own empty leaves when it starts, and these stayed", room)
     return rows
 
 
@@ -250,7 +250,7 @@ def container_rows(host: Host, name: str) -> list[Row]:
     _row(rows, "privileges", merge, privileges)
 
     # With leaf limits the daemon's first producer needs a root nothing has
-    # ever used, and nothing cleans it between two runs of a container.
+    # ever used. Its start removes ended leaves, but not what they charged.
     _row(rows, "leaf limits", f"unset {LEAF_VARIABLE}: after any restart the daemon would refuse its used root until `setup reset`",
          lambda: (not environment(LEAF_VARIABLE), environment(LEAF_VARIABLE) or "unset"))
 
