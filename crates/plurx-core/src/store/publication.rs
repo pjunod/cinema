@@ -1173,6 +1173,45 @@ impl<'a> PublicationStore<'a> {
         .await
     }
 
+    pub async fn retire_dv_recovery_guard_intent(
+        &self,
+        file_id: i64,
+        guard_id: &str,
+    ) -> Result<bool, StoreError> {
+        if self.fence.is_none() {
+            return self
+                .store
+                .retire_dv_recovery_guard_intent(file_id, guard_id)
+                .await;
+        }
+        self.fenced_call(move |lease, replacement| {
+            Box::pin(async move {
+                self.store
+                    .retire_dv_recovery_guard_intent_fenced(file_id, guard_id, &lease, &replacement)
+                    .await
+            })
+        })
+        .await
+    }
+
+    pub async fn note_dv_conversion_held(
+        &self,
+        file_id: i64,
+        reason: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        if self.fence.is_none() {
+            return self.store.note_dv_conversion_held(file_id, reason).await;
+        }
+        self.fenced_call(move |lease, replacement| {
+            Box::pin(async move {
+                self.store
+                    .note_dv_conversion_held_fenced(file_id, reason, &lease, &replacement)
+                    .await
+            })
+        })
+        .await
+    }
+
     pub async fn mark_dv_conversion_failed(
         &self,
         file_id: i64,

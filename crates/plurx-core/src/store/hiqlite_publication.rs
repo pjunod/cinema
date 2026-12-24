@@ -18,7 +18,7 @@ use crate::domain::{
     ProbeResult,
 };
 use crate::error::StoreError;
-use crate::store::dv_conversion::validate_recovery_guard_identity;
+use crate::store::dv_conversion::{held_reason, validate_recovery_guard_identity};
 use crate::store::{
     ArtworkRepairFence, DvRecoveryGuardState, FencedPublicationStore, IdentityRepairOutcome,
     IdentityRepairPlan, IdentityRepairSnapshot, ReconcileOutcome, RootFingerprintStatus,
@@ -2812,6 +2812,97 @@ impl FencedPublicationStore for HiqliteAuthStore {
                         .to_owned(),
                     params!(
                         guard_id,
+                        lease.resource.as_str(),
+                        lease.owner_node_id.as_str(),
+                        lease_i64("fence", lease.fence)?,
+                        lease_i64("revision", lease.revision)?,
+                        lease.expires_at_unix_ms
+                    ),
+                )],
+            )
+            .await?;
+        Ok(results.first().copied() == Some(1))
+    }
+
+    async fn retire_dv_recovery_guard_intent_fenced(
+        &self,
+        file_id: i64,
+        guard_id: &str,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError> {
+        let results = self
+            .atomic_publication(
+                "retire_dv_recovery_guard_intent_fenced",
+                lease,
+                replacement,
+                vec![
+                    (
+                        "UPDATE dv_conversions SET recovery_guard_id = NULL
+                          WHERE file_id = $1 AND recovery_guard_id = $2 AND state = 'verified'
+                            AND EXISTS (SELECT 1 FROM dv_recovery_guards g
+                              WHERE g.guard_id = $2 AND g.file_id = $1 AND g.state = 'intent')
+                            AND EXISTS (SELECT 1 FROM job_leases
+                              WHERE resource = $3 AND owner_node_id = $4
+                                AND fence = $5 AND revision = $6 AND expires_at_ms = $7)"
+                            .to_owned(),
+                        params!(
+                            file_id,
+                            guard_id,
+                            lease.resource.as_str(),
+                            lease.owner_node_id.as_str(),
+                            lease_i64("fence", lease.fence)?,
+                            lease_i64("revision", lease.revision)?,
+                            lease.expires_at_unix_ms
+                        ),
+                    ),
+                    (
+                        "DELETE FROM dv_recovery_guards
+                          WHERE file_id = $1 AND guard_id = $2 AND state = 'intent'
+                            AND NOT EXISTS (SELECT 1 FROM dv_conversions d
+                              WHERE d.recovery_guard_id = $2)
+                            AND EXISTS (SELECT 1 FROM job_leases
+                              WHERE resource = $3 AND owner_node_id = $4
+                                AND fence = $5 AND revision = $6 AND expires_at_ms = $7)"
+                            .to_owned(),
+                        params!(
+                            file_id,
+                            guard_id,
+                            lease.resource.as_str(),
+                            lease.owner_node_id.as_str(),
+                            lease_i64("fence", lease.fence)?,
+                            lease_i64("revision", lease.revision)?,
+                            lease.expires_at_unix_ms
+                        ),
+                    ),
+                ],
+            )
+            .await?;
+        Ok(results.first().copied() == Some(1))
+    }
+
+    async fn note_dv_conversion_held_fenced(
+        &self,
+        file_id: i64,
+        reason: Option<&str>,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError> {
+        let results = self
+            .atomic_publication(
+                "note_dv_conversion_held_fenced",
+                lease,
+                replacement,
+                vec![(
+                    "UPDATE dv_conversions SET error = $1
+                          WHERE file_id = $2 AND state = 'verified'
+                            AND EXISTS (SELECT 1 FROM job_leases
+                              WHERE resource = $3 AND owner_node_id = $4
+                                AND fence = $5 AND revision = $6 AND expires_at_ms = $7)"
+                        .to_owned(),
+                    params!(
+                        held_reason(reason),
+                        file_id,
                         lease.resource.as_str(),
                         lease.owner_node_id.as_str(),
                         lease_i64("fence", lease.fence)?,

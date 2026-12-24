@@ -256,6 +256,7 @@ async fn real_fel_fit_is_written_and_read_back() {
     let table = RefitCurveTable {
         title,
         superseded_at_ms: None,
+        created_at_ms: 0,
         scenes,
     };
     let tools = DvDiskTools::new(ffmpeg, dovi, mkvmerge);

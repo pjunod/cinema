@@ -443,6 +443,8 @@ const DV_CONVERSION_METHODS: &[&str] = &[
     "mark_dv_conversion_committed_with_guard",
     "advance_dv_recovery_guard",
     "delete_dv_recovery_guard",
+    "retire_dv_recovery_guard_intent",
+    "note_dv_conversion_held",
     "mark_dv_conversion_failed",
 ];
 const USER_METHODS: &[&str] = &[
@@ -1217,6 +1219,8 @@ const FENCED_PUBLICATION_METHODS: &[&str] = &[
     "mark_dv_conversion_committed_with_guard_fenced",
     "advance_dv_recovery_guard_fenced",
     "delete_dv_recovery_guard_fenced",
+    "retire_dv_recovery_guard_intent_fenced",
+    "note_dv_conversion_held_fenced",
     "mark_dv_conversion_failed_fenced",
 ];
 const METRICS_METHODS: &[&str] = &[
@@ -38141,6 +38145,51 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
             )
             .await
             .expect("competing guard intent loses"));
+        // A row that will keep its original after all, before anything moved.
+        assert!(!store
+            .retire_dv_recovery_guard_intent(p7_second, &format!("competing-{guard_id}"))
+            .await
+            .expect("another guard's intent stays"));
+        assert!(store
+            .retire_dv_recovery_guard_intent(p7_second, &guard_id)
+            .await
+            .expect("retire recovery guard intent"));
+        assert_eq!(
+            store
+                .dv_recovery_guard_by_id(&guard_id)
+                .await
+                .expect("retired guard lookup"),
+            None,
+            "{backend}: a retired intent is not left as an orphan"
+        );
+        assert!(store
+            .note_dv_conversion_held(p7_second, Some("held for a reason"))
+            .await
+            .expect("held reason"));
+        let held = store
+            .dv_conversion(p7_second)
+            .await
+            .expect("held ledger")
+            .expect("held row");
+        assert_eq!(held.state, DvConversionState::Verified, "{backend}");
+        assert_eq!(
+            held.error.as_deref(),
+            Some("held for a reason"),
+            "{backend}"
+        );
+        assert!(held.recovery_guard.is_none(), "{backend}");
+        assert!(store
+            .note_dv_conversion_held(p7_second, None)
+            .await
+            .expect("clear held reason"));
+        assert!(!store
+            .note_dv_conversion_held(p7, Some("too late"))
+            .await
+            .expect("only a verified row is held"));
+        assert!(store
+            .begin_dv_recovery_guard(p7_second, &guard_id, &recovery_path, 106)
+            .await
+            .expect("record the intent again"));
         let guarded = store
             .dv_conversion(p7_second)
             .await
@@ -38578,6 +38627,39 @@ async fn dv_recovery_guard_fenced_contract_runs_through_dyn_store() {
                 .await,
             Err(StoreError::FenceRejected { .. })
         ));
+        let replacement = publication_successor(&current);
+        assert!(store
+            .retire_dv_recovery_guard_intent_fenced(file_id, &guard_id, &current, &replacement)
+            .await
+            .expect("fenced guard intent retirement"));
+        assert_eq!(
+            store
+                .dv_recovery_guard_by_id(&guard_id)
+                .await
+                .expect("retired guard lookup"),
+            None,
+            "{backend}"
+        );
+        current = replacement;
+        let replacement = publication_successor(&current);
+        assert!(store
+            .note_dv_conversion_held_fenced(file_id, Some("held"), &current, &replacement)
+            .await
+            .expect("fenced held reason"));
+        current = replacement;
+        let replacement = publication_successor(&current);
+        assert!(store
+            .begin_dv_recovery_guard_fenced(
+                file_id,
+                &guard_id,
+                &recovery_path,
+                now,
+                &current,
+                &replacement,
+            )
+            .await
+            .expect("fenced guard intent again"));
+        current = replacement;
         let replacement = publication_successor(&current);
         assert!(store
             .mark_dv_conversion_committed_with_guard_fenced(
