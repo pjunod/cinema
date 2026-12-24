@@ -177,6 +177,37 @@ fn usable_receipt(receipt: Option<String>, key: &str, issued: Option<&str>) -> O
     })
 }
 
+/// The listing leaves out checks no reader is free for, so without this the
+/// other work on a full disk would never know that one waits. Ask on each
+/// such disk for one check this node may run.
+pub(crate) async fn want_soundtrack_reader(
+    store: &dyn Store,
+    authority: &dyn ClusterJobAuthority,
+    node: &str,
+) -> Result<(), StoreError> {
+    let mut asked = std::collections::BTreeMap::new();
+    for kind in [KIND, JobKind::AudioPacketPrepare] {
+        if !authority.may_execute_job(kind).await {
+            continue;
+        }
+        for wait in store
+            .jobs_waiting_for_reader(kind, node, crate::clock::clock_ms())
+            .await?
+        {
+            if wait.job.supported_payload().is_ok() {
+                asked.entry(wait.key).or_insert(wait.job.id);
+            }
+        }
+    }
+    let jobs = asked
+        .into_values()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    crate::background_jobs::want_reader(store, node, &jobs).await;
+    Ok(())
+}
+
 pub async fn work_one(
     store: Arc<dyn Store>,
     authority: Arc<dyn ClusterJobAuthority>,
@@ -197,6 +228,10 @@ pub async fn work_one(
         })
     };
     if candidates().await?.jobs.is_empty() {
+        // Only a node that could start now asks: a want holds a free reader.
+        if transcode.soundtrack_may_start() {
+            want_soundtrack_reader(store.as_ref(), authority.as_ref(), node).await?;
+        }
         return Ok(());
     }
     let Some(admission) = transcode.admit_split_truehd().await else {

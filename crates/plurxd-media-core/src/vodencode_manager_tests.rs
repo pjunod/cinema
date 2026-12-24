@@ -1841,12 +1841,85 @@ async fn assert_split_copy_reports_eac3(manager: &TranscodeManager, request: &Se
     }
 }
 
+/// An index build on another node reads `file_id`, on a root that allows one
+/// background reader.
+#[cfg(unix)]
+async fn hold_the_only_reader(
+    store: &Arc<dyn Store>,
+    file_id: i64,
+) -> plurx_core::store::background_jobs::JobToken {
+    use plurx_core::store::background_jobs::{
+        ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest,
+    };
+    store
+        .put_setting(
+            plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT,
+            "1",
+        )
+        .await
+        .expect("one reader");
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_ms = crate::clock::clock_ms();
+    store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload: JobPayload::FragmentIndexBuild {
+                file_id,
+                source_generation: format!("source:{id}"),
+                source_size: 10_000,
+                source_mtime: 1,
+                source_sha256: "d".repeat(64),
+                cache_key: "c".repeat(64),
+                pipeline_digest: "a".repeat(64),
+            },
+            dedupe_key: id.clone(),
+            priority: 1,
+            not_before_ms: now_ms,
+            now_ms,
+            request: JobRequest {
+                scope: "reader-turns".into(),
+                request_id: id.clone(),
+                request_digest: "b".repeat(64),
+                consumer_kind: "analysis".into(),
+                consumer_ref: id.clone(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("enqueue");
+    let job = store
+        .background_job(&id)
+        .await
+        .expect("lookup")
+        .expect("job");
+    match store
+        .claim_job(ClaimJob {
+            job_id: id,
+            expected_revision: job.revision,
+            node_id: "other-node".into(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::FragmentIndexBuild,
+            payload_version: 1,
+            now_ms,
+            dispatched_at_ms: now_ms,
+        })
+        .await
+        .expect("claim")
+    {
+        ClaimOutcome::Claimed { job } => job.token.expect("token"),
+        other => panic!("the build did not start: {other:?}"),
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     use crate::copy_analysis::{
         packet_work::{foreground, Contract},
-        truehd_work::work_one,
+        truehd_work::{want_soundtrack_reader, work_one},
     };
     use plurx_core::{cluster::coordination::UnclusteredJobAuthority, store::SqliteStore};
     let base = crate::test_tempdir().expect("packet preparation fixture");
@@ -1932,6 +2005,25 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         .await
         .expect("packet preparation fixture")
         .expect("packet preparation fixture");
+    // A root of its own, so other work can hold the readers of its disk.
+    let library = store
+        .get_item(file.item_id)
+        .await
+        .expect("item")
+        .expect("item")
+        .library_id;
+    store
+        .update_library(
+            library,
+            &plurx_core::domain::NewLibrary {
+                name: "L".into(),
+                kind: plurx_core::domain::LibraryKind::Movies,
+                paths: vec![base.path().to_str().expect("path").into()],
+                anime: false,
+            },
+        )
+        .await
+        .expect("library root");
     let version = crate::fragment_index_cluster::inspect_source(&file)
         .await
         .expect("packet preparation fixture");
@@ -2000,6 +2092,56 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     .is_none());
     assert!(polled.load(std::sync::atomic::Ordering::SeqCst));
     let forbidden = |_| async { panic!("verified prepared evidence must not start another packet census") };
+    // Other background work holds the disk's only reader, so the worker asks
+    // for the next turn: after a refused claim where the listing offers the
+    // job anyway (SQLite), and by looking for it where it does not (a
+    // cluster's replica).
+    let reader = hold_the_only_reader(&store, file_id).await;
+    let turns = || rusqlite::Connection::open(&db).expect("open fixture");
+    let asked = || {
+        turns()
+            .query_row(
+                "SELECT count(*) FROM reader_turn_wants WHERE grp='soundtracks'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("wants")
+            > 0
+    };
+    work_one(
+        Arc::clone(&store),
+        Arc::new(UnclusteredJobAuthority),
+        &manager,
+        "packet-node",
+    )
+    .await
+    .expect("a full disk is not an error");
+    assert!(asked(), "the refused claim asks");
+    turns()
+        .execute("DELETE FROM reader_turn_wants", [])
+        .expect("forget the want");
+    want_soundtrack_reader(store.as_ref(), &UnclusteredJobAuthority, "other-node")
+        .await
+        .expect("look for checks");
+    assert!(!asked(), "the check is meant for another node");
+    want_soundtrack_reader(store.as_ref(), &UnclusteredJobAuthority, "packet-node")
+        .await
+        .expect("look for checks");
+    assert!(asked(), "the worker finds the waiting check");
+    let busy = manager.admit_fragment(1).await.expect("idle heavy slot");
+    assert!(!manager.soundtrack_may_start(), "a busy node does not ask");
+    drop(busy);
+    assert!(manager.soundtrack_may_start());
+    let settled = store
+        .settle_job(plurx_core::store::background_jobs::SettleJob {
+            token: reader,
+            settlement: plurx_core::store::background_jobs::JobSettlement::Fail {
+                error_code: "fixture_done".into(),
+            },
+            now_ms: crate::clock::clock_ms(),
+        })
+        .await;
+    settled.expect("the reader frees");
     // Another producer holds the heavy slot; the preparation waits for it.
     let holder = manager.admit_fragment(1).await.expect("idle heavy slot");
     let (worked, ()) = tokio::join!(
