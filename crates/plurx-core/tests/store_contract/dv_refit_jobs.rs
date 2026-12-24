@@ -674,6 +674,34 @@ async fn refit_publication_supersedes_and_keeps_old_tables_for_seven_days() {
     .await;
 }
 
+/// Disk publication dates a table by its creation time. Publishing the same
+/// curves again replaces the stored table and must move that time.
+#[tokio::test]
+async fn refit_publication_of_the_same_curves_gets_a_new_creation_time() {
+    for_each_backend(|store, backend| async move {
+        let file = title(&store, "refit-again", true).await;
+        let start = now();
+        let mut digests = Vec::new();
+        for (helper, at) in [(helper(), start), ("e".repeat(64), start + 1_000)] {
+            let found = demand(&store, file.id, &helper).await.expect("demand");
+            let job = attempt(&store, &found, &helper).await;
+            let rows = table_rows(&file, &found, &helper, 3, RefitVerdict::Fitted, 0);
+            assert!(
+                matches!(
+                    publish_at(&store, &job, rows, at).await,
+                    JobPublishOutcome::Published { .. }
+                ),
+                "{backend}"
+            );
+            let table = current(&store, file.id).await.expect("table");
+            assert_eq!(table.created_at_ms, at, "{backend}");
+            digests.push(table.title.curve_digest);
+        }
+        assert_eq!(digests[0], digests[1], "{backend}: the same curves");
+    })
+    .await;
+}
+
 /// Decision G: a newer title-scan generation that selects the same stream
 /// of the same source rebinds the table instead of decoding again.
 #[tokio::test]
