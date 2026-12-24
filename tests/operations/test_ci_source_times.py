@@ -96,6 +96,31 @@ class SourceTimes(unittest.TestCase):
         self.commit("three")
         self.assertGreater(self.start_job()["b.rs"], third["b.rs"])
 
+    def test_the_report_names_the_crates_whose_files_got_a_new_time(self) -> None:
+        for name in ("crates/core/src/lib.rs", "crates/core/src/x.rs", "crates/http/src/lib.rs", "vendor/dep/lib.rs"):
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("one\n")
+        self.commit("crates")
+        self.start_job()
+        self.job += 1
+        self.assertNotIn("by crate", self.run_script("restore", self.job))
+        self.run_script("seal", self.job)
+        for name in ("crates/core/src/lib.rs", "crates/core/src/x.rs", "vendor/dep/lib.rs", "src/a.rs"):
+            (self.repo / name).write_text("two\n")
+        before = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.repo, check=True, text=True, stdout=subprocess.PIPE
+        ).stdout[:10]
+        self.commit("changed")
+        after = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.repo, check=True, text=True, stdout=subprocess.PIPE
+        ).stdout[:10]
+        self.job += 1
+        report = self.run_script("restore", self.job)
+        self.assertIn(f"the target last saw commit {before}; this is {after}\n", report)
+        self.assertIn("2 of 6 source files keep the time", report)
+        self.assertIn("files with a new time, by crate: core 2, outside crates 1, vendor/dep 1\n", report)
+
     def test_an_unsealed_manifest_is_discarded(self) -> None:
         first = self.start_job()
         crashed = self.start_job(seal=False)

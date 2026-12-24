@@ -77,7 +77,16 @@ jobs:
             autoconf --version | sed -n 1p
             aclocal --version | sed -n 1p
             command -v dbus-run-session pgrep openssl
+            xvfb-run -a true
             pkg-config --exists openssl "gtk4 >= 4.0" dbus-1'
+          # A VM runner's egress proxy refuses both package hosts, so the
+          # locked TypeScript and the NumPy wheel must work with no network.
+          tar -c tools/web-types validation | docker run --rm -i --network none "$tag" sh -ec '
+            mkdir /tmp/offline && cd /tmp/offline && tar -x
+            npm ci --prefix tools/web-types --no-audit --no-fund
+            node tools/web-types/node_modules/typescript/bin/tsc --version
+            python3 -B -c "from validation import selected_python_dependencies as d; d.stage(d.PROFILE, d.offline_environment())"
+            ! python3 -c "import numpy" 2>/dev/null'
           test "$(docker image inspect "$tag" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
           docker push "$tag"
           image="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" \
