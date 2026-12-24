@@ -36,9 +36,28 @@ read that fails part way proves nothing, even when the probe exits cleanly.
 A long-form layout replayed on a node without prepared proof can still be
 refused.
 
+## How long a stored proof lasts
+
+A prepared proof lasts as long as its file stays in the playback cache. A
+completed job writes a receipt beside its result, named by the demand key,
+and a later start finds the result through it. The job's row is not enough:
+the queue keeps settled rows for at most seven days, and drops the oldest
+within hours once the table is full. The receipt authorizes nothing by
+itself. The result it names is verified like one named by the row, and only
+a completed job writes one. A receipt is removed once its result has left
+the cache. TrueHD preparations keep receipts too.
+
+The packet proof's key leaves out the source's device number, which belongs
+to the mount: a remount or reboot changes it while the file stays the same.
+The inode, size and nanosecond timestamps still have to match, and the
+worker compares the full identity before and after it reads. A job queued
+before a remount reads the same file under its new number.
+
+A proof still serves only the node that made it.
+
 ## What a stored proof must match
 
-A later start checks the completed job, source object, stream ordinal and
+A later start checks the completed result, source object, stream ordinal and
 index, codec, layout width, clock, origin, engine and digest. A different
 source or damaged cache cannot supply proof. The encoder still verifies
 the child and init before publication. An issued layout remains exact.
