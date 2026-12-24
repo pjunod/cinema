@@ -525,19 +525,42 @@ fn a_processed_successor_begins_at_its_verified_window_unless_the_viewer_passed_
 }
 
 #[test]
-fn android_fel_offer_requires_a_reachable_materialized_switch_interval() {
-    use super::android_fel_offer_interval;
+fn a_fel_offer_requires_a_reachable_materialized_switch_interval() {
+    use super::{fel_offer_head_start_ms, fel_offer_interval};
+    use crate::playback_control::ClientPlatform;
 
-    assert_eq!(android_fel_offer_interval(7_999, 12_000), None);
+    let android = fel_offer_head_start_ms(Some(ClientPlatform::Android)).expect("android runway");
+    assert_eq!(fel_offer_interval(7_999, 12_000, android), None);
     assert_eq!(
-        android_fel_offer_interval(8_000, 12_000),
+        fel_offer_interval(8_000, 12_000, android),
         Some(12_000..15_000)
     );
     assert_eq!(
-        android_fel_offer_interval(12_000, 12_000),
+        fel_offer_interval(12_000, 12_000, android),
         Some(12_000..19_000)
     );
-    assert_eq!(android_fel_offer_interval(16_001, 12_000), None);
+    assert_eq!(fel_offer_interval(16_001, 12_000, android), None);
+    assert_eq!(fel_offer_head_start_ms(Some(ClientPlatform::Web)), None);
+    assert_eq!(fel_offer_head_start_ms(None), None);
+}
+
+#[test]
+fn an_apple_fel_offer_waits_until_the_viewer_is_inside_prepared_media() {
+    use super::{fel_offer_head_start_ms, fel_offer_interval};
+
+    let apple = fel_offer_head_start_ms(Some(crate::playback_control::ClientPlatform::Apple))
+        .expect("apple runway");
+    // 2026-12-20: offers with a 6.006 s floor. AVPlayer acquired one at
+    // 3.084 s, waited for two unprepared entries and spent its overlap.
+    assert_eq!(fel_offer_interval(3_084, 6_006, apple), None);
+    assert_eq!(fel_offer_interval(5_931, 6_006, apple), None);
+    assert_eq!(fel_offer_interval(6_006, 6_006, apple), Some(6_006..13_006));
+    // Every admitted position is inside the interval proved before the offer.
+    for viewer in [6_006, 8_000, 10_006] {
+        let proved = fel_offer_interval(viewer, 6_006, apple).expect("offered");
+        assert!(proved.contains(&viewer), "{viewer} outside {proved:?}");
+    }
+    assert_eq!(fel_offer_interval(10_007, 6_006, apple), None);
 }
 
 #[test]
@@ -711,5 +734,32 @@ fn a_recovery_deadline_names_the_read_it_was_waiting_on() {
     ] {
         stage.enter(entered);
         assert_eq!(stage.deadline(), named);
+    }
+}
+
+#[test]
+fn every_client_that_waits_for_a_runway_starts_rendering_it_early() {
+    use super::renders_private_runway_early;
+    use crate::playback_control::ClientPlatform;
+    use crate::transcode::Presentation;
+
+    for platform in [ClientPlatform::Android, ClientPlatform::Apple] {
+        assert!(renders_private_runway_early(
+            Some(platform),
+            Presentation::Vod,
+            true
+        ));
+        assert!(!renders_private_runway_early(
+            Some(platform),
+            Presentation::Vod,
+            false
+        ));
+    }
+    for platform in [None, Some(ClientPlatform::Web), Some(ClientPlatform::Linux)] {
+        assert!(!renders_private_runway_early(
+            platform,
+            Presentation::Vod,
+            true
+        ));
     }
 }

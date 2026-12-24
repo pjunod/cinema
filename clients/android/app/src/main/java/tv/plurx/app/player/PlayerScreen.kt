@@ -543,6 +543,10 @@ fun PlayerScreen(
     // The sleep timer, listening and the bedside view live as long as this
     // screen, through loading and every replan; the next item continues them.
     HoldPlaybackCarry()
+    // The control channel, the session and the transfer measurements of a
+    // delivery are bound to the API origin, so it stays put while this is open.
+    // Media keeps its own per-stream failover.
+    tv.plurx.app.ui.HoldApiOrigin()
     val presentationLifecycle = LocalLifecycleOwner.current
     var presentationTarget by remember(itemId, fileId) { mutableStateOf<PresentationTarget?>(null) }
     var presentationRevision by remember(itemId, fileId) { mutableLongStateOf(0L) }
@@ -779,30 +783,36 @@ private fun surfaceActionLabel(action: SurfaceAction): String = when (action) {
     SurfaceAction.ForceTranscode -> "Force transcode"
 }
 
-/** The ledger's `surface_kind`. */
-private fun surfaceKindLabel(surface: PlaybackSurface): String = when (surface) {
-    is PlaybackSurface.None -> "None"
+/**
+ * The ledger's `surface_kind`. The SURFACE group exists only after a surface
+ * event (design §2.6), so a playback that has raised no fault has no reading;
+ * after one, "None" is the reading that nothing is over the picture now.
+ */
+internal fun surfaceKindLabel(surface: PlaybackSurface, surfaceEventSeen: Boolean): String? = when (surface) {
+    is PlaybackSurface.None -> "None".takeIf { surfaceEventSeen }
     is PlaybackSurface.Indicator -> "Indicator"
     is PlaybackSurface.Banner -> "Banner"
     is PlaybackSurface.Blocking -> "Blocking"
 }
 
 /**
- * The ledger's `surface_history`: newest first, so "what was that overlay" is
- * answered by the first entry.
+ * The ledger's `surface_history`: one line a fault, newest first, so "what was
+ * that overlay" is answered by the first. It carries the contract's content in
+ * the Apple ledger's words, with times counted from [epochMs], the start of
+ * this player, never the device's clock since boot.
  */
-private fun surfaceHistoryLine(rows: List<SurfaceLedgerRow>): String? {
+internal fun surfaceHistoryLine(rows: List<SurfaceLedgerRow>, epochMs: Long): String? {
     if (rows.isEmpty()) return null
-    return rows.asReversed().joinToString("  |  ") { row ->
+    return rows.asReversed().joinToString("\n") { row ->
         buildString {
             append(row.cls.wire).append(" · ").append(row.source)
-            append(" · raised ").append(row.raisedAtMs).append(" ms → ")
-            append(row.clearedAtMs?.let { "${it} ms (${row.clearedBy ?: "cleared"})" } ?: "open")
-            if (row.disagreed) append(" · disagreement")
-            append(" · rate ").append(row.playerAtRaise.rate)
-            append(", ").append(row.playerAtRaise.positionMs).append(" ms")
-            append(", presenting ").append(row.playerAtRaise.presenting)
-            append(", stopped_by_owner ").append(row.playerAtRaise.stoppedByOwner)
+            append(" · ").append(row.raisedAtMs - epochMs).append(" ms → ")
+            append(row.clearedAtMs?.let { "${it - epochMs} ms (${row.clearedBy ?: "unknown"})" } ?: "open")
+            if (row.disagreed) append(" · demoted")
+            append(" · rate ").append(String.format(Locale.US, "%.1f", row.playerAtRaise.rate))
+            append(" · ").append(row.playerAtRaise.positionMs).append(" ms")
+            append(" · ").append(if (row.playerAtRaise.presenting) "presenting" else "not presenting")
+            append(" · ").append(if (row.playerAtRaise.stoppedByOwner) "owner stopped" else "owner running")
         }
     }
 }
@@ -929,7 +939,6 @@ private fun PlayerContent(
     var stripPinned by remember { mutableStateOf(false) }
     // A fresh navigator each time Info opens; see [infoOpening].
     var infoNavigator by remember { mutableStateOf(PlaybackInfoNavigator()) }
-    val playbackOpenedAtMs = remember(controller) { android.os.SystemClock.elapsedRealtime() }
     var lastFocusedControl by rememberSaveable { mutableStateOf(PlayerControlId.PlayPause) }
     var panelOpener by rememberSaveable { mutableStateOf(PlayerControlId.PlayPause) }
     var focusAfterComposition by remember { mutableStateOf<PlayerControlId?>(null) }
@@ -1047,6 +1056,8 @@ private fun PlayerContent(
             catchingUnlessCancelled { vm.nextEpisode(itemId) }.getOrNull()
         } else null
     }
+    // The Up next card, raised at the natural end of an episode.
+    var upNext by remember { mutableStateOf<tv.plurx.app.ui.UpNextTarget?>(null) }
     // The panel, its quality chip, and the wait overlay consume session status.
     // Prepared replacement is also checked by the controller itself.
     SideEffect {
@@ -1471,12 +1482,23 @@ private fun PlayerContent(
                     if (PlaybackCarry.sleep.holdsNext) Unit
                     else if (plan.nextAudiobookPartId != null) {
                         playNext(PlaybackTarget(itemId, plan.nextAudiobookPartId, 0))
-                    } else if (autoplayNext && !findingNext) {
+                    } else if (!findingNext && upNext == null) {
+                        // One end-of-episode path for every show: the Up next
+                        // card names what comes next, whatever the autoplay
+                        // setting (which only decides whether its countdown
+                        // runs). In picture-in-picture there is no room for a
+                        // card: autoplay plays a playable next episode as it
+                        // always did; otherwise the card is kept and shows
+                        // when the viewer comes back to full screen.
                         findingNext = true
                         scope.launch {
-                            val next = catchingUnlessCancelled { vm.nextEpisode(itemId) }.getOrNull()
+                            val next = catchingUnlessCancelled { vm.upNext(itemId) }.getOrNull()
                             findingNext = false
-                            if (next != null) playNext(next)
+                            when {
+                                next == null -> Unit
+                                isInPip && autoplayNext && next.playback != null -> playNext(next.playback)
+                                else -> upNext = next
+                            }
                         }
                     }
                 }
@@ -1596,6 +1618,18 @@ private fun PlayerContent(
         }
     }
 
+    // The seek bar's pictures. Asked for after the first frame, so the asking
+    // never competes with the start.
+    val previews = remember(controller) {
+        if (plan.isAudioOnly) null else ScrubPreviews(ServerScrubSource(plan.fileContext), scope)
+    }
+    LaunchedEffect(previews) {
+        if (previews == null) return@LaunchedEffect
+        while (!controller.presentedFirstFrame) delay(500)
+        previews.refresh()
+    }
+    ConsiderScrub(previews, pendingMs)
+
     // The wait's runway, sampled on the same half-second as the position. The
     // player's buffered position is not Compose state, so reading it inside
     // the wait block below only ever showed whatever it was when something
@@ -1711,8 +1745,7 @@ private fun PlayerContent(
         }
     }
     val playbackInfo = if (infoOpen || stripPinned) {
-        val startingMs = (android.os.SystemClock.elapsedRealtime() - playbackOpenedAtMs)
-            .takeIf { !controller.presentedFirstFrame }
+        val startingMs = controller.startingElapsedMs
         playerPlaybackInfo(
             plan = plan,
             controller = controller,
@@ -1904,6 +1937,22 @@ private fun PlayerContent(
             ) { Text(activeMarker.displayLabel, fontWeight = FontWeight.SemiBold) }
         }
 
+        upNext?.let { target ->
+            UpNextCard(
+                vm = vm,
+                initial = target,
+                autoplay = autoplayNext,
+                visible = !isInPip,
+                onPlay = { next -> upNext = null; playNext(next) },
+                onClose = {
+                    // Back to what the viewer was on before the episode ended.
+                    upNext = null
+                    controlsVisible = true
+                    focus(PlayerControlId.PlayPause)
+                },
+            )
+        }
+
         // A job reference, never message text: the sheet reads the job itself.
         var enhancementJob by remember { mutableStateOf<EnhancementJobRef?>(null) }
         enhancementJob?.let { job ->
@@ -1932,6 +1981,7 @@ private fun PlayerContent(
                 positionMs = positionMs,
                 durationMs = plan.durationMs,
                 pendingMs = pendingMs,
+                previews = previews,
                 isPlaying = isPlaying,
                 requestInitialFocus = panel == null,
                 initialFocus = focusAfterComposition ?: PlayerControlId.PlayPause,
@@ -2273,6 +2323,8 @@ internal fun Controls(
     positionMs: Long,
     durationMs: Long,
     pendingMs: Long? = null,
+    /** The file's seek bar pictures (ScrubPreviews.kt). */
+    previews: ScrubPreviews? = null,
     isPlaying: Boolean,
     requestInitialFocus: Boolean,
     initialFocus: PlayerControlId = PlayerControlId.PlayPause,
@@ -2403,6 +2455,8 @@ internal fun Controls(
                 onTouchPreview = onScrub,
                 onTouchCommit = onScrubEnd,
                 touchHeight = touchHeight,
+                previews = previews,
+                tip = stage !is PlayerStage.Tabletop,
                 modifier = modifier.remoteAction("player:Timeline", "Playback timeline") { RemoteOutcome.Unsupported },
             )
         }
@@ -2479,7 +2533,7 @@ internal fun Controls(
             },
             thinTimeline = { ThinTimeline(positionMs, durationMs, pendingMs, it) },
             preview = pendingMs?.takeIf { stage is PlayerStage.Tabletop }?.let { target ->
-                { modifier -> ScrubPreviewCard(target, positionMs, pad?.chapterAt?.invoke(target), modifier) }
+                { modifier -> ScrubPreviewCard(target, positionMs, pad?.chapterAt?.invoke(target), modifier, previews) }
             },
         )
         return
@@ -2950,6 +3004,7 @@ private fun playerPlaybackInfo(
         // first audio format it would stand in for what is delivered.
         playerAudio = selectedAudio,
         deviceAudio = controller.currentDeviceAudio,
+        deviceAudioNote = controller.currentDeviceAudioNote,
         deliveredAudio = controller.deliveredAudio,
         subtitles = selectedSubtitle,
         subtitlesShownBy = when {
@@ -2986,11 +3041,11 @@ private fun playerPlaybackInfo(
             progressiveAnswered = progressiveAnswered,
         ),
         control = sessionId?.let { "Client reporting active" },
-        surfaceKind = surfaceKindLabel(surface),
+        surfaceKind = surfaceKindLabel(surface, surfaceFault != null || surfaceHistory.isNotEmpty()),
         surfaceClass = surfaceFault?.cls?.wire,
         surfaceSource = surfaceFault?.source,
         surfaceIds = surfaceFault?.let { fault -> "${fault.attached} / ${fault.intent?.toString() ?: "—"}" },
-        surfaceHistory = surfaceHistoryLine(surfaceHistory),
+        surfaceHistory = surfaceHistoryLine(surfaceHistory, controller.surfaceEpochMs),
         preparedSwitch = controller.preparedSwitchReading,
     )
     // The server status sample, its age and a failed last request (design §2.7).

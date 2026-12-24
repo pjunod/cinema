@@ -1,7 +1,7 @@
 "use strict";
 // ---- the page --------------------------------------------------------------
-// Header, status strip, alerts, the nodes table, then settings beside the
-// store, cluster-wide maintenance beside backup, and the log. Each fact is
+// Header, status strip, alerts, the nodes table, then full-width cards:
+// settings, the store, cluster features, maintenance, backup, the log. Each fact is
 // stated once: the strip summarizes, the table itemizes, and an alert appears
 // only when something needs action.
 function clusterStrip(cluster,ops){
@@ -41,15 +41,82 @@ function clusterAlerts(cluster,ops){
   // whether or not the stored status is a failure.
   return html+(opsMount||!nodes.length?"":`<div id="cluster-operations"></div>`);
 }
+// The card is carried across a repaint as the live node (SETTINGS_KEPT_MOUNTS),
+// so a filter, a dragged height and the full window outlast a status change.
 function clusterLogCard(){
-  return `<section class="clcard" id="cluster-log"><div class="clcardhead"><h2 title="Membership, Hiqlite, and Raft events are kept here instead of the general System log.">Cluster log</h2>
-    <div class="row"><select id="clloglvl" onchange="refreshClusterLogs()">
-        <option value="info" selected>Info+</option><option value="warn">Warnings+</option>
-        <option value="error">Errors</option><option value="debug">Debug+</option></select>
+  const sizes=[["s","Short"],["m","Medium"],["l","Tall"]].map(([size,label])=>
+    `<button type="button" data-size="${size}" aria-pressed="${size==="m"}" onclick="sizeClusterLog(this)">${label}</button>`).join("");
+  return `<section class="card system-card cllogcard" id="cluster-log" data-size="m"><div class="system-heading"><h2 title="Membership, Hiqlite, and Raft events are kept here instead of the general System log.">Cluster log</h2>
+    <div class="cllogtools"><input type="search" id="cllogfilter" placeholder="Filter" aria-label="Filter log lines" oninput="filterClusterLog()">
+      <select id="clloglvl" aria-label="Log severity" onchange="refreshClusterLogs()">
+        <option value="info" selected>Info and above</option><option value="warn">Warnings and above</option>
+        <option value="error">Errors</option><option value="debug">Debug and above</option></select>
       <label class="chk"><input type="checkbox" id="cllogauto" checked> auto-refresh</label>
-      <button class="ghost sm" onclick="refreshClusterLogs()">Refresh</button></div></div>
-    <div class="logbox cllog" id="cllogbox">Loading…</div></section>`;
+      <button type="button" class="ghost sm" onclick="refreshClusterLogs()">Refresh</button>
+      <span class="cllogsizes" role="group" aria-label="Log height">${sizes}</span>
+      <button type="button" class="ghost sm" id="cllogfull" aria-pressed="false" onclick="toggleClusterLogFull()">Full window</button></div></div>
+    <div class="logbox cllog" id="cllogbox" data-keep-scroll tabindex="0" role="region" aria-label="Cluster log lines">Loading…</div>
+    <p class="system-small muted" id="cllogfoot">Membership, Hiqlite and Raft events</p></section>`;
 }
+function clusterLogLines(lines){
+  return lines.map(l=>`<div class="cllogline log-${esc(l.level)}"><span>${fmtTs(l.ts_ms)}</span> <span class="cllevel">${esc(l.level)}</span> <span class="cltarget">${esc(l.target)}</span> <span>${esc(l.message)}</span></div>`).join("\n");
+}
+// Narrows the lines already on screen; the severity choice is what asks the
+// server. Every fetch runs it again over the new lines.
+function filterClusterLog(){
+  const box=document.getElementById("cllogbox"); if(!box) return;
+  const input=/** @type {HTMLInputElement|null} */(document.getElementById("cllogfilter"));
+  const wanted=input?input.value.trim().toLowerCase():"";
+  const lines=/** @type {HTMLElement[]} */([...box.querySelectorAll(".cllogline")]);
+  let shown=0;
+  for(const line of lines){ line.hidden=!(line.textContent||"").toLowerCase().includes(wanted); if(!line.hidden) shown++; }
+  const foot=document.getElementById("cllogfoot");
+  if(foot) foot.textContent=`Membership, Hiqlite and Raft events${lines.length?` · ${wanted?`${shown} of ${lines.length} lines match`:`${lines.length} line${lines.length===1?"":"s"}`}`:""}`;
+}
+// A shorter box would leave a reader who was following the newest line above
+// it, and the next refresh would then stop following.
+function clusterLogResize(box,change){
+  const following=box.scrollHeight-box.scrollTop-box.clientHeight<40;
+  change();
+  if(following) box.scrollTop=box.scrollHeight;
+}
+function sizeClusterLog(button){
+  const card=document.getElementById("cluster-log"), box=document.getElementById("cllogbox");
+  if(!card||!box) return;
+  clusterLogResize(box,()=>{ box.style.height=""; card.dataset.size=button.dataset.size; });
+  for(const other of button.parentNode.children) other.setAttribute("aria-pressed",String(other===button));
+}
+function toggleClusterLogFull(){
+  const card=document.getElementById("cluster-log"), button=document.getElementById("cllogfull");
+  if(!card||!button) return;
+  const full=!card.classList.contains("full"), box=document.getElementById("cllogbox");
+  const change=()=>card.classList.toggle("full",full);
+  if(box) clusterLogResize(box,change); else change();
+  clusterLogKeys(full);
+  button.textContent=full?"Close":"Full window";
+  button.setAttribute("aria-pressed",String(full));
+  button.focus();
+}
+// cluster-log-key-adapter:begin
+// While the log covers the page, the page behind it takes no keys: Escape
+// closes wherever focus is, and Tab stays inside the card.
+function clusterLogKeys(on){
+  if(on) document.addEventListener("keydown",clusterLogKey,true);
+  else document.removeEventListener("keydown",clusterLogKey,true);
+}
+function clusterLogKey(event){
+  const card=document.getElementById("cluster-log");
+  if(!card||!card.classList.contains("full")){ clusterLogKeys(false); return; }
+  if(event.key==="Escape"){
+    event.preventDefault(); event.stopImmediatePropagation();
+    toggleClusterLogFull();
+  }else if(event.key==="Tab"){
+    const stops=/** @type {HTMLElement[]} */([...card.querySelectorAll("input,select,button,[tabindex]")]).filter(stop=>stop.offsetParent!==null);
+    const at=stops.indexOf(/** @type {HTMLElement} */(document.activeElement)), edge=event.shiftKey?0:stops.length-1;
+    if(stops.length&&(at===-1||at===edge)){ event.preventDefault(); stops[event.shiftKey?stops.length-1:0].focus(); }
+  }
+}
+// cluster-log-key-adapter:end
 function clusterPanel(d){
   // Belt and braces: viewSettings already turns a non-admin away at the door,
   // and the endpoints behind this are admin-only on their own account.
@@ -75,14 +142,13 @@ function clusterPanel(d){
   if(notClustered){
     const state=PlurxClusterPanel.clusterStateView(cluster);
     return `<div class="clpage">${head}<div class="clstate calm"><h3>${esc(state.title)}</h3><p>${esc(state.body)}</p></div>${clusterAlerts(cluster,null)}
-      <div class="cltwo">${settings}<div class="clstack">${store}${backup}</div></div>${clusterLogCard()}</div>`;
+      <div class="system-settings clrows">${settings}${store}${backup}${clusterLogCard()}</div></div>`;
   }
   return `<div class="clpage">${head}${clusterStrip(cluster,ops)}${clusterAlerts(cluster,ops)}${clusterFeaturesAlert(PlurxClusterPanel.clusterFeaturesNamed(d.clusterFeatures,cluster))}
     ${clustered?clusterNodesCard(cluster,ops):""}
+    <div class="system-settings clrows">${settings}${store}</div>
     ${clusterFeaturesSection(PlurxClusterPanel.clusterFeaturesNamed(d.clusterFeatures,cluster))}
-    <div class="cltwo">${settings}<div class="clstack">${store}</div></div>
-    <div class="cltwo">${clustered?clusterMaintenanceCard(cluster,ops):backup}${clustered?`<div class="clstack">${backup}</div>`:""}</div>
-    ${clusterLogCard()}</div>`;
+    <div class="system-settings clrows">${clustered?clusterMaintenanceCard(cluster,ops):""}${backup}${clusterLogCard()}</div></div>`;
 }
 function retryCluster(){
   SETTINGS_LOADED.delete("cluster"); CLUSTER_LOADED=false;
@@ -557,8 +623,9 @@ async function runLogRequest(request,cluster){
     const currentLevel=document.getElementById(levelId);
     if(currentBox!==box||(currentLevel?currentLevel.value:"info")!==level) return;
     const stick = box.scrollHeight-box.scrollTop-box.clientHeight < 40;
-    box.innerHTML=lines.map(l=>`<div class="log-${esc(l.level)}">${fmtTs(l.ts_ms)} <b>${esc(l.level)}</b> ${esc(l.target)} — ${esc(l.message)}</div>`).join("")
+    box.innerHTML=(cluster?clusterLogLines(lines):lines.map(l=>`<div class="log-${esc(l.level)}">${fmtTs(l.ts_ms)} <b>${esc(l.level)}</b> ${esc(l.target)} — ${esc(l.message)}</div>`).join(""))
       ||'<span class="muted">Nothing at this level yet.</span>';
+    if(cluster) filterClusterLog();
     if(stick) box.scrollTop=box.scrollHeight;
   }catch(e){
     if(e&&e.status===401) throw e;
@@ -566,6 +633,7 @@ async function runLogRequest(request,cluster){
     const currentLevel=document.getElementById(levelId);
     if(currentBox===box&&(currentLevel?currentLevel.value:"info")===level){
       box.textContent=`Failed to load ${cluster?"cluster ":""}logs: ${e.message}`;
+      if(cluster) filterClusterLog();
     }
   }
 }

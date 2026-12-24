@@ -2303,6 +2303,7 @@ fn the_header_pill_counts_running_background_jobs_only() {
     .expect("running jobs show");
     assert_eq!(pill.kind, "background_jobs");
     assert_eq!(pill.label, "3 background jobs running");
+    assert_eq!(pill.count, Some(3), "the client adds counts, not labels");
     let one = running_jobs_activity(&[count("probe", "running", 1)]).expect("one");
     assert_eq!(one.label, "1 background job running");
 }

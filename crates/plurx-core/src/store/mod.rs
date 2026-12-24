@@ -19,6 +19,7 @@ pub mod adaptive_resource_attempts;
 pub mod analysis_coordination;
 mod analysis_source_scope;
 mod copy_index_v3;
+pub mod fragment_index_fresh;
 pub mod hdr10plus_authored;
 pub mod hdr10plus_generated;
 pub mod playback_device_caps;
@@ -106,9 +107,12 @@ pub use downloaded_subtitles::{
 pub use file_grants::{FileGrant, FileGrantStore, NewFileGrant, FILE_GRANTS_SCHEMA};
 pub mod access_tokens;
 pub use access_tokens::AccessTokenStore;
+pub mod binge;
+pub use binge::BingeStore;
 pub(crate) mod analysis_history_sweep;
 pub(crate) mod apply_indexes;
 mod background_job_dispatch;
+mod background_job_maintenance_indexes;
 mod background_job_waiter_indexes;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
@@ -176,6 +180,9 @@ mod sqlite;
 mod telemetry;
 mod timeline_annotations;
 
+// Only the replicated (hiqlite-store) install plans an object set.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
+pub(crate) mod object_set;
 pub(crate) mod offload;
 mod publication;
 mod scan_identity_repair;
@@ -344,6 +351,7 @@ mod subtitle_text_translation_schema;
 mod subtitle_translation_indexes;
 mod subtitle_translation_schema;
 mod subtitle_translation_tracks;
+pub(crate) mod watch_signal;
 pub mod watched_drain;
 
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -1489,24 +1497,25 @@ pub use fragment_index_cluster::{
     cluster_fragment_index_pipeline_digest, cluster_fragment_index_v3_key,
     decode_cluster_fragment_index_blob, decode_cluster_fragment_index_blob_v3,
     decode_cluster_fragment_index_blob_with_provenance, encode_cluster_fragment_index_blob,
-    encode_cluster_fragment_index_blob_v3, stored_switch, AnalysisAttempt, AnalysisClaimMode,
-    AnalysisFileLabel, AnalysisHistoryCursor, AnalysisHistoryFilter, AnalysisHistoryPage,
-    AnalysisHistoryQuery, AnalysisHistoryRow, AnalysisIndexRepairCandidate,
-    AnalysisIndexRepairResult, AnalysisRequest, AnalysisStatusSummary,
-    ClusterFragmentIndexArtifact, ClusterFragmentIndexJob, ClusterFragmentIndexLocation,
-    ClusterFragmentIndexStore, ClusterIndexAvailabilityProbe, DecodedFragmentIndex,
-    FragmentIndexBlobExpectations, FragmentIndexEngineProvenance, FragmentIndexOutputIdentity,
-    FragmentIndexProvenance, FragmentIndexSourceObservation, LiveAnalysisEngines,
-    NewAnalysisRequest, NewClusterFragmentIndexJob, StrandedRemedy, SubtitleBackfillCandidate,
-    SubtitleBackfillDiagnostics, SubtitleSourcePublication, SubtitleSourceStamp,
-    CONTENT_ANALYSIS_REPAIR_HEADROOM, CONTENT_ANALYSIS_REPAIR_MAX_CANDIDATES,
+    encode_cluster_fragment_index_blob_v3, stored_switch, subtitle_source_pipeline_version,
+    AnalysisAttempt, AnalysisClaimMode, AnalysisFileLabel, AnalysisHistoryCursor,
+    AnalysisHistoryFilter, AnalysisHistoryPage, AnalysisHistoryQuery, AnalysisHistoryRow,
+    AnalysisIndexRepairCandidate, AnalysisIndexRepairResult, AnalysisRequest,
+    AnalysisStatusSummary, ClusterFragmentIndexArtifact, ClusterFragmentIndexJob,
+    ClusterFragmentIndexLocation, ClusterFragmentIndexStore, ClusterIndexAvailabilityProbe,
+    DecodedFragmentIndex, FragmentIndexBlobExpectations, FragmentIndexEngineProvenance,
+    FragmentIndexOutputIdentity, FragmentIndexProvenance, FragmentIndexSourceObservation,
+    LiveAnalysisEngines, NewAnalysisRequest, NewClusterFragmentIndexJob, StrandedRemedy,
+    SubtitleBackfillCandidate, SubtitleBackfillDiagnostics, SubtitleSourcePublication,
+    SubtitleSourceStamp, CONTENT_ANALYSIS_REPAIR_HEADROOM, CONTENT_ANALYSIS_REPAIR_MAX_CANDIDATES,
     CONTENT_ANALYSIS_REPAIR_REVISION, DEFAULT_ANALYSIS_BACKOFF_BASE_SECS,
     DEFAULT_ANALYSIS_BACKOFF_MAX_SECS, DEFAULT_ANALYSIS_LEASE_SECS, DEFAULT_ANALYSIS_MAX_ATTEMPTS,
     DEFAULT_SUBTITLE_WINDOW_SECS, FRAGMENT_INDEX_CONTRACT, FRAGMENT_PRUNE_CANDIDATES,
     FRAGMENT_PRUNE_TERMINAL_JOBS, MAX_ACTIVE_ANALYSIS_REQUESTS, MAX_ANALYSIS_BACKOFF_BASE_SECS,
     MAX_ANALYSIS_BACKOFF_MAX_SECS, MAX_ANALYSIS_CLAIM_EXCLUDED_IDENTITIES, MAX_ANALYSIS_LEASE_SECS,
     MAX_ANALYSIS_MAX_ATTEMPTS, MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES, MAX_FILE_REQUEST_LOOKUP,
-    MAX_SUBTITLE_WINDOW_SECS, MIN_SUBTITLE_WINDOW_SECS, SUBTITLE_SOURCE_REPAIR_LIMIT,
+    MAX_STRANDED_SUBTITLE_RETIREMENTS, MAX_SUBTITLE_WINDOW_SECS, MIN_SUBTITLE_WINDOW_SECS,
+    SUBTITLE_SOURCE_MANIFEST_VERSION, SUBTITLE_SOURCE_REPAIR_LIMIT,
     SUBTITLE_SOURCE_REPAIR_WINDOW_MS,
 };
 pub use publication::{PublicationFence, PublicationStore};
@@ -2391,6 +2400,11 @@ pub mod keys {
     /// Startup is always advisory because this replicated key is unreadable
     /// until the store is open.
     pub const CLUSTER_CLOCK_GUARD_ENFORCED: &str = "cluster.clock_guard_enforced";
+    /// Whether Plex-family clients see each cluster node instead of the one
+    /// server they form. Read with `stored_switch(.., false)`, so missing is
+    /// off: every member presents the cluster id. A server outside a cluster
+    /// presents its own id either way.
+    pub const CLUSTER_PRESENT_NODES: &str = "cluster.present_nodes";
     /// Stable unique id for this logical server. Generated on first startup,
     /// immutable thereafter; in a cluster it identifies the *cluster*, not a
     /// node (REQ-HA-5: one logical identity).
@@ -2440,6 +2454,15 @@ pub mod keys {
     /// from the URL/key pair, because reading Curator's calendar and sending
     /// it your household's viewing history are very different consents.
     pub const MONARR_WATCHED_SYNC: &str = "monarr.watched_sync";
+    /// Rises by one, in the same transaction, every time
+    /// [`MONARR_WATCHED_SYNC`] changes value (absent is 0). It is part of
+    /// every binge `holder_ref`, so a holder's ref rotates with the setting
+    /// and cannot be tied to the same person's named events after it.
+    pub const BINGE_WATCH_SYNC_EPOCH: &str = "binge.watch_sync_epoch";
+    /// The binge `holder_ref` HMAC key: 32 random bytes, hex, generated once
+    /// by whichever node needs it first and replicated. Never logged, never
+    /// in SQL text, never sent.
+    pub const BINGE_HOLDER_KEY: &str = "binge.holder_key";
     /// Preferred default audio language (ISO 639 code, e.g. "eng").
     pub const AUDIO_LANG: &str = "playback.audio_lang";
     /// Preferred default subtitle language (ISO 639 code, e.g. "eng").
@@ -2601,6 +2624,10 @@ pub mod keys {
     /// Make a chapter thumbnail on request and keep it in the runtime
     /// cache. On by default; off answers the route 404 and extracts nothing.
     pub const CHAPTER_THUMBNAILS: &str = "playback.chapter_thumbnails";
+    /// Make scrub preview sets while the node is idle and show them on seek
+    /// bars. On by default; off makes none and the manifest says there are
+    /// none.
+    pub const SCRUB_PREVIEWS: &str = "playback.scrub_previews";
     /// VOD availability kill switch. Absent/on accepts immutable VOD session
     /// creation; `0` refuses it. It never selects the removed live HLS path.
     pub const VOD_PRESENTATION: &str = "playback.vod_presentation";
@@ -4249,6 +4276,19 @@ pub trait MediaStore: Send + Sync + 'static {
         file_id: i64,
         version: &str,
     ) -> Result<Option<hdr10plus_generated::Hdr10PlusGeneration>, StoreError>;
+    /// Up to `limit` files a scan added or changed that fragment-index
+    /// discovery has not examined since, oldest publication first.
+    async fn fragment_index_fresh(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<fragment_index_fresh::FreshIndexFile>, StoreError>;
+    /// Discovery has examined `fresh`: it no longer goes ahead of the
+    /// backlog, unless the file was published again since it was read.
+    /// Answers whether the row was settled.
+    async fn settle_fragment_index_fresh(
+        &self,
+        fresh: fragment_index_fresh::FreshIndexFile,
+    ) -> Result<bool, StoreError>;
     /// Write one file's Dolby Vision columns, and the display label derived
     /// from them.
     ///
@@ -4300,8 +4340,8 @@ pub trait MediaStore: Send + Sync + 'static {
     ///
     /// Monotonic for one revision: an `inconclusive` record is refused (and
     /// the answer is `false`) over a record for the same revision, size and
-    /// mtime that is conclusive, or inconclusive after at least as many
-    /// index attempts. Census runs on two nodes are not serialised, so a
+    /// mtime that is conclusive, or inconclusive from a newer reader or from
+    /// the same reader after at least as many index attempts. Census runs on two nodes are not serialised, so a
     /// start that stalled must not undo another node's verdict.
     async fn merge_file_probe_hevc_parameter_sets(
         &self,
@@ -4347,6 +4387,13 @@ pub trait MediaStore: Send + Sync + 'static {
     async fn files_missing_audio_equivalence(
         &self,
         after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError>;
+    /// One page of probed video files with a known duration, newest id first:
+    /// what the scrub preview sweep walks. `before_id` is exclusive.
+    async fn video_files_before(
+        &self,
+        before_id: i64,
         limit: i64,
     ) -> Result<Vec<MediaFile>, StoreError>;
     /// One page, by id, of Dolby Vision HEVC sources (the title-scan
@@ -5061,6 +5108,23 @@ pub struct OutboxEntry {
     /// Lease deadline for the worker that fetched this row. A stale worker's
     /// settlement is ignored after another voter reclaims the delivery.
     pub claim_until: i64,
+    /// The local user a watch signal is about (`None` for a row written
+    /// before signals carried one, a `holder`, which keeps its person in a
+    /// column only the claim and the user-delete cleanup read, or a
+    /// detached `binge_leave`). The drain adds the user's wire id from it
+    /// when the body has none yet.
+    pub user_ref: Option<i64>,
+    /// A row about a show with an open binge plan: a transport error or a
+    /// 5xx never fails it (docs/features/PIPELINE-CONTRACT-BINGE.md).
+    pub plan_show: bool,
+    /// When the row was queued (Unix seconds). A normal row that Curator
+    /// keeps answering busy is failed a day after this.
+    pub created_at: i64,
+    /// Why the row may be sent: `setting` ("Send watch state to Curator",
+    /// re-checked at delivery), `member` (an active plan member's own show),
+    /// `anonymous` (a `holder`, which names no one; the drain never adds a
+    /// user id to it) or `action` (the person's own plan action).
+    pub consent: String,
 }
 
 /// The outbox for watched notifications (master plan §11.1).
@@ -7127,6 +7191,7 @@ pub trait Store:
     + PlaybackHandoffStore
     + DelegationStore
     + AccessTokenStore
+    + BingeStore
     + RemoteStore
     + InvitationStore
     + PlaybackTelemetryStore
@@ -7192,6 +7257,7 @@ impl<T> Store for T where
         + PlaybackHandoffStore
         + DelegationStore
         + AccessTokenStore
+        + BingeStore
         + RemoteStore
         + InvitationStore
         + PlaybackTelemetryStore

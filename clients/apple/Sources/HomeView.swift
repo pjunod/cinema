@@ -225,7 +225,7 @@ struct HomeView: View {
     }
 
     private var dvrObservationIdentity: String {
-        "\(model.origin)|\(Session.shared.credentials.token ?? "signed-out")|\(scenePhase == .active)|\(model.phase)|\(selectedTab)"
+        "\(model.identityOrigin)|\(Session.shared.credentials.token ?? "signed-out")|\(scenePhase == .active)|\(model.phase)|\(selectedTab)"
     }
 
     private var recordingsTabLabel: String {
@@ -295,10 +295,13 @@ private struct HomeDashboard: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @StateObject private var featurePresentation = HomeFeaturePresentation()
     @AppStorage("plurx.tvHomeLayout") private var tvHomeLayoutRaw = TvHomeLayout.classic.rawValue
-    #if os(tvOS)
     @Environment(\.scenePhase) private var scenePhase
+    #if os(tvOS)
     @State private var featureTarget: PresentationTarget?
     #endif
+    /// The "Binging" rail and the join card its invitation cards open.
+    @StateObject private var bingeHome = BingeHomeModel()
+    @StateObject private var bingeDialogs = BingeDialogController()
 
     private var theaterFeature: TvTheaterFeature? {
         #if os(tvOS)
@@ -431,6 +434,20 @@ private struct HomeDashboard: View {
                 onPlayNext: { featurePresentation.play = $0 }
             ).id(context.id).environmentObject(model)
         }
+        // The rail reads while Home is on screen and the app is in front.
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active else { return }
+            await bingeHome.poll(api: { model.requireAPI() }, viewer: BingeViewer(id: model.userId))
+        }
+        // The rail opens no second join card until this re-read lands.
+        .bingeDialogHost(bingeDialogs) { [bingeHome, model] _, outcome in
+            switch outcome {
+            case .done(let message): if let message { bingeHome.say(message, isError: false) }
+            case .refused(let text): bingeHome.say(text, isError: true)
+            case .reread: break
+            }
+            await bingeHome.refresh(api: model.requireAPI(), viewer: BingeViewer(id: model.userId))
+        }
         .remoteScope("home")
         .onAppear { updateRemoteOrder() }
         .onChange(of: remoteKeys) { _, _ in updateRemoteOrder() }
@@ -457,9 +474,12 @@ private struct HomeDashboard: View {
             (2, .recentlyAdded, model.hubs.recentlyAdded ?? [])]
         let shelves: [(Int, [Item])] = all.filter { visible.contains($0.1) }.map { ($0.0, $0.2) }
         let featureKeys = theaterFeature == nil ? [] : ["home-feature:play", "home-feature:details"]
-        return featureKeys + (model.homeError == nil ? [] : ["home:retry"]) + shelves.flatMap { index, items in
-            items.map { "shelf:\(index):item:\($0.id)" }
-        } + (visible.contains(.comingSoon) ? model.comingSoon.filter { $0.itemId != nil }.map { "shelf:3:comingsoon:" + $0.id } : [])
+        let keys = { (rows: [(Int, [Item])]) in rows.flatMap { index, items in items.map { "shelf:\(index):item:\($0.id)" } } }
+        // The Binging rail sits after Continue Watching and Next Up.
+        let binging = visible.contains(.binging) ? bingeHome.cards.map(BingeRail.key) : []
+        return featureKeys + (model.homeError == nil ? [] : ["home:retry"]) + keys(shelves.filter { $0.0 <= 1 })
+            + binging + keys(shelves.filter { $0.0 > 1 })
+            + (visible.contains(.comingSoon) ? model.comingSoon.filter { $0.itemId != nil }.map { "shelf:3:comingsoon:" + $0.id } : [])
     }
     private func updateRemoteOrder() { remoteNavigation.setOrder(scope: "home", keys: remoteKeys, columns: 1) }
 
@@ -559,6 +579,9 @@ private struct HomeDashboard: View {
         case .nextUp:
             MediaRow(title: "Next Up", remoteShelf: "shelf:1", items: model.hubs.nextUp ?? [], style: .landscape)
                 .id("shelf:1")
+        case .binging:
+            BingeRail(home: bingeHome) { openBingeCard($0) }
+                .id("binge-rail")
         case .watchlist:
             MediaRow(title: "Watchlist", remoteShelf: "shelf:4", items: model.watchlist)
                 .id("shelf:4")
@@ -577,6 +600,20 @@ private struct HomeDashboard: View {
                     .id("row:\(id)")
             }
         }
+    }
+
+    /// An invitation card opens the accept card; a plan the owner opened
+    /// opens the join card with no invitation.
+    private func openBingeCard(_ card: BingeRailCard) {
+        let kind: BingeDialogRequest.Kind
+        switch card.kind {
+        case .invitation(let invitation): kind = .accept(invitation)
+        case .open: kind = .open
+        case .plan: return
+        }
+        bingeDialogs.open(.init(kind: kind, showId: card.item.id, showTitle: card.item.title, status: nil,
+                                opener: BingeRail.key(card)),
+                          scope: "home:binge", navigation: remoteNavigation)
     }
 
     private var continueWatchingItems: [Item] {
@@ -817,6 +854,7 @@ private struct FeaturedHero: View {
             #endif
         }
         .featuredButtonStyle()
+        .titleQuickActions(item)
         .accessibilityLabel("\(heroAction) \(item.title)")
         #if os(iOS)
         // The outer inset is applied to the link. The card itself separately
@@ -907,6 +945,9 @@ private struct FeaturedHero: View {
             .padding(16)
         }
         .modifier(IOSHomeHeroCardLayout())
+        // Clipping hides the rest of a filled picture but leaves it tappable,
+        // over the rows above and below.
+        .contentShape(Rectangle())
     }
 
     private var compactFacts: [String] {
@@ -992,6 +1033,9 @@ private struct FeaturedHero: View {
             .padding(.bottom, 24)
         }
         .clipShape(RoundedRectangle(cornerRadius: heroCornerRadius, style: .continuous))
+        // Clipping hides the rest of a filled picture but leaves it tappable,
+        // over the rows above and below.
+        .contentShape(Rectangle())
     }
 
     private var heroHeight: CGFloat {

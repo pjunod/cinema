@@ -95,10 +95,15 @@ class FormalWorkflowContracts(unittest.TestCase):
                 preflight = gate_block(self.read(path), name)
                 selector = re.search(r"^    runs-on: \[(.*?)\]$", preflight, re.MULTILINE)
                 self.assertIsNotNone(selector)
-                # Every entrypoint runs in a one-job VM of the CI Fleet light
-                # class with the class's whole 3 vCPUs (its container's
-                # `--cpus 3` sizes the VM), so none runs on a smaller guest.
-                self.assertEqual("ci-fleet-plurx-light-v1", selector.group(1))
+                # A VM entrypoint gets the CI Fleet light class's whole 3 vCPUs
+                # (its container's `--cpus 3` sizes the VM), so none runs on a
+                # smaller guest. The effort and full preflights can stage NumPy from
+                # PyPI, which a guest cannot reach, so they need a high-cpu host.
+                self.assertEqual(
+                    "self-hosted, Linux, X64, lab, general, high-cpu"
+                    if path.endswith(("effort-ci.yml", "/ci.yml")) else "ci-fleet-plurx-light-v1",
+                    selector.group(1),
+                )
                 options = re.search(r"^      options: (.+)$", preflight, re.MULTILINE)
                 self.assertIsNotNone(options)
                 self.assertRegex(options.group(1), r"(?:^| )--cpus 3(?: |$)")

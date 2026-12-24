@@ -709,7 +709,7 @@ impl DvConversionStore for HiqliteAuthStore {
                         CASE WHEN LOWER(container) = 'mkv'
                                    AND dv_profile = 7
                                    AND dv_bl_compat_id IN (1, 6)
-                                   AND dv_el_present = 1 AND dv_rpu_present = 1
+                                   AND dv_el_present = 1 AND dv_rpu_present = 1 AND COALESCE(instr(probe_json, 'plurx_dv_layers_v1'), 0) = 0
                              THEN 1 ELSE 0 END AS eligible
                    FROM files
                   WHERE id IN (
@@ -731,7 +731,7 @@ impl DvConversionStore for HiqliteAuthStore {
                 "SELECT 1 AS present FROM files
                   WHERE id = $1 AND LOWER(container) = 'mkv' AND dv_profile = 7
                     AND dv_bl_compat_id IN (1, 6)
-                    AND dv_el_present = 1 AND dv_rpu_present = 1",
+                    AND dv_el_present = 1 AND dv_rpu_present = 1 AND COALESCE(instr(probe_json, 'plurx_dv_layers_v1'), 0) = 0",
                 params!(file_id),
             )
             .await?;
@@ -765,7 +765,7 @@ impl DvConversionStore for HiqliteAuthStore {
                                ELSE NULL END AS conversion_mode,
                           CASE WHEN LOWER(f.container) = 'mkv' AND f.dv_profile = 7
                                       AND f.dv_bl_compat_id IN (1, 6)
-                                      AND f.dv_el_present = 1 AND f.dv_rpu_present = 1
+                                      AND f.dv_el_present = 1 AND f.dv_rpu_present = 1 AND COALESCE(instr(f.probe_json, 'plurx_dv_layers_v1'), 0) = 0
                                THEN 1 ELSE 0 END AS eligible,
                           d.file_id AS conversion_file_id,
                           d.state AS conversion_state, d.el_type AS el_type,
@@ -937,7 +937,7 @@ impl DvConversionStore for HiqliteAuthStore {
                       AND f.dv_profile = 7
                       AND f.dv_bl_compat_id IN (1, 6)
                       AND f.dv_el_present = 1
-                      AND f.dv_rpu_present = 1
+                      AND f.dv_rpu_present = 1 AND COALESCE(instr(f.probe_json, 'plurx_dv_layers_v1'), 0) = 0
                       AND (d.file_id IS NULL OR
                            (mode_snapshot.retry_failed AND d.state = 'failed'))
                     ORDER BY CASE WHEN d.file_id IS NULL THEN 0 ELSE 1 END, f.id
@@ -1218,7 +1218,7 @@ impl DvConversionStore for HiqliteAuthStore {
                                           AND f.dv_profile = 7
                                           AND f.dv_bl_compat_id IN (1, 6)
                                           AND f.dv_el_present = 1
-                                          AND f.dv_rpu_present = 1
+                                          AND f.dv_rpu_present = 1 AND COALESCE(instr(f.probe_json, 'plurx_dv_layers_v1'), 0) = 0
                                      THEN 1 ELSE 0 END), 0) AS eligible,
                    COALESCE(SUM(CASE WHEN d.state = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
                    COALESCE(SUM(CASE WHEN d.state = 'running' THEN 1 ELSE 0 END), 0) AS running,
@@ -1250,7 +1250,7 @@ impl DvConversionStore for HiqliteAuthStore {
                                           AND f.dv_profile = 7
                                           AND f.dv_bl_compat_id IN (1, 6)
                                           AND f.dv_el_present = 1
-                                          AND f.dv_rpu_present = 1
+                                          AND f.dv_rpu_present = 1 AND COALESCE(instr(f.probe_json, 'plurx_dv_layers_v1'), 0) = 0
                                      THEN 1 ELSE 0 END), 0) AS eligible,
                    COALESCE(SUM(CASE WHEN d.state = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
                    COALESCE(SUM(CASE WHEN d.state = 'running' THEN 1 ELSE 0 END), 0) AS running,
