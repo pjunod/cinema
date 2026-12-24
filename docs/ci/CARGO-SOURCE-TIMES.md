@@ -106,9 +106,10 @@ plurx. "outside crates" is everything else: most of it rebuilds nothing, but a
 file a crate includes with `include_str!` or `include_bytes!` (for example
 `tools/dv_processing/build.sh` in `plurxd-media-core`) rebuilds that crate.
 A third line, `the target last saw commit 1a2b3c4d5e; this is 6f7a8b9c0d`,
-names both ends, so `git diff` between them shows the files: an ancestor of
-this commit means main moved on, anything else means another branch built here
-last. `cargo build -v` then prints `Fresh`
+names both ends, so `git diff` between them shows the files. If the first is
+an ancestor of the second, only commits added since changed them (main's, or
+this branch's own); otherwise the last build had commits this one lacks
+(another branch, or this one before it was rewritten). `cargo build -v` then prints `Fresh`
 for each crate it kept and `Dirty <crate>: <reason>` for each it rebuilt.
 
 ## Measurements
