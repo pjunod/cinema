@@ -447,7 +447,8 @@ Fields: `name`, `version` (bare semver, which is what clients compare), `build`
 `cluster_advertisement`, `present_nodes` (the replicated
 `cluster.present_nodes` switch, default `false`: whether Plex clients are
 shown each cluster node instead of one server; it has no effect on a server
-outside a cluster), `uptime_seconds`, `setup_required`, `android_app`,
+outside a cluster), `public_url` (the replicated `cluster.public_url`, the one
+address for the web app; absent when none is set), `uptime_seconds`, `setup_required`, `android_app`,
 `playback_auto_abr` (always `true`: adaptive Auto is always on),
 `display_mode_match` (the replicated Android-TV cadence switch; missing storage
 is `false`). Also `decoder_compaction_contract`, `display_aware_auto_protocol`
@@ -620,6 +621,7 @@ No secret and no digest beyond an eight-character fingerprint is ever in it.
 |---|---|---|---|
 | GET | `/api/v1/settings` | admin | Full settings snapshot; capacity provenance includes a separate atomic revision snapshot |
 | PUT | `/api/v1/settings` | admin | Partial update; returns the new full snapshot |
+| GET | `/api/v1/settings/public-url` | admin | Asks the saved public address, from this node and for at most 5 s, whether it answers as this server; advisory |
 | GET | `/api/v1/maintenance` | admin | This node's id, hostname and platform, and each Maintenance job's last run (`probe_retry`, `artwork_retry`, `transcode_cleanup` (this node), `scan_on_startup`, `cache_produce`): `started_at`, `finished_at` (null while running), `trigger`, `node_id`, a per-job `result` or an `error` |
 | POST | `/api/v1/maintenance/jobs/{job}/run` | admin | Run now for `probe_retry`, `artwork_retry` or `transcode_cleanup`: 202 with the started run; 409 when it is already running or this node may not take the cluster-wide lease; 404 for any other job |
 | PUT | `/api/v1/settings/transcode-capacity` | admin | Explicit Automatic/limit choices in one revision-CAS transaction; returns settings, or 409 on stale form/unavailable schema |
@@ -752,6 +754,17 @@ These observations never reject a saved choice.
 as `cluster.present_nodes` and reported to every client as `present_nodes` on
 `GET /api/v1/server` (§4). On, each cluster member presents its node id to Plex
 clients instead of the cluster id. Saving it never depends on readiness.
+
+`cluster_public_url` is an admin-writable string (default `""`), stored as
+`cluster.public_url` and reported to every client as `public_url` on
+`GET /api/v1/server` (§4). It must be an absolute `http` or `https` origin with
+no path, query, fragment or user information, else 400; it is stored in
+canonical form, and an empty value clears it. While it is set and
+`cluster_present_nodes` is off, a browser page load of the web app on any other
+host name answers 302 to the same path there. No API route is redirected.
+`GET /api/v1/settings/public-url` answers `{"url", "answer"}` for the saved
+address: `this_server`, `another_server` or `no_answer`, and both null when none
+is set. It is advice only and no save depends on it.
 
 `hevc_unverified_copy` is an admin-writable boolean (default `false`). It
 allows new HEVC copy starts without configuration proof, including rolling and
