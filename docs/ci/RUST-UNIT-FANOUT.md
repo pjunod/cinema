@@ -139,8 +139,9 @@ A selected missing CVVDP RGB16 packing case requires its pinned NumPy 2.2.6
 wheel on CPython 3.12 on Linux x86_64. Preparation verifies the official wheel and
 complete package closure, stages it under `target/validation/python-deps`, and
 checks the actual import before any selected test body. Only the operations
-process receives that NumPy namespace; no global install, image change or model
-runtime is involved. The execution markers and qualification artifact retain
+process receives that NumPy namespace; no global install or model runtime is
+involved. The CI image carries the wheel as a file, so a VM runner needs no
+download; without that file it comes from the official URL. The execution markers and qualification artifact retain
 the actual interpreter/package identity. An unavailable dependency fails
 preparation instead of crediting a skip. Default unenrolled execution is unchanged.
 
@@ -441,7 +442,9 @@ from the executor VMs through DynamoDB. The executor image, the executor role
 and the `plurx-fanout-ci` key (Forgejo secrets `AWS_FANOUT_CI_KEY_ID` and
 `AWS_FANOUT_CI_SECRET`, given only to that step) join the trusted base.
 `validation/fanout/**` is a harness input, so a change to the fan-out code or
-image re-keys every crate. The AWS side (bucket, table, executor VPC and
+image re-keys every crate. The pinned CI image may move while the fan-out is off;
+a launch then refuses the older AMI until `bake` has run and its record is
+committed. The AWS side (bucket, table, executor VPC and
 template, roles, the CI user and a guard that ends any fan-out VM older than
 two hours) is `validation/fanout/stack.yaml`.
 
@@ -456,7 +459,7 @@ reclaimed VMs replaced without a lost batch.
 
 ## 6. Known constraints carried over
 
-- Environment: the `plurx-ci@sha256:6a989b4d…` image (Jellyfin FFmpeg 8, Rust
+- Environment: the pinned `plurx-ci` image (Jellyfin FFmpeg 8, Rust
   1.97.1), the same as ci.yml's full Rust lane, not the fast Rust gate's Ubuntu
   24.04 / FFmpeg 6. A change of image is a change of every key.
 - `hiqlite-store`: kept by building the whole unit workspace (§1).
