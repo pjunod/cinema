@@ -204,8 +204,8 @@ test deliberately_skipped ... ignored
     def test_reviewed_historical_jobs_do_not_relax_current_admission(self):
         from pathlib import Path
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml')
-        self.assertEqual(proof.HISTORICAL_JOBS, (proof.ORIGINAL_JOB, proof.PRE_NONVOTER_JOB, proof.NONVOTER_JOB, proof.CGROUP_PARSE_JOB, proof.TIMEOUT_180_JOB, proof.IMAGE_6A989B4D_JOB, proof.STACK_8M_JOB, proof.CURRENT_JOB))
-        self.assertEqual(len(set(proof.HISTORICAL_JOBS)), 8)
+        self.assertEqual(proof.HISTORICAL_JOBS, (proof.ORIGINAL_JOB, proof.PRE_NONVOTER_JOB, proof.NONVOTER_JOB, proof.CGROUP_PARSE_JOB, proof.TIMEOUT_180_JOB, proof.IMAGE_6A989B4D_JOB, proof.STACK_8M_JOB, proof.ROOT_STEP_RETIRED_JOB, proof.CURRENT_JOB))
+        self.assertEqual(len(set(proof.HISTORICAL_JOBS)), 9)
         for identity in proof.HISTORICAL_JOBS:
             with self.subTest(identity=identity), patch.object(proof.retention, 'digest', return_value=identity):
                 proof.check_workflow_environment(current, proof.HISTORICAL_JOBS)
@@ -215,6 +215,27 @@ test deliberately_skipped ... ignored
         with patch.object(proof.retention, 'digest', return_value='f' * 64):
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(current, proof.HISTORICAL_JOBS)
+
+    def on_current_image(self, projected):
+        """An older recipe's projection, with only the reviewed CI image move applied."""
+        self.assertEqual(proof.ci_images(projected), {proof.BASELINE_IMAGE})
+        return projected.replace(proof.BASELINE_IMAGE, proof.CI_IMAGE)
+
+    def test_a_pinned_workflow_runs_on_the_reviewed_image_and_no_other(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        self.assertEqual(proof.ci_images(proof.selected_preflight_projection(current)), {proof.CI_IMAGE})
+        with patch.object(proof, 'pinned_workflow', return_value=True):
+            for other in (current.replace(proof.CI_IMAGE, proof.BASELINE_IMAGE),
+                          current.replace(proof.CI_IMAGE, proof.BASELINE_IMAGE, 1)):
+                with self.assertRaisesRegex(receipts.ReceiptError, 'reviewed CI image'):
+                    proof.selected_preflight_projection(other)
+        old = proof.selected_preflight_projection(self.closed_table_workflow()).decode()
+        proof.check_workflow_environment(old, proof.HISTORICAL_JOBS)
+        with self.assertRaises(receipts.ReceiptError):
+            proof.check_workflow_environment(old, proof.CURRENT_JOB)
+        proof.require_same_image(current, current)
+        with self.assertRaisesRegex(receipts.ReceiptError, 'another CI image'):
+            proof.require_same_image(old.encode(), current)
 
     def assert_independent_change(self, current, changed):
         """No receipt relies on that job: same recipe now, and never by the closed table."""
@@ -231,7 +252,7 @@ test deliberately_skipped ... ignored
         )
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         self.assertEqual(proof.selected_preflight_projection(current),
-                         proof.selected_preflight_projection(previous))
+                         self.on_current_image(proof.selected_preflight_projection(previous)))
         guard = b'/(?:var/lib/docker|docker)/volumes/'
         self.assertEqual(recipe_pins.workflow_slices(current)['check'].count(guard), 1)
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
@@ -286,7 +307,7 @@ test deliberately_skipped ... ignored
         )
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         self.assertEqual(proof.selected_preflight_projection(current),
-                         proof.selected_preflight_projection(previous))
+                         self.on_current_image(proof.selected_preflight_projection(previous)))
         web = proof.job_body(current, 'web_layout', 'vod_web')
         deadline = b'    timeout-minutes: 75\n'
         self.assertIn(deadline, web)
@@ -299,7 +320,7 @@ test deliberately_skipped ... ignored
             'a111ad64e8513f86e3dcd4c8bde674526e4d7724', '.forgejo/workflows/ci.yml',
         )
         self.assertEqual(proof.selected_preflight_projection(current),
-                         proof.selected_preflight_projection(previous))
+                         self.on_current_image(proof.selected_preflight_projection(previous)))
         vod = proof.job_body(current, 'vod_web', 'android_jvm')
         deadline = b'    timeout-minutes: 60\n'
         self.assertIn(deadline, vod)
@@ -312,7 +333,7 @@ test deliberately_skipped ... ignored
             '9acc2cbbb3e9f7168353691a84a9ab7cb61266f9', '.forgejo/workflows/ci.yml',
         )
         self.assertEqual(proof.selected_preflight_projection(current),
-                         proof.selected_preflight_projection(previous))
+                         self.on_current_image(proof.selected_preflight_projection(previous)))
         check = proof.job_body(current, 'check', 'cluster_store_legacy')
         self.assertIn(b'PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe', check)
         changed = check.replace(b'/usr/local/lib/plurx/ffprobe', b'/usr/bin/ffprobe')
@@ -325,7 +346,7 @@ test deliberately_skipped ... ignored
             '3ae585a00ff857198e8964655a60c2cb1b6cd756', '.forgejo/workflows/ci.yml',
         )
         self.assertEqual(proof.selected_preflight_projection(current),
-                         proof.selected_preflight_projection(previous))
+                         self.on_current_image(proof.selected_preflight_projection(previous)))
         wal = proof.job_body(current, 'cluster_wal', 'cluster_daemon')
         self.assertIn(b'    timeout-minutes: 90\n', wal)
         changed = wal.replace(b'    timeout-minutes: 90\n', b'    timeout-minutes: 91\n')
@@ -337,7 +358,7 @@ test deliberately_skipped ... ignored
             'aba57eaac85214531f6477d45b441e58b1ef9217', '.forgejo/workflows/ci.yml',
         )
         self.assertEqual(proof.selected_preflight_projection(current),
-                         proof.selected_preflight_projection(previous))
+                         self.on_current_image(proof.selected_preflight_projection(previous)))
         self.assertIn(b'"daemon-0","daemon-1","daemon-2"', current)
         changed = current.replace(b'"daemon-0","daemon-1","daemon-2"', b'"daemon-0","daemon-1"')
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
@@ -349,7 +370,7 @@ test deliberately_skipped ... ignored
             'c43d4bdc652dd59ec94b2b5927cadc100a08fc0b', '.forgejo/workflows/ci.yml',
         )
         self.assertEqual(proof.selected_preflight_projection(current),
-                         proof.selected_preflight_projection(previous))
+                         self.on_current_image(proof.selected_preflight_projection(previous)))
         wal = proof.job_body(current, 'cluster_wal', 'cluster_daemon')
         daemon = proof.job_body(current, 'cluster_daemon', 'web_layout')
         covered = daemon.split(b'Run real-daemon contracts with coverage', 1)[1]
@@ -413,7 +434,7 @@ test deliberately_skipped ... ignored
         )
         # The earlier reviewed workflow stays adoptable beside the new one.
         self.assertEqual(proof.selected_preflight_projection(current),
-                         proof.selected_preflight_projection(previous))
+                         self.on_current_image(proof.selected_preflight_projection(previous)))
         web = proof.job_body(current, 'web_layout', 'vod_web')
         step = (b"      - name: Test Playback info's keyboard, strip and docking path over real playback\n"
                 b'        run: make playback-info-browser-check\n')
@@ -437,7 +458,7 @@ test deliberately_skipped ... ignored
         # ('Unreviewed official Rust partition job'), so equal projections
         # mean the partition change left the selected recipe untouched.
         self.assertEqual(proof.selected_preflight_projection(current),
-                         proof.selected_preflight_projection(previous))
+                         self.on_current_image(proof.selected_preflight_projection(previous)))
         marker = b'{ [ "$mode" = promotion ] && [ -z "$WORKSPACE_RUST_EVIDENCE" ]; }'
         self.assertIn(marker, current)
         changed = current.replace(marker, b'{ [ "$mode" = promotion ]; }')
@@ -463,7 +484,7 @@ test deliberately_skipped ... ignored
         )
         fixture = proof.job_body(baseline, 'cluster_daemon', 'web_layout')
         self.assertIn(b'TMPDIR="$scratch" make cluster-daemon-check', fixture)
-        self.assertEqual(proof.job_body(projected, 'cluster_daemon', 'web_layout'), fixture)
+        self.assertEqual(proof.job_body(projected, 'cluster_daemon', 'web_layout'), self.on_current_image(fixture))
 
         instrumented = proof.job_body(raw, 'cluster_daemon', 'web_layout').split(
             b'      - name: Run real-daemon contracts with coverage\n', 1,

@@ -8974,8 +8974,11 @@ internal class SharedPlayerController(private val context: android.content.Conte
             }
         }
     }
+    private var originHold: tv.plurx.app.data.Session.OriginHold? = null
     private fun observeAuthorization() {
         if (authorizationObserver == null) authorizationObserver = tv.plurx.app.data.Session.observeAuthorizationChanges { beginStop() }.id
+        // The plan, its B control channel and its progress name one origin.
+        if (originHold == null) originHold = tv.plurx.app.data.Session.holdOrigin()
     }
     fun start(plan: tv.plurx.app.data.SharedPlaybackPlan) {
         if (stopped || owner.currentPlan != null || authorizationObserver != null) return
@@ -9015,6 +9018,7 @@ internal class SharedPlayerController(private val context: android.content.Conte
         stopped = true
         sharedCaptions.release()
         authorizationObserver?.let { tv.plurx.app.data.Session.removeAuthorizationObserver(it) }; authorizationObserver = null
+        originHold?.close(); originHold = null
         return owner.beginStop(watched)
     }
     suspend fun stop(watched: Boolean = false) { beginStop(watched).join() }

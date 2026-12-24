@@ -191,13 +191,26 @@ class SpotRoomTest(unittest.TestCase):
 
 
 class HarnessTest(unittest.TestCase):
-    def test_the_executor_image_was_baked_from_the_workflow_image(self):
+    def test_no_executor_starts_from_an_ami_baked_from_another_image(self):
         workflow = (ROOT / ".forgejo" / "workflows" / "rust-units.yml").read_text()
         pinned = set(re.findall(r"noirr/plurx-ci@sha256:[0-9a-f]{64}", workflow))
         self.assertEqual(pinned, {driver.CI_IMAGE})
-        image = json.loads(driver.IMAGE_FILE.read_text())
-        self.assertEqual(image["ci_image"], driver.CI_IMAGE)
-        self.assertRegex(image["image"], r"^ami-[0-9a-f]+$")
+        # The record says what its AMI was baked from. The pin may move ahead of it
+        # while the fan-out is off; then every launch refuses until a new bake.
+        committed = json.loads(driver.IMAGE_FILE.read_text())
+        self.assertRegex(committed["ci_image"], r"^noirr/plurx-ci@sha256:[0-9a-f]{64}$")
+        self.assertRegex(committed["image"], r"^ami-[0-9a-f]+$")
+        fanout = driver.Driver.__new__(driver.Driver)
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(driver, "IMAGE_FILE", Path(directory) / "executor-image.json"):
+            driver.IMAGE_FILE.write_text(json.dumps({**committed, "ci_image": driver.CI_IMAGE}))
+            self.assertEqual(fanout.image(), committed["image"])
+            driver.IMAGE_FILE.write_text(json.dumps({**committed, "ci_image": "noirr/plurx-ci@sha256:" + "0" * 64}))
+            with self.assertRaisesRegex(SystemExit, "was baked from"):
+                fanout.image()
+        for path in ("driver.py", "ci.py"):
+            source = (ROOT / "validation" / "fanout" / path).read_text()
+            self.assertEqual(source.count("IMAGE_FILE.read_text"), int(path == "driver.py"))
 
     def test_the_fanout_code_is_in_every_crate_key(self):
         self.assertIn('"validation/fanout/**"', (ROOT / "validation" / "rust-unit-inputs.toml").read_text())

@@ -27,6 +27,8 @@ function watchCurrentFile(){
   if(!WATCH?.page)return null;
   return WATCH.page.files.find(f=>String(f.id)===String(PLAYER?.fileId))||WATCH.page.playable||null;
 }
+// The item or Shared title the panel, band and info dialog describe.
+function watchTitlePage(){ return WATCH?.page||WATCH?.shared||null; }
 function watchMetaLine(page){
   const m=page.meta;
   const facts=[m.show,m.season!=null?`S${String(m.season).padStart(2,"0")}E${String(m.episode).padStart(2,"0")}`:null,m.year,m.runtime_ms?fmtDur(m.runtime_ms):null].filter(Boolean).map(esc);
@@ -37,7 +39,7 @@ function watchMetaLine(page){
 // The same block feeds the compact side panel and the wide band under the
 // rail; CSS shows whichever the state calls for.
 function watchTitleHtml(){
-  const page=WATCH.page;
+  const page=watchTitlePage();
   const next=page.item.kind==="episode"?`<div class="watch-actions"><button type="button" class="ghost watch-play-next" onclick="playNextEpisode()">Play next</button></div>`:"";
   return `<span class="watch-np-kicker">${WATCH.accepted?"Now playing":"Starting"}</span><h2>${esc(page.item.title)}</h2><p class="watch-meta">${watchMetaLine(page)}</p><div class="vbadges" data-watch-facts>${WATCH.accepted?playerFactBadges():""}</div><p class="watch-synopsis">${esc(page.meta.overview||"")}</p>${next}`;
 }
@@ -45,6 +47,7 @@ function watchTitleHtml(){
 // title, because playing another episode from the grid changes the last
 // crumb and the season above it.
 function watchHeadHtml(){
+  if(!WATCH.page)return pageHead(WATCH.shared.crumbs);
   const page=WATCH.page;
   const trail=[{href:"#/",label:"Home"}]
     .concat(NAV_ORIGIN?[{href:NAV_ORIGIN.href,label:NAV_ORIGIN.label}]:[])
@@ -55,14 +58,14 @@ function watchHeadHtml(){
 // Refresh only the facts. Replacing the title or ledger here would detach
 // focused track controls, subtitle forms or the open title-info dialog.
 function watchRefreshFactBadges(){
-  if(!WATCH?.page)return;
+  if(!watchTitlePage())return;
   const html=WATCH.accepted?playerFactBadges():"";
   for(const node of document.querySelectorAll("#watch-title [data-watch-facts], #watch-band-title [data-watch-facts], #watch-details [data-watch-facts]")){
     if(node.innerHTML!==html)node.innerHTML=html;
   }
 }
 function watchRenderTitle(){
-  if(!WATCH?.page)return;
+  if(!watchTitlePage())return;
   const html=watchTitleHtml();
   const head=document.getElementById("watch-head");if(head)head.innerHTML=watchHeadHtml();
   const title=document.getElementById("watch-title");if(title)title.innerHTML=html;
@@ -214,9 +217,9 @@ function watchRenderLedger(){
 // button stays and shows the same panel as a dialog.
 function watchShowTitleInfo(){
   const d=document.getElementById("watch-details");
-  if(!d||!WATCH?.page)return;
-  d.innerHTML=`<button class="ghost" onclick="this.closest('dialog').close()">Close title info</button><div class="watch-title">${watchTitleHtml()}</div><div class="watch-ledger-host">${watchLedgerHtml()}</div>`;
-  watchBindLedger(d);d.showModal();
+  if(!d||!watchTitlePage())return;
+  d.innerHTML=`<button class="ghost" onclick="this.closest('dialog').close()">Close title info</button><div class="watch-title">${watchTitleHtml()}</div>${WATCH.page?`<div class="watch-ledger-host">${watchLedgerHtml()}</div>`:""}`;
+  if(WATCH.page)watchBindLedger(d);d.showModal();
 }
 function watchToggleEpisodeRows(){
   if(!WATCH)return;
@@ -453,10 +456,11 @@ function watchLoadThumbs(w,rail,file){
   pump();
 }
 function watchMarkChapter(){
-  if(!WATCH?.page)return;
+  if(!watchTitlePage())return;
   const position=WATCH.accepted?pbPosSec()*1000:0;
   const total=WATCH.accepted?pbTotalSec()*1000:0;
   if(total)document.querySelectorAll(".watch-remaining").forEach(r=>{r.textContent=fmtDur(Math.max(0,total-position))+" left";});
+  if(!WATCH.page)return;
   const f=watchCurrentFile();
   if(f){const sig=`${watchSelectedAudio(f)}|${watchSelectedSub(f)}|${WATCH.accepted}|${PLAYER?.sessionId||""}|${PLAYER?.vod||false}|${PLAYER?.method||""}|${PLAYER?._mediaAttachmentOrdinal||0}`;if(sig!==WATCH.ledgerSig)watchRenderLedger();}
   const rail=document.getElementById("watch-rail");if(!rail||rail.hidden)return;
