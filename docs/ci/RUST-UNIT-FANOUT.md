@@ -139,8 +139,9 @@ A selected missing CVVDP RGB16 packing case requires its pinned NumPy 2.2.6
 wheel on CPython 3.12 on Linux x86_64. Preparation verifies the official wheel and
 complete package closure, stages it under `target/validation/python-deps`, and
 checks the actual import before any selected test body. Only the operations
-process receives that NumPy namespace; no global install, image change or model
-runtime is involved. The execution markers and qualification artifact retain
+process receives that NumPy namespace; no global install or model runtime is
+involved. The CI image carries the wheel as a file, so a VM runner needs no
+download; without that file it comes from the official URL. The execution markers and qualification artifact retain
 the actual interpreter/package identity. An unavailable dependency fails
 preparation instead of crediting a skip. Default unenrolled execution is unchanged.
 

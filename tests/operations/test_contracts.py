@@ -16,6 +16,7 @@ from validation import mirror_guard
 from unittest import mock
 
 from validation import runner_fleet as runner_fleet_module
+from validation import selected_python_dependencies as numpy_pin
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -6202,7 +6203,16 @@ assert.equal(context.ACT_TIMER, null);
             " dbus-daemon ",
             " openssl ",
             " procps ",
-            "command -v dbus-run-session pgrep openssl",
+            "command -v dbus-run-session pgrep openssl xvfb-run xauth",
+            " xauth xvfb ",
+            # Downloads a VM runner cannot make, verified against their owners' pins.
+            "COPY tools/web-types/package.json tools/web-types/package-lock.json /opt/plurx-ci/web-types/",
+            "npm_config_cache=/opt/plurx-ci/npm-cache",
+            "npm_config_prefer_offline=true",
+            "npm ci --offline --prefix /opt/plurx-ci/web-types",
+            f'"{numpy_pin.URL}"',
+            f"--output {numpy_pin.IMAGE_WHEEL} ",
+            f"' {numpy_pin.PROFILE['wheel_sha256']} ",
             "COPY --from=ci-node-toolchain /usr/local/lib/node_modules/npm ",
             "COPY --from=ci-docker-cli /usr/local/bin/docker ",
             "/usr/local/libexec/docker/cli-plugins/docker-compose",
@@ -6227,7 +6237,8 @@ assert.equal(context.ACT_TIMER, null);
             self.assertIn("          fetch-depth: 0\n      - name: Check the ci image toolchain\n", job, relative)
         toolchain = read("scripts/ci-toolchain-check")
         self.assertIn('"Python 3.12.15"', toolchain)
-        self.assertIn("for tool in docker npm autoconf aclocal dbus-run-session; do", toolchain)
+        self.assertIn("for tool in docker npm autoconf aclocal dbus-run-session xvfb-run xauth; do", toolchain)
+        self.assertIn("for path in /opt/plurx-ci/npm-cache /opt/plurx-ci/wheels; do", toolchain)
         self.assertRegex(
             dockerfile,
             r"(?m)^FROM docker:[0-9.]+-cli@sha256:[0-9a-f]{64} AS ci-docker-cli$",
@@ -6261,6 +6272,7 @@ assert.equal(context.ACT_TIMER, null);
                 'docker manifest inspect "$tag"',
                 "docker build ",
                 "docker run --rm",
+                "docker run --rm -i --network none",
                 "docker push",
             )
         ]

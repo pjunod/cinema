@@ -265,6 +265,7 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
     && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
         autoconf automake build-essential clang cmake dbus-daemon git jq libssl-dev lld llvm \
         make nasm ninja-build openssl libgtk-4-dev libdbus-1-dev pkg-config procps python3 \
+        xauth xvfb \
         curl=8.14.1-2+deb13u2~bpo13+1 libcurl4=8.14.1-2+deb13u2~bpo13+1 \
     && rm /etc/apt/sources.list.d/plurx-ci-backports.list \
     && curl -q --version | sed -n 1p | grep -E '^curl 8\.([4-9]|[1-9][0-9])\.' \
@@ -304,11 +305,35 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
     && docker --version | grep -F 'Docker version 27.5.1' \
     && docker compose version \
     && autoconf --version | sed -n '1p' && aclocal --version | sed -n '1p' \
-    && command -v dbus-run-session pgrep openssl \
+    && command -v dbus-run-session pgrep openssl xvfb-run xauth \
     && pkg-config --exists openssl 'gtk4 >= 4.0' dbus-1 \
     && ffmpeg -version | grep -E '^ffmpeg version n?8' \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+# Downloads two jobs would otherwise make: a Firecracker guest's egress proxy
+# refuses registry.npmjs.org and files.pythonhosted.org.
+# - The npm cache holds what tools/web-types/package-lock.json locks, so the
+#   `npm ci` in scripts/web-types checks the lock's integrity without a fetch.
+# - The NumPy wheel is a file, not an install: NumPy stays unimportable here,
+#   and validation/selected_python_dependencies.py, which owns this pin,
+#   verifies and stages it for its one case. The wheel is x86_64 only.
+ENV npm_config_cache=/opt/plurx-ci/npm-cache \
+    npm_config_prefer_offline=true \
+    npm_config_update_notifier=false
+COPY tools/web-types/package.json tools/web-types/package-lock.json /opt/plurx-ci/web-types/
+RUN npm ci --prefix /opt/plurx-ci/web-types --no-audit --no-fund \
+    && npm ci --offline --prefix /opt/plurx-ci/web-types --no-audit --no-fund \
+    && rm -rf /opt/plurx-ci/web-types \
+    && if [ "$TARGETARCH" = amd64 ]; then \
+         mkdir -p /opt/plurx-ci/wheels \
+         && curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+              --connect-timeout 20 --max-time 180 \
+              --output /opt/plurx-ci/wheels/numpy-2.2.6-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl \
+              "https://files.pythonhosted.org/packages/8c/3d/1e1db36cfd41f895d266b103df00ca5b3cbe965184df824dec5c08c6b803/numpy-2.2.6-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl" \
+         && printf '%s  %s\n' fd83c01228a688733f1ded5201c678f0c53ecc1006ffbc404db9f7a899ac6249 \
+              /opt/plurx-ci/wheels/numpy-2.2.6-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl \
+              | sha256sum --check --strict; \
+       fi
 
 # Keep the expensive, architecture-specific runtime asset assertions available
 # as their own CI target. The native release-build matrix already proves both

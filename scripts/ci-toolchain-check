@@ -17,9 +17,16 @@ if ! printf '%s\n' "$curl_version" | grep -Eq '^curl (8\.([4-9]|[1-9][0-9])|[9-9
   echo "::error::plurx-ci image toolchain: curl is '$curl_version', expected >= 8.4.0; the pinned digest is not the current ci stage." >&2
   status=1
 fi
-for tool in docker npm autoconf aclocal dbus-run-session; do
+for tool in docker npm autoconf aclocal dbus-run-session xvfb-run xauth; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "::error::plurx-ci image toolchain: '$tool' is not on PATH; the pinned digest is not the current ci stage." >&2
+    status=1
+  fi
+done
+# What a VM runner cannot download: the locked TypeScript and the NumPy wheel.
+for path in /opt/plurx-ci/npm-cache /opt/plurx-ci/wheels; do
+  if [ ! -d "$path" ]; then
+    echo "::error::plurx-ci image toolchain: '$path' is missing; the pinned digest is not the current ci stage." >&2
     status=1
   fi
 done

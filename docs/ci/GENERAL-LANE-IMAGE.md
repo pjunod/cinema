@@ -87,6 +87,8 @@ The `ci` stage of `Dockerfile` is the definition. Its build asserts each row.
 | Rust | rustup with 1.97.1, rustfmt, clippy, llvm-tools |
 | Native headers | OpenSSL, GTK4, D-Bus; `dbus-daemon` |
 | FFmpeg | Jellyfin FFmpeg 8 as `ffmpeg` / `ffprobe` |
+| Display | `xvfb-run` with `xauth`, for headed browser checks |
+| Offline packages | under `/opt/plurx-ci`: an npm cache with the TypeScript that `tools/web-types` locks, and the pinned NumPy wheel as a file (x86_64; NumPy itself is not installed). A Firecracker guest cannot download either. Changing either pin needs a new digest before a VM job can use it. |
 | Other | git, curl, jq, openssl, tar, xz, gzip, perl, procps, mkvmerge, dovi_tool, Chromium for Playwright |
 
 Not in it: cargo-audit (so `rust-audit.yml` stays on the host) and cargo-fuzz
