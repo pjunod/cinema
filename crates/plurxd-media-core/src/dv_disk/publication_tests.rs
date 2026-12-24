@@ -7,11 +7,12 @@ use super::recovery_guard_fixture::{
 use super::tests::{media_file, test_capacity};
 use super::*;
 
-struct Conversion {
-    _root: tempfile::TempDir,
+pub(super) struct Conversion {
+    root: PathBuf,
+    _temporary: Option<tempfile::TempDir>,
     source: PathBuf,
-    file: MediaFile,
-    paths: ConversionPaths,
+    pub(super) file: MediaFile,
+    pub(super) paths: ConversionPaths,
     bytes: i64,
     original: Vec<u8>,
     replacement: Vec<u8>,
@@ -29,21 +30,49 @@ impl Conversion {
         replacement: Vec<u8>,
     ) -> Self {
         let root = crate::test_tempdir().expect("library folder");
-        let source = root.path().join("movie.mkv");
+        let folder = root.path().to_path_buf();
+        let mut created = Self::create(folder, keep_original, original, replacement).await;
+        created._temporary = Some(root);
+        created
+    }
+
+    pub(super) async fn create(
+        root: PathBuf,
+        keep_original: bool,
+        original: Vec<u8>,
+        replacement: Vec<u8>,
+    ) -> Self {
+        let source = root.join("movie.mkv");
         std::fs::write(&source, &original).expect("source");
         let file = media_file(source.clone());
         let bytes = prepare_test_verified_replacement(&file, &replacement, keep_original)
             .await
             .expect("verified replacement");
+        Self::attach(file, bytes, original, replacement)
+    }
+
+    /// One that this or another node has created.
+    pub(super) fn attach(
+        file: MediaFile,
+        bytes: i64,
+        original: Vec<u8>,
+        replacement: Vec<u8>,
+    ) -> Self {
+        let source = file.path.clone();
         Self {
+            root: source.parent().expect("folder").to_path_buf(),
+            _temporary: None,
             paths: ConversionPaths::for_file(&file).expect("paths"),
-            _root: root,
             source,
             file,
             bytes,
             original,
             replacement,
         }
+    }
+
+    pub(super) fn bytes(&self) -> i64 {
+        self.bytes
     }
 
     async fn publish(&self) -> Result<PublicationOutcome, String> {
@@ -68,7 +97,7 @@ impl Conversion {
         .await
     }
 
-    async fn finalize(&self) -> Result<Option<String>, String> {
+    pub(super) async fn finalize(&self) -> Result<Option<String>, String> {
         finalize_verified_original(
             &self.file,
             TEST_NODE_ID,
@@ -667,7 +696,7 @@ async fn an_orphaned_scratch_that_may_hold_the_original_is_not_deleted() {
                 // The state changes after the first of the two steps.
                 conversion.remove_orphan_guard().await.expect(case);
             }
-            let unseen = conversion._root.path().join("unseen");
+            let unseen = conversion.root.join("unseen");
             match case {
                 "staged, seen" => {
                     std::fs::rename(&conversion.source, &conversion.paths.staged_original)
@@ -754,13 +783,16 @@ impl Conversion {
         }
     }
 
-    async fn publish_until(&self, loss: &CancellationToken) -> Result<PublicationOutcome, String> {
+    pub(super) async fn publish_until(
+        &self,
+        loss: &CancellationToken,
+    ) -> Result<PublicationOutcome, String> {
         let capacity = test_capacity(4).await;
         publish_verified(&capacity, &self.file, TEST_NODE_ID, loss, self.bytes).await
     }
 
     /// What the worker of another node does with the row.
-    async fn take_over(&self) -> Result<PublicationOutcome, String> {
+    pub(super) async fn take_over(&self) -> Result<PublicationOutcome, String> {
         let loss = CancellationToken::new();
         let capacity = test_capacity(4).await;
         finish_interrupted_move(&self.file, &loss).await?;
@@ -774,10 +806,38 @@ impl Conversion {
         publish_verified(&capacity, &self.file, OTHER_NODE, &loss, self.bytes).await
     }
 
+    /// The names in the scratch that begin like this.
+    pub(super) fn in_scratch(&self, prefix: &str) -> Vec<PathBuf> {
+        let names = std::fs::read_dir(&self.paths.directory)
+            .into_iter()
+            .flatten();
+        let mut names: Vec<_> = names.map(|entry| entry.expect("entry").path()).collect();
+        names.retain(|path| {
+            let name = path.file_name().and_then(OsStr::to_str).expect("name");
+            name.starts_with(prefix)
+        });
+        names.sort();
+        names
+    }
+
+    /// The published film and its original are where they belong, after the
+    /// rounds that visit a committed row.
+    async fn assert_published(&self, case: &str) {
+        cleanup_after_commit(&self.file, OTHER_NODE, &CancellationToken::new()).await;
+        for (path, film) in [
+            (&self.source, &self.replacement),
+            (&self.paths.retained_original, &self.original),
+        ] {
+            let there = std::fs::read(path).expect(case);
+            assert!(there == *film, "{case}: {}", path.display());
+        }
+        assert_eq!(self.folder(), ["movie.mkv", "movie.mkv.p7.orig"], "{case}");
+    }
+
     /// Every file with the original's bytes, wherever it is.
     fn originals(&self) -> Vec<PathBuf> {
         let mut found = Vec::new();
-        for folder in [self._root.path(), &self.paths.directory] {
+        for folder in [&self.root, &self.paths.directory] {
             for entry in std::fs::read_dir(folder).into_iter().flatten() {
                 let path = entry.expect("entry").path();
                 if path.is_file() && std::fs::read(&path).expect("read") == self.original {
@@ -885,6 +945,13 @@ async fn no_outdated_answer_costs_the_original() {
         ("staged", Nothing, true),
         ("retained", TheOriginal, false),
         ("retained", TheOriginal, true),
+        (".plurx-parked-", TheOriginal, false),
+        (".plurx-parked-", TheOriginal, true),
+        (".plurx-parked-", Nothing, false),
+        (".plurx-parked-", Nothing, true),
+        (".plurx-move.", TheOriginal, true),
+        (".plurx-move.", Nothing, false),
+        (".plurx-move.", Nothing, true),
     ];
     let cases = cases.map(|(name, answer, listings)| {
         tokio::spawn(async move {
@@ -895,10 +962,17 @@ async fn no_outdated_answer_costs_the_original() {
                 by_links.filesystem.stop_after(step, &loss);
                 let _ = conversion.publish_until(&loss).await;
                 let stopped = by_links.filesystem.take_over();
-                let path = match name {
-                    "film" => &conversion.source,
-                    "staged" => &conversion.paths.staged_original,
-                    _ => &conversion.paths.retained_original,
+                let path = &match name {
+                    "film" => conversion.source.clone(),
+                    "staged" => conversion.paths.staged_original.clone(),
+                    "retained" => conversion.paths.retained_original.clone(),
+                    // The one that is there, or one that is long gone.
+                    prefix => conversion.in_scratch(prefix).pop().unwrap_or_else(|| {
+                        conversion
+                            .paths
+                            .directory
+                            .join(format!("{prefix}film-gone"))
+                    }),
                 };
                 // Beside every other name, so that only a link of it is found.
                 let now = conversion.originals()[0].clone();
@@ -937,7 +1011,7 @@ async fn a_parked_original_is_deleted_only_beside_another_name_in_the_library() 
         let by_links = conversion.by_links();
         conversion.publish().await.expect("published");
         let retained = &conversion.paths.retained_original;
-        let elsewhere_path = conversion._root.path().join("elsewhere");
+        let elsewhere_path = conversion.root.join("elsewhere");
         if elsewhere {
             std::fs::hard_link(retained, &elsewhere_path).expect("link");
         }
@@ -1006,4 +1080,395 @@ async fn equal_inodes_without_a_record_are_left_alone() {
     assert_eq!(conversion.originals().len(), 2);
     cleanup_after_failure(&conversion.file, &CancellationToken::new()).await;
     assert_eq!(conversion.originals().len(), 2);
+}
+
+fn inode(path: &Path) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(path).expect("metadata"))
+}
+
+/// A node stands still at any step, for longer than its lease, while another
+/// one publishes, with or without its cleanup. Then the first goes on, for a
+/// moment perhaps without having heard of its loss, and may die right then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_wakes_up_after_another_took_over_hides_no_film() {
+    let cases = [
+        (false, false, true),
+        (false, true, false),
+        (true, false, false),
+    ];
+    let cases = cases.map(|(cleaned, dies, aware)| async move {
+        for step in 0.. {
+            let case = format!("step {step}, cleaned {cleaned}, dies {dies}, aware {aware}");
+            let conversion = Arc::new(Conversion::new(true).await);
+            let by_links = Arc::new(conversion.by_links());
+            let loss = CancellationToken::new();
+            let runtime = tokio::runtime::Handle::current();
+            by_links.filesystem.meanwhile(step, {
+                let (conversion, by_links) = (Arc::clone(&conversion), Arc::clone(&by_links));
+                let (case, loss) = (case.clone(), loss.clone());
+                move || {
+                    runtime.block_on(async {
+                        conversion.take_over().await.expect(&case);
+                        if cleaned {
+                            conversion.assert_published(&case).await;
+                        }
+                    });
+                    if dies {
+                        // This step still ends well.
+                        by_links.filesystem.stop_after(1, &loss);
+                    }
+                    if aware {
+                        loss.cancel();
+                    }
+                }
+            });
+            let _ = conversion.publish_until(&loss).await;
+            if !by_links.filesystem.happened() {
+                assert!(step >= 15, "{case}");
+                break;
+            }
+            by_links.filesystem.take_over();
+            assert!(!conversion.originals().is_empty(), "{case}");
+            if !aware {
+                // It may have begun a rollback, as on any other filesystem.
+                let _ = conversion.take_over().await;
+                let film = std::fs::read(&conversion.source).expect(&case);
+                if film == conversion.original {
+                    cleanup_after_failure(&conversion.file, &CancellationToken::new()).await;
+                    assert_eq!(conversion.folder(), ["movie.mkv"], "{case}");
+                    continue;
+                }
+            }
+            conversion.assert_published(&case).await;
+        }
+    });
+    futures_util::future::join_all(cases).await;
+}
+
+/// A node stands still between its link and its park. When it goes on, the film
+/// at the old name is not its own any more, or it is its own again, because the
+/// other node only put it back. It dies once it has parked it; in the last case,
+/// stopped in the moment that nothing can guard, once it has put it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_takes_no_film_from_its_path_after_another_took_over() {
+    for case in ["published, unaware", "put back, aware", "put back, unaware"] {
+        let published = case.starts_with("published");
+        let conversion = Arc::new(Conversion::new(true).await);
+        let by_links = Arc::new(conversion.by_links());
+        let loss = CancellationToken::new();
+        let runtime = tokio::runtime::Handle::current();
+        let step = if case == "put back, unaware" { 2 } else { 1 };
+        by_links.filesystem.meanwhile(step, {
+            let (conversion, by_links) = (Arc::clone(&conversion), Arc::clone(&by_links));
+            let loss = loss.clone();
+            move || {
+                runtime.block_on(async {
+                    let other = CancellationToken::new();
+                    finish_interrupted_move(&conversion.file, &other)
+                        .await
+                        .expect(case);
+                    if published {
+                        // The original still has the name that the first gave it.
+                        by_links.filesystem.stop_after(6, &other);
+                        conversion.publish_until(&other).await.expect_err(case);
+                        assert!(by_links.filesystem.take_over(), "{case}");
+                        return;
+                    }
+                    return_unpublished_original(&conversion.file, OTHER_NODE, &other)
+                        .await
+                        .expect(case);
+                });
+                by_links.filesystem.stop_after(2, &loss);
+                if case == "put back, aware" {
+                    loss.cancel();
+                }
+            }
+        });
+        conversion.publish_until(&loss).await.expect_err(case);
+        assert!(by_links.filesystem.happened(), "{case}");
+        by_links.filesystem.take_over();
+        let film = std::fs::read(&conversion.source).expect(case);
+        let expected = if published {
+            &conversion.replacement
+        } else {
+            &conversion.original
+        };
+        assert!(film == *expected, "{case}");
+        let outcome = conversion.take_over().await.expect(case);
+        conversion.finish(true, outcome, case).await;
+    }
+}
+
+/// It dies between taking the published film and putting it back. Every later
+/// cleanup of the row, unfinished, committed or failed, puts it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_film_that_only_has_a_parked_name_is_put_back() {
+    for visitor in ["next pass", "committed row", "failed row"] {
+        let conversion = Arc::new(Conversion::new(true).await);
+        let by_links = Arc::new(conversion.by_links());
+        let loss = CancellationToken::new();
+        let runtime = tokio::runtime::Handle::current();
+        // It has just looked at the old name for the last time.
+        by_links.filesystem.meanwhile(2, {
+            let (conversion, by_links) = (Arc::clone(&conversion), Arc::clone(&by_links));
+            let loss = loss.clone();
+            move || {
+                runtime.block_on(conversion.take_over()).expect(visitor);
+                by_links.filesystem.stop_after(1, &loss);
+            }
+        });
+        let _ = conversion.publish_until(&loss).await;
+        assert!(by_links.filesystem.take_over(), "{visitor}");
+        assert!(!conversion.source.exists(), "{visitor}: taken");
+        // Its client only hides a deleted name while somebody has it open.
+        let hidden = conversion.paths.directory.join(".nfs0001");
+        for parked in conversion.in_scratch(".plurx-parked-film-") {
+            if std::fs::read(&parked).expect("parked") == conversion.replacement {
+                std::fs::hard_link(parked, &hidden).expect("hidden");
+            }
+        }
+        let none = CancellationToken::new();
+        match visitor {
+            "next pass" => finish_interrupted_move(&conversion.file, &none)
+                .await
+                .expect(visitor),
+
+            "committed row" => {
+                cleanup_after_commit(&conversion.file, OTHER_NODE, &none).await;
+            }
+            _ => cleanup_after_failure(&conversion.file, &none).await,
+        }
+        assert!(conversion.source.exists(), "{visitor}: put back");
+        std::fs::remove_file(hidden).expect("closed");
+        conversion.assert_published(visitor).await;
+    }
+}
+
+/// A node that wakes up clears the record of its own move, not of the one
+/// that another node is in the middle of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_clears_only_its_own_record() {
+    let conversion = Arc::new(Conversion::new(true).await);
+    let by_links = Arc::new(conversion.by_links());
+    let loss = CancellationToken::new();
+    let runtime = tokio::runtime::Handle::current();
+    by_links.filesystem.meanwhile(0, {
+        let (conversion, by_links) = (Arc::clone(&conversion), Arc::clone(&by_links));
+        let loss = loss.clone();
+        move || {
+            runtime.block_on(async {
+                let other = CancellationToken::new();
+                finish_interrupted_move(&conversion.file, &other)
+                    .await
+                    .expect("finished");
+                return_unpublished_original(&conversion.file, OTHER_NODE, &other)
+                    .await
+                    .expect("returned");
+                by_links.filesystem.stop_after(1, &other);
+                conversion.publish_until(&other).await.expect_err("stopped");
+                assert!(by_links.filesystem.take_over());
+            });
+            loss.cancel();
+        }
+    });
+    conversion.publish_until(&loss).await.expect_err("lost");
+    assert_eq!(conversion.in_scratch(".plurx-move.").len(), 1);
+    let outcome = conversion.take_over().await.expect("published");
+    conversion.finish(true, outcome, "afterwards").await;
+}
+
+/// The original has only two parked names left, and both cleaners still see it
+/// in the library. Each is about to delete a different one.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_cleaners_never_delete_the_last_two_names() {
+    for hidden in [0, 1] {
+        let conversion = Arc::new(Conversion::new(true).await);
+        let by_links = Arc::new(conversion.by_links());
+        conversion.publish().await.expect("published");
+        let mut parked = conversion.in_scratch(".plurx-parked-");
+        parked.retain(|path| {
+            let original = std::fs::read(path).expect("parked") == conversion.original;
+            if !original {
+                std::fs::remove_file(path).expect("only the original's stay");
+            }
+            original
+        });
+        assert_eq!(parked.len(), 2);
+        let retained = conversion.paths.retained_original.clone();
+        std::fs::remove_file(&retained).expect("removed by the user");
+        by_links
+            .filesystem
+            .remember(&retained, Some(&parked[0]), true);
+        let runtime = tokio::runtime::Handle::current();
+        by_links.filesystem.meanwhile(0, {
+            let (conversion, by_links) = (Arc::clone(&conversion), Arc::clone(&by_links));
+            let hidden = parked[hidden].clone();
+            move || {
+                // The other does not find this one by its name.
+                by_links.filesystem.remember(&hidden, None, false);
+                let none = CancellationToken::new();
+                runtime.block_on(cleanup_after_commit(&conversion.file, OTHER_NODE, &none));
+            }
+        });
+        let none = CancellationToken::new();
+        cleanup_after_commit(&conversion.file, TEST_NODE_ID, &none).await;
+        assert!(!conversion.originals().is_empty(), "{hidden}");
+    }
+}
+
+/// The server is asked for the number of links, but its answer is old.
+#[tokio::test]
+async fn a_wrong_link_count_costs_no_original() {
+    let cases = [1, 9].map(|links| async move {
+        for step in 0.. {
+            let case = format!("{links} links, step {step}");
+            let conversion = Conversion::new(true).await;
+            let by_links = conversion.by_links();
+            let original = inode(&conversion.source);
+            let loss = CancellationToken::new();
+            by_links.filesystem.stop_after(step, &loss);
+            let _ = conversion.publish_until(&loss).await;
+            let stopped = by_links.filesystem.take_over();
+            by_links.filesystem.miscount(original, links);
+            let _ = conversion.take_over().await;
+            assert!(!conversion.originals().is_empty(), "{case}: finished");
+            cleanup_after_failure(&conversion.file, &CancellationToken::new()).await;
+            cleanup_after_commit(&conversion.file, OTHER_NODE, &CancellationToken::new()).await;
+            assert!(!conversion.originals().is_empty(), "{case}: cleaned");
+            if !stopped {
+                break;
+            }
+        }
+    });
+    futures_util::future::join_all(cases).await;
+
+    // Only parked names are left, and the count promises others.
+    let conversion = Conversion::new(true).await;
+    let by_links = conversion.by_links();
+    conversion.publish().await.expect("published");
+    let retained = &conversion.paths.retained_original;
+    by_links.filesystem.miscount(inode(retained), 9);
+    std::fs::remove_file(retained).expect("removed by the user");
+    cleanup_after_commit(&conversion.file, OTHER_NODE, &CancellationToken::new()).await;
+    assert!(!conversion.originals().is_empty(), "only parked");
+}
+
+/// The new name was there already, and the count shows no new link. Without
+/// the record nothing would ever choose between the two names.
+#[tokio::test]
+async fn a_move_without_proof_of_its_link_stays_recorded() {
+    let conversion = Conversion::new(true).await;
+    let by_links = conversion.by_links();
+    let staged = conversion.paths.staged_original.clone();
+    by_links.filesystem.miscount(inode(&conversion.source), 1);
+    by_links.filesystem.meanwhile(0, {
+        let source = conversion.source.clone();
+        move || std::fs::hard_link(source, staged).expect("link")
+    });
+    conversion.publish().await.expect_err("unconfirmed");
+    by_links.filesystem.forget();
+    let outcome = conversion.take_over().await.expect("published");
+    conversion.finish(true, outcome, "afterwards").await;
+}
+
+/// The server did what it was asked, and the client reports a failure, or
+/// repeats the request and finds it done.
+#[tokio::test]
+async fn an_answer_that_got_lost_costs_no_film() {
+    for (operation, error) in [
+        ("link", libc::EIO),
+        ("link", libc::EEXIST),
+        ("rename", libc::EIO),
+        ("rename", libc::ENOENT),
+    ] {
+        for after in 0.. {
+            let case = format!("{operation} {after}, error {error}");
+            let conversion = Conversion::new(true).await;
+            let by_links = conversion.by_links();
+            by_links.filesystem.lose_answer(operation, after, error);
+            let published = conversion.publish().await;
+            assert!(!conversion.originals().is_empty(), "{case}");
+            let lost = by_links.filesystem.answer_was_lost();
+            by_links.filesystem.forget();
+            let outcome = match published {
+                Ok(outcome) => outcome,
+                Err(_) => conversion.take_over().await.expect(&case),
+            };
+            if matches!(outcome, PublicationOutcome::SafelyRolledBack { .. }) {
+                cleanup_after_failure(&conversion.file, &CancellationToken::new()).await;
+                let film = std::fs::read(&conversion.source).expect(&case);
+                assert_eq!(film, conversion.original, "{case}");
+                assert_eq!(conversion.folder(), ["movie.mkv"], "{case}");
+            } else {
+                conversion.finish(true, outcome, &case).await;
+            }
+            if !lost {
+                assert!(after >= 3, "{case}");
+                break;
+            }
+        }
+    }
+}
+
+/// A user's newer film is taken in the one moment that nothing can guard, and
+/// belongs to somebody whose files this one may not link.
+#[tokio::test]
+async fn nothing_is_published_while_a_newer_film_cannot_be_put_back() {
+    let conversion = Conversion::new(true).await;
+    let by_links = conversion.by_links();
+    by_links.filesystem.refuse_link(&conversion.source);
+    by_links.filesystem.meanwhile(2, {
+        let source = conversion.source.clone();
+        move || {
+            std::fs::remove_file(&source).expect("removed");
+            std::fs::write(&source, b"a new film").expect("new film");
+        }
+    });
+    let none = CancellationToken::new();
+    let error = conversion.publish().await.expect_err("held");
+    let parked = conversion.in_scratch(".plurx-parked-film-").pop();
+    let parked = parked.expect("the newer film");
+    assert_eq!(std::fs::read(&parked).expect("newer"), b"a new film");
+    for _ in 0..2 {
+        let held = finish_interrupted_move(&conversion.file, &none)
+            .await
+            .expect_err("held");
+        for error in [&error, &held] {
+            assert!(error.contains(parked.to_str().expect("path")), "{error}");
+        }
+        assert!(!conversion.source.exists(), "nothing took its place");
+        assert_eq!(conversion.originals().len(), 1);
+    }
+    by_links.filesystem.forget();
+    finish_interrupted_move(&conversion.file, &none)
+        .await
+        .expect("put back");
+    assert_eq!(
+        std::fs::read(&conversion.source).expect("film"),
+        b"a new film"
+    );
+}
+
+/// The way through the working directory is only for moves by links.
+#[tokio::test]
+async fn an_ordinary_rollback_never_hides_a_kept_original() {
+    let conversion = Conversion::new(true).await;
+    conversion.publish().await.expect("published");
+    let _refused = RefusedExclusiveRenames::between(
+        conversion.source.parent().expect("folder"),
+        Some("movie.mkv.p7.orig"),
+        Some("source.p7.original"),
+    );
+    let mut context = publication_context(&conversion.paths, &conversion.file, conversion.bytes)
+        .await
+        .expect("context");
+    let reason = "its check failed".to_owned();
+    let loss = CancellationToken::new();
+    rollback_published(&conversion.file, &mut context, &loss, reason)
+        .await
+        .expect("rolled back");
+    assert_eq!(
+        std::fs::read(&conversion.source).expect("film"),
+        conversion.original
+    );
 }

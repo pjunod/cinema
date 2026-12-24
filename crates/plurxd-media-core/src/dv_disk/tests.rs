@@ -987,12 +987,17 @@ async fn successor_worker_finishes_a_crash_in_the_private_delete_anchor() {
         .await
         .expect("private anchor");
     let slot = private_delete_slot("victim.mkv", PrivateDeleteKind::File);
-    assert!(
-        rename_expected_noreplace_between(&parent, "victim.mkv", &expected, &anchor, &slot,)
-            .await
-            .expect("simulate worker A crash after private move")
-            .is_some()
-    );
+    assert!(rename_expected_noreplace_between(
+        &parent,
+        "victim.mkv",
+        &expected,
+        &anchor,
+        &slot,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("simulate worker A crash after private move")
+    .is_some());
 
     unlink_expected_child(&parent, "victim.mkv", &expected)
         .await
@@ -1028,6 +1033,7 @@ async fn identity_conditioned_rename_preserves_a_swapped_source() {
         &expected,
         &parent,
         "destination.mkv",
+        &CancellationToken::new(),
     )
     .await
     .expect_err("swapped source refused")
@@ -1072,6 +1078,7 @@ async fn post_rename_reopen_failure_restores_and_syncs_the_source() {
         &expected,
         &parent,
         "destination.mkv",
+        &CancellationToken::new(),
     )
     .await
     .expect_err("injected reopen failure");
@@ -1120,6 +1127,7 @@ async fn post_rename_reopen_failure_preserves_a_blocking_source_winner() {
         &expected,
         &parent,
         "destination.mkv",
+        &CancellationToken::new(),
     )
     .await
     .expect_err("blocked compensation refused");
@@ -2527,6 +2535,7 @@ async fn assert_unmaterialized_guard_preserves_original_child(original_child: &s
         &scratch.owner.source.local.identity,
         &scratch.directory,
         original_child,
+        &CancellationToken::new(),
     )
     .await
     .expect("stage original-bearing child")
@@ -2684,6 +2693,7 @@ async fn orphan_guard_cleanup_recovers_a_crash_inside_the_private_anchor() {
         &guard,
         &anchor,
         &slot,
+        &CancellationToken::new(),
     )
     .await
     .expect("simulate crash after guard enters anchor")

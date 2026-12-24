@@ -18,7 +18,9 @@ use crate::domain::{
     ProbeResult,
 };
 use crate::error::StoreError;
-use crate::store::dv_conversion::{held_reason, validate_recovery_guard_identity};
+use crate::store::dv_conversion::{
+    held_reason, validate_recovery_guard_identity, DV_ORIGINAL_KEPT_ANYWAY,
+};
 use crate::store::{
     ArtworkRepairFence, DvRecoveryGuardState, FencedPublicationStore, IdentityRepairOutcome,
     IdentityRepairPlan, IdentityRepairSnapshot, ReconcileOutcome, RootFingerprintStatus,
@@ -2585,17 +2587,19 @@ impl FencedPublicationStore for HiqliteAuthStore {
                 vec![(
                     "UPDATE dv_conversions
                         SET state = 'committed', original_path = $1, bytes_after = $2,
-                            error = NULL, finished_at_ms = $3
-                      WHERE file_id = $4 AND state = 'verified'
+                            finished_at_ms = $3,
+                            error = CASE WHEN error = $4 THEN error END
+                      WHERE file_id = $5 AND state = 'verified'
                         AND recovery_guard_id IS NULL
                         AND EXISTS (SELECT 1 FROM job_leases
-                          WHERE resource = $5 AND owner_node_id = $6
-                            AND fence = $7 AND revision = $8 AND expires_at_ms = $9)"
+                          WHERE resource = $6 AND owner_node_id = $7
+                            AND fence = $8 AND revision = $9 AND expires_at_ms = $10)"
                         .to_owned(),
                     params!(
                         original_path,
                         bytes_after,
                         finished_at_ms,
+                        DV_ORIGINAL_KEPT_ANYWAY,
                         file_id,
                         lease.resource.as_str(),
                         lease.owner_node_id.as_str(),

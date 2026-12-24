@@ -112,6 +112,7 @@ pub async fn return_unpublished_original(
         &staged,
         &folder,
         &film,
+        loss,
     )
     .await?
     .ok_or("another film appeared while the staged one was returned")?;
@@ -475,6 +476,7 @@ pub(super) async fn unquarantine_original(
         &pending.local,
         &directory,
         "source.p7.original",
+        loss,
     )
     .await?
     .ok_or("a staged original appeared beside the quarantined one")?;

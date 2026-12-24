@@ -136,15 +136,19 @@ pub async fn how_films_move(
                 .ok_or_else(|| io::Error::other("another file has the name of the empty one"))
         });
         let answer = match answer {
-            Err(error) if is_refusal(&error) => {
-                if link_move::applies(folder, &error)?
-                    && link_move::probe(folder, &outside, directory, &inside, &CString::new(film)?)?
-                {
-                    Ok(FilmMoves::ByLinks)
-                } else {
-                    Ok(FilmMoves::Refused)
-                }
-            }
+            Err(error) if is_refusal(&error) => CString::new(film)
+                .map_err(io::Error::from)
+                .and_then(|film| {
+                    Ok(link_move::applies(folder, &error)?
+                        && link_move::probe(folder, &outside, directory, &inside, &film)?)
+                })
+                .map(|by_links| {
+                    if by_links {
+                        FilmMoves::ByLinks
+                    } else {
+                        FilmMoves::Refused
+                    }
+                }),
             answer => answer.map(|()| FilmMoves::ByRename),
         };
         unlink_if_present(directory, &inside, 0)?;
@@ -173,8 +177,11 @@ pub async fn finish_interrupted_move(
     Ok(())
 }
 
+/// How the name of a replacement ends while it is tried out beside the film.
+pub(super) const REHEARSAL: &str = ".rehearsal";
+
 fn rehearsal_name(paths: &ConversionPaths) -> String {
-    format!("{}.rehearsal", paths.directory_name)
+    format!("{}{REHEARSAL}", paths.directory_name)
 }
 
 /// Why an untouched conversion is not published again yet: an earlier attempt
@@ -207,6 +214,7 @@ pub async fn publication_refusal(
         &replacement,
         &folder,
         &name,
+        loss,
     )
     .await
     {
@@ -262,6 +270,7 @@ pub(super) async fn return_rehearsed_replacement(
         &rehearsed,
         &scratch.directory,
         "replacement.mkv",
+        loss,
     )
     .await?
     .ok_or("another replacement appeared while the tried one was returned")?;
@@ -286,8 +295,14 @@ pub(super) async fn undo_placement(
     loss: &CancellationToken,
 ) -> String {
     let undone = async {
+        if loss.is_cancelled() {
+            return Ok(None);
+        }
+        // Somebody's newer film may have been taken from the path; the old one
+        // must not get it.
+        finish_interrupted_move(file, loss).await?;
         let mut scratch = require_owned_scratch(paths, file, None).await?;
-        if loss.is_cancelled() || !original_is_only_staged(file, &scratch).await? {
+        if !original_is_only_staged(file, &scratch).await? {
             return Ok(None);
         }
         let reason = format!(

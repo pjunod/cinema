@@ -3837,12 +3837,15 @@ replacement takes the film's place, these are decided again on every pass:
   older build ignores that record, and removes it if it rewrites the manifest,
   so a mixed cluster errs towards keeping.
 
-Where only the renames are refused, films are moved by links: a film gets its
-new name first, and its old one is kept in the working directory until the
-conversion has ended. The original is then always kept, whatever the setting
-says, because without the rename an original is never deleted. If a node with
-the rename has begun a publication that deletes the original, other nodes leave
-it alone.
+Where an NFS client refuses only the renames, films are moved by links: a film
+gets its new name first, and its old one is kept in the working directory until
+the conversion has ended. The original is then always kept, because without the
+rename an original is never deleted. If the setting is off, the `error` of the
+`committed` row says so. If a node with the rename has begun a publication that
+deletes the original, other nodes leave it alone. If a newer film that somebody
+put there during a move cannot be put back, nothing is published, and the row
+names the file. Upgrade every node first: an older one deletes the names kept
+aside. `scripts/dv-nfs-lab.py` tests this by hand on a real server and clients.
 
 A stop between moving the film aside and publishing its replacement leaves no
 film at the path. The next pass moves it back first, then decides as above.

@@ -109,6 +109,13 @@ pub struct LinkingFilesystem(PathBuf);
 
 impl LinkingFilesystem {
     pub fn below(folder: &Path) -> Self {
+        let watched = Self::watched(folder);
+        watched.with(|folder| folder.allowed = true);
+        watched
+    }
+
+    /// Whether films may be moved by links here is left to the filesystem.
+    pub fn watched(folder: &Path) -> Self {
         let folder = folder.canonicalize().expect("folder");
         links::FOLDERS
             .lock()
@@ -163,7 +170,49 @@ impl LinkingFilesystem {
     }
 
     pub fn forget(&self) {
-        self.with(|folder| folder.stale.clear());
+        self.with(|folder| {
+            folder.stale.clear();
+            folder.counts.clear();
+            folder.refused_links.clear();
+            folder.lost_answer = None;
+        });
+    }
+
+    /// `meanwhile` happens at the step after this many, while the worker that
+    /// got there stands still.
+    pub fn meanwhile(&self, steps: usize, meanwhile: impl FnOnce() + Send + 'static) {
+        self.with(|folder| folder.meanwhile = Some((steps, Box::new(meanwhile))));
+    }
+
+    /// Whether [`Self::meanwhile`] has happened.
+    pub fn happened(&self) -> bool {
+        self.with(|folder| folder.meanwhile.is_none())
+    }
+
+    /// Until `forget`, nothing may be linked under this name, as with another
+    /// user's film.
+    pub fn refuse_link(&self, name: &Path) {
+        let folder = name.parent().expect("folder").canonicalize();
+        let name = folder
+            .expect("folder")
+            .join(name.file_name().expect("name"));
+        self.with(|folder| folder.refused_links.push(name));
+    }
+
+    /// Until `forget`, the server's link count of a file is this one.
+    pub fn miscount(&self, inode: u64, links: u64) {
+        self.with(|folder| folder.counts.push((inode, links)));
+    }
+
+    /// The server makes the link or rename after this many, but answers with
+    /// this error.
+    pub fn lose_answer(&self, operation: &'static str, after: usize, error: i32) {
+        self.with(|folder| folder.lost_answer = Some((operation, after, error)));
+    }
+
+    /// Whether an answer was lost.
+    pub fn answer_was_lost(&self) -> bool {
+        self.with(|folder| folder.lost_answer.is_none())
     }
 
     fn with<T>(&self, use_folder: impl FnOnce(&mut links::Folder) -> T) -> T {
@@ -184,6 +233,7 @@ impl Drop for LinkingFilesystem {
 
 /// What [`super::link_move`] asks for in a test.
 pub(super) mod links {
+    use super::super::link_move::Facts;
     use super::*;
     use std::ffi::{CString, OsStr};
     use std::os::fd::{AsRawFd, OwnedFd};
@@ -199,18 +249,28 @@ pub(super) mod links {
 
     pub(super) struct Folder {
         pub(super) path: PathBuf,
+        pub(super) allowed: bool,
         pub(super) stop: Option<(usize, tokio_util::sync::CancellationToken)>,
         pub(super) stopped: bool,
         pub(super) stale: Vec<Stale>,
+        pub(super) meanwhile: Option<(usize, Box<dyn FnOnce() + Send>)>,
+        pub(super) counts: Vec<(u64, u64)>,
+        pub(super) refused_links: Vec<PathBuf>,
+        pub(super) lost_answer: Option<(&'static str, usize, i32)>,
     }
 
     impl Folder {
         pub(super) fn new(path: PathBuf) -> Self {
             Self {
                 path,
+                allowed: false,
                 stop: None,
                 stopped: false,
                 stale: Vec::new(),
+                meanwhile: None,
+                counts: Vec::new(),
+                refused_links: Vec::new(),
+                lost_answer: None,
             }
         }
     }
@@ -231,11 +291,69 @@ pub(super) mod links {
     }
 
     pub(in super::super) fn allowed(directory: i32) -> io::Result<bool> {
-        Ok(within(directory, |_, _| ())?.is_some()
-            || cfg!(target_os = "linux") && !applies_to(directory, c"", c"")?)
+        Ok(within(directory, |folder, _| folder.allowed)? == Some(true)
+            || super::super::link_move::on_nfs(directory)?)
+    }
+
+    pub(in super::super) fn may_link(directory: i32, name: &CString) -> io::Result<()> {
+        let refused = within(directory, |folder, path| {
+            let path = path.join(OsStr::from_bytes(name.to_bytes()));
+            folder.refused_links.contains(&path)
+        })?;
+        match refused {
+            Some(true) => Err(io::Error::from_raw_os_error(libc::EPERM)),
+            _ => Ok(()),
+        }
+    }
+
+    pub(in super::super) fn counted(file: i32, facts: Facts) -> io::Result<Facts> {
+        let links = within(file, |folder, _| {
+            let count = folder
+                .counts
+                .iter()
+                .find(|(inode, _)| *inode == facts.inode);
+            count.map(|(_, links)| *links)
+        });
+        // A file whose last name is gone has no path to be looked up by.
+        let links = links.ok().flatten().flatten().unwrap_or(facts.links);
+        Ok(Facts { links, ..facts })
+    }
+
+    pub(in super::super) fn answer(
+        directory: i32,
+        operation: &str,
+        answer: io::Result<()>,
+    ) -> io::Result<()> {
+        let lost = within(directory, |folder, _| match &mut folder.lost_answer {
+            Some((lost, 0, error)) if *lost == operation => {
+                let error = *error;
+                folder.lost_answer = None;
+                Some(error)
+            }
+            Some((lost, after, _)) if *lost == operation => {
+                *after -= 1;
+                None
+            }
+            _ => None,
+        })?;
+        match lost.flatten() {
+            Some(error) if answer.is_ok() => Err(io::Error::from_raw_os_error(error)),
+            _ => answer,
+        }
     }
 
     pub(in super::super) fn step(directory: i32) -> io::Result<()> {
+        let meanwhile = within(directory, |folder, _| match &mut folder.meanwhile {
+            Some((0, _)) => folder.meanwhile.take().map(|(_, meanwhile)| meanwhile),
+            Some((left, _)) => {
+                *left -= 1;
+                None
+            }
+            None => None,
+        })?;
+        if let Some(meanwhile) = meanwhile.flatten() {
+            meanwhile();
+        }
         let stopped = within(directory, |folder, _| {
             if let Some((left, loss)) = &mut folder.stop {
                 if *left == 0 {

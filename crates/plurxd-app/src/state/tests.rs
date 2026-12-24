@@ -4919,7 +4919,9 @@ impl VerifiedDvConversion {
             .expect("row");
         assert_eq!(row.state, DvConversionState::Committed);
         assert_eq!(row.bytes_after, Some(self.replacement.len() as i64));
-        assert_eq!(row.error, None);
+        assert!(row
+            .error
+            .is_none_or(|error| error == DV_ORIGINAL_KEPT_ANYWAY));
         assert_eq!(
             std::fs::read(&self.file.path).expect("film"),
             self.replacement
@@ -5598,8 +5600,58 @@ async fn a_dv_conversion_is_published_by_links_and_keeps_its_original() {
                 .await;
             continue;
         }
+        assert_eq!(
+            conversion.row().await.error.as_deref(),
+            Some(DV_ORIGINAL_KEPT_ANYWAY),
+            "the setting says not to keep it"
+        );
         conversion.assert_committed(true).await;
     }
+}
+
+/// A rollback stopped while its kept original had two names, and then a user
+/// put another film at the path. The move is finished before the row ends.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dv_rollback_that_ends_first_finishes_its_interrupted_move() {
+    let conversion = VerifiedDvConversion::new(true).await;
+    let folder = conversion.media.path().to_path_buf();
+    let links = crate::dv_disk::LinkingFilesystem::below(&folder);
+    let _refused = crate::dv_disk::RefusedExclusiveRenames::below(&folder);
+    let published = conversion.publish().await;
+    assert!(published.original_path.is_some());
+    let retained = folder.join("movie.mkv.p7.orig");
+    let staged = conversion.scratch().join("source.p7.original");
+    let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&retained).expect("kept"));
+    std::fs::hard_link(&retained, &staged).expect("its new name");
+    let record = serde_json::json!({
+        "from_scratch": false, "from": "movie.mkv.p7.orig",
+        "to_scratch": true, "to": "source.p7.original", "inode": inode,
+    });
+    let record_path = conversion.scratch().join(".plurx-move.test");
+    std::fs::write(&record_path, record.to_string()).expect("record");
+    conversion.change_manifest(|manifest| {
+        let source = manifest["source"].clone();
+        manifest.insert("rollback_reason".into(), "its check failed".into());
+        manifest.insert("rollback_restore".into(), source);
+    });
+    std::fs::remove_file(&conversion.file.path).expect("removed");
+    std::fs::write(&conversion.file.path, b"another film").expect("another film");
+    conversion.pass().await;
+    let row = conversion.row().await;
+    assert_eq!(row.state, DvConversionState::Failed, "{:?}", row.error);
+    let error = row.error.expect("reason");
+    assert!(error.contains(staged.to_str().expect("path")), "{error}");
+    assert!(!record_path.exists() && !retained.exists());
+    assert_eq!(
+        std::fs::read(&staged).expect("original"),
+        conversion.original
+    );
+    assert_eq!(
+        std::fs::read(&conversion.file.path).expect("film"),
+        b"another film"
+    );
+    drop(links);
 }
 
 /// Another node, with exclusive renames, is about to delete the original.

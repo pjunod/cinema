@@ -601,7 +601,8 @@ function dvConversionStateHtml(file,snapshot){
   if(state==="committed"){
     const layer=conversion.el_type?` · source ${String(conversion.el_type).toUpperCase()}`:"";
     const original=conversion.original_path?` · original retained at <code>${esc(conversion.original_path)}</code>`:" · original deleted by policy";
-    return `<div class="muted" style="margin-top:8px">✓ Converted to Profile 8.1${layer}${bytes}${original}${dvRecoveryGuardStatusHtml(conversion.recovery_guard)}</div>`;
+    const note=conversion.error?` · ${esc(conversion.error)}`:"";
+    return `<div class="muted" style="margin-top:8px">✓ Converted to Profile 8.1${layer}${bytes}${original}${note}${dvRecoveryGuardStatusHtml(conversion.recovery_guard)}</div>`;
   }
   if(state==="failed"){
     const unavailable=capability.available===false;

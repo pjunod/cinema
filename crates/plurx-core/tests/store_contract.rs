@@ -258,7 +258,7 @@ use plurx_core::store::{
     ReconcileOutcome, RootFingerprintStatus, SeriesHintOutcome, SqliteStore, Store,
     ANALYSIS_LIFECYCLE_METRICS, ANALYSIS_METRIC_COMPONENTS, ANALYSIS_METRIC_PRIORITIES,
     ANALYSIS_METRIC_STATES, ANALYSIS_METRIC_TRIGGERS, DV_CONVERSION_LEDGER_READ_MAX,
-    DV_RECOVERY_GUARD_READ_MAX,
+    DV_ORIGINAL_KEPT_ANYWAY, DV_RECOVERY_GUARD_READ_MAX,
 };
 #[cfg(feature = "hiqlite-contract-tests")]
 use plurx_core::store::{
@@ -38064,6 +38064,10 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
             .await
             .expect("verified"));
         assert!(store
+            .note_dv_conversion_held(p7, Some(DV_ORIGINAL_KEPT_ANYWAY))
+            .await
+            .expect("overridden setting"));
+        assert!(store
             .mark_dv_conversion_committed(p7, Some("/contract/dv/p7.mkv.p7.orig"), 60_000, 105,)
             .await
             .expect("committed"));
@@ -38077,6 +38081,10 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
             .await
             .expect("second guardless cleanup candidate verified"));
         assert!(store
+            .note_dv_conversion_held(p7_race, Some("any other reason"))
+            .await
+            .expect("held reason before the commit"));
+        assert!(store
             .mark_dv_conversion_committed(
                 p7_race,
                 Some("/contract/dv/p7-race.mkv.p7.orig"),
@@ -38086,6 +38094,10 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
             .await
             .expect("second guardless cleanup candidate committed"));
 
+        for (file, error) in [(p7, Some(DV_ORIGINAL_KEPT_ANYWAY)), (p7_race, None)] {
+            let row = store.dv_conversion(file).await.expect("ledger");
+            assert_eq!(row.expect("row").error.as_deref(), error, "{backend}");
+        }
         let row = store.dv_conversion(p7).await.expect("ledger").expect("row");
         assert_eq!(row.state, DvConversionState::Committed, "{backend}");
         assert_eq!(row.el_type.as_deref(), Some("mel"), "{backend}");
@@ -38741,6 +38753,71 @@ async fn dv_recovery_guard_fenced_contract_runs_through_dyn_store() {
             .delete_dv_recovery_guard_fenced(&guard_id, &current, &replacement)
             .await
             .expect("fenced guard ledger deletion"));
+        current = replacement;
+
+        // One that keeps its original against the setting still says so.
+        let path = format!("/contract/dv-fenced-{backend}/kept.mkv");
+        let probe = ProbeResult {
+            container: Some("mkv".to_owned()),
+            dolby_vision: DolbyVisionFacts {
+                profile: Some(7),
+                level: Some(6),
+                bl_compat_id: Some(6),
+                el_present: Some(true),
+                rpu_present: Some(true),
+                in_band_only: false,
+            },
+            ..Default::default()
+        };
+        let kept = store
+            .upsert_file(item, &path, 80_000, 1, &probe)
+            .await
+            .expect("kept file");
+        assert!(matches!(
+            store.queue_dv_conversion(kept, 1).await.expect("queue"),
+            QueueDvConversionOutcome::Queued(_)
+        ));
+        assert!(store
+            .mark_dv_conversion_running(kept, 80_000)
+            .await
+            .expect("running"));
+        assert!(store
+            .mark_dv_conversion_verified(kept, Some("fel"), 60_000)
+            .await
+            .expect("verified"));
+        let replacement = publication_successor(&current);
+        assert!(store
+            .note_dv_conversion_held_fenced(
+                kept,
+                Some(DV_ORIGINAL_KEPT_ANYWAY),
+                &current,
+                &replacement,
+            )
+            .await
+            .expect("overridden setting"));
+        current = replacement;
+        let replacement = publication_successor(&current);
+        let original = format!("{path}.p7.orig");
+        assert!(store
+            .mark_dv_conversion_committed_fenced(
+                kept,
+                Some(&original),
+                60_000,
+                now,
+                &current,
+                &replacement,
+            )
+            .await
+            .expect("fenced commit"));
+        let row = store.dv_conversion(kept).await.expect("ledger");
+        let row = row.expect("row");
+        assert_eq!(row.state, DvConversionState::Committed, "{backend}");
+        assert_eq!(row.original_path, Some(original), "{backend}");
+        assert_eq!(
+            row.error.as_deref(),
+            Some(DV_ORIGINAL_KEPT_ANYWAY),
+            "{backend}"
+        );
     })
     .await;
 }

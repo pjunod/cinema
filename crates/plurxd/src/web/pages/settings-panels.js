@@ -442,7 +442,7 @@ function maintenanceBody(saved,dv,readiness,info){
     maintRow({name:"Keep playback measurements",what:"Feeds the Playback summary on System. Stored on this node only.",field:"telemetry_retain_days",
       control:maintSelect("telemetry_retain_days",TELEMETRY_DAYS,settings.telemetry_retain_days,"Keep playback measurements")}),
     maintGroup("Dolby Vision conversion",maintDvTools(dv)),
-    maintRow({name:"Keep the Profile 7 original",what:"Left beside the converted file as .p7.orig.",field:"dv_disk_keep_original",
+    maintRow({name:"Keep the Profile 7 original",what:"Left beside the converted file as .p7.orig. Always kept on NFS shares that refuse renames that never replace a file.",field:"dv_disk_keep_original",
       control:maintSwitch("dv_disk_keep_original",!!settings.dv_disk_keep_original,"Keep the Profile 7 original")}),
     maintRow({id:"dv-parallel-row",name:"Files converted at once",what:"On this node. A file is never converted by two nodes.",field:"dv_disk_convert_parallel",
       control:maintSelect("dv_disk_convert_parallel",[1,2,3,4,5,6,7,8].map(n=>[n,String(n)]),settings.dv_disk_convert_parallel||1,"Files converted at once"),

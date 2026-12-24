@@ -662,6 +662,10 @@ pub trait DvConversionStore: Send + Sync + 'static {
     ) -> Result<bool, StoreError>;
 }
 
+/// Why an original was kept against the setting. A commit clears every other
+/// reason that a row gave while it was unfinished.
+pub const DV_ORIGINAL_KEPT_ANYWAY: &str = "The original was kept although the setting is off: this library's filesystem has no rename that never replaces a file, and without it no original is deleted";
+
 /// A held reason as both backends store it, bounded like a failure's.
 pub(crate) fn held_reason(reason: Option<&str>) -> Option<String> {
     reason.map(|reason| reason.chars().take(4096).collect())

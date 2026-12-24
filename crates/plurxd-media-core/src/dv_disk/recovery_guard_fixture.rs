@@ -84,6 +84,7 @@ pub(super) async fn stage_and_publish_without_probe(
         &source.local,
         &scratch,
         "source.p7.original",
+        &loss,
     )
     .await?
     .ok_or_else(|| "test staged destination exists".to_owned())?;
@@ -121,6 +122,7 @@ pub(super) async fn stage_and_publish_without_probe(
         &replacement.local,
         &source_parent,
         &source_name,
+        &loss,
     )
     .await?
     .ok_or_else(|| "test public destination exists".to_owned())?;

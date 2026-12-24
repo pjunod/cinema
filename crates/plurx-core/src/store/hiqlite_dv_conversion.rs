@@ -9,8 +9,8 @@ use serde::Deserialize;
 
 use super::dv_conversion::{
     eligibility_reason, held_reason, validate_recovery_guard_identity, DV_CONVERSIONS_QUEUE_INDEX,
-    DV_CONVERSIONS_RECOVERY_GUARD_INDEX, DV_CONVERSIONS_SCHEMA, DV_QUEUE_ADMISSION_TRIGGER,
-    DV_RECOVERY_GUARDS_FILE_INDEX, DV_RECOVERY_GUARDS_SCHEMA,
+    DV_CONVERSIONS_RECOVERY_GUARD_INDEX, DV_CONVERSIONS_SCHEMA, DV_ORIGINAL_KEPT_ANYWAY,
+    DV_QUEUE_ADMISSION_TRIGGER, DV_RECOVERY_GUARDS_FILE_INDEX, DV_RECOVERY_GUARDS_SCHEMA,
 };
 use super::hiqlite::{database_error, timeout_store, validate_sql, HiqliteAuthStore};
 use super::{
@@ -1445,10 +1445,16 @@ impl DvConversionStore for HiqliteAuthStore {
                 "mark_dv_conversion_committed",
                 "UPDATE dv_conversions
                     SET state = 'committed', original_path = $1, bytes_after = $2,
-                        error = NULL, finished_at_ms = $3
-                  WHERE file_id = $4 AND state = 'verified'
+                        finished_at_ms = $3, error = CASE WHEN error = $4 THEN error END
+                  WHERE file_id = $5 AND state = 'verified'
                     AND recovery_guard_id IS NULL",
-                params!(original_path, bytes_after, finished_at_ms, file_id),
+                params!(
+                    original_path,
+                    bytes_after,
+                    finished_at_ms,
+                    DV_ORIGINAL_KEPT_ANYWAY,
+                    file_id
+                ),
             )
             .await?
             == 1)

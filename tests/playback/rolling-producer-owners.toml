@@ -9874,6 +9874,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurxd-http/src/sharing_host.rs" = 1
 "crates/plurxd-media-core/src/dv_disk.rs" = 1
 "crates/plurxd-media-core/src/dv_disk/capacity_tests.rs" = 1
+"crates/plurxd-media-core/src/dv_disk/nfs_lab.rs" = 1
 "crates/plurxd-media-core/src/dv_segment.rs" = 1
 "crates/plurxd-media-core/src/dv_segment/window_run.rs" = 2
 "crates/plurxd-media-core/src/ffmpeg/tests.rs" = 3

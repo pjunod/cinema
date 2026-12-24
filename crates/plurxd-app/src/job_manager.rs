@@ -51,7 +51,7 @@ use plurx_core::store::{
     ArtworkRepairFence, ClusterFragmentIndexArtifact, DvConversionCandidate, DvConversionMode,
     DvConversionQueueBatch, DvConversionState, DvRecoveryGuardState, NewAnalysisRequest,
     NewClusterFragmentIndexJob, PublicationStore, QueueDvConversionOutcome, SeriesHintOutcome,
-    Store, SubtitleSourceStamp, DV_CONVERSION_QUEUE_BATCH_MAX,
+    Store, SubtitleSourceStamp, DV_CONVERSION_QUEUE_BATCH_MAX, DV_ORIGINAL_KEPT_ANYWAY,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -3930,6 +3930,10 @@ impl JobManager {
         loss: &CancellationToken,
     ) -> Result<bool, String> {
         let node_id = self.coordinator.node_id();
+        // First, as the film may still have the wrong name for all that
+        // follows. Only a node that moved by links leaves such a move, always
+        // with the original to be kept.
+        crate::dv_disk::finish_interrupted_move(file, loss).await?;
         if let Some(reason) = crate::dv_disk::replaced_after_rollback(file, node_id, loss).await? {
             self.end_replaced_dv_rollback(publisher, file, loss, &reason)
                 .await
@@ -3948,7 +3952,6 @@ impl JobManager {
                 FilmMoves::Refused => return Err(DV_HELD_BEGUN_ELSEWHERE.to_owned()),
             }
         }
-        crate::dv_disk::finish_interrupted_move(file, loss).await?;
         let returned = crate::dv_disk::return_unpublished_original(file, node_id, loss).await?;
         if crate::dv_disk::replacement_is_lost(file, node_id, returned, loss).await? {
             let reason = "the finished replacement disappeared before it was published; the film is at its path";
@@ -4421,6 +4424,16 @@ impl JobManager {
                     .await?
             }
             (None, None) if original_path.is_some() => {
+                if !self.dv_disk_keep_original().await
+                    && self
+                        .how_dv_films_move(file, loss)
+                        .await
+                        .is_ok_and(|moves| moves == FilmMoves::ByLinks)
+                {
+                    publisher
+                        .note_dv_conversion_held(file.id, Some(DV_ORIGINAL_KEPT_ANYWAY))
+                        .await?;
+                }
                 publisher
                     .mark_dv_conversion_committed(
                         file.id,

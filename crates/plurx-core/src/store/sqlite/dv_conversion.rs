@@ -9,7 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use super::SqliteStore;
 use crate::error::StoreError;
 use crate::store::dv_conversion::{
-    eligibility_reason, held_reason, validate_recovery_guard_identity,
+    eligibility_reason, held_reason, validate_recovery_guard_identity, DV_ORIGINAL_KEPT_ANYWAY,
 };
 use crate::store::{
     keys, DvConversion, DvConversionCandidate, DvConversionMode, DvConversionProgress,
@@ -845,10 +845,16 @@ impl DvConversionStore for SqliteStore {
             Ok(conn.execute(
                 "UPDATE dv_conversions
                     SET state = 'committed', original_path = ?2, bytes_after = ?3,
-                        error = NULL, finished_at_ms = ?4
+                        error = CASE WHEN error = ?5 THEN error END, finished_at_ms = ?4
                   WHERE file_id = ?1 AND state = 'verified'
                     AND recovery_guard_id IS NULL",
-                params![file_id, original_path, bytes_after, finished_at_ms],
+                params![
+                    file_id,
+                    original_path,
+                    bytes_after,
+                    finished_at_ms,
+                    DV_ORIGINAL_KEPT_ANYWAY
+                ],
             )? == 1)
         })
         .await

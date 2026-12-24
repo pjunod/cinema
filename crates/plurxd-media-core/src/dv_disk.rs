@@ -60,6 +60,7 @@ const TOOL_RUN_TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
 const MAX_MEDIA_PROBE_OUTPUT: usize = 4 * 1024 * 1024;
 const MEDIA_PROBE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const SCRATCH_OWNER_FILE: &str = ".plurx-dv-owner.json";
+const RETAINED: &str = ".p7.orig";
 const SCRATCH_OWNER_VERSION: u32 = 5;
 const MAX_SCRATCH_OWNER_BYTES: u64 = 32 * 1024;
 const MAX_SCRATCH_ENTRIES: usize = 16;
@@ -400,7 +401,7 @@ impl ConversionPaths {
             verify_rpu: directory.join("replacement.verify.rpu"),
             replacement: directory.join("replacement.mkv"),
             staged_original: directory.join("source.p7.original"),
-            retained_original: PathBuf::from(format!("{path}.p7.orig")),
+            retained_original: PathBuf::from(format!("{path}{RETAINED}")),
             directory,
             directory_name,
             cleanup_name,
@@ -2883,7 +2884,9 @@ async fn rename_expected_noreplace_between(
     expected: &LocalMediaIdentity,
     to_parent: &SecureDirectory,
     to_name: &str,
+    loss: &CancellationToken,
 ) -> Result<Option<LocalMediaIdentity>, String> {
+    let loss = loss.clone();
     let from_parent = from_parent.clone();
     let to_parent = to_parent.clone();
     let from_name = from_name.to_owned();
@@ -2919,7 +2922,7 @@ async fn rename_expected_noreplace_between(
         let (from_folder, to_folder) = (from_parent.raw_fd(), to_parent.raw_fd());
         let renamed = match rename_noreplace_raw(from_folder, &from, to_folder, &to) {
             Err(error) if link_move::applies(from_folder, &error)? => {
-                link_move::link_move(&held, from_folder, &from, to_folder, &to)?
+                link_move::link_move(&held, from_folder, &from, to_folder, &to, &loss)?
             }
             renamed => renamed?,
         };
@@ -4215,6 +4218,7 @@ async fn rename_expected_noreplace_between(
     expected: &LocalMediaIdentity,
     to_parent: &SecureDirectory,
     to_name: &str,
+    _loss: &CancellationToken,
 ) -> Result<Option<LocalMediaIdentity>, String> {
     let before = child_identity(from_parent, from_name).await?;
     if &before != expected {
@@ -4560,6 +4564,7 @@ async fn retain_original_before_commit(
             &staged.local,
             &context.source_parent,
             &context.retained_name,
+            loss,
         )
         .await?
         else {
@@ -4648,6 +4653,7 @@ async fn finalize_verified_original_inner(
             &staged.local,
             &scratch_directory,
             DISCARD_PENDING_FILE,
+            loss,
         )
         .await?
         else {
@@ -4987,6 +4993,7 @@ async fn rollback_published(
                 &public.local,
                 &context.scratch.directory,
                 FAILED_PUBLISHED_FILE,
+                loss,
             )
             .await?
         };
@@ -5008,19 +5015,22 @@ async fn rollback_published(
     if loss.is_cancelled() {
         return Err("conversion lease was lost before restoring the original".to_owned());
     }
-    // It goes back by way of the scratch: a move by links needs that at one
-    // end, and a stop between the two leaves an original that is staged.
-    let restore_local = match (staged, retained) {
-        (Some(staged), _) => staged.local,
-        (None, Some(retained)) => {
+    let scratch_directory = context.scratch.directory.clone();
+    let source_parent = context.source_parent.clone();
+    let (restore_parent, restore_name, restore_local) = match (staged, retained) {
+        (Some(staged), _) => (&scratch_directory, "source.p7.original", staged.local),
+        // A move by links needs the scratch at one end. A stop between the two
+        // moves leaves an original that is staged.
+        (None, Some(retained)) if how_films_move(file, loss).await? == FilmMoves::ByLinks => {
             context.scratch.owner.staged = Some(true);
             write_scratch_owner(&context.scratch.directory, &context.scratch.owner).await?;
             let staged = rename_expected_noreplace_between(
-                &context.source_parent,
+                &source_parent,
                 &context.retained_name,
                 &retained.local,
-                &context.scratch.directory,
+                &scratch_directory,
                 "source.p7.original",
+                loss,
             )
             .await?
             .ok_or("a staged original appeared beside the retained one")?;
@@ -5028,19 +5038,25 @@ async fn rollback_published(
                 restore.rebaseline(&context.node_id, staged.clone());
             }
             write_scratch_owner(&context.scratch.directory, &context.scratch.owner).await?;
-            if loss.is_cancelled() {
-                return Err("conversion lease was lost before restoring the original".to_owned());
-            }
-            staged
+            (&scratch_directory, "source.p7.original", staged)
         }
+        (None, Some(retained)) => (
+            &source_parent,
+            context.retained_name.as_str(),
+            retained.local,
+        ),
         (None, None) => return Err("rollback has no manifest-bound original to restore".to_owned()),
     };
+    if loss.is_cancelled() {
+        return Err("conversion lease was lost before restoring the original".to_owned());
+    }
     let Some(restored_local) = rename_expected_noreplace_between(
-        &context.scratch.directory,
-        "source.p7.original",
+        restore_parent,
+        restore_name,
         &restore_local,
         &context.source_parent,
         &context.source_name,
+        loss,
     )
     .await?
     else {
@@ -5144,6 +5160,7 @@ async fn abort_raced_source_staging(
         &staged.local,
         &context.source_parent,
         &context.source_name,
+        loss,
     )
     .await?
     else {
@@ -5316,6 +5333,7 @@ async fn place_replacement(
             &current_source.local,
             &context.scratch.directory,
             "source.p7.original",
+            loss,
         )
         .await?
         else {
@@ -5380,6 +5398,7 @@ async fn place_replacement(
             &replacement.local,
             &context.source_parent,
             &context.source_name,
+            loss,
         )
         .await?
         else {
@@ -6875,3 +6894,6 @@ mod tests;
 
 #[cfg(all(test, unix))]
 mod publication_tests;
+
+#[cfg(all(test, unix))]
+mod nfs_lab;

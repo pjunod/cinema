@@ -10,20 +10,26 @@
 //! The move is recorded before its link. Only that record says after a stop
 //! that two names are one unfinished move; equal inodes never do.
 //!
+//! A node that wakes up after its lease was taken over can still park a name
+//! that is not its own any more. It looks once more just before, and puts back
+//! what it should not have taken. If it dies in between, the parked name says
+//! where it was, and a later pass puts it back ([`Films::return_parked`]).
+//!
 //! A parked name is the only link of a film that is ever deleted, during
 //! cleanup, by [`drop_parked`].
-use super::exclusive_rename::blocking;
+use super::exclusive_rename::{blocking, REHEARSAL};
 use super::*;
 
 const PARKED: &str = ".plurx-parked-";
-const MOVE_RECORD: &str = ".plurx-move.json";
+/// Every record has a name of its own, so a node can only clear its own.
+const RECORD: &str = ".plurx-move.";
+const RECORD_DRAFT: &str = ".plurx-move-draft.";
 const MAX_RECORD_BYTES: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Facts {
-    inode: u64,
-    links: u64,
-    size: u64,
+pub(super) struct Facts {
+    pub(super) inode: u64,
+    pub(super) links: u64,
 }
 
 /// A move that was about to begin. Inode numbers of one server are the same
@@ -54,7 +60,7 @@ fn check(result: i32) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn fresh(fd: i32) -> io::Result<Facts> {
     let mut facts = std::mem::MaybeUninit::<libc::statx>::zeroed();
-    let wanted = libc::STATX_INO | libc::STATX_NLINK | libc::STATX_SIZE | libc::STATX_CTIME;
+    let wanted = libc::STATX_INO | libc::STATX_NLINK | libc::STATX_CTIME;
     check(unsafe {
         libc::statx(
             fd,
@@ -68,11 +74,13 @@ fn fresh(fd: i32) -> io::Result<Facts> {
     if facts.stx_mask & wanted != wanted {
         return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
     }
-    Ok(Facts {
-        inode: facts.stx_ino,
-        links: facts.stx_nlink.into(),
-        size: facts.stx_size,
-    })
+    seam::counted(
+        fd,
+        Facts {
+            inode: facts.stx_ino,
+            links: facts.stx_nlink.into(),
+        },
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -80,14 +88,31 @@ fn fresh(fd: i32) -> io::Result<Facts> {
     let mut facts = std::mem::MaybeUninit::<libc::stat>::uninit();
     check(unsafe { libc::fstat(fd, facts.as_mut_ptr()) })?;
     let facts = unsafe { facts.assume_init() };
-    Ok(Facts {
-        inode: facts.st_ino,
-        links: facts.st_nlink.into(),
-        size: facts.st_size.max(0) as u64,
-    })
+    seam::counted(
+        fd,
+        Facts {
+            inode: facts.st_ino,
+            links: facts.st_nlink.into(),
+        },
+    )
 }
 
+/// Where a parked film was, for its parked name. A replacement on trial beside
+/// the film belongs to the scratch.
+fn origin(in_scratch: bool, name: &str) -> &'static str {
+    if in_scratch || name.ends_with(REHEARSAL) {
+        "scratch"
+    } else if name.ends_with(RETAINED) {
+        "retained"
+    } else {
+        "film"
+    }
+}
+
+/// Asking for the directory's attributes first lets the client notice that
+/// what it remembers of its names is out of date.
 fn open(directory: i32, name: &CString) -> io::Result<Option<OwnedFd>> {
+    fresh(directory)?;
     let looked_up = seam::look_up(directory, name)?;
     let Some((directory, name)) = &looked_up else {
         return Ok(None);
@@ -117,8 +142,7 @@ fn look(directory: i32, name: &CString) -> io::Result<Option<Facts>> {
     }
 }
 
-/// The names in a directory and the inode of each. Asking for the directory's
-/// attributes first lets the client notice that its listing is out of date.
+/// The names in a directory and the inode of each.
 fn list(directory: i32) -> io::Result<Vec<(String, u64)>> {
     fresh(directory)?;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
@@ -175,6 +199,7 @@ fn link(
     to: i32,
     to_name: &CString,
 ) -> io::Result<bool> {
+    seam::may_link(to, to_name)?;
     // By the open file, not by the name it was found under.
     #[cfg(target_os = "linux")]
     let result = {
@@ -196,20 +221,62 @@ fn link(
         let source = seam::look_up(from, from_name)?.ok_or(io::ErrorKind::NotFound)?;
         unsafe { libc::linkat(source.0, source.1.as_ptr(), to, to_name.as_ptr(), 0) }
     };
-    match check(result) {
+    match seam::answer(to, "link", check(result)) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(error) => Err(error),
     }
 }
 
+fn cancelled(loss: &CancellationToken) -> io::Result<()> {
+    if loss.is_cancelled() {
+        return Err(io::Error::other("the conversion lease was lost"));
+    }
+    Ok(())
+}
+
+/// One move: where from, where to, and of which film.
+struct Move<'a> {
+    scratch: i32,
+    from: i32,
+    from_name: &'a CString,
+    origin: &'static str,
+    to: i32,
+    to_name: &'a CString,
+    inode: u64,
+}
+
 /// Take the film's old name out of the way, now that it has its new one. The
-/// new parked name is unique, so this replaces nothing.
-fn park(scratch: i32, from: i32, name: &CString, inode: u64) -> io::Result<()> {
-    let parked = format!("{PARKED}{}", uuid::Uuid::new_v4());
+/// parked name is unique, so this replaces nothing. An outer error leaves open
+/// what became of the old name; an inner one says why the move did not end
+/// well, although nothing of it is left to finish.
+fn park(this: &Move, loss: &CancellationToken) -> io::Result<io::Result<()>> {
+    let Move {
+        scratch,
+        from,
+        from_name,
+        inode,
+        ..
+    } = *this;
+    let parked = format!("{PARKED}{}-{}", this.origin, uuid::Uuid::new_v4());
     let parked_name = c(&parked)?;
+    // This node may have been stopped since it made the link, and another may
+    // have published at the old name. The lease is asked last: the look waits
+    // for the server.
+    cancelled(loss)?;
+    match look(from, from_name)? {
+        None => return Ok(Ok(())),
+        Some(there) if there.inode != inode => {
+            return Ok(Err(io::Error::other(
+                "the film was replaced while it was moved; the newer one was left there",
+            )))
+        }
+        Some(_) => cancelled(loss)?,
+    }
+    seam::step(scratch)?;
     let renamed =
-        check(unsafe { libc::renameat(from, name.as_ptr(), scratch, parked_name.as_ptr()) });
+        check(unsafe { libc::renameat(from, from_name.as_ptr(), scratch, parked_name.as_ptr()) });
+    let renamed = seam::answer(from, "rename", renamed);
     seam::step(scratch)?;
     let found = match (listed(&list(scratch)?, &parked), renamed) {
         // A repeated request no longer finds the old name.
@@ -217,52 +284,68 @@ fn park(scratch: i32, from: i32, name: &CString, inode: u64) -> io::Result<()> {
         (None, Err(error)) => return Err(error),
         (None, Ok(())) => return Err(io::Error::other("the parked film cannot be found")),
     };
-    if found == inode {
-        return Ok(());
+    let is_it = found == inode;
+    if is_it && look(this.to, this.to_name)?.is_some_and(|there| there.inode == inode) {
+        return Ok(Ok(()));
     }
-    // Somebody had put another film there. It goes back unless there is a
-    // third one; either way it keeps this name.
+    // Another node or a user had put a film there. It goes back unless there
+    // is another one again; either way it keeps this name.
     let other = open(scratch, &parked_name)?.ok_or(io::ErrorKind::NotFound)?;
-    if link(&other, scratch, &parked_name, from, name)? {
-        return Err(io::Error::other(
-            "the film was replaced while it was moved; the newer one was put back",
-        ));
-    }
-    Err(io::Error::other(format!(
-        "the film was replaced while it was moved, twice; the first of the newer ones is in the working directory as {parked}"
+    Ok(Err(io::Error::other(
+        match link(&other, scratch, &parked_name, from, from_name) {
+            Ok(true) if is_it => "the film was moved elsewhere meanwhile; its old name is back".to_owned(),
+            Ok(true) => "the film was replaced while it was moved; the newer one was put back".to_owned(),
+            // Not renamed back: over NFS that could replace yet another film.
+            Ok(false) => format!(
+                "the film was replaced while it was moved, twice; the first of the newer ones is in the working directory as {parked}"
+            ),
+            Err(error) => format!(
+                "the film was replaced while it was moved, and the newer one could not be put back: {error}; it is in the working directory as {parked}"
+            ),
+        },
     )))
 }
 
-fn write_record(scratch: i32, record: &MoveRecord) -> io::Result<()> {
+fn is_record(name: &str) -> bool {
+    name.starts_with(RECORD)
+}
+
+/// Returns the name of the new record.
+fn write_record(scratch: i32, record: &MoveRecord) -> io::Result<CString> {
     use std::io::Write;
-    let draft = c(&format!("{MOVE_RECORD}.{}", uuid::Uuid::new_v4()))?;
+    if list(scratch)?.iter().any(|(name, _)| is_record(name)) {
+        return Err(io::Error::other("an earlier move is not finished"));
+    }
+    let id = uuid::Uuid::new_v4();
+    let (draft, name) = (
+        c(&format!("{RECORD_DRAFT}{id}"))?,
+        c(&format!("{RECORD}{id}"))?,
+    );
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
     let raw = unsafe { libc::openat(scratch, draft.as_ptr(), flags, 0o600) };
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
     let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
-    let name = c(MOVE_RECORD)?;
     let written = file
         .write_all(&serde_json::to_vec(record)?)
         .and_then(|()| file.sync_all())
         .and_then(|()| {
-            // Never over the record of another unfinished move.
-            check(unsafe { libc::linkat(scratch, draft.as_ptr(), scratch, name.as_ptr(), 0) })
+            check(unsafe { libc::renameat(scratch, draft.as_ptr(), scratch, name.as_ptr()) })
         })
         .and_then(|()| check(unsafe { libc::fsync(scratch) }));
-    unsafe { libc::unlinkat(scratch, draft.as_ptr(), 0) };
-    written.map_err(|error| match error.kind() {
-        io::ErrorKind::AlreadyExists => io::Error::other("an earlier move is not finished"),
-        _ => error,
-    })
+    if let Err(error) = written {
+        // Nothing has been moved. A record that did get its name is harmless.
+        unsafe { libc::unlinkat(scratch, draft.as_ptr(), 0) };
+        return Err(error);
+    }
+    Ok(name)
 }
 
-fn read_record(scratch: i32) -> io::Result<Option<MoveRecord>> {
+fn read_record(scratch: i32, name: &CString) -> io::Result<Option<MoveRecord>> {
     use std::io::Read;
     // The name of a finished record may still be cached; its file has no link.
-    fresh(scratch)?;
-    let Some(file) = open(scratch, &c(MOVE_RECORD)?)? else {
+    let Some(file) = open(scratch, name)? else {
         return Ok(None);
     };
     match fresh(file.as_raw_fd()) {
@@ -277,8 +360,8 @@ fn read_record(scratch: i32) -> io::Result<Option<MoveRecord>> {
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
-fn clear_record(scratch: i32) -> io::Result<()> {
-    unlink(scratch, &c(MOVE_RECORD)?)?;
+fn clear_record(scratch: i32, name: &CString) -> io::Result<()> {
+    unlink(scratch, name)?;
     check(unsafe { libc::fsync(scratch) })
 }
 
@@ -303,6 +386,7 @@ pub(super) fn link_move(
     from_name: &CString,
     to: i32,
     to_name: &CString,
+    loss: &CancellationToken,
 ) -> io::Result<bool> {
     let marker = c(SCRATCH_OWNER_FILE)?;
     let from_scratch = raw_child_exists(from, &marker)?;
@@ -320,7 +404,16 @@ pub(super) fn link_move(
     let held: OwnedFd = held.try_clone()?.into();
     let before = fresh(held.as_raw_fd())?;
     let text = |name: &CString| name.to_string_lossy().into_owned();
-    write_record(
+    let this = Move {
+        scratch,
+        from,
+        from_name,
+        origin: origin(from_scratch, &text(from_name)),
+        to,
+        to_name,
+        inode: before.inode,
+    };
+    let record = write_record(
         scratch,
         &MoveRecord {
             from_scratch,
@@ -331,90 +424,329 @@ pub(super) fn link_move(
         },
     )?;
     seam::step(scratch)?;
+    // This node may have been stopped, and another have moved the film since.
+    let is_there = look(from, from_name)?.is_some_and(|there| there.inode == before.inode);
+    if let Err(error) = cancelled(loss).and_then(|()| {
+        is_there
+            .then_some(())
+            .ok_or_else(|| io::Error::other("the film was moved or replaced meanwhile"))
+    }) {
+        clear_record(scratch, &record)?;
+        return Err(error);
+    }
     let linked = link(&held, from, from_name, to, to_name)?;
     seam::step(scratch)?;
     let after = fresh(held.as_raw_fd())?;
     let there = look(to, to_name)?.is_some_and(|there| there.inode == before.inode);
-    // A repeated request finds the name that its first copy made.
-    if !linked && !(there && after.links == before.links + 1) {
-        clear_record(scratch)?;
+    if !linked && !there && after.links == before.links {
+        clear_record(scratch, &record)?;
         return Ok(false);
     }
+    // A repeated request finds the name that its first copy made. Without
+    // proof of a new link the record stays, for the next pass to finish.
     if !there || after.links <= before.links {
         return Err(io::Error::other(
             "the film's new name could not be confirmed; its old one stays",
         ));
     }
     sync_rename_parents_raw(from, to)?;
-    let parked = park(scratch, from, from_name, before.inode);
+    let parked = park(&this, loss)?;
     seam::step(scratch)?;
     sync_rename_parents_raw(from, scratch)?;
     // The film has its new name; what became of the old one is known.
-    clear_record(scratch)?;
+    clear_record(scratch, &record)?;
     seam::step(scratch)?;
+    // Without its lease this node must not describe the move in the manifest,
+    // which another one may have written since.
+    cancelled(loss)?;
     parked.map(|()| true)
 }
 
-/// Finish the move that a stop left. The record says which film was going
-/// where. If the film is not where the record allows, nothing is done and the
-/// conversion is held.
+/// Where the films of one conversion can be.
+struct Films {
+    scratch: SecureDirectory,
+    folder: SecureDirectory,
+    directory: PathBuf,
+    film: String,
+    retained: String,
+    original: u64,
+    replacement: Option<u64>,
+    rolled_back: bool,
+}
+
+impl Films {
+    async fn of(
+        paths: &ConversionPaths,
+        file: &MediaFile,
+        scratch: &OwnedScratch,
+    ) -> Result<Self, String> {
+        let owner = &scratch.owner;
+        Ok(Self {
+            scratch: scratch.directory.clone(),
+            folder: open_parent(&file.path, "media source").await?,
+            directory: paths.directory.clone(),
+            film: path_child_name(&file.path, "media source")?,
+            retained: path_child_name(&paths.retained_original, "retained original")?,
+            original: owner.source.local.identity.inode,
+            replacement: owner
+                .replacement
+                .as_ref()
+                .map(|replacement| replacement.local.identity.inode),
+            rolled_back: owner.rollback_reason.is_some(),
+        })
+    }
+
+    /// Whether the library has a film under its own or the original's name, by
+    /// a listing and by the name itself.
+    fn in_library(&self, library: &[(String, u64)], inode: u64) -> io::Result<bool> {
+        for name in [&self.film, &self.retained] {
+            if listed(library, name) == Some(inode)
+                && look(self.folder.raw_fd(), &c(name)?)?.is_some_and(|there| there.inode == inode)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Put a film back that only has parked names: its node died before it
+    /// could. The link never replaces anything, so a wrong answer from a cache
+    /// can at worst give a film a second name. While a publication can still
+    /// go on, an original also goes back into the scratch, and a film that
+    /// cannot be put back holds it.
+    fn return_parked(&self, unfinished: bool, loss: &CancellationToken) -> io::Result<()> {
+        let (scratch, folder) = (self.scratch.raw_fd(), self.folder.raw_fd());
+        let names = list(scratch)?;
+        let mut parked: Vec<_> = names
+            .iter()
+            .filter(|(name, _)| name.starts_with(PARKED))
+            .collect();
+        if parked.is_empty() {
+            return Ok(());
+        }
+        let library = list(folder)?;
+        // A user's newer film goes first, and each to the library if it was there.
+        let from = |name: &str| name[PARKED.len()..].split('-').next().map(str::to_owned);
+        parked.sort_by_key(|(name, inode)| {
+            (
+                Some(*inode) == self.replacement,
+                *inode == self.original,
+                from(name).as_deref() == Some("scratch"),
+            )
+        });
+        let mut has_name = Vec::new();
+        for (_, inode) in &parked {
+            // The client's name for a deleted file that is still open goes away.
+            let in_scratch = names.iter().any(|(name, there)| {
+                there == inode && !name.starts_with(PARKED) && !name.starts_with(".nfs")
+            });
+            if in_scratch || self.in_library(&library, *inode)? {
+                has_name.push(*inode);
+            }
+        }
+        let mut why = None;
+        for (name, inode) in &parked {
+            let is_replacement = Some(*inode) == self.replacement;
+            // After a rollback the replacement is only waste.
+            if has_name.contains(inode) || is_replacement && self.rolled_back {
+                continue;
+            }
+            let own = if is_replacement {
+                "replacement.mkv"
+            } else {
+                "source.p7.original"
+            };
+            let place = match from(name).as_deref() {
+                Some("film") => Some((folder, self.film.as_str())),
+                Some("retained") => Some((folder, self.retained.as_str())),
+                _ => None,
+            };
+            let is_ours = is_replacement || *inode == self.original;
+            let in_scratch = (unfinished && is_ours).then_some((scratch, own));
+            let name = c(name)?;
+            let Some(held) = open(scratch, &name)? else {
+                continue;
+            };
+            if fresh(held.as_raw_fd())?.inode != *inode {
+                continue;
+            }
+            for (directory, own) in place.into_iter().chain(in_scratch) {
+                cancelled(loss)?;
+                match link(&held, scratch, &name, directory, &c(own)?) {
+                    Ok(true) => {
+                        check(unsafe { libc::fsync(directory) })?;
+                        tracing::warn!(name = own, "put a parked film back");
+                        has_name.push(*inode);
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(error) => why = Some(error),
+                }
+            }
+        }
+        for (name, inode) in parked {
+            let held = !has_name.contains(inode) && Some(*inode) != self.replacement;
+            if held && (unfinished || why.is_some()) {
+                return Err(io::Error::other(format!(
+                    "a film that was taken from its place could not be put back{}: it is {}",
+                    why.map_or_else(String::new, |error| format!(" ({error})")),
+                    self.directory.join(name).display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_moves(&self, loss: &CancellationToken) -> io::Result<()> {
+        let scratch = self.scratch.raw_fd();
+        for (name, _) in list(scratch)?.iter().filter(|(name, _)| is_record(name)) {
+            let name = c(name)?;
+            if let Some(record) = read_record(scratch, &name)? {
+                self.finish(&record, loss)?.map_or_else(
+                    |why| clear_record(scratch, &name).and(Err(why)),
+                    |()| clear_record(scratch, &name),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Do what is left of a recorded move. The two errors are as in [`park`].
+    fn finish(&self, record: &MoveRecord, loss: &CancellationToken) -> io::Result<io::Result<()>> {
+        let (scratch, folder) = (self.scratch.raw_fd(), self.folder.raw_fd());
+        let side = |in_scratch| if in_scratch { scratch } else { folder };
+        let (from, to) = (side(record.from_scratch), side(record.to_scratch));
+        let (from_name, to_name) = (c(&record.from)?, c(&record.to)?);
+        let is_it = |facts: Option<Facts>| facts.is_some_and(|facts| facts.inode == record.inode);
+        let film = open(from, &from_name)?;
+        let before = match &film {
+            Some(film) => Some(fresh(film.as_raw_fd())?),
+            None => None,
+        };
+        if let (Some(film), Some(before)) = (&film, before.filter(|film| is_it(Some(*film)))) {
+            cancelled(loss)?;
+            let linked = link(film, from, &from_name, to, &to_name)?;
+            seam::step(scratch)?;
+            if !linked && !is_it(look(to, &to_name)?) {
+                // Another file has the new name, so the move never happened.
+                return if fresh(film.as_raw_fd())?.links == before.links {
+                    Ok(Ok(()))
+                } else {
+                    Err(io::Error::other(
+                        "the film's new name could not be confirmed",
+                    ))
+                };
+            }
+            sync_rename_parents_raw(from, to)?;
+            let parked = park(
+                &Move {
+                    scratch,
+                    from,
+                    from_name: &from_name,
+                    origin: origin(record.from_scratch, &record.from),
+                    to,
+                    to_name: &to_name,
+                    inode: record.inode,
+                },
+                loss,
+            )?;
+            seam::step(scratch)?;
+            sync_rename_parents_raw(from, scratch)?;
+            return Ok(parked);
+        }
+        // The move ended, or another node went on from there: then the film
+        // has some name here, if only a parked one, which is dealt with next.
+        if is_it(look(to, &to_name)?)
+            || list(scratch)?
+                .iter()
+                .any(|(_, inode)| *inode == record.inode)
+            || self.in_library(&list(folder)?, record.inode)?
+        {
+            return Ok(Ok(()));
+        }
+        Err(io::Error::other(format!(
+            "a film was being moved from {} to {} and cannot be found",
+            record.from, record.to
+        )))
+    }
+
+    /// Forget a move whose film has arrived in the library and is nowhere else.
+    fn clear_settled_records(&self, loss: &CancellationToken) -> io::Result<()> {
+        let scratch = self.scratch.raw_fd();
+        let names = list(scratch)?;
+        for (name, _) in names.iter().filter(|(name, _)| is_record(name)) {
+            let name = c(name)?;
+            let Some(record) = read_record(scratch, &name)? else {
+                continue;
+            };
+            let in_scratch = names
+                .iter()
+                .any(|(name, inode)| *inode == record.inode && !name.starts_with(PARKED));
+            if !in_scratch && self.in_library(&list(self.folder.raw_fd())?, record.inode)? {
+                cancelled(loss)?;
+                clear_record(scratch, &name)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drop_parked(&self, loss: &CancellationToken) -> io::Result<()> {
+        let (scratch, folder) = (self.scratch.raw_fd(), self.folder.raw_fd());
+        let names = list(scratch)?;
+        if names.iter().any(|(name, _)| is_record(name)) {
+            return Ok(());
+        }
+        for (name, _) in names.iter().filter(|(name, _)| name.starts_with(PARKED)) {
+            // Asked again for each: another node may be cleaning up as well.
+            let names = list(scratch)?;
+            let Some(inode) = listed(&names, name) else {
+                continue;
+            };
+            let parked = names
+                .iter()
+                .filter(|(name, there)| *there == inode && name.starts_with(PARKED))
+                .count() as u64;
+            let library = list(folder)?;
+            let name = c(name)?;
+            // Closed again before the name goes, or the client would only hide it.
+            let Some(facts) = look(scratch, &name)?.filter(|facts| facts.inode == inode) else {
+                continue;
+            };
+            // If every cleaner deletes a different parked name, one is left.
+            let has_another = facts.links > parked && self.in_library(&library, inode)?;
+            let is_replaced = self.replacement == Some(inode)
+                && listed(&library, &self.film).is_some_and(|there| there != inode)
+                && look(folder, &c(&self.film)?)?.is_some_and(|there| there.inode != inode);
+            cancelled(loss)?;
+            if has_another || is_replaced {
+                seam::step(scratch)?;
+                unlink(scratch, &name)?;
+            }
+        }
+        check(unsafe { libc::fsync(scratch) })
+    }
+}
+
+/// Finish the moves that a stop left, and put back what a stopped node took
+/// by mistake. If a film is not where a record allows, or cannot be put back,
+/// the conversion is held.
 pub async fn finish_interrupted_move(
     file: &MediaFile,
     loss: &CancellationToken,
 ) -> Result<(), String> {
     let paths = ConversionPaths::for_file(file)?;
-    let scratch = require_owned_scratch(&paths, file, None).await?.directory;
-    let folder = open_parent(&file.path, "media source").await?;
-    if loss.is_cancelled() {
-        return Err("conversion lease was lost before finishing an interrupted move".to_owned());
+    let scratch = require_owned_scratch(&paths, file, None).await?;
+    if unsettled(&scratch.directory).await?.is_none() {
+        return Ok(());
     }
+    let films = Films::of(&paths, file, &scratch).await?;
+    let loss = loss.clone();
     blocking("finishing an interrupted move", move || {
-        finish_interrupted_move_raw(scratch.raw_fd(), folder.raw_fd())
+        // Also after an error: a film may be missing from its path.
+        let finished = films.finish_moves(&loss);
+        films.return_parked(true, &loss).and(finished)
     })
     .await
-}
-
-fn finish_interrupted_move_raw(scratch: i32, folder: i32) -> io::Result<()> {
-    let Some(record) = read_record(scratch)? else {
-        return Ok(());
-    };
-    fresh(folder)?;
-    let side = |in_scratch| if in_scratch { scratch } else { folder };
-    let (from, to) = (side(record.from_scratch), side(record.to_scratch));
-    let (from_name, to_name) = (c(&record.from)?, c(&record.to)?);
-    let film = open(from, &from_name)?;
-    let is_it = |facts: Option<Facts>| facts.is_some_and(|facts| facts.inode == record.inode);
-    let still_there = match &film {
-        Some(film) => is_it(Some(fresh(film.as_raw_fd())?)),
-        None => false,
-    };
-    if still_there {
-        let film = film.as_ref().expect("checked above");
-        let linked = link(film, from, &from_name, to, &to_name)?;
-        seam::step(scratch)?;
-        if linked || is_it(look(to, &to_name)?) {
-            sync_rename_parents_raw(from, to)?;
-            let parked = park(scratch, from, &from_name, record.inode);
-            seam::step(scratch)?;
-            sync_rename_parents_raw(from, scratch)?;
-            clear_record(scratch)?;
-            return parked;
-        }
-        // Another file has the new name, so the move never happened.
-    } else if !is_it(look(to, &to_name)?) {
-        let parked = list(scratch)?
-            .into_iter()
-            .find(|(name, inode)| name.starts_with(PARKED) && *inode == record.inode)
-            .map_or_else(
-                || "it cannot be found".to_owned(),
-                |(name, _)| format!("it is in the working directory as {name}"),
-            );
-        return Err(io::Error::other(format!(
-            "a film was being moved from {} to {} and has neither name: {parked}",
-            record.from, record.to
-        )));
-    }
-    clear_record(scratch)
 }
 
 /// Why a scratch may hold a film by what this module left in it.
@@ -422,7 +754,7 @@ pub(super) async fn unsettled(directory: &SecureDirectory) -> Result<Option<Stri
     let directory = directory.clone();
     blocking("listing the working directory", move || {
         let names = list(directory.raw_fd())?;
-        if listed(&names, MOVE_RECORD).is_some() {
+        if names.iter().any(|(name, _)| is_record(name)) {
             return Ok(Some("a move of the film is not finished".to_owned()));
         }
         Ok(names
@@ -433,13 +765,13 @@ pub(super) async fn unsettled(directory: &SecureDirectory) -> Result<Option<Stri
     .await
 }
 
-/// Delete the parked names of films that have another name. This is the only
-/// place that deletes a link of a film.
+/// Delete the parked names of films that have another name, after a film that
+/// has none was put back. This is the only place that deletes a link of a film.
 ///
-/// The number of links comes from the server by the open file, not by a name,
-/// so a link that is the last one stays whatever a cache says. That the film
-/// is in the library, and not only linked from somewhere else, is read from a
-/// new listing, and must also be true of the name when it is opened.
+/// The number of links comes from the server by the open file, not by a name.
+/// That the film is in the library, and not only linked from somewhere else,
+/// is read from a new listing, and must also be true of the name when it is
+/// opened.
 pub(super) async fn drop_parked(
     paths: &ConversionPaths,
     file: &MediaFile,
@@ -449,73 +781,14 @@ pub(super) async fn drop_parked(
     if unsettled(&scratch.directory).await?.is_none() {
         return Ok(());
     }
-    let folder = open_parent(&file.path, "media source").await?;
-    let film = path_child_name(&file.path, "media source")?;
-    let retained = path_child_name(&paths.retained_original, "retained original")?;
-    let directory = scratch.directory.clone();
-    // The replacement can be made again: it goes once there is a film.
-    let replacement = scratch
-        .owner
-        .replacement
-        .as_ref()
-        .map(|replacement| replacement.local.identity.inode);
+    let films = Films::of(paths, file, scratch).await?;
     let loss = loss.clone();
     blocking("freeing the names of moved films", move || {
-        drop_parked_raw(
-            directory.raw_fd(),
-            folder.raw_fd(),
-            &film,
-            &retained,
-            replacement,
-            &loss,
-        )
+        films.return_parked(false, &loss)?;
+        films.clear_settled_records(&loss)?;
+        films.drop_parked(&loss)
     })
     .await
-}
-
-fn drop_parked_raw(
-    scratch: i32,
-    folder: i32,
-    film: &str,
-    retained: &str,
-    replacement: Option<u64>,
-    loss: &CancellationToken,
-) -> io::Result<()> {
-    let parked = list(scratch)?;
-    if listed(&parked, MOVE_RECORD).is_some() {
-        return Ok(());
-    }
-    let library = list(folder)?;
-    let in_library = |inode| -> io::Result<bool> {
-        for name in [film, retained] {
-            if listed(&library, name) == Some(inode)
-                && look(folder, &c(name)?)?.is_some_and(|there| there.inode == inode)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
-    for (name, inode) in parked.iter().filter(|(name, _)| name.starts_with(PARKED)) {
-        let name = c(name)?;
-        // Closed again before the name goes, or the client would only hide it.
-        let Some(facts) = look(scratch, &name)? else {
-            continue;
-        };
-        let has_another = facts.inode == *inode && facts.links >= 2 && in_library(*inode)?;
-        let is_replaced = facts.inode == *inode
-            && replacement == Some(*inode)
-            && listed(&library, film).is_some_and(|there| there != *inode)
-            && look(folder, &c(film)?)?.is_some_and(|there| there.inode != *inode);
-        if loss.is_cancelled() {
-            return Err(io::Error::other("the conversion lease was lost"));
-        }
-        if has_another || is_replaced {
-            seam::step(scratch)?;
-            unlink(scratch, &name)?;
-        }
-    }
-    check(unsafe { libc::fsync(scratch) })
 }
 
 /// The files of a conversion that hold no original, whatever a cache says of
@@ -554,7 +827,7 @@ pub(super) async fn remove_scratch_in_place(
             }
             if DERIVED.contains(&name.as_str())
                 || name == RENAME_PROBE_FILE
-                || name.starts_with(&format!("{MOVE_RECORD}."))
+                || name.starts_with(RECORD_DRAFT)
             {
                 unlink(scratch, &c(&name)?)?;
             } else if name == PRIVATE_DELETE_ANCHOR {
@@ -640,13 +913,26 @@ pub(super) fn probe(
     }
 }
 
+/// Whether a directory is on NFS. Only its client is known to refuse the
+/// exclusive rename while the server makes a link in one step.
+#[cfg(target_os = "linux")]
+pub(super) fn on_nfs(directory: i32) -> io::Result<bool> {
+    let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    check(unsafe { libc::fstatfs(directory, filesystem.as_mut_ptr()) })?;
+    // NFS_SUPER_MAGIC; the type of this field differs between C libraries.
+    Ok(unsafe { filesystem.assume_init() }.f_type == 0x6969)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn on_nfs(_: i32) -> io::Result<bool> {
+    Ok(false)
+}
+
 #[cfg(not(any(test, feature = "test-support")))]
 mod seam {
-    use super::{io, CString};
+    use super::{io, CString, Facts};
 
-    pub(super) fn allowed(_: i32) -> io::Result<bool> {
-        Ok(cfg!(target_os = "linux"))
-    }
+    pub(super) use super::on_nfs as allowed;
     pub(super) fn step(_: i32) -> io::Result<()> {
         Ok(())
     }
@@ -656,7 +942,62 @@ mod seam {
     pub(super) fn listed(_: i32, _: &mut Vec<(String, u64)>) -> io::Result<()> {
         Ok(())
     }
+    pub(super) fn may_link(_: i32, _: &CString) -> io::Result<()> {
+        Ok(())
+    }
+    pub(super) fn counted(_: i32, facts: Facts) -> io::Result<Facts> {
+        Ok(facts)
+    }
+    pub(super) fn answer(_: i32, _: &str, answer: io::Result<()>) -> io::Result<()> {
+        answer
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 use super::exclusive_rename_refusal::links as seam;
+
+/// The parts of a move that the test on two real NFS clients uses alone.
+#[cfg(test)]
+pub(super) mod lab {
+    use super::*;
+
+    pub(in super::super) fn facts(file: i32) -> io::Result<(u64, u64)> {
+        fresh(file).map(|facts| (facts.inode, facts.links))
+    }
+
+    pub(in super::super) fn names(directory: i32) -> io::Result<Vec<(String, u64)>> {
+        list(directory)
+    }
+
+    pub(in super::super) fn link_held(
+        held: &OwnedFd,
+        directory: i32,
+        from: &CString,
+        to: &CString,
+    ) -> io::Result<bool> {
+        link(held, directory, from, directory, to)
+    }
+
+    pub(in super::super) fn record(directory: i32) -> io::Result<CString> {
+        let record = MoveRecord {
+            from_scratch: false,
+            from: "from".to_owned(),
+            to_scratch: true,
+            to: "to".to_owned(),
+            inode: 1,
+        };
+        write_record(directory, &record)
+    }
+
+    pub(in super::super) fn clear(directory: i32, name: &CString) -> io::Result<()> {
+        clear_record(directory, name)
+    }
+
+    pub(in super::super) fn records(directory: i32) -> io::Result<usize> {
+        let mut found = 0;
+        for (name, _) in list(directory)?.iter().filter(|(name, _)| is_record(name)) {
+            found += usize::from(read_record(directory, &c(name)?)?.is_some());
+        }
+        Ok(found)
+    }
+}
