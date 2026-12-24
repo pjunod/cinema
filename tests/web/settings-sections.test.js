@@ -1167,7 +1167,7 @@ function developerPanels(){
       shippedSource("devReadinessEvidence"), shippedSource("devReq"),
       shippedSource("devStaticReq"),
       "const PlurxClusterPanel=globalThis.PlurxClusterPanel;",
-      shippedSource("clusterSettingRows"), shippedSource("clusterBackupChecks"), shippedSource("clusterSettingChecks"),
+      shippedSource("clusterSettingRows"), shippedSource("clusterSettingRowsShown"), shippedSource("clusterBackupChecks"), shippedSource("clusterSettingChecks"),
       shippedSource("clusterChecksChip"), shippedSource("clusterChecksMore"), shippedSource("clusterChecksHtml"),
       "let CLUSTER_ROW_OPEN={};", shippedSource("clusterRowOpen"), shippedSource("clusterRow"), shippedSource("clusterBackupVerdict"),
       shippedSource("clusterSettingRow"),
@@ -1176,6 +1176,7 @@ function developerPanels(){
       // portable backup and fenced restore and reached `developerPanel`
       // without being composed here, so this whole gate died on its name.
       shippedSource("clusterBackupCard"), shippedSource("publicUrlCard"),
+      "let PUBLIC_URL_CHECK=null;", shippedSource("publicUrlState"), shippedSource("publicUrlCheckKey"), shippedSource("publicUrlCheckText"),
       shippedSource("cinemaRemoteCard"), shippedSource("cinemaRemoteInvitationsCard"), "const cinemaRemoteLocalCards=()=>'LOCALCARDS';", shippedSource("remotesPanel"), shippedSource("accessTokensCard"), shippedSource("integrationsPanel"), shippedSource("systemPanel"),
 
       shippedSource("preparedQualityCard"), shippedSource("dvrCard"),
@@ -1491,8 +1492,13 @@ test("unmet readiness cannot refuse the saved cluster or backfill switches", asy
   ]);
   const document={getElementById:id=>nodes.get(id)};
   const api=async (_path,request)=>{writes.push(request.body);return request.body;};
-  const save=new Function("document","api",
-    `const DEVELOPER_READINESS={items:[{id:"subtitle_cluster_sources",requirements:[{id:"reachable_peer",status:"unmet"}]},
+  const redrawn=[];
+  const save=new Function("document","api","redrawn",
+    `const SERVER={cluster_enabled:true},SETTINGS_DATA={};
+     const refreshPublicUrlState=s=>redrawn.push(s.cluster_present_nodes);
+     ${shippedSource("settingsClusterEnabled")}
+     ${shippedSource("clusterSettingRowsShown")}
+     const DEVELOPER_READINESS={items:[{id:"subtitle_cluster_sources",requirements:[{id:"reachable_peer",status:"unmet"}]},
        {id:"cluster_clock",requirements:[{id:"coverage",status:"unmet"}]}]};
      const cacheSettings=value=>value,toast=()=>{},setCardSaved=()=>{};
      const clusterSettingsSection=d=>\`cluster: \${JSON.stringify(d.settings)}\`;
@@ -1501,7 +1507,7 @@ test("unmet readiness cannot refuse the saved cluster or backfill switches", asy
      ${shippedSource("saveClusterSettings")}
      ${shippedSource("saveSubtitleBackfill")}
      return {saveClusterSettings,saveSubtitleBackfill};`,
-  )(document,api);
+  )(document,api,redrawn);
   const button={disabled:false};
   await save.saveClusterSettings(button);
   await save.saveSubtitleBackfill(null);
@@ -1511,6 +1517,7 @@ test("unmet readiness cannot refuse the saved cluster or backfill switches", asy
     cluster_clock_guard_enforced:false,subtitle_cluster_sources:true,cluster_present_nodes:false};
   assert.deepEqual(writes,[cluster,{subtitle_backfill:true}]);
   assert.equal(nodes.get("cluster-settings").outerHTML,`cluster: ${JSON.stringify(cluster)}`);
+  assert.deepEqual(redrawn,[false],"the Public address card hears whether nodes are shown");
   assert.equal(nodes.get("subbackfillcard").outerHTML,"backfill: true");
   assert.equal(nodes.get("cluster-settings-error").textContent,"");
   assert.equal(nodes.get("subbackfillerr").textContent,"");
@@ -1568,6 +1575,7 @@ test("Cluster's settings cards fill their own mount when /settings lands, and sa
   const card=(state,dirty)=>({outerHTML:"",dataset:{state},classList:{contains:name=>name==="dirty"&&dirty}});
   const mounts={"cluster-settings":card("loading",false),"cluster-backup":card("loading",false),"public-url-card":card("loading",false)}, revealed=[];
   const patch=new Function("applyDeveloperReadiness","esc","document","clusterSettingsSection","clusterBackupCard","publicUrlCard","clusterSettingsUnavailable","revealSettingsAnchor","SETTINGS_DATA","DEVELOPER_READINESS",`
+    const refreshPublicUrlState=()=>{};
     ${shippedConst("SETTINGS_MANIFEST")}
     ${shippedSource("patchSettingsSecondary")}
     ${shippedSource("patchSettingsSecondaryError")}
@@ -2262,6 +2270,110 @@ test("Individual nodes is a Cluster switch, off when unset, with no readiness to
   assert.doesNotMatch(draw({}), /data-clchip="present-nodes"/, "the row lists no requirement, so no chip says one is unreported");
 });
 
+// The shipped settings list, Public address card and their saves, over a small
+// document: setting a card's outerHTML replaces the parts it draws.
+function clusterIdentityPage({clustered=true,settings,api}){
+  const nodes={};
+  const text=html=>html.replace(/<[^>]*>/g,"");
+  const mount=(id,parts)=>{ nodes[id]={dataset:{state:"loading"},classList:{contains:()=>false},
+    set outerHTML(html){ this.html=html; this.dataset={state:/data-state="(\w+)"/.exec(html)[1]}; parts(html); }}; };
+  mount("cluster-settings",html=>{
+    nodes["cluster-settings-error"]={textContent:""};
+    for(const [,id,checked] of html.matchAll(/<input type="checkbox" id="([^"]+)"( checked)?/g)) nodes[id]={checked:!!checked};
+  });
+  mount("public-url-card",html=>{
+    nodes["public-url-error"]={textContent:""};
+    nodes["public-url"]={value:/id="public-url" type="url" value="([^"]*)"/.exec(html)[1]};
+    for(const id of ["public-url-state","public-url-note","public-url-check"])
+      nodes[id]={textContent:text(new RegExp(`id="${id}"[^>]*>([^<]*)<`).exec(html)[1])};
+  });
+  const page=new Function("SERVER","SETTINGS_DATA","document","api","PlurxClusterPanel","esc",`
+    let PUBLIC_URL_CHECK=null, CLUSTER_ROW_OPEN={};
+    const DEVELOPER_READINESS=null, toast=()=>{}, revealSettingsAnchor=()=>{}, clusterBackupCard=()=>"";
+    const cacheSettings=value=>{SETTINGS_DATA.settings=value;return value;};
+    ${["settingsClusterEnabled","clusterSettingRows","clusterSettingRowsShown","clusterSettingChecks","clusterChecksChip","clusterChecksMore",
+      "clusterChecksHtml","clusterRowOpen","clusterRow","clusterSettingRow","clusterPlacementEvidenceNow","clusterPlacementChecks","clusterFeatureClock",
+      "devReadinessRow","devReadinessEvidence","setCardFoot","clusterSettingsSection","saveClusterSettings","publicUrlState","publicUrlCard",
+      "publicUrlCheckKey","publicUrlCheckText","refreshPublicUrlState","checkPublicUrl","publicUrlAdvice","savePublicUrl","patchSettingsSecondary"].map(shippedSource).join("\n")}
+    return {saveClusterSettings,savePublicUrl,redraw:()=>patchSettingsSecondary("cluster","settings",SETTINGS_DATA.settings)};`)(
+    {cluster_enabled:clustered},{settings},{getElementById:id=>nodes[id]||null},api,globalThis.PlurxClusterPanel,esc);
+  page.redraw();
+  return {...page,nodes,settled:()=>new Promise(resolve=>setImmediate(resolve))};
+}
+
+test("Show individual nodes saves either choice, and a failed save keeps the switch and can be retried", async () => {
+  for(const clustered of [true,false]) for(const enabled of [true,false]){
+    const writes=[]; let offline=true;
+    const page=clusterIdentityPage({clustered,settings:{cluster_present_nodes:!enabled},api:async (path,request)=>{
+      if(offline) throw new Error("offline");
+      writes.push([path,request.body]); return request.body;
+    }});
+    page.nodes["present-nodes"].checked=enabled;
+    const button={disabled:false};
+    await page.saveClusterSettings(button);
+    assert.equal(page.nodes["cluster-settings-error"].textContent,"offline");
+    assert.equal(button.disabled,false,"a failed save can be retried");
+    assert.equal(page.nodes["present-nodes"].checked,enabled,"and the choice is still there");
+    offline=false;
+    await page.saveClusterSettings(button);
+    assert.equal(writes.length,1); assert.equal(writes[0][0],"/settings");
+    assert.equal(writes[0][1].cluster_present_nodes,enabled);
+    // Without a cluster the one switch drawn is the one key sent.
+    if(!clustered) assert.deepEqual(writes[0][1],{cluster_present_nodes:enabled});
+    assert.equal(page.nodes["present-nodes"].checked,enabled);
+    assert.equal(page.nodes["cluster-settings-error"].textContent,"");
+  }
+});
+
+test("The Public address card says when Show individual nodes stops its redirect", async () => {
+  const url="https://cinema.example";
+  const page=clusterIdentityPage({clustered:false,settings:{cluster_public_url:url,cluster_present_nodes:true},
+    api:async (_path,request)=>({cluster_public_url:url,...request.body})});
+  const said=()=>[page.nodes["public-url-state"].textContent,page.nodes["public-url-note"].textContent];
+  assert.equal(said()[0],"Not redirecting");
+  assert.match(said()[1],/not redirecting to this address, because Show individual nodes is on/);
+  // An address being typed is not lost to the switch's own save.
+  page.nodes["public-url"].value="https://typed.example";
+  page.nodes["present-nodes"].checked=false;
+  await page.saveClusterSettings({disabled:false});
+  assert.deepEqual(said(),["Set",""]);
+  assert.equal(page.nodes["public-url"].value,"https://typed.example");
+  const none=clusterIdentityPage({settings:{cluster_present_nodes:true},api:async()=>({})});
+  assert.equal(none.nodes["public-url-state"].textContent,"None");
+  assert.equal(none.nodes["public-url-note"].textContent,"","no address, so nothing is held back");
+});
+
+test("The address check's warning survives a redraw while it is true, and goes when it is not", async () => {
+  const url="https://cinema.example"; let answer="redirect_loop", checks=0, stored={cluster_public_url:""};
+  const page=clusterIdentityPage({settings:stored,api:async (path,request)=>{
+    if(path==="/settings"){ stored={...stored,...request.body}; return stored; }
+    checks++; return {url,answer};
+  }});
+  const warning=()=>page.nodes["public-url-check"].textContent;
+  page.redraw(); await page.settled();
+  assert.equal(checks,0,"a visit that never checked the address does not ask");
+  page.nodes["public-url"].value=url;
+  await page.savePublicUrl({disabled:false});
+  assert.match(warning(),/redirecting to itself/);
+  page.redraw();
+  assert.match(warning(),/redirecting to itself/,"drawn with the card, before the new check answers");
+  await page.settled();
+  assert.equal(checks,2); assert.match(warning(),/redirecting to itself/);
+  // The proxy is fixed: the same Refresh takes the warning away.
+  answer="this_server";
+  page.redraw(); await page.settled();
+  assert.match(warning(),/answers as this server/);
+  // With nodes shown nothing redirects, so the loop warning is not carried over.
+  answer="redirect_loop"; page.redraw(); await page.settled();
+  answer="this_server"; page.nodes["present-nodes"].checked=true;
+  await page.saveClusterSettings({disabled:false}); await page.settled();
+  assert.doesNotMatch(warning(),/redirecting to itself/);
+  const asked=checks;
+  page.nodes["public-url"].value=""; await page.savePublicUrl({disabled:false});
+  page.redraw(); await page.settled();
+  assert.equal(warning(),""); assert.equal(checks,asked,"a cleared address is not asked about");
+});
+
 test("The public address saves whatever the check says, and the check is only advice", async () => {
   assert.match(developerPanels().publicUrlCard(undefined), /id="public-url-card" data-state="loading"/);
   assert.match(developerPanels().publicUrlCard({}), /id="public-url" type="url" value=""/);
@@ -2272,7 +2384,8 @@ test("The public address saves whatever the check says, and the check is only ad
     seen(card);
     const nodes={"public-url-error":err,"public-url-card":card,"public-url-check":status,"public-url":{value:typed}};
     const save = new Function("api","document","cacheSettings","publicUrlCard","toast",
-      `${shippedSource("publicUrlAdvice")}\n${shippedSource("savePublicUrl")}\nreturn savePublicUrl;`)(api,
+      `let PUBLIC_URL_CHECK=null; const SETTINGS_DATA={};
+       ${["publicUrlCheckKey","checkPublicUrl","publicUrlAdvice","savePublicUrl"].map(shippedSource).join("\n")}\nreturn savePublicUrl;`)(api,
       {getElementById:(id)=>nodes[id]}, ()=>{}, s=>`saved:${s.cluster_public_url}`, m=>toasts.push(m));
     await save(btn);
     return {err,card,status,btn,toasts};

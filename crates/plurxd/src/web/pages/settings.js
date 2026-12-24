@@ -136,7 +136,8 @@ const SETTINGS_MANIFEST={
 };
 // The configured mode, not the current peer count or a failed status read,
 // determines whether cluster controls apply. /server is loaded before routing.
-// Without a cluster the section holds only the public address, from /settings.
+// Without a cluster the section holds only the public address and the switch
+// that stops its redirect, both from /settings.
 function settingsClusterEnabled(d=SETTINGS_DATA){
   return SERVER?.cluster_enabled??
     !(d?.cluster?.unavailable&&d.cluster.code==="membership_unavailable");
@@ -247,6 +248,7 @@ function patchSettingsSecondary(tab,key,value){
     };
     fill("cluster-settings",clusterSettingsSection(SETTINGS_DATA));
     fill("public-url-card",publicUrlCard(SETTINGS_DATA.settings));
+    refreshPublicUrlState(SETTINGS_DATA.settings);
     fill("cluster-backup",clusterBackupCard(SETTINGS_DATA.settings,SETTINGS_DATA.developerReadiness||DEVELOPER_READINESS));
     // A link from Analysis names a card in here; the page painted before
     // the card existed, so land on it now.

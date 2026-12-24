@@ -49,6 +49,8 @@ let CLUSTER_OPEN_FEATURES=[];
 // with something to report (a restart blocker, a storage fault) opens by
 // itself; closing it holds until what it reports changes.
 let CLUSTER_ROW_OPEN={};
+// What the last address check said, and the saved settings it was about.
+let PUBLIC_URL_CHECK=null;
 function forgetJoinToken(){ CLUSTER_TOKEN=null; CLUSTER_REFUSAL=null; CLUSTER_RAIL_EXPANDED=[]; }
 async function loadCluster(){
   const generation=PAGE_RENDER_GENERATION;
@@ -410,7 +412,7 @@ function clusterSettingRows(){ return [
       ["reachable_peer","A media peer is reachable","A holder can serve verified tracks over the authenticated private media route."],
       ["local_cache","The subtitle store is local","Keep staging and stored tracks on a local filesystem."],
       ["free_space","The store has room","Leave capacity for stored tracks and a publish stage."]]},
-  {id:"present-nodes",key:"cluster_present_nodes",title:"Show individual nodes",
+  {id:"present-nodes",key:"cluster_present_nodes",title:"Show individual nodes",standalone:true,
     line:"Let clients see and choose each cluster node. Off shows one server.",
     more:"Applies on every node without a restart. Plex-compatible clients such as Kodi show the nodes instead of the server while this is on, and need the server chosen again after a change. The cluster's first node keeps the server's own identifier, so clients already using the server stay on that node. While this is on, the public address below does not redirect the web app."},
   {id:"cluster-transport-recovery",title:"Transport recovery",always:true,
@@ -422,6 +424,12 @@ function clusterSettingRows(){ return [
       ["cache_revocation_capability","Cache revocation","Every member of the exact committed configuration must prove the capability in its current heartbeat before cache-only recovery authorization opens."],
       ["recovery_receipt","Recovery receipt","Qualify the real-TLS 3 MiB transport matrix, acknowledged writes, and twenty learner plus twenty voter recovery cycles before fleet rollout."]]},
 ]; }
+// The switches this server has a use for. Without a cluster that is only the
+// one that also stops the public address redirect.
+function clusterSettingRowsShown(d){
+  const rows=clusterSettingRows();
+  return settingsClusterEnabled(d)?rows:rows.filter(row=>row.standalone);
+}
 // The placement row's checks. Worker resources and Peer placement activity
 // carry each node's own evidence from the features report (and, for
 // admission, the operations snapshot); without it they keep what an older
@@ -542,10 +550,10 @@ function clusterSettingsSection(d){
   // every chip as "checking…" forever.
   const readiness=d.developerReadiness||DEVELOPER_READINESS;
   return `<section class="card system-card setcard" id="cluster-settings" data-state="ready" aria-labelledby="cluster-settings-title" oninput="markSetCard(this)" onchange="markSetCard(this)">${head}
-    <div class="system-resource-rows">${clusterSettingRows().map(row=>clusterSettingRow(row,settings,readiness)).join("")}</div>
+    <div class="system-resource-rows">${clusterSettingRowsShown(d).map(row=>clusterSettingRow(row,settings,readiness)).join("")}</div>
     <div class="err" id="cluster-settings-error" role="alert"></div>${setCardFoot("saveClusterSettings")}</section>`;
 }
-// One Save, one PUT, every key on the list.
+// One Save, one PUT, every key on the list this server draws.
 async function saveClusterSettings(btn){
   const err=document.getElementById("cluster-settings-error"); if(err) err.textContent="";
   const saving=document.getElementById("cluster-settings"), revision=saving?saving.dataset.revision:undefined;
@@ -553,31 +561,68 @@ async function saveClusterSettings(btn){
   try{
     /** @type {Record<string,boolean>} */
     const body={};
-    for(const row of clusterSettingRows()){
+    for(const row of clusterSettingRowsShown(SETTINGS_DATA)){
       if(!row.key) continue;
       body[row.key]=/** @type {HTMLInputElement} */(document.getElementById(row.id)).checked;
     }
     const saved=cacheSettings(await api("/settings",{method:"PUT",body}));
     toast("Cluster settings saved");
+    refreshPublicUrlState(saved);
     const card=document.getElementById("cluster-settings");
     // A switch changed while this save was in flight is not in it.
     if(card&&card.dataset.revision!==revision){ btn.disabled=false; return; }
-    if(card) card.outerHTML=clusterSettingsSection({settings:saved,developerReadiness:DEVELOPER_READINESS});
+    if(card) card.outerHTML=clusterSettingsSection({...SETTINGS_DATA,settings:saved,developerReadiness:DEVELOPER_READINESS});
   }catch(error){ if(err) err.textContent=error.message; btn.disabled=false; }
+}
+// Whether the saved address redirects now, and what holds it back.
+function publicUrlState(settings){
+  if(!settings.cluster_public_url) return {tone:"muted",label:"None",note:""};
+  return settings.cluster_present_nodes
+    ?{tone:"system-warn",label:"Not redirecting",note:"The web app is not redirecting to this address, because Show individual nodes is on. Turn it off in Cluster settings to redirect."}
+    :{tone:"system-good",label:"Set",note:""};
 }
 // The web app's one address. It works on a server outside a cluster too, so
 // clusterPanel draws this card there as well.
 function publicUrlCard(settings){
   const title=`<h2 id="public-url-title">Public address</h2>`;
   if(!settings) return `<section class="card system-card" id="public-url-card" data-state="loading" aria-labelledby="public-url-title"><div class="system-heading">${title}</div><div class="empty">Loading…</div></section>`;
-  const url=settings.cluster_public_url||"";
-  return `<section class="card system-card setcard" id="public-url-card" data-state="ready" aria-labelledby="public-url-title" oninput="markSetCard(this)" onchange="markSetCard(this)"><div class="system-heading">${title}<span class="system-small${url?" system-good":" muted"}">${url?"Set":"None"}</span></div>
+  const url=settings.cluster_public_url||"", state=publicUrlState(settings);
+  return `<section class="card system-card setcard" id="public-url-card" data-state="ready" aria-labelledby="public-url-title" oninput="markSetCard(this)" onchange="markSetCard(this)"><div class="system-heading">${title}<span class="system-small ${state.tone}" id="public-url-state">${state.label}</span></div>
     <div class="system-preference system-backup-fields"><label>The one address people use for the web app<input id="public-url" type="url" value="${esc(url)}" placeholder="https://cinema.example"></label></div>
-    <div class="hint" id="public-url-check" role="status"></div>
+    <div class="hint" id="public-url-note">${esc(state.note)}</div>
+    <div class="hint" id="public-url-check" role="status">${esc(publicUrlCheckText(settings))}</div>
     <div class="err" id="public-url-error" role="alert"></div>${setCardFoot("savePublicUrl")}
     <div class="system-resource-rows">${clusterRow({id:"public-url-details",title:"Details",detail:`<p>While this is set and Show individual nodes is off, opening the web app at any other host name goes to this address. Apps, playback and the API keep using node addresses. This does not create the address: a DNS name, a proxy or a shared IP must already lead to a node, and a proxy must pass the original Host header. Leave it empty for no public address. If it stops working, run "plurxd cluster clear-public-url" on any node.</p>`})}</div></section>`;
 }
-// Advice after a save. The address is already stored whatever this says.
+// The check's answer depends on the address and on whether it redirects, so
+// its advice is shown only beside the settings it was asked about.
+function publicUrlCheckKey(settings){ return JSON.stringify([settings.cluster_public_url||"",!!settings.cluster_present_nodes]); }
+function publicUrlCheckText(settings){
+  return PUBLIC_URL_CHECK&&PUBLIC_URL_CHECK.key===publicUrlCheckKey(settings)?PUBLIC_URL_CHECK.text:"";
+}
+// Redraws what the card reports and leaves its field alone, so an unsaved
+// address survives. An address already checked on this page is checked again.
+function refreshPublicUrlState(settings){
+  if(!settings) return;
+  const state=publicUrlState(settings);
+  const label=document.getElementById("public-url-state"); if(label){ label.textContent=state.label; label.className=`system-small ${state.tone}`; }
+  const note=document.getElementById("public-url-note"); if(note) note.textContent=state.note;
+  const status=document.getElementById("public-url-check"); if(status) status.textContent=publicUrlCheckText(settings);
+  if(PUBLIC_URL_CHECK) void checkPublicUrl(settings);
+}
+async function checkPublicUrl(settings){
+  const key=publicUrlCheckKey(settings);
+  let text="";
+  if(settings.cluster_public_url){
+    try{ text=publicUrlAdvice(await api("/settings/public-url")); }
+    catch(error){ text=`Saved, but the address could not be checked: ${error.message}`; }
+  }
+  // The settings changed while this was out: a later check answers for them.
+  if(SETTINGS_DATA.settings&&publicUrlCheckKey(SETTINGS_DATA.settings)!==key) return;
+  PUBLIC_URL_CHECK=settings.cluster_public_url?{key,text}:null;
+  const status=document.getElementById("public-url-check"); if(status) status.textContent=text;
+}
+// Advice only. The address is already stored whatever this says.
 function publicUrlAdvice(check){
   if(!check||!check.url) return "";
   if(check.answer==="this_server") return `${check.url} answers as this server.`;
@@ -589,9 +634,10 @@ function publicUrlAdvice(check){
 async function savePublicUrl(btn){
   const err=document.getElementById("public-url-error"); if(err)err.textContent="";
   const saving=document.getElementById("public-url-card"), revision=saving?saving.dataset.revision:undefined;
+  let saved;
   if(btn)btn.disabled=true;
   try{
-    const saved=await api("/settings",{method:"PUT",body:{cluster_public_url:(/** @type {HTMLInputElement} */ (document.getElementById("public-url"))).value.trim()}});
+    saved=await api("/settings",{method:"PUT",body:{cluster_public_url:(/** @type {HTMLInputElement} */ (document.getElementById("public-url"))).value.trim()}});
     cacheSettings(saved);
     toast("Public address saved");
     const card=document.getElementById("public-url-card");
@@ -600,10 +646,7 @@ async function savePublicUrl(btn){
     if(card&&card.dataset.revision!==revision){ if(btn)btn.disabled=false; }
     else if(card) card.outerHTML=publicUrlCard(saved);
   }catch(error){if(err)err.textContent=error.message;if(btn)btn.disabled=false;return;}
-  let advice="";
-  try{ advice=publicUrlAdvice(await api("/settings/public-url")); }
-  catch(error){ advice=`Saved, but the address could not be checked: ${error.message}`; }
-  const status=document.getElementById("public-url-check"); if(status)status.textContent=advice;
+  await checkPublicUrl(saved);
 }
 // The card's own verdict: whether a run is scheduled, and whether a reported
 // check needs reading. When the last archive was published is the check's
