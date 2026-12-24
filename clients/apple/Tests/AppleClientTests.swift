@@ -5113,8 +5113,9 @@ final class AppleClientTests: XCTestCase {
         // The reveal surface is full-screen, focusable and carries the
         // remote adapter. Drawn beside the retry buttons it consumed every
         // direction, and `failed × up/down` is `ignore` — only Menu escaped.
+        // Nor under the Up next card, whose buttons it would cover.
         let source = try playerViewSource()
-        XCTAssertTrue(source.contains("if !controlsVisible && !controller.isPlaybackBlocked {"))
+        XCTAssertTrue(source.contains("if !controlsVisible && !controller.isPlaybackBlocked && upNext == nil {"))
     }
 
     func testATapThatMissesThePanelClosesIt() throws {
@@ -10172,27 +10173,32 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(visible.playbackInfo)
     }
 
-    func testNaturalPlaybackEndDismissesUnlessOnlineAutoplayCanLookForNext() {
+    func testAnEpisodeEndingInPictureInPictureWithAutoplayPlaysTheNextOneThere() {
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: true, autoplay: true, playable: true), .playNow,
+                       "nobody can see the card in PiP: autoplay goes straight on, as before the card")
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: true, autoplay: false, playable: true), .showCard,
+                       "autoplay off: the card waits for the person's return")
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: true, autoplay: true, playable: false), .showCard,
+                       "nothing playable yet: the card says why on return")
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: false, autoplay: true, playable: true), .showCard,
+                       "on screen the card counts down itself")
+    }
+
+    func testNaturalPlaybackEndLooksForUpNextUnlessOffline() {
         XCTAssertNil(PlayerView.naturalEndAction(
             finished: false,
-            autoplay: false,
             offline: false
         ))
+        // Autoplay off still raises the Up next card; it only holds the
+        // countdown, so the lookup no longer depends on it.
         XCTAssertEqual(PlayerView.naturalEndAction(
             finished: true,
-            autoplay: false,
-            offline: false
-        ), .dismiss)
-        XCTAssertEqual(PlayerView.naturalEndAction(
-            finished: true,
-            autoplay: true,
-            offline: true
-        ), .dismiss)
-        XCTAssertEqual(PlayerView.naturalEndAction(
-            finished: true,
-            autoplay: true,
             offline: false
         ), .findNext)
+        XCTAssertEqual(PlayerView.naturalEndAction(
+            finished: true,
+            offline: true
+        ), .dismiss)
         XCTAssertNil(PlayerView.audiobookNaturalEndAction(
             finished: false,
             alreadyFinding: false
