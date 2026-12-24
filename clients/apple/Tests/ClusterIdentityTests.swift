@@ -483,6 +483,47 @@ final class ClusterIdentityTests: XCTestCase {
         XCTAssertFalse(ClusterHTTP.tokenHosts().contains(host(a)))
     }
 
+    // MARK: The recovery screen while the search runs
+
+    /// Holds the network search open until the test lets it finish.
+    private final class SearchGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiting: CheckedContinuation<Void, Never>?
+        var reached: Bool { lock.withLock { waiting != nil } }
+        func wait() async { await withCheckedContinuation { held in lock.withLock { waiting = held } } }
+        func open() { lock.withLock { let held = waiting; waiting = nil; return held }?.resume() }
+    }
+
+    /// The saved node says who it is and then fails the signed-in request, so
+    /// the bearer is on the session when the recovery screen goes up. A report
+    /// opened from that screen is retired by any authorization change, so the
+    /// search ending with nothing found must not be one.
+    func testASearchThatFindsNothingChangesNoAuthorizationUnderTheRecoveryScreen() async throws {
+        save(origin: a)
+        ClusterHTTP.answer(host(a), "/api/v1/me", "{}", status: 503)
+        let gate = SearchGate(), transport = transport!
+        let model = AppModel(startServices: false, settings: settings, makeAPI: { origin in
+            var api = PlurxAPI(origin: origin); api.testTransport = transport; return api
+        }, findSavedServers: { await gate.wait(); return [] },
+           resolveServer: { _ in throw ServerDiscoveryError.resolutionFailed })
+        let attempt = Task { await model.retrySavedSession() }
+        for _ in 0..<500 where !gate.reached { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(gate.reached)
+        XCTAssertEqual(model.phase, .reconnectFailed, "the recovery controls are up while it searches")
+        XCTAssertEqual(ClusterHTTP.tokenHosts(), [host(a)], "the bearer had been attached")
+        let shown = Session.shared.playbackAuthorization
+        XCTAssertNil(shown.token)
+        gate.open()
+        await attempt.value
+        XCTAssertEqual(model.phase, .reconnectFailed)
+        XCTAssertTrue(model.authError?.contains("I also searched") == true)
+        let settled = Session.shared.playbackAuthorization
+        XCTAssertEqual(settled.generation, shown.generation, "nothing the viewer opened meanwhile is retired")
+        XCTAssertEqual(settled.origin, a)
+        XCTAssertNil(settled.token)
+        XCTAssertEqual(vault.value, "bearer", "the sign-in is still saved")
+    }
+
     // MARK: Addresses that were only announced
 
     func testAnHTTPSServerIsNeverRecoveredOverHTTP() async {

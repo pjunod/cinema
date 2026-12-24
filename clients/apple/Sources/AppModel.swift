@@ -290,6 +290,7 @@ final class AppModel: ObservableObject {
                 guard generation == authenticationGeneration else { return }
                 let changed = ServerTrust.shared.failureMessage(for: savedOrigin)
                 if !transientAuthentication, await mayUseAnyNode(generation: generation) {
+                    standDown(to: savedOrigin)
                     showReconnectFailure(searching: true)
                     if await recoverSavedSession(from: savedOrigin, token: nil, generation: generation) { return }
                     guard ownsRecovery(generation) else { return }
@@ -318,6 +319,7 @@ final class AppModel: ObservableObject {
                     // The address was given to something else. The cluster may
                     // still be answering at its other nodes.
                     if !transientAuthentication, await mayUseAnyNode(generation: generation) {
+                        standDown(to: savedOrigin)
                         showReconnectFailure(searching: true)
                         if await recoverSavedSession(from: savedOrigin, token: savedToken, generation: generation) { return }
                         guard ownsRecovery(generation) else { return }
@@ -390,6 +392,7 @@ final class AppModel: ObservableObject {
             guard await mayUseAnyNode(generation: generation) else { return }
             // This may probe several unavailable hosts. Keep recovery
             // controls on screen while it searches the network.
+            standDown(to: savedOrigin)
             showReconnectFailure(searching: true)
             if await recoverSavedSession(from: savedOrigin, token: savedToken, generation: generation) { return }
             guard ownsRecovery(generation) else { return }
@@ -1075,10 +1078,22 @@ final class AppModel: ObservableObject {
         }
         guard ownsRecovery(generation) else { return true }
         // Nothing answered: leave the screens naming the saved address.
+        standDown(to: savedOrigin)
+        return false
+    }
+
+    /// Put the session back on the saved address with no bearer attached.
+    ///
+    /// The failed attempt does this before the recovery screen appears, not
+    /// when its network search ends: dropping the bearer is an authorization
+    /// change, which retires whatever was opened under the previous one, and a
+    /// report the viewer opened from that screen must not close because a
+    /// search they cannot see finished. The search repeats it only to undo a
+    /// candidate it gave the session to; otherwise nothing changes.
+    private func standDown(to savedOrigin: String) {
         origin = savedOrigin
         api = makeAPI(savedOrigin)
         Session.shared.setCredentials(origin: savedOrigin, token: nil)
-        return false
     }
 
     /// One candidate. False only when it is not this cluster or did not answer.
