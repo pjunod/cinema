@@ -1509,6 +1509,7 @@ function closePlayer(options={}){
   if(typeof textTranslationRetire==="function")textTranslationRetire(SUBTITLE_TEXT_TRANSLATION);
   if(typeof aiCaptionRetirePlayback==="function")aiCaptionRetirePlayback(options.pageHide===true);
   if(typeof translationRetire==="function")translationRetire("player closed");
+  if(typeof scrubRelease==="function")scrubRelease();
   if(WATCH_CLOSE_PROMISE)return WATCH_CLOSE_PROMISE;
   // Cancellation and first-frame rollback can change the authoritative
   // handle. Capture every bounded owner before any teardown clears it.

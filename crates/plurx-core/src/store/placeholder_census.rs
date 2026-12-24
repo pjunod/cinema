@@ -2349,10 +2349,13 @@ fn is_sqlite_candidate(text: &str) -> bool {
 // 106 -> 107: media::files_missing_audio_equivalence (audio equivalence pass)
 // prepares its ?1/?2 page SELECT, then binds exactly [after_id, limit] in the
 // following query_map call, the same shape as its files_missing_* siblings.
-// 107 -> 108: analysis_history's CTE is now a censused helper, so its page
+// 107 -> 108: media::video_files_before (scrub preview sweep) prepares its
+// ?1/?2 page SELECT, then binds exactly [before_id, limit] in the following
+// query_map call, the same shape as its files_missing_* siblings.
+// 108 -> 109: analysis_history's CTE is now a censused helper, so its page
 // query is judged at all; before, the imported constant hid it. It prepares
 // ?1..?9 and binds exactly nine values in the following query_map call.
-const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 108;
+const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 109;
 
 #[test]
 fn every_sqlite_placeholder_and_local_binding_arity_is_valid() {

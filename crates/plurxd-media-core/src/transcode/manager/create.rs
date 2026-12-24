@@ -2842,19 +2842,23 @@ impl TranscodeManager {
     }
 
     /// Whether this node's stale-FEL pass is due: at most once per
-    /// [`crate::transcode::FEL_STALE_PASS_INTERVAL`]. Claims the pass when due.
+    /// [`crate::transcode::FEL_STALE_PASS_INTERVAL`], counted from the last
+    /// pass that started ([`Self::fel_stale_pass_started`]).
     #[cfg(target_os = "linux")]
     pub(crate) fn fel_stale_pass_due(&self) -> bool {
-        let mut at = self
+        self.fel_stale_pass_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none_or(|at| at.elapsed() >= crate::transcode::FEL_STALE_PASS_INTERVAL)
+    }
+
+    /// The stale-FEL pass starts now: the next is due an interval later.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fel_stale_pass_started(&self) {
+        *self
             .fel_stale_pass_at
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = std::time::Instant::now();
-        if at.is_some_and(|at| now.duration_since(at) < crate::transcode::FEL_STALE_PASS_INTERVAL) {
-            return false;
-        }
-        *at = Some(now);
-        true
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
     }
 
     /// The node's reconstruction slot, preemptibly, and the GPU and CPU a
@@ -4986,6 +4990,7 @@ impl TranscodeManager {
                     }
                     let mut runtime = RuntimeRecipe { adaptive_terminal: std::sync::OnceLock::new(), tools, source, source_offsets, source_frame_probe,
                         source_tick, source_origin, native_bl, source_clock, preferences,
+                        enhancement_index: plurx_core::scan::dv_layers::enhancement_index(&document),
                         display_target,
                         display: processed_work.and_then(|work| work.ask.canonical_caps.as_ref()).or_else(|| request_ask.as_ref().and_then(|ask| ask.canonical_caps.as_ref())).and_then(|caps| caps.display.clone()),
                         display_target_note: processed_work.and_then(|work| work.ask.display_target_note.clone()).or_else(|| request_ask.as_ref().and_then(|ask| ask.display_target_note.clone())),
