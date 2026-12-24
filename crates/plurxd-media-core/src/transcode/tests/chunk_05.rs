@@ -1606,10 +1606,17 @@ async fn rolling_real_put_complete_ts_attaches_exact_new_owner() {
         .put_setting(keys::CACHE_MAX_GB, "1")
         .await
         .expect("allowance");
+    // Retention is optional: a member that commits while the previous one is
+    // still being linked refuses the whole collection. Pace the producer so
+    // this test gets the published output it is about.
     store
-        .put_setting(keys::HLS_READRATE, "0")
+        .put_setting(keys::HLS_READRATE, "1")
         .await
-        .expect("unpaced");
+        .expect("paced retention");
+    store
+        .put_setting(keys::HLS_BURST_SECS, "0")
+        .await
+        .expect("no initial burst");
     let work = crate::test_tempdir().expect("work");
     let manager = Arc::new(TranscodeManager::new(
         Arc::clone(&store),
@@ -2726,10 +2733,17 @@ async fn rolling_retained_transcode_resolves_before_full_software_and_scratch_ad
         .put_setting(keys::CACHE_MAX_GB, "1")
         .await
         .expect("allowance");
+    // Retention is optional: a member that commits while the previous one is
+    // still being linked refuses the whole collection. Pace the producer so
+    // this test gets the published output it is about.
     store
-        .put_setting(keys::HLS_READRATE, "0")
+        .put_setting(keys::HLS_READRATE, "1")
         .await
-        .expect("unpaced");
+        .expect("paced retention");
+    store
+        .put_setting(keys::HLS_BURST_SECS, "0")
+        .await
+        .expect("no initial burst");
     let work = crate::test_tempdir().expect("work");
     let manager = Arc::new(TranscodeManager::new(
         Arc::clone(&store),
