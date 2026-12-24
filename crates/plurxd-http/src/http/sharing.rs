@@ -257,6 +257,7 @@ fn peer_deadline(route: Option<&str>) -> Duration {
         Some("/sharing/v1/items/{item}/files/{file}/sessions/{request}/control") => {
             Duration::from_secs(5)
         }
+        Some("/sharing/v1/art/{resource}") => super::shared_artwork::SOURCE_GUARD,
         _ => Duration::from_secs(3),
     }
 }

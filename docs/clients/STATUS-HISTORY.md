@@ -12,6 +12,18 @@ describes the state on the day it was written, and
 merged-pull-request rule it held in `STATUS.md`.
 
 
+## 2026-10-21 · Avatar Dolby Vision
+
+- **2026-10-21 · Avatar Dolby Vision:** [live diagnosis and evidence](../clients/AVATAR-WEB-PLAYBACK-STATUS.md); Intel repair #1250 deployed and Apple TV confirmed. Follow-up corrects shared capability/timeline contracts; Astra approved, Rust regression and 38 web tests passed; injected Safari reports FEL/RPU/DYN and 3,010 frames / zero drops. [Automatic frame-drop capture](../clients/FRAME-DROP-RECORDER.md) is built; production acceptance, slow startup and original display-drop trigger remain open. Paul owns deployment.
+
+## 2026-10-20 · System settings
+
+- **2026-10-20 · System settings:** [approved layout and comparison ledger](../clients/SYSTEM-SETTINGS-STATUS.md); built and independently rendered; native macOS comparison passes, Linux hardware acceptance open.
+
+## 2026-10-20 · Safari resume
+
+- **2026-10-20 · Safari resume:** [reviewed fix and 108 passing tests](../clients/SAFARI-PLAYBACK-ACTIVATION.md); physical Safari/HEVC acceptance pending.
+
 ## 2026-10-04 · Jellyfin facade: both pinned clients can now finish a play (J5)
 
 **Branch `claude/jellyfin-facade-gaps`, one draft PR to `main`.** The

@@ -606,7 +606,8 @@ pub(crate) enum FelGate {
 }
 
 /// How often one node runs its stale-FEL pass (retire pre-v4 rows, then
-/// list the stale titles its title loop dispatches) from title maintenance.
+/// list the stale titles its title loop dispatches), before the loop picks a
+/// maintenance-class title.
 /// The pass runs whatever the title-scan backlog, so it is time-bounded
 /// instead of waiting for an empty maintenance page that a rebuilt backlog
 /// never yields.
@@ -884,7 +885,7 @@ pub struct TranscodeManager {
     /// Whole-track packet censuses this process has already proved.
     #[cfg(unix)]
     pub(crate) proven_packets: crate::copy_analysis::packet_work::ProvenPackets,
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
     processed_candidate_hints: manager_candidates::ProcessedCandidateHints,
     #[cfg(target_os = "linux")]
     processed_preparation_slot: Arc<tokio::sync::Semaphore>,
@@ -1071,6 +1072,8 @@ pub struct TranscodeManager {
     /// with background work. A parked scan holding that lane cancels for it
     /// ([`Self::background_park_refused`]).
     progressive_speech_waiters: tokio::sync::watch::Sender<usize>,
+    /// When a text translation a viewer is watching last asked for a slice.
+    viewer_text_asked: tokio::sync::watch::Sender<Option<std::time::Instant>>,
     offline_waiting: AtomicBool,
     /// Whether this daemon's ffmpeg can strip a Dolby Vision configuration —
     /// probed at boot ([`crate::ffmpeg::has_dovi_rpu`]).

@@ -1531,7 +1531,7 @@ impl AnalysisRetryPolicy {
 /// A census request has no copy recipe yet. Its versioned identity gives it
 /// a stable generation independent of both provisional and canonical recipes.
 /// Advance this when a new census regime must reopen historical requests.
-const HEVC_CENSUS_ANALYSIS_IDENTITY: &str = "hevc-census/v1";
+const HEVC_CENSUS_ANALYSIS_IDENTITY: &str = "hevc-census/v2";
 
 /// Why a cluster-job attestation did not produce a usable source.
 ///
@@ -3412,7 +3412,11 @@ impl JobManager {
         match stats.el_kind {
             TitleConstant::Consistent(TitleElKind::Mel) => Ok(None),
             TitleConstant::Consistent(TitleElKind::Fel) => {
-                let table = self.store.dv_refit_curves(file_id).await?;
+                // A quick fit's table says nothing about discarding the EL.
+                let table = self.store.dv_refit_curves(file_id).await?.filter(|table| {
+                    table.title.fit_version
+                        != plurx_core::transcode::dv_refit_quick::QUICK_FIT_VERSION
+                });
                 if table
                     .as_ref()
                     .is_some_and(|table| refit_keeps_el(&table.title))
@@ -5686,9 +5690,7 @@ impl JobManager {
                 ];
                 let before = crate::background_jobs::accepted_claims(&kinds);
                 #[cfg(unix)]
-                if transcode.fragment_worker_may_start()
-                    && !self.split_truehd_working.swap(true, Ordering::AcqRel)
-                {
+                if !self.split_truehd_working.swap(true, Ordering::AcqRel) {
                     let jobs = Arc::clone(&self);
                     let transcode = Arc::clone(&transcode);
                     tokio::spawn(async move {

@@ -297,35 +297,13 @@ impl TitleTask {
         let fel: Option<String> = None;
         #[cfg(target_os = "linux")]
         state.transcode.observe_native_fel_backend(fel.clone());
-        // Before a maintenance or prewarm pass binds a title to this scanner,
-        // keep the aggregates it would only reproduce. (A playback pass binds
-        // nothing new: it skips titles bound to another scanner.) A read
-        // decides first, so a pass with nothing to carry writes nothing; if
-        // the carry cannot be decided, bind nothing this pass rather than
-        // rotate.
-        if !playback_only && !prioritized {
-            match state
-                .store
-                .carry_forward_dv_title_verdicts(
-                    &scanner,
-                    generation,
-                    &crate::dv_tools::TITLE_SCANNER_PREDECESSORS
-                        .iter()
-                        .map(|digest| (*digest).to_owned())
-                        .collect::<Vec<_>>(),
-                )
-                .await
-            {
-                Ok(0) => {}
-                Ok(carried) => tracing::info!(
-                    carried,
-                    "kept title aggregates this scanner reproduces from its predecessor"
-                ),
-                Err(error) => {
-                    tracing::warn!(%error, "carrying title aggregates forward");
-                    return Ok(None);
-                }
-            }
+        // A playback pass binds nothing new: it skips titles bound to another
+        // scanner.
+        if !playback_only
+            && !prioritized
+            && !carry_title_aggregates(state, &scanner, generation).await
+        {
+            return Ok(None);
         }
         let (demands, mut after): (Vec<TitleDemand>, Option<&mut i64>) = match dispatch {
             #[cfg(target_os = "linux")]
@@ -446,12 +424,6 @@ impl TitleTask {
                 (demands, Some(after))
             }
         };
-        // Not gated on an empty page: a scanner change rebuilds the title
-        // backlog, so an idle-only pass would never run while it drains.
-        #[cfg(target_os = "linux")]
-        if dispatch == TitleDispatch::Maintenance && state.transcode.fel_stale_pass_due() {
-            stale_fel_pass(state, &tools, &scanner).await;
-        }
         if demands.is_empty() && dispatch == TitleDispatch::Maintenance {
             reopen_stale_m7_titles(state, &tools).await;
         }
@@ -1027,6 +999,79 @@ async fn reopen_stale_m7_titles(state: &ProbeDeps, tools: &ToolSet) {
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "listing stale M7 titles"),
     }
+}
+
+/// Before a pass binds a title to this scanner, or lists titles under it,
+/// keep the aggregates it would only reproduce. A read decides first, so a
+/// pass with nothing to carry writes nothing. False when the carry cannot be
+/// decided: bind nothing this pass rather than rotate.
+async fn carry_title_aggregates(state: &ProbeDeps, scanner: &str, generation: i64) -> bool {
+    match state
+        .store
+        .carry_forward_dv_title_verdicts(
+            scanner,
+            generation,
+            &crate::dv_tools::TITLE_SCANNER_PREDECESSORS
+                .iter()
+                .map(|digest| (*digest).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .await
+    {
+        Ok(0) => true,
+        Ok(carried) => {
+            tracing::info!(
+                carried,
+                "kept title aggregates this scanner reproduces from its predecessor"
+            );
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%error, "carrying title aggregates forward");
+            false
+        }
+    }
+}
+
+/// Run the stale-FEL pass when it is due, before the scheduler picks this
+/// turn's title. The listing lives in memory, so a restarted node has none
+/// until a pass runs. Run inside the maintenance turn, the pass filled the
+/// listing and the same turn then claimed a maintenance title: the first turn
+/// after every restart gave a disk's only background reader to an M7
+/// evaluation, ahead of the titles just listed for that disk (seen
+/// 2026-12-23), and a node restarted often never reached them. Not gated on an
+/// idle title backlog either: a scanner change rebuilds that backlog, and an
+/// idle-only pass would never run while it drains. Work under the lane's own
+/// idle admission, released before the turn takes its own; a pass that cannot
+/// start stays due.
+#[cfg(target_os = "linux")]
+pub(super) async fn refresh_stale_fel_titles(state: &ProbeDeps) {
+    if !state.transcode.fel_stale_pass_due()
+        || !state
+            .jobs
+            .execution_authority()
+            .may_execute_job(JobKind::DvTitleScan)
+            .await
+    {
+        return;
+    }
+    let Some(_admission) = state.transcode.admit_dv_title(false).await else {
+        return;
+    };
+    let tools = match ToolSet::capture().await {
+        Ok(Some(tools)) => tools,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::debug!(%error, "title scanner unavailable");
+            return;
+        }
+    };
+    let scanner = tools.title_scanner_digest();
+    if !carry_title_aggregates(state, &scanner, crate::dv_tools::TITLE_SCANNER_GENERATION).await {
+        return;
+    }
+    state.transcode.fel_stale_pass_started();
+    stale_fel_pass(state, &tools, &scanner).await;
 }
 
 /// A reconstruction, recipe or encoder-class change leaves every FEL verdict

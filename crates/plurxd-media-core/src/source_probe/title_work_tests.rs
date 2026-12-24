@@ -1134,6 +1134,33 @@ fn requalify_turns_wait_for_the_probe_boundary_and_resume_after_a_yield() {
     assert!(turn.contains("prefer_requalify = work.is_none();"));
     assert!(source[boundary..requalify]
         .contains("if !prefer_requalify {\n                    prefer_requalify = true;"));
+    // The pass that fills the listing runs before the turn is chosen, never
+    // inside a maintenance turn that goes on to claim another title: a
+    // restarted node's first turn would otherwise go to that title.
+    let refresh = source
+        .find("title_work::refresh_stale_fel_titles(&state)")
+        .expect("stale listing refresh");
+    let next = source
+        .find("state.transcode.next_fel_requalification()")
+        .expect("requalify listing read");
+    assert!(boundary < refresh && refresh < next && next < requalify);
+    // A refused title gives way to the next listed one before maintenance.
+    assert!(source[refresh..next].contains("for _ in 0..REQUALIFY_TRIES_PER_TURN"));
+    let work = include_str!("title_work.rs");
+    assert_eq!(work.matches("stale_fel_pass(state, &tools").count(), 1);
+    let pass = work
+        .split("async fn refresh_stale_fel_titles(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("stale listing refresh body");
+    let started = pass
+        .find("fel_stale_pass_started()")
+        .expect("spends the interval");
+    assert!(pass.contains("stale_fel_pass(state, &tools"));
+    assert!(
+        !pass[started..].contains("return"),
+        "only a started pass spends it"
+    );
     let yielded = source
         .find("fel_requalification_yielded(file_id)")
         .expect("a yielded Requalify keeps its reopen");
@@ -1141,6 +1168,30 @@ fn requalify_turns_wait_for_the_probe_boundary_and_resume_after_a_yield() {
         .find("work.should_yield(&state)")
         .expect("title yield");
     assert!(should_yield < yielded && yielded < probes);
+}
+
+/// Titles refused in one turn do not end it: each backs off and the next
+/// listed one is offered, until one can start.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_requalify_turn_passes_over_titles_whose_disk_is_busy() {
+    use crate::transcode::fel_requalification::FelRequalification;
+    let now = std::time::Instant::now();
+    let mut listed = FelRequalification::default();
+    listed.replace(vec![6781, 8018, 9], now);
+    let mut offered = Vec::new();
+    for _ in 0..super::super::REQUALIFY_TRIES_PER_TURN {
+        let Some(file_id) = listed.next(now) else {
+            break;
+        };
+        offered.push(file_id);
+        if file_id == 9 {
+            listed.attempted(file_id, now);
+            break;
+        }
+        listed.defer(file_id, now);
+    }
+    assert_eq!(offered, [6781, 8018, 9]);
 }
 
 /// The dispatcher's read finds a standing request and backs off a title this

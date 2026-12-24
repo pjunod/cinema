@@ -1956,6 +1956,11 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         scanner: String::new(),
     };
     let window = std::time::Duration::from_secs(2);
+    // The job is queued under another device number than its worker will see,
+    // as after a reboot between the two.
+    let fields: Vec<_> = version.split(':').collect();
+    let remounted = format!("s1:{}:{}", u64::MAX, fields[2..].join(":"));
+    assert_ne!(remounted, version);
     // The caller's deadline expires before the two-second foreground probe.
     // Its durable request must survive.
     let slow = |_| std::future::pending();
@@ -1965,7 +1970,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
             &manager,
             store.as_ref(),
             &file,
-            &version,
+            &remounted,
             contract.clone(),
             window,
             slow
@@ -1995,14 +2000,21 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     .is_none());
     assert!(polled.load(std::sync::atomic::Ordering::SeqCst));
     let forbidden = |_| async { panic!("verified prepared evidence must not start another packet census") };
-    work_one(
-        Arc::clone(&store),
-        Arc::new(UnclusteredJobAuthority),
-        &manager,
-        "packet-node",
-    )
-    .await
-    .expect("packet preparation fixture");
+    // Another producer holds the heavy slot; the preparation waits for it.
+    let holder = manager.admit_fragment(1).await.expect("idle heavy slot");
+    let (worked, ()) = tokio::join!(
+        work_one(
+            Arc::clone(&store),
+            Arc::new(UnclusteredJobAuthority),
+            &manager,
+            "packet-node",
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            drop(holder);
+        }
+    );
+    worked.expect("packet preparation fixture");
     let found = foreground(
         &manager,
         store.as_ref(),
@@ -2014,6 +2026,38 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     )
     .await
     .expect("published source packets");
+    // The queue drops settled jobs within hours when its table is full, and a
+    // remount or reboot renumbers the device. Neither changes the file, so a
+    // restarted server still copies from the proof it prepared.
+    rusqlite::Connection::open(&db)
+        .expect("open fixture")
+        .execute("DELETE FROM background_jobs", [])
+        .expect("settled history is evicted");
+    for source in [&version, &remounted] {
+        let restarted = TranscodeManager::new(
+            Arc::clone(&store),
+            base.path().join("manager"),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        )
+        .with_cache(
+            base.path().join("cache"),
+            engine.clone(),
+            "packet-node".into(),
+        );
+        let kept = foreground(
+            &restarted,
+            store.as_ref(),
+            &file,
+            source,
+            contract.clone(),
+            window,
+            forbidden,
+        )
+        .await
+        .expect("the prepared proof outlives its job and its mount");
+        assert_eq!(kept.packets, found.packets);
+    }
     let raw = std::fs::read(raw).expect("packet preparation fixture");
     let mut cursor = 0;
     for (hash, len) in &found.packets {

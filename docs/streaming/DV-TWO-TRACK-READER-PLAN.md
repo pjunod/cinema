@@ -7,11 +7,11 @@ enhancement track needs stream association before route selection and a
 two-track reader before composition. This plan covers backlog P57 and
 E-F50C4EBE88 AC-3.
 
-**Status:** open (2026-12-21). The reader exists as an
-[offline diagnostic](../../tools/dv_processing/diagnostics/two_track_reader/README.md)
-and passes the authored cold-seek comparison below. Nothing in the product
-uses it. Next is a count of dual-track titles in the library, which decides
-whether scanning and composition should follow. Real media stays open.
+**Status:** open (2026-12-21). Built for playback, not yet seen in a player. A film
+whose layers are in two tracks scans as Dolby Vision and plays through the
+same converting copy and FEL renderer as a single-track Profile 7 film. The
+[offline reader](../../tools/dv_processing/diagnostics/two_track_reader/README.md)
+stays as the reference the seek design was checked against.
 
 ## Source association
 
@@ -74,14 +74,47 @@ Dolby Vision records are described in
 
 ## What the product does today
 
-Read from `scan/probe.rs` at `c71a514517` and from FFprobe on the authored
-source. No session was played.
+- **Scan** (`scan/dv_layers.rs`). The source needs exactly one HEVC track whose
+  record is Profile 7 with an enhancement layer and no base layer, and exactly
+  one other picture of the same or twice the size and the same rate. The base
+  must be the first video track, PQ, and on the same time base. Anything else
+  keeps the label of its first picture. The choice is stored with the probe as
+  `plurx_dv_layers_v1`, and the catalogue walk relabels files scanned earlier.
+- **Converting copy** (`fmp4/metadata_track.rs`). FFmpeg copies the picture and,
+  as a second video track, the enhancement track cut down to its RPUs. The
+  fragment reader puts each RPU into the picture that presents and decodes with
+  it, then drops the extra track. A picture without its own RPU, or an RPU
+  without a picture, ends the copy. The result converts to Profile 8.1 like any
+  other Profile 7 copy.
+- **Seeks.** FFmpeg's MP4 demuxer moves the enhancement track to the keyframe
+  before the one the picture starts at. The reader drops that lead-in and gives
+  every track the times it has without the enhancement track.
+- **FEL rendering** (`--enhancement-track`, `layer_join.h`). The helper reads
+  both tracks through one demuxer and joins their access units by time before
+  the split it has always used.
+- **Other clients** get the base picture as HDR10.
 
-- The scanner and the `0:v:0` maps take the first video stream. When the
-  enhancement track comes first, that is the picture they select.
-- When the base comes first and has its own configuration record, that record
-  says Profile 7 with no RPU and no enhancement layer. The label follows the
-  record's presence, so it still reads Dolby Vision.
+Limits:
+
+- A file with its enhancement track first stays HDR10, because every copy maps
+  the first video track.
+- Starting part-way into a two-track film uses the ordinary converting copy.
+  The immediate FEL start is only offered from the beginning.
+- Transport streams convert, but the helper's FFmpeg has no transport stream
+  demuxer, so they get no FEL rendering.
+- Permanent disk conversion, generated HDR10+ and the FEL refit read both
+  layers from one track, so they leave these files alone.
+
+### The new path on a real film
+
+*13 Hours* (MP4, 3840×2160 base, 1920×1080 enhancement track) was read on
+2026-12-21. The library file was not changed.
+
+| Check | Result |
+|---|---|
+| FEL renderer at four places, against the same pictures joined into one track by `dovi_tool` and `mkvmerge` | 192 of 192 pictures identical. All 192 differ from the base-only render. |
+| Converting copy from 25 seek points in a 24-second excerpt, with copied and with encoded audio | Fragments, times and audio equal the same copy without the enhancement track. |
+| Measured range copy from the same 25 points | Rows, clocks and durations equal it too, and the measured and served pictures agree in size. |
 
 ## Qualification
 

@@ -23,6 +23,7 @@ pub mod dv_m7_receipt;
 pub mod dv_m7_scoring;
 pub mod dv_processing;
 pub mod dv_refit;
+pub mod dv_refit_quick;
 pub mod dv_refit_serve;
 pub mod dv_refit_title;
 pub mod dvconvert;
@@ -524,6 +525,9 @@ pub struct CopyVideoProbeFacts {
     pub promotes_parameter_sets: bool,
     pub retains_parameter_sets: bool,
     pub packet_clock_timescale: Option<u32>,
+    /// The stream that holds this source's enhancement layer and RPUs, when
+    /// they are not in the picture's own stream.
+    pub enhancement_track: Option<u8>,
 }
 
 impl CopyVideoProbeFacts {
@@ -534,6 +538,8 @@ impl CopyVideoProbeFacts {
                 source, probe_json,
             ),
             packet_clock_timescale: copy_mp4_video_timescale(probe_json),
+            enhancement_track: probe_json
+                .and_then(crate::scan::dv_layers::playable_enhancement_track),
         }
     }
 }
@@ -552,6 +558,7 @@ pub struct CopyVideoOptions {
     hdr10plus_generated_digest: Option<[u8; 32]>,
     retain_hevc_parameter_sets: bool,
     packet_clock_timescale: Option<u32>,
+    enhancement_track: Option<u8>,
 }
 
 impl CopyVideoOptions {
@@ -565,7 +572,15 @@ impl CopyVideoOptions {
             hdr10plus_generated_digest: None,
             retain_hevc_parameter_sets: false,
             packet_clock_timescale: None,
+            enhancement_track: None,
         }
+    }
+
+    /// Where a converting copy finds its RPUs, for a source that keeps them
+    /// in a track of their own. A copy that does not convert never reads it.
+    pub const fn with_enhancement_track(mut self, track: Option<u8>) -> Self {
+        self.enhancement_track = track;
+        self
     }
 
     /// The canonical MP4 track's timescale, in which the packet clock is
@@ -693,6 +708,7 @@ impl CopyVideoOptions {
         self.with_parameter_set_promotion(facts.promotes_parameter_sets)
             .with_parameter_set_retention(facts.retains_parameter_sets)
             .with_packet_clock_timescale(facts.packet_clock_timescale)
+            .with_enhancement_track(facts.enhancement_track)
     }
 
     pub const fn promotes_parameter_sets(self) -> bool {
@@ -2700,6 +2716,17 @@ pub fn copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<Str
     // unreachable through today's decider, which is exactly why the argv
     // builder should not depend on that.
     if options.dv_convert && source.hdr.as_deref() == Some("dolby_vision") {
+        // RPUs that live in another track travel beside the picture as a
+        // second video track holding nothing else. `fmp4::FragmentReader`
+        // folds it into the picture, so the conversion sees one stream.
+        if let Some(track) = options.enhancement_track {
+            args.extend([
+                "-map".into(),
+                format!("0:{track}"),
+                "-bsf:v:1".into(),
+                "filter_units=pass_types=62".into(),
+            ]);
+        }
         args.push(DV_CONVERT_MARKER.into());
     }
     // Retention changes the bytes on every branch, including the two that
@@ -3782,7 +3809,9 @@ pub fn copy_pipe_args_with_index_and_packet_clock(
     }
     args.insert(0, "-copyts".to_owned());
     args.extend(["-map", "0:v:0?", "-an", "-sn"].map(str::to_owned));
-    let mut clock_video = strip_plurx_markers(&copy_video_args(source, video));
+    // The clock observes the picture's own packets, never a metadata track.
+    let mut clock_video =
+        strip_plurx_markers(&copy_video_args(source, video.with_enhancement_track(None)));
     if let Some(timescale) = video.packet_clock_timescale() {
         // The clock is written in the MP4 track's own time base, so a
         // timestamp FFmpeg synthesizes is rounded identically in both.
