@@ -9095,7 +9095,10 @@ async fn failed_request_build(
             trigger: "admin".into(),
             force_rebuild: false,
             target_node_id: target.to_owned(),
-            not_before_ms: now_ms,
+            // Never due: the analysis worker must not start it before it is
+            // cancelled. A cancelled run holds its source reader until it
+            // stops, and two of them leave no reader for the build's claim.
+            not_before_ms: now_ms + 3_600_000,
             created_at_ms: now_ms,
         })
         .await

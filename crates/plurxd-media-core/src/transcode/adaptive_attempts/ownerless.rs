@@ -412,6 +412,7 @@ impl crate::transcode::TranscodeManager {
                 // No other operation won. The ended route does not meet the
                 // Close's other conditions yet, for example its job lease.
                 tracing::warn!(
+                    target: "plurxd::transcode",
                     attempt_id = %key.attempt_id,
                     route = %key.route_incarnation_id,
                     "an adopted attempt stays held although its route has ended"
