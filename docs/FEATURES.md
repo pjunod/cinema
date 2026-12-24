@@ -1021,7 +1021,7 @@ HTTP. Client trust and playback qualification remain open
 nodes with no external database. Writes are replicated (Raft, embedded
 Hiqlite); every node serves reads, streams and transcodes; a standalone server
 uses plain SQLite, and its Settings → Cluster says "Clustering is not enabled"
-and holds only the public address. The cluster is supported, but it is the least-trodden path and
+and holds only the public address and the switch that stops its redirect. The cluster is supported, but it is the least-trodden path and
 individual features are qualified on a small fleet.
 
 - **Cluster tab.** Settings → Cluster (admin only) shows state (Not clustered,

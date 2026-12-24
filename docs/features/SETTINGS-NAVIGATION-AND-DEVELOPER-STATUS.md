@@ -175,6 +175,13 @@ below are history. Per-item rulings and the Fable review are in
 | Always on, switch removed | Adaptive Auto quality · Fit Auto to display · Network priors · Rolling output retention · Content-aware encoding |
 | Removed | CODECS on SDR master playlists (feature and code deleted) · advisory-only cards: Indexing while serving, Applied view, Create plan, Processed DV upgrade, Diagnostic ZIP reports |
 
+**Decision, 2026-12-24 (autonomous, pending the owner's check).** Both Cluster
+items moved as the last slice of the
+[agreed design](../cluster/CLUSTER-IDENTITY-PRESENTATION.md#4-slices). Their two
+acceptance checks are **open, not run**: a real Plex-family client choosing the
+server with Show individual nodes off and on; one sign-in at a real public
+address surviving the stop of the node that served it.
+
 Old `#/settings/developer/<anchor>` links redirect to the new section
 (`DEVELOPER_MOVED` in `web/pages/settings-panels.js`). The Apple and Android
 Developer screens are gone; their items moved the same way.
@@ -318,8 +325,8 @@ needed and no stored choice moved.
 
 *Cluster settings* is a new section below the Cluster health board. It is
 drawn only on a clustered server, as the switches it holds mean nothing on a
-single node. Public address works without a cluster, so that card is drawn
-there too. The PGS overlay and quality switching sit in Playback's main
+single node. Public address works without a cluster, so its card and Show
+individual nodes, which stops its redirect, are drawn there too. The PGS overlay and quality switching sit in Playback's main
 section, not inside Advanced server delivery: they are viewer-visible
 choices, not delivery tuning.
 

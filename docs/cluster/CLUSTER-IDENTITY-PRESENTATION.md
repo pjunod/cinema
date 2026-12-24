@@ -1,7 +1,8 @@
 # Cluster identity presentation — one server, with nodes shown on request
 
 **Status:** built — all five slices. §4 says what each slice built and where
-it differs from the plan; §6 says what is not proven.
+it differs from the plan; §6 says what is not proven. Two acceptance checks
+are open (§4, slice 5).
 **Owner:** Claude (effort `E-165E63C85B`). **Written:** 2026-12-23, **updated**
 2026-12-24. **Source baseline:** §2 describes `main @ 3c0bc002b`, before any
 slice; its `file:line` references are of that commit.
@@ -50,8 +51,9 @@ Three properties make the switch reversible:
    activity keep using `node.id` internally, in both positions.
 
 A standalone server is a cluster of one: it presents one server, and the
-switch has nothing to show. A public address works there too, so its Cluster
-page holds that card and nothing else.
+switch has no nodes to show. A public address works there too, and the switch
+stops its redirect, so its Cluster page holds those two controls and nothing
+else.
 
 A cluster's founding node has the same id as the cluster. With nodes shown it
 therefore keeps presenting that id, and only the nodes that joined later
@@ -247,6 +249,12 @@ the plan as written; **Built** says what exists and where it differs.
    Settings → Cluster. OPERATIONS.md is at its size ceiling, so the operator
    text is in [CLUSTER-IDENTITY-OPERATIONS.md](CLUSTER-IDENTITY-OPERATIONS.md).
 
+   **Decision, 2026-12-24 (autonomous, pending the owner's check).** The
+   settings moved with both of their Developer acceptance checks **open, not
+   run**: a real Plex-family client choosing the server with the switch off and
+   on, and one sign-in at a real public address surviving the stop of the node
+   that served it.
+
 ## 5. Not in this design
 
 - A position with node identities and no cluster identity, except on the
@@ -267,6 +275,8 @@ the plan as written; **Built** says what exists and where it differs.
 - **No real Plex-family client was run**, Kodi included. Whether one keeps
   working after the node it first heard from stops is unverified.
 - **No real proxy, shared address or HTTPS public address was used.**
+- **`plurxd cluster clear-public-url` is unproven** on a node with a supplied
+  certificate or a remapped HTTPS port.
 - **No multi-machine cluster was used.** The three-voter test runs three real
   server processes on one machine.
 - **Android was proven by unit tests in CI only**, on no device or emulator.

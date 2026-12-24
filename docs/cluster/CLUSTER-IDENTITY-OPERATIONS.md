@@ -105,7 +105,8 @@ public address, with the same path and query.
 The card then says whether the address answered as this server, and warns when
 its page keeps redirecting to itself because a proxy does not pass the original
 `Host`. That warning needs the redirect to be active, so it cannot appear while
-Show individual nodes is on.
+Show individual nodes is on; the card then says that the address is not
+redirecting. The page asks again on Refresh and after that switch is saved.
 
 The question is asked by the node, not by the browser, so it can differ from
 what people see: a self-signed certificate, or a name that resolves only
@@ -135,7 +136,8 @@ user and with the server's `--config`. It follows the node's own redirect on
 the loopback address and trusts the certificate the node generated, which it
 reads from the data directory. With a certificate you supplied, or where the
 published HTTPS port differs from the one on this machine, pass `--server` an
-`https://` address that this machine can reach and trust.
+`https://` address that this machine can reach and trust. Neither of those two
+cases has been tested.
 
 ### Certificates
 
@@ -160,8 +162,8 @@ the last known name and switch position, and logs one warning until it recovers.
 
 ## A server that never joined a cluster
 
-A public address works there too, and its card is the only control on that
-server's Cluster page. The switch changes no identifier it presents;
-it still stops the redirect. Its GDM answer keeps the legacy
+A public address works there too. That server's Cluster page holds its card and
+Show individual nodes, which changes no identifier there but still stops the
+redirect. Its GDM answer keeps the legacy
 single-record format with no `Logical-Identifier` or `Node-Identifier`. `Name:`
 is the current server name, so those bytes change when the server is renamed.
