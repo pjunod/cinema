@@ -960,6 +960,13 @@ impl SessionKind {
     }
 }
 
+/// Whether an indexed split copy can carry this title's video. Its master
+/// describes an AVC copy; HEVC and Dolby Vision copies keep the muxed
+/// presentation they already qualify. The rolling split has its own rule.
+pub fn split_copy_carries_video(file: &plurx_core::domain::MediaFile) -> bool {
+    matches!(file.video_codec.as_deref(), Some("h264" | "avc" | "avc1"))
+}
+
 /// The one rule for whether a request is served as a split copy (P62 S2,
 /// `docs/streaming/SPLIT-HLS-RENDITION-CONTRACT.md` §3).
 ///
@@ -976,9 +983,8 @@ pub fn split_copy_eligible(req: &SessionRequest, file: &plurx_core::domain::Medi
         }
         Some(_) => false,
     };
-    eligible_count && req.split_audio
-        // The split master describes an AVC copy; HEVC and Dolby Vision
-        // copies keep the muxed presentation they already qualify.
+    eligible_count
+        && req.split_audio
         && matches!(
             req.kind,
             SessionKind::Copy {
@@ -987,7 +993,7 @@ pub fn split_copy_eligible(req: &SessionRequest, file: &plurx_core::domain::Medi
                 ..
             }
         )
-        && matches!(file.video_codec.as_deref(), Some("h264" | "avc" | "avc1"))
+        && split_copy_carries_video(file)
         && req.continuous_media.is_none()
         && req.subtitle_burn.is_none()
         && req.presentation == Presentation::Vod
@@ -1859,12 +1865,14 @@ fn quality_catalog_result_heap_bytes(
     }
     if let Some(crate::media_pool::LocalCatalogMeasurements {
         binding,
+        omissions,
         outputs,
         create_receipts,
     }) = local_measurements
     {
         bytes = bytes
             .checked_add(planning_binding_heap_bytes(binding))?
+            .checked_add(requested_vec_capacity_bytes(omissions)?)?
             .checked_add(requested_vec_capacity_bytes(outputs)?)?;
         for output in outputs {
             bytes = bytes.checked_add(measured_output_heap_bytes(output)?)?;
@@ -2542,6 +2550,7 @@ mod requested_heap_tests {
                 complete: true,
                 causes: Vec::new(),
                 local_measurements: Some(crate::media_pool::LocalCatalogMeasurements {
+                    omissions: Vec::new(),
                     binding: crate::media_pool::PlanningBinding {
                         generation: 1,
                         source_digest: String::with_capacity(40),

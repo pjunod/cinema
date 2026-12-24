@@ -1344,7 +1344,7 @@ fn decode_control(body: &[u8]) -> Result<Response, ApiError> {
     if let Some(code) = code {
         response
             .extensions_mut()
-            .insert(crate::http::error::ApiErrorCode(code));
+            .insert(crate::http::error::ApiErrorCode::new(code));
     }
     for (name, value) in reply.headers {
         let name = axum::http::HeaderName::try_from(name).map_err(|_| unavailable())?;
@@ -1767,7 +1767,7 @@ fn record_forwarded_start(owner_node_id: &str, decoded: &Result<Response, ApiErr
             let code = response
                 .extensions()
                 .get::<crate::http::error::ApiErrorCode>()
-                .map(|code| code.0);
+                .map(|code| code.code());
             let (reason, detail) = match code {
                 Some("sharing_start_capacity" | "sharing_body_capacity") => (
                     Reason::AdmissionRefused,
@@ -2312,7 +2312,7 @@ mod tests {
                 response
                     .extensions()
                     .get::<crate::http::error::ApiErrorCode>()
-                    .map(|code| code.0),
+                    .map(|code| code.code()),
                 expected
             );
         }

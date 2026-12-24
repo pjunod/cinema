@@ -72,6 +72,12 @@ pub(crate) struct BootstrapBoundsV1 {
     pub child_directory_reserve_bytes: u64,
     pub parent_entry_reserve_bytes: u64,
 }
+/// The operation whose outcome the journal lacks.
+#[cfg(any(target_os = "linux", test))]
+pub(in crate::resource_custody) enum PendingIo {
+    Directory(Id, BootstrapIoV1),
+    Output(Id, AssetIoV1),
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BootstrapPhase {

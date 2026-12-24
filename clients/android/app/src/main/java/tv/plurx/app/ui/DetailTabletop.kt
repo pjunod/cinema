@@ -181,6 +181,7 @@ internal fun DetailTabletopBelow(
     actions: @Composable () -> Unit,
     tags: @Composable () -> Unit,
     offload: @Composable () -> Unit,
+    binge: @Composable () -> Unit = {},
 ) {
     val item = detail.item
     Column(Modifier.fillMaxWidth()) {
@@ -205,6 +206,7 @@ internal fun DetailTabletopBelow(
             }
             tags()
             offload()
+            binge()
         }
     }
 }
