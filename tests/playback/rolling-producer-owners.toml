@@ -5717,7 +5717,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 22
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 45
 "crates/plurxd-media-core/src/vod/tests/copied_audio.rs" = 2
-"crates/plurxd-media-core/src/vod/tests/copy_preparation.rs" = 14
+"crates/plurxd-media-core/src/vod/tests/copy_preparation.rs" = 16
 "crates/plurxd-media-core/src/vod/tests/encoded_preparation.rs" = 1
 # Both test binaries wait for a held child to exit with a bounded deadline.
 "crates/plurxd-media-core/src/vod/tests/finite_software.rs" = 7

@@ -12523,6 +12523,9 @@ impl JobManager {
                     (job, active, fence)
                 }
                 crate::background_jobs::PreparationClaim::Copy(job, active, admission) => {
+                    // Shared with the producer, which keeps it until its
+                    // child is reaped even if this pass has moved on.
+                    let admission = Arc::new(admission);
                     let fence = active.fence();
                     let observation = transcode.copy_preparation_attachment_observation();
                     let result = {

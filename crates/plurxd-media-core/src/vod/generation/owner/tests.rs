@@ -28,6 +28,7 @@ async fn output_notification_carries_no_sink_and_slot_retains_terminal_custody()
     let weak = Arc::downgrade(&output);
     let resources = GenerationResources {
         _admission: None,
+        _job_admission: None,
         _output: Arc::clone(&output),
     };
     let (notify, observer) = tokio::sync::oneshot::channel::<()>();
