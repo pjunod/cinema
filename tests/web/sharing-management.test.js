@@ -607,7 +607,7 @@ test("Tailscale setup and account action are visible before advanced details and
  const html=h.m.panel({...h.data,sharingStatus:{listener:"listening",host_setup:{state:"ready",tailscale_online:true,checked_at_ms:Date.now()},network_authorization:{configured:false}}});
  const front=firstCards(html);
  assert.match(front,/Connected to Tailscale\. Sharing is ready\./);assert.match(front,/<strong>Tailscale:<\/strong> Running and signed in on this computer/);assert.doesNotMatch(front,/Private forwarding:|Cinema listener:/);assert.match(front,/Not set up\. Only needed when the other person has their own Tailscale account\./);
- assert.match(front,/Libraries and addresses are shared by the whole cluster/);
+ assert.match(front,/<h3>This cluster<\/h3>/);assert.match(front,/<h3>Servers in this cluster<\/h3>/);assert.match(front,/Checking the servers in this cluster/);
  assert.doesNotMatch(front,/public-key pin|Playback recovery/);assert.match(front,/<button type="button" class="linkbtn" onclick="sharingOpen\('network'\)">Link account<\/button>/);assert.doesNotMatch(html,/Connection setup needs attention/);
  assert.match(html.split('<details class="setdetails"')[0],/Tailscale connection/);
 });
@@ -944,4 +944,47 @@ test("Removing Cinema's Tailscale device uses only its fixed admin route",async(
  await h.c.sharingRemoveOwnNode();await settle(h);
  assert.ok(h.requests.some(r=>r.path==="/api/v1/sharing/own-node"&&r.options.method==="DELETE"));
  assert.equal(h.m.state().flash,"Cinema's Tailscale device was removed.");
+});
+
+const nodeRow=(node_id,name,over={})=>({node_id,name,is_self:false,reachable:true,holds_key:false,setup_state:"ready",tailscale_online:true,tailscale:{dns_name:name+".tail111.ts.net",ipv4:"100.64.0.1",login_name:"a@example.com",tailnet:"tail111.ts.net"},message:null,...over});
+function clusterStatus(self,authorization={}){return {...readyStatus(),node_id:self,network_authorization:{configured:true,scope:"cluster",node_id:self,holder_node_id:"node-a",holder_reachable:true,tailnet:"tail111.ts.net",shares:[],stranded:[],...authorization}};}
+function clusterHarness(nodes,fetcher){
+ const h=harness(async(path,options)=>path.endsWith("/sharing/nodes")?reply({nodes}):fetcher?fetcher(path,options):reply({}));
+ h.c.SERVER={cluster_enabled:true};return h;
+}
+const loadNodes=h=>vm.runInContext("sharingLoadNodes()",h.c);
+const accountRow=html=>html.match(/<li[^>]*>(?:(?!<\/li>).)*Invites to other Tailscale accounts(?:(?!<\/li>).)*<\/li>/)[0];
+
+test("a cluster shows one account row for every server and one row per server device",async()=>{
+ const rows=[nodeRow("node-a","alpha",{holds_key:true,is_self:true}),nodeRow("node-b","beta",{reachable:false,tailscale:null})];
+ const shares=[{invitation_id:id,created_at_ms:2n,shares:[{device:"alpha.tail111.ts.net",accepted:false}]}];
+ const pages=[];
+ for(const self of ["node-a","node-b"]){
+  const h=clusterHarness(rows);h.m.panel({...h.data,sharingStatus:clusterStatus(self,{shares})});await loadNodes(h);
+  pages.push(h.element.innerHTML);
+ }
+ assert.equal(accountRow(pages[0]),accountRow(pages[1]));assert.match(accountRow(pages[0]),/the key is kept on alpha/);
+ assert.match(pages[0],/This page/);assert.match(pages[0],/Keeps the account key/);assert.match(pages[0],/alpha\.tail111\.ts\.net \(100\.64\.0\.1\)/);
+ assert.match(pages[0],/Latest invitation: share not accepted yet/);assert.match(pages[0],/Could not be reached/);
+});
+test("an unreachable key keeper and stranded records read plainly and a record is discarded after confirmation",async()=>{
+ let stranded=[{invitation_id:id,created_at_ms:1000n,tailnet:"old.ts.net",devices:["alpha.old.ts.net"]}];
+ const h=clusterHarness([nodeRow("node-a","alpha")],async(path,options)=>{
+  if(options.method==="DELETE"){stranded=[];return new Response(null,{status:204});}
+  if(path.endsWith("/sharing/status"))return reply({listener:"listening",node_id:"node-b"});
+  if(path.endsWith("/network-authorization"))return reply(clusterStatus("node-b",{stranded}).network_authorization);
+  return listReply(path)||reply({manifest:null});
+ });
+ h.m.panel({...h.data,sharingStatus:clusterStatus("node-b",{holder_reachable:false,stranded})});await loadNodes(h);
+ assert.match(h.element.innerHTML,/alpha, the server that keeps the key, can't be reached\./);assert.match(h.element.innerHTML,/The cluster's account link needs attention/);
+ assert.match(h.element.innerHTML,/made under the Tailscale account old\.ts\.net/);
+ vm.runInContext("sharingConfirm('stranded','"+id+"')",h.c);assert.equal(h.requests.some(r=>r.options.method==="DELETE"),false);assert.match(h.element.innerHTML,/Discard this record\?/);
+ await vm.runInContext("sharingDiscardStranded('"+id+"')",h.c);
+ assert.equal(h.requests.find(r=>r.options.method==="DELETE").path,"/api/v1/sharing/network-authorization/stranded/"+id);
+ assert.equal(h.m.state().error,"");assert.doesNotMatch(h.element.innerHTML,/Old Tailscale share record/);
+});
+test("a server without the server list keeps the earlier cluster card",async()=>{
+ const h=harness(async()=>new Response("",{status:404}));h.c.SERVER={cluster_enabled:true};
+ h.m.panel({...h.data,sharingStatus:readyStatus()});await loadNodes(h);
+ assert.doesNotMatch(h.element.innerHTML,/Servers in this cluster/);assert.match(h.element.innerHTML,/shared by the whole cluster/);assert.match(h.element.innerHTML,/Invites to other Tailscale accounts/);
 });

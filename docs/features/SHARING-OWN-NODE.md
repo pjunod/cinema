@@ -169,6 +169,29 @@ holder can act for it. All of the cluster's devices must belong to the key's use
 which `select_devices` requires; a mismatch fails closed with
 `sharing_network_device_mismatch`. Recipients accept one share per serving node.
 
+### Cluster-wide account link (2026-12-23)
+
+The account link belongs to the cluster, while the sealed key stays on one node.
+
+- **Designation.** The replicated setting `sharing.network.holder` names the node
+  that keeps the key. Saving a key on another node moves the designation there.
+- **Signed internal route.** A member asks the designated node for `status` (the
+  account answer every member reports) and `issue` (the provider work for an
+  external invitation, its sensitive result sealed to the member). Each member
+  also answers a `node` report describing its own device and setup state, which
+  Settings lists per server. The API key itself is never sent.
+- **Job records.** Share cleanup work is kept in the replicated settings
+  `sharing.network.job.<invitation>`, each with the `tailnet` it was made under
+  and its `origin_node`, and no key material. The node that keeps the key works
+  them.
+- **When a share is finished.** A share is finished when its device is absent
+  from a complete device listing of the same tailnet. **Assumption about the
+  provider, not something measured:** Tailscale removes a device's shares
+  together with the device.
+- **Stranded records.** A record made under a tailnet other than the linked
+  account's cannot be acted on. Settings lists it for an administrator to
+  discard, which removes Cinema's record only.
+
 **Key scopes and expiry.**
 
 | Credential | Lifetime | Stored |
