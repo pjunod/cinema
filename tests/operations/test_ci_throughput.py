@@ -255,18 +255,18 @@ class RustGateTests(unittest.TestCase):
             (root / "memory.max").write_text("max\n")
             self.assertEqual(jobs.jobs(root)[0], len(os.sched_getaffinity(0)))
         # The archive profile knows its measured points and does not interpolate: every CPU up to
-        # 16 in 56 GiB or more, up to 4 in 20 GiB or more (the split workspace), else one job. The default rule's
-        # two jobs in 24 GiB are not for this build: two were OOM-killed in 20 GiB.
+        # 16 in 56 GiB or more, up to 2 in 20 GiB or more (the split workspace), else one job. Four
+        # jobs there ran plurx-core's test build beside both plurxd-media-core targets and stood still.
         archive_cases = [
             ("1600000 100000", str(56 * gib), 16, 4),  # the archive VM's container
-            ("1600000 100000", str(56 * gib - 1), 4, 4),
-            ("1600000 100000", str(40 * gib), 4, 3),
+            ("1600000 100000", str(56 * gib - 1), 2, 4),
+            ("1600000 100000", str(40 * gib), 2, 3),
             ("1600000 100000", str(20 * gib - 1), 1, 1),
             ("3200000 100000", str(120 * gib), 16, 10),  # no more jobs than were measured
             ("800000 100000", str(56 * gib), 8, 4),
-            ("400000 100000", str(20 * gib), 4, 1),    # the compile pool route (split measurement)
-            ("400000 100000", str(24 * gib), 4, 2),
-            ("200000 100000", str(20 * gib), 2, 1),
+            ("400000 100000", str(20 * gib), 2, 1),    # the compile pool route (split measurement)
+            ("400000 100000", str(24 * gib), 2, 2),
+            ("100000 100000", str(20 * gib), 1, 1),
             ("1600000 100000", "max", 16, 16),
         ]
         for cpu, memory, expected, default in archive_cases:
@@ -281,13 +281,18 @@ class RustGateTests(unittest.TestCase):
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                         self.assertEqual(jobs.main(["--cgroup", str(root), *argv]), 0)
                     self.assertEqual(out.getvalue(), f"CARGO_BUILD_JOBS={said}\n")
-        # The gates' profile takes the archive's counts only in a machine of its own.
+        # The gates build no test binaries: four jobs, but only in a machine of their own.
         check_cases = [
             (str(20 * gib), f"MemTotal: {22 * 1024**2 - 500000} kB\n", 4),  # the leased VM
             (str(20 * gib), f"MemTotal: {24 * 1024**2 - 500000} kB\n", 1),  # a slice shared with the runner
             (str(20 * gib), f"MemTotal: {31 * 1024**2} kB\n", 1),           # a shared carrier
             (str(20 * gib), "unreadable\n", 1),
-            (str(19 * gib), f"MemTotal: {20 * 1024**2} kB\n", 1),           # below the measured point
+            # The fast gate's VM of 18 GiB. A 22 GiB guest reports 21.52, so this one about 17.6.
+            (str(16 * gib), f"MemTotal: {18 * 1024**2 - 420000} kB\n", 2),
+            (str(16 * gib), f"MemTotal: {24 * 1024**2 - 500000} kB\n", 1),  # the static runners' shared slice
+            (str(16 * gib), f"MemTotal: {31 * 1024**2} kB\n", 1),
+            (str(16 * gib - 1), f"MemTotal: {17 * 1024**2} kB\n", 1),       # below the pair's bound
+            (str(20 * gib - 1), f"MemTotal: {21 * 1024**2} kB\n", 2),       # below the four-job point
         ]
         for memory, meminfo, expected in check_cases:
             with self.subTest(profile="check", meminfo=meminfo), tempfile.TemporaryDirectory() as temporary:
@@ -363,6 +368,14 @@ class RustGateTests(unittest.TestCase):
         sized = compile_steps["Size Cargo parallelism from the container's limits"]
         self.assertIn('python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV" ||\n', sized)
         self.assertIn('  python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"\n', sized)
+        # A units build that includes plurx-core's own tests takes the archive's job count.
+        build = compile_steps["Build the named crates' tests into one nextest archive"]
+        resized = ('          case " $UNITS_SCOPE $UNITS " in\n'
+                   '            *" workspace "*|*" plurx-core "*)\n'
+                   '              sized="$(python3 scripts/ci-cargo-jobs --profile archive)" && export "$sized" ;;\n'
+                   '          esac\n')
+        self.assertIn(resized, build)
+        self.assertLess(build.index(resized), build.index("cargo nextest archive"))
         reported = compile_steps["Report the build's memory use"]
         self.assertEqual(run_text(reported), "python3 scripts/ci-cargo-jobs --report")
         self.assertIn("if: always()", reported)

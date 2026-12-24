@@ -614,6 +614,23 @@ const BACKFILL_LIVE_TV_ACTIVATION_SQL: &str =
      SELECT 1, CASE WHEN EXISTS (SELECT 1 FROM settings \
          WHERE key = 'live_tv.enabled' AND value = '1') THEN 1 ELSE 0 END \
      ON CONFLICT(singleton) DO UPDATE SET enabled = excluded.enabled";
+/// Triggers an earlier release installed under the same name with other text.
+/// The delete guard's d0 candidate aborted instead of ignoring an unproved
+/// delete; replacing it lets a legacy heartbeat reach the expiry trigger.
+const REPLACED_MEMBERSHIP_TRIGGERS: [(&str, &str); 3] = [
+    (
+        "cluster_operation_lease_heartbeat_expiry",
+        EXPIRE_OPERATION_LEASE_FROM_HEARTBEAT_SQL,
+    ),
+    (
+        "cluster_operation_lease_delete_intent_guard",
+        REQUIRE_OPERATION_LEASE_DELETE_INTENT_SQL,
+    ),
+    (
+        "cluster_cache_admin_lease_heartbeat_expiry",
+        EXPIRE_CACHE_ADMIN_LEASE_FROM_HEARTBEAT_SQL,
+    ),
+];
 const EXPIRE_OPERATION_LEASE_FROM_HEARTBEAT_SQL: &str =
     "CREATE TRIGGER IF NOT EXISTS cluster_operation_lease_heartbeat_expiry \
      BEFORE UPDATE OF last_seen_at ON cluster_nodes \
@@ -5831,6 +5848,33 @@ impl MembershipManager {
         )))
     }
 
+    /// The replaceable triggers installed with other text than this binary's.
+    ///
+    /// Only these are dropped. Any schema change makes every node recompile
+    /// each cached write inside its serial apply, so a restart that has
+    /// nothing to replace must not make one.
+    async fn outdated_membership_triggers(&self) -> Result<Vec<&'static str>, MembershipError> {
+        let inner = self.replicated_inner()?;
+        let mut outdated = Vec::new();
+        for (name, create) in REPLACED_MEMBERSHIP_TRIGGERS {
+            let rows = inner
+                .client
+                // authority: the committed catalog decides whether the trigger is replaced.
+                .query_consistent_map::<CountRow, _>(
+                    "outdated_membership_triggers",
+                    "SELECT COUNT(*) AS count FROM sqlite_master \
+                     WHERE type = 'trigger' AND name = $1 AND sql <> $2",
+                    // SQLite stores the statement without IF NOT EXISTS.
+                    params!(name, create.replacen("IF NOT EXISTS ", "", 1)),
+                )
+                .await?;
+            if rows.first().is_some_and(|row| row.count > 0) {
+                outdated.push(name);
+            }
+        }
+        Ok(outdated)
+    }
+
     async fn install_membership_schema_only(&self) -> Result<(), MembershipError> {
         self.install_membership_schema_only_admitted(None).await
     }
@@ -5862,82 +5906,70 @@ impl MembershipManager {
         if let Some(original) = original {
             original.revalidate()?;
         }
+        let mut statements = self
+            .outdated_membership_triggers()
+            .await?
+            .into_iter()
+            .map(|name| (format!("DROP TRIGGER IF EXISTS {name}"), params!()))
+            .collect::<Vec<_>>();
+        if let Some(original) = original {
+            original.revalidate()?;
+        }
+        statements.extend(vec![
+            (RETIRE_RESTORED_REMOVAL_ATTEMPTS_SQL.to_owned(), params!()),
+            (RETIRE_RESTORED_REMOVALS_SQL.to_owned(), params!()),
+            (BACKFILL_REMOVAL_ATTEMPT_REFS_SQL.to_owned(), params!()),
+            (REQUIRE_REMOVAL_INTENT_SQL.to_owned(), params!()),
+            (REQUIRE_LEARNER_JOIN_INTENT_SQL.to_owned(), params!()),
+            (
+                EXPIRE_OPERATION_LEASE_FROM_HEARTBEAT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_OPERATION_LEASE_INSERT_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_OPERATION_LEASE_UPDATE_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_OPERATION_LEASE_DELETE_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_CACHE_ADMIN_LEASE_INSERT_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_CACHE_ADMIN_LEASE_UPDATE_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_CACHE_ADMIN_LEASE_DELETE_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                EXPIRE_CACHE_ADMIN_LEASE_FROM_HEARTBEAT_SQL.to_owned(),
+                params!(),
+            ),
+            (BACKFILL_LIVE_TV_ACTIVATION_SQL.to_owned(), params!()),
+            (
+                MIRROR_LIVE_TV_ACTIVATION_ON_INSERT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                MIRROR_LIVE_TV_ACTIVATION_ON_UPDATE_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                MIRROR_LIVE_TV_ACTIVATION_ON_DELETE_SQL.to_owned(),
+                params!(),
+            ),
+        ]);
         inner
             .client
-            .txn(
-                "install_membership_schema_only_admitted",
-                vec![
-                    (RETIRE_RESTORED_REMOVAL_ATTEMPTS_SQL.to_owned(), params!()),
-                    (RETIRE_RESTORED_REMOVALS_SQL.to_owned(), params!()),
-                    (BACKFILL_REMOVAL_ATTEMPT_REFS_SQL.to_owned(), params!()),
-                    (REQUIRE_REMOVAL_INTENT_SQL.to_owned(), params!()),
-                    (REQUIRE_LEARNER_JOIN_INTENT_SQL.to_owned(), params!()),
-                    (
-                        "DROP TRIGGER IF EXISTS cluster_operation_lease_heartbeat_expiry"
-                            .to_owned(),
-                        params!(),
-                    ),
-                    (
-                        EXPIRE_OPERATION_LEASE_FROM_HEARTBEAT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_OPERATION_LEASE_INSERT_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_OPERATION_LEASE_UPDATE_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        // Replace the aborting d0 candidate trigger atomically:
-                        // the compatibility guard below still refuses every
-                        // unproved mutation, but lets a legacy heartbeat advance
-                        // to the trusted UPDATE-owned expiry path.
-                        "DROP TRIGGER IF EXISTS cluster_operation_lease_delete_intent_guard"
-                            .to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_OPERATION_LEASE_DELETE_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_CACHE_ADMIN_LEASE_INSERT_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_CACHE_ADMIN_LEASE_UPDATE_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_CACHE_ADMIN_LEASE_DELETE_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        "DROP TRIGGER IF EXISTS cluster_cache_admin_lease_heartbeat_expiry"
-                            .to_owned(),
-                        params!(),
-                    ),
-                    (
-                        EXPIRE_CACHE_ADMIN_LEASE_FROM_HEARTBEAT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (BACKFILL_LIVE_TV_ACTIVATION_SQL.to_owned(), params!()),
-                    (
-                        MIRROR_LIVE_TV_ACTIVATION_ON_INSERT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        MIRROR_LIVE_TV_ACTIVATION_ON_UPDATE_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        MIRROR_LIVE_TV_ACTIVATION_ON_DELETE_SQL.to_owned(),
-                        params!(),
-                    ),
-                ],
-            )
+            .txn("install_membership_schema_only_admitted", statements)
             .await?
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;

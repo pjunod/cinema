@@ -705,6 +705,12 @@ pub struct Track {
     /// the Dolby configuration and RPUs while leaving the file-level `dby1`
     /// compatible brand behind.
     pub dolby_vision_config: bool,
+    /// Each sample holds an RPU that came from a separate metadata track
+    /// (`metadata_track`), so FFmpeg's own packet for it is that much shorter.
+    pub joined_rpus: bool,
+    /// The `hvcC` record is there and empty.
+    /// Refused everywhere but in a metadata track (`metadata_track`).
+    pub empty_hvcc: bool,
     /// Bytes of the length prefix on each NAL unit inside a sample, from
     /// `hvcC`/`avcC`. Zero when the track has no such record.
     pub nal_length_size: u8,
@@ -1250,12 +1256,15 @@ pub struct FragmentReader {
     tracks: Vec<Track>,
     saw_trailer: bool,
     reject_reinitialization: bool,
+    /// A Dolby Vision metadata track this reader folds into the picture.
+    metadata: Option<metadata_track::MetadataTrack>,
 }
 
 mod bounded_reader;
 mod child_iter;
 mod init_view;
 mod memory;
+mod metadata_track;
 pub use bounded_reader::{BoundedFragmentReader, FragmentReaderBounds};
 use child_iter::iter_children;
 pub use init_view::BorrowedInit;
@@ -1332,6 +1341,25 @@ impl FragmentReader {
     /// one segment's worth is a bug, not a busy moment.
     pub fn buffered(&self) -> usize {
         self.buf.len() - self.pos
+            + self
+                .metadata
+                .as_ref()
+                .map_or(0, metadata_track::MetadataTrack::held)
+    }
+
+    /// A fragment framed outside this reader, with the RPUs of its own
+    /// metadata track moved into the picture as [`Self::next_unit`] does;
+    /// `None` while its pictures wait for theirs.
+    pub fn join_metadata(&mut self, fragment: Fragment) -> Result<Option<Fragment>, Fmp4Error> {
+        match &mut self.metadata {
+            Some(metadata) => metadata.accept(fragment),
+            None => Ok(Some(fragment)),
+        }
+    }
+
+    /// Whether this reader's stream has a metadata track to join.
+    pub fn joins_metadata(&self) -> bool {
+        self.metadata.is_some()
     }
 
     /// The next complete unit, or `Ok(None)` when more bytes are needed.
@@ -1405,9 +1433,13 @@ impl FragmentReader {
                         self.pos = end;
                         self.init_done = true;
                         self.init_start = None;
+                        // The full table: a metadata track's own samples
+                        // still have to resolve before they are folded in.
                         self.tracks = tracks.clone();
                         self.compact();
-                        return Ok(Some(Unit::Init(Init { bytes, tracks })));
+                        let (init, metadata) = metadata_track::detach(Init { bytes, tracks })?;
+                        self.metadata = metadata;
+                        return Ok(Some(Unit::Init(init)));
                     }
                     // `free`/`skip` padding before the real boxes is legal and
                     // must not become part of `init.mp4`.
@@ -1462,10 +1494,16 @@ impl FragmentReader {
                     };
                     self.pos = end;
                     self.compact();
+                    let Some(fragment) = self.join_metadata(fragment)? else {
+                        continue;
+                    };
                     return Ok(Some(Unit::Fragment(fragment)));
                 }
                 b"mfra" => {
                     self.pos += hdr.size;
+                    if let Some(metadata) = &self.metadata {
+                        metadata.finish()?;
+                    }
                     self.saw_trailer = true;
                     self.compact();
                     return Ok(Some(Unit::Trailer));
@@ -1702,6 +1740,8 @@ fn parse_trak(payload: &[u8]) -> Result<Track, Fmp4Error> {
         has_edit_list: false,
         codec: None,
         dolby_vision_config: false,
+        joined_rpus: false,
+        empty_hvcc: false,
         nal_length_size: 0,
         default_sample_duration: 0,
         default_sample_size: 0,
@@ -1813,6 +1853,14 @@ fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<(), Fmp4Error> {
                     (b"hvcC", VideoCodec::Hevc) => {
                         // Byte 21 of the HEVCDecoderConfigurationRecord packs
                         // lengthSizeMinusOne into its low two bits.
+                        //
+                        // An empty record is how FFmpeg writes a filtered
+                        // stream whose source record has no parameter sets.
+                        // Only a metadata track may be so (`metadata_track`).
+                        if rec.is_empty() {
+                            track.empty_hvcc = true;
+                            continue;
+                        }
                         if rec.len() < 22 {
                             return malformed("hvcC too short");
                         }
@@ -3949,31 +3997,97 @@ pub enum InBandParameterSets {
     DifferFromSampleEntry,
 }
 
+/// What one fragment's in-band HEVC parameter sets say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampledParameterSets {
+    /// The sets of the types the sample entry configures, against it.
+    pub against_entry: InBandParameterSets,
+    /// The sets of the types it does not configure, without trailing zero
+    /// bytes. One fragment cannot judge these: a copy promotes its opening
+    /// fragment's into the `hvcC`, so they are compared across the film.
+    pub unconfigured: Vec<Vec<u8>>,
+}
+
+impl From<InBandParameterSets> for SampledParameterSets {
+    fn from(against_entry: InBandParameterSets) -> Self {
+        Self {
+            against_entry,
+            unconfigured: Vec::new(),
+        }
+    }
+}
+
+impl SampledParameterSets {
+    /// Whether this fragment changes an unconfigured set, given the fragments
+    /// before it in film order. Each type is held against the first earlier
+    /// fragment that carries it, the one a copy would promote.
+    pub fn redefines_unconfigured(&self, earlier: &[SampledParameterSets]) -> bool {
+        self.unconfigured.iter().any(|nal| {
+            let kind = hevc_nal_type(nal);
+            earlier
+                .iter()
+                .find(|sample| {
+                    sample
+                        .unconfigured
+                        .iter()
+                        .any(|known| hevc_nal_type(known) == kind)
+                })
+                .is_some_and(|first| !first.unconfigured.contains(nal))
+        })
+    }
+}
+
+/// Whether any of `fragment`'s video samples carries an in-band HEVC
+/// parameter set. False for a stream that is not HEVC.
+pub fn carries_in_band_parameter_sets(init: &Init, fragment: &Fragment) -> bool {
+    let Some(video) = init
+        .video()
+        .filter(|video| video.codec == Some(VideoCodec::Hevc))
+    else {
+        return false;
+    };
+    let Some(track) = fragment.track(video.id) else {
+        return false;
+    };
+    track.runs.iter().any(|run| {
+        let mut start = run.data_offset;
+        run.samples.iter().any(|sample| {
+            let end = start.saturating_add(sample.size as usize);
+            let found = fragment.bytes.get(start..end).is_some_and(|bytes| {
+                !hevc_parameter_set_nals(bytes, video.nal_length_size).is_empty()
+            });
+            start = end;
+            found
+        })
+    })
+}
+
 /// Compare every in-band VPS/SPS/PPS in `fragment`'s video samples with the
 /// definitions in the sample entry's `hvcC`.
 ///
 /// Byte comparison of the NAL units, ignoring trailing zero bytes (which a
 /// muxer may pad or trim without changing a definition). A type the record
-/// does not configure is not compared: filling a missing array is what
-/// promotion is for, and that path already keeps what it needs.
-pub fn compare_in_band_parameter_sets(
+/// does not configure has nothing here to be compared with, so its sets are
+/// returned for the caller to compare across fragments.
+pub fn sampled_parameter_sets(
     init: &Init,
     fragment: &Fragment,
-) -> Result<InBandParameterSets, Fmp4Error> {
+) -> Result<SampledParameterSets, Fmp4Error> {
     let Some(video) = init.video() else {
-        return Ok(InBandParameterSets::Absent);
+        return Ok(InBandParameterSets::Absent.into());
     };
     if video.codec != Some(VideoCodec::Hevc) || video.nal_length_size == 0 {
-        return Ok(InBandParameterSets::Absent);
+        return Ok(InBandParameterSets::Absent.into());
     }
     let Some(location) = locate_configuring_hvcc(&init.bytes)? else {
-        return Ok(InBandParameterSets::Absent);
+        return Ok(InBandParameterSets::Absent.into());
     };
     let configured = hvcc_parameter_set_nals(&init.bytes[location.payload])?;
     let Some(track) = fragment.track(video.id) else {
-        return Ok(InBandParameterSets::Absent);
+        return Ok(InBandParameterSets::Absent.into());
     };
-    let mut seen = false;
+    let mut against_entry = InBandParameterSets::Absent;
+    let mut unconfigured: Vec<Vec<u8>> = Vec::new();
     for run in &track.runs {
         let mut start = run.data_offset;
         for sample in &run.samples {
@@ -3985,25 +4099,28 @@ pub fn compare_in_band_parameter_sets(
                 })?;
             for nal in hevc_parameter_set_nals(&fragment.bytes[start..end], video.nal_length_size) {
                 let kind = hevc_nal_type(nal);
+                let nal = without_trailing_zero_bytes(nal);
                 if !configured.iter().any(|known| hevc_nal_type(known) == kind) {
+                    if !unconfigured.iter().any(|known| known == nal) {
+                        unconfigured.push(nal.to_vec());
+                    }
                     continue;
                 }
-                seen = true;
-                let nal = without_trailing_zero_bytes(nal);
                 if !configured
                     .iter()
                     .any(|known| without_trailing_zero_bytes(known) == nal)
                 {
-                    return Ok(InBandParameterSets::DifferFromSampleEntry);
+                    against_entry = InBandParameterSets::DifferFromSampleEntry;
+                } else if against_entry == InBandParameterSets::Absent {
+                    against_entry = InBandParameterSets::MatchSampleEntry;
                 }
             }
             start = end;
         }
     }
-    Ok(if seen {
-        InBandParameterSets::MatchSampleEntry
-    } else {
-        InBandParameterSets::Absent
+    Ok(SampledParameterSets {
+        against_entry,
+        unconfigured,
     })
 }
 
@@ -6090,6 +6207,19 @@ pub fn hevc_sample_cbs_annex_b_len(sample: &[u8], length_size: u8) -> Result<usi
     Ok(len)
 }
 
+/// The length of the one RPU a sample carries, or `None` for any other count.
+pub(crate) fn sole_rpu_len(sample: &[u8], length_size: u8) -> Option<u64> {
+    let (mut found, mut count) = (0, 0usize);
+    visit_length_prefixed_hevc_nals(sample, length_size, |framed, kind| {
+        if kind == Some(62) {
+            found = framed.len() - usize::from(length_size);
+            count += 1;
+        }
+    })
+    .ok()?;
+    (count == 1).then_some(found as u64)
+}
+
 /// Visit each NAL unit of a length-prefixed HEVC sample as FFmpeg's CBS
 /// writer frames it in Annex B: the start code it writes (`00 00 00 01` for
 /// the access unit's first unit and for VPS/SPS/PPS, whose `zero_byte`
@@ -7185,6 +7315,10 @@ impl PlannedAudioSegmenter {
 
 mod copied_audio;
 mod finish_budget;
+mod gop_split;
+#[cfg(any(test, feature = "fixtures"))]
+pub use gop_split::regrouped_fragment;
+pub use gop_split::split_merged_gops;
 mod finite_segmenter;
 mod prefix_budget;
 pub use copied_audio::{
@@ -8005,7 +8139,12 @@ impl Segmenter {
             return Ok(());
         };
         let learned = match media.delta {
-            Some(delta) => delta,
+            Some(delta) => {
+                // The anchor need not carry every track: a track whose first
+                // samples arrive in a later fragment is held to the same rule.
+                self.refuse_if_any_track_lands_before_zero(fragment, delta)?;
+                delta
+            }
             None => {
                 let video = self
                     .init
@@ -8033,7 +8172,11 @@ impl Segmenter {
                     media.delta = Some(delta);
                     media.check_start = anchor.is_some();
                 }
-                // Everything that arrived before the anchor moves with it.
+                // Everything that arrived before the anchor moves with it,
+                // and is refused on the same terms.
+                for earlier in &self.pending {
+                    self.refuse_if_any_track_lands_before_zero(earlier, delta)?;
+                }
                 let mut pending = std::mem::take(&mut self.pending);
                 for earlier in &mut pending {
                     self.shift(earlier, delta);

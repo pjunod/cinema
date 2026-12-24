@@ -839,6 +839,11 @@
   .pseek-buf{background:rgba(255,255,255,.4)}
   .pseek-fill{background:var(--accent)}
   .pseek-thumb{position:absolute;left:0;width:13px;height:13px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.5);transform:translateX(-50%);pointer-events:none}
+  /* What a hover, a drag or a held arrow is pointing at. */
+  .pseek-tip{position:absolute;bottom:24px;left:0;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none;z-index:1}
+  .pseek-tip[hidden],.pseek-tip-art[hidden]{display:none}
+  .pseek-tip-art{border-radius:6px;background-color:#000;background-repeat:no-repeat;box-shadow:0 0 0 1px rgba(255,255,255,.3),0 6px 20px rgba(0,0,0,.6)}
+  .pseek-tip span{color:#fff;background:rgba(14,16,22,.88);border-radius:4px;padding:3px 7px;font:600 12px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
   .pseek:focus-visible{outline:2px solid var(--accent);outline-offset:5px;border-radius:3px}
   .picon:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
   @media(max-width:520px){ .ptransport .nudge{display:none} }   /* tight phones: drop ±10s, keep the scrubber */
@@ -1301,7 +1306,9 @@
   .hint{color:var(--muted);font-size:12px;margin-top:6px}
   .activity{display:none;align-items:center;gap:8px;font-size:12px;color:var(--muted);
     background:var(--panel2);border:1px solid var(--line);padding:5px 12px;border-radius:999px;cursor:pointer;white-space:nowrap}
+  .activity.on{display:flex}
   .activity .spin{width:10px;height:10px;flex:none;border:2px solid var(--accent);border-top-color:transparent;border-radius:50%;animation:spin .9s linear infinite}
+  .activity .idledot{width:7px;height:7px;flex:none;border-radius:50%;background:var(--muted)}
   @keyframes spin{to{transform:rotate(360deg)}}
   .kvgrid{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 16px;font-size:13px;margin:0}
   .kvgrid dt{color:var(--muted)} .kvgrid dd{margin:0;word-break:break-all}
@@ -2152,8 +2159,7 @@
   [data-layout=catalog] #pxlibs:empty{display:none}
 
   /* ---- sidebar: footer (scan status, controls, account) ------------------ */
-  /* pollActivity() writes this pill and sets display:flex inline when the
-     server is busy; here it only has to survive a 212px-wide column, so it
+  /* paintActivity() writes this pill and shows it; here it only has to survive a 212px-wide column, so it
      wraps its text instead of forcing the sidebar to scroll sideways. */
   [data-layout=catalog] .px-foot .activity{white-space:normal;line-height:1.35;border-radius:10px;padding:6px 10px}
   [data-layout=catalog] .px-ctl{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
@@ -2834,7 +2840,7 @@
   border-color:color-mix(in srgb, var(--text) 20%, transparent)}
 [data-layout=theater] .th-ctl{display:flex; align-items:center; gap:14px}
 [data-layout=theater] .th-pop{position:relative}
-/* The shipped .activity pill is display:none until pollActivity() fills it;
+/* The shipped .activity pill is display:none until paintActivity() fills it;
    in the bar it needs to sit on art like everything else. */
 [data-layout=theater] .th-top .activity{
   background:color-mix(in srgb, var(--panel2) 78%, transparent)}
@@ -3200,7 +3206,6 @@
   [data-layout=theater] .th-top .spacer{display:none}
   [data-layout=theater] .th-top .search{flex:1 1 auto; min-width:0; max-width:none; order:2}
   [data-layout=theater] .th-ctl{gap:8px; flex:0 0 auto; order:3}
-  [data-layout=theater] .th-top .activity{display:none}
   [data-layout=theater] .th-hero{min-height:56vh; padding-bottom:26px}
   [data-layout=theater] .th-hero .th-fg{max-width:100%}
   [data-layout=theater] .th-detail{min-height:auto; padding-bottom:30px}
@@ -3428,6 +3433,59 @@
 
 @media(max-width:600px){header.top nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%;overflow:visible;gap:0}header.top nav a{padding:10px 4px;font-size:12px;text-align:center;white-space:normal;min-width:0}}
 @media(max-width:899px){[data-layout=theater]:has(.th-top .dvr-global.on){--th-top:100px}[data-layout=theater] .th-top{flex-wrap:wrap;padding-top:4px;padding-bottom:4px;gap:8px}[data-layout=theater] .th-top .search{flex:1 1 80px;width:80px;min-width:0}[data-layout=theater] .th-top .dvr-global{order:4;max-width:100%;white-space:normal;margin-right:auto}[data-layout=theater] .th-top .dvr-global.on{flex-basis:100%;width:100%;justify-content:center}[data-layout=theater] .th-pills{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:calc(100% - 28px);border-radius:18px;gap:2px}[data-layout=theater] .th-pills a{text-align:center;padding:8px 4px;min-width:0;font-size:12px;white-space:normal}[data-layout=theater] main#main{padding-bottom:120px}[data-layout=catalog] .px-foot .dvr-global{order:5;max-width:100%;white-space:normal;flex-basis:100%}}
+/* One row cannot hold every section link, the status pill and the controls at
+   laptop widths: the pill was crushed to a letter and, narrower still, the bar
+   ran past the window. So the status gives up words first (the pill's tooltip
+   and the Appearance button's label keep them), then the search box narrows,
+   and below that the links take their own row. Only the narrowest classic
+   windows fold search to the button phones use. */
+/* Phones keep the recording chip and the Activity tab. */
+@media(max-width:640px){#activity.on{display:none}}
+@media(min-width:641px) and (max-width:899px){
+  [data-layout=theater] .th-top .activity{order:2;max-width:200px}
+  [data-layout=catalog] .px-foot .activity{order:1;flex-basis:auto;margin-left:auto}
+  [data-layout=catalog] .px-ctl{margin-left:0}
+}
+@media(min-width:641px) and (max-width:1859px){
+  :is(header.top,.th-top) .activitymore{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  :is(header.top,.th-top) .activity{flex-shrink:0;max-width:260px}
+}
+@media(min-width:641px) and (max-width:1679px){
+  :is(header.top,.th-top) .lookword{display:none}
+  :is(header.top,.th-top) .lookbtn{min-height:32px}
+}
+@media(min-width:641px) and (max-width:1439px){
+  .md-top .activitymore{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  .md-top .activity{flex-shrink:0;max-width:260px}
+}
+/* Meridian's rail has its own Search at these widths. */
+@media(min-width:641px) and (max-width:839px){
+  .md-top .md-appearance-label,.md-shell:not(.md-search-open) .md-top .search{display:none}
+  .md-top .lookbtn{min-height:44px}
+  [data-layout=meridian] .md-shell .md-top{column-gap:6px}
+}
+@media(min-width:1520px) and (max-width:1679px){
+  header.top .search{flex:1 1 0;min-width:120px}
+}
+@media(min-width:641px) and (max-width:1519px){
+  header.top{flex-wrap:wrap;row-gap:4px}
+  header.top nav{order:9;flex-basis:100%;flex-wrap:wrap}
+  header.top .search{flex:1 1 0;min-width:120px}
+}
+@media(min-width:641px) and (max-width:859px){
+  header.top{column-gap:10px}
+  header.top nav a{padding:8px 6px}
+  header.top .mobile-search{display:inline-flex;width:40px;align-items:center;justify-content:center;font-size:22px}
+  header.top:not(.search-open)>.search,header.top .pname{display:none}
+}
+/* Not Theater's television bar, which hides the status and the controls. */
+@media(min-width:900px) and (max-width:1279px) and (pointer),(min-width:1280px) and (max-width:1359px) and (hover:hover){
+  [data-layout=theater]{--th-top:100px;--th-lead:110px}
+  [data-layout=theater] .th-top{flex-wrap:wrap;align-content:center;row-gap:4px}
+  [data-layout=theater] .th-top .th-nav{order:9;flex-basis:100%}
+  [data-layout=theater] .th-top .search{flex:1 1 0;min-width:120px}
+  [data-layout=theater] .th-top .activity{max-width:200px}
+}
 
 /* Playback info (docs/clients/PLAYBACK-INFO-DESIGN.md §3, §3.1). One panel for
    the player and Live TV: docked beside the picture when at least 900 px of
@@ -4847,7 +4905,8 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
  [data-layout=marquee] .mq-side .mq-link{flex-direction:column;justify-content:center;gap:4px;min-height:56px;padding:6px 4px;font-size:11px;text-align:center}
  [data-layout=marquee] .mq-side .mq-link .mq-label{max-width:100%}
  [data-layout=marquee] .mq-side .mq-link svg{width:20px;height:20px}
- [data-layout=marquee] .mq-status .activity{font-size:11px;padding:4px 6px}
+ [data-layout=marquee] .mq-status .activity{font-size:11px;padding:4px}
+ [data-layout=marquee] .mq-status :is(.activitymore,.spin,.idledot){display:none}
  [data-layout=marquee] #main{padding:24px 24px 64px}
  [data-layout=marquee] .rowscroll{margin-right:-24px;padding-right:24px}
  [data-layout=marquee] .mq-detail .hero{margin:-24px -24px 24px}

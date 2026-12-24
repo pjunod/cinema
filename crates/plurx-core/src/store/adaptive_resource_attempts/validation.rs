@@ -36,7 +36,10 @@ impl<B: Backend> Backend for Fault<'_, B> {
     async fn attempt_read(&self, sql: String) -> Result<Vec<String>, StoreError> {
         self.store.attempt_read(sql).await
     }
-    async fn attempt_transaction(&self, mut sql: Vec<String>) -> Result<(), StoreError> {
+    async fn attempt_transaction(
+        &self,
+        mut sql: super::transactions::Statements,
+    ) -> Result<(), StoreError> {
         match &self.fault {
             TransactionFault::FinalAssertion => sql.push(schema::assertion("0")),
             TransactionFault::BeforeCommit { submitted, release } => {
