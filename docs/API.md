@@ -3796,11 +3796,18 @@ error, timestamps, and an optional recovery guard.
 
 A `verified` row has a finished replacement that is not committed yet. While
 something holds it, its `error` says what, and where the original film is if
-that is not at its own path. A later pass tries again by itself. Before the film
-is moved, these are decided again on every pass:
+that is not at its own path. A later pass tries again by itself. Until the
+replacement takes the film's place, these are decided again on every pass:
 
 - **The library is `off`:** the row and its working directory stay, and it
   continues when the mode is `manual` or `auto`. Off does not abandon it.
+- **The filesystem refuses renames that never replace a file**, as the Linux NFS
+  client is expected to: publishing there is not supported yet. Nothing is
+  moved: the film stays as it is, and the finished replacement stays in its
+  working directory and uses its space. Each pass asks again with an empty file
+  of its own, and reads neither the film nor the replacement. Such a library
+  should not convert automatically. Working directories there are not removed
+  automatically either.
 - **The film changed** (other bytes, size or modification time, or the file is
   gone): the row becomes `failed` with the reason and its working directory is
   removed. Storage that cannot be read, or a lost lease, only holds the row.
@@ -3813,10 +3820,14 @@ is moved, these are decided again on every pass:
   older build ignores that record, and removes it if it rewrites the manifest,
   so a mixed cluster errs towards keeping.
 
-Once the film has been moved, the publication finishes or is rolled back under
-its recorded choice, also while the library is `off`. If the published
-replacement fails its check before the deletion of the original has begun, the
-original is restored.
+A stop between moving the film aside and publishing its replacement leaves no
+film at the path. The next pass moves it back first, then decides as above.
+
+Once the replacement has taken the film's place, the publication finishes or is
+rolled back under its recorded choice, also while the library is `off`. If the
+published replacement fails its check before the deletion of the original has
+begun, the original is restored, and its catalogue row describes it again before
+the conversion becomes `failed`.
 
 `GET /api/v1/dv-conversions` has two shapes. With `?file_ids=` (comma
 separated, at most **256** ids and 6 KiB of raw input, each malformed token

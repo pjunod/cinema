@@ -3008,7 +3008,7 @@ impl JobManager {
                         // One that only waits for its library must not use up
                         // the slot's turn.
                         if self
-                            .hold_dv_conversion_while_off(&candidate, &file_lease)
+                            .hold_unmoved_dv_conversion(&candidate, &file_lease)
                             .await
                         {
                             let _ = file_lease.release().await;
@@ -3632,10 +3632,17 @@ impl JobManager {
                 }
                 Ok(crate::dv_disk::PublicationOutcome::SafelyRolledBack { reason }) => {
                     if let Err(error) = self
-                        .finish_dv_safe_rollback(&publisher, &file, loss, &reason)
+                        .finish_dv_safe_rollback(capacity, &publisher, &file, loss, &reason)
                         .await
                     {
-                        tracing::warn!(file_id, %error, "recording recovered Dolby Vision rollback");
+                        self.hold_dv_conversion(
+                            &publisher,
+                            &file,
+                            held_before,
+                            &format!("{reason}; recording the rollback: {error}"),
+                            loss,
+                        )
+                        .await;
                     }
                     return;
                 }
@@ -3860,10 +3867,17 @@ impl JobManager {
             Ok(crate::dv_disk::PublicationOutcome::Published(published)) => *published,
             Ok(crate::dv_disk::PublicationOutcome::SafelyRolledBack { reason }) => {
                 if let Err(error) = self
-                    .finish_dv_safe_rollback(&publisher, &file, loss, &reason)
+                    .finish_dv_safe_rollback(capacity, &publisher, &file, loss, &reason)
                     .await
                 {
-                    tracing::warn!(file_id, %error, "recording Dolby Vision publication rollback");
+                    self.hold_dv_conversion(
+                        &publisher,
+                        &file,
+                        held_before,
+                        &format!("{reason}; recording the rollback: {error}"),
+                        loss,
+                    )
+                    .await;
                 }
                 return;
             }
@@ -3893,8 +3907,8 @@ impl JobManager {
 
     /// Everything that can still change a verified conversion before its
     /// publication moves the film. `false` when it ended here; an error holds
-    /// the row for a later pass. Once anything has moved, the publication
-    /// finishes under the choice it recorded.
+    /// the row for a later pass. Once the replacement is published, it finishes
+    /// under the choice it recorded.
     async fn settle_verified_dv_conversion(
         &self,
         publisher: &PublicationStore<'_>,
@@ -3904,17 +3918,20 @@ impl JobManager {
         held_before: Option<&str>,
         loss: &CancellationToken,
     ) -> Result<bool, String> {
+        crate::dv_disk::return_unpublished_original(file, self.coordinator.node_id(), loss).await?;
         let conversion = crate::dv_disk::verified_conversion(file).await?;
         let mut keep_original = conversion.keep_original;
         if conversion.untouched {
-            if self
-                .dv_disk_mode_is_off(library_id)
-                .await
-                .map_err(|error| format!("reading the library's conversion mode: {error}"))?
+            if let Some(waits) = self
+                .unmoved_dv_conversion_waits(library_id, file, loss)
+                .await?
             {
-                return Err(DV_HELD_WHILE_OFF.to_owned());
+                return Err(waits.to_owned());
             }
-            if held_before == Some(DV_HELD_WHILE_OFF) {
+            if matches!(
+                held_before,
+                Some(DV_HELD_WHILE_OFF | DV_HELD_WITHOUT_EXCLUSIVE_RENAME)
+            ) {
                 publisher
                     .note_dv_conversion_held(file.id, None)
                     .await
@@ -3961,6 +3978,26 @@ impl JobManager {
         Ok(!self.dv_disk_modes().await?.contains_key(&library_id))
     }
 
+    /// Why a conversion that has moved nothing must wait, told without reading
+    /// the film or its replacement: a held row costs this on every pass.
+    async fn unmoved_dv_conversion_waits(
+        &self,
+        library_id: i64,
+        file: &MediaFile,
+        loss: &CancellationToken,
+    ) -> Result<Option<&'static str>, String> {
+        if self
+            .dv_disk_mode_is_off(library_id)
+            .await
+            .map_err(|error| format!("reading the library's conversion mode: {error}"))?
+        {
+            return Ok(Some(DV_HELD_WHILE_OFF));
+        }
+        Ok(crate::dv_disk::exclusive_rename_refused(file, loss)
+            .await?
+            .then_some(DV_HELD_WITHOUT_EXCLUSIVE_RENAME))
+    }
+
     /// Whether a row is already held for its library's mode, which only a pass
     /// that finds the mode changed takes back. It then needs no lease.
     async fn dv_conversion_stays_off(&self, candidate: &DvConversionCandidate) -> bool {
@@ -3973,19 +4010,14 @@ impl JobManager {
             )
     }
 
-    /// Hold a verified conversion that has moved nothing while its library is
-    /// Off. `false` leaves the candidate to a slot, which decides again.
-    async fn hold_dv_conversion_while_off(
+    /// Hold a verified conversion that has moved nothing and must wait for its
+    /// library. `false` leaves the candidate to a slot, which decides again.
+    async fn hold_unmoved_dv_conversion(
         &self,
         candidate: &DvConversionCandidate,
         lease: &ActiveJobLease,
     ) -> bool {
-        if candidate.state != DvConversionState::Verified
-            || !matches!(
-                self.dv_disk_mode_is_off(candidate.library_id).await,
-                Ok(true)
-            )
-        {
+        if candidate.state != DvConversionState::Verified {
             return false;
         }
         let (Ok(Some(file)), Ok(Some(ledger))) = (
@@ -4000,12 +4032,19 @@ impl JobManager {
         {
             return false;
         }
+        let loss = lease.loss_token();
+        let Ok(Some(waits)) = self
+            .unmoved_dv_conversion_waits(candidate.library_id, &file, &loss)
+            .await
+        else {
+            return false;
+        };
         self.hold_dv_conversion(
             &lease.publisher(self.store.as_ref()),
             &file,
             ledger.error.as_deref(),
-            DV_HELD_WHILE_OFF,
-            &lease.loss_token(),
+            waits,
+            &loss,
         )
         .await;
         true
@@ -4258,13 +4297,40 @@ impl JobManager {
         Ok(())
     }
 
+    /// End a row whose rollback put the original back. The catalogue is put
+    /// right first: a stop after that leaves a verified row whose manifest
+    /// repeats the rollback, and with it this step.
     async fn finish_dv_safe_rollback(
         &self,
+        capacity: &dyn crate::dv_disk::DvDiskCapacity,
         publisher: &PublicationStore<'_>,
         file: &MediaFile,
         loss: &CancellationToken,
         reason: &str,
     ) -> Result<(), StoreError> {
+        // A film removed from the library has no row to put right.
+        if let Some(current) = self.store.get_file(file.id).await? {
+            let film = crate::dv_disk::rolled_back_film(
+                capacity,
+                file,
+                &current,
+                self.coordinator.node_id(),
+                loss,
+            )
+            .await
+            .map_err(StoreError::Task)?;
+            if let Some(film) = film {
+                publisher
+                    .upsert_file(
+                        current.item_id,
+                        &file.path.to_string_lossy(),
+                        film.size,
+                        film.mtime,
+                        &film.probe,
+                    )
+                    .await?;
+            }
+        }
         let guarded = publisher.dv_recovery_guard(file.id).await?.is_some();
         if !publisher
             .mark_dv_conversion_failed(file.id, reason, clock_ms())
@@ -13578,13 +13644,19 @@ fn refit_keeps_el(title: &plurx_core::store::dv_refit_jobs::RefitTitle) -> bool 
 /// Why a verified conversion waits while its library's mode is Off.
 const DV_HELD_WHILE_OFF: &str = "Finished, but not published: the library's Dolby Vision conversion mode is Off. It continues when the mode is Manual or Automatic";
 
+/// Why a verified conversion waits on a filesystem that cannot refuse to
+/// replace a name.
+const DV_HELD_WITHOUT_EXCLUSIVE_RENAME: &str = "Finished, but not published: this library's filesystem refuses renames that never replace a file, and publishing there is not supported yet. The film is untouched, and the finished replacement is kept in its working directory";
+
 const DV_FIT_SUPERSEDED: &str = "the F+ fit or helper this replacement was made with is not shown to be current; retry the conversion";
 
 /// Whether `current`, the film's current F+ table, is the one a verified
-/// replacement was made under. An older manifest does not name its table, but
-/// that conversion was checked against the current one when it ended: a table
-/// that is older than the replacement is still that one. The minute allows for
-/// the clocks of the two hosts.
+/// replacement was made under. An older manifest does not name its table. The
+/// scratch still shows whether a fit was applied, which must agree with the
+/// table's verdict. A conversion that applied one was checked against the
+/// current table when it ended, so a table older than the replacement is that
+/// one: every publication of a table, also of the same curves, gives it a new
+/// creation time. The minute allows for the clocks of the two hosts.
 fn made_under_fit(
     conversion: &crate::dv_disk::VerifiedConversion,
     current: &plurx_core::store::dv_refit_jobs::RefitCurveTable,
@@ -13598,11 +13670,15 @@ fn made_under_fit(
                     && fit.helper_identity == title.helper_identity
             }
             None => {
-                current.created_at_ms
-                    < conversion
-                        .replacement_written
-                        .saturating_sub(60)
-                        .saturating_mul(1000)
+                let fitted =
+                    title.verdict == plurx_core::store::dv_refit_jobs::RefitVerdict::Fitted;
+                fitted == conversion.fitted_rpu
+                    && !refit_keeps_el(title)
+                    && current.created_at_ms
+                        < conversion
+                            .replacement_written
+                            .saturating_sub(60)
+                            .saturating_mul(1000)
             }
         }
 }

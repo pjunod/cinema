@@ -539,3 +539,31 @@ async fn a_manifest_of_an_older_build_is_not_taken_for_a_checked_one() {
     assert!(!read.publication_checked);
     assert_eq!(read.version, SCRATCH_OWNER_VERSION);
 }
+
+/// Also when the refusal only shows at the first move itself.
+#[tokio::test]
+async fn a_refused_exclusive_rename_moves_neither_film() {
+    let conversion = Conversion::new(true).await;
+    let loss = CancellationToken::new();
+    assert_eq!(
+        exclusive_rename_refused(&conversion.file, &loss).await,
+        Ok(false)
+    );
+    let refused = RefusedExclusiveRenames::below(conversion.source.parent().expect("folder"));
+    assert_eq!(
+        exclusive_rename_refused(&conversion.file, &loss).await,
+        Ok(true)
+    );
+    assert!(conversion.publish().await.is_err());
+    assert_eq!(
+        std::fs::read(&conversion.source).expect("film"),
+        conversion.original
+    );
+    assert_eq!(
+        std::fs::read(&conversion.paths.replacement).expect("replacement"),
+        conversion.replacement
+    );
+    drop(refused);
+    let outcome = conversion.publish().await.expect("published");
+    conversion.finish(true, outcome, "after the refusal").await;
+}

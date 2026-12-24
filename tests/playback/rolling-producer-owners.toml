@@ -3397,6 +3397,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Main 7dfcde82b merge: the effort's admitted opener jobs plus main's media-pool fence test task (4 -> 5).
 "crates/plurxd-media-core/src/dv_disk.rs" = 16
 "crates/plurxd-media-core/src/dv_disk/tests.rs" = 3
+"crates/plurxd-media-core/src/dv_disk/verified.rs" = 1
 "crates/plurxd-media-core/src/dv_runtime.rs" = 2
 "crates/plurxd-media-core/src/dv_segment.rs" = 12
 "crates/plurxd-media-core/src/dv_segment/window_run.rs" = 7

@@ -16,7 +16,8 @@ use capacity::{
 };
 pub use capacity::{ConversionError, DvDiskCapacity, ToolDemand};
 pub use verified::{
-    held_original, keep_verified_original, verified_conversion, verified_source_change, FitBasis,
+    exclusive_rename_refused, held_original, keep_verified_original, return_unpublished_original,
+    rolled_back_film, verified_conversion, verified_source_change, FitBasis, RolledBackFilm,
     VerifiedConversion,
 };
 
@@ -2876,44 +2877,8 @@ async fn rename_expected_noreplace_between(
                 "rename source no longer has the expected local identity",
             ));
         }
-        #[cfg(target_os = "macos")]
-        let renamed = unsafe {
-            libc::renameatx_np(
-                from_parent.raw_fd(),
-                from.as_ptr(),
-                to_parent.raw_fd(),
-                to.as_ptr(),
-                libc::RENAME_EXCL,
-            )
-        };
-        #[cfg(target_os = "linux")]
-        let renamed = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                from_parent.raw_fd(),
-                from.as_ptr(),
-                to_parent.raw_fd(),
-                to.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            ) as i32
-        };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let renamed = -1;
-        if renamed != 0 {
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "exclusive rename is unsupported on this platform",
-            ));
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            {
-                let error = io::Error::last_os_error();
-                return if error.kind() == io::ErrorKind::AlreadyExists {
-                    Ok(None)
-                } else {
-                    Err(error)
-                };
-            }
+        if !rename_noreplace_raw(from_parent.raw_fd(), &from, to_parent.raw_fd(), &to)? {
+            return Ok(None);
         }
         sync_rename_parents(&from_parent, &to_parent).map_err(|error| {
             io::Error::other(format!(
@@ -3029,6 +2994,10 @@ fn rename_noreplace_raw(
     to_parent: i32,
     to: &CString,
 ) -> io::Result<bool> {
+    #[cfg(any(test, feature = "test-support"))]
+    if exclusive_rename_refusal::applies_to(from_parent)? {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
     #[cfg(target_os = "macos")]
     let result = unsafe {
         libc::renameatx_np(
@@ -3341,6 +3310,8 @@ async fn drain_private_delete_anchor(
             DISCARD_PENDING_FILE,
             PUBLIC_PROOF_FILE,
             FAILED_PUBLISHED_FILE,
+            RENAME_PROBE_FILE,
+            RENAME_PROBE_MOVED_FILE,
         ]
         .into_iter()
         .any(|owned| private_delete_slot(owned, PrivateDeleteKind::File) == name);
@@ -4375,6 +4346,9 @@ async fn remove_flat_tree_expected(
 }
 
 const FAILED_PUBLISHED_FILE: &str = "failed-published.mkv";
+/// Empty files with which a publication asks for an exclusive rename.
+const RENAME_PROBE_FILE: &str = ".plurx-rename-probe";
+const RENAME_PROBE_MOVED_FILE: &str = ".plurx-rename-probe.moved";
 
 struct PublicationContext {
     scratch: OwnedScratch,
@@ -6778,6 +6752,11 @@ fn modified_seconds(metadata: &std::fs::Metadata) -> i64 {
         .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
         .unwrap_or(0)
 }
+
+#[cfg(all(unix, any(test, feature = "test-support")))]
+mod exclusive_rename_refusal;
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub use exclusive_rename_refusal::RefusedExclusiveRenames;
 
 #[cfg(any(test, feature = "test-support"))]
 mod recovery_guard_fixture;

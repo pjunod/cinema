@@ -4605,6 +4605,15 @@ struct VerifiedDvConversion {
 
 impl VerifiedDvConversion {
     async fn new(keep_original: bool) -> Self {
+        let (original, replacement) = crate::dv_disk::test_dv_media();
+        Self::with_replacement(keep_original, original, replacement).await
+    }
+
+    async fn with_replacement(
+        keep_original: bool,
+        original: Vec<u8>,
+        replacement: Vec<u8>,
+    ) -> Self {
         let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
         let media = crate::test_tempdir().expect("media");
         let artwork = crate::test_tempdir().expect("artwork");
@@ -4629,7 +4638,6 @@ impl VerifiedDvConversion {
             )
             .await
             .expect("retention setting");
-        let (original, replacement) = crate::dv_disk::test_dv_media();
         let source = media.path().join("movie.mkv");
         std::fs::write(&source, &original).expect("source");
         let modified = std::fs::metadata(&source)
@@ -4731,6 +4739,12 @@ impl VerifiedDvConversion {
                 panic!("rolled back: {reason}")
             }
         }
+    }
+
+    /// One look at every row, and the tick that starts again at the first.
+    async fn pass(&self) {
+        self.tick().await;
+        self.tick().await;
     }
 
     async fn tick(&self) {
@@ -4962,10 +4976,10 @@ async fn a_dv_conversion_waits_while_its_library_is_off() {
     conversion.assert_committed(false).await;
 }
 
-/// Its film is not at its own path: Off must not leave it like that, and the
-/// recorded choice stands.
+/// A stop after the film was staged leaves none at its path. It goes back,
+/// and what the settings say now is applied as if nothing had moved.
 #[tokio::test]
-async fn a_staged_dv_conversion_finishes_while_its_library_is_off() {
+async fn an_interrupted_dv_staging_is_undone_and_decided_again() {
     let conversion = VerifiedDvConversion::new(false).await;
     conversion.record_intent().await;
     std::fs::rename(
@@ -4974,6 +4988,76 @@ async fn a_staged_dv_conversion_finishes_while_its_library_is_off() {
     )
     .expect("staged");
     conversion.mode(DvConversionMode::Off).await;
+    conversion.pass().await;
+    let row = conversion.row().await;
+    assert_eq!(row.state, DvConversionState::Verified);
+    assert!(row.error.as_deref().is_some_and(|e| e.contains("Off")));
+    assert_eq!(
+        std::fs::read(&conversion.file.path).expect("film"),
+        conversion.original
+    );
+    conversion.mode(DvConversionMode::Manual).await;
+    conversion
+        .store
+        .put_setting(keys::LIBRARY_DV_DISK_KEEP_ORIGINAL, "true")
+        .await
+        .expect("keep from now on");
+    conversion.pass().await;
+    conversion.assert_committed(true).await;
+}
+
+/// The staging can have caught a film that had just been replaced, or its fit
+/// can be superseded before the next pass.
+#[tokio::test]
+async fn an_interrupted_dv_staging_does_not_hide_a_changed_film_or_fit() {
+    for changed_film in [true, false] {
+        let conversion = VerifiedDvConversion::new(false).await;
+        conversion.record_intent().await;
+        std::fs::remove_file(&conversion.file.path).expect("moved");
+        let mut film = conversion.original.clone();
+        if changed_film {
+            film.push(0);
+        } else {
+            conversion.change_manifest(|manifest| {
+                manifest.insert(
+                    "fit".to_owned(),
+                    serde_json::json!({
+                        "curve_digest": "a".repeat(64),
+                        "helper_identity": "b".repeat(64),
+                    }),
+                );
+            });
+        }
+        let staged = conversion.scratch().join("source.p7.original");
+        std::fs::write(&staged, &film).expect("staged");
+        std::fs::File::options()
+            .write(true)
+            .open(&staged)
+            .and_then(|staged| {
+                staged.set_modified(
+                    std::time::UNIX_EPOCH
+                        + Duration::from_secs(conversion.file.mtime.unsigned_abs()),
+                )
+            })
+            .expect("modified time");
+        conversion.tick().await;
+        let reason = if changed_film {
+            "the film changed"
+        } else {
+            "F+ fit"
+        };
+        conversion.assert_ended(reason, &film).await;
+    }
+}
+
+/// Once the replacement is the film, Off must not leave it half done, and the
+/// recorded choice stands.
+#[tokio::test]
+async fn a_published_dv_conversion_finishes_while_its_library_is_off() {
+    let conversion = VerifiedDvConversion::new(false).await;
+    conversion.record_intent().await;
+    conversion.publish().await;
+    conversion.mode(DvConversionMode::Off).await;
     conversion
         .store
         .put_setting(keys::LIBRARY_DV_DISK_KEEP_ORIGINAL, "true")
@@ -4981,6 +5065,147 @@ async fn a_staged_dv_conversion_finishes_while_its_library_is_off() {
         .expect("keep from now on");
     conversion.tick().await;
     conversion.assert_committed(false).await;
+}
+
+/// Linux NFS is expected to refuse exclusive renames. Nothing moves there, and
+/// a pass reads neither film: the fixture bound them as another node, so one
+/// that did would hash them and rewrite the manifest with its own binding.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dv_conversion_waits_where_exclusive_renames_are_refused() {
+    use std::os::unix::fs::MetadataExt;
+    let conversion = VerifiedDvConversion::new(false).await;
+    conversion.record_intent().await;
+    let manifest = conversion.scratch().join(".plurx-dv-owner.json");
+    let state = || {
+        let changed = |path: &std::path::Path| {
+            let metadata = std::fs::metadata(path).expect("file");
+            (metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
+        };
+        (
+            changed(&conversion.file.path),
+            changed(&conversion.scratch().join("replacement.mkv")),
+            changed(&manifest),
+            std::fs::read_dir(conversion.scratch())
+                .expect("scratch")
+                .count(),
+        )
+    };
+    let before = state();
+    let refused = crate::dv_disk::RefusedExclusiveRenames::below(conversion.media.path());
+    for _ in 0..2 {
+        conversion.pass().await;
+        let row = conversion.row().await;
+        assert_eq!(row.state, DvConversionState::Verified);
+        assert_eq!(row.error.as_deref(), Some(DV_HELD_WITHOUT_EXCLUSIVE_RENAME));
+        assert_eq!(state(), before, "nothing moved or was bound again");
+    }
+    drop(refused);
+    conversion.pass().await;
+    conversion.assert_committed(false).await;
+}
+
+/// The catalogue describes the replacement before the original is deleted, so
+/// a rollback after that has to describe the original again.
+#[tokio::test]
+async fn a_late_dv_rollback_describes_the_original_again() {
+    for keep_original in [true, false] {
+        let (film, _) = crate::dv_disk::test_dv_media();
+        // Still Profile 7, so a check of the published film fails.
+        let mut replacement = film.clone();
+        *replacement.last_mut().expect("byte") ^= 1;
+        replacement.push(0);
+        let conversion =
+            VerifiedDvConversion::with_replacement(keep_original, film, replacement).await;
+        if !keep_original {
+            conversion.record_intent().await;
+        }
+        let original = std::fs::metadata(&conversion.file.path).expect("original");
+        let scratch = conversion.scratch();
+        let moved = if keep_original {
+            conversion.media.path().join("movie.mkv.p7.orig")
+        } else {
+            scratch.join("source.p7.discard-pending")
+        };
+        std::fs::rename(&conversion.file.path, &moved).expect("original moved on");
+        std::fs::rename(scratch.join("replacement.mkv"), &conversion.file.path).expect("published");
+        conversion
+            .store
+            .upsert_file(
+                conversion.file.item_id,
+                conversion.file.path.to_str().expect("path"),
+                conversion.bytes,
+                conversion.file.mtime + 1,
+                &ProbeResult {
+                    container: Some("mkv".to_owned()),
+                    dolby_vision: DolbyVisionFacts {
+                        profile: Some(8),
+                        el_present: Some(false),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("catalogue update");
+        let described = || async {
+            conversion
+                .store
+                .get_file(conversion.file.id)
+                .await
+                .expect("read file")
+                .expect("file row")
+        };
+
+        // The files are restored, and the worker stops before the catalogue.
+        let stopped = CancellationToken::new();
+        let capacity = dv_disk_capacity(&conversion.jobs);
+        let outcome = crate::dv_disk::recover_published(
+            capacity.as_ref(),
+            &conversion.file,
+            conversion.jobs.coordinator.node_id(),
+            conversion.bytes,
+            &stopped,
+        )
+        .await
+        .expect("rolled back");
+        assert!(matches!(
+            outcome,
+            crate::dv_disk::PublicationOutcome::SafelyRolledBack { .. }
+        ));
+        stopped.cancel();
+        conversion
+            .jobs
+            .finish_dv_safe_rollback(
+                capacity.as_ref(),
+                &PublicationStore::unfenced(conversion.store.as_ref()),
+                &conversion.file,
+                &stopped,
+                "stopped",
+            )
+            .await
+            .expect_err("stopped");
+        assert_eq!(described().await.dolby_vision.profile, Some(8));
+        assert_eq!(
+            conversion.row().await.state,
+            DvConversionState::Verified,
+            "the row stays until the catalogue is right"
+        );
+
+        conversion.tick().await;
+        let row = described().await;
+        assert_eq!(row.dolby_vision.profile, Some(7));
+        assert_eq!(row.size, original.len() as i64);
+        assert_eq!(row.mtime, conversion.file.mtime);
+        crate::fragment_index_cluster::inspect_source(&row)
+            .await
+            .expect("playback accepts the restored film");
+        assert_eq!(conversion.row().await.state, DvConversionState::Failed);
+        assert_eq!(
+            std::fs::read(&conversion.file.path).expect("film"),
+            conversion.original
+        );
+    }
 }
 
 #[tokio::test]
@@ -5188,8 +5413,24 @@ fn a_verified_dv_replacement_is_matched_to_the_fit_it_was_made_under() {
             curve_digest: digest.into(),
             helper_identity: "helper".into(),
         }),
+        fitted_rpu: true,
         replacement_written: 1_000,
     };
+    // No fit applied: right for a refused title, wrong for a fitted one, as
+    // from a build that did not know fits.
+    let plain = crate::dv_disk::VerifiedConversion {
+        fitted_rpu: false,
+        ..made(None)
+    };
+    let refused = |reason: &str| {
+        let mut table = current(900_000, None, "refusal");
+        table.title.verdict = RefitVerdict::Refused;
+        table.title.reason = Some(reason.into());
+        table
+    };
+    assert!(!made_under_fit(&plain, &current(900_000, None, "fit")));
+    assert!(made_under_fit(&plain, &refused("content")));
+    assert!(!made_under_fit(&made(None), &refused("content")));
     for (conversion, table, matches) in [
         (made(Some("fit")), current(2_000_000, None, "fit"), true),
         (made(Some("fit")), current(1, None, "newer"), false),
@@ -5531,18 +5772,23 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
         .mark_dv_conversion_running(file_id, 80_000)
         .await
         .expect("running"));
-    assert!(store
-        .mark_dv_conversion_verified(file_id, Some("fel"), 60_000)
-        .await
-        .expect("verified"));
     let file = store
         .get_file(file_id)
         .await
         .expect("read file")
         .expect("stored file");
-    let intent = crate::dv_disk::prepare_test_published_recovery_guard(&file)
+    // The replacement is no film, so its check after publication fails.
+    let bytes = crate::dv_disk::prepare_test_verified_replacement(&file, b"profile eight", false)
         .await
-        .expect("real owned guarded scratch");
+        .expect("replacement");
+    assert!(store
+        .mark_dv_conversion_verified(file_id, Some("fel"), bytes)
+        .await
+        .expect("verified"));
+    let intent = crate::dv_disk::recovery_guard_intent(&file)
+        .await
+        .expect("manifest")
+        .expect("intent");
     assert!(store
         .begin_dv_recovery_guard(file_id, &intent.guard_id, &intent.recovery_path, 2,)
         .await
@@ -5553,11 +5799,25 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
         artwork.path().to_path_buf(),
     ));
     assert!(!jobs.dv_disk_capabilities.available);
+    let outcome = crate::dv_disk::publish_verified(
+        dv_disk_capacity(&jobs).as_ref(),
+        &file,
+        jobs.coordinator.node_id(),
+        &CancellationToken::new(),
+        bytes,
+    )
+    .await
+    .expect("rolled back");
+    assert!(matches!(
+        outcome,
+        crate::dv_disk::PublicationOutcome::SafelyRolledBack { .. }
+    ));
     jobs.finish_dv_safe_rollback(
+        dv_disk_capacity(&jobs).as_ref(),
         &PublicationStore::unfenced(store.as_ref()),
         &file,
         &CancellationToken::new(),
-        "simulate safe rollback after guard publication",
+        "rolled back after guard publication",
     )
     .await
     .expect("handoff guarded rollback to orphan cleanup");

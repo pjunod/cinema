@@ -19,6 +19,9 @@ pub struct VerifiedConversion {
     /// Written by a build whose publication was shown to complete.
     pub publication_checked: bool,
     pub fit: Option<FitBasis>,
+    /// The scratch holds the RPUs authored from an F+ fit. A conversion that
+    /// applied none, or that an older build made before fits, leaves none.
+    pub fitted_rpu: bool,
     /// When the replacement was last written, in Unix seconds.
     pub replacement_written: i64,
 }
@@ -47,6 +50,7 @@ async fn describe(scratch: &OwnedScratch) -> Result<VerifiedConversion, String> 
         keep_original,
         publication_checked: owner.publication_checked,
         fit: owner.fit.clone(),
+        fitted_rpu: child_exists(&scratch.directory, "RPU.fitted.bin").await?,
         replacement_written: replacement.local.identity.modified_seconds,
     })
 }
@@ -55,6 +59,177 @@ async fn describe(scratch: &OwnedScratch) -> Result<VerifiedConversion, String> 
 pub async fn verified_conversion(file: &MediaFile) -> Result<VerifiedConversion, String> {
     let paths = ConversionPaths::for_file(file)?;
     describe(&require_owned_scratch(&paths, file, None).await?).await
+}
+
+/// Whether this library's filesystem refuses a rename that never replaces a
+/// name, which every step of a publication needs. Asked with an empty file of
+/// our own in the scratch, so the film and its replacement are neither moved
+/// nor read. The caller holds the file's lease.
+#[cfg(unix)]
+pub async fn exclusive_rename_refused(
+    file: &MediaFile,
+    loss: &CancellationToken,
+) -> Result<bool, String> {
+    let paths = ConversionPaths::for_file(file)?;
+    let directory = require_owned_scratch(&paths, file, None).await?.directory;
+    if loss.is_cancelled() {
+        return Err("conversion lease was lost before asking for an exclusive rename".to_owned());
+    }
+    tokio::task::spawn_blocking(move || {
+        let folder = directory.raw_fd();
+        let from = CString::new(RENAME_PROBE_FILE)?;
+        let to = CString::new(RENAME_PROBE_MOVED_FILE)?;
+        let remove = |name: &CString| {
+            if unsafe { libc::unlinkat(folder, name.as_ptr(), 0) } == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::NotFound => Ok(()),
+                _ => Err(error),
+            }
+        };
+        // A stop can have left either name.
+        remove(&to)?;
+        let raw = unsafe {
+            libc::openat(
+                folder,
+                from.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        drop(unsafe { OwnedFd::from_raw_fd(raw) });
+        let renamed = rename_noreplace_raw(folder, &from, folder, &to);
+        remove(&from)?;
+        remove(&to)?;
+        match renamed {
+            Ok(_) => Ok(false),
+            Err(error)
+                if error.kind() == io::ErrorKind::Unsupported
+                    || matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+                    ) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    })
+    .await
+    .map_err(|error| format!("joining the exclusive-rename check: {error}"))?
+    .map_err(|error: io::Error| format!("checking for exclusive renames: {error}"))
+}
+
+#[cfg(not(unix))]
+pub async fn exclusive_rename_refused(
+    _file: &MediaFile,
+    _loss: &CancellationToken,
+) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// Put a film back that a stopped publication had moved into the scratch
+/// before any replacement took its place, so that the publication is decided
+/// from the start. Whatever film that is goes back: a changed one is told by
+/// the check that follows. `false` when there is none.
+pub async fn return_unpublished_original(
+    file: &MediaFile,
+    node_id: &str,
+    loss: &CancellationToken,
+) -> Result<bool, String> {
+    let paths = ConversionPaths::for_file(file)?;
+    let mut scratch = require_owned_scratch(&paths, file, None).await?;
+    let directory = scratch.directory.clone();
+    let folder = open_parent(&file.path, "media source").await?;
+    let film = path_child_name(&file.path, "media source")?;
+    if scratch.owner.rollback_reason.is_some()
+        || scratch.owner.discard_pending
+        || !child_exists(&directory, "source.p7.original").await?
+        || !child_exists(&directory, "replacement.mkv").await?
+        || child_exists(&folder, &film).await?
+    {
+        return Ok(false);
+    }
+    let staged = child_identity(&directory, "source.p7.original").await?;
+    if loss.is_cancelled() {
+        return Err("conversion lease was lost before returning the staged film".to_owned());
+    }
+    let returned = rename_expected_noreplace_between(
+        &directory,
+        "source.p7.original",
+        &staged,
+        &folder,
+        &film,
+    )
+    .await?
+    .ok_or("another film appeared while the staged one was returned")?;
+    let recorded = &scratch.owner.source.local;
+    if recorded.node_id == node_id && recorded.identity == staged {
+        scratch.owner.source.rebaseline(node_id, returned);
+        write_scratch_owner(&directory, &scratch.owner).await?;
+    }
+    Ok(true)
+}
+
+/// What the catalogue must say about a film that a rollback put back.
+pub struct RolledBackFilm {
+    pub size: i64,
+    pub mtime: i64,
+    pub probe: ProbeResult,
+}
+
+/// Describe the restored film, or `None` when `described`, its catalogue row,
+/// already does. The row describes the replacement if the rollback came after
+/// the catalogue update.
+pub async fn rolled_back_film(
+    capacity: &dyn DvDiskCapacity,
+    file: &MediaFile,
+    described: &MediaFile,
+    node_id: &str,
+    loss: &CancellationToken,
+) -> Result<Option<RolledBackFilm>, String> {
+    let paths = ConversionPaths::for_file(file)?;
+    let owner = require_owned_scratch(&paths, file, None).await?.owner;
+    let restored = owner
+        .rollback_restore
+        .ok_or("the manifest names no restored film")?;
+    let folder = open_parent(&file.path, "media source").await?;
+    let name = path_child_name(&file.path, "media source")?;
+    let (film, _) = bind_expected_content(
+        None,
+        &folder,
+        &name,
+        &restored,
+        node_id,
+        loss,
+        "restored film",
+    )
+    .await?;
+    let size = i64::try_from(film.content.size).map_err(|_| "film is too large".to_owned())?;
+    let mtime = film.local.modified_seconds;
+    if described.size == size
+        && described.mtime == mtime
+        && described.dolby_vision.profile != Some(8)
+    {
+        return Ok(None);
+    }
+    let probe = probe_bound(
+        &film,
+        &file.path,
+        "restored film",
+        loss,
+        try_admit_probe(capacity).await,
+    )
+    .await?;
+    if loss.is_cancelled() {
+        return Err("conversion lease was lost while describing the restored film".to_owned());
+    }
+    Ok(Some(RolledBackFilm { size, mtime, probe }))
 }
 
 /// Why the film is no longer the one an untouched conversion was made from,
