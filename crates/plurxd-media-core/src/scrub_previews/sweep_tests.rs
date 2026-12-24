@@ -717,8 +717,8 @@ async fn a_root_without_room_does_not_hold_up_files_on_another() {
     let store = Arc::clone(&fixture.sweep.deps.store);
     crate::background_jobs::settle_read_lease(&store, &reader, None, true).await;
     fixture.sweep.taken.clear();
-    for (due, _) in &mut fixture.sweep.aside {
-        *due = Instant::now();
+    for aside in &mut fixture.sweep.aside {
+        aside.due = Instant::now();
     }
     assert!(turns_until(&mut fixture, 2).await);
     assert!(previews.held(&newer).await.is_some());
@@ -736,7 +736,15 @@ async fn files_passed_over_are_looked_at_again_once_their_root_has_room() {
         .insert(root, Instant::now() + Duration::from_secs(60));
     assert!(!turns_until(&mut fixture, 1).await);
     assert!(fixture.sweep.passed_over);
+    assert!(
+        fixture
+            .sweep
+            .rewalk_at
+            .is_some_and(|at| at > Instant::now()),
+        "a root that stays full does not cost a walk on every turn"
+    );
     fixture.sweep.taken.clear();
+    fixture.sweep.rewalk_at = Some(Instant::now());
     assert!(turns_until(&mut fixture, 1).await);
 }
 
@@ -748,7 +756,10 @@ async fn a_file_a_viewer_opens_is_not_held_back_by_its_root_and_keeps_its_place(
     stopped_after_a_sheet(&mut fixture).await;
     let build = fixture.sweep.build.take().expect("begun");
     let ready = build.stored.manifest.ready_tiles;
-    fixture.sweep.put_aside(build, Duration::from_secs(60));
+    fixture
+        .sweep
+        .put_aside(build, Duration::from_secs(60))
+        .await;
     let root = fixture.sweep.root_of(&fixture.file.clone()).await;
     fixture
         .sweep
@@ -762,5 +773,57 @@ async fn a_file_a_viewer_opens_is_not_held_back_by_its_root_and_keeps_its_place(
     assert_eq!(build.stored.manifest.ready_tiles, ready);
     assert!(fixture.sweep.aside.is_empty());
     fixture.sweep.build = Some(build);
+    assert!(turns_until(&mut fixture, 1).await);
+}
+
+#[tokio::test]
+async fn sets_a_viewer_wants_on_a_closed_root_leave_turns_for_other_roots() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let (_other, newer) = second_library(&fixture).await;
+    stopped_after_a_sheet(&mut fixture).await;
+    let mut build = fixture.sweep.build.take().expect("begun");
+    // The walk may have begun with either file; the refusal is per root.
+    let own = fixture.sweep.root_of(&build.file.clone()).await;
+    build.wanted = true;
+    let begun = build.file.id;
+    fixture.sweep.put_aside(build, Duration::ZERO).await;
+    fixture
+        .sweep
+        .closed
+        .insert(own, Instant::now() + Duration::from_secs(60));
+    assert!(fixture.sweep.due_aside().is_none(), "its root is closed");
+    assert!(turns_until(&mut fixture, 1).await, "the other root goes on");
+    let other = if begun == newer.id {
+        &fixture.file
+    } else {
+        &newer
+    };
+    assert!(fixture.sweep.deps.previews.held(other).await.is_some());
+    // Open again, it goes before anything nobody asked for.
+    fixture.sweep.closed.clear();
+    assert_eq!(
+        fixture.sweep.due_aside().map(|build| build.file.id),
+        Some(begun)
+    );
+}
+
+#[tokio::test]
+async fn a_set_whose_sheets_were_removed_while_it_waited_is_begun_again() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    stopped_after_a_sheet(&mut fixture).await;
+    let build = fixture.sweep.build.take().expect("begun");
+    let dir = build.dir.clone();
+    fixture.sweep.put_aside(build, Duration::ZERO).await;
+    remove(&dir).await.expect("evicted");
+    for _ in 0..3 {
+        fixture.sweep.turn(&CancellationToken::new()).await;
+        for (_, due) in &mut fixture.sweep.later {
+            *due = Instant::now();
+        }
+    }
     assert!(turns_until(&mut fixture, 1).await);
 }

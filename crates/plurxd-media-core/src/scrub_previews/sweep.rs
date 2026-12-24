@@ -15,6 +15,8 @@
 //! readers make way for it as they do for a subtitle a viewer picked. A file
 //! another node holds a set for is left to that node. A file whose root has no
 //! room is put aside with what it has, and files on other roots go on.
+//! Nobody waits for a picture, so either class leaves when a viewer waits for
+//! any other read of the root.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -40,7 +42,7 @@ use crate::fragment_admission::FragmentAdmission;
 /// How long one run keeps the background lane.
 const RUN: Duration = Duration::from_secs(20);
 /// How long the lane is then free. Job workers that only try the lane slow
-/// down to one try in 30 s, so each of them finds it free between two runs.
+/// down to about one try in 30 s, so nearly every try finds it free.
 const GAP: Duration = Duration::from_secs(30);
 /// The same between runs for a file a viewer opened.
 const WANTED_GAP: Duration = Duration::from_secs(8);
@@ -51,7 +53,8 @@ const REST: Duration = Duration::from_secs(60);
 /// The whole library is walked again this often, for replaced files.
 const FULL_WALK: Duration = Duration::from_secs(6 * 60 * 60);
 /// The lease outlives a run, the frame it ends on and the sheet it writes.
-const LEASE: Duration = Duration::from_secs(90);
+/// Kept short: after a crash it holds back jobs on the root until it lapses.
+const LEASE: Duration = Duration::from_secs(45);
 /// A frame that takes longer comes from storage that is not answering.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 /// A stopped child is gone well within this. One that is not hangs in the
@@ -153,6 +156,9 @@ enum Ended {
     SourceTaken,
     /// The playback cache has no room for another sheet.
     Full,
+    /// What it knew is out of date: the row changed or its sheets were
+    /// removed. The file is looked at again.
+    Stale,
     /// The file changed, went away or stopped answering. Nothing is noted.
     Dropped(&'static str),
     /// The file cannot be decoded.
@@ -178,6 +184,13 @@ enum Room {
     Unknown,
 }
 
+/// A set waiting for room on its root.
+struct Aside {
+    due: Instant,
+    root: PathBuf,
+    build: Box<Build>,
+}
+
 struct Sweep {
     deps: SweepDeps,
     build: Option<Box<Build>>,
@@ -195,12 +208,15 @@ struct Sweep {
     full: bool,
     later: VecDeque<(i64, Instant)>,
     elsewhere: HashMap<(i64, String), Instant>,
-    /// Sets waiting for room on their root, with when to try again.
-    aside: Vec<(Instant, Box<Build>)>,
-    /// Roots that had no room, until when the walk passes over their files.
+    aside: Vec<Aside>,
+    /// Roots that had no room for an idle reader, and until when that holds.
     taken: HashMap<PathBuf, Instant>,
-    /// The walk passed over a file of such a root since it last started.
+    /// The same for a file a viewer opened.
+    closed: HashMap<PathBuf, Instant>,
+    /// The walk passed over a file since it last started.
     passed_over: bool,
+    /// When to walk again for files passed over.
+    rewalk_at: Option<Instant>,
     library_roots: Vec<PathBuf>,
 }
 
@@ -220,7 +236,9 @@ impl Sweep {
             elsewhere: HashMap::new(),
             aside: Vec::new(),
             taken: HashMap::new(),
+            closed: HashMap::new(),
             passed_over: false,
+            rewalk_at: None,
             library_roots: Vec::new(),
         }
     }
@@ -230,7 +248,13 @@ impl Sweep {
     async fn turn(&mut self, shutdown: &CancellationToken) -> (Duration, bool) {
         if !self.deps.host.enabled().await {
             self.set_building(None);
-            self.build = None;
+            self.set_waiting(None);
+            if self.build.take().is_some() || !self.aside.is_empty() {
+                self.aside.clear();
+                // Their files are behind the walk.
+                self.passed_over = true;
+                self.rewalk_at = Some(Instant::now());
+            }
             return (REST, false);
         }
         if !self.deps.transcode.pretranscode_worker_idle() {
@@ -239,13 +263,20 @@ impl Sweep {
         }
         // A file someone is about to scrub goes before one nobody opened. The
         // sheets already written stay and are resumed later.
-        let urgent = !super::locked(&self.deps.previews.wanted).is_empty();
+        let asked = !super::locked(&self.deps.previews.wanted).is_empty();
+        let now = Instant::now();
+        let urgent = asked
+            || self
+                .aside
+                .iter()
+                .any(|aside| aside.build.wanted && self.ready_at(aside) <= now);
         if urgent && self.build.as_ref().is_some_and(|build| !build.wanted) {
             if let Some(build) = self.build.take() {
-                self.put_aside(build, GAP);
+                // Its root has room, so it goes on right after.
+                self.put_aside(build, Duration::ZERO).await;
             }
         }
-        if self.build.is_none() && !urgent {
+        if self.build.is_none() && !asked {
             self.build = self.due_aside();
         }
         // A peer may have picked the same file before either had a sheet.
@@ -261,7 +292,7 @@ impl Sweep {
                 Ok(Pick::Build(build)) => self.build = Some(build),
                 Ok(Pick::More) => return (Duration::from_millis(200), false),
                 Ok(Pick::Nothing) => {
-                    let next = self.aside.iter().map(|(due, _)| *due).min();
+                    let next = self.aside.iter().map(|aside| self.ready_at(aside)).min();
                     let wait =
                         next.map_or(REST, |due| due.saturating_duration_since(Instant::now()));
                     if next.is_none() {
@@ -300,10 +331,16 @@ impl Sweep {
             Ended::SourceTaken => {
                 // Other roots may have room, so this one alone waits.
                 let root = self.root_of(&build.file).await;
-                self.taken.insert(root, Instant::now() + BUSY);
-                self.put_aside(build, BUSY);
+                let until = Instant::now() + BUSY;
+                if build.wanted {
+                    self.closed.insert(root.clone(), until);
+                }
+                self.taken.insert(root, until);
+                self.put_aside(build, BUSY).await;
+                self.set_building(None);
                 return (WANTED_GAP, false);
             }
+            Ended::Stale => self.look_again(&build, GAP),
             Ended::Finished => {
                 self.deps
                     .previews
@@ -312,6 +349,10 @@ impl Sweep {
                 tracing::debug!(target: "plurxd::scrub_previews", file_id,
                     tiles = build.stored.manifest.tile_count, bytes = build.stored.bytes,
                     "scrub preview set finished");
+                // Its root had room, so files passed over there may have it.
+                if self.passed_over {
+                    self.rewalk_at = Some(Instant::now());
+                }
             }
             Ended::Full => self.full |= !build.wanted,
             Ended::Dropped(reason) => {
@@ -338,14 +379,39 @@ impl Sweep {
     }
 
     /// Keep a set, with its unfinished sheet, until its root may have room.
-    fn put_aside(&mut self, build: Box<Build>, wait: Duration) {
-        if self.aside.len() < ASIDE_MAX {
-            self.aside.push((Instant::now() + wait, build));
-        } else if build.wanted {
+    async fn put_aside(&mut self, build: Box<Build>, wait: Duration) {
+        if self.aside.len() >= ASIDE_MAX {
+            self.look_again(&build, wait);
+            return;
+        }
+        let root = self.root_of(&build.file).await;
+        self.aside.push(Aside {
+            due: Instant::now() + wait,
+            root,
+            build,
+        });
+    }
+
+    /// Start over with a file, from the sheets it has.
+    fn look_again(&mut self, build: &Build, wait: Duration) {
+        if build.wanted {
             self.deps.previews.want(build.file.id);
         } else {
             self.look_later(build.file.id, wait);
         }
+    }
+
+    /// When a set put aside may be tried: one try per root at a time, or a
+    /// few of them on one root would leave no turn for the others.
+    fn ready_at(&self, aside: &Aside) -> Instant {
+        let refused = if aside.build.wanted {
+            &self.closed
+        } else {
+            &self.taken
+        };
+        refused
+            .get(&aside.root)
+            .map_or(aside.due, |until| aside.due.max(*until))
     }
 
     /// The set put aside that is due, one a viewer wants first.
@@ -355,10 +421,10 @@ impl Sweep {
             .aside
             .iter()
             .enumerate()
-            .filter(|(_, (due, _))| *due <= now)
-            .min_by_key(|(_, (due, build))| (!build.wanted, *due))
+            .filter(|(_, aside)| self.ready_at(aside) <= now)
+            .min_by_key(|(_, aside)| (!aside.build.wanted, aside.due))
             .map(|(at, _)| at)?;
-        Some(self.aside.swap_remove(next).1)
+        Some(self.aside.swap_remove(next).build)
     }
 
     /// The library root a file is under, or its folder when none is known.
@@ -400,8 +466,14 @@ impl Sweep {
     }
 
     fn look_later(&mut self, file_id: i64, after: Duration) {
-        if self.later.len() < 256 && !self.later.iter().any(|(id, _)| *id == file_id) {
+        if self.later.iter().any(|(id, _)| *id == file_id) {
+            return;
+        }
+        if self.later.len() < 256 {
             self.later.push_back((file_id, Instant::now() + after));
+        } else {
+            self.passed_over = true;
+            self.rewalk_at.get_or_insert(Instant::now() + REWALK);
         }
     }
 
@@ -447,8 +519,7 @@ impl Sweep {
         if self.before.is_none() {
             let now = Instant::now();
             let due = now >= self.full_walk_at;
-            // Files were passed over, and their roots may have room again.
-            let again = self.passed_over && self.taken.values().all(|until| *until <= now);
+            let again = self.rewalk_at.is_some_and(|at| at <= now);
             let full = due || again;
             let newest = self.deps.store.video_files_before(i64::MAX, 1).await?;
             let newest = newest.first().map_or(0, |file| file.id);
@@ -460,10 +531,11 @@ impl Sweep {
             self.before = Some(i64::MAX);
             if full {
                 self.passed_over = false;
-                self.full_walk_at = now + FULL_WALK;
+                self.rewalk_at = None;
                 self.library_roots.clear();
             }
             if due {
+                self.full_walk_at = now + FULL_WALK;
                 self.tidy().await;
             }
         }
@@ -497,7 +569,7 @@ impl Sweep {
         self.page.clear();
         self.covered = self.newest_seen;
         if self.passed_over {
-            self.full_walk_at = self.full_walk_at.min(Instant::now() + REWALK);
+            self.rewalk_at.get_or_insert(Instant::now() + REWALK);
         }
     }
 
@@ -541,14 +613,14 @@ impl Sweep {
         if let Some(at) = self
             .aside
             .iter()
-            .position(|(_, held)| held.file.id == file.id)
+            .position(|aside| aside.build.file.id == file.id)
         {
             if wanted {
-                self.aside[at].1.wanted = true;
-                if same_revision(&self.aside[at].1.file, &file) {
-                    return Look::Take(self.aside.swap_remove(at).1);
+                let mut build = self.aside.swap_remove(at).build;
+                if same_revision(&build.file, &file) {
+                    build.wanted = true;
+                    return Look::Take(build);
                 }
-                self.aside.swap_remove(at);
             } else {
                 return Look::Skip;
             }
@@ -713,7 +785,7 @@ impl Sweep {
             // A file whose row changed can never register; the rest waits.
             return match store.get_file(build.file.id).await {
                 Ok(Some(now)) if same_revision(&now, &build.file) => Ended::SourceTaken,
-                Ok(_) => Ended::Dropped("the file changed"),
+                Ok(_) => Ended::Stale,
                 Err(_) => Ended::Busy,
             };
         };
@@ -738,7 +810,7 @@ impl Sweep {
         let ready = build.stored.manifest.ready_tiles;
         let on_disk = read_manifest(&build.dir).await;
         if ready > 0 && on_disk.is_none_or(|stored| stored.manifest.ready_tiles != ready) {
-            return Ended::Dropped("its finished sheets were removed");
+            return Ended::Stale;
         }
         let Ok(fence) = crate::source_fence::open_source_playback_fence(&build.file, None).await
         else {

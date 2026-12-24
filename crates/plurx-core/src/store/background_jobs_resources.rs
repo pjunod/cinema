@@ -259,19 +259,64 @@ pub(crate) fn analysis_blocks(resource: &str, now: &str) -> String {
         preparation_blocks(resource, now)
     )
 }
-/// What keeps an idle reader away: playback, viewer preparation, and a root or
-/// limited domain whose reader slots are all held. Queued work does not: a busy
-/// library always has some, and a job takes its slot beside the idle reader,
-/// which then leaves if that was the last one. Another idle reader is refused
-/// at registration only ([`idle_reader_present`]), so two of them never stop
-/// each other.
+/// What keeps an idle reader away: playback, viewer preparation, a read some
+/// viewer waits for, and a root or limited domain whose maintenance slots are
+/// all held. Queued maintenance does not: a busy library always has some, and
+/// a job takes its slot beside the idle reader, which then leaves if that was
+/// the last one. Another idle reader is refused at registration only
+/// ([`idle_reader_present`]), so two of them never stop each other.
 fn idle_blocks(resource: &str, now: &str) -> String {
     let node = "json_extract($1,'$.lease.owner_node_id')";
     format!(
         "({resource} LIKE 'source_io%' AND ({} OR {} OR {}))",
         analysis_blocks(resource, now),
-        super::source_leases::source_holders(resource, node, now),
+        viewer_demand(resource),
         super::source_leases::maintenance_reader(resource, node, now),
+    )
+}
+/// A viewer waits for an analysis or a job on this root that has not ended,
+/// whether or not it holds the source now: it may be what a sweep displaced.
+/// Driven from the few waiters, never from the queue.
+fn viewer_demand(resource: &str) -> String {
+    let live = live_job_interest!(
+        "demanded.id",
+        "demanded.fence",
+        "json_extract($1,'$.now_ms')",
+        current
+    );
+    // As in the other windows, work whose root is unknown may read any root.
+    let overlaps = format!(
+        "(needed.resource_key={resource} OR needed.resource_key='source_io' OR {resource}='source_io')"
+    );
+    format!(
+        "(EXISTS(SELECT 1 FROM background_job_waiters viewer CROSS JOIN analysis_requests demanded ON demanded.request_id=viewer.job_id
+            CROSS JOIN analysis_required_resources needed ON needed.request_id=demanded.request_id
+            WHERE viewer.request_scope='playback-analysis' AND viewer.state='pending' AND viewer.deadline_ms>json_extract($1,'$.now_ms')
+              AND demanded.state IN ('queued','running') AND {overlaps})
+          OR EXISTS(SELECT 1 FROM background_job_waiters viewer CROSS JOIN background_jobs demanded ON demanded.id=viewer.job_id
+            CROSS JOIN background_job_required_resources needed ON needed.job_id=demanded.id
+            WHERE viewer.state IN ('pending','awaiting_hydration') AND viewer.consumer_kind IN
+                ('playback_fragment','playback_qualification','background_delivery','subtitle_translation','subtitle_translation_range','subtitle_source')
+              AND demanded.state IN ('queued','running') AND {overlaps} AND {live}))"
+    )
+}
+/// The seek bar pictures of a file a viewer opened. They displace maintenance
+/// like any viewer preparation, but nobody waits for them, so they give way to
+/// every read a viewer does wait for and never count against one.
+const SCRUB_READ: &str = "scrub-read";
+fn is_scrub_read(owner: &BackgroundSourceOwner) -> bool {
+    matches!(owner, BackgroundSourceOwner::ReadAttestation { lease, .. }
+        if lease.resource.starts_with("scrub-read:"))
+}
+/// What stops a scrub read: playback, a read some viewer waits for, and any
+/// other viewer preparation.
+fn scrub_read_blocks(resource: &str, now: &str) -> String {
+    format!(
+        "({resource} LIKE 'source_io%' AND ({} OR {} OR EXISTS(SELECT 1 FROM source_leases prep JOIN source_lease_effective_resources prep_key ON prep_key.lease_id=prep.lease_id
+           WHERE prep.owner_kind='lease' AND prep.phase!='paused' AND prep.work_id NOT LIKE 'scrub-read:%' AND prep.expires_at_ms>{now}
+             AND (prep_key.resource_key={resource} OR prep_key.resource_key='source_io' OR {resource}='source_io'))))",
+        foreground_blocks(resource, now),
+        viewer_demand(resource),
     )
 }
 /// Another live idle reader is on this root: one per root across the cluster.
@@ -283,11 +328,13 @@ fn idle_reader_present(resource: &str, now: &str) -> String {
     )
 }
 /// What stops this background owner's source service: foreground playback
-/// for every owner, live viewer preparation for analysis and jobs, and
-/// everything else for an idle reader.
+/// for every owner, live viewer preparation for analysis and jobs, and what
+/// [`scrub_read_blocks`] and [`idle_blocks`] add for the preview sweep.
 fn background_blocks(owner: &BackgroundSourceOwner, resource: &str, now: &str) -> String {
     if matches!(owner, BackgroundSourceOwner::IdleReader { .. }) {
         idle_blocks(resource, now)
+    } else if is_scrub_read(owner) {
+        scrub_read_blocks(resource, now)
     } else if matches!(
         owner,
         BackgroundSourceOwner::Analysis { .. } | BackgroundSourceOwner::Job { .. }
@@ -2797,6 +2844,91 @@ mod source_tests {
             "and goes on after the run"
         );
     }
+    fn preparation(store: &SourceSql, resource: &str) -> BackgroundSourceOwner {
+        store
+            .0
+            .lock()
+            .expect("connection")
+            .execute(
+                "INSERT INTO job_leases VALUES(?1,'worker',1,1,60000,1000)",
+                [resource],
+            )
+            .expect("preparation lease");
+        BackgroundSourceOwner::ReadAttestation {
+            lease: crate::cluster::coordination::Lease {
+                resource: resource.into(),
+                owner_node_id: "worker".into(),
+                fence: 1,
+                revision: 1,
+                expires_at_unix_ms: 60_000,
+            },
+            file_id: 1,
+            source_size: 100,
+            source_mtime: 1,
+        }
+    }
+    /// Nobody waits for a picture, so a subtitle a viewer picks is admitted
+    /// beside the pictures on a one-reader root, and the pictures leave.
+    #[tokio::test]
+    async fn wanted_pictures_never_refuse_another_viewers_preparation() {
+        let store = fixture();
+        set_readers(&store, 1);
+        let pictures = preparation(&store, "scrub-read:worker:0");
+        assert!(register_background_custody(&store, pictures.clone(), 1000)
+            .await
+            .expect("pictures")
+            .is_some());
+        let second = preparation(&store, "scrub-read:worker:1");
+        assert!(
+            register_background_custody(&store, second, 1000)
+                .await
+                .expect("second pictures")
+                .is_none(),
+            "pictures still count each other"
+        );
+        let subtitle = preparation(&store, "subtitle-read-attest:worker:0");
+        assert!(register_background_custody(&store, subtitle.clone(), 1001)
+            .await
+            .expect("subtitle")
+            .is_some());
+        assert!(background_may_continue(&store, subtitle, 1002)
+            .await
+            .expect("subtitle authority"));
+        assert!(!background_may_continue(&store, pictures, 1002)
+            .await
+            .expect("pictures authority"));
+    }
+    /// A viewer waits for an analysis that still has to start. Neither sweep
+    /// class may keep it from the source, even below the reader limit.
+    #[tokio::test]
+    async fn the_sweep_leaves_when_a_viewer_waits_for_an_analysis() {
+        let store = fixture();
+        let pictures = preparation(&store, "scrub-read:worker:0");
+        assert!(register_background_custody(&store, pictures.clone(), 1000)
+            .await
+            .expect("pictures")
+            .is_some());
+        assert!(background_may_continue(&store, pictures.clone(), 1001)
+            .await
+            .expect("pictures authority"));
+        store.0.lock().expect("connection").execute_batch("INSERT INTO analysis_requests(request_id,state,updated_at_ms,file_id,component) VALUES('awaited','queued',1000,1,'fragment_index');
+            INSERT INTO background_job_waiters(request_scope,request_id,state,job_id,deadline_ms) VALUES('playback-analysis','viewer','pending','awaited',5000);").expect("awaited analysis");
+        assert!(!background_may_continue(&store, pictures.clone(), 1002)
+            .await
+            .expect("pictures authority"));
+        assert!(
+            register_background_custody(&store, idle_reader(&store, 0), 1002)
+                .await
+                .expect("idle admission")
+                .is_none()
+        );
+        assert!(
+            background_may_continue(&store, pictures, 5001)
+                .await
+                .expect("pictures authority"),
+            "a viewer who gave up holds nothing back"
+        );
+    }
     #[tokio::test]
     async fn an_idle_reader_yields_to_playback() {
         let store = fixture();
@@ -3617,7 +3749,7 @@ pub fn background_owner_key(owner: &BackgroundSourceOwner) -> Result<String, Sto
             let classes: &[&str] = if matches!(owner, BackgroundSourceOwner::IdleReader { .. }) {
                 &["idle-read"]
             } else {
-                &["subtitle-read-attest", "scrub-read"]
+                &["subtitle-read-attest", SCRUB_READ]
             };
             if !identifier(&lease.owner_node_id)
                 || !classes.iter().any(|class| {
@@ -3740,13 +3872,19 @@ pub(super) async fn register_background_custody<T: QueueSql>(
             "paused",
         )
     } else {
-        (foreground_blocks("required.resource_key", now), "active")
+        (
+            background_blocks(&owner, "required.resource_key", now),
+            "active",
+        )
     };
     // Viewer preparation outranks analysis and jobs: those holders yield to
     // it (see `preparation_blocks`) instead of refusing it. Offline packages
-    // keep their ordinary admission.
-    let outranked = if kind == "lease" {
+    // keep their ordinary admission. A preparation also outranks a scrub read,
+    // which leaves within its next look; scrub reads count each other.
+    let outranked = if is_scrub_read(&owner) {
         " AND held.owner_kind NOT IN ('analysis','job')"
+    } else if kind == "lease" {
+        " AND held.owner_kind NOT IN ('analysis','job') AND held.work_id NOT LIKE 'scrub-read:%'"
     } else {
         ""
     };

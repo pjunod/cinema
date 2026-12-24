@@ -3266,8 +3266,7 @@ async fn scrub_previews(state: &AppState) -> DeveloperEnableItem {
             " Waiting: a viewer or another background job is using this server."
         }
         Some(crate::scrub_previews::Waiting::Source) => {
-            " Waiting: other readers hold every reader slot of a media folder, or playback \
-             needs it."
+            " Waiting: a media folder has no reader slot free, or a viewer needs it."
         }
     };
     DeveloperEnableItem {
