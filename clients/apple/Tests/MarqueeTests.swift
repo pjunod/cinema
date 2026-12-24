@@ -231,6 +231,66 @@ final class MarqueeTests: XCTestCase {
         }
     }
 
+    /// `top` at `opacity` over an opaque ground, as the screen composites it.
+    private func over(_ top: Color, _ opacity: Double, _ ground: Color, dark: Bool) -> Color {
+        let a = rgb(top, dark: dark), b = rgb(ground, dark: dark)
+        func mix(_ shift: UInt32) -> Double {
+            (Double(a >> shift & 0xFF) * opacity + Double(b >> shift & 0xFF) * (1 - opacity)) / 255
+        }
+        return Color(red: mix(16), green: mix(8), blue: mix(0))
+    }
+
+    private func withTheme(_ theme: ViewerTheme, _ body: () -> Void) {
+        let key = "plurx.theme"
+        let previous = UserDefaults.standard.string(forKey: key)
+        UserDefaults.standard.set(theme.rawValue, forKey: key)
+        defer {
+            if let previous { UserDefaults.standard.set(previous, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+        body()
+    }
+
+    /// The palette passing on its own is not enough: shared screens also fade
+    /// text and draw it on accent fills. Each is measured as composited.
+    func testMarqueeFadedAndFilledTextMeetsContrast() {
+        withTheme(.marquee) {
+            for dark in [true, false] {
+                let mode = dark ? "dark" : "light"
+                for (name, ground) in [("bg", Palette.bg), ("surface", Palette.surface), ("raised", Palette.surfaceHi)] {
+                    for asked in [0.5, 0.62, 0.68] {
+                        XCTAssertGreaterThanOrEqual(ratio(Palette.quietText(asked), ground, dark: dark), 4.5, "\(mode) quiet text \(asked) on \(name)")
+                    }
+                    // A button's value, at rest: faded ink on the 12 % and 20 % fills.
+                    for fill in [0.12, 0.2] {
+                        let button = over(Palette.onBg, fill, ground, dark: dark)
+                        let value = over(Palette.onBg, Palette.textOpacity(0.62), button, dark: dark)
+                        XCTAssertGreaterThanOrEqual(ratio(value, button, dark: dark), 4.5, "\(mode) button value on \(name), fill \(fill)")
+                    }
+                    XCTAssertGreaterThanOrEqual(ratio(EnhancementPalette.goldText, ground, dark: dark), 4.5, "\(mode) Dolby Vision fact on \(name)")
+                }
+                let focused = over(MarqueeTVFocus.ink, Palette.textOpacity(0.62), MarqueeTVFocus.fill, dark: dark)
+                XCTAssertGreaterThanOrEqual(ratio(focused, MarqueeTVFocus.fill, dark: dark), 4.5, "\(mode) focused button value")
+                XCTAssertGreaterThanOrEqual(ratio(Palette.accentInk, Palette.accent, dark: dark), 4.5, "\(mode) label on an accent fill")
+            }
+            XCTAssertEqual(Palette.rowOpacity(available: false, faded: 0.55), 1)
+        }
+    }
+
+    /// The helpers change nothing outside Marquee.
+    func testOtherThemesKeepTheirFades() {
+        for theme in ViewerTheme.allCases where theme != .marquee {
+            withTheme(theme) {
+                XCTAssertEqual(Palette.textOpacity(0.62), 0.62, theme.rawValue)
+                XCTAssertEqual(Palette.rowOpacity(available: false, faded: 0.55), 0.55, theme.rawValue)
+                XCTAssertEqual(Palette.rowOpacity(available: true, faded: 0.55), 1, theme.rawValue)
+                XCTAssertEqual(Palette.accentInk, .white, theme.rawValue)
+                XCTAssertEqual(EnhancementPalette.goldText, EnhancementPalette.gold, theme.rawValue)
+                XCTAssertEqual(Palette.quietText(0.5), Palette.onBg.opacity(0.5), theme.rawValue)
+            }
+        }
+    }
+
     func testOtherThemesKeepAccentAsFill() {
         let key = "plurx.theme"
         let previous = UserDefaults.standard.string(forKey: key)

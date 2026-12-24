@@ -69,6 +69,25 @@ enum Palette {
     static var accentFill: Color { adaptive(\.resolvedAccentFill) }
     static var onAccent: Color { adaptive(\.resolvedOnAccent) }
 
+    // Marquee holds every text pair at 4.5:1 (design contract §2). The shared
+    // screens were drawn before it, with fades and washes that fall below that
+    // on its colours. The helpers below strengthen them under Marquee only;
+    // every other palette gets exactly the value the call site asks for.
+    static var isMarquee: Bool { storedTheme == .marquee }
+    /// The weakest fade Marquee allows on text.
+    static let marqueeTextOpacity = 0.85
+    /// Opacity for text that inherits its ink, such as a button's value.
+    static func textOpacity(_ requested: Double) -> Double {
+        isMarquee ? max(requested, marqueeTextOpacity) : requested
+    }
+    /// Quiet text drawn as faded `onBg`; Marquee has a colour for that role.
+    static func quietText(_ opacity: Double) -> Color { isMarquee ? muted : onBg.opacity(opacity) }
+    /// Opacity for a whole row that is present but cannot be used. The row says
+    /// why in words and with a lock, so Marquee does not fade it.
+    static func rowOpacity(available: Bool, faded: Double) -> Double { available || isMarquee ? 1 : faded }
+    /// Ink on a solid `accent` fill: white, except on Marquee's bright gold.
+    static var accentInk: Color { isMarquee ? buttonInk : .white }
+
     /// Playback stays true black in every theme and appearance. These surfaces
     /// sit over the movie, not the app's room chrome.
     static let playerChrome = Color(red: 0x0A / 255, green: 0x0A / 255, blue: 0x0C / 255)
@@ -200,6 +219,45 @@ enum StatusPalette {
         }
     }
 }
+
+/// Chrome over video or a darkened picture is white in every appearance, so
+/// under Marquee the palette colours beside it are the dark ones too; its light
+/// accent and muted text are too dark to read there.
+struct MarqueeDarkGround: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    func body(content: Content) -> some View {
+        content.environment(\.colorScheme, Palette.isMarquee ? .dark : scheme)
+    }
+}
+
+extension View {
+    func marqueeDarkGround() -> some View { modifier(MarqueeDarkGround()) }
+}
+
+#if os(iOS)
+/// `.borderedProminent`, whose label is always white. Marquee's dark accent is
+/// a bright gold, so there the label takes the palette's own ink.
+struct AccentProminentButtonStyle: PrimitiveButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button(role: configuration.role, action: configuration.trigger) {
+            if Palette.isMarquee {
+                configuration.label.foregroundStyle(Palette.buttonInk)
+            } else {
+                configuration.label
+            }
+        }
+        .buttonStyle(.borderedProminent)
+    }
+}
+
+extension PrimitiveButtonStyle where Self == AccentProminentButtonStyle {
+    static var accentProminent: AccentProminentButtonStyle { AccentProminentButtonStyle() }
+}
+#else
+extension PrimitiveButtonStyle where Self == BorderedProminentButtonStyle {
+    static var accentProminent: BorderedProminentButtonStyle { .borderedProminent }
+}
+#endif
 
 #if os(tvOS)
 /// The house tvOS button: a quiet capsule at rest that turns solid
@@ -507,7 +565,7 @@ struct IOSFullWidthActionButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(prominent ? Color.white : Palette.onBg.opacity(0.7))
+            .foregroundStyle(prominent ? Palette.accentInk : Palette.onBg.opacity(0.7))
             .frame(maxWidth: .infinity, minHeight: 24)
             .padding(.vertical, 12)
             .background(

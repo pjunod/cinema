@@ -42,7 +42,17 @@ data class ViewerColors(
     val onAccent: Color = Color.White,
     /** Informational status (Marquee's Direct Stream badge); older palettes never show it. */
     val info: Color = accent,
-)
+) {
+    /**
+     * Marquee holds every text pair at 4.5:1 (contract §2). Shared screens ask
+     * this before fading text or washing a badge in its own colour, so the
+     * stronger treatment never reaches another palette.
+     */
+    val isMarquee: Boolean get() = this == MarqueeDark || this == MarqueeLight
+
+    /** Ink on a solid [accentFill] badge or button: white, except on Marquee's gold. */
+    val accentBadgeInk: Color get() = if (isMarquee) onAccent else Color.White
+}
 
 private val ClassicDark = ViewerColors(
     background = Color(0xFF0E0F13), surface = Color(0xFF171922),

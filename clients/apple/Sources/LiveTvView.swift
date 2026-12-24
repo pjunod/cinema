@@ -1100,7 +1100,7 @@ struct LiveTvChannelRow: View {
         .padding(.horizontal, 22)
         .padding(.vertical, 14)
         .frame(minHeight: 100)
-        .opacity(channel.watchable ? 1 : 0.55)
+        .opacity(Palette.rowOpacity(available: channel.watchable, faded: 0.55))
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
@@ -1159,7 +1159,7 @@ struct LiveTvChannelRow: View {
                 RoundedRectangle(cornerRadius: cornerRadius).stroke(Palette.accent, lineWidth: 1)
             }
         }
-        .opacity(channel.watchable ? 1 : 0.55)
+        .opacity(Palette.rowOpacity(available: channel.watchable, faded: 0.55))
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
@@ -2417,6 +2417,7 @@ struct LiveTvView: View {
             // has gone — because a write made while it is still animating out
             // targets a covered presentation and is dropped.
             fullscreenSurface
+                .marqueeDarkGround()
                 .background(RemoteOwnedPresentationProbe(navigation: remoteNavigation, token: remoteOwner, scope: "live-tv"))
                 .diagnosticReportHost(owner: "live-player")
                 .remoteScope("live-tv")

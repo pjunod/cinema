@@ -68,7 +68,7 @@ struct ReaderView: View {
                     Text(errorMessage)
                 } actions: {
                     Button("Close") { dismiss() }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.accentProminent)
                 }
                 .padding(24)
                 .background(.ultraThinMaterial)

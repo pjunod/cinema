@@ -85,6 +85,19 @@ class MarqueeContrastTest {
         expected.forEach { (name, pair) -> assertTrue(name, (pair.first.toArgb() and 0xFFFFFF) == pair.second) }
     }
 
+    @Test fun fadedAndFilledTextPasses() {
+        for (dark in listOf(true, false)) {
+            val colors = viewerColors(ThemeId.Marquee, dark)
+            assertTrue(colors.isMarquee)
+            assertPasses("dark=$dark", colors, listOf(Triple("label on an accent badge", colors.accentBadgeInk, colors.accentFill)))
+        }
+        for (theme in ThemeId.entries - ThemeId.Marquee) for (dark in listOf(true, false)) {
+            val colors = viewerColors(theme, dark)
+            assertTrue("$theme $dark is not Marquee", !colors.isMarquee)
+            assertTrue("$theme $dark keeps white badge ink", colors.accentBadgeInk == Color.White)
+        }
+    }
+
     @Test fun otherPalettesKeepTheirAccentAndInk() {
         // The on-accent field must not move any existing palette: one accent
         // for fill and text, white ink, except Meridian dark's existing ink.

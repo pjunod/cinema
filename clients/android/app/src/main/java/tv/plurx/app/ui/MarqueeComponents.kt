@@ -42,7 +42,8 @@ private val PillShape = RoundedCornerShape(6.dp)
 /** Quality pill: an outlined chip at secondary text size, one per fact. */
 @Composable
 internal fun QualityPill(fact: MediaFact, ink: Color) {
-    val alpha = if (fact.state == FactState.Downgraded) 0.6f else 1f
+    // 0.85 is the weakest fade that keeps every Marquee ground at 4.5:1.
+    val alpha = if (fact.state == FactState.Downgraded) 0.85f else 1f
     Text(
         fact.chipText,
         color = ink.copy(alpha = alpha),

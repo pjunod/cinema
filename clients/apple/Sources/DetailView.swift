@@ -81,7 +81,7 @@ struct ItemMetadataBadgeRow: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(tint(badge))
                     .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(tint(badge).opacity(0.14), in: Capsule())
+                    .background(Palette.isMarquee ? Palette.surfaceHi : tint(badge).opacity(0.14), in: Capsule())
                     .overlay(Capsule().stroke(tint(badge).opacity(0.45), lineWidth: 0.75))
                     .accessibilityLabel(badge.accessibilityLabel)
             }
@@ -89,6 +89,9 @@ struct ItemMetadataBadgeRow: View {
     }
 
     private func tint(_ badge: ItemMetadataBadge) -> Color {
+        // Contract §5: a quality pill is outlined in the text colour. The
+        // fixed pale tints below cannot be read on Marquee's light page.
+        if Palette.isMarquee { return Palette.onBg }
         switch badge.kind {
         case .resolution, .video: return Color(red: 0.40, green: 0.66, blue: 1)
         case .dynamicRange: return Color(red: 0.93, green: 0.77, blue: 0.47)
@@ -120,7 +123,7 @@ struct IOSWebMediaBadge: View {
         .foregroundStyle(tint)
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
-        .background(tint.opacity(0.14), in: Capsule())
+        .background(Palette.isMarquee ? Palette.surfaceHi : tint.opacity(0.14), in: Capsule())
         .overlay {
             Capsule().stroke(tint.opacity(0.46), lineWidth: 0.75)
         }
@@ -129,6 +132,7 @@ struct IOSWebMediaBadge: View {
     }
 
     private var tint: Color {
+        if Palette.isMarquee { return Palette.onBg }
         switch badge.kind {
         case .resolution:
             return Color(red: 0.40, green: 0.66, blue: 1.0)
@@ -1179,7 +1183,7 @@ struct DetailView: View {
                 HStack(spacing: 12) {
                     Text("Audio").fixedSize()
                     Text(TrackFacts.audioButtonValue(file, chosen: trackSelection(for: file).audioIndex))
-                        .opacity(0.62)
+                        .opacity(Palette.textOpacity(0.62))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -1199,7 +1203,7 @@ struct DetailView: View {
                 HStack(spacing: 12) {
                     Text("Subtitles").fixedSize()
                     Text(TrackFacts.subtitleButtonValue(file, chosen: trackSelection(for: file).subtitleIndex))
-                        .opacity(0.62)
+                        .opacity(Palette.textOpacity(0.62))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -2396,12 +2400,12 @@ struct DetailView: View {
                                         .foregroundStyle(Palette.onBg)
                                     Text(Self.audiobookFileDetails(file))
                                         .font(.system(.caption, design: .monospaced))
-                                        .foregroundStyle(Palette.onBg.opacity(0.68))
+                                        .foregroundStyle(Palette.quietText(0.68))
                                         .lineLimit(2)
                                     if let filename = file.filename, !filename.isEmpty {
                                         Text(filename)
                                             .font(.caption)
-                                            .foregroundStyle(Palette.onBg.opacity(0.5))
+                                            .foregroundStyle(Palette.quietText(0.5))
                                             .lineLimit(1)
                                     }
                                 }
@@ -2440,7 +2444,7 @@ struct DetailView: View {
                                         Spacer(minLength: 12)
                                         Text(formatTime((file.partOffsetMs ?? 0) + chapter.startMs))
                                             .font(.system(.caption, design: .monospaced))
-                                            .foregroundStyle(Palette.onBg.opacity(0.62))
+                                            .foregroundStyle(Palette.quietText(0.62))
                                     }
                                     .foregroundStyle(Palette.onBg)
                                     .padding(.horizontal, 12)

@@ -10,11 +10,15 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.unit.dp
 import tv.plurx.app.player.TrackMenuHeading
 import tv.plurx.app.player.TrackMenuSheet
+import tv.plurx.app.data.Item
+import tv.plurx.app.ui.components.FactState
 import tv.plurx.app.ui.components.MediaFact
+import tv.plurx.app.ui.components.PosterCard
 import tv.plurx.app.ui.components.MediaFactChip
 import tv.plurx.app.ui.components.MediaFactKind
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -43,6 +47,7 @@ import tv.plurx.app.player.TrackRow
 import tv.plurx.app.ui.components.audioStreamLabel
 import tv.plurx.app.ui.components.subtitleStreamLabel
 import tv.plurx.app.ui.theme.Bg
+import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.PlurxTheme
 
 /**
@@ -133,6 +138,39 @@ class TrackListContrastTest {
             facts.forEach { fact ->
                 assertReadable(case, fact.label, compose.onNodeWithContentDescription(fact.accessibilityLabel).fetchSemanticsNode())
             }
+        }
+    }
+
+    /** "This one is not on screen" is still text: Marquee may quieten it, not lose it. */
+    @Test
+    fun marqueesDowngradedFactsStillRead() {
+        val off = MediaFact(MediaFactKind.DynamicRange, "Dolby Vision", state = FactState.Downgraded, activeLabel = "HDR10")
+        val resolution = MediaFact(MediaFactKind.Resolution, "4K", state = FactState.Downgraded, activeLabel = "1080p")
+        for (dark in listOf(false, true)) {
+            val case = Case(ThemeId.Marquee, dark)
+            show(case) {
+                Box(Modifier.fillMaxSize().background(Bg)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MediaFactChip(off, ground = Bg)
+                        QualityPill(resolution, OnBg)
+                    }
+                }
+            }
+            for (fact in listOf(off, resolution)) {
+                assertReadable(case, fact.label, compose.onNodeWithContentDescription(fact.accessibilityLabel).fetchSemanticsNode())
+            }
+        }
+    }
+
+    /** An offloaded title dims its picture, never its name. */
+    @Test
+    fun marqueesOffloadedTitleStillReads() {
+        val gone = Item(id = 9, kind = "movie", title = "Gone Film", offloaded = true)
+        for (dark in listOf(false, true)) {
+            val case = Case(ThemeId.Marquee, dark)
+            // The title inherits its colour from the app's surface.
+            show(case) { Surface(Modifier.fillMaxSize(), color = Bg) { Column(Modifier.padding(16.dp)) { PosterCard(gone) {} } } }
+            assertTextReadable(case, "Gone Film")
         }
     }
 

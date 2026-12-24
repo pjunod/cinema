@@ -816,6 +816,7 @@ private struct FeaturedHero: View {
             expansiveHero
             #endif
         }
+        .marqueeDarkGround()
         .featuredButtonStyle()
         .accessibilityLabel("\(heroAction) \(item.title)")
         #if os(iOS)
@@ -892,7 +893,7 @@ private struct FeaturedHero: View {
                 HStack(spacing: 10) {
                     Label(heroAction, systemImage: "play.fill")
                         .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Palette.accentInk)
                         .padding(.horizontal, 14)
                         .frame(height: 38)
                         .background(Palette.accent, in: Capsule())
@@ -986,7 +987,7 @@ private struct FeaturedHero: View {
                 #else
                 Label(heroAction, systemImage: "play.fill")
                     .font(.system(.headline, design: .monospaced).weight(.bold))
-                    .foregroundColor(.white)
+                    .foregroundColor(Palette.accentInk)
                     .padding(.horizontal, 16).padding(.vertical, 10)
                     .background(Palette.accent, in: Capsule())
                 #endif

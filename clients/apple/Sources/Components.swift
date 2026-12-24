@@ -101,6 +101,8 @@ struct PosterCard: View {
                     .clipped()
                     .background(Palette.surfaceHi)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    // Marquee dims the picture alone, so the badge over it reads.
+                    .opacity(item.isOffloaded && Palette.isMarquee ? 0.5 : 1)
 
                 cardBadges
 
@@ -132,7 +134,7 @@ struct PosterCard: View {
             }
             .aspectRatio(2 / 3, contentMode: .fit)
             // Offloaded: the files are gone, the title stays — dimmed, not hidden.
-            .opacity(item.isOffloaded ? 0.5 : 1)
+            .opacity(item.isOffloaded && !Palette.isMarquee ? 0.5 : 1)
 
             #if os(tvOS)
             // One title line and one quiet line: a medium row is short
@@ -204,7 +206,7 @@ struct PosterCard: View {
         VStack(alignment: .leading, spacing: 5) {
             if item.watch?.watched == true {
                 Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.white, Palette.accent)
+                    .foregroundStyle(Palette.accentInk, Palette.accent)
                     .padding(7)
             }
             Spacer()
