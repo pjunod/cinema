@@ -317,8 +317,12 @@ def prepare(stage, args, packager):
     if packager == "deb" and architecture == "amd64" and platform.freedesktop_os_release()["ID"] == "ubuntu":
         env["PLURX_PKG_USE_CINEMA_MEDIA"] = "1"
     packages = stage / "packages"
+    programs = stage / "tailscale-programs"
+    run([sys.executable, ROOT / "scripts/tailscale-programs", "--platform", "linux",
+         "--arch", architecture, "--output", programs], cwd=ROOT, env=env)
     run([ROOT / "scripts/package-linux", "--arch", architecture, "--version", version,
          "--binary", binary, "--control-dir", controls, "--desktop-binary", tray,
+         "--tailscale-dir", programs,
          "--out", packages, "--packager", packager, "--service-policy", "external"], cwd=ROOT, env=env)
     artifacts = sorted(packages.glob("*." + packager))
     if len(artifacts) != 2:

@@ -1,9 +1,9 @@
 # Sharing own node — Docker Cinema joins Tailscale itself, no host worker
 
-**Status:** approved 2026-12-18 (key expiry disabled, untagged device); slices A–F implemented, lab6 acceptance open · **Updated:** 2026-12-18
+**Status:** Docker slices A–F implemented; direct macOS and Linux installs (section 5) implemented, not yet run against real Tailscale · **Updated:** 2026-12-24
 
-Supersedes the Docker half of [host setup](SHARING-HOST-SETUP.md). The native
-macOS and native Linux service paths are unchanged.
+Supersedes the Docker half of [host setup](SHARING-HOST-SETUP.md). Direct macOS
+and Linux installs may use either path ([section 5](#5-direct-macos-and-linux-installs)).
 
 ## 1. Problem
 
@@ -254,12 +254,54 @@ not a return to the host worker.
 **Visibility.** A new device named `cinema-<name>` appears in the owner's admin
 console. Settings → Sharing shows its name, address, online state and expiry.
 
-## 5. Native paths
+## 5. Direct macOS and Linux installs
 
-macOS and native Linux service installs keep using the host's Tailscale exactly
-as today; `HostMode::ManagedNative` / `UnmanagedNative` are untouched. Only
-`HostMode::ExternalContainer` is replaced by `HostMode::OwnNode`, selected when
-plurxd runs in a container. A native install never starts its own node.
+A package or app carries `tailscale` and `tailscaled` beside `plurxd`. Cinema
+runs only those: a Tailscale found on `PATH` belongs to the host and is never
+used as Cinema's own node.
+
+**Which Tailscale carries sharing** (`sharing_route.rs`). Decided per server from
+its own files, before any sharing socket can open, and saved in
+`<data>/sharing-route.json`. The first match wins:
+
+1. a container: its own node;
+2. the saved choice;
+3. an own node's state: its own node;
+4. a trace of an earlier install (`sharing-host/`, the sharing TLS key, or a
+   configured sharing address or interface): the host's Tailscale;
+5. a new install that carries the programs: its own node;
+6. a build without them: the host's Tailscale, with nothing saved.
+
+A choice that cannot be read dials nothing, and Settings asks for it again. So an
+upgrade never moves an existing install, and a new one needs nothing on its host.
+
+**Ports and privileges.** Everything is as in Docker, with no root and no second
+service, except WireGuard's UDP port: 41643, which leaves 41641 to the host's
+Tailscale. The SOCKS port is trusted only while Cinema's own child holds the
+listener, read from `/proc` on Linux and from `proc_pidfdinfo` on macOS.
+
+**Known exposure.** The SOCKS listener has no password. In a container only
+Cinema can reach it; on a direct install any program of that machine can use it
+to reach the tailnet as Cinema's device while sharing is on. Dialling through the
+node's private control socket would avoid the port. That is not built: it has to
+be tried against real Tailscale first.
+
+**A child left behind.** Linux ends the child with its parent. macOS has no such
+rule, so before starting a node Cinema asks the control socket in its private
+directory which process answers, and ends it if it is a `tailscaled`.
+
+**Switching an existing install.** The owner chooses it in Settings.
+
+1. The host's Tailscale carries sharing until the new device has been ready once.
+   From then on the host is no fallback.
+2. Both addresses stay published. New invitations carry only the new one.
+3. For each share the owner sends one new device link, which the recipient
+   accepts once. Cinema's certificate and grants do not change.
+4. The owner ends the old connection: the address is unpublished, Cinema's Serve
+   rule is removed from the host, and the host device's shares end.
+
+A Cinema that already publishes four addresses refuses the new one until an
+address is removed. Until step 4 the owner can go back with nothing lost.
 
 ## 6. Migration for existing host-worker installs
 

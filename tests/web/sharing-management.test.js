@@ -938,6 +938,40 @@ test("Cinema's own Tailscale device asks for one sign-in and never for a host he
  const native=model({node_id:"node-a",host_setup:{state:"disabled",checked_at_ms:now}});
  assert.doesNotMatch(JSON.stringify(native),/sharingRemoveOwnNode/);
 });
+test("the connection choice appears only where there is one and never before a confirmation",async()=>{
+ const h=harness(async()=>reply({updated:true})),now=Date.now();
+ const card=setup=>{h.m.state().status={...readyStatus(now),host_setup:{state:"ready",tailscale_online:true,checked_at_ms:now,...setup}};return h.c.sharingRouteHTML(h.m.state());};
+ assert.equal(card({}),"","an older server has no choice to show");
+ assert.equal(card({route:"own_node",own_node:true,container:true}),"","a container has none");
+ assert.match(card({route:"host",own_node_available:true}),/Use Cinema's own device/);
+ assert.doesNotMatch(card({route:"host"}),/Use Cinema's own device/,"a build without its own Tailscale does not offer it");
+ assert.match(card({route:"own_node",own_node:true,switching:true}),/keeps using this computer's Tailscale/);
+ const during=card({route:"own_node",own_node:true,retiring:"mac.tail1.ts.net"});
+ assert.match(during,/mac\.tail1\.ts\.net/);assert.match(during,/New device link/);assert.match(during,/End old connection/);
+ assert.doesNotMatch(card({route:"own_node",own_node:true,retiring:"<img src=x>"}),/<img/);
+ card({route:"host",own_node_available:true});
+ h.c.sharingConfirm("route","own_node");
+ assert.match(h.c.sharingRouteHTML(h.m.state()),/accepts one new Tailscale link/);
+ assert.equal(h.requests.filter(r=>r.options.method==="PUT").length,0);
+ await h.c.sharingSetRoute("own_node");await settle(h);
+ const put=h.requests.find(r=>r.options.method==="PUT");
+ assert.equal(put.path,"/api/v1/sharing/route");assert.equal(put.options.body,'{"route":"own_node"}');
+});
+test("a new device link is offered for Cinema's own device and only a Tailscale invite link is shown",async()=>{
+ let url="https://login.tailscale.com/admin/invite/abc123";
+ const h=harness(async path=>/device-links$/.test(path)?reply({shares:[{ts_fqdn:"cinema-own.tail1.ts.net",invite_url:url}],accepted:[]}):listReply(path)||reply({}));
+ const s=h.m.state(),id=s.exports[0].grant.id;
+ s.status={...readyStatus(),host_setup:{state:"ready",route:"host"}};
+ assert.equal(h.c.sharingOffersDeviceLinks(s),false);
+ s.status.host_setup={state:"ready",route:"own_node",own_node:true};
+ assert.equal(h.c.sharingOffersDeviceLinks(s),true);
+ await h.c.sharingDeviceLinks(id);
+ assert.match(h.c.sharingDeviceLinksHTML(h.m.state(),id,"Friend"),/admin\/invite\/abc123/);
+ assert.equal(h.c.sharingDeviceLinksHTML(h.m.state(),"other","Friend"),"");
+ url="https://evil.example/admin/invite/abc123";
+ await h.c.sharingDeviceLinks(id);
+ assert.doesNotMatch(h.c.sharingDeviceLinksHTML(h.m.state(),id,"Friend"),/evil/);
+});
 test("Removing Cinema's Tailscale device uses only its fixed admin route",async()=>{
  const h=harness(async(path,options)=>path==="/api/v1/sharing/own-node"&&options.method==="DELETE"?reply({device_removed:true}):listReply(path)||reply({}));
  h.c.confirm=()=>true;

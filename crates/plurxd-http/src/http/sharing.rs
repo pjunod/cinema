@@ -116,6 +116,8 @@ pub(crate) fn admin_router(state: AppState) -> Router<AppState> {
         )
         .route("/sharing/nodes", get(nodes))
         .route("/sharing/own-node", delete(remove_own_node))
+        .route("/sharing/route", put(choose_route))
+        .route("/sharing/route/retire", post(retire_route))
         .route("/sharing/connection", post(connection))
         .route("/sharing/endpoints", get(manifest).put(save_manifest))
         .route("/sharing/invitations", get(open_invitations).post(invite))
@@ -124,6 +126,7 @@ pub(crate) fn admin_router(state: AppState) -> Router<AppState> {
         .route("/sharing/exports/{id}/approve", post(approve))
         .route("/sharing/exports/{id}/libraries", put(scope))
         .route("/sharing/exports/{id}/name", put(export_name))
+        .route("/sharing/exports/{id}/device-links", post(device_links))
         .route("/sharing/exports/{id}", delete(revoke))
         .route("/sharing/imports", get(imports).post(create_import))
         .route("/sharing/imports/{id}/re-pair", post(re_pair))
@@ -637,6 +640,9 @@ async fn invite(
         .map_err(authority)?
         .ok_or_else(|| failure(StatusCode::CONFLICT, "sharing_endpoints_unavailable"))?
         .endpoints;
+    let endpoints = crate::sharing_host::invitation_endpoints(&state, endpoints)
+        .await
+        .map_err(authority)?;
     let invite = Invitation {
         identity,
         name: name(&state).await?,
@@ -1534,6 +1540,85 @@ async fn network_authorization(
     tracing::info!("Tailscale account authorization saved on this node");
     Ok(Json(json!({"configured":true})))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteRequest {
+    route: RouteChoice,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RouteChoice {
+    Host,
+    OwnNode,
+}
+fn route_failure(code: &'static str) -> ApiError {
+    let status = match code {
+        "sharing_authority_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        "sharing_route_storage_unavailable" => StatusCode::INTERNAL_SERVER_ERROR,
+        "sharing_route_nothing_to_retire" => StatusCode::NOT_FOUND,
+        _ => StatusCode::CONFLICT,
+    };
+    failure(status, code)
+}
+/// Choose the Tailscale that carries this server's sharing.
+async fn choose_route(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+    raw: Body,
+) -> Result<Json<Value>, ApiError> {
+    let request: RouteRequest = body(raw).await?;
+    crate::sharing_host::choose_route(&state, matches!(request.route, RouteChoice::OwnNode))
+        .await
+        .map_err(route_failure)?;
+    Ok(Json(json!({"updated":true})))
+}
+/// End the address this server had on its host's Tailscale.
+async fn retire_route(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    crate::sharing_host::retire_host_address(&state)
+        .await
+        .map_err(route_failure)?;
+    Ok(Json(json!({"retired":true})))
+}
+/// Links with which the recipient of an existing share accepts this Cinema's
+/// current Tailscale devices. Nothing about the share itself changes.
+async fn device_links(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+    Path(value): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let grant = id(&value)?;
+    let mut after = None;
+    let invitation = loop {
+        let page = state
+            .store
+            .sharing_exports(after)
+            .await
+            .map_err(authority)?;
+        if let Some(export) = page.iter().find(|export| export.grant.id == grant) {
+            break export.invitation_id;
+        }
+        if page.len() <= 32 {
+            return Err(failure(StatusCode::NOT_FOUND, "sharing_not_found"));
+        }
+        after = Some(page[31].grant.id);
+    };
+    let links = crate::sharing_network::reshare(&state, invitation)
+        .await
+        .map_err(|code| {
+            let status = match code {
+                "sharing_not_found" => StatusCode::NOT_FOUND,
+                "sharing_authority_unavailable" | crate::sharing_network::HOLDER_UNREACHABLE => {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+                _ => StatusCode::CONFLICT,
+            };
+            failure(status, code)
+        })?;
+    Ok(Json(json!(links)))
+}
 /// Remove this Cinema's own Tailscale device: delete it from the tailnet with
 /// the saved API key, then wipe its stored node key, so a copy of the data
 /// directory cannot rejoin. Only while sharing is off and the node is stopped.
@@ -1541,16 +1626,21 @@ async fn remove_own_node(
     _admin: AdminUser,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
-    if state.sharing.own_node_socket().is_none() {
+    let _owner = state.sharing.own_node_lock.lock().await;
+    let chosen = state.sharing.route().0 == crate::sharing_route::Route::OwnNode;
+    // After a switch back to the host's Tailscale the device is stopped but
+    // still in the tailnet, so it can be removed while sharing stays on.
+    if !chosen && !state.sharing.own_node_directory().exists() {
         return Err(failure(StatusCode::NOT_FOUND, "sharing_own_node_absent"));
     }
-    let _owner = state.sharing.own_node_lock.lock().await;
     // The saved switch, read under the lock the setup loop also holds, and
     // the node observed stopped: turning sharing on cannot race the removal.
-    if !matches!(
-        crate::sharing::enabled(state.store.as_ref()).await,
-        Ok(false)
-    ) || state.sharing.status().host_setup.state != crate::sharing_host::SetupState::Disabled
+    if chosen
+        && (!matches!(
+            crate::sharing::enabled(state.store.as_ref()).await,
+            Ok(false)
+        ) || state.sharing.status().host_setup.state
+            != crate::sharing_host::SetupState::Disabled)
     {
         return Err(failure(StatusCode::CONFLICT, "sharing_own_node_enabled"));
     }

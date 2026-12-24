@@ -5172,7 +5172,10 @@ including errors, carries `Cache-Control: no-store`.
 | GET / PUT | `/api/v1/sharing/settings` | Read or save the sharing enabled choice. Saving either choice succeeds independently of readiness. |
 | GET | `/api/v1/sharing/status` | Read this serving node's timestamped listener, certificate, egress and import observations. Unobserved host Serve and node-key state are `unknown`. |
 | GET / PUT | `/api/v1/sharing/endpoints` | Read or replace approved source endpoints with `expected_revision` CAS. |
-| DELETE | `/api/v1/sharing/own-node` | Admin. Docker only (404 elsewhere); `409 sharing_own_node_enabled` while sharing is on. Deletes Cinema's own Tailscale device with the saved API key where it can and wipes its sign-in state; returns `device_removed` (`false` when no key could delete it). |
+| PUT | `/api/v1/sharing/route` | Admin. Choose the Tailscale that carries this server's sharing: `{"route":"own_node"}` or `{"route":"host"}`. The host keeps carrying sharing until Cinema's own device is ready. `409 sharing_route_container` in a container, `409 sharing_own_node_unavailable` for an installation without the programs. |
+| POST | `/api/v1/sharing/route/retire` | Admin. After a switch, end the host's old address: unpublish it, remove Cinema's Serve rule and end its device shares. `404 sharing_route_nothing_to_retire`; `409 sharing_route_not_ready`, `sharing_route_last_address` or `sharing_route_host_unavailable`, each leaving the old address to a later try. |
+| POST | `/api/v1/sharing/exports/{id}/device-links` | Admin. Single-use Tailscale links (`shares`) for this Cinema's current devices that the recipient of an existing share has not accepted, and the names they have (`accepted`). An unaccepted earlier link is replaced. The share itself does not change. |
+| DELETE | `/api/v1/sharing/own-node` | Admin. `404 sharing_own_node_absent` where Cinema has no device of its own; `409 sharing_own_node_enabled` while sharing uses it. Deletes Cinema's own Tailscale device with the saved API key where it can and wipes its sign-in state; returns `device_removed` (`false` when no key could delete it). |
 | GET / PUT | `/api/v1/sharing/network-authorization` | Inspect the Tailscale account link and its cleanup facts, or seal a verified user-owned Tailscale API key; never returns the key. In a cluster every member gives the same answer (`scope: "cluster"`), asked of the server that keeps the key (`holder_node_id`, `holder_reachable`, `holder_in_cluster`); `stranded` lists records Cinema cannot finish, each with a `reason`. GET also returns the key's `tailnet` and, every 30 s, whether each recent device share was `accepted` and `accepted_by` which login (`shares`, `observed_at_ms`, `observation_error`). |
 | DELETE | `/api/v1/sharing/network-authorization/stranded/{invitation}` | Admin. Discard Cinema's record of a share it cannot finish (`reason` `other_account`, `unknown_outcome` or `unreadable`); nothing is changed at Tailscale. `404 sharing_not_found`; `409 sharing_network_not_stranded` when Cinema can act on the record again; `503 sharing_network_holder_unreachable` when the server that keeps the key does not answer. |
 | GET | `/api/v1/sharing/nodes` | Admin. One row per cluster member, this server first: `node_id`, `name`, `is_self`, `reachable`, `holds_key`, `setup_state`, `tailscale_online` and its own Tailscale device (`tailscale`), each asked over the signed internal route. A standalone server returns its own row. |
@@ -5262,7 +5265,12 @@ readiness and does not prove reachability from another Cinema. States distinguis
 `permission_required`, `port_conflict`, `node_sign_in_required`,
 `tailnet_locked`, `native_setup_required` and `unavailable`.
 `native_setup_required` describes a native installation needing its installed
-service or manual private forwarding. In Docker, `own_node: true` marks
+service or manual private forwarding. `route` is `host`, `own_node` or `unresolved` (the saved
+choice could not be read, and nothing is dialled), `container: true` marks a
+container, which has no choice, `own_node_available: true` an installation that
+carries Cinema's own Tailscale, `switching: true` a switch whose new device is
+not ready yet, and `retiring` the host's old address while it is still
+published. `own_node: true` marks
 Cinema's own Tailscale device ([own node](features/SHARING-OWN-NODE.md)):
 `node_sign_in_required` carries an optional `sign_in_url` (only
 `https://login.tailscale.com/` links) when no API key is saved,

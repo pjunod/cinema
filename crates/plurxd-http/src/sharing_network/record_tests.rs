@@ -1350,3 +1350,119 @@ async fn a_silent_holder_is_not_a_missing_key_and_a_failure_refreshes_the_status
     );
     assert!(b.sharing.network_holder_status.lock().await.is_none());
 }
+
+/// A grant whose recipient reaches this server's old device `11`, while the
+/// server now publishes device `12` beside it.
+async fn switched(a: &AppState, cluster: &Cluster) -> Uuid {
+    let mut listing = cluster.api.lock().expect("api");
+    listing.listings.insert(
+        KEY_A,
+        vec![
+            device("11", "cinema", "tail-a", "100.64.1.2"),
+            device("12", "cinema-own", "tail-a", "100.64.1.3"),
+        ],
+    );
+    drop(listing);
+    authorize(a, KEY_A).await.expect("key");
+    let invite = open_invitation(a).await;
+    let mut own = invite.endpoints[0].clone();
+    own.ts_fqdn = "cinema-own.tail-a.ts.net".into();
+    own.ipv4 = "100.64.1.3".parse().expect("address");
+    a.store
+        .set_sharing_endpoint_manifest(0, vec![invite.endpoints[0].clone(), own])
+        .await
+        .expect("both addresses");
+    a.store
+        .put_setting("sharing.endpoint.retiring.node-a", "cinema.tail-a.ts.net")
+        .await
+        .expect("retiring");
+    let live = Job {
+        invitation: invite.id,
+        cleanup: false,
+        ..record(Some("tail-a.ts.net"), None, vec![share("11", "500")])
+    };
+    store_job(a, &live).await.expect("live record");
+    let mut api = cluster.api.lock().expect("api");
+    api.invites.insert("500".into(), "11".into());
+    api.calls.clear();
+    invite.id
+}
+
+#[tokio::test]
+async fn a_recipient_is_sent_a_link_for_the_new_device_only_and_a_lost_link_is_replaced() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    let invitation = switched(&a, &cluster).await;
+    let first = reshare(&a, invitation).await.expect("links");
+    assert_eq!(first.shares.len(), 1);
+    assert_eq!(first.shares[0].ts_fqdn, "cinema-own.tail-a.ts.net");
+    assert!(first.accepted.is_empty());
+    assert_eq!(cluster.calls(), ["list", "share 12"]);
+    let job = jobs(&a).await.expect("records").remove(0);
+    // The old device keeps its share until it is retired.
+    assert_eq!(job.shares.len(), 2);
+    assert_eq!(job.shares[0], share("11", "500"));
+    assert!(job.attempting.is_none() && !job.cleanup);
+
+    // Asked again before the recipient accepted: one fresh link, not two.
+    let replaced = job.shares[1].id.clone();
+    let again = reshare(&a, invitation).await.expect("fresh link");
+    assert_eq!(again.shares.len(), 1);
+    assert_eq!(
+        cluster.calls(),
+        [
+            "list".to_owned(),
+            format!("get {replaced}"),
+            format!("delete {replaced}"),
+            "share 12".to_owned()
+        ]
+    );
+    assert_eq!(jobs(&a).await.expect("records")[0].shares.len(), 2);
+}
+
+#[tokio::test]
+async fn an_ended_share_gets_no_device_link_and_an_unknown_outcome_no_second_one() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    let invitation = switched(&a, &cluster).await;
+    assert_eq!(
+        reshare(&a, Uuid::new_v4()).await.err(),
+        Some("sharing_not_found")
+    );
+    let mut job = jobs(&a).await.expect("records").remove(0);
+    job.attempting = Some("12".into());
+    store_job(&a, &job).await.expect("unknown outcome");
+    cluster.calls();
+    assert_eq!(
+        reshare(&a, invitation).await.err(),
+        Some("sharing_network_outcome_unknown")
+    );
+    assert_eq!(cluster.calls(), ["list"]);
+}
+
+#[tokio::test]
+async fn retiring_a_device_ends_its_shares_and_keeps_the_grant_and_the_new_share() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    let invitation = switched(&a, &cluster).await;
+    reshare(&a, invitation).await.expect("links");
+    retire_device(&a, "cinema.tail-a.ts.net")
+        .await
+        .expect("retired");
+    cluster.calls();
+    cleanup(&a).await.expect("pass");
+    let calls = cluster.calls();
+    assert!(calls.contains(&"delete 500".to_owned()), "{calls:?}");
+    let job = jobs(&a).await.expect("records").remove(0);
+    assert_eq!(job.shares.len(), 1);
+    assert_eq!(job.shares[0].device, "12");
+    assert!(!job.cleanup && job.completed);
+    assert!(a
+        .store
+        .sharing_network_retained(invitation, clock_ms())
+        .await
+        .expect("grant"));
+    // Done once: the next pass asks Tailscale for nothing.
+    cleanup(&a).await.expect("idle pass");
+    assert!(cluster.calls().is_empty());
+}

@@ -1,0 +1,65 @@
+"""Every Cinema package carries the same pinned Tailscale release."""
+import importlib.machinery
+import importlib.util
+import io
+import json
+from pathlib import Path
+import re
+import tarfile
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def tool():
+    loader = importlib.machinery.SourceFileLoader("tailscale_programs", str(ROOT / "scripts/tailscale-programs"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def archive(path, names):
+    with tarfile.open(path, "w:gz") as target:
+        for name in names:
+            info = tarfile.TarInfo(name)
+            info.size = 2
+            target.addfile(info, io.BytesIO(b"ok"))
+
+
+class TailscaleProgramsTest(unittest.TestCase):
+    def test_image_packages_and_notices_name_one_version(self):
+        version = json.loads((ROOT / "deploy/packaging/tailscale.json").read_text())["version"]
+        images = re.findall(r"--from=tailscale/tailscale:v([0-9.]+)@sha256:", (ROOT / "Dockerfile").read_text())
+        self.assertEqual(images, [version])
+        self.assertIn(f"`tailscale` and `tailscaled` {version} programs", (ROOT / "THIRD-PARTY-NOTICES.md").read_text())
+
+    def test_release_packages_receive_the_programs(self):
+        workflow = (ROOT / ".github/workflows/github-release.yml").read_text()
+        self.assertEqual(workflow.count('--tailscale-dir "$RUNNER_TEMP/tailscale"'), 2)
+        for platform in ("linux", "macos"):
+            self.assertIn(f"scripts/tailscale-programs --platform {platform} ", workflow)
+
+    def test_only_the_two_programs_leave_an_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            archive(directory / "good.tgz", ["ts/tailscale", "ts/tailscaled", "ts/systemd/tailscaled.service"])
+            (directory / "out").mkdir()
+            tool().programs_from(directory / "good.tgz", directory / "out")
+            self.assertEqual(sorted(p.name for p in (directory / "out").iterdir()), ["tailscale", "tailscaled"])
+            for names in (["ts/tailscale"], ["a/tailscale", "b/tailscale", "a/tailscaled"], ["../x/tailscale", "ts/tailscaled"]):
+                archive(directory / "bad.tgz", names)
+                with self.assertRaises(ValueError):
+                    tool().programs_from(directory / "bad.tgz", directory / "out")
+
+    def test_a_download_that_differs_from_its_pin_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, target = Path(directory) / "source", Path(directory) / "target"
+            source.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                tool().fetch(source.as_uri(), "0" * 64, target)
+            self.assertFalse(target.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

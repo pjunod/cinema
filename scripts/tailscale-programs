@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Get the tailscale and tailscaled programs that Cinema's packages carry.
+
+Linux takes Tailscale's own static build. Tailscale publishes no plain macOS
+programs, so macOS builds them from the same release's source with a pinned Go.
+deploy/packaging/tailscale.json pins every input. The programs become Cinema's
+own sharing node (docs/features/SHARING-OWN-NODE.md).
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+PROGRAMS = ("tailscale", "tailscaled")
+LIMIT = 128 * 1024 * 1024
+
+
+def pins():
+    return json.loads((ROOT / "deploy/packaging/tailscale.json").read_text())
+
+
+def fetch(url, digest, destination):
+    with urllib.request.urlopen(url, timeout=300) as response:
+        data = response.read(LIMIT + 1)
+    if len(data) > LIMIT or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"{url} differs from its pinned checksum")
+    destination.write_bytes(data)
+
+
+def programs_from(archive, output):
+    """Exactly one regular file for each program, and nothing else, leaves the archive."""
+    with tarfile.open(archive) as source:
+        members = source.getmembers()
+        for name in PROGRAMS:
+            found = [m for m in members if m.isfile() and m.name.split("/")[-1] == name and m.name.count("/") == 1]
+            if len(found) != 1:
+                raise ValueError(f"the Tailscale archive has no single {name}")
+            (output / name).write_bytes(source.extractfile(found[0]).read())
+            (output / name).chmod(0o755)
+
+
+def linux(architecture, output, work):
+    pin = pins()
+    archive = work / "tailscale.tgz"
+    fetch(f"https://pkgs.tailscale.com/stable/tailscale_{pin['version']}_{architecture}.tgz",
+          pin["linux"][architecture], archive)
+    programs_from(archive, output)
+
+
+def macos(output, work):
+    pin = pins()
+    archive = work / "go.tar.gz"
+    fetch(f"https://go.dev/dl/go{pin['macos']['go']}.darwin-arm64.tar.gz",
+          pin["macos"]["go_darwin_arm64_sha256"], archive)
+    with tarfile.open(archive) as source:
+        source.extractall(work, filter="data")
+    go = work / "go/bin/go"
+    # Everything Go writes stays in the task's directory, and it neither
+    # reads the user's Go settings nor fetches another toolchain.
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(work), "GOPATH": str(work / "path"),
+           "GOCACHE": str(work / "cache"), "GOENV": "off", "GOTOOLCHAIN": "local", "GOFLAGS": "-modcacherw",
+           "GOOS": "darwin", "GOARCH": "arm64", "TMPDIR": str(work)}
+    module = f"tailscale.com@v{pin['version']}"
+    facts = json.loads(subprocess.run([go, "mod", "download", "-json", module], cwd=work, env=env, check=True,
+                                      stdout=subprocess.PIPE, timeout=600).stdout)
+    if facts.get("Sum") != pin["macos"]["module_sum"]:
+        raise ValueError("the Tailscale source differs from its pinned checksum")
+    subprocess.run([go, "install", "-trimpath", "-ldflags=-s -w",
+                    *(f"tailscale.com/cmd/{name}@v{pin['version']}" for name in PROGRAMS)],
+                   cwd=work, env=env, check=True, timeout=1800)
+    for name in PROGRAMS:
+        shutil.copyfile(work / "path/bin" / name, output / name)
+        (output / name).chmod(0o755)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", choices=["linux", "macos"], required=True)
+    parser.add_argument("--arch", choices=["amd64", "arm64"], required=True)
+    parser.add_argument("--output", type=Path, required=True, help="a new directory")
+    args = parser.parse_args()
+    if args.platform == "macos" and (args.arch != "arm64" or sys.platform != "darwin"):
+        parser.error("the macOS programs are built for arm64, on macOS")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    output = args.output.resolve()
+    with tempfile.TemporaryDirectory(prefix=".tailscale-", dir=output.parent) as temporary:
+        work, stage = Path(temporary) / "work", Path(temporary) / "programs"
+        work.mkdir()
+        stage.mkdir()
+        linux(args.arch, stage, work) if args.platform == "linux" else macos(stage, work)
+        shutil.copyfile(ROOT / "licenses/tailscale-BSD-3-Clause.txt", stage / "tailscale-BSD-3-Clause.txt")
+        os.mkdir(output)
+        for item in stage.iterdir():
+            shutil.move(item, output / item.name)
+
+
+if __name__ == "__main__":
+    main()
