@@ -48,9 +48,11 @@ no physical-stop proof barrier.
 **Idle readers.** The scrub preview sweep ([SCRUB-PREVIEWS.md](SCRUB-PREVIEWS.md))
 reads under a class of its own, shown as `idle_read`. It takes no slot and is
 in no limit or byte quota above, so no reader ever waits for it. It is refused, and a running
-one stops within about 2 s, while anything else reads the root, while playback
-wants the source, or while work queued in the last 10 minutes is waiting. Only
-one exists per root.
+one stops within about 2 s, while other readers hold every maintenance slot of
+the root or its domain, or while playback or viewer preparation wants the
+source. Queued work alone does not refuse it. Only one exists per root. For a
+video a viewer opened, the sweep reads as viewer preparation instead (resource
+`scrub-read:<node>:0`).
 
 The expanded lease catalog is forward-only. The origin/main binary at
 32fa rejects its rewritten pause/resume SQL during the exact

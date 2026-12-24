@@ -601,3 +601,166 @@ async fn bytes_later_known_to_be_dolby_vision_get_a_new_set() {
     layered.dolby_vision.bl_compat_id = Some(1);
     assert_ne!(generation(&promoted), generation(&layered));
 }
+
+/// Another library with a copy of the film, so its file is the newer one.
+async fn second_library(fixture: &Fixture) -> (tempfile::TempDir, MediaFile) {
+    let base = crate::test_tempdir().expect("base");
+    let root = std::fs::canonicalize(base.path()).expect("canonical");
+    let source = root.join("other.mkv");
+    std::fs::copy(&fixture.source, &source).expect("copy");
+    std::fs::File::options()
+        .write(true)
+        .open(&source)
+        .and_then(|file| {
+            file.set_modified(
+                SystemTime::UNIX_EPOCH
+                    + Duration::from_secs(u64::try_from(fixture.file.mtime).expect("mtime")),
+            )
+        })
+        .expect("age the copy");
+    let store = &fixture.sweep.deps.store;
+    let library = store
+        .create_library(&NewLibrary {
+            name: "other films".into(),
+            kind: LibraryKind::Movies,
+            paths: vec![root],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "other".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let id = store
+        .upsert_file(
+            item,
+            source.to_str().expect("path"),
+            fixture.file.size,
+            fixture.file.mtime,
+            &ProbeResult {
+                duration_ms: fixture.file.duration_ms,
+                video_codec: Some("h264".into()),
+                width: Some(640),
+                height: Some(272),
+                raw_json: Some("{}".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("file");
+    let file = store.get_file(id).await.expect("read").expect("row");
+    (base, file)
+}
+
+/// Another node prepares this file for a viewer, which closes its root.
+async fn close_root(fixture: &Fixture, file: &MediaFile) -> BackgroundSourceOwner {
+    let store = Arc::clone(&fixture.sweep.deps.store);
+    let coordinator = StoreCoordinator::new(Arc::clone(&store), "node-b").expect("node");
+    let LeaseClaim::Acquired(lease) = coordinator
+        .acquire("subtitle-read-attest:node-b:0", LEASE)
+        .await
+        .expect("lease")
+    else {
+        panic!("the lease is free");
+    };
+    let owner = BackgroundSourceOwner::ReadAttestation {
+        lease,
+        file_id: file.id,
+        source_size: file.size,
+        source_mtime: file.mtime,
+    };
+    assert!(matches!(
+        store
+            .register_background_source_custody(owner.clone(), crate::clock::clock_ms())
+            .await
+            .expect("register"),
+        BackgroundSourceRegistration::Registered(_)
+    ));
+    owner
+}
+
+/// Turns, without the pauses between them, until `done` sets are made.
+async fn turns_until(fixture: &mut Fixture, done: u64) -> bool {
+    for _ in 0..12 {
+        fixture.sweep.turn(&CancellationToken::new()).await;
+        if fixture.sweep.deps.previews.snapshot().sets_built >= done {
+            return true;
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_root_without_room_does_not_hold_up_files_on_another() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let (_other, newer) = second_library(&fixture).await;
+    let reader = close_root(&fixture, &newer).await;
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+
+    assert!(turns_until(&mut fixture, 1).await, "the open root goes on");
+    assert!(previews.held(&fixture.file).await.is_some());
+    assert!(previews.held(&newer).await.is_none());
+    assert_eq!(fixture.sweep.aside.len(), 1, "kept for when there is room");
+
+    // The reader leaves, and the wait is over.
+    let store = Arc::clone(&fixture.sweep.deps.store);
+    crate::background_jobs::settle_read_lease(&store, &reader, None, true).await;
+    fixture.sweep.taken.clear();
+    for (due, _) in &mut fixture.sweep.aside {
+        *due = Instant::now();
+    }
+    assert!(turns_until(&mut fixture, 2).await);
+    assert!(previews.held(&newer).await.is_some());
+}
+
+#[tokio::test]
+async fn files_passed_over_are_looked_at_again_once_their_root_has_room() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let root = fixture.sweep.root_of(&fixture.file.clone()).await;
+    fixture
+        .sweep
+        .taken
+        .insert(root, Instant::now() + Duration::from_secs(60));
+    assert!(!turns_until(&mut fixture, 1).await);
+    assert!(fixture.sweep.passed_over);
+    fixture.sweep.taken.clear();
+    assert!(turns_until(&mut fixture, 1).await);
+}
+
+#[tokio::test]
+async fn a_file_a_viewer_opens_is_not_held_back_by_its_root_and_keeps_its_place() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    stopped_after_a_sheet(&mut fixture).await;
+    let build = fixture.sweep.build.take().expect("begun");
+    let ready = build.stored.manifest.ready_tiles;
+    fixture.sweep.put_aside(build, Duration::from_secs(60));
+    let root = fixture.sweep.root_of(&fixture.file.clone()).await;
+    fixture
+        .sweep
+        .taken
+        .insert(root, Instant::now() + Duration::from_secs(60));
+    fixture.sweep.deps.previews.want(fixture.file.id);
+    let Pick::Build(build) = fixture.sweep.pick().await.expect("catalogue") else {
+        panic!("the wanted file is next");
+    };
+    assert!(build.wanted);
+    assert_eq!(build.stored.manifest.ready_tiles, ready);
+    assert!(fixture.sweep.aside.is_empty());
+    fixture.sweep.build = Some(build);
+    assert!(turns_until(&mut fixture, 1).await);
+}

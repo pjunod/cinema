@@ -3260,6 +3260,16 @@ async fn scrub_previews(state: &AppState) -> DeveloperEnableItem {
             "No set is being made now; the sweep only runs while this server is idle.".to_owned()
         }
     };
+    let waiting = match counts.waiting {
+        None => "",
+        Some(crate::scrub_previews::Waiting::Node) => {
+            " Waiting: a viewer or another background job is using this server."
+        }
+        Some(crate::scrub_previews::Waiting::Source) => {
+            " Waiting: other readers hold every reader slot of a media folder, or playback \
+             needs it."
+        }
+    };
     DeveloperEnableItem {
         id: "scrub_previews",
         title: "Make scrub previews for the seek bar",
@@ -3291,7 +3301,7 @@ async fn scrub_previews(state: &AppState) -> DeveloperEnableItem {
                     "On disk: {complete} finished set(s) and {partial} unfinished, {}. They \
                      may use a tenth of the playback cache. Since this process started: {} \
                      set(s) finished, {} file(s) that could not be decoded, {} sheet(s) \
-                     served. {working}",
+                     served. {working}{waiting}",
                     human_bytes(bytes),
                     counts.sets_built,
                     counts.sets_failed,
