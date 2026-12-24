@@ -31,6 +31,7 @@ import sys
 sys.dont_write_bytecode = True
 _loader = importlib.machinery.SourceFileLoader("plurx_native_root_setup", str(Path(__file__).resolve().with_name("setup")))
 setup = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+sys.modules[_loader.name] = setup
 _loader.exec_module(setup)
 
 ROOT_VARIABLE = "PLURX_NATIVE_CGROUP_ROOT"
