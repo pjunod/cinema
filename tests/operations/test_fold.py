@@ -152,7 +152,8 @@ class PaperworkFoldCase(unittest.TestCase):
         for folder in ("docs/status", "scripts", "tests"):
             (repo / folder).mkdir(parents=True)
         shutil.copy(ROOT / "scripts/fold", repo / "scripts/fold")
-        (repo / "docs/status/2026-11-01-new.md").write_text("- **2026-11-01 · New:** x.\n", encoding="utf-8")
+        (repo / FOLD.STATUS_DIR / "2026-11-01-new.md").write_text(
+            "- **2026-11-01 · New:** x.\n", encoding="utf-8")
         (repo / FOLD.CLIENT_FIXES).write_text("version = 1\n", encoding="utf-8")
         git("init", "-q", "-b", "main")
         git("add", ".")
