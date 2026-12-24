@@ -474,6 +474,7 @@ pub async fn claim_with_resolution(
     let mut path = None;
     let result = claim_with_resolution_inner(store, request, &mut path).await;
     // Library work has turns of its own.
+    use plurx_core::store::background_jobs::JobKind;
     if matches!(result, Ok(None))
         && !matches!(kind, JobKind::LibraryScan | JobKind::MetadataRefresh)
     {

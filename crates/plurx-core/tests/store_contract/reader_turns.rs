@@ -178,7 +178,7 @@ async fn kinds_of_background_work_take_turns_at_a_full_disk_on_every_backend() {
         };
         assert_eq!(
             waiting(START).await,
-            [index.clone(), later.clone()].into(),
+            std::collections::BTreeSet::from([index.clone(), later.clone()]),
             "{backend}: due builds on the full disk"
         );
         assert!(want(store, &index, START).await, "{backend}");
@@ -259,20 +259,20 @@ async fn analysis_requests_take_turns_and_a_viewer_does_not_wait_on_every_backen
         let levels = queue(store, JobKind::DvLevelsScan, disk, START).await;
         let second = queue(store, JobKind::DvLevelsScan, elsewhere, START).await;
         let request = |name: &str, file_id: i64| NewAnalysisRequest {
-                request_id: name.into(),
-                file_id,
-                source_size: 10_000,
-                source_mtime: 1,
-                component: "fragment_index".into(),
-                pipeline_version: "b".repeat(64),
-                video_identity: String::new(),
-                requested_generation: name.into(),
-                priority: "normal".into(),
-                trigger: "background".into(),
-                force_rebuild: false,
-                target_node_id: NODE.into(),
-                not_before_ms: START,
-                created_at_ms: START,
+            request_id: name.into(),
+            file_id,
+            source_size: 10_000,
+            source_mtime: 1,
+            component: "fragment_index".into(),
+            pipeline_version: "b".repeat(64),
+            video_identity: String::new(),
+            requested_generation: name.into(),
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: NODE.into(),
+            not_before_ms: START,
+            created_at_ms: START,
         };
         store
             .enqueue_analysis_request(&request("turn-elsewhere", elsewhere))

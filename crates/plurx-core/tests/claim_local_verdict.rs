@@ -264,7 +264,8 @@ async fn subtitle_scan_hint_without_requests_is_empty_on_both_stores() {
 async fn scenario(root: &Path) {
     let pair = pair(root).await;
     let fragment = JobKind::FragmentIndexBuild;
-    let holders = [pair.job(1).await, pair.job(2).await];
+    // Clear of the film below, which is file 1.
+    let holders = [pair.job(21).await, pair.job(22).await];
 
     // Identity and state: a stale revision.
     let job = pair.job(10).await;

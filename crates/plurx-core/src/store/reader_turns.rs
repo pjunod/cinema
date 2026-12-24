@@ -524,7 +524,7 @@ mod tests {
             starts += 1;
             assert!(starts < 20, "short builds starve the other group");
         }
-        assert_eq!(starts, 6);
+        assert_eq!(starts, 7, "a start and 60 s, 10 s at a time");
     }
 
     #[test]
