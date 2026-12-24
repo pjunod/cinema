@@ -6710,6 +6710,7 @@ async fn reviewed_catalog_ingress_keeps_p81_scope_through_encode_and_reselection
             &file,
             &caps,
             body().reviewed_copy_scope(Some(&review())),
+            false,
         );
         assert_eq!(
             query.copy_contract,
@@ -6778,6 +6779,7 @@ async fn reviewed_catalog_ingress_keeps_p81_scope_through_encode_and_reselection
             &file,
             &caps,
             body().reviewed_copy_scope(Some(&review())),
+            false,
         );
         let descriptions = state
             .transcode
@@ -6829,6 +6831,7 @@ async fn reviewed_catalog_ingress_keeps_p81_scope_through_encode_and_reselection
                 &file,
                 &current_caps,
                 body.reviewed_copy_scope(Some(&review)),
+                false,
             );
             let mut ordinary = body.into_request(file.id, 180);
             let mut context = TranscodeManager::candidate_context(&candidate);
@@ -6980,7 +6983,7 @@ async fn ordinary_copy_catalog_audio_matches_reconciled_execution() {
                 Some(7),
                 "selected nondefault stream index, not vector position"
             );
-            let query = body.selection_catalog_request(&file, &caps, scope);
+            let query = body.selection_catalog_request(&file, &caps, scope, false);
             let digest = |audio, offset, subtitle, tuple| {
                 copy_candidate_recipe_digest(
                     &file,
@@ -7138,7 +7141,12 @@ async fn ordinary_copy_catalog_audio_matches_reconciled_execution() {
             aac,
             ..bare_create()
         };
-        let query = body.selection_catalog_request(&file, &caps, body.reviewed_copy_scope(None));
+        let query = body.selection_catalog_request(
+            &file,
+            &caps,
+            body.reviewed_copy_scope(None),
+            false,
+        );
         assert!(query.audio_claim.is_none());
         let mut request = body.into_request(file.id, 2160);
         let before = request.kind;
@@ -7203,7 +7211,12 @@ fn claimless_copy_audio_converts_what_the_caps_or_copy_mp4_cannot_take() {
             audio,
             ..bare_create()
         };
-        let query = body.selection_catalog_request(&file, &caps, body.reviewed_copy_scope(None));
+        let query = body.selection_catalog_request(
+            &file,
+            &caps,
+            body.reviewed_copy_scope(None),
+            false,
+        );
         assert!(query.audio_claim.is_none());
         let mut request = body.into_request(file.id, 2160);
         reconcile_request_audio(Some(&file), &mut request);
@@ -7292,6 +7305,7 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
     ];
     let caps = caps_v2(
         r#"{"v":2,"audio":["aac","truehd","dts","mlp"],
+        "containers":["mp4"],"transports":["hls"],"hls_hevc_sample_entries":["hvc1"],
         "hls_audio_sample_entries":["mlpa","mp4a.A9"]}"#,
     );
     let profile = plurx_core::playback::DeviceProfile::from_caps_v2(&caps);
@@ -7313,9 +7327,10 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
         (3, false, false, Some("truehd")),
         (5, false, false, Some("dts")),
         (7, false, true, None),
-        (3, true, true, None),
-        // Decoder-only DTS retains the legacy copy contract without a muxed claim.
-        (5, true, false, None),
+        // These caps name no audio output route, which a picture upgrade
+        // requires, so asking for split does not cost the muxed copy.
+        (3, true, false, Some("truehd")),
+        (5, true, false, Some("dts")),
     ] {
         let body = CreateSession {
             copy: Some(true),
@@ -7324,7 +7339,7 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
             ..bare_create()
         };
         let scope = body.reviewed_copy_scope(None);
-        let catalog = body.selection_catalog_request(&source, &caps, scope);
+        let catalog = body.selection_catalog_request(&source, &caps, scope, true);
         let mut request = body.into_request(source.id, 2160);
         request.audio_claim = catalog.audio_claim.as_ref().map(|claim| {
             serde_json::from_value::<AudioClaim>(
@@ -7395,6 +7410,7 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
                 false,
                 Some((false, false)),
                 false,
+                false,
             )
             .expect("accepted caps")
             .expect("same-track muxed successor");
@@ -7411,6 +7427,7 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
                     false,
                     Some((true, true)),
                     true,
+                    false,
                 )
                 .expect("conversion caps")
                 .is_none(),
@@ -7478,7 +7495,8 @@ fn preserved_dolby_vision_keeps_qualified_audio_when_split_is_preferred() {
         },
     ];
     let qualified = caps_v2(r#"{"v":2,"audio":["aac","truehd","ac3"],
-        "transports":["hls","hls-split-av-v1"],"hls_hevc_sample_entries":["hvc1","hev1"],
+        "containers":["mp4"],"transports":["hls","hls-split-av-v1"],"hls_hevc_sample_entries":["hvc1","hev1"],
+        "audio_sinks":[{"codec":"aac","max_channels":2,"sample_rates_hz":[48000]}],
         "hls_audio_sample_entries":["mlpa"]}"#);
     for (entry, index, offset, preserve, copies) in [
         (true, 0, 0, true, true),
@@ -7503,10 +7521,10 @@ fn preserved_dolby_vision_keeps_qualified_audio_when_split_is_preferred() {
             ..bare_create()
         };
         let scope = body.reviewed_copy_scope(Some(&review));
-        let catalog = body.selection_catalog_request(&source, &caps, scope);
+        let catalog = body.selection_catalog_request(&source, &caps, scope, true);
         assert!(caps.plays_split_av());
         let preview = muxed_catalog_audio_claim(
-            &source, &caps, Some(index), offset, true, scope, false,
+            &source, &caps, Some(index), offset, true, scope, false, true,
         ).expect("valid caps");
         assert_eq!(preview, catalog.audio_claim);
         let mut request = body.into_request(source.id, 2160);
@@ -7522,6 +7540,236 @@ fn preserved_dolby_vision_keeps_qualified_audio_when_split_is_preferred() {
             assert_eq!(catalog.copy_contract, Some((false, true, false)));
             assert_eq!(request.kind.copy_contract(), catalog.copy_contract);
         }
+    }
+}
+
+/// AC-4: preferring split audio must not cost a title the source audio its
+/// muxed presentation carries. A title the split cannot carry keeps exactly
+/// the claim and delivery of the same client without split, so its prepared,
+/// split-refused and rolling deliveries all copy the source.
+#[test]
+fn split_preference_keeps_muxed_source_audio_a_split_cannot_carry() {
+    use plurx_core::domain::AudioStream;
+    use plurx_core::playback::audio::AudioDelivery;
+
+    let caps = |split: bool, split_truehd: bool, hvc1: bool| {
+        let caps = caps_v2(&format!(
+            r#"{{"v":2,"audio":["aac","truehd","dts","eac3"],
+            "audio_sinks":[{{"codec":"truehd","max_channels":8,"passthrough":true,
+                "sample_rates_hz":[48000]}}],
+            "containers":["mp4"],"transports":["hls"{}],"hls_hevc_sample_entries":[{}],
+            "hls_audio_sample_entries":["mlpa","mp4a.A9"]{}}}"#,
+            if split { r#","hls-split-av-v1""# } else { "" },
+            if hvc1 { r#""hvc1","hev1""# } else { r#""hev1""# },
+            if split_truehd { r#","hls_truehd_sample_entry":"mlpa""# } else { "" },
+        ));
+        assert_eq!(caps.plays_split_av(), split);
+        caps
+    };
+    /// What the HDR10 base copy of the case's source can become.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Picture {
+        NoDolbyVision,
+        Upgrades,
+        ProcessingOff,
+        /// A base layer the processing does not support (HLG).
+        UnsupportedBase,
+        /// The client does not play the HEVC the processing encodes.
+        ClientWithoutHvc1,
+    }
+    use Picture::*;
+    for (video, codec, picture, split_truehd, stays_split) in [
+        // Indexed split serves only AVC video.
+        ("hevc", "truehd", NoDolbyVision, true, false),
+        ("hevc", "dts", NoDolbyVision, true, false),
+        // No split rendition carries DTS.
+        ("h264", "dts", NoDolbyVision, true, false),
+        // The prepared TrueHD rendition carries the same source bytes, for a
+        // client that admits it.
+        ("h264", "truehd", NoDolbyVision, true, true),
+        ("h264", "truehd", NoDolbyVision, false, false),
+        // The split copy of a Dolby Vision base layer can have its picture
+        // upgraded in place; audio never changes that decision.
+        ("hevc", "truehd", Upgrades, true, true),
+        ("hevc", "dts", Upgrades, true, true),
+        // With no upgrade to follow, the split would only cost the source
+        // audio.
+        ("hevc", "truehd", ProcessingOff, true, false),
+        ("hevc", "dts", ProcessingOff, true, false),
+        ("hevc", "truehd", UnsupportedBase, true, false),
+        ("hevc", "truehd", ClientWithoutHvc1, true, false),
+    ] {
+        let case = format!("{video}/{codec}, {picture:?}, split_truehd={split_truehd}");
+        let dv_hdr_processing = picture != ProcessingOff;
+        let mut source = dolby_vision_p7_file();
+        match picture {
+            NoDolbyVision => {
+                source.dolby_vision = Default::default();
+                source.hdr_format = None;
+            }
+            UnsupportedBase => {
+                source.dolby_vision.profile = Some(8);
+                source.dolby_vision.bl_compat_id = Some(4);
+            }
+            _ => {}
+        }
+        source.video_codec = Some(video.into());
+        source.audio_streams = vec![AudioStream {
+            index: 1,
+            codec: codec.into(),
+            channels: Some(8),
+            sample_rate: Some(48_000),
+            ..Default::default()
+        }];
+        // Several soundtracks: with one, the Linux player opts out itself.
+        source.audio_streams.push(AudioStream {
+            index: 2,
+            codec: "aac".into(),
+            channels: Some(2),
+            sample_rate: Some(48_000),
+            ..Default::default()
+        });
+        let build = |split: bool| {
+            let caps = caps(split, split_truehd, picture != ClientWithoutHvc1);
+            let body = CreateSession {
+                copy: Some(true),
+                caps: Some(caps.clone()),
+                audio: Some(1),
+                transport: Some("mpv".into()),
+                split_audio: None,
+                ..bare_create()
+            };
+            let scope = body.reviewed_copy_scope(None);
+            let catalog = body.selection_catalog_request(&source, &caps, scope, dv_hdr_processing);
+            // `/decision` previews with the same resolver and must agree.
+            let preview = muxed_catalog_audio_claim(
+                &source,
+                &caps,
+                Some(1),
+                0,
+                split,
+                Some((false, false)),
+                false,
+                dv_hdr_processing,
+            )
+            .expect("valid caps");
+            assert_eq!(preview, catalog.audio_claim, "{case}");
+            let mut request = body.into_request(source.id, 2160);
+            request.audio_claim = catalog.audio_claim.clone();
+            reconcile_request_audio(Some(&source), &mut request);
+            assert_eq!(
+                request.kind.copy_contract(),
+                catalog.copy_contract,
+                "{case}: the catalog and the built request agree"
+            );
+            request.prepare_vod_copy_layout();
+            request
+        };
+        let (muxed, split) = (build(false), build(true));
+        assert!(!muxed.split_audio, "{case}");
+        assert_eq!(
+            muxed
+                .audio_delivery
+                .as_ref()
+                .and_then(AudioDelivery::muxed_fmp4_copy_codec),
+            Some(codec),
+            "{case}"
+        );
+        assert_eq!(split.split_audio, stays_split, "{case}");
+        if stays_split {
+            assert!(split
+                .audio_claim
+                .as_ref()
+                .is_none_or(|claim| claim.muxed_copy.is_none()));
+        } else {
+            assert_eq!(split.audio_claim, muxed.audio_claim, "{case}");
+            assert_eq!(
+                split.audio_delivery, muxed.audio_delivery,
+                "{case}: split preference changed the delivered audio"
+            );
+            assert_eq!(split.vod_copy_layout, None, "{case}");
+        }
+    }
+}
+
+/// The create path takes the saved choice from the planning snapshot it
+/// already holds, and keeps the split where it has none to ask.
+#[tokio::test]
+async fn create_keeps_source_audio_when_dolby_vision_processing_is_off() {
+    use plurx_core::domain::AudioStream;
+    use plurx_core::playback::audio::AudioDelivery;
+    use plurx_core::store::keys::DV_HDR_PROCESSING;
+
+    let state = resolver_state();
+    let mut source = dolby_vision_p7_file();
+    source.audio_streams = ["truehd", "aac"]
+        .into_iter()
+        .zip(1..)
+        .map(|(codec, index)| AudioStream {
+            index,
+            codec: codec.into(),
+            channels: Some(if codec == "aac" { 2 } else { 8 }),
+            sample_rate: Some(48_000),
+            ..Default::default()
+        })
+        .collect();
+    let caps = caps_v2(
+        r#"{"v":2,"video":[{"codec":"hevc","profiles":["main10"],"present":["sdr","pq"]}],
+        "audio":["aac","truehd"],"containers":["mp4"],"transports":["hls","hls-split-av-v1"],
+        "audio_sinks":[{"codec":"aac","max_channels":2,"sample_rates_hz":[48000]}],
+        "hls_hevc_sample_entries":["hvc1"],"hls_audio_sample_entries":["mlpa"]}"#,
+    );
+    for (setting, splits) in [
+        (Some(None), false),
+        (Some(Some("0")), false),
+        (Some(Some("1")), true),
+        (None, true),
+    ] {
+        let snapshot = setting.map(|value| plurx_core::store::PlaybackPlanningSnapshot {
+            file: source.clone(),
+            probe_json: None,
+            settings: value
+                .map(|value| (DV_HDR_PROCESSING.to_owned(), value.to_owned()))
+                .into_iter()
+                .collect(),
+            capacity: plurx_core::store::PlanningCapacity::unverified(&Default::default()),
+            generation: 1,
+            item_title: None,
+        });
+        let resolved = resolve_plan(
+            PlanInputs {
+                snapshot: snapshot.as_ref(),
+                state: &state,
+                user_id: 7,
+                file_id: source.id,
+                source: Some(&source),
+                network_prior: None,
+                network_identity: None,
+                incumbent_receipt: None,
+            },
+            None,
+            CreateSession {
+                playback_id: "dolby-vision-base-copy".into(),
+                caps: Some(caps.clone()),
+                copy: Some(true),
+                quality_auto: Some(false),
+                audio: Some(1),
+                transport: Some("mpv".into()),
+                ..bare_create()
+            },
+        )
+        .await
+        .expect("plan");
+        assert_eq!(resolved.request.split_audio, splits, "{setting:?}");
+        assert_eq!(
+            resolved
+                .request
+                .audio_delivery
+                .as_ref()
+                .and_then(AudioDelivery::muxed_fmp4_copy_codec),
+            (!splits).then_some("truehd"),
+            "{setting:?}"
+        );
     }
 }
 
@@ -7648,7 +7896,7 @@ fn dolby_vision_conversion_preserves_qualified_audio_on_muxed_hls() {
             ..bare_create()
         };
         let scope = body.reviewed_copy_scope(Some(&review));
-        let catalog = body.selection_catalog_request(&source, &caps, scope);
+        let catalog = body.selection_catalog_request(&source, &caps, scope, false);
         assert_eq!(catalog.copy_contract, Some((!copies, true, true)), "{case}");
         if quality_auto.is_none() && split_audio.is_none() {
             // The decision preview asks for the automatic default start and
@@ -7666,6 +7914,7 @@ fn dolby_vision_conversion_preserves_qualified_audio_on_muxed_hls() {
                     true,
                     caps.plays_split_av(),
                 ),
+                false,
             )
             .expect("valid audio caps");
             if transport.is_some() || !caps.accepts_in_band_hevc_hls() {
@@ -7947,7 +8196,12 @@ async fn ordinary_decision_and_create_catalogs_share_selected_audio_identity() {
             ..bare_create()
         };
         body.audio = TranscodeManager::candidate_audio_from_snapshot(&snapshot, body.audio);
-        let query = body.selection_catalog_request(&file, &caps, body.reviewed_copy_scope(None));
+        let query = body.selection_catalog_request(
+            &file,
+            &caps,
+            body.reviewed_copy_scope(None),
+            false,
+        );
         assert_eq!(
             query.copy_contract.expect("Copy contract").0,
             expected,
@@ -9295,7 +9549,12 @@ async fn qualified_auto_copy_rebinds_the_incumbent_with_muxed_hls() {
         transport: Some("native".into()),
         ..bare_create()
     };
-    let query = create.selection_catalog_request(&source, &caps, create.reviewed_copy_scope(None));
+    let query = create.selection_catalog_request(
+        &source,
+        &caps,
+        create.reviewed_copy_scope(None),
+        false,
+    );
     let catalog = state
         .media_pool
         .quality_catalog(&state, query.clone())

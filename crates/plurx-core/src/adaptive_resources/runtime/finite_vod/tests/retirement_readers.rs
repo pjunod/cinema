@@ -22,7 +22,7 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(90)
 }
 
-fn complete_output_plan() -> SoftwareAvcPumpPlan {
+pub(super) fn complete_output_plan() -> SoftwareAvcPumpPlan {
     let grid = crate::transcode::VodFrameGrid::new(24, 1).expect("canonical software grid");
     let plan = SegmentPlan {
         version: SEGPLAN_VERSION,

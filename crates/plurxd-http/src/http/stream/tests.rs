@@ -2174,6 +2174,128 @@ fn content_types() {
     assert_eq!(content_type(Path::new("a.pdf")), "application/pdf");
 }
 
+/// `/decision` must preview the soundtrack create delivers, so it reads the
+/// same saved Dolby Vision choice.
+#[tokio::test]
+async fn decision_previews_source_audio_unless_a_picture_upgrade_keeps_the_split() {
+    use plurx_core::domain::{
+        AudioStream, DolbyVisionFacts, ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult,
+    };
+    let (_, mut state) = super::super::tests::test_app_with_state();
+    // This server can copy the HDR10 base out of a Dolby Vision title.
+    let mut system = (*state.system).clone();
+    system.dovi_rpu = true;
+    state.system = std::sync::Arc::new(system);
+    let directory = crate::test_tempdir().expect("fixture directory");
+    let path = directory.path().join("dolby-vision.mkv");
+    std::fs::write(&path, b"presence only").expect("fixture file");
+    let library = state
+        .store
+        .create_library(&NewLibrary {
+            name: "Films".into(),
+            kind: LibraryKind::Movies,
+            paths: vec![],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = state
+        .store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Film".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let track = |index, codec: &str, channels| AudioStream {
+        index,
+        codec: codec.into(),
+        channels: Some(channels),
+        sample_rate: Some(48_000),
+        default: index == 1,
+        ..Default::default()
+    };
+    let id = state
+        .store
+        .upsert_file(
+            item,
+            path.to_str().expect("path"),
+            13,
+            1000,
+            &ProbeResult {
+                duration_ms: Some(600_000),
+                container: Some("mkv".into()),
+                video_codec: Some("hevc".into()),
+                width: Some(3840),
+                height: Some(2160),
+                bit_depth: Some(10),
+                hdr: Some("dolby_vision".into()),
+                hdr_format: Some("Dolby Vision · Profile 8 (HDR10-compatible)".into()),
+                dolby_vision: DolbyVisionFacts {
+                    profile: Some(8),
+                    level: Some(6),
+                    bl_compat_id: Some(1),
+                    rpu_present: Some(true),
+                    ..Default::default()
+                },
+                audio_streams: vec![track(1, "truehd", 8), track(2, "aac", 2)],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("file");
+    let caps: playback::DeviceCaps = serde_json::from_value(serde_json::json!({
+        "v": 2,
+        "video": [{"codec": "hevc", "max_height": 2160, "present": ["sdr", "pq"]}],
+        "audio": ["aac", "truehd"],
+        "audio_sinks": [{"codec": "aac", "max_channels": 2, "sample_rates_hz": [48000]}],
+        "containers": ["mp4"],
+        "transports": ["hls", "hls-split-av-v1"],
+        "hls_hevc_sample_entries": ["hvc1"],
+        // No progressive HEVC, so both settings deliver the copy over HLS.
+        "progressive_hevc_sample_entries": [],
+        "hls_audio_sample_entries": ["mlpa"],
+        "display": {"hdr": true}
+    }))
+    .expect("caps");
+    for (setting, copies) in [("0", true), ("1", false)] {
+        state
+            .store
+            .put_setting(plurx_core::store::keys::DV_HDR_PROCESSING, setting)
+            .await
+            .expect("setting");
+        let file = state.store.get_file(id).await.expect("read").expect("file");
+        let decision = decision_for_source_file(
+            &state,
+            file,
+            Caps {
+                caps_v2: Some(caps.clone()),
+                audio: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("decision");
+        assert_eq!(
+            decision.decision.method,
+            playback::PlaybackMethod::Remux,
+            "processing={setting}"
+        );
+        assert_eq!(decision.decision.delivered_dynamic_range, "hdr10");
+        assert_eq!(
+            decision.decision.delivered_audio.transcodes(),
+            !copies,
+            "processing={setting}: {:?}",
+            decision.decision.delivered_audio
+        );
+    }
+}
+
 /// Bound hangs on loaded shards. The test checks the stored markers and
 /// verifies that the decision leaves no backfill or queued analysis. A probe
 /// attempt that fails without side effects is outside these assertions.
@@ -2755,6 +2877,69 @@ async fn queued_media_frame_keeps_original_protection_after_body_drop() {
         original.upgrade().is_none(),
         "all original egress aliases have closed"
     );
+}
+
+/// The protected lane outlives the request: with every request-side alias gone
+/// it stays registered while ffmpeg runs, and through the owner's kill and
+/// reap until the stderr reader has closed too.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn remux_owner_releases_its_protected_lane_only_after_the_child_is_reaped() {
+    let admissions = crate::admission::Admissions::new();
+    let lane = ProtectedOriginalWork::new(
+        admissions
+            .try_acquire_protected_playback_lane()
+            .expect("no competing trial"),
+    );
+    lane.track_original(true);
+    let mut command = tokio::process::Command::new("sleep");
+    command.args(["60"]).process_group(0).kill_on_drop(true);
+    let child = command.spawn().expect("spawn remux stand-in");
+    let proc_entry = std::path::PathBuf::from(format!("/proc/{}", child.id().expect("child pid")));
+    let child_job = crate::process_control::ChildJob::attach(&child).expect("attach child job");
+    let (_serving, serving_rx) = tokio::sync::watch::channel(crate::serving_fence::ServingState {
+        ready: true,
+        loss_generation: 0,
+    });
+    let (close_stderr, stderr_closed) = tokio::sync::oneshot::channel::<()>();
+    let (guard, _fenced, owner) = spawn_remux_process_owner_with_source(
+        child,
+        child_job,
+        serving_rx,
+        0,
+        None,
+        None,
+        Some(RemuxProtection {
+            lane,
+            stderr: tokio::spawn(async move {
+                let _ = stderr_closed.await;
+            }),
+        }),
+    );
+    // An epoch is offered only while no protected playback is registered.
+    let released = || admissions.capture_trial_epoch().is_some();
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(proc_entry.exists(), "the stand-in is running");
+    assert!(!released(), "held while the child runs");
+
+    drop(guard);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while proc_entry.exists() {
+            assert!(!released(), "held until the child is reaped");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("a dropped body reaps the child");
+    assert!(!released(), "held until the stderr reader closes");
+
+    close_stderr.send(()).expect("the owner joins stderr");
+    tokio::time::timeout(std::time::Duration::from_secs(10), owner)
+        .await
+        .expect("the owner settles")
+        .expect("owner task must not panic");
+    assert!(released(), "a proven reap returns the lane");
 }
 
 /// Direct play, ranged the way a player fetches: the file as reassembled from

@@ -1684,7 +1684,7 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
         caps: Some(caps.clone()),
         ..bare_create()
     };
-    let query = body.selection_catalog_request(source, &caps, body.reviewed_copy_scope(None));
+    let query = body.selection_catalog_request(source, &caps, body.reviewed_copy_scope(None), true);
     assert!(
         query.copy_contract.is_some(),
         "the source route really is Copy"

@@ -8153,13 +8153,20 @@ pub async fn lease_loop(state: MediaSessionDeps, cluster: crate::cluster::Cluste
 /// three-second owner heartbeat. Session leases self-fence at their exact
 /// expiry, so cleanup can run coarsely without weakening correctness; the
 /// replicated backend also preflights and avoids an idle Raft proposal.
-pub async fn maintenance_loop(store: Arc<dyn Store>) {
+///
+/// `passed` changes after each pass that succeeded.
+pub async fn maintenance_loop(store: Arc<dyn Store>, passed: tokio::sync::watch::Sender<()>) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        if let Err(error) = store.maintain_media_sessions(unix_ms()).await {
-            tracing::debug!(%error, "media-session lifecycle maintenance unavailable");
+        match store.maintain_media_sessions(unix_ms()).await {
+            Ok(()) => {
+                passed.send_replace(());
+            }
+            Err(error) => {
+                tracing::debug!(%error, "media-session lifecycle maintenance unavailable");
+            }
         }
     }
 }

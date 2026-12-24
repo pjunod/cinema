@@ -4007,6 +4007,45 @@ fn cache_admin_exclusion_is_separate_rolling_safe_and_capability_v4() {
     }
 }
 
+/// The startup wait reads this count from the node's own replica before its
+/// first heartbeat. A replica that has replayed only part of the schema, as a
+/// voter restarted onto a newer binary has, must count what is still missing.
+#[test]
+fn a_replica_missing_part_of_the_membership_schema_is_not_ready_for_a_heartbeat() {
+    let missing = |connection: &rusqlite::Connection| {
+        connection
+            .query_row(&super::missing_membership_schema_sql(), [], |row| {
+                row.get::<_, i64>("count")
+            })
+            .expect("missing membership schema count")
+    };
+    let connection = rusqlite::Connection::open_in_memory().expect("replica");
+    let tables = MEMBERSHIP_SCHEMA
+        .iter()
+        .filter(|sql| sql.trim_start().starts_with("CREATE TABLE"))
+        .count();
+    let columns = super::MEMBERSHIP_ADDITIVE_COLUMNS.len();
+    assert_eq!(missing(&connection), (tables + columns) as i64);
+
+    // Only the tables and columns: the guards also name tables outside this
+    // schema.
+    for statement in super::membership_schema_for_restore_fixture()
+        .into_iter()
+        .filter(|sql| sql.starts_with("CREATE TABLE") || sql.starts_with("ALTER TABLE"))
+    {
+        connection.execute_batch(statement).expect(statement);
+    }
+    assert_eq!(missing(&connection), 0, "a complete replica never waits");
+
+    connection
+        .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE cluster_node_maintenance;")
+        .expect("drop the table the first heartbeat reads");
+    assert_eq!(missing(&connection), 1);
+    connection
+        .query_row(super::NODE_MAINTENANCE_COUNT_SQL, ["node-a"], |_| Ok(()))
+        .expect_err("the first heartbeat's own read fails on this replica");
+}
+
 #[test]
 fn maintenance_is_replicated_and_rollout_gated() {
     assert!(MEMBERSHIP_SCHEMA.iter().any(|statement| {
@@ -10972,12 +11011,13 @@ mod adaptive_outage_regressions {
                 let mut blocked = claim_input(selected.store.as_ref(), &node).await;
                 blocked.context.now_ms = lease.expires_at_unix_ms + 1;
                 assert!(blocked.context.now_ms < blocked.binding.original_deadline_ms);
-                assert!(
+                assert_eq!(
                     selected
                         .store
                         .claim_adaptive_attempt(&blocked)
                         .await
-                        .is_err(),
+                        .expect("M4 original Store and outage fixture operation"),
+                    AttemptMutation::Refused(attempts::AttemptRefusal::WorkerFenced),
                     "future origin time cannot bypass a present row"
                 );
                 let other = claim_input(selected.store.as_ref(), "independent-worker").await;

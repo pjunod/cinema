@@ -1340,7 +1340,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         caps: Some(caps.clone()),
         ..bare_create()
     };
-    let query = body.selection_catalog_request(source, &caps, body.reviewed_copy_scope(None));
+    let query = body.selection_catalog_request(source, &caps, body.reviewed_copy_scope(None), true);
     let candidate = QualityCandidate {
         id: CandidateId::for_recipe_digest([0x8a; 32]),
         recipe_digest: [0x8a; 32],

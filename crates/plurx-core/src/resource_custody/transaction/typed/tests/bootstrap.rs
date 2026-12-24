@@ -137,7 +137,7 @@ pub(in crate::resource_custody) struct FrozenSourceFixture {
     pub(in crate::resource_custody) full: FrozenScratchV3,
 }
 
-fn apply_event(
+pub(super) fn apply_event(
     f: &mut Fixture,
     fold: BootstrapFold,
     handle: &ObligationHandle,

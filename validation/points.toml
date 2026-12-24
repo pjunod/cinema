@@ -569,6 +569,9 @@ paths = [
   "crates/plurx-core/src/adaptive_resources/runtime.rs",
   "crates/plurx-core/src/adaptive_resources/runtime/operations/finite_vod.rs",
   "crates/plurx-core/src/adaptive_resources/runtime/**",
+  "crates/plurx-core/src/pid_namespace_fixture.rs",
+  "scripts/container-restart-check",
+  "tests/operations/test_container_restart_check.py",
   "crates/plurx-core/src/resource_custody.rs",
   "crates/plurx-core/src/resource_custody/**",
   "crates/plurx-core/src/store/mod.rs",
@@ -701,6 +704,8 @@ paths = [
   "crates/plurx-core/tests/schema_lineage_upgrade.rs",
   "crates/plurx-core/src/store/hiqlite_import.rs",
   "crates/plurx-core/src/store/offload.rs",
+  "crates/plurx-core/src/store/binge.rs",
+  "crates/plurx-core/src/store/object_set.rs",
   "crates/plurx-core/src/store/sqlite/mod.rs",
   # K-05 section 3.9: poisoned-connection recovery and the boot integrity
   # check that refuses a corrupt database before migration touches it.
@@ -802,6 +807,7 @@ paths = [
   "crates/plurxd-http/src/http/applied_route_inventory.rs",
   "crates/plurx-core/tests/store_contract/scan_request_v2.rs",
   "crates/plurx-core/tests/store_contract/offload.rs",
+  "crates/plurx-core/tests/store_contract/binge.rs",
   "crates/plurx-core/src/store/hiqlite_catalog.rs",
   "crates/plurx-core/src/store/hiqlite_classification.rs",
   "crates/plurx-core/src/store/hiqlite_coordination.rs",
@@ -877,6 +883,9 @@ paths = [
   "crates/plurx-core/src/store/sqlite/library_channels.rs",
   "crates/plurx-core/src/store/sqlite/outbox.rs",
   "crates/plurx-core/src/store/sqlite/publication.rs",
+  "crates/plurx-core/src/store/watch_signal.rs",
+  "crates/plurx-core/src/store/binge.rs",
+  "crates/plurx-core/src/store/object_set.rs",
   "crates/plurx-core/src/store/watched_drain.rs",
   "crates/plurx-core/src/store/sqlite/pretranscode.rs",
   "crates/plurx-core/src/store/sqlite/sessions.rs",
@@ -1784,12 +1793,16 @@ paths = [
   "crates/plurxd-http/src/http/test_agents.rs",
   "crates/plurxd-http/src/http/tests.rs",
   "crates/plurx-core/src/store/sqlite/{outbox,trakt,watch}.rs",
+  "crates/plurx-core/src/store/watch_signal.rs",
+  "crates/plurx-core/src/store/binge.rs",
+  "crates/plurx-core/tests/store_contract/binge.rs",
   "crates/plurx-core/src/store/watched_drain.rs",
   "crates/plurx-core/src/trakt.rs",
   "crates/plurxd-app/src/watched.rs",
+  "crates/plurxd-app/src/{binge,binge_tests}.rs",
   "crates/plurxd-base/src/{progress,trakt}.rs",
   "crates/plurxd-http/src/http/mod.rs",
-  "crates/plurxd-http/src/http/{trakt,watch}.rs",
+  "crates/plurxd-http/src/http/{binge,trakt,watch}.rs",
 ]
 checks = ["rust-gate", "rust-gate-ci", "user-journey"]
 depends_on = ["core.media", "server.api", "library.catalog"]
@@ -2018,6 +2031,9 @@ paths = [
   # (THIRD-PARTY-NOTICES §7).
   "tests/vendor/**",
   "tests/web/**",
+  # Binge screen fixtures and copy: the web tests read them today, and the
+  # native screens will be held to the same answers (PIPELINE-CONTRACT-BINGE.md).
+  "tests/contracts/binge/**",
   # TypeScript, pinned by lockfile for scripts/web-types and installed by it;
   # dev-only, never served or shipped (THIRD-PARTY-NOTICES §7).
   "tools/web-types/**",
@@ -2477,7 +2493,7 @@ timeout_seconds = 600
 id = "diagnostics.reports"
 title = "Bounded private incident reports"
 contract = "Diagnostic reports use a closed schema and bounded archives without playback authority or secret fields."
-paths = ["crates/plurx-core/src/diagnostics.rs", "crates/plurx-core/examples/diagnostic-inspect.rs", "crates/plurx-core/tests/fixtures/diagnostics-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-events-v1.json", "tests/web/diagnostics-support-browser.cjs", "crates/plurxd/src/web/core/diagnostics-wire.js", "tests/web/diagnostics-wire.test.js", "tests/web/diagnostics-recorder.test.js", "crates/plurxd/src/web/core/diagnostics-*.js", "crates/plurxd/src/web/pages/diagnostics.js", "scripts/remote-diagnostics-status", "crates/plurxd-telemetry/src/diagnostics.rs", "crates/plurxd-http/src/http/diagnostics.rs", "crates/plurxd-telemetry/src/session_correlation.rs", "crates/plurxd-media-core/src/diagnostics/mod.rs", "crates/plurxd-http/src/diagnostics/snapshot_lifecycle_tests.rs", "crates/plurxd-telemetry/src/diagnostics_delivery.rs", "crates/plurxd-http/src/http/diagnostics_delivery.rs", "crates/plurx-support/**", "clients/apple/Sources/Diagnostic*.swift", "clients/apple/Tests/Diagnostic*.swift", "clients/android/app/src/main/java/tv/plurx/app/diagnostics/Diagnostic*.kt", "clients/android/app/src/test/java/tv/plurx/app/diagnostics/Diagnostic*.kt"]
+paths = ["crates/plurx-core/src/diagnostics.rs", "crates/plurx-core/examples/diagnostic-inspect.rs", "crates/plurx-core/tests/fixtures/diagnostics-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-events-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-events-codes-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json", "scripts/diagnostics-codes", "tests/web/diagnostics-requests.test.js", "tests/web/diagnostics-support-browser.cjs", "crates/plurxd/src/web/core/diagnostics-wire.js", "tests/web/diagnostics-wire.test.js", "tests/web/diagnostics-recorder.test.js", "crates/plurxd/src/web/core/diagnostics-*.js", "crates/plurxd/src/web/pages/diagnostics.js", "scripts/remote-diagnostics-status", "crates/plurxd-telemetry/src/diagnostics.rs", "crates/plurxd-http/src/http/diagnostics.rs", "crates/plurxd-telemetry/src/session_correlation.rs", "crates/plurxd-media-core/src/diagnostics/mod.rs", "crates/plurxd-http/src/diagnostics/snapshot_lifecycle_tests.rs", "crates/plurxd-telemetry/src/diagnostics_delivery.rs", "crates/plurxd-http/src/http/diagnostics_delivery.rs", "crates/plurx-support/**", "clients/apple/Sources/Diagnostic*.swift", "clients/apple/Tests/Diagnostic*.swift", "clients/android/app/src/main/java/tv/plurx/app/diagnostics/Diagnostic*.kt", "clients/android/app/src/test/java/tv/plurx/app/diagnostics/Diagnostic*.kt"]
 checks = ["diagnostics-contract", "rust-gate"]
 
 [[points]]

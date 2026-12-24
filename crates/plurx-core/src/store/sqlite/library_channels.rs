@@ -1,9 +1,10 @@
 //! SQLite persistence for deterministic library channels.
 
 use async_trait::async_trait;
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, params_from_iter, OptionalExtension, Row};
 
 use super::{conversion_err, SqliteStore};
+use crate::channel_subjects::Bind;
 use crate::error::StoreError;
 use crate::library_channels::{
     generation_content_digest, ChannelBuildMutation, ChannelCandidate, ChannelGenerationEntry,
@@ -116,6 +117,16 @@ fn parse_string_list(column: usize, value: String) -> rusqlite::Result<Vec<Strin
         .map_err(|error| conversion_err(column, format!("channel catalogue list: {error}")))
 }
 
+impl rusqlite::ToSql for Bind {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        match self {
+            Self::Integer(v) => v.to_sql(),
+            Self::Text(v) => v.to_sql(),
+            Self::Null => rusqlite::types::Null.to_sql(),
+        }
+    }
+}
+
 #[async_trait]
 impl LibraryChannelStore for SqliteStore {
     async fn subject_job(
@@ -123,8 +134,9 @@ impl LibraryChannelStore for SqliteStore {
         query: crate::channel_subjects::JobQuery,
     ) -> Result<Option<crate::channel_subjects::SubjectJob>, StoreError> {
         self.with_read(move |conn| {
+            let statement = query.statement();
             let row = conn
-                .query_row(&query.sql(), [], |row| {
+                .query_row(&statement.sql, params_from_iter(statement.binds), |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
                 .optional()?;
@@ -146,8 +158,11 @@ impl LibraryChannelStore for SqliteStore {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let mut changed = 0;
-            for sql in write.sql() {
-                changed = tx.execute(&sql, [])?;
+            for statement in write.statements() {
+                // One commit repeats the same insert for up to 200 decisions.
+                changed = tx
+                    .prepare_cached(&statement.sql)?
+                    .execute(params_from_iter(statement.binds))?;
             }
             tx.commit()?;
             Ok(changed > 0)
@@ -161,10 +176,10 @@ impl LibraryChannelStore for SqliteStore {
         profile: &str,
         ids: &[(i64, String)],
     ) -> Result<Vec<crate::channel_subjects::CachedDecision>, StoreError> {
-        let sql = crate::channel_subjects::decision_query(owner, subject, profile, ids);
+        let statement = crate::channel_subjects::decision_query(owner, subject, profile, ids);
         self.with_read(move |conn| {
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([], |row| {
+            let mut stmt = conn.prepare(&statement.sql)?;
+            let rows = stmt.query_map(params_from_iter(statement.binds), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?;
             rows.map(|row| {
@@ -395,8 +410,8 @@ impl LibraryChannelStore for SqliteStore {
                     update.now_ms,
                 );
                 job.activate_next_programme = update.subject_next_programme;
-                for sql in crate::channel_subjects::JobWrite::Enqueue(job).sql() {
-                    tx.execute(&sql, [])?;
+                for statement in crate::channel_subjects::JobWrite::Enqueue(job).statements() {
+                    tx.execute(&statement.sql, params_from_iter(statement.binds))?;
                 }
             }
             tx.commit()?;
