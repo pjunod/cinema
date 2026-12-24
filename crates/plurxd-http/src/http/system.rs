@@ -4975,10 +4975,7 @@ pub async fn update_settings(
     if let Some(enabled) = req.cluster_present_nodes {
         state
             .store
-            .put_setting(
-                keys::CLUSTER_PRESENT_NODES,
-                if enabled { "1" } else { "0" },
-            )
+            .put_setting(keys::CLUSTER_PRESENT_NODES, if enabled { "1" } else { "0" })
             .await?;
     }
     if let Some(enabled) = req.cluster_clock_guard_enforced {

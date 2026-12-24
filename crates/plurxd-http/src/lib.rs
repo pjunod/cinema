@@ -2283,12 +2283,7 @@ pub async fn boot_observing(
     #[cfg(windows)]
     report_listener_ready()?;
     trigger_shutdown_registration_failpoint("after-listener-bind");
-    let mdns = start_discovery(
-        &config,
-        discovery_identity,
-        advertiser,
-        discovery_standing,
-    );
+    let mdns = start_discovery(&config, discovery_identity, advertiser, discovery_standing);
     let jellyfin = JellyfinStandardListener::open(
         config.server.jellyfin_bind(),
         &app,

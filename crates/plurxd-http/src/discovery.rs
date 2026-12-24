@@ -655,10 +655,7 @@ mod tests {
             reply.contains("Resource-Identifier: logical\r\n"),
             "{reply}"
         );
-        assert!(
-            reply.contains("Logical-Identifier: logical\r\n"),
-            "{reply}"
-        );
+        assert!(reply.contains("Logical-Identifier: logical\r\n"), "{reply}");
         assert!(reply.contains("Node-Identifier: node-b\r\n"), "{reply}");
         assert!(reply.contains("Name: Boot name\r\n"), "{reply}");
 
@@ -671,10 +668,7 @@ mod tests {
             .await
             .expect("rename");
         let reply = search().await;
-        assert!(
-            reply.contains("Resource-Identifier: node-b\r\n"),
-            "{reply}"
-        );
+        assert!(reply.contains("Resource-Identifier: node-b\r\n"), "{reply}");
         assert!(reply.contains("Name: Cinema\r\n"), "{reply}");
 
         // On, but no longer a member: the switch has nothing to show.
@@ -707,9 +701,9 @@ mod tests {
             .expect("server");
         let address = socket.local_addr().expect("address");
         let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(async move {
-            gdm_serve(&socket, gdm(true, Arc::new(store())), &standing).await
-        });
+        tasks.spawn(
+            async move { gdm_serve(&socket, gdm(true, Arc::new(store())), &standing).await },
+        );
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("client");
