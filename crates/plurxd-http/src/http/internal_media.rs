@@ -12,7 +12,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 
@@ -95,6 +95,11 @@ static FRAGMENT_INDEX_PEER_READS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// Soundtrack proofs have their own budget, so a burst of starts cannot turn
+/// away an index read.
+static SOUNDTRACK_PACKET_READS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+
 /// Subtitle-source responses have their own bounded read budget. A permit is
 /// held until the peer drains or drops the response, including after the
 /// handler has returned.
@@ -169,6 +174,44 @@ async fn advertised_snapshot(
 
 fn private_no_store_headers() -> [(HeaderName, &'static str); 1] {
     [(header::CACHE_CONTROL, "private, no-store")]
+}
+
+/// A finished soundtrack packet proof from this node's cache. A node without
+/// it says so before the request takes a read permit.
+pub(crate) async fn soundtrack_packets(
+    State(state): State<AppState>,
+    AxumPath(demand): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    use crate::copy_analysis::packet_peers;
+    let path = packet_peers::peer_path(&demand);
+    authorize(&state, &headers, "GET", &path, &[]).await?;
+    if packet_peers::peer_route_key(&path).is_none()
+        || !packet_peers::holds(&state.runtime_cache_dir, &demand).await
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let permit = std::sync::Arc::clone(&SOUNDTRACK_PACKET_READS)
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let body = packet_peers::answer(&state.runtime_cache_dir, &demand)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let length = body.len();
+    // The permit bounds the bodies held in memory, so it leaves with this one.
+    let body = futures_util::stream::iter([Bytes::from(body)]).map(move |bytes| {
+        let _held = &permit;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    Ok((
+        [
+            (header::CACHE_CONTROL, "private, no-store".to_owned()),
+            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (header::CONTENT_LENGTH, length.to_string()),
+        ],
+        Body::from_stream(body),
+    )
+        .into_response())
 }
 
 pub(crate) async fn fragment_index(
@@ -276,49 +319,6 @@ pub(crate) async fn fragment_index(
 /// variant is a plain 404. Only "this node lacks these bytes" is answered
 /// with [`crate::copy_index_v3::ABSENT_BODY`], which lets the asking peer
 /// retire this node's row. This route opens no source.
-/// A finished soundtrack packet proof from this node's cache.
-pub(crate) async fn soundtrack_packets(
-    State(state): State<AppState>,
-    AxumPath(demand): AxumPath<String>,
-    headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let path = crate::copy_analysis::packet_peers::peer_path(&demand);
-    let peer_id = authorize(&state, &headers, "GET", &path, &[]).await?;
-    if crate::copy_analysis::packet_peers::peer_route_key(&path).is_none() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let read_permit = std::sync::Arc::clone(&FRAGMENT_INDEX_READS)
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let peer_permit = FRAGMENT_INDEX_PEER_READS
-        .lock()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .entry(peer_id)
-        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)))
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let body = crate::copy_analysis::packet_peers::answer(&state.runtime_cache_dir, &demand)
-        .await
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let length = body.len();
-    let stream = FragmentIndexStream {
-        inner: futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(body))]),
-        _global_permit: read_permit,
-        _peer_permit: peer_permit,
-        subtitle_bytes: false,
-    };
-    Ok((
-        [
-            (header::CACHE_CONTROL, "private, no-store".to_owned()),
-            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
-            (header::CONTENT_LENGTH, length.to_string()),
-        ],
-        Body::from_stream(stream),
-    )
-        .into_response())
-}
-
 pub(crate) async fn copy_index_v3(
     State(state): State<AppState>,
     AxumPath((source_key, blob_sha256)): AxumPath<(String, String)>,

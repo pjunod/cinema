@@ -56,10 +56,11 @@ before a remount reads the same file under its new number.
 ## Proofs from another node
 
 The key names no node, so members that read one shared file ask for the same
-proof. A start that finds none in its own cache asks every reachable media
-worker for it, beside its own bounded probe, and takes the first whole
-answer. It waits no longer than it would have waited for the probe. A member
-answers only from its cache: it opens no source and starts no work. The
+proof. A start that finds none in its own cache asks the reachable media
+workers for it, four at a time, before it starts its own bounded probe. It
+gives them at most a quarter of its window, 500 ms of a fresh start's two
+seconds. When every node answers that it has none, that is one round trip. A
+member answers only from its cache: it opens no source and starts no work. The
 asking node checks the answer against its witness and keeps it in memory; the
 encoder still verifies every packet it emits. A file whose inode or
 timestamps differ between two nodes has a different key on each, and each

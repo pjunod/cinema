@@ -96,16 +96,16 @@ fn unpack(bytes: &[u8]) -> Option<SourceAudioPacketEvidence> {
     })
 }
 async fn read(runtime: &Path, key: &str, result: &str) -> io::Result<SourceAudioPacketEvidence> {
-    let (_, bytes) = read_bytes(runtime, key, result).await?;
-    unpack_blocking(bytes).await.ok_or_else(invalid)
+    read_verified(runtime, key, result, |_, bytes| unpack(&bytes)).await
 }
-async fn unpack_blocking(bytes: Vec<u8>) -> Option<SourceAudioPacketEvidence> {
-    tokio::task::spawn_blocking(move || unpack(&bytes))
-        .await
-        .ok()?
-}
-/// The witness and verified bytes of a completed proof in this node's cache.
-async fn read_bytes(runtime: &Path, key: &str, result: &str) -> io::Result<(String, Vec<u8>)> {
+/// A completed proof's bytes in this node's cache, once they match their
+/// witness, as `take` wants them.
+async fn read_verified<T: Send + 'static>(
+    runtime: &Path,
+    key: &str,
+    result: &str,
+    take: fn(String, Vec<u8>) -> Option<T>,
+) -> io::Result<T> {
     let digest = result
         .strip_prefix(&format!("pkt1:{key}:"))
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -119,9 +119,10 @@ async fn read_bytes(runtime: &Path, key: &str, result: &str) -> io::Result<(Stri
     let key = key.to_owned();
     let digest = digest.to_owned();
     tokio::task::spawn_blocking(move || {
-        (witness(&key, &bytes) == digest)
-            .then_some((digest, bytes))
-            .ok_or_else(invalid)
+        if witness(&key, &bytes) != digest {
+            return Err(invalid());
+        }
+        take(digest, bytes).ok_or_else(invalid)
     })
     .await
     .map_err(io::Error::other)?
@@ -129,7 +130,8 @@ async fn read_bytes(runtime: &Path, key: &str, result: &str) -> io::Result<(Stri
 /// The proof this node can hand another member for `demand`.
 pub(super) async fn stored(runtime: &Path, demand: &str) -> Option<(String, Vec<u8>)> {
     let result = soundtrack_receipt::read(runtime, demand).await?;
-    read_bytes(runtime, demand, &result).await.ok()
+    let pair = |digest, bytes| Some((digest, bytes));
+    read_verified(runtime, demand, &result, pair).await.ok()
 }
 
 /// Censuses this process proved while starting a playback. A start that
@@ -263,7 +265,7 @@ async fn prove<P>(
 where
     P: std::future::Future<Output = Result<Vec<u8>, crate::ffmpeg::HeldPacketProbeError>>,
 {
-    use crate::ffmpeg::{ffprobe_bin, EncodedExecutable};
+    use crate::ffmpeg::{ffprobe_bin, EncodedExecutable, HeldPacketProbeError};
     use crate::media_pool::advisory_share;
     let mut queue = false;
     if manager.cache_location().is_some() {
@@ -288,75 +290,24 @@ where
             Some(Status::Pending) | None => {}
         }
     }
-    let peers = peer_proof(manager, file, version, &request, deadline);
-    let local = prove_here(
-        manager, store, file, version, &request, deadline, queue, probe,
+    // Asked before the probe, not beside it: a probe that has started is never
+    // abandoned for a peer's answer. A miss costs one round trip, a silent
+    // peer at most this share of the window.
+    let share = (window / 4).min(Duration::from_secs(2));
+    let asked = peer_proof(
+        manager,
+        file,
+        version,
+        &request,
+        advisory_share(deadline, share),
     );
-    first_proof(peers, local).await
-}
-
-/// A proof another member already made of the same file. Asked beside this
-/// node's own attempt, so a start waits no longer for the answer than it
-/// would have waited anyway.
-async fn peer_proof(
-    manager: &TranscodeManager,
-    file: &MediaFile,
-    version: &str,
-    request: &Contract,
-    deadline: tokio::time::Instant,
-) -> Option<SourceAudioPacketEvidence> {
-    // Without the scanner's identity the key could not match a finished one.
-    if request.scanner.is_empty() {
-        return None;
+    if let Some(found) = asked.await {
+        return Some(found);
     }
-    let (calls, directory) = manager.cluster_peers()?;
-    let (_, node) = manager.cache_location()?;
-    let demand = key(file, version, &serde_json::to_string(request).ok()?).ok()?;
-    let proof =
-        packet_peers::fetch(calls, directory, node, &demand, LIMIT as usize, deadline).await?;
-    unpack_blocking(proof).await
-}
-
-/// The first of two attempts that proves the track, or neither.
-async fn first_proof<T>(
-    one: impl std::future::Future<Output = Option<T>>,
-    other: impl std::future::Future<Output = Option<T>>,
-) -> Option<T> {
-    tokio::pin!(one, other);
-    tokio::select! {
-        found = &mut one => match found {
-            Some(found) => Some(found),
-            None => other.await,
-        },
-        found = &mut other => match found {
-            Some(found) => Some(found),
-            None => one.await,
-        },
-    }
-}
-
-/// This node's own attempt: the bounded probe, and the durable job it leaves
-/// behind when the probe is running out of time.
-#[allow(clippy::too_many_arguments)]
-async fn prove_here<P>(
-    manager: &TranscodeManager,
-    store: &dyn Store,
-    file: &MediaFile,
-    version: &str,
-    request: &Contract,
-    deadline: tokio::time::Instant,
-    mut queue: bool,
-    probe: impl FnOnce(Duration) -> P,
-) -> Option<SourceAudioPacketEvidence>
-where
-    P: std::future::Future<Output = Result<Vec<u8>, crate::ffmpeg::HeldPacketProbeError>>,
-{
-    use crate::ffmpeg::HeldPacketProbeError;
-    use crate::media_pool::advisory_share;
     let submit = || async {
         // A finished probe never waits longer than this for the durable write.
         let limit = deadline.min(tokio::time::Instant::now() + Duration::from_secs(3));
-        match tokio::time::timeout_at(limit, lookup(manager, store, file, version, request, true))
+        match tokio::time::timeout_at(limit, lookup(manager, store, file, version, &request, true))
             .await
         {
             Ok(Ok(Status::Verified(found))) => Some(found),
@@ -399,6 +350,25 @@ where
         Err(_) => None,
     }
 }
+/// A proof another member already made of the same file.
+async fn peer_proof(
+    manager: &TranscodeManager,
+    file: &MediaFile,
+    version: &str,
+    request: &Contract,
+    deadline: tokio::time::Instant,
+) -> Option<SourceAudioPacketEvidence> {
+    // Without the scanner's identity the key could not match a finished one.
+    if request.scanner.is_empty() {
+        return None;
+    }
+    let (calls, directory) = manager.cluster_peers()?;
+    let (_, node) = manager.cache_location()?;
+    let demand = key(file, version, &serde_json::to_string(request).ok()?).ok()?;
+    let limit = LIMIT as usize;
+    packet_peers::fetch(calls, directory, node, &demand, limit, deadline, unpack).await
+}
+
 /// How long a failed preparation stays settled before a playback may queue
 /// it again. A source that cannot be read inside the worker's wall limit
 /// would fail the same way, so it waits a day rather than rereading the
@@ -764,20 +734,6 @@ mod tests {
         for key in ["a", "c", "d"] {
             assert!(proven.get(key).is_some(), "{key}");
         }
-    }
-    #[tokio::test]
-    async fn the_first_attempt_that_proves_wins_and_a_miss_waits_for_the_other() {
-        let never = std::future::pending::<Option<u8>>;
-        let ready = std::future::ready::<Option<u8>>;
-        assert_eq!(first_proof(ready(Some(1)), never()).await, Some(1));
-        assert_eq!(first_proof(never(), ready(Some(2))).await, Some(2));
-        let late = |found| async move {
-            tokio::task::yield_now().await;
-            found
-        };
-        assert_eq!(first_proof(ready(None), late(Some(3))).await, Some(3));
-        assert_eq!(first_proof(late(Some(4)), ready(None)).await, Some(4));
-        assert_eq!(first_proof(ready(None), late(None)).await, None::<u8>);
     }
     #[test]
     fn a_proof_key_follows_the_file_and_not_the_mount_it_was_read_through() {
