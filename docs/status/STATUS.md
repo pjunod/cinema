@@ -21,14 +21,6 @@ effort's own docs/status/<YYYY-MM-DD>-<slug>.md instead (docs/status/README.md).
 - **2026-11-19 · Dolby Vision F+ curve fit (FEL RPU re-fit):** Owner Claude (claude-opus-5-5, from Codex 2026-11-18). Milestones 1–6 landed as #1565 (`8630ee431`) through `scripts/land` with the train off; all 50 Regression-Test lines carried. The nearest-Q12 production RPU passes all 48 native points and controls, and the full lane passed on `f8a7f5ab3`. The landed main merge ran preflight only (`Landed-Untested`, by Paul's order), so the combined tree has no lane run. Not deployed; physical playback and milestone 7 re-encode trials remain. [Ledger](../streaming/FEL-RPU-REFIT-BUILD.md).
 - **2026-11-18 · Settings → Cluster rebuilt:** owner Claude, branch `claude/cluster-settings-layout`. Status strip, alert slot, nodes table with per-node drawers, one settings list with advisory readiness chips, ledger, Maintenance, Backup, log; no folds or tabs. PR #1798. ([operator docs](../OPERATIONS.md))
 - **2026-11-18 · Developer tab cleanup:** Owner Claude (claude-opus-5-5); [PR #1802](http://forge.lan:3000/noirr/plurx/pulls/1802), [plan](../reviews/PLAN-developer-tab-cleanup-2026-11-18.md). Developer keeps three in-development switches; the rest moved, became always on or went.
-- **2026-11-17 · Web prepared-switch ownership:** owner GPT. New Moon's exposed
-  successor could report Waiting under its predecessor's control generation,
-  causing the server to cancel the prepared stream. Actual-source reproduction
-  confirms the mechanism; Astra reviewed the root cause and repair direction.
-  Generation-bound observation and immutable final commit are implemented;
-  33 focused regressions and independent Astra review pass. Runtime Safari
-  continuity after deployment and the preparation-deadline follow-up remain
-  open. Twilight's earlier Profile 8.1 FEL metadata upgrade was accepted.
 - **2026-11-16 · Native prepared forward rendezvous:** owner GPT. New Moon's
   native seeks trailed 90–97 ms; buffered forward aim+existing hold preserves the guard.
   Astra review and 103 focused tests pass; Safari acceptance, seam and deadline
@@ -64,14 +56,6 @@ effort's own docs/status/<YYYY-MM-DD>-<slug>.md instead (docs/status/README.md).
 - **2026-10-21 · Operation progress:** [live ledger](../cluster/OPERATION-PROGRESS-STATUS.md); wait map/model/checker built and qualified; Fable approved; live promotion and landing are in PR #1249. Owner: Codex coordinator.
 - **2026-10-20 · Adaptive playback resources and cluster placement:** Codex owns effort E-9D4B6E79FD. The first Linux compile passed on [PR #1248](http://forge.lan:3000/noirr/plurx/pulls/1248). Five focused playback regressions await verification of the local fix. Current-main integration, native trial and cgroup evidence, capture and cold-FEL qualification, independent Astra review, and landing remain open. [Ledger](../performance/ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md).
 
-## 2026-11-09 · Cinema uses the system renderer
-
-0.5.0 source selects system mpv and packages only Python/Lua Cinema controls.
-CLI/environment overrides, isolated config and scoped session ownership remain.
-Code, package and system-renderer interface qualification passed; coordinated
-installation and physical acceptance pending;
-[canonical ledger](../clients/LINUX-PLAYER-CINEMA-UI.md).
-
 ## 2026-11-07 · Playback start: one engine, index by first play, one clock
 
 Owner Claude (claude-fable-5-1, session 01BCWLA2SJPLAmibeaz9L5xb). [End-to-end review](../reviews/CINEMA-END-TO-END-REVIEW-2026-11-07.md) merged as #1400; [plan and lane status](../streaming/PLAYBACK-START-PLAN.md). On the fleet most starts fall to the rolling engine for `vod_index_pending` (18 of 29 since the last deploy) because the fragment-index queue is starved (13.6k published, 7.7k failed, 3.9k retry-wait, 16 claims in 2.7 days) and engine-keyed; the 16 s first-publication gate is the slow start. Paul ruled 2026-11-07: one copy engine with the first play building the index; source-keyed index; processed DV as an upgrade after the first frame; learners and idle voters index. Plan revision 3 (Fable adversarial review and Astra independent review applied) is the first revision build agents may claim; Phase 1 order H2 → C2 → C3 → C1 → D2 → G1 → R1/H1 → D1 on `effort/playback-start`; the processed-DV switch mechanism is the M6 prepared replacement (Paul, 2026-11-07). Phase 1 build contract: [PLAYBACK-START-BUILD.md](../streaming/PLAYBACK-START-BUILD.md). Nothing deployed.
@@ -88,10 +72,12 @@ B #1211 merged (`9753284e`, lane5600 green). Pixel diagnostics are captured; sim
 
 ## Older efforts — where each one now lives
 
-Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-09-26, 2026-09-27, 2026-09-28, 2026-10-04, 2026-10-17, 2026-10-19, 2026-10-26, 2026-11-07, 2026-11-15, 2026-11-18, 2026-11-19 and 2026-12-23 into the status history of their subject folder. One row per section, newest first.
+Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-09-26, 2026-09-27, 2026-09-28, 2026-10-04, 2026-10-17, 2026-10-19, 2026-10-26, 2026-11-07, 2026-11-15, 2026-11-18, 2026-11-19, 2026-12-23 and 2026-12-24 into the status history of their subject folder. One row per section, newest first.
 
 | First recorded | Effort | Now in |
 |---|---|---|
+| 2026-11-17 | Web prepared-switch ownership | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
+| 2026-11-09 | Cinema uses the system renderer | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-10-21 | Avatar Dolby Vision | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-10-20 | System settings | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-10-20 | Safari resume | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
