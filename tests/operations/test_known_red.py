@@ -233,6 +233,9 @@ class KnownRedContractTest(unittest.TestCase):
             "process::contained_launch::tests::strict_exec_failure_retains_original_root_and_domain_custody":
                 "requires explicit delegated cgroup2 root and clone3; deliberately executes a pinned non-executable file",
             "crates/plurx-core/src/process/contained_launch.rs::"
+            "process::contained_launch::tests::strict_extinction_never_takes_the_status_of_an_uncollected_root":
+                "requires explicit delegated cgroup2 root and clone3 as PID 1; an uncollected root keeps its status for its owner",
+            "crates/plurx-core/src/process/contained_launch.rs::"
             "process::contained_launch::tests::strict_native_memory_limit_kills_original_allocating_root":
                 "requires explicit delegated cgroup2 root and clone3; intentionally causes a private domain OOM",
             "crates/plurx-core/src/process/contained_launch.rs::"

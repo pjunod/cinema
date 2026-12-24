@@ -1,4 +1,4 @@
-use super::NativeDomainLimits;
+use super::{names_leaf, orphans, NativeDomainLimits};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
@@ -304,6 +304,8 @@ pub struct NativeDomainRoot {
     namespace: File,
     namespace_identity: ObjectIdentity,
     parent_limits: Option<NativeDomainLimits>,
+    /// Length of the cgroup2 mount point, which begins every path below it.
+    mount_point: usize,
 }
 
 impl NativeDomainRoot {
@@ -428,25 +430,27 @@ impl NativeDomainRoot {
         root.verify()?;
         let namespace = File::open("/proc/self/ns/cgroup")?;
         let namespace_identity = object(&namespace)?;
-        if let Some((expected_identity, expected_limits)) = finite {
+        let mount_point = if let Some((expected_identity, expected_limits)) = finite {
             if NativeDomainIdentity::observed(root.identity, namespace_identity)
                 != expected_identity
             {
                 return Err(refuse("startup delegated native root identity changed"));
             }
-            validate_finite_delegation(explicit_root, &root.directory)?;
+            let mount_point = validate_finite_delegation(explicit_root, &root.directory)?;
             if read_finite_limits(&root.directory)? != expected_limits {
                 return Err(refuse("startup delegated native limits changed"));
             }
+            mount_point
         } else {
-            validate_namespace_hierarchy(explicit_root, &root.directory, false)?;
-        }
+            validate_namespace_hierarchy(explicit_root, &root.directory, false)?
+        };
         validate_controllers(&root.directory)?;
         Ok(Self {
             root,
             namespace,
             namespace_identity,
             parent_limits: finite.map(|(_, limits)| limits),
+            mount_point,
         })
     }
 
@@ -526,6 +530,7 @@ impl NativeDomainRoot {
                 root,
                 namespace,
                 namespace_identity: self.namespace_identity,
+                mount_point: self.mount_point,
                 parent,
                 name,
                 directory: None,
@@ -641,7 +646,7 @@ impl NativeDomainRoot {
     }
 }
 
-fn validate_finite_delegation(path: &Path, directory: &File) -> io::Result<()> {
+fn validate_finite_delegation(path: &Path, directory: &File) -> io::Result<usize> {
     // An effective write check also refuses a read-only mount. Directory
     // creation and cgroup migration remain separate kernel operations.
     require_effective_access(directory, libc::W_OK | libc::X_OK)?;
@@ -806,6 +811,7 @@ struct CreatedDirectory {
     root: PinnedDirectory,
     namespace: File,
     namespace_identity: ObjectIdentity,
+    mount_point: usize,
     parent: File,
     name: CString,
     directory: Option<File>,
@@ -855,8 +861,10 @@ impl CreatedDirectory {
             files,
             namespace: self.namespace,
             namespace_identity: self.namespace_identity,
+            mount_point: self.mount_point,
             limits,
             state: EntryState::Ready,
+            root_collected: false,
         }
     }
 }
@@ -1232,11 +1240,12 @@ fn setup_failure(source: io::Error, mut lease: FactoryLease) -> NativeDomainCrea
     }
 }
 
+/// Returns the length of the mount point of the cgroup2 mount `path` is on.
 fn validate_namespace_hierarchy(
     path: &Path,
     directory: &File,
     require_migration_write: bool,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     // clone3 checks the calling thread's source cgroup. A daemon's
     // thread-group leader alone cannot identify that migration ancestor.
     let membership = read_original(
@@ -1334,7 +1343,7 @@ fn validate_namespace_hierarchy(
             let closed = held.close();
             closed.and(checked)?;
         }
-        return Ok(());
+        return Ok(mount_point.len());
     }
     Err(refuse("no matching cgroup2 namespace mount"))
 }
@@ -1444,8 +1453,10 @@ struct NativeDomainCore {
     files: Controls,
     namespace: File,
     namespace_identity: ObjectIdentity,
+    mount_point: usize,
     limits: NativeDomainLimits,
     state: EntryState,
+    root_collected: bool,
 }
 
 /// A sealed domain has no kernel tasks. Residual charged memory can remain;
@@ -1580,13 +1591,42 @@ impl NativeDomainCore {
         self.empty().map(|_| ())
     }
 
+    /// Whether orphans of this leaf were collected, so that another look at it
+    /// may now find it empty. Entry is sealed and its one root has already been
+    /// collected by that root's owner, so every child of the daemon still in
+    /// this leaf was adopted and has no owner. Until then the root alone keeps
+    /// the leaf occupied, and collecting could take its status.
+    fn collect_orphans(&self) -> bool {
+        if !self.root_collected {
+            return false;
+        }
+        let mut directory = [0; MAX_CGROUP_PATH_BYTES];
+        let collected =
+            descriptor_path(&self.directory.directory, &mut directory).and_then(|directory| {
+                orphans::collect_as_init(|pid| {
+                    // Another process's record that cannot be read must not
+                    // end the look at the rest.
+                    orphans::membership(pid)
+                        .and_then(|file| read_original(file, MEMBERSHIP_READ_LIMIT))
+                        .is_ok_and(|named| names_leaf(&named, directory, self.mount_point))
+                })
+            });
+        // A failure proves nothing about the leaf: it stays occupied and is
+        // looked at again, exactly as if no orphan had been there.
+        collected.unwrap_or_else(|error| {
+            tracing::debug!(target: "plurx_core::adaptive_resources", %error,
+                "orphans of a native domain were not collected");
+            0
+        }) > 0
+    }
+
     pub fn try_extinction(&mut self) -> io::Result<Option<NativeDomainExtinction>> {
         if self.state != EntryState::Sealed {
             return Err(refuse("native entry must be sealed before extinction"));
         }
         self.verify()?;
         self.files.verify_limits(self.limits)?;
-        if !self.empty()? {
+        if !self.empty()? && !(self.collect_orphans() && self.empty()?) {
             return Ok(None);
         }
         Ok(Some(NativeDomainExtinction {
@@ -1755,6 +1795,13 @@ impl OwnedNativeDomain {
     }
     pub(in crate::process) fn seal_entry(&mut self) {
         self.core_mut().seal_entry();
+    }
+    /// Only the owner of this domain's one root calls this, after its own wait
+    /// returned that root's status.
+    pub(in crate::process) fn root_collected(&mut self) {
+        if let Some(core) = self.core.as_mut() {
+            core.root_collected = true;
+        }
     }
     pub fn request_termination(&mut self) -> io::Result<()> {
         let result = self
@@ -1925,6 +1972,7 @@ mod tests {
             parent: root.directory.try_clone().unwrap(),
             root,
             namespace_identity: object(&namespace).unwrap(),
+            mount_point: 0,
             namespace,
             name: CString::new(format!("uncreated-fixture-{}", uuid::Uuid::new_v4())).unwrap(),
             directory: None,
