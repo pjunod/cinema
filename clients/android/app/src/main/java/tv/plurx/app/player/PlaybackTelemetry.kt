@@ -114,7 +114,7 @@ internal fun postPlaybackClientLog(
     event: PlaybackClientLog,
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
     send: suspend (Request) -> Unit = { request ->
-        Net.capabilityClient.newCall(request).execute().use { }
+        Net.accountClient.newCall(request).execute().use { }
     },
 ) {
     val origin = Session.origin
@@ -166,7 +166,7 @@ private suspend fun acknowledgeClientEvidence(event: PlaybackClientLog, receipt:
         .header("Authorization", "Bearer $token").build() } catch (_: Exception) { return false }
     return withTimeoutOrNull(minOf(remainingMs, 250L)) {
         suspendCancellableCoroutine { continuation ->
-            val call = Net.capabilityClient.newCall(request)
+            val call = Net.accountClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : okhttp3.Callback {
                 override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
