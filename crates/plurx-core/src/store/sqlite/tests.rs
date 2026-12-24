@@ -908,9 +908,10 @@ async fn v6_rebuild_preserves_everything() {
     // version 3).
     // v174 sends holders only for regular episodes (watch-signal object set
     // version 3).
-    // v175 records turns at a full disk's readers.
+    // v175 drops repeats of a failed forced analysis at its next run.
+    // v176 records turns at a full disk's readers.
     assert_eq!(
-        version, 175,
+        version, 176,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

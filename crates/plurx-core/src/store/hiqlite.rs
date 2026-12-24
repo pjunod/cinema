@@ -2555,12 +2555,21 @@ impl HiqliteAuthStore {
         store.install_dv_m7_outcome_schema(None).await?;
         store.install_dv_m7_supersession_schema(None).await?;
         store.install_apply_indexes_schema(None).await?;
-        store.install_analysis_history_sweep_schema(None).await?;
+        store
+            .install_analysis_history_sweep_schema(
+                None,
+                super::analysis_history_sweep::BEFORE_DISPATCH,
+            )
+            .await?;
         store.install_later_run_indexes(None).await?;
         // Last: the lease expand replaces the resource views the managed v7
         // step and the analysis source scope just installed.
         store.install_source_leases_schema(None, true).await?;
         store.install_background_job_dispatch(None).await?;
+        // Dispatch recreates the version 2 sweep trigger, so version 3 follows.
+        store
+            .install_analysis_history_sweep_schema(None, super::analysis_history_sweep::VERSION)
+            .await?;
         store.install_dvr_recording_airing_index(None).await?;
         store.install_subtitle_translation_indexes(None).await?;
         store.install_waiter_consumer_index(None).await?;
@@ -2821,11 +2830,20 @@ impl HiqliteAuthStore {
                     self.install_dv_m7_outcome_schema(admission).await?;
                     self.install_dv_m7_supersession_schema(admission).await?;
                     self.install_apply_indexes_schema(admission).await?;
-                    self.install_analysis_history_sweep_schema(admission)
-                        .await?;
+                    self.install_analysis_history_sweep_schema(
+                        admission,
+                        super::analysis_history_sweep::BEFORE_DISPATCH,
+                    )
+                    .await?;
                     self.install_later_run_indexes(admission).await?;
                     self.install_source_leases_schema(admission, false).await?;
                     self.install_background_job_dispatch(admission).await?;
+                    // Dispatch recreates the version 2 sweep trigger.
+                    self.install_analysis_history_sweep_schema(
+                        admission,
+                        super::analysis_history_sweep::VERSION,
+                    )
+                    .await?;
                     self.install_dvr_recording_airing_index(admission).await?;
                     self.install_subtitle_translation_indexes(admission).await?;
                     self.install_waiter_consumer_index(admission).await?;
@@ -5679,47 +5697,49 @@ impl HiqliteAuthStore {
             .into_iter()
             .map(|r| (r.name, r.sql))
             .collect::<Vec<_>>();
-        let version = super::analysis_history_sweep::version(&shape)?;
-        if let Some(version) = version {
-            let rows = self
-                .client()
-                // authority: admission must observe the committed marker and cursor paired with the shape.
-                .query_consistent_map::<CountRow, _>(
-                    "analysis_history_sweep_schema_version",
-                    super::analysis_history_sweep::MARKER_SQL,
-                    params!(),
-                )
-                .await?;
-            if !matches!(rows.as_slice(), [row] if row.count == version) {
-                return Err(StoreError::Migration(
-                    "terminal history sweep marker or cursor missing".into(),
-                ));
-            }
+        if super::analysis_history_sweep::version(&shape)?.is_none() {
+            return Ok(None);
         }
-        Ok(version)
+        // The marker and cursor tables exist, so both facts can come from one
+        // statement: a peer's upgrade may have committed since the read above.
+        let rows = self
+            .client()
+            // authority: admission must observe the committed marker and cursor paired with the shape.
+            .query_consistent_map::<MarkedShapeRow, _>(
+                "analysis_history_sweep_schema_version",
+                super::analysis_history_sweep::snapshot_sql(),
+                params!(),
+            )
+            .await?;
+        let marker = rows.first().map_or(0, |row| row.marker);
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        super::analysis_history_sweep::marked_version(&shape, marker)
     }
 
     /// Terminal analysis history swept behind a replicated cursor. It
     /// replaces the trigger the frozen ladder's v47 step published, under
-    /// the same name; version 2 carries the whole retention rule.
+    /// the same name; version 2 carries the whole retention rule, and version
+    /// 3 installs only once command dispatch has recreated version 2.
     async fn install_analysis_history_sweep_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
+        target: i64,
     ) -> Result<(), StoreError> {
         admit_schema_migration(admission)?;
         let current = self.analysis_history_sweep_schema_version().await?;
-        if current == Some(super::analysis_history_sweep::VERSION) {
+        if current >= Some(target) {
             return Ok(());
         }
-        let statements = super::analysis_history_sweep::migration_statements(current)
+        let statements = super::analysis_history_sweep::migration_statements(current, target)
             .into_iter()
             .map(|sql| (sql, params!()))
             .collect::<Vec<_>>();
         admit_schema_migration(admission)?;
         let result = self.schema_migration_transaction(statements).await;
-        if self.analysis_history_sweep_schema_version().await?
-            == Some(super::analysis_history_sweep::VERSION)
-        {
+        if self.analysis_history_sweep_schema_version().await? >= Some(target) {
             return Ok(());
         }
         result?;
@@ -6247,7 +6267,7 @@ impl HiqliteAuthStore {
         super::reader_turns::has_schema(&shape)
     }
 
-    /// Turns at a full disk's readers (standalone v175): two additive tables
+    /// Turns at a full disk's readers (standalone v176): two additive tables
     /// and a trigger on `source_leases`. Installed after the lease objects.
     async fn install_reader_turn_schema(
         &self,
@@ -11518,6 +11538,23 @@ fn sharing_lineage_is_ambiguous(version: i64, sharing_objects: i64) -> bool {
 struct RemoteShapeRow {
     name: String,
     sql: String,
+}
+
+/// A catalogue row beside its extension's marker, read in one statement.
+struct MarkedShapeRow {
+    name: String,
+    sql: String,
+    marker: i64,
+}
+
+impl From<&mut Row<'_>> for MarkedShapeRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self {
+            name: row.get("name"),
+            sql: row.get("sql"),
+            marker: row.get("marker"),
+        }
+    }
 }
 
 fn baseline_sharing_statements(schema: &str) -> Vec<&str> {

@@ -4528,14 +4528,22 @@ pub trait BackgroundJobStore: Send + Sync {
         now_ms: i64,
     ) -> Result<bool, StoreError>;
     /// The Activity overview's bounded history reads.
-    async fn job_overview(&self, now_ms: i64) -> Result<JobOverviewObservation, StoreError>;
+    /// The failed analysis requests among them are only those a retry could
+    /// help, judged against `live_engines` (`None`: the inventory is unknown,
+    /// so no engine counts as retired).
+    async fn job_overview(
+        &self,
+        now_ms: i64,
+        live_engines: Option<&super::LiveAnalysisEngines>,
+    ) -> Result<JobOverviewObservation, StoreError>;
     /// One page of the Activity list.
     async fn list_job_rows(&self, query: JobListQuery) -> Result<JobListPage, StoreError>;
     /// The newest later run of a failed or cancelled job (its retry by any
     /// path); `None` for any other job or when there is none.
     async fn latest_job_run(&self, job_id: &str) -> Result<Option<JobRetry>, StoreError>;
     /// Failed analysis requests that never had a job, last error `code`, with
-    /// no live or superseding later request: what a cause retry acts on.
+    /// no live or superseding later request, that a retry could help (as in
+    /// [`Self::job_overview`]): what a cause retry acts on.
     /// With `node_id`, only requests for that target node. Oldest first,
     /// strictly after `after`, at most `limit`.
     async fn analysis_request_failures(
@@ -4544,6 +4552,7 @@ pub trait BackgroundJobStore: Send + Sync {
         node_id: Option<&str>,
         after: Option<RequestFailure>,
         limit: usize,
+        live_engines: Option<&super::LiveAnalysisEngines>,
     ) -> Result<Vec<RequestFailure>, StoreError>;
     /// None while a replicated store is waiting for the additive schema.
     async fn enhancement_job_priority(&self, id: &str) -> Result<Option<bool>, StoreError>;
@@ -6519,7 +6528,11 @@ LIMIT 1
             .is_empty())
     }
 
-    async fn job_overview(&self, now_ms: i64) -> Result<JobOverviewObservation, StoreError> {
+    async fn job_overview(
+        &self,
+        now_ms: i64,
+        live_engines: Option<&super::LiveAnalysisEngines>,
+    ) -> Result<JobOverviewObservation, StoreError> {
         if now_ms < 0 {
             return Err(invalid("invalid queue observation time"));
         }
@@ -6531,6 +6544,7 @@ LIMIT 1
             "churn_after_ms": now_ms - JOB_CHURN_WINDOW_MS,
             "node_limit": 128,
             "cause_limit": 128,
+            "live_engines": live_engines.map(|live| &live.engines),
             "scan_jobs": SCAN_TOTALS_JOBS,
         }))?;
         let kinds = self
@@ -6657,6 +6671,7 @@ LIMIT 1
         node_id: Option<&str>,
         after: Option<RequestFailure>,
         limit: usize,
+        live_engines: Option<&super::LiveAnalysisEngines>,
     ) -> Result<Vec<RequestFailure>, StoreError> {
         if code.is_empty()
             || code.len() > 64
@@ -6668,7 +6683,10 @@ LIMIT 1
         }
         self.queue_sql(
             request_failures_page_sql(),
-            encode(&serde_json::json!({"code": code, "node_id": node_id, "after": after, "limit": limit}))?,
+            encode(&serde_json::json!({
+                "code": code, "node_id": node_id, "after": after, "limit": limit,
+                "live_engines": live_engines.map(|live| &live.engines),
+            }))?,
             false,
             false,
         )
