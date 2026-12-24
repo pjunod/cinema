@@ -64,7 +64,7 @@ unit-core: # Run plurx-core with replicated-store tests and enforce the count fl
 .PHONY: unit-diagnostics
 unit-diagnostics: # Run focused diagnostics schema/archive and web wire tests
 	$(CARGO) test --locked -p plurx-core --features hiqlite-store --lib diagnostics::
-	node --test tests/web/diagnostics-wire.test.js tests/web/diagnostics-recorder.test.js
+	node --test tests/web/diagnostics-wire.test.js tests/web/diagnostics-recorder.test.js tests/web/diagnostics-requests.test.js
 
 .PHONY: unit-broker
 unit-broker: test-socket-permission-check # Run focused notification broker security and provider contracts
@@ -147,8 +147,16 @@ lint: ## Clippy for standalone and the clustered workspace, warnings are errors
 # suites. Keep this target separate from `check` and `validate-staged` so adding
 # evidence to either gate cannot silently make the local hook slow again.
 .PHONY: precommit-check
-precommit-check: validation-lint fmt-check lint # Run only pre-commit lint and syntax checks
+precommit-check: validation-lint precommit-rust # Run only pre-commit lint and syntax checks
 	@scripts/js-check
+
+# Cargo's build directory is shared by every worktree on a machine, so a commit
+# that cannot change Clippy's verdict must not queue for it. "Cannot" is the fast
+# CI gate's own key: the staged tree has HEAD's (validation/rust_gate.py). Any
+# other answer, an error included, runs both.
+.PHONY: precommit-rust
+precommit-rust:
+	@python3 -m validation.rust_gate staged || $(MAKE) --no-print-directory fmt-check lint
 
 .PHONY: rust-check
 rust-check: fmt-check lint test # Rust format, lint, and workspace tests
@@ -179,6 +187,13 @@ bind-mount-check: # Privileged Linux: run the opt-in mount-namespace scratch tes
 	@test "$$(id -u)" -eq 0 || { echo >&2 "bind-mount-check requires root and CAP_SYS_ADMIN"; exit 1; }
 	PLURX_RUN_BIND_MOUNT_TEST=1 $(CARGO) test --locked -p plurx-core \
 	  fs_secure::tests:: -- --nocapture
+
+# The restart tests that kill a daemon in a PID and mount namespace of its own.
+# No CI job runs them: its containers refuse namespaces, and here that is a
+# failure, not a skip. BINARY names a prebuilt plurx-core test binary.
+.PHONY: container-restart-check
+container-restart-check: # Linux with namespaces: run the ignored container restart tests
+	CARGO="$(CARGO)" scripts/container-restart-check $(BINARY)
 
 .PHONY: storage-pressure-check
 storage-pressure-check: # Root Linux: prove a real ENOSPC cache/scratch device preserves authority
@@ -282,6 +297,9 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	PLURX_EXPECT_TEST_COUNT=2 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  store::state_machine::sqlite::state_machine::writer_plan_contracts:: --lib
+	PLURX_EXPECT_TEST_COUNT=2 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  stages_ --lib
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::frame_io::tests::raw_write_frame_stays_idle_after_transport_recovers_until_an_explicit_flush \
@@ -1389,11 +1407,13 @@ cluster-transport-recovery-check: cluster-transport-recovery-contracts # Run ful
 	  fi
 
 .PHONY: cluster-daemon-check
-cluster-daemon-check: # Run real-daemon activation and activity contracts
+cluster-daemon-check: # Run real-daemon activation, activity and two-node adaptive contracts
 	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
 	  --test cluster_activation -- --nocapture
 	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
 	  --test cluster_activity -- --nocapture --test-threads=1
+	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
+	  --test adaptive_two_node -- --nocapture --test-threads=1
 
 .PHONY: live-tv-hardware-check
 live-tv-hardware-check: # Accept Live TV against a real HDHomeRun (set DEVICE=<tuner ipv4>, optional TUNERS=n)
@@ -1577,7 +1597,7 @@ cinema-remote-browser-check: # Run Cinema browser contracts with provisioned Pla
 	@export PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}"; \
 		node="$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}"; \
 		if [ "$$(uname -s)" = Linux ]; then set -- xvfb-run -a "$$node"; else set -- "$$node"; fi; \
-		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs
+		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs tests/web/title-logo.browser.cjs
 
 .PHONY: library-rows-browser-check
 library-rows-browser-check: # Test grouped library rows with the provisioned Playwright browser
@@ -1683,7 +1703,7 @@ web-check: web-unit-check ## Test playback policy, embedded JS, and every shippe
 # does apart from the two real-browser scripts.
 web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/playback/frame-drop-recorder.test.js
-	@node --test tests/web/diagnostics-wire.test.js tests/web/diagnostics-recorder.test.js
+	@node --test tests/web/diagnostics-wire.test.js tests/web/diagnostics-recorder.test.js tests/web/diagnostics-requests.test.js
 	@node --test tests/web/cinema-remote-browser-support.test.js
 	@node --test tests/web/cinema-remote-client.test.js
 	@node --test tests/web/offload.test.js
@@ -1708,6 +1728,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	# resume point. One failed session used to erase it for good.
 	@node --test tests/web/progress-never-presented.test.js
 	@node --test tests/web/seek-telemetry.test.js
+	# The picture over the seek bar: tile mapping, one load at a time, no part in a seek.
+	@node --test tests/web/scrub-preview.test.js
 	# Continuous quality: protocol refusals, adapter reservations, fMP4 inspection.
 	@node --test tests/web/continuous-quality.test.js tests/web/continuous-adapter.test.js tests/web/continuous-media.test.js
 	@node tests/web/nav-keyboard.test.js
@@ -1719,6 +1741,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node tests/web/calm-library.test.js
 	@node tests/web/page-read-budget.test.js
 	@node --test tests/web/media-preparation.test.js
+	@node --test tests/web/binge-model.test.js tests/web/binge-strip.test.js tests/web/up-next.test.js
 	@node tests/web/theme-family.test.js
 	@node tests/web/meridian.test.js
 	@node tests/web/marquee.test.js
@@ -1785,6 +1808,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/grid-poster-derivatives.test.js
 	@node --test tests/web/hls-seek.test.js
 	@node --test tests/web/local-search.test.js
+	@node --test tests/web/title-logo.test.js
 	@node --test tests/web/ui-baseline-capture-clamp.test.js
 	# The split shell is sixty-five plain scripts in one scope: the order they
 	# are served in is a load order. One reads them, one runs them.
@@ -2320,10 +2344,16 @@ web-shared-artwork-browser-check: # Qualify actual Shared artwork decode and ret
 	@python3 tests/web/shared-artwork.browser.py
 
 .PHONY: web-shared-library-browser-check
-web-shared-library-browser-check: # Check Shared browse and enriched details at desktop and phone widths
+web-shared-library-browser-check: # Check Shared browse, enriched details and player sizes at desktop and phone widths
 	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
-		--test tests/web/shared-libraries.browser.cjs
+		--test tests/web/shared-libraries.browser.cjs tests/web/shared-watch-stage.browser.cjs
+
+.PHONY: web-binge-browser-check
+web-binge-browser-check: # Check binge strip, dialogs and Up next geometry and focus at desktop and phone widths
+	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
+		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
+		--test tests/web/binge.browser.cjs
 
 .PHONY: curator-login-browser-check
 curator-login-browser-check: # Check cold Curator consent and login in the shipped browser shell

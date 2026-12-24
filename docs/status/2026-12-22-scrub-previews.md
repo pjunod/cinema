@@ -1,0 +1,1 @@
+- **2026-12-22 · Scrub previews (trickplay).** Claude, effort `E-DD5EFED2C1`. Built: the idle sweep, manifest and sheet routes, shared-library and cluster reads, and the seek bar picture on web, Apple, Android and the Linux player. Next: a look on physical devices. [Design and measured cost](../server/SCRUB-PREVIEWS.md).

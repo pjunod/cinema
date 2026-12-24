@@ -1,6 +1,194 @@
 version = 1
 enforce_after = "e8a910f"
 
+# Media3 renames every format of a merged item, so the id configured on a
+# sidecar never matches on its own while a file plays directly.
+[[fixes]]
+id = "android.direct-play-sidecar-captions"
+commits = ["63b68a02439ff8b0cb3bd39cf1f41f2c8432a654"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/NativeSubtitleRetry.kt"
+source_anchor = "internal fun Tracks.sidecarTextTrack(configuredId: String): Pair<TrackGroup, Int>? ="
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DirectPlaySidecarCaptionTest.kt"
+test_anchor = "@Test fun aSavedTrackBesideADirectlyPlayedFileIsFoundAndDrawsItsCaption() {"
+
+# The document decision (POST) dropped the probe evidence the query form carried.
+[[fixes]]
+id = "android.document-decision-carries-probe-evidence"
+commits = ["2442366edf7cd45248d3b91145dacb8007f867fc"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
+source_anchor = "internal fun decisionDocumentQuery("
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun aDocumentDecisionCarriesTheProbeEvidenceInItsQuery()"
+
+# The broad DTS 5.1(side) advertisement was reverted after AM9 Pro passthrough froze the picture.
+[[fixes]]
+id = "android.dts-passthrough-side-layout"
+commits = ["7cc1e47f2b9927e5b190e5e530f37953390f8e1e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Caps.kt"
+source_anchor = "private fun dtsPaths(context: Context): List<AudioPath>"
+test = "crates/plurx-core/src/playback/audio/paths.rs"
+test_anchor = "fn dts_core_does_not_grant_ma_or_cross_path_combinations()"
+
+# Only constrained AVC claimed the smaller, faster rectangle; High at 1080p60 beside 2160p30 was transcoded.
+[[fixes]]
+id = "android.faster-raster-every-profile"
+commits = ["ae424d693ff7adef7f370e4146dd85e2e58ed24b"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Caps.kt"
+source_anchor = "internal fun decoderLevelRectangles("
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun aDecoderThatTradesSizeForCadenceClaimsBothRectangles()"
+
+# The phone library toolbar held a fifth of the screen however far the posters were scrolled.
+[[fixes]]
+id = "android.library-toolbar-scrolls-away"
+commits = ["898c28e34a64ebe66e6df625d62b5cfe63ec2fff"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibraryToolbarCollapse.kt"
+source_anchor = "override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/LibraryToolbarScreenTest.kt"
+test_anchor = "fun aPhoneToolbarLeavesWithThePostersAndReturnsOnTheWayBack()"
+
+# MPEG-4 was claimed to servers that ignore its packaging, and a declined no-picture rescue was never asked for again.
+[[fixes]]
+id = "android.packaging-claim-needs-listed-feature"
+commits = ["975f080695d0f2b097bd8ae06856f64ac7c37930"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
+source_anchor = "internal fun claimableDecoderLimits("
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun aPackagingBoundCodecIsClaimedOnlyToAServerThatReadsPackaging()"
+
+# The packaging rules were tested as pure functions only: nothing failed when a call site stopped using them.
+[[fixes]]
+id = "android.packaging-rules-wired"
+commits = ["db76ac2c55b402fce63f2a752f4ea6db22f3ce3b"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Caps.kt"
+source_anchor = "videoCodecCaps(claimableDecoderLimits(videoLimits, Session.capabilityFeatures))"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun thePackagingRulesAreWiredWhereTheDocumentIsBuiltAndSent()"
+
+# The compatibility rescue asked for a transcode while still naming the direct-play decision's remux candidate; the server refused the create with 409 and the rescue never played.
+[[fixes]]
+id = "android.rescue-drops-copy-candidates"
+commits = ["78c44b03a772dd4efc5f1e0410b24b83958ea361", "a6750bd0310f113b93533fd4d5980af138860908"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackPolicy.kt"
+source_anchor = "internal fun executableQuality("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/CompatibilityTranscodeCandidatesTest.kt"
+test_anchor = "fun aRescueCreateNeverNamesACopyRouteCandidate()"
+
+# A Kotlin `by` delegation dropped the eight sound-sink notices Media3 declares as Java default methods; the app never heard a track open.
+[[fixes]]
+id = "android.sink-listener-forwarding"
+commits = ["4ae7492c3fda6da41c2628b04011bf98d83fda73"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedFrameRenderersFactory.kt"
+source_anchor = "internal fun forwardingSinkListener(listener: AudioSink.Listener, released: () -> Unit): AudioSink.Listener ="
+test = "clients/android/app/src/test/java/tv/plurx/app/player/SinkListenerForwardingTest.kt"
+test_anchor = "fun everyNoticeOfTheSinkReachesTheListenerItWraps()"
+
+# The platform's focus indication shaded part of a focused Google TV playback-info row's own white fill grey.
+[[fixes]]
+id = "android.tv-info-focus-even-fill"
+commits = ["2bf3053c5e3c413d9b45b5926ebe86cf52bae826"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
+source_anchor = "indication = if (tv) null else LocalIndication.current"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoTvFocusTest.kt"
+test_anchor = "fun aFocusedRowIsOneEvenFill()"
+
+# The next row's hairline was drawn across the bottom of the focused Google TV playback-info row's ring.
+[[fixes]]
+id = "android.tv-info-focus-ring-whole"
+commits = ["a20337cb42c5c52a6bf78506006ac1f05a30bcdd"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
+source_anchor = "Column(Modifier.fillMaxWidth().zIndex(if (tv && focused) 1f else 0f))"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoTvFocusTest.kt"
+test_anchor = "fun theNextRowsHairlineDoesNotCrossTheFocusRing()"
+
+# A tunnelled sound track that could not start froze playback or forced a transcode; it now replays untunnelled.
+[[fixes]]
+id = "android.untunneled-retry"
+commits = ["f114eff3915ae2525be809c21630dae2241fca34", "ca8b5a10d0d22d7d71479fd0e06fc34f4b2be3ad", "6271141a5866a960f97d5c53c708d4dc6009d128", "af7e2eb0872438e13748a85ab3ae24b96d704c42", "ed7736ae916a5446a6c66ac38b96f330c34bfa97", "5b03d9f708abdda3216257d771297914652454ac", "826eaa4a49523c4358a2fc86d1b7cbabe1366e5c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/TunnelingRecovery.kt"
+source_anchor = "fun blamesStall(owner: Any, selectorTunneling: Boolean, positionMs: Long, bufferedPositionMs: Long): AudioPathKind? {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/TunnelingRecoveryTest.kt"
+test_anchor = "fun aTunnelledTrackWhosePlayheadNeverMovesIsRetriedUntunnelledAndProvedOnlyByThatRetryPlaying()"
+
+[[fixes]]
+id = "apple-tv.settings-menu-survives-updates"
+commits = ["dd12db16a36121a933bf8dadbbd0408b65345d9a"]
+source = "clients/apple/Sources/SettingsView.swift"
+source_anchor = ".equatable()"
+test = "clients/apple/Tests/SettingsMenuTests.swift"
+test_anchor = "func testSettingsMenuIsRedrawnOnlyWhenWhatItShowsChanges()"
+
+[[fixes]]
+id = "apple.active-area-run-duration-bounds"
+commits = ["4ab834141c05e55f862b41b0101dcdf4538da3fa"]
+source = "clients/apple/Sources/CaptionHint.swift"
+source_anchor = "func validated() throws -> Self"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testTimelineRejectsAnUnrepresentableRunDuration()"
+
+[[fixes]]
+id = "apple.caption-analysis-readable-hdr"
+commits = ["c7999f1221d80f860d9250bcde1b46c2ce09ca74"]
+source = "clients/apple/Sources/CaptionBars.swift"
+source_anchor = "static let analysisOutputSettings"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testCaptionAnalysisRequestsReadableHDRPixelBuffers()"
+
+# A rolling HLS response may use the requested seek as its numeric origin.
+[[fixes]]
+id = "apple.caption-hint-requires-proved-origin"
+commits = ["3e285e4227ff3291cbd3653228a136f536d4b5fe"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "func sessionMediaOriginIsExact(_ hls: HlsStart) -> Bool"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testHlsMediaOriginPrefersTheActualKeyframeAndFallsBackCompatibly()"
+
+[[fixes]]
+id = "apple.captured-screen-hdr-claim"
+commits = ["855cce580b87836d48224eb5c1bc477da2fa7dc9"]
+source = "clients/apple/Sources/Caps.swift"
+source_anchor = "nonisolated static func presentsHDR(eligible: Bool, captured: Bool) -> Bool {"
+test = "clients/apple/Tests/ScreenCaptureHDRClaimTests.swift"
+test_anchor = "func testCapturedScreenClaimsSDROnIOSOnly() {"
+
+# The compatibility rescue asked for a transcode while still naming the direct-play decision's remux candidate; the server refuses that create with 409 and the rescue would never play.
+[[fixes]]
+id = "apple.rescue-drops-copy-candidates"
+commits = ["8606cc0cc08d7eac3dfda2c595a4c25ef63ea435", "0d031bc0b91219aa09572d701693886fc8f5da36"]
+source = "clients/apple/Sources/PlayerControllerSupport.swift"
+source_anchor = "func sessionQualitySelection(retained: QualitySelection?, selectedHeight: Int?, original: Bool,"
+test = "clients/apple/Tests/CompatibilityTranscodeCandidatesTests.swift"
+test_anchor = "func testTheRescueSelectionIsPlainAutoWhateverStateNamedTheCopyRoute() {"
+
+# An older server that ignores the HDR10-base override must not leave the
+# player claiming authored HDR10+ while it plays Dolby Vision.
+[[fixes]]
+id = "linux-player.authored-hdr10plus-honoured-only-when-decided"
+commits = ["20756acfb8a681dcf502e377a62e27551c06e812"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def decision_honours_hdr_base(self):"
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_authored_hdr10plus_reopen_refused_by_an_older_server_rolls_back(self):"
+
+# The renderer can reconstruct FEL even when physical display mapping is skipped.
+[[fixes]]
+id = "linux-player.fel-without-physical-mapping"
+commits = ["bf26b530c7bdfb20f18bd06642a930be6e380085"]
+source = "clients/linux-player/plurx_player/presentation.py"
+source_anchor = "def native_frame(state):"
+test = "clients/linux-player/tests/test_presentation.py"
+test_anchor = "def test_reconstruction_without_physical_mapping(self):"
+
+# A TV connected directly and the same TV behind an AV receiver share this
+# computer's connector and sink names, so those alone cannot scope choices.
+[[fixes]]
+id = "linux-player.title-choices-output-chain"
+commits = ["323f125b0bad2aff6aee319e3a83eba2c7006dc8"]
+source = "clients/linux-player/plurx_player/output_chain.py"
+source_anchor = "def output_chain(displays, drm=DRM):"
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_title_receiver_on_the_same_port_and_sink_has_its_own_choices(self):"
+
 [[fixes]]
 id = "android.cover-transport-narrow"
 commits = ["cca1b04f1b5233ec4cb5cf1b0b812b0038d8cb74"]
@@ -692,7 +880,7 @@ test_anchor = "fun liveTvServerStateReadsTheServersFourPhasesAndNothingElse()"
 id = "android.playback-info-review-20261213"
 commits = ["3406d74875b01e5e1ca7790ab435c2b7b4185dc2"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "firstFrame.rendered(playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs)"
+source_anchor = "firstFrame.rendered(renderedAtMs)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/FirstFrameRecordTest.kt"
 test_anchor = "fun aSeekAfterTheFirstFrameStaysPlayingAndKeepsStartedIn()"
 
@@ -1920,7 +2108,7 @@ id = "apple.self-signed-http-upgrade-before-credentials"
 commits = []
 supplements = "apple.self-signed-server-identity"
 source = "clients/apple/Sources/PlurxAPI.swift"
-source_anchor = "func connectionOrigin() async throws -> String"
+source_anchor = "func connectionOrigin(using transport: URLSession? = nil) async throws -> String"
 test = "clients/apple/Tests/AuthSessionSafetyTests.swift"
 test_anchor = "func testConnectPromotesHTTPBeforeLoginAndNoRedirectAPIReads"
 
@@ -3011,7 +3199,7 @@ test_anchor = "hlsSessionOriginDrivesTheControllerTimeline"
 id = "android.perf2-n0-telemetry-wiring"
 commits = ["995fde9"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "playbackTelemetry.firstFrame(monotonicNowMs())"
+source_anchor = "playbackTelemetry.firstFrame(renderedAtMs)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackTelemetryTest.kt"
 test_anchor = "controllerWiringPostsResumeTtffFromStartThroughFirstFrame"
 
@@ -8971,7 +9159,7 @@ id = "apple.growing-preparation-retains-ingress-recovery"
 commits = []
 supplements = "apple.growing-master-waits-for-media-child"
 source = "clients/apple/Sources/PlayerController.swift"
-source_anchor = "let successor = Session.shared.nextMediaFailoverURL(path,"
+source_anchor = "let successor = await ClusterFailover.nextMediaURL(path,"
 test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
 test_anchor = "func testGrowingPreparationRecoversIngressAndCannotAttachAfterStop()"
 
@@ -9443,7 +9631,7 @@ test_anchor = "func testTabMovementDefersContentFocusWhileSameTabBackRestoresBoo
 id = "apple.tv-recovery-visible-during-discovery"
 commits = ["b1067e120b2b24ee56ab277f6468d66f35ed70b1"]
 source = "clients/apple/Sources/AppModel.swift"
-source_anchor = "guard generation == authenticationGeneration, phase == .reconnectFailed else { return }"
+source_anchor = "generation == authenticationGeneration && phase == .reconnectFailed && !Task.isCancelled"
 test = "clients/apple/UITests/TVConnectionNavigationTests.swift"
 test_anchor = "func testSavedConnectionRecoveryReportAndRetryKeepCredentials()"
 

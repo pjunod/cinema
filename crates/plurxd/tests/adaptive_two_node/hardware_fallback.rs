@@ -139,7 +139,7 @@ async fn real_hardware_busy_uses_one_signed_peer_start_and_releases_its_slot() {
         .await
         .expect("slot policy");
     assert_eq!(settings.status(), StatusCode::OK);
-    let file = scan_fixture(
+    let (file, _) = scan_fixture(
         &cluster.client,
         &mut cluster.node_a,
         &a,

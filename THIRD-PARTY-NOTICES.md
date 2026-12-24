@@ -14,7 +14,7 @@ license notices are identified below. ffmpeg is invoked rather than linked
 Dependency licenses come from `cargo metadata` over the resolved graph, not
 from `Cargo.lock` — the lockfile records versions and sources, never license
 fields, so an audit claiming to read licenses "from Cargo.lock" has not done
-the work. 623 source-bearing crates in the root workspace · license fields
+the work. 625 source-bearing crates in the root workspace · license fields
 verified 2026-10-29; the graph itself re-checked against `Cargo.lock`
 on 2026-09-22, when the vendored Hiqlite `backup` feature stopped
 enabling S3 and fourteen crates reached only through it left the
@@ -167,7 +167,7 @@ such requirement applies.
 
 ## 4. Rust dependencies
 
-623 source-bearing crates resolve into a plurx build, excluding the ten
+625 source-bearing crates resolve into a plurx build, excluding the ten
 first-party crates and the vendored ones above (`s3-simple` resolves only in
 the fork's optional backup graph, never in this one). The independently built support service adds five MPL-2.0 libraries for
 passkey validation; the other selected license terms are permissive:
@@ -188,7 +188,7 @@ binding crates and are not bundled in `plurx-desktop`. See the
 | `Apache-2.0 WITH LLVM-exception` | 28 |
 | `MIT/Apache-2.0` | 22 |
 | `Unicode-3.0` | 18 |
-| `Apache-2.0` | 12 |
+| `Apache-2.0` | 14 |
 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 10 |
 | `MPL-2.0` | 5 |
 | `Unlicense OR MIT` | 5 |
@@ -238,6 +238,17 @@ Source Code Form under MPL-2.0 from the corresponding crates.io source archives:
 obtains those same sources. Preserve this notice and license with support
 distributions.
 
+`truehd` 0.8.1 and `oamd` 0.1.3 each ship an Apache-2.0 NOTICE file,
+reproduced here as section 4(d) of that license requires:
+
+> truehd
+> Copyright 2025-2026 Rainbaby
+> Project: https://github.com/truehdd/truehdd
+
+> oamd
+> Copyright 2025-2026 Rainbaby
+> Project: https://github.com/truehdd/oamd
+
 Crates under `Unicode-3.0` (18) and `CDLA-Permissive-2.0` (2, the webpki root
 stores) are permissive with attribution requirements, satisfied by this file.
 
@@ -255,7 +266,7 @@ workspaces ships in any artifact, so they are out of scope for distribution,
 but they are not covered by the table above.
 
 <details>
-<summary>Full crate list (623)</summary>
+<summary>Full crate list (625)</summary>
 
 | Crate | Version | License |
 |---|---|---|
@@ -540,7 +551,7 @@ but they are not covered by the table above.
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `litemap` | 0.8.2 | Unicode-3.0 |
 | `lock_api` | 0.4.14 | MIT OR Apache-2.0 |
-| `log` | 0.4.33 | MIT OR Apache-2.0 |
+| `log` | 0.4.35 | MIT OR Apache-2.0 |
 | `lru-slab` | 0.1.2 | MIT OR Apache-2.0 OR Zlib |
 | `lz4-sys` | 1.11.1+lz4-1.10.0 | MIT |
 | `mach2` | 0.6.0 | BSD-2-Clause OR MIT OR Apache-2.0 |
@@ -576,6 +587,7 @@ but they are not covered by the table above.
 | `num-rational` | 0.4.2 | MIT OR Apache-2.0 |
 | `num-traits` | 0.2.19 | MIT OR Apache-2.0 |
 | `num_cpus` | 1.17.0 | MIT OR Apache-2.0 |
+| `oamd` | 0.1.3 | Apache-2.0 |
 | `object` | 0.40.0 | Apache-2.0 OR MIT |
 | `oid-registry` | 0.7.1 | MIT OR Apache-2.0 |
 | `oid-registry` | 0.8.1 | MIT OR Apache-2.0 |
@@ -731,9 +743,9 @@ but they are not covered by the table above.
 | `tempfile` | 3.27.0 | MIT OR Apache-2.0 |
 | `termcolor` | 1.4.1 | Unlicense OR MIT |
 | `thiserror` | 1.0.69 | MIT OR Apache-2.0 |
-| `thiserror` | 2.0.19 | MIT OR Apache-2.0 |
+| `thiserror` | 2.0.21 | MIT OR Apache-2.0 |
 | `thiserror-impl` | 1.0.69 | MIT OR Apache-2.0 |
-| `thiserror-impl` | 2.0.19 | MIT OR Apache-2.0 |
+| `thiserror-impl` | 2.0.21 | MIT OR Apache-2.0 |
 | `thread-priority` | 3.1.1 | MIT |
 | `thread_local` | 1.1.10 | MIT OR Apache-2.0 |
 | `time` | 0.3.51 | MIT OR Apache-2.0 |
@@ -767,6 +779,7 @@ but they are not covered by the table above.
 | `tracing-log` | 0.2.0 | MIT |
 | `tracing-serde` | 0.2.0 | MIT |
 | `tracing-subscriber` | 0.3.23 | MIT |
+| `truehd` | 0.8.1 | Apache-2.0 |
 | `try-lock` | 0.2.5 | MIT |
 | `typed-path` | 0.12.3 | MIT OR Apache-2.0 |
 | `typenum` | 1.20.1 | MIT OR Apache-2.0 |

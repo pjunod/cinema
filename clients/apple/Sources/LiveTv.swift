@@ -794,7 +794,7 @@ final class LiveTvAPI: LiveTvRequests, @unchecked Sendable {
         self.origin = origin
         self.token = token
         let captured = Session.shared.readAfterAuthorization
-        receiptAuthorization = captured.origin == origin && captured.token == token ? captured : nil
+        receiptAuthorization = Session.shared.isSameServer(origin) && captured.token == token ? captured : nil
         func makeSession(_ timeout: TimeInterval, delegate: URLSessionTaskDelegate) -> URLSession {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.timeoutIntervalForRequest = timeout
@@ -843,7 +843,7 @@ final class LiveTvAPI: LiveTvRequests, @unchecked Sendable {
         request.httpMethod = method
         request.httpBody = body
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        if authenticated, let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if authenticated, let token, Session.shared.mayReceive(token, at: base) { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if authenticated, let receiptAuthorization { ReadAfterHTTP.bind(receiptAuthorization, to: &request) }
         let (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: session ?? control, refuseRedirects: true)
         guard let response = response as? HTTPURLResponse else { throw LiveTvFailure(code: "owner_unavailable") }
