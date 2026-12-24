@@ -53,6 +53,44 @@ async fn walker_pages_are_bounded_and_ordered() {
     assert_eq!(candidates.len(), 1_100);
 }
 
+/// The names are those `ConversionPaths` in plurxd-media-core derives, which
+/// has the matching test.
+#[tokio::test]
+async fn walker_skips_dolby_vision_conversion_scratch() {
+    let dir = crate::test_tempdir().expect("tmp");
+    let film = dir.path().join("Movie (2020)/Movie (2020).mkv");
+    let hidden = dir.path().join("Movie (2020)/.extras/Interview.mkv");
+    for path in [
+        film.clone(),
+        hidden.clone(),
+        dir.path()
+            .join("Movie (2020)/.Movie (2020).mkv.plurx-dv-17/replacement.mkv"),
+        dir.path()
+            .join("Movie (2020)/.Movie (2020).mkv.plurx-dv-17.cleanup.a1/replacement.mkv"),
+    ] {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(path, b"").expect("file");
+    }
+    let (mut pages, walker) = spawn_walker(
+        vec![dir.path().to_path_buf()],
+        WalkFilter {
+            kind: LibraryKind::Movies,
+        },
+    );
+    let mut candidates = Vec::new();
+    while let Some(page) = pages.recv().await {
+        for event in page {
+            match event {
+                WalkEvent::Candidate(path) => candidates.push(path),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+    walker.await.expect("walker");
+    candidates.sort();
+    assert_eq!(candidates, [hidden, film]);
+}
+
 #[tokio::test]
 async fn dropping_the_scan_stops_the_walker() {
     let dir = crate::test_tempdir().expect("tmp");

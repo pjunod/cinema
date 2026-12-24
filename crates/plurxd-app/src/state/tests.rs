@@ -4590,6 +4590,275 @@ async fn a_viewer_does_not_hold_back_an_unfinished_dv_publication() {
     );
 }
 
+/// A `verified` row and the files `build_and_verify` leaves beside its film.
+struct VerifiedDvConversion {
+    store: Arc<dyn Store>,
+    jobs: Arc<JobManager>,
+    library: i64,
+    file: MediaFile,
+    bytes: i64,
+    original: Vec<u8>,
+    replacement: Vec<u8>,
+    media: tempfile::TempDir,
+    _artwork: tempfile::TempDir,
+}
+
+impl VerifiedDvConversion {
+    async fn new(keep_original: bool) -> Self {
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let media = crate::test_tempdir().expect("media");
+        let artwork = crate::test_tempdir().expect("artwork");
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Movies".into(),
+                kind: LibraryKind::Movies,
+                paths: vec![media.path().to_path_buf()],
+                anime: false,
+            })
+            .await
+            .expect("library")
+            .id;
+        assert!(store
+            .set_library_dv_conversion_mode(library, DvConversionMode::Manual)
+            .await
+            .expect("enable manual conversion"));
+        let (original, replacement) = crate::dv_disk::test_dv_media();
+        let source = media.path().join("movie.mkv");
+        std::fs::write(&source, &original).expect("source");
+        let modified = std::fs::metadata(&source)
+            .and_then(|metadata| metadata.modified())
+            .expect("source modified time")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_secs() as i64;
+        let file_id = store
+            .upsert_file(
+                Self::item(store.as_ref(), library, "Converted").await,
+                source.to_str().expect("utf8 source"),
+                original.len() as i64,
+                modified,
+                &ProbeResult {
+                    container: Some("mkv".to_owned()),
+                    dolby_vision: DolbyVisionFacts {
+                        profile: Some(7),
+                        bl_compat_id: Some(6),
+                        el_present: Some(true),
+                        rpu_present: Some(true),
+                        ..Default::default()
+                    },
+                    raw_json: Some("{}".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("P7 file");
+        assert!(matches!(
+            store.queue_dv_conversion(file_id, 1).await.expect("queue"),
+            QueueDvConversionOutcome::Queued(_)
+        ));
+        assert!(store
+            .mark_dv_conversion_running(file_id, original.len() as i64)
+            .await
+            .expect("running"));
+        let file = store
+            .get_file(file_id)
+            .await
+            .expect("read file")
+            .expect("stored file");
+        let bytes =
+            crate::dv_disk::prepare_test_verified_replacement(&file, &replacement, keep_original)
+                .await
+                .expect("verified replacement");
+        assert!(store
+            .mark_dv_conversion_verified(file_id, Some("fel"), bytes)
+            .await
+            .expect("verified"));
+        let jobs = Arc::new(
+            JobManager::new(Arc::clone(&store), artwork.path().to_path_buf())
+                .with_dv_disk_capabilities(crate::dv_disk::DvDiskCapabilities {
+                    available: true,
+                    ..Default::default()
+                }),
+        );
+        Self {
+            store,
+            jobs,
+            library,
+            file,
+            bytes,
+            original,
+            replacement,
+            media,
+            _artwork: artwork,
+        }
+    }
+
+    async fn item(store: &dyn Store, library: i64, title: &str) -> i64 {
+        store
+            .insert_item(&NewItem {
+                library_id: library,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: title.into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item")
+    }
+
+    async fn publish(&self) -> crate::dv_disk::PublishedReplacement {
+        match crate::dv_disk::publish_verified(
+            dv_disk_capacity(&self.jobs).as_ref(),
+            &self.file,
+            self.jobs.coordinator.node_id(),
+            &CancellationToken::new(),
+            self.bytes,
+        )
+        .await
+        .expect("published")
+        {
+            crate::dv_disk::PublicationOutcome::Published(published) => *published,
+            crate::dv_disk::PublicationOutcome::SafelyRolledBack { reason } => {
+                panic!("rolled back: {reason}")
+            }
+        }
+    }
+
+    async fn tick(&self) {
+        Arc::clone(&self.jobs)
+            .work_dv_disk_queue(dv_disk_capacity(&self.jobs))
+            .await;
+    }
+
+    async fn assert_committed(&self, keep_original: bool) {
+        let retained = self.media.path().join("movie.mkv.p7.orig");
+        let scratch = self
+            .media
+            .path()
+            .join(format!(".movie.mkv.plurx-dv-{}", self.file.id));
+        let row = self
+            .store
+            .dv_conversion(self.file.id)
+            .await
+            .expect("read row")
+            .expect("row");
+        assert_eq!(row.state, DvConversionState::Committed);
+        assert_eq!(row.bytes_after, Some(self.replacement.len() as i64));
+        assert_eq!(row.error, None);
+        assert_eq!(
+            std::fs::read(&self.file.path).expect("film"),
+            self.replacement
+        );
+        if keep_original {
+            assert_eq!(row.original_path.as_deref(), retained.to_str());
+            assert!(row.recovery_guard.is_none());
+            assert_eq!(std::fs::read(&retained).expect("original"), self.original);
+            assert!(!scratch.exists(), "scratch is removed after the commit");
+        } else {
+            assert_eq!(row.original_path, None);
+            let guard = row.recovery_guard.expect("guard");
+            assert_eq!(guard.state, DvRecoveryGuardState::Active);
+            assert!(std::path::Path::new(&guard.recovery_path).exists());
+            assert!(!retained.exists());
+            assert!(!scratch.join("source.p7.original").exists());
+        }
+
+        // The catalogue describes the new file, so a scan leaves it alone.
+        let current = self
+            .store
+            .get_file(self.file.id)
+            .await
+            .expect("read file")
+            .expect("file row");
+        let metadata = std::fs::metadata(&self.file.path).expect("film metadata");
+        assert_eq!(current.dolby_vision.profile, Some(8));
+        assert_eq!(current.dolby_vision.el_present, Some(false));
+        assert_eq!(current.size, metadata.len() as i64);
+        assert_eq!(
+            current.mtime,
+            metadata
+                .modified()
+                .expect("modified")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after epoch")
+                .as_secs() as i64
+        );
+    }
+}
+
+/// From a verified row whose film is still untouched to its committed row.
+#[tokio::test]
+async fn the_worker_publishes_and_commits_a_verified_dv_conversion() {
+    for keep_original in [true, false] {
+        let conversion = VerifiedDvConversion::new(keep_original).await;
+        conversion.tick().await;
+        conversion.assert_committed(keep_original).await;
+    }
+}
+
+/// The catalogue is updated before the ledger, so a stop between them leaves a
+/// `verified` row on a file that is no longer an eligible Profile 7 source.
+#[tokio::test]
+async fn the_worker_commits_a_dv_conversion_stopped_after_its_catalogue_update() {
+    for keep_original in [true, false] {
+        let conversion = VerifiedDvConversion::new(keep_original).await;
+        let published = conversion.publish().await;
+        conversion
+            .store
+            .upsert_file(
+                conversion.file.item_id,
+                conversion.file.path.to_str().expect("path"),
+                published.size,
+                published.mtime,
+                &published.probe,
+            )
+            .await
+            .expect("catalogue update");
+        conversion.tick().await;
+        conversion.assert_committed(keep_original).await;
+    }
+}
+
+/// The worker reads the row before a conversion that can take hours.
+#[tokio::test]
+async fn a_dv_publication_keeps_a_file_where_the_catalogue_moved_it() {
+    let conversion = VerifiedDvConversion::new(true).await;
+    let published = conversion.publish().await;
+    let store = conversion.store.as_ref();
+    let moved = VerifiedDvConversion::item(store, conversion.library, "Repaired").await;
+    store
+        .upsert_file(
+            moved,
+            conversion.file.path.to_str().expect("path"),
+            conversion.file.size,
+            conversion.file.mtime,
+            &ProbeResult::default(),
+        )
+        .await
+        .expect("move to another item");
+
+    conversion
+        .jobs
+        .finish_dv_publication(
+            &PublicationStore::unfenced(store),
+            &conversion.file,
+            published,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("finished");
+
+    conversion.assert_committed(true).await;
+    let current = store
+        .get_file(conversion.file.id)
+        .await
+        .expect("read file")
+        .expect("file row");
+    assert_eq!(current.item_id, moved);
+}
+
 /// The slots are cluster-wide: a node whose conversion would only wait for a
 /// viewer must leave them, and the row, to a node that is free.
 #[tokio::test]

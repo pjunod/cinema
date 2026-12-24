@@ -440,6 +440,24 @@ impl LocalMediaIdentity {
             && self.modified_nanoseconds == other.modified_nanoseconds
     }
 
+    /// The version `open_source_fence` compares against.
+    #[cfg(unix)]
+    fn object_version(&self) -> String {
+        plurx_core::source_identity::SourceIdentity::from_fields(
+            self.device,
+            self.inode,
+            self.size,
+            self.modified_seconds,
+            self.modified_nanoseconds,
+            self.changed_seconds,
+            self.changed_nanoseconds,
+        )
+        .render_s1()
+    }
+
+    // The Windows fence has its own layout, with the high half of the file id,
+    // which this identity does not hold: it still refuses every publication.
+    #[cfg(not(unix))]
     fn object_version(&self) -> String {
         format!(
             "{}:{}:{}:{}:{}:{}:{}",
@@ -4703,6 +4721,16 @@ async fn rollback_published(
     if loss.is_cancelled() {
         return Err("conversion lease was lost before rollback".to_owned());
     }
+    let staged_exists = child_exists(&context.scratch.directory, "source.p7.original").await?;
+    // Only a conversion that keeps its original ever moves it there.
+    let retained_exists = context.keep_original
+        && child_exists(&context.source_parent, &context.retained_name).await?;
+    if context.scratch.owner.rollback_reason.is_none() && !staged_exists && !retained_exists {
+        // Finalization already began to delete the original, after this same
+        // replacement was verified. Recording a rollback that can never be
+        // carried out would stop every later pass from finishing the commit.
+        return Err(format!("no original is left to roll back to: {reason}"));
+    }
     if context.scratch.owner.rollback_restore.is_none() {
         context.scratch.owner.rollback_restore = Some(context.scratch.owner.source.clone());
     }
@@ -4712,9 +4740,7 @@ async fn rollback_published(
     let public_exists = child_exists(&context.source_parent, &context.source_name).await?;
     let quarantined_exists =
         child_exists(&context.scratch.directory, FAILED_PUBLISHED_FILE).await?;
-    let staged_exists = child_exists(&context.scratch.directory, "source.p7.original").await?;
     let replacement_exists = child_exists(&context.scratch.directory, "replacement.mkv").await?;
-    let retained_exists = child_exists(&context.source_parent, &context.retained_name).await?;
     let expected_restore = context
         .scratch
         .owner
@@ -4737,7 +4763,9 @@ async fn rollback_published(
     } else {
         None
     };
-    let retained = if retained_exists {
+    // The original is moved to its retained name, never copied: beside a staged
+    // original, a file of that name is someone else's.
+    let retained = if retained_exists && staged.is_none() {
         let directory = context.source_parent.clone();
         let retained_name = context.retained_name.clone();
         Some(
@@ -6697,7 +6725,12 @@ fn modified_seconds(metadata: &std::fs::Metadata) -> i64 {
 #[cfg(any(test, feature = "test-support"))]
 mod recovery_guard_fixture;
 #[cfg(any(test, feature = "test-support"))]
-pub use recovery_guard_fixture::prepare_test_published_recovery_guard;
+pub use recovery_guard_fixture::{
+    prepare_test_published_recovery_guard, prepare_test_verified_replacement, test_dv_media,
+};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod publication_tests;

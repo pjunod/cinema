@@ -3865,9 +3865,18 @@ impl JobManager {
         loss: &CancellationToken,
     ) -> Result<(), StoreError> {
         let path = file.path.to_string_lossy();
+        // `file` was read before a conversion that can take hours. A catalogue
+        // repair may have moved it to another item since, and the upsert must
+        // neither move it back nor recreate a row that was removed.
+        let item_id = self
+            .store
+            .get_file(file.id)
+            .await?
+            .ok_or_else(|| StoreError::Task("the converted file's row was removed".to_owned()))?
+            .item_id;
         publisher
             .upsert_file(
-                file.item_id,
+                item_id,
                 &path,
                 published.size,
                 published.mtime,
