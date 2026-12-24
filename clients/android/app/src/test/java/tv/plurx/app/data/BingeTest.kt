@@ -18,6 +18,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tv.plurx.app.ui.UpNextAfter
+import tv.plurx.app.ui.upNextPlace
 import retrofit2.HttpException
 import retrofit2.Response
 import retrofit2.http.DELETE
@@ -104,6 +106,36 @@ class BingeTest {
                 if (badge != null) assertTrue("$name: badge $key carries an icon, not colour alone", badge.icon.isNotEmpty())
             }
         }
+    }
+
+    private fun ref(element: JsonElement?): BingeFrom? = (element as? JsonObject)?.let {
+        BingeFrom(it.getValue("season").jsonPrimitive.int, it.getValue("episode").jsonPrimitive.int)
+    }
+
+    @Test
+    fun theSharedCasesSayWhenThePlanKnowsAnEpisodeTheLibraryDoesNot() {
+        val rows = expected.getValue("up_next_missing").jsonArray.map { it.jsonObject }
+        assertTrue(rows.isNotEmpty())
+        for (row in rows) {
+            val got = bingeUpNextMissing(
+                fixture(row.getValue("show").jsonPrimitive.content), viewer, ref(row["after"]), ref(row["library"]),
+            )
+            assertEquals(row.getValue("name").jsonPrimitive.content, ref(row["missing"]), got)
+        }
+    }
+
+    @Test
+    fun theCardNamesAnEpisodeOnlyThePlanKnowsAndCannotSkipIt() {
+        val status = fixture("show-member-active")
+        val after = UpNextAfter(itemId = 7, showId = 1, season = 1, episode = 7)
+        val card = upNextPlace(status, viewer, after, library = null)!!
+        assertTrue(card.missing)
+        assertTrue("never mistaken for a server item", card.episode.id < 0)
+        val view = bingeUpNextState(status, UpNextFacts(season = 1, episode = 8, playable = false, missing = card.missing), viewer)
+        assertEquals(UpNextState.Almost, view.state)
+        assertEquals(62, view.pct)
+        assertFalse("there is no item to skip yet", view.canSkip)
+        assertNull(upNextPlace(fixture("show-none"), viewer, after, library = null))
     }
 
     @Test

@@ -46,7 +46,15 @@ final class BingeTests: XCTestCase {
         struct Viewer: Decodable { let isAdmin: Bool }
         let now: Int
         let viewer: Viewer
+        struct Missing: Decodable {
+            let name: String
+            let show: String
+            let after: BingeEpisodeRef
+            let library: BingeEpisodeRef?
+            let missing: BingeEpisodeRef?
+        }
         let shows: [String: Show]
+        let upNextMissing: [Missing]
         let errors: [Refusal]
     }
 
@@ -151,6 +159,29 @@ final class BingeTests: XCTestCase {
             XCTAssertEqual(card.canSkip, show.upNext.canSkip, "\(name): can skip")
             XCTAssertEqual(card.countdown, card.state == .ready, "\(name): only Ready counts down")
         }
+    }
+
+    func testTheSharedCasesSayWhenThePlanKnowsAnEpisodeTheLibraryDoesNot() throws {
+        let want = try expected()
+        XCTAssertFalse(want.upNextMissing.isEmpty)
+        for row in want.upNextMissing {
+            XCTAssertEqual(bingeUpNextMissing(try Self.status(row.show), BingeViewer(isAdmin: want.viewer.isAdmin),
+                                              after: row.after, library: row.library), row.missing, row.name)
+        }
+    }
+
+    func testTheCardNamesAnEpisodeOnlyThePlanKnowsAndCannotSkipIt() throws {
+        let status = try Self.status("show-member-active")
+        let after = UpNextTarget.After(itemId: 7, showId: 1, episode: BingeEpisodeRef(season: 1, episode: 7))
+        let card = try XCTUnwrap(UpNextTarget.place(status, BingeViewer(), after: after, library: nil))
+        XCTAssertTrue(card.missing)
+        XCTAssertLessThan(card.item.id, 0, "never mistaken for a server item")
+        let view = bingeUpNextState(status, card.facts, BingeViewer())
+        XCTAssertEqual(view.state, .almost)
+        XCTAssertEqual(view.pct, 62)
+        XCTAssertFalse(view.canSkip, "there is no item to skip yet")
+        // The end of a show with no plan is still the end.
+        XCTAssertNil(UpNextTarget.place(try Self.status("show-none"), BingeViewer(), after: after, library: nil))
     }
 
     func testTheNewSharedRowsAreAmongTheExpectations() throws {

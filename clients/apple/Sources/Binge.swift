@@ -695,6 +695,37 @@ struct BingeUpNextFacts: Equatable {
     var itemId: Int? = nil
     var playable: Bool
     var offloaded = false
+    /// Only the plan knows it: there is no item to skip yet.
+    var missing = false
+}
+
+/// The episode that comes after `after` in the plan and is not in the library
+/// yet, so the Up next card can name it: the library learns of an episode only
+/// once its file is scanned. Nil when the library's own next is the answer.
+///
+/// `library` is the library's next episode, or nil at its end. When there is
+/// one, only a member is told of an episode before it (the plan is fetching it
+/// for them), and never of one Curator already has on disk: a file holding two
+/// episodes is one item here. Episodes a member has watched or skipped (before
+/// their own next) are passed over.
+func bingeUpNextMissing(_ status: BingeStatus?, _ viewer: BingeViewer, after: BingeEpisodeRef?,
+                        library: BingeEpisodeRef?) -> BingeEpisodeRef? {
+    guard let status, !status.isOff, let after, after.season > 0 else { return nil }
+    if let library, library.season <= 0 { return nil }
+    let member = bingeRole(status, viewer) == .member
+    if library != nil, !member { return nil }
+    func before(_ a: BingeEpisodeRef, _ b: BingeEpisodeRef) -> Bool { (a.season, a.episode) < (b.season, b.episode) }
+    let own = member ? status.ownMember(viewer)?.next : nil
+    return (status.episodes ?? [])
+        .filter { entry in
+            let ref = BingeEpisodeRef(season: entry.season, episode: entry.episode)
+            guard entry.season > 0, before(after, ref) else { return false }
+            if let own, before(ref, own) { return false }
+            if let library { return before(ref, library) && entry.state != .ready && entry.state != .kept }
+            return true
+        }
+        .map { BingeEpisodeRef(season: $0.season, episode: $0.episode) }
+        .min(by: before)
 }
 
 struct BingeUpNextView: Equatable {
@@ -713,7 +744,7 @@ struct BingeUpNextView: Equatable {
 /// says, and with no read the card is drawn from the library alone.
 func bingeUpNextState(_ status: BingeStatus?, _ next: BingeUpNextFacts, _ viewer: BingeViewer, people: [BingePerson] = []) -> BingeUpNextView {
     let usable = status.flatMap { $0.isOff ? nil : $0 }
-    let canSkip = usable != nil && next.season > 0 && bingeCanSkip(usable, viewer)
+    let canSkip = usable != nil && next.season > 0 && !next.missing && bingeCanSkip(usable, viewer)
     if next.playable {
         return BingeUpNextView(state: .ready, line: BingeCopy.text("upnext.kicker"), reason: nil, pct: nil, canSkip: false)
     }

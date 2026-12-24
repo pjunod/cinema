@@ -90,7 +90,11 @@ nothing. `unwatched` comes only from a manual unmark.
   playback first passes 2 minutes or 5% of the runtime, whichever is earlier.
   It is decided where progress is saved, so every client counts the same. A
   watch-through ends at `watched`, and a rewatch sends `started` again.
-- **`unwatched`** (built) is sent when a user marks an episode unwatched.
+- **`unwatched`** (built) is sent when a user marks an episode unwatched, and
+  when a member takes back *Skip this episode* on one they have not watched.
+  That one carries `"skip_undone": true`, and Curator 0.67.4 and later drop
+  the skip with it; an older one keeps the episode skipped. An ordinary
+  mark-unwatched leaves a skip in place on both sides.
 - **`skipped`** is sent when a member chooses *Skip this episode* (the show
   page and Up next offer it). Without it, an episode a member passed over
   stops waiting for them 7 days later.
@@ -313,7 +317,11 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
   `active` member. **Leave** sends `binge_leave` only for a plan Curator
   may have seen the person in and drops a join no drain claimed. **Skip**
   sends `skipped` once per membership, for an active member's regular
-  episode; taking it back sends nothing. **End** is for the requester, or an admin, sent with
+  episode; taking it back sends one `unwatched` with `skip_undone`, unless they have watched the
+  episode since (the watch is then what counts). A leave part-way through an
+  episode queues that person's `holder` for it ahead of the `binge_leave`, in
+  the same transaction and lane, so the episode is never free to go in
+  between. **End** is for the requester, or an admin, sent with
   `"admin": true`; an admin's `binge_status` read says so too.
 - **Ignored plan events.** A plan event Curator answers `200 {"matched":
   false}` fails for good (a leave: see below), so nothing it ignored is
@@ -443,7 +451,12 @@ These are the frames of the UI proposal:
    the reason), ready, downloading, searching or not aired yet. *Get them
    back* stays admin-only, as today.
 3. **Up next.** Ready (countdown), almost ready (countdown held), not
-   available yet, or waiting on the group.
+   available yet, or waiting on the group. The library learns of an episode
+   only when its file is scanned, so the plan's `episodes` say when one after
+   the library's last (or, for a member, in a gap before its next) is still on
+   its way. The card names that one, with no Skip until it has an item, and
+   becomes the library's episode when it lands. The library's own next episode
+   never waits for that read; the end of the library waits 3 s at most.
 4. **Home rail, "Binging".** The signed-in user's plans, their invitations,
    and the plans the owner opened that they may join.
 5. **Join, invite, paused and end dialogs.** A non-member can *Ask to join*

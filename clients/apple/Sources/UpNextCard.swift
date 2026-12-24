@@ -10,7 +10,10 @@ import SwiftUI
 //   Waiting on group   the plan waits for someone: their names, Close
 //
 // The next episode is found by `AppModel.upNextTarget(after:)`, the rule
-// autoplay always used. The binge read comes from the show's cache and is
+// autoplay always used. The library learns of an episode only once its file is
+// scanned, so the plan's own list says when one before it, or after its last,
+// is still on its way (`bingeUpNextMissing`): the card then names that one, and
+// becomes the library's episode when it lands. The binge read comes from the show's cache and is
 // re-read with the episode every 30 s while the card is up, so "Almost ready"
 // turns Ready (and starts counting) when the file lands. If the read fails or
 // is slow the card is drawn from the library alone: playback never waits on
@@ -26,10 +29,33 @@ struct UpNextTarget {
     let context: PlayContext?
     /// Whether the file can play now.
     let playable: Bool
+    /// The episode just watched, which the plan's list is read from.
+    var after: After? = nil
+    /// Only the plan knows this episode: `item` stands in for one the library
+    /// does not have yet.
+    var missing = false
+
+    struct After: Equatable {
+        let itemId: Int
+        let showId: Int?
+        let episode: BingeEpisodeRef
+    }
+
+    /// The episode the card should offer: the one the plan is still fetching,
+    /// or the library's. Nil when there is neither.
+    static func place(_ status: BingeStatus?, _ viewer: BingeViewer, after: After?, library: UpNextTarget?) -> UpNextTarget? {
+        let next = library.map { BingeEpisodeRef(season: $0.item.seasonNumber ?? 0, episode: $0.item.episodeNumber ?? 0) }
+        guard let after, let gap = bingeUpNextMissing(status, viewer, after: after.episode, library: next) else { return library }
+        // Never a server id, and stable for the episode.
+        var item = Item(id: -(gap.season * 100_000 + gap.episode), kind: "episode", title: "")
+        item.seasonNumber = gap.season
+        item.episodeNumber = gap.episode
+        return UpNextTarget(item: item, showId: after.showId, context: nil, playable: false, after: after, missing: true)
+    }
 
     var facts: BingeUpNextFacts {
         BingeUpNextFacts(season: item.seasonNumber ?? 0, episode: item.episodeNumber ?? 0, itemId: item.id,
-                         playable: playable && context != nil, offloaded: item.isOffloaded)
+                         playable: playable && context != nil, offloaded: item.isOffloaded, missing: missing)
     }
 }
 
@@ -101,8 +127,18 @@ final class UpNextModel: ObservableObject {
            let answer = try? await BingeShowStore.read(app.requireAPI(), show: showId, user: viewer.id) {
             if target.item.id == current.item.id { apply(status: answer) }
         }
-        if let fresh = await app.upNextTarget(item: current.item.id, showId: current.showId),
-           target.item.id == current.item.id {
+        var library: UpNextTarget?
+        if current.missing, let after = current.after {
+            // Its item is new when it lands, so it is looked for from the
+            // episode just watched.
+            guard let found = try? await app.libraryNext(after: after.itemId) else { return }
+            library = found.target
+        } else {
+            library = await app.upNextTarget(item: current.item.id, showId: current.showId) ?? current
+            library?.after = current.after
+        }
+        if target.item.id == current.item.id,
+           let fresh = UpNextTarget.place(status, viewer, after: current.after, library: library) {
             apply(target: fresh)
         }
     }

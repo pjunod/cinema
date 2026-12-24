@@ -56,6 +56,7 @@ import tv.plurx.app.ui.AppViewModel
 import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.PlaybackTarget
 import tv.plurx.app.ui.UpNextTarget
+import tv.plurx.app.ui.upNextPlace
 import tv.plurx.app.ui.components.RequestInitialFocus
 import tv.plurx.app.ui.components.TvButton
 import tv.plurx.app.ui.components.TvTextButton
@@ -76,7 +77,11 @@ import tv.plurx.app.ui.theme.Muted
 //   Not available yet  searching, not aired, removed…: the reason, Skip, Close
 //   Waiting on group   the plan waits for someone: their names, Close
 //
-// The next episode is found by AppViewModel.upNext, as autoplay always did.
+// The next episode is found by AppViewModel.upNext, as autoplay always did. The
+// library learns of an episode only once its file is scanned, so the plan's own
+// list says when one before it, or after its last, is still on its way
+// (bingeUpNextMissing): the card then names that one, and becomes the library's
+// episode when it lands.
 // The card is drawn from the library at once; the binge read arrives beside
 // it, so playback never waits on Curator. While the card is up the plan and
 // the episode are re-read every 30 s, and "Almost ready" turns into "Ready"
@@ -103,15 +108,17 @@ internal fun upNextFacts(target: UpNextTarget): UpNextFacts = UpNextFacts(
     itemId = target.episode.id,
     playable = target.playback != null,
     offloaded = target.episode.offloaded,
+    missing = target.missing,
 )
 
 /**
  * A poll re-read the card's episode while Skip may have moved the card on:
  * the refreshed episode replaces the card's only if the card still shows the
  * episode the poll read ([readFor]); otherwise the poll would undo the Skip.
+ * An episode only the plan knew comes back under its own id once it lands.
  */
 internal fun upNextAfterRefresh(current: UpNextTarget, readFor: Long, refreshed: UpNextTarget): UpNextTarget =
-    if (current.episode.id == readFor && refreshed.episode.id == readFor) refreshed else current
+    if (current.episode.id == readFor && (current.missing || refreshed.episode.id == readFor)) refreshed else current
 
 /** The card's buttons, in drawn order, for keeping focus on one that is still there. */
 internal fun upNextKeys(state: UpNextState, skippable: Boolean): List<String> =
@@ -167,6 +174,9 @@ internal fun UpNextCard(
                         vm.bingeShow(show)?.let { read ->
                             status = read
                             if (read.waiting == "group") people = vm.bingePeople()
+                            // An episode the plan is fetching before the one
+                            // the library offered goes on the card instead.
+                            if (!target.missing) upNextPlace(read, vm.bingeViewer, target.after, target)?.let { target = it }
                         }
                     }
                 } catch (e: CancellationException) {
