@@ -1514,6 +1514,42 @@ pub(super) async fn cancel_deferred_fel_origin(
         .await;
 }
 
+/// The typed refusal for a [`candidate_refusal_reason`]. The code is the
+/// contract a client and a diagnostic report name the refusal by; a legacy
+/// `{error}` body carried it only as a sentence, so a report could say no more
+/// than "409". Typed, a client can also tell a stale candidate (for example
+/// after this server's build changed) from other conflicts and plan again.
+fn candidate_refusal(reason: &'static str) -> ApiError {
+    let (status, code, message) = match reason {
+        "catalogue_authority_unavailable" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "quality_candidate_authority_unavailable",
+            "The quality catalogue could not be confirmed with the cluster; try again",
+        ),
+        "identity_absent" => (
+            StatusCode::CONFLICT,
+            "candidate_identity_absent",
+            "The selected quality is no longer offered for this title",
+        ),
+        "decoder_incompatible" => (
+            StatusCode::CONFLICT,
+            "candidate_decoder_incompatible",
+            "This device cannot decode the selected quality",
+        ),
+        "recipe_unavailable" => (
+            StatusCode::CONFLICT,
+            "candidate_recipe_unavailable",
+            "The selected quality cannot be produced right now",
+        ),
+        _ => (
+            StatusCode::CONFLICT,
+            "candidate_encode_route_unavailable",
+            "No encode route can produce this title for this device",
+        ),
+    };
+    ApiError::typed(status, code, message)
+}
+
 /// Classify a refused catalog without changing candidate selection.
 fn candidate_refusal_reason(
     catalog: &[plurx_core::playback::candidate::QualityCandidate],
@@ -4225,26 +4261,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
                     candidate_count = catalog.len().min(256),
                     "quality candidate refused at session creation"
                 );
-                if reason == "catalogue_authority_unavailable" {
-                    ApiError::ServiceUnavailable(
-                        "quality_candidate_authority_unavailable".to_owned(),
-                    )
-                } else {
-                    // Typed, so a client can tell a stale candidate (for
-                    // example after this server's build changed) from other
-                    // conflicts and plan again instead of failing playback.
-                    let code = match reason {
-                        "identity_absent" => "candidate_identity_absent",
-                        "decoder_incompatible" => "candidate_decoder_incompatible",
-                        "recipe_unavailable" => "candidate_recipe_unavailable",
-                        _ => "candidate_encode_route_unavailable",
-                    };
-                    ApiError::typed(
-                        StatusCode::CONFLICT,
-                        code,
-                        "the requested quality candidate is not available here",
-                    )
-                }
+                candidate_refusal(reason)
             })?;
             candidate_route = Some(candidate.route);
             selected_candidate = Some(candidate.clone());
@@ -10193,7 +10210,7 @@ mod funded_origin_response_tests {
             future: Some(Box::pin(CompletedActivation {
                 output: Some(ApiError::typed_detail(
                     StatusCode::CONFLICT,
-                    "original-activation",
+                    "startup_timeout",
                     "same rich output",
                     serde_json::json!({"reason": "x".repeat(4096)}),
                 )),
@@ -10241,7 +10258,7 @@ mod funded_origin_response_tests {
             plurx_core::adaptive_resources::runtime::attempt_root::bookkeeping_fixture().await;
         let error = ApiError::TypedRetry {
             status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "activation-retry",
+            code: "transcode_capacity_pending",
             message: "same original error".into(),
             retry_after_seconds: 3,
         };
@@ -10268,7 +10285,7 @@ mod funded_origin_response_tests {
             .to_bytes();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&body).expect("same wire shape"),
-            serde_json::json!({"code": "activation-retry", "message": "same original error"})
+            serde_json::json!({"code": "transcode_capacity_pending", "message": "same original error"})
         );
         drop(body);
         let oversized = ApiError::ServiceUnavailable(
