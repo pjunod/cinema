@@ -72,6 +72,16 @@ pub(crate) struct StrandedReceiver {
     pub reason: &'static str,
     pub observed_at_ms: i64,
 }
+/// What a unit test answers in place of the Tailscale control API and the
+/// applied membership.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct NetworkFixture {
+    pub api: Option<String>,
+    pub clustered: Option<bool>,
+    /// The other cluster members, answering in this process.
+    pub members: Vec<crate::state::AppState>,
+}
 pub(crate) struct SharingManager {
     pub(crate) accepted_drivers: crate::sharing_connection_custody::AcceptedDriverRegistry,
     #[allow(dead_code)] // Receiver HTTP registration follows relay qualification.
@@ -83,6 +93,13 @@ pub(crate) struct SharingManager {
     /// What the Tailscale control API last said about this node's device
     /// shares; an observation for operators, never authority.
     pub(crate) network_observation: Mutex<crate::sharing_network::NetworkObservation>,
+    /// Share records the last cleanup pass found out of its key's reach.
+    pub(crate) network_stranded: Mutex<std::collections::BTreeSet<uuid::Uuid>>,
+    /// The key holder's account status as this member last asked for it.
+    pub(crate) network_holder_status:
+        tokio::sync::Mutex<Option<crate::sharing_handoff::HolderStatus>>,
+    #[cfg(test)]
+    pub(crate) network_fixture: Mutex<NetworkFixture>,
     /// The host's Tailscale CLI is reachable from this process (not a
     /// container), so connection checks can consult this host's netmap.
     native_host: std::sync::atomic::AtomicBool,
@@ -497,6 +514,10 @@ impl SharingManager {
             network_invite_error: Mutex::new(None),
             network_invite_lock: tokio::sync::Mutex::new(()),
             network_observation: Mutex::new(Default::default()),
+            network_stranded: Mutex::new(Default::default()),
+            network_holder_status: tokio::sync::Mutex::new(None),
+            #[cfg(test)]
+            network_fixture: Mutex::new(Default::default()),
             native_host: std::sync::atomic::AtomicBool::new(false),
             receiver_starts: Default::default(),
             accepted_drivers: Default::default(),

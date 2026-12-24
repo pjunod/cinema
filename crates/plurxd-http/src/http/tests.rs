@@ -1589,6 +1589,7 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
     for (method, path) in [
         (Method::GET, "/api/v1/search"),
         (Method::GET, "/api/v1/settings"),
+        (Method::PUT, "/api/v1/sharing/network-authorization"),
         (Method::GET, "/api/v1/live-tv/readiness"),
         (Method::GET, "/api/v1/live-tv/channels"),
         (Method::GET, "/api/v1/live-tv/guide"),
@@ -1654,6 +1655,9 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         (Method::POST, internal_activity::SOURCE_STOP_PATH),
         // A key holder answers its members whatever its own role.
         (Method::POST, crate::sharing_handoff::PATH),
+        // The server-wide sharing views read the same from every node.
+        (Method::GET, "/api/v1/sharing/network-authorization"),
+        (Method::GET, "/api/v1/sharing/nodes"),
         // Peer hydration of a fragment index. `media_peers()` names
         // learners, so refusing this at the route matrix made the
         // directory point at a closed door.
@@ -1762,6 +1766,9 @@ fn maintenance_route_matrix_keeps_admin_and_existing_sessions_but_blocks_new_wor
         (Method::POST, internal_activity::SOURCE_STOP_PATH),
         // A key holder answers its members whatever its own role.
         (Method::POST, crate::sharing_handoff::PATH),
+        // The server-wide sharing views read the same from every node.
+        (Method::GET, "/api/v1/sharing/network-authorization"),
+        (Method::GET, "/api/v1/sharing/nodes"),
         (Method::POST, "/api/v1/auth/login"),
         (Method::POST, "/api/v1/auth/logout"),
         // Read beside /me so a client signed in to a node under
@@ -1824,6 +1831,7 @@ fn maintenance_route_matrix_keeps_admin_and_existing_sessions_but_blocks_new_wor
         (Method::POST, "/api/v1/files/8/hls/continuous-candidates"),
         (Method::POST, crate::media_sessions::START_PATH),
         (Method::POST, crate::media_sessions::ACTIVATE_PATH),
+        (Method::PUT, "/api/v1/sharing/network-authorization"),
         (Method::GET, "/api/v1/live-tv/readiness"),
         (Method::GET, "/api/v1/live-tv/channels"),
         (Method::GET, "/api/v1/live-tv/guide"),
@@ -13760,6 +13768,48 @@ async fn home_previews_are_authenticated_fixed_and_match_library_pages() {
             .0,
         StatusCode::UNAUTHORIZED,
         "token revocation must apply to the next preview request"
+    );
+}
+
+#[tokio::test]
+async fn sharing_server_views_and_stranded_discard_are_admin_routes() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    for path in sharing::SERVER_VIEWS {
+        assert_eq!(
+            call(&app, get(path, None)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let (status, nodes) = call(&app, get("/api/v1/sharing/nodes", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(nodes["nodes"].as_array().expect("nodes").len(), 1);
+    assert_eq!(nodes["nodes"][0]["node_id"], json!(state.node_id));
+    assert_eq!(nodes["nodes"][0]["is_self"], json!(true));
+    assert_eq!(nodes["nodes"][0]["reachable"], json!(true));
+    let (status, account) = call(
+        &app,
+        get("/api/v1/sharing/network-authorization", Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(account["scope"], json!("server"));
+    assert_eq!(account["stranded"], json!([]));
+    let stranded = "/api/v1/sharing/network-authorization/stranded";
+    let (status, _) = call(&app, delete(&format!("{stranded}/not-an-id"), Some(&admin))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, refused) = call(
+        &app,
+        delete(
+            &format!("{stranded}/{}", uuid::Uuid::new_v4()),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        refused["code"],
+        json!("sharing_network_authorization_required")
     );
 }
 

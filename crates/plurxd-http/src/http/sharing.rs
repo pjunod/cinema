@@ -17,6 +17,12 @@ use std::{sync::LazyLock, time::Duration};
 use uuid::Uuid;
 
 const BODY_LIMIT: usize = 16 * 1024;
+/// Admin reads every node answers alike, whatever its role: the Tailscale
+/// account (from its key's holder) and each node's own setup.
+pub(crate) const SERVER_VIEWS: &[&str] = &[
+    "/api/v1/sharing/network-authorization",
+    "/api/v1/sharing/nodes",
+];
 pub(crate) async fn local_peer_refusal() -> ApiError {
     failure(StatusCode::NOT_FOUND, "sharing_not_found")
 }
@@ -102,6 +108,11 @@ pub(crate) fn admin_router(state: AppState) -> Router<AppState> {
             "/sharing/network-authorization",
             get(network_authorization_status).put(network_authorization),
         )
+        .route(
+            "/sharing/network-authorization/stranded/{invitation}",
+            delete(discard_stranded),
+        )
+        .route("/sharing/nodes", get(nodes))
         .route("/sharing/own-node", delete(remove_own_node))
         .route("/sharing/connection", post(connection))
         .route("/sharing/endpoints", get(manifest).put(save_manifest))
@@ -1464,8 +1475,36 @@ async fn rotate_import(
 async fn network_authorization_status(
     _admin: AdminUser,
     State(state): State<AppState>,
-) -> Json<Value> {
-    Json(crate::sharing_network::status(&state).await)
+) -> Result<Json<Value>, ApiError> {
+    crate::sharing_network::status(&state)
+        .await
+        .map(Json)
+        .map_err(|code| failure(StatusCode::SERVICE_UNAVAILABLE, code))
+}
+/// Forget one share record the saved key cannot reach. The holder decides
+/// that it is stranded, whichever node was asked.
+async fn discard_stranded(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+    Path(value): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    crate::sharing_network::discard(&state, id(&value)?)
+        .await
+        .map_err(|code| {
+            failure(
+                match code {
+                    "sharing_not_found" => StatusCode::NOT_FOUND,
+                    "sharing_authority_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::CONFLICT,
+                },
+                code,
+            )
+        })?;
+    Ok(Json(json!({"discarded":true})))
+}
+/// Every cluster node's own Tailscale setup; one entry outside a cluster.
+async fn nodes(_admin: AdminUser, State(state): State<AppState>) -> Json<Value> {
+    Json(crate::sharing_handoff::nodes(&state).await)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

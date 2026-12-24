@@ -1,0 +1,827 @@
+//! The designated key holder and the replicated share records, against a
+//! loopback stand-in for the Tailscale control API and cluster members that
+//! answer in this process.
+use super::*;
+use axum::{
+    extract::{Path as Route, State},
+    http::{HeaderMap, StatusCode},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use std::{collections::BTreeMap, sync::Arc};
+
+const KEY_A: &str = "tskey-api-account-a";
+const KEY_B: &str = "tskey-api-account-b";
+
+#[derive(Default)]
+struct Api {
+    /// Each accepted key's device listing.
+    listings: BTreeMap<&'static str, Vec<Value>>,
+    /// Answer every listing with this status instead.
+    listing_status: Option<u16>,
+    /// The open device invites, by ID, with their device.
+    invites: BTreeMap<String, String>,
+    calls: Vec<String>,
+}
+type Shared = Arc<Mutex<Api>>;
+
+fn device(id: &str, host: &str, tailnet: &str, ip: &str) -> Value {
+    json!({"id":id,"nodeId":format!("n{id}"),"name":format!("{host}.{tailnet}.ts.net"),"addresses":[ip]})
+}
+fn bearer(headers: &HeaderMap) -> String {
+    headers["authorization"]
+        .to_str()
+        .expect("bearer")
+        .trim_start_matches("Bearer ")
+        .to_owned()
+}
+async fn serve_api(api: Shared) -> String {
+    async fn listing(
+        State(api): State<Shared>,
+        headers: HeaderMap,
+    ) -> std::result::Result<Json<Value>, StatusCode> {
+        let mut api = api.lock().expect("api");
+        api.calls.push("list".into());
+        if let Some(status) = api.listing_status {
+            return Err(StatusCode::from_u16(status).expect("status"));
+        }
+        let key = bearer(&headers);
+        let rows = api
+            .listings
+            .get(key.as_str())
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        Ok(Json(json!({ "devices": rows })))
+    }
+    async fn invite(
+        State(api): State<Shared>,
+        Route(id): Route<String>,
+    ) -> std::result::Result<Json<Value>, StatusCode> {
+        let mut api = api.lock().expect("api");
+        api.calls.push(format!("get {id}"));
+        let known = api.invites.contains_key(&id);
+        known
+            .then(|| Json(json!({"id":id,"accepted":false})))
+            .ok_or(StatusCode::NOT_FOUND)
+    }
+    async fn revoke(State(api): State<Shared>, Route(id): Route<String>) -> StatusCode {
+        let mut api = api.lock().expect("api");
+        api.calls.push(format!("delete {id}"));
+        match api.invites.remove(&id) {
+            Some(_) => StatusCode::OK,
+            None => StatusCode::NOT_FOUND,
+        }
+    }
+    async fn share(State(api): State<Shared>, Route(device): Route<String>) -> Json<Value> {
+        let mut api = api.lock().expect("api");
+        api.calls.push(format!("share {device}"));
+        let id = format!("{}", 900 + api.invites.len());
+        api.invites.insert(id.clone(), device);
+        Json(
+            json!([{"id":id,"inviteUrl":format!("https://login.tailscale.com/admin/invite/code{id}")}]),
+        )
+    }
+    let app = Router::new()
+        .route("/tailnet/-/devices", get(listing))
+        .route("/device-invites/{id}", get(invite).merge(delete(revoke)))
+        .route("/device/{id}/device-invites", post(share))
+        .with_state(api);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback control API");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("control API") });
+    format!("http://{address}/")
+}
+
+/// Cluster nodes over one store, each with its own data directory.
+struct Cluster {
+    root: tempfile::TempDir,
+    store: Arc<plurx_core::store::SqliteStore>,
+    api: Shared,
+    base: String,
+}
+impl Cluster {
+    async fn new() -> Self {
+        let root = tempfile::tempdir().expect("fixture root");
+        let store = plurx_core::store::SqliteStore::open(&root.path().join("store.sqlite"))
+            .expect("fixture store");
+        let api = Shared::default();
+        {
+            let mut api = api.lock().expect("api");
+            api.listings
+                .insert(KEY_A, vec![device("11", "cinema", "tail-a", "100.64.1.2")]);
+            api.listings
+                .insert(KEY_B, vec![device("22", "other", "tail-b", "100.64.9.9")]);
+        }
+        let base = serve_api(Arc::clone(&api)).await;
+        Self {
+            root,
+            store: Arc::new(store),
+            api,
+            base,
+        }
+    }
+    fn node(&self, name: &str, clustered: bool) -> AppState {
+        let root = self.root.path().join(name);
+        std::fs::create_dir_all(&root).expect("node directory");
+        let dirs = crate::dirs::Dirs {
+            artwork: root.join("artwork"),
+            transcode: root.join("transcode"),
+            cache: root.join("cache"),
+            subs: root.join("subs"),
+            runtime_cache: root.join("runtime"),
+            renditions: root.join("renditions"),
+        };
+        let mut state = crate::test_state::new(
+            format!("Cinema {name}"),
+            Arc::clone(&self.store) as Arc<dyn plurx_core::store::Store>,
+            dirs,
+            name.to_owned(),
+            Default::default(),
+            Default::default(),
+            Arc::new(crate::logbuf::LogBuffer::new(64)),
+        );
+        state.sharing = Arc::new(crate::sharing::SharingManager::new(
+            Arc::clone(&state.sharing.key),
+            root.join("sharing-tls"),
+            Default::default(),
+        ));
+        *state.sharing.network_fixture.lock().expect("fixture") = crate::sharing::NetworkFixture {
+            api: Some(self.base.clone()),
+            clustered: Some(clustered),
+            members: Vec::new(),
+        };
+        state
+    }
+    fn calls(&self) -> Vec<String> {
+        std::mem::take(&mut self.api.lock().expect("api").calls)
+    }
+    fn listing_status(&self, status: Option<u16>) {
+        self.api.lock().expect("api").listing_status = status;
+    }
+    async fn holder(&self) -> Option<String> {
+        use plurx_core::store::SettingsStore;
+        self.store.get_setting(HOLDER).await.expect("holder")
+    }
+}
+fn joined(state: &AppState, member: &AppState) {
+    state
+        .sharing
+        .network_fixture
+        .lock()
+        .expect("fixture")
+        .members
+        .push(member.clone());
+}
+/// A key saved by a release from before the designation existed.
+async fn legacy_key(state: &AppState, key: &str) {
+    let sealed = seal_authorization(state, &Secret::from_cleartext(key))
+        .await
+        .expect("sealed key");
+    sharing_host::write_json(
+        &authorization_path(state).expect("key path"),
+        &json!({ "sealed": sealed }),
+    )
+    .expect("legacy key file");
+}
+fn keyed(state: &AppState) -> bool {
+    authorization_path(state).expect("key path").exists()
+}
+fn share(device: &str, id: &str) -> Share {
+    Share {
+        device: device.into(),
+        id: id.into(),
+    }
+}
+/// A completed job file waiting for cleanup, as earlier releases wrote it.
+fn legacy_file(state: &AppState, attempting: Option<&str>, shares: Vec<Share>) -> (Uuid, PathBuf) {
+    let invitation = Uuid::new_v4();
+    let path = directory(state)
+        .expect("record directory")
+        .join(format!("{invitation}.json"));
+    sharing_host::write_json(
+        &path,
+        &LegacyJob {
+            invitation,
+            created_at_ms: 7,
+            cleanup: true,
+            completed: true,
+            authorization: "synthetic sealed credential".into(),
+            attempting: attempting.map(str::to_owned),
+            shares,
+        },
+    )
+    .expect("legacy record");
+    (invitation, path)
+}
+fn record(tailnet: Option<&str>, attempting: Option<&str>, shares: Vec<Share>) -> Job {
+    Job {
+        invitation: Uuid::new_v4(),
+        created_at_ms: 7,
+        cleanup: true,
+        completed: true,
+        attempting: attempting.map(str::to_owned),
+        shares,
+        tailnet: tailnet.map(str::to_owned),
+        origin_node: "node-a".into(),
+    }
+}
+fn last_error(state: &AppState) -> Option<&'static str> {
+    *state
+        .sharing
+        .network_invite_error
+        .lock()
+        .expect("cleanup error")
+}
+async fn authorize(state: &AppState, key: &str) -> Result<()> {
+    authorization(state, Secret::from_cleartext(key)).await
+}
+
+#[tokio::test]
+async fn saving_a_key_moves_the_designation_and_the_old_holder_discards_its_own() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    authorize(&a, KEY_A).await.expect("first key");
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-a"));
+    assert!(holds_authorization(&a).await);
+
+    authorize(&b, KEY_A).await.expect("key moves");
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-b"));
+    // Not the holder from this moment, though its key is still on disk.
+    assert!(keyed(&a));
+    assert!(!holds_authorization(&a).await);
+    assert!(holds_authorization(&b).await);
+
+    pass(&a).await;
+    pass(&b).await;
+    assert!(!keyed(&a));
+    assert!(keyed(&b));
+    assert_eq!(last_error(&a), None);
+}
+
+#[tokio::test]
+async fn an_open_designation_is_claimed_once_and_only_by_a_key_tailscale_accepts() {
+    let cluster = Cluster::new().await;
+    let expired = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    let c = cluster.node("node-c", true);
+    legacy_key(&expired, "tskey-api-expired").await;
+    legacy_key(&b, KEY_A).await;
+    legacy_key(&c, KEY_A).await;
+
+    pass(&expired).await;
+    assert_eq!(cluster.holder().await, None);
+    assert_eq!(last_error(&expired), Some(UNAUTHORIZED));
+    cluster.listing_status(Some(503));
+    pass(&b).await;
+    assert_eq!(cluster.holder().await, None, "an outage claims nothing");
+    cluster.listing_status(None);
+
+    pass(&b).await;
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-b"));
+    pass(&c).await;
+    pass(&expired).await;
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-b"));
+    assert!(keyed(&b) && !keyed(&c) && !keyed(&expired));
+}
+
+#[tokio::test]
+async fn a_server_outside_a_cluster_is_its_own_holder() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    let status = status(&a).await.expect("status");
+    assert_eq!(status["scope"], "server");
+    assert_eq!(status["configured"], false);
+    assert_eq!(status["holder_node_id"], Value::Null);
+    assert_eq!(status["holder_reachable"], Value::Null);
+    legacy_key(&a, KEY_A).await;
+    let (moved, file) = legacy_file(&a, None, vec![share("11", "500")]);
+    cluster
+        .api
+        .lock()
+        .expect("api")
+        .invites
+        .insert("500".into(), "11".into());
+    pass(&a).await;
+    assert!(keyed(&a) && !file.exists());
+    assert_eq!(cluster.holder().await, None, "no designation is needed");
+    assert!(jobs(&a)
+        .await
+        .expect("records")
+        .iter()
+        .all(|job| job.invitation != moved));
+    assert!(cluster.calls().contains(&"delete 500".to_owned()));
+    let status = super::status(&a).await.expect("status");
+    assert_eq!(status["configured"], true);
+    assert_eq!(status["holder_node_id"], "node-a");
+    assert_eq!(status["holder_reachable"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_record_file_is_deleted_only_after_the_store_holds_it() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    authorize(&b, KEY_A).await.expect("holder");
+    legacy_key(&a, KEY_A).await;
+    let (invitation, file) = legacy_file(&a, Some("11"), vec![share("11", "500")]);
+
+    let database =
+        rusqlite::Connection::open(cluster.root.path().join("store.sqlite")).expect("database");
+    database
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON settings
+             WHEN NEW.key LIKE 'sharing.network.job.%'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .expect("inject a failing store");
+    pass(&a).await;
+    assert!(file.exists(), "the store refused the record");
+    assert!(keyed(&a), "the key waits for the records");
+    assert_eq!(last_error(&a), Some(AUTHORITY));
+    database
+        .execute_batch("DROP TRIGGER refuse;")
+        .expect("store recovers");
+
+    // Interrupted after the store write: the file is still there.
+    let copy = std::fs::read(&file).expect("record file");
+    pass(&a).await;
+    assert!(!file.exists() && !keyed(&a));
+    let moved = jobs(&b).await.expect("records");
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].invitation, invitation);
+    assert_eq!(moved[0].tailnet.as_deref(), Some("tail-a.ts.net"));
+    assert_eq!(moved[0].origin_node, "node-a");
+    assert_eq!(moved[0].attempting.as_deref(), Some("11"));
+    let private = |path: &PathBuf| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .expect("private file");
+        }
+    };
+    std::fs::write(&file, copy).expect("file survived the crash");
+    private(&file);
+    pass(&a).await;
+    assert!(!file.exists());
+    assert_eq!(
+        jobs(&b).await.expect("records"),
+        moved,
+        "the stored record is kept as it is"
+    );
+}
+
+#[tokio::test]
+async fn an_outage_defers_the_move_instead_of_losing_the_tailnet() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    legacy_key(&a, KEY_A).await;
+    let (_, file) = legacy_file(&a, None, vec![share("11", "500")]);
+    cluster.listing_status(Some(500));
+    pass(&a).await;
+    assert!(file.exists());
+    assert_eq!(last_error(&a), Some("sharing_network_unavailable"));
+}
+
+/// The reported cluster: one node's records retried forever because their
+/// device had been removed from the tailnet.
+#[tokio::test]
+async fn shares_and_unknown_outcomes_of_a_removed_device_are_finished() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    legacy_key(&a, KEY_A).await;
+    legacy_key(&b, KEY_A).await;
+    legacy_file(&b, None, vec![share("99", "501")]);
+    legacy_file(&b, Some("99"), vec![]);
+    legacy_file(&b, Some("99"), vec![share("99", "502")]);
+
+    pass(&a).await;
+    pass(&b).await;
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-a"));
+    assert_eq!(jobs(&a).await.expect("records").len(), 3);
+    cluster.calls();
+    pass(&a).await;
+    assert!(jobs(&a).await.expect("records").is_empty());
+    assert_eq!(
+        cluster.calls(),
+        ["list"],
+        "one listing and no call per share"
+    );
+    let status = account_status(&a).await;
+    assert_eq!(status.pending_cleanup, Some(0));
+    assert_eq!(status.unknown_outcomes, Some(0));
+    assert_eq!(status.last_error, None);
+    assert!(status.stranded.is_empty());
+}
+
+#[tokio::test]
+async fn a_present_device_keeps_its_unknown_outcome_and_loses_only_ended_shares() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    cluster
+        .api
+        .lock()
+        .expect("api")
+        .invites
+        .insert("500".into(), "11".into());
+    // Unknown tailnet, but one of its devices is the key's own.
+    let job = record(
+        None,
+        Some("11"),
+        vec![share("11", "500"), share("99", "501")],
+    );
+    save(&a, &job).await.expect("record");
+    pass(&a).await;
+    let left = jobs(&a).await.expect("records");
+    assert_eq!(left.len(), 1);
+    assert!(left[0].shares.is_empty());
+    assert_eq!(left[0].attempting.as_deref(), Some("11"));
+    assert_eq!(left[0].tailnet.as_deref(), Some("tail-a.ts.net"));
+    let calls = cluster.calls();
+    assert!(calls.contains(&"delete 500".to_owned()));
+    assert!(!calls.iter().any(|call| call.ends_with("501")));
+}
+
+#[tokio::test]
+async fn a_failed_listing_finishes_nothing() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    let job = record(Some("tail-a.ts.net"), Some("99"), vec![share("99", "501")]);
+    save(&a, &job).await.expect("record");
+    cluster.listing_status(Some(503));
+    pass(&a).await;
+    assert_eq!(jobs(&a).await.expect("records"), [job]);
+    assert_eq!(last_error(&a), Some("sharing_network_unavailable"));
+    assert!(account_status(&a).await.stranded.is_empty());
+    let failed = cleanup(&a).await.expect_err("listing still fails");
+    assert_eq!(
+        failed.refused,
+        Some(Refused {
+            code: "sharing_network_unavailable",
+            status: Some(503),
+            route: "GET tailnet/-/devices".into(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn another_tailnets_records_are_stranded_untouched_and_not_an_error() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    let foreign = record(Some("tail-b.ts.net"), Some("22"), vec![share("22", "501")]);
+    let unknown = record(None, None, vec![share("99", "502")]);
+    save(&a, &foreign).await.expect("record");
+    save(&a, &unknown).await.expect("record");
+    cluster.calls();
+    pass(&a).await;
+    let mut kept = jobs(&a).await.expect("records");
+    kept.sort_by_key(|job| job.tailnet.is_none());
+    assert_eq!(kept, [foreign.clone(), unknown.clone()]);
+    assert!(cluster.calls().iter().all(|call| call == "list"));
+    let status = account_status(&a).await;
+    assert_eq!(status.last_error, None);
+    assert_eq!(status.pending_cleanup, Some(2));
+    let row = status
+        .stranded
+        .iter()
+        .find(|row| row.invitation_id == foreign.invitation)
+        .expect("foreign record");
+    assert_eq!(row.tailnet.as_deref(), Some("tail-b.ts.net"));
+    assert_eq!(row.devices, ["22"]);
+    assert_eq!(status.stranded.len(), 2);
+
+    // A renewed key for the same account is not kept out by them.
+    authorize(&a, KEY_A).await.expect("renewed key");
+}
+
+#[tokio::test]
+async fn only_a_stranded_record_can_be_discarded_and_from_any_member() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    joined(&b, &a);
+    authorize(&a, KEY_A).await.expect("holder");
+    let stranded = record(Some("tail-b.ts.net"), None, vec![share("22", "501")]);
+    let finishable = record(Some("tail-a.ts.net"), Some("11"), vec![]);
+    let live = Job {
+        cleanup: false,
+        ..record(Some("tail-b.ts.net"), None, vec![share("22", "503")])
+    };
+    for job in [&stranded, &finishable, &live] {
+        save(&a, job).await.expect("record");
+    }
+    let owner = format!("{INVITE_PREFIX}501");
+    a.store
+        .put_setting(&owner, &stranded.invitation.to_string())
+        .await
+        .expect("owner");
+    assert_eq!(
+        discard_here(&a, finishable.invitation).await,
+        Err("sharing_network_not_stranded")
+    );
+    assert_eq!(
+        discard_here(&a, live.invitation).await,
+        Err("sharing_network_not_stranded")
+    );
+    assert_eq!(
+        discard_here(&a, Uuid::new_v4()).await,
+        Err("sharing_not_found")
+    );
+    cluster.listing_status(Some(503));
+    assert_eq!(
+        discard_here(&a, stranded.invitation).await,
+        Err("sharing_network_unavailable")
+    );
+    cluster.listing_status(None);
+    discard(&b, stranded.invitation).await.expect("discarded");
+    assert_eq!(jobs(&a).await.expect("records").len(), 2);
+    assert_eq!(a.store.get_setting(&owner).await.expect("owner"), None);
+}
+
+#[tokio::test]
+async fn every_member_answers_with_the_holders_status() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    let nobody = status(&b).await.expect("status");
+    assert_eq!(nobody["configured"], false);
+    assert_eq!(nobody["scope"], "cluster");
+    assert_eq!(nobody["holder_node_id"], Value::Null);
+    assert_eq!(nobody["holder_reachable"], false);
+
+    authorize(&a, KEY_A).await.expect("holder");
+    save(
+        &a,
+        &record(Some("tail-b.ts.net"), Some("22"), vec![share("22", "501")]),
+    )
+    .await
+    .expect("record");
+    pass(&a).await;
+    observe(&a).await;
+
+    let away = status(&b).await.expect("status");
+    assert_eq!(away["configured"], true);
+    assert_eq!(away["holder_node_id"], "node-a");
+    assert_eq!(away["holder_reachable"], false);
+    assert_eq!(away["pending_cleanup"], Value::Null);
+    assert_eq!(away["unknown_outcomes"], Value::Null);
+    assert_eq!(away["shares"], json!([]));
+
+    joined(&b, &a);
+    assert_eq!(
+        status(&b).await.expect("status"),
+        away,
+        "a holder that did not answer is not asked again at once"
+    );
+    crate::sharing_handoff::forget_status(&b).await;
+    let holder = status(&a).await.expect("status");
+    let mut member = status(&b).await.expect("status");
+    assert_eq!(member["node_id"], "node-b");
+    member["node_id"] = json!("node-a");
+    assert_eq!(member, holder);
+    assert_eq!(holder["configured"], true);
+    assert_eq!(holder["holder_reachable"], true);
+    assert_eq!(holder["tailnet"], "tail-a.ts.net");
+    assert_eq!(holder["pending_cleanup"], 1);
+    assert_eq!(holder["unknown_outcomes"], 1);
+    assert_eq!(holder["stranded"][0]["devices"], json!(["22"]));
+}
+
+#[tokio::test]
+async fn every_member_lists_every_nodes_setup() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    joined(&b, &a);
+    authorize(&a, KEY_A).await.expect("holder");
+    let listed = crate::sharing_handoff::nodes(&b).await;
+    let message = b.sharing.status().host_setup.message;
+    assert_eq!(
+        listed,
+        json!({"nodes":[
+            {"node_id":"node-b","name":"Cinema node-b","is_self":true,"reachable":true,"holds_key":false,
+             "setup_state":"pending","tailscale_online":null,"tailscale":null,"message":message},
+            {"node_id":"node-a","name":"Cinema node-a","is_self":false,"reachable":true,"holds_key":true,
+             "setup_state":"pending","tailscale_online":null,"tailscale":null,"message":message},
+        ]})
+    );
+}
+
+async fn open_invitation(state: &AppState) -> Invitation {
+    let endpoint = Endpoint {
+        ipv4: "100.64.1.2".parse().expect("address"),
+        ipv6: None,
+        ts_fqdn: "cinema.tail-a.ts.net".into(),
+        port: 32443,
+        spki_sha256: "a".repeat(64),
+    };
+    let library = state
+        .store
+        .create_library(&plurx_core::domain::NewLibrary {
+            name: "Movies".into(),
+            kind: plurx_core::domain::LibraryKind::Movies,
+            paths: vec![],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let now = clock_ms();
+    let invite = Invitation {
+        identity: state.store.sharing_identity(now).await.expect("identity"),
+        name: "Cinema".into(),
+        endpoints: vec![endpoint],
+        id: Uuid::new_v4(),
+        secret: plurx_core::sharing::new_secret().expect("secret"),
+        expires_at_ms: now + 60_000,
+    };
+    let created = state
+        .store
+        .create_share_invitation(plurx_core::sharing::InvitationRecord {
+            id: invite.id,
+            token_hash: plurx_core::sharing::secret_hash(
+                plurx_core::sharing::SecretDomain::Invitation,
+                &invite.secret,
+            ),
+            library_ids: vec![library.id],
+            created_at_ms: now,
+            expires_at_ms: invite.expires_at_ms,
+        })
+        .await
+        .expect("open invitation");
+    assert!(matches!(
+        created,
+        plurx_core::sharing::MutationOutcome::Applied
+    ));
+    invite
+}
+
+#[tokio::test]
+async fn a_member_issues_through_the_holder_only_for_published_endpoints() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-issuer", true);
+    let invite = open_invitation(&b).await;
+    let (id, secret) = (invite.id, invite.secret.expose().to_owned());
+    let refused = Invitation {
+        identity: invite.identity.clone(),
+        name: invite.name.clone(),
+        endpoints: invite.endpoints.clone(),
+        id,
+        secret: Secret::from_cleartext(secret.clone()),
+        expires_at_ms: invite.expires_at_ms,
+    };
+    let unreachable = Invitation {
+        identity: invite.identity.clone(),
+        name: invite.name.clone(),
+        endpoints: invite.endpoints.clone(),
+        id,
+        secret: Secret::from_cleartext(secret.clone()),
+        expires_at_ms: invite.expires_at_ms,
+    };
+    authorize(&a, KEY_A).await.expect("holder");
+    assert_eq!(issue(&b, unreachable).await.err(), Some(UNAUTHORIZED));
+    // The endpoint is not in the published manifest yet.
+    assert_eq!(
+        issue_for_member(&a, refused).await.err(),
+        Some("sharing_invalid_request")
+    );
+    assert!(jobs(&a).await.expect("records").is_empty());
+
+    a.store
+        .set_sharing_endpoint_manifest(0, invite.endpoints.clone())
+        .await
+        .expect("published endpoints");
+    joined(&b, &a);
+    let combined = issue(&b, invite).await.expect("issued by the holder");
+    let combined = ConnectionInvitation::parse(&combined).expect("combined invitation");
+    let inner = Invitation::parse(&combined.invitation).expect("invitation");
+    assert_eq!(inner.id, id);
+    assert_eq!(
+        inner.secret.expose(),
+        secret,
+        "the member puts its own secret back"
+    );
+    assert_eq!(combined.network.len(), 1);
+    let job = jobs(&b).await.expect("records").remove(0);
+    assert!(job.completed && !job.cleanup && job.attempting.is_none());
+    assert_eq!(job.tailnet.as_deref(), Some("tail-a.ts.net"));
+    assert_eq!(job.origin_node, "node-a");
+    assert_eq!(job.shares.len(), 1);
+}
+
+#[tokio::test]
+async fn an_invitation_with_a_record_is_never_issued_again() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    authorize(&a, KEY_A).await.expect("key");
+    let invite = open_invitation(&a).await;
+    let job = Job {
+        invitation: invite.id,
+        ..record(Some("tail-a.ts.net"), Some("11"), vec![])
+    };
+    save(&a, &job).await.expect("unknown outcome");
+    cluster.calls();
+    assert_eq!(
+        issue_inner(&a, &invite).await.err(),
+        Some("sharing_network_outcome_unknown")
+    );
+    assert_eq!(cluster.calls(), ["list"], "no second share is requested");
+    assert_eq!(jobs(&a).await.expect("records"), [job]);
+}
+
+#[tokio::test]
+async fn a_key_for_another_account_is_refused_while_shares_are_open() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    let open = Job {
+        cleanup: false,
+        ..record(Some("tail-a.ts.net"), None, vec![share("11", "500")])
+    };
+    save(&a, &open).await.expect("record");
+    assert_eq!(
+        authorize(&b, KEY_B).await,
+        Err("sharing_network_account_mismatch")
+    );
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-a"));
+    assert!(!keyed(&b));
+    // The device is gone, and with it the share: nothing is left to own.
+    let gone = Job {
+        shares: vec![share("99", "500")],
+        ..open
+    };
+    save(&a, &gone).await.expect("record");
+    authorize(&b, KEY_A).await.expect("same account");
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-b"));
+}
+
+#[tokio::test]
+async fn failed_issue_reports_cancellation_failure_and_preserves_cleanup_intent() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    assert!(directory(&a)
+        .expect("owned record directory")
+        .starts_with(cluster.root.path()));
+    let database =
+        rusqlite::Connection::open(cluster.root.path().join("store.sqlite")).expect("database");
+    database
+        .execute_batch("DROP TABLE sharing_invitations;")
+        .expect("inject cancellation storage failure");
+    let invitation = Uuid::new_v4();
+    assert!(jobs(&a)
+        .await
+        .expect("no record saved before failed issuance")
+        .is_empty());
+    observe_failed_issue_cleanup(&a, invitation).await;
+    assert_eq!(last_error(&a), Some(AUTHORITY));
+    let job = Job {
+        invitation,
+        completed: false,
+        cleanup: false,
+        ..record(None, None, vec![])
+    };
+    save(&a, &job).await.expect("record");
+    observe_failed_issue_cleanup(&a, invitation).await;
+    assert!(
+        jobs(&a).await.expect("records")[0].cleanup,
+        "cleanup is attempted despite the first cancellation failure"
+    );
+    assert_eq!(last_error(&a), Some(AUTHORITY));
+}
+
+#[tokio::test]
+async fn abandoned_completed_record_keeps_durable_cleanup_intent() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    let job = Job {
+        cleanup: false,
+        ..record(Some("tail-a.ts.net"), None, vec![share("11", "456")])
+    };
+    save(&a, &job).await.expect("completed before delivery");
+    abandon(&a, job.invitation).await.expect("abandoned");
+    assert_eq!(
+        jobs(&a).await.expect("records"),
+        [Job {
+            cleanup: true,
+            ..job
+        }],
+        "a still-open Cinema invitation cannot hide abandonment after restart"
+    );
+}
+
+#[test]
+fn a_logged_route_names_no_device_or_invite() {
+    assert_eq!(route_template("tailnet/-/devices"), "tailnet/-/devices");
+    assert_eq!(route_template("device-invites/123"), "device-invites/{id}");
+    assert_eq!(
+        route_template("device/nABC/device-invites"),
+        "device/{id}/device-invites"
+    );
+}

@@ -3,8 +3,7 @@
 //!
 //! The saved Tailscale API key stays sealed on the one node that holds it and
 //! is never sent anywhere. A member node without it asks the holder, over the
-//! authenticated internal peer channel, to act for that member's own device
-//! only:
+//! authenticated internal peer channel, to act for that member's own device:
 //!
 //! - `join`: mint a single-use join key and return it sealed to a one-time
 //!   X25519 key the member sent, so the key stays confidential even when the
@@ -13,9 +12,20 @@
 //! - `keep`: disable key expiry for the member's device.
 //! - `remove`: delete the member's device.
 //!
-//! The holder checks that the device is the requesting member's
-//! (`cinema-<server>-<node>`), records which member owns which device, and
-//! deletes the device of a node that has left the cluster.
+//! A member also asks the holder to act for the whole server, whose shares
+//! only the holder's key can create and finish:
+//!
+//! - `issue`: create an invitation's device shares and return the combined
+//!   invitation, sealed like a join key. The invitation the member sends
+//!   carries a stand-in for its secret, which never crosses the link.
+//! - `status`: the account status (`sharing_network::AccountStatus`).
+//! - `discard`: forget one stranded share record.
+//!
+//! `node` is asked of every member, holder or not: its own Tailscale setup.
+//!
+//! For `keep` and `remove` the holder checks that the device is the
+//! requesting member's (`cinema-<server>-<node>`), records which member owns
+//! which device, and deletes the device of a node that has left the cluster.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -24,7 +34,10 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use futures_util::{stream, StreamExt};
+use plurx_core::cluster::membership_types::ActivityPeer;
 use plurx_core::secrets::Secret;
+use plurx_core::sharing::{ConnectionInvitation, Invitation};
 use ring::{aead, agreement, hkdf, rand::SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -36,12 +49,13 @@ use crate::cluster::calls::{
     RESPONSE_SIGNATURE_HEADER,
 };
 use crate::cluster::Purpose;
-use crate::sharing_network::{DeviceMatch, Result};
+use crate::sharing_host::TailscaleIdentity;
+use crate::sharing_network::{AccountStatus, DeviceMatch, Result};
 use crate::state::AppState;
 
 pub(crate) const PATH: &str = "/internal/cluster/sharing/node/key";
-pub(crate) const MAX_REQUEST_BYTES: usize = 1024;
-const MAX_RESPONSE_BYTES: usize = 4096;
+/// An encoded invitation is at most 11 KiB; every other request is under 1 KiB.
+pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024;
 /// The holder makes at most two Tailscale API calls of at most 15 s each.
 const TIMEOUT: Duration = Duration::from_secs(35);
 /// At most one request of each kind per member in this interval. A member's
@@ -53,7 +67,16 @@ const REQUEST_INTERVAL: Duration = Duration::from_secs(20);
 /// passes, before the holder deletes its device. A roster read during a
 /// restart or a brief removal and re-add costs nothing.
 const DEPARTED_GRACE_MS: u64 = 10 * 60 * 1000;
-const INFO: &[u8] = b"plurx sharing own-node join key v1";
+/// A mutation the owner asked for from a member's page: short enough for two
+/// invitations in a row, long enough to stop a member stuck in a loop.
+const OWNER_INTERVAL: Duration = Duration::from_secs(2);
+/// How long a member waits for the holder's status, or for every node's
+/// report together, before it calls them unreachable.
+const READ_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long a member answers from the holder's last status, or from its last
+/// failure to answer. Every open page on a member shares one request.
+const STATUS_AGE: Duration = Duration::from_secs(10);
+const NODE_CONCURRENCY: usize = 8;
 const RECORDS: &str = "member-devices.json";
 const UNAUTHORIZED: &str = "sharing_network_authorization_required";
 
@@ -63,9 +86,35 @@ enum Op {
     Join,
     Keep,
     Remove,
+    Issue,
+    Status,
+    Discard,
+    Node,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+impl Op {
+    /// The least time between two requests of this kind from one member.
+    /// `status` and `node` make no Tailscale call and are bounded by the
+    /// asking member's own cache and its page's polling.
+    fn interval(self) -> Option<Duration> {
+        match self {
+            Op::Join | Op::Keep | Op::Remove => Some(REQUEST_INTERVAL),
+            Op::Issue | Op::Discard => Some(OWNER_INTERVAL),
+            Op::Status | Op::Node => None,
+        }
+    }
+
+    fn max_response_bytes(self) -> usize {
+        match self {
+            Op::Join | Op::Keep | Op::Remove | Op::Discard => 4 * 1024,
+            Op::Node => 16 * 1024,
+            Op::Issue => 32 * 1024,
+            Op::Status => 512 * 1024,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     op: Op,
@@ -73,6 +122,23 @@ struct Request {
     public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device: Option<String>,
+    /// The encoded invitation to create shares for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invitation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invitation_id: Option<uuid::Uuid>,
+}
+
+impl Request {
+    fn new(op: Op) -> Self {
+        Self {
+            op,
+            public_key: None,
+            device: None,
+            invitation: None,
+            invitation_id: None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -97,6 +163,9 @@ fn record_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 fn admitted(op: Op, member: &str, now: Instant) -> bool {
+    let Some(interval) = op.interval() else {
+        return true;
+    };
     static LAST: OnceLock<Mutex<HashMap<(Op, String), Instant>>> = OnceLock::new();
     let mut last = LAST
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -104,7 +173,10 @@ fn admitted(op: Op, member: &str, now: Instant) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     last.retain(|_, at| now.duration_since(*at) < REQUEST_INTERVAL);
     let key = (op, member.to_owned());
-    if last.contains_key(&key) {
+    if last
+        .get(&key)
+        .is_some_and(|at| now.duration_since(*at) < interval)
+    {
         return false;
     }
     last.insert(key, now);
@@ -115,9 +187,25 @@ fn now_ms() -> u64 {
     u64::try_from(clock_ms()).unwrap_or(0)
 }
 
-// ---- Sealing a join key to the member's one-time key ----
+// ---- Sealing a reply to the member's one-time key ----
+
+/// One kind of sealed reply. Its label separates it from every other kind.
+struct Envelope {
+    info: &'static [u8],
+    /// The longest sealed text a member accepts, in base64.
+    max: usize,
+}
+const JOIN_KEY: Envelope = Envelope {
+    info: b"plurx sharing own-node join key v1",
+    max: 2048,
+};
+const INVITATION: Envelope = Envelope {
+    info: b"plurx sharing member invitation v1",
+    max: 24 * 1024,
+};
 
 fn derive(
+    envelope: &Envelope,
     shared: &[u8],
     member_public: &[u8],
     holder_public: &[u8],
@@ -126,7 +214,7 @@ fn derive(
 ) -> std::result::Result<aead::LessSafeKey, ring::error::Unspecified> {
     let salt_bytes = [member_public, holder_public].concat();
     let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt_bytes);
-    let info = [INFO, member.as_bytes(), b"\0", holder.as_bytes()];
+    let info = [envelope.info, member.as_bytes(), b"\0", holder.as_bytes()];
     let prk = salt.extract(shared);
     let okm = prk.expand(&info, &aead::CHACHA20_POLY1305)?;
     Ok(aead::LessSafeKey::new(aead::UnboundKey::from(okm)))
@@ -138,7 +226,13 @@ fn nonce() -> aead::Nonce {
     aead::Nonce::assume_unique_for_key([0; aead::NONCE_LEN])
 }
 
-fn seal(key: &Secret, member_public: &[u8], member: &str, holder: &str) -> Result<Sealed> {
+fn seal(
+    envelope: &Envelope,
+    text: &Secret,
+    member_public: &[u8],
+    member: &str,
+    holder: &str,
+) -> Result<Sealed> {
     const FAILED: &str = "sharing_handoff_crypto_failed";
     if member_public.len() != 32 {
         return Err("sharing_handoff_invalid_request");
@@ -149,13 +243,20 @@ fn seal(key: &Secret, member_public: &[u8], member: &str, holder: &str) -> Resul
     let public = private.compute_public_key().map_err(|_| FAILED)?;
     let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, member_public);
     let sealing = agreement::agree_ephemeral(private, &peer, |shared| {
-        derive(shared, member_public, public.as_ref(), member, holder)
+        derive(
+            envelope,
+            shared,
+            member_public,
+            public.as_ref(),
+            member,
+            holder,
+        )
     })
     .map_err(|_| FAILED)?
     .map_err(|_| FAILED)?;
-    let mut buffer = Zeroizing::new(key.expose().as_bytes().to_vec());
+    let mut buffer = Zeroizing::new(text.expose().as_bytes().to_vec());
     sealing
-        .seal_in_place_append_tag(nonce(), aead::Aad::from(INFO), &mut *buffer)
+        .seal_in_place_append_tag(nonce(), aead::Aad::from(envelope.info), &mut *buffer)
         .map_err(|_| FAILED)?;
     Ok(Sealed {
         public_key: STANDARD.encode(public.as_ref()),
@@ -163,7 +264,7 @@ fn seal(key: &Secret, member_public: &[u8], member: &str, holder: &str) -> Resul
     })
 }
 
-/// A member's one-time key pair for one join request.
+/// A member's one-time key pair for one sealed reply.
 struct Opener {
     private: agreement::EphemeralPrivateKey,
     public: Vec<u8>,
@@ -182,68 +283,138 @@ impl Opener {
         Ok(Self { private, public })
     }
 
-    fn open(self, reply: &Sealed, member: &str, holder: &str) -> Result<Secret> {
+    fn open(
+        self,
+        envelope: &Envelope,
+        reply: &Sealed,
+        member: &str,
+        holder: &str,
+    ) -> Result<Secret> {
         const INVALID: &str = "sharing_network_invalid_response";
         let holder_public = STANDARD.decode(&reply.public_key).map_err(|_| INVALID)?;
-        if holder_public.len() != 32 || reply.sealed.len() > 2048 {
+        if holder_public.len() != 32 || reply.sealed.len() > envelope.max {
             return Err(INVALID);
         }
         let mut buffer = Zeroizing::new(STANDARD.decode(&reply.sealed).map_err(|_| INVALID)?);
         let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, &holder_public);
         let public = self.public;
         let opening = agreement::agree_ephemeral(self.private, &peer, |shared| {
-            derive(shared, &public, &holder_public, member, holder)
+            derive(envelope, shared, &public, &holder_public, member, holder)
         })
         .map_err(|_| INVALID)?
         .map_err(|_| INVALID)?;
         let plain = opening
-            .open_in_place(nonce(), aead::Aad::from(INFO), &mut buffer)
+            .open_in_place(nonce(), aead::Aad::from(envelope.info), &mut buffer)
             .map_err(|_| INVALID)?;
         let text = std::str::from_utf8(plain).map_err(|_| INVALID)?;
-        crate::sharing_network::auth_key(text)
+        Ok(Secret::from_cleartext(text))
     }
 }
 
 // ---- Member side ----
 
-/// Ask the holder (whichever committed member answers) to act for this node.
-/// Returns the holder's node ID and its signed reply body. With no holder in
-/// the cluster this is `sharing_network_authorization_required`, so callers
-/// fall back exactly as a node without a key always has.
+/// Ask the holder to act for this node, and return its node ID and signed
+/// reply body. The designated node is the only one asked; before one is
+/// designated, whichever member answers. With no holder in the cluster this
+/// is `sharing_network_authorization_required`, so callers fall back exactly
+/// as a node without a key always has.
 async fn ask_holder(state: &AppState, request: &Request) -> Result<(String, Vec<u8>)> {
-    let peers = match state.cluster.directory().peers(Purpose::Operations).await {
-        Ok(peers) => peers.all().to_vec(),
-        Err(_) => return Err(UNAUTHORIZED),
+    let holder = crate::sharing_network::designated(state).await?;
+    ask(state, holder.as_deref(), request, TIMEOUT).await
+}
+
+/// The other committed members, reachable or not.
+async fn members(state: &AppState) -> Option<Vec<ActivityPeer>> {
+    #[cfg(test)]
+    {
+        let fixture = state.sharing.network_fixture.lock().expect("fixture");
+        if !fixture.members.is_empty() {
+            return Some(
+                fixture
+                    .members
+                    .iter()
+                    .map(|member| ActivityPeer {
+                        node_id: member.node_id.clone(),
+                        raft_id: 0,
+                        http_base: Some("fixture".into()),
+                        reachable: true,
+                    })
+                    .collect(),
+            );
+        }
+    }
+    let peers = state.cluster.directory().peers(Purpose::Operations).await;
+    peers.ok().map(|peers| peers.all().to_vec())
+}
+
+/// One request to one member: its signed status and body, or `None` when it
+/// did not answer before `deadline`.
+async fn call(
+    state: &AppState,
+    peer: &ActivityPeer,
+    op: Op,
+    body: Vec<u8>,
+    deadline: tokio::time::Instant,
+) -> Option<(StatusCode, Vec<u8>)> {
+    let (true, Some(base)) = (peer.reachable, peer.http_base.as_deref()) else {
+        return None;
     };
+    #[cfg(test)]
+    {
+        let member = state
+            .sharing
+            .network_fixture
+            .lock()
+            .expect("fixture")
+            .members
+            .iter()
+            .find(|member| member.node_id == peer.node_id)
+            .cloned();
+        if let Some(member) = member {
+            let (status, reply) = act(&member, &state.node_id, &body).await;
+            return Some((status, serde_json::to_vec(&reply).expect("reply")));
+        }
+    }
+    // The transport enforces the deadline.
+    let response = state
+        .cluster
+        .calls()
+        .request(
+            &peer.node_id,
+            base,
+            reqwest::Method::POST,
+            PATH,
+            body,
+            deadline,
+            op.max_response_bytes(),
+            PeerAuthMode::ExactRequestAndMemberResponse,
+        )
+        .await
+        .ok()?;
+    Some((response.status, response.body))
+}
+
+/// Ask `only`, or every member in turn until one answers.
+async fn ask(
+    state: &AppState,
+    only: Option<&str>,
+    request: &Request,
+    timeout: Duration,
+) -> Result<(String, Vec<u8>)> {
+    let peers = members(state).await.ok_or(UNAUTHORIZED)?;
     let body = serde_json::to_vec(request).map_err(|_| "sharing_handoff_invalid_request")?;
-    let deadline = deadline_after(TIMEOUT);
-    let transport = state.cluster.calls();
+    // One deadline shared by all peers.
+    let deadline = deadline_after(timeout);
     let mut failure = UNAUTHORIZED;
     for peer in peers {
-        let (true, Some(base)) = (peer.reachable, peer.http_base.as_deref()) else {
+        if only.is_some_and(|only| only != peer.node_id) {
             continue;
-        };
-        // The transport enforces the shared deadline across all peers.
-        let answer = transport
-            .request(
-                &peer.node_id,
-                base,
-                reqwest::Method::POST,
-                PATH,
-                body.clone(),
-                deadline,
-                MAX_RESPONSE_BYTES,
-                PeerAuthMode::ExactRequestAndMemberResponse,
-            )
-            .await;
-        match answer {
-            Ok(response) if response.status.is_success() => {
-                return Ok((peer.node_id, response.body))
-            }
+        }
+        match call(state, &peer, request.op, body.clone(), deadline).await {
+            Some((status, reply)) if status.is_success() => return Ok((peer.node_id, reply)),
             // Not the holder, or a node from before the hand-off existed.
-            Ok(response) if response.status == reqwest::StatusCode::NOT_FOUND => {}
-            Ok(response) => failure = reply_code(&response.body),
-            Err(_) => {}
+            Some((StatusCode::NOT_FOUND, _)) | None => {}
+            Some((_, reply)) => failure = reply_code(&reply),
         }
     }
     Err(failure)
@@ -266,6 +437,12 @@ fn reply_code(body: &[u8]) -> &'static str {
         "sharing_network_invalid_response",
         "sharing_network_storage_unavailable",
         "sharing_authority_unavailable",
+        "sharing_network_capacity",
+        "sharing_network_device_mismatch",
+        "sharing_network_not_found",
+        "sharing_network_not_stranded",
+        "sharing_invalid_request",
+        "sharing_not_found",
     ];
     KNOWN
         .iter()
@@ -283,14 +460,14 @@ pub(crate) async fn join_key(state: &AppState) -> Result<Secret> {
     }
     let opener = Opener::new()?;
     let request = Request {
-        op: Op::Join,
         public_key: Some(STANDARD.encode(&opener.public)),
-        device: None,
+        ..Request::new(Op::Join)
     };
     let (holder, body) = ask_holder(state, &request).await?;
     let reply: Sealed =
         serde_json::from_slice(&body).map_err(|_| "sharing_network_invalid_response")?;
-    opener.open(&reply, &state.node_id, &holder)
+    let key = opener.open(&JOIN_KEY, &reply, &state.node_id, &holder)?;
+    crate::sharing_network::auth_key(key.expose())
 }
 
 /// Disable key expiry for this node's own device, here or through the holder.
@@ -300,9 +477,8 @@ pub(crate) async fn keep_device(state: &AppState, device: &str) -> Result<()> {
         other => return other,
     }
     let request = Request {
-        op: Op::Keep,
-        public_key: None,
         device: Some(device.to_owned()),
+        ..Request::new(Op::Keep)
     };
     ask_holder(state, &request).await.map(|_| ())
 }
@@ -316,17 +492,198 @@ pub(crate) async fn remove_device(state: &AppState, device: &str) -> Result<()> 
         other => return other,
     }
     let request = Request {
-        op: Op::Remove,
-        public_key: None,
         device: Some(device.to_owned()),
+        ..Request::new(Op::Remove)
     };
     ask_holder(state, &request).await.map(|_| ())
 }
 
+/// `invite` as the holder sees it: everything its shares need, with a
+/// stand-in secret, so the real one never crosses a link that may be
+/// cleartext.
+fn stand_in(invite: &Invitation) -> Result<Invitation> {
+    Ok(Invitation {
+        identity: invite.identity.clone(),
+        name: invite.name.clone(),
+        endpoints: invite.endpoints.clone(),
+        id: invite.id,
+        secret: plurx_core::sharing::new_secret().map_err(|_| "sharing_handoff_crypto_failed")?,
+        expires_at_ms: invite.expires_at_ms,
+    })
+}
+
+/// The holder's combined invitation with the member's own in place of the
+/// stand-in.
+fn combine(invite: &Invitation, reply: &Secret) -> Result<Secret> {
+    const INVALID: &str = "sharing_network_invalid_response";
+    let combined = ConnectionInvitation::parse(reply).map_err(|_| INVALID)?;
+    let inner = Invitation::parse(&combined.invitation).map_err(|_| INVALID)?;
+    if inner.id != invite.id || combined.network.is_empty() {
+        return Err(INVALID);
+    }
+    ConnectionInvitation {
+        invitation: invite.encode().map_err(|_| "sharing_invalid_request")?,
+        network: combined.network,
+    }
+    .encode()
+    .map_err(|_| INVALID)
+}
+
+/// Have `holder` create the invitation's device shares.
+pub(crate) async fn issue(state: &AppState, holder: &str, invite: &Invitation) -> Result<Secret> {
+    let opener = Opener::new()?;
+    let request = Request {
+        public_key: Some(STANDARD.encode(&opener.public)),
+        invitation: Some(
+            stand_in(invite)?
+                .encode()
+                .map_err(|_| "sharing_invalid_request")?
+                .expose()
+                .to_owned(),
+        ),
+        ..Request::new(Op::Issue)
+    };
+    let (holder, body) = ask(state, Some(holder), &request, TIMEOUT).await?;
+    let reply: Sealed =
+        serde_json::from_slice(&body).map_err(|_| "sharing_network_invalid_response")?;
+    let combined = opener.open(&INVITATION, &reply, &state.node_id, &holder)?;
+    forget_status(state).await;
+    combine(invite, &combined)
+}
+
+/// Have `holder` forget one stranded record.
+pub(crate) async fn discard(state: &AppState, holder: &str, invitation: uuid::Uuid) -> Result<()> {
+    let request = Request {
+        invitation_id: Some(invitation),
+        ..Request::new(Op::Discard)
+    };
+    let result = ask(state, Some(holder), &request, TIMEOUT)
+        .await
+        .map(|_| ());
+    forget_status(state).await;
+    result
+}
+
+/// What the holder last answered, or that it did not.
+pub(crate) struct HolderStatus {
+    holder: String,
+    at: Instant,
+    status: Option<AccountStatus>,
+}
+
+impl HolderStatus {
+    fn current(&self, holder: &str, now: Instant) -> bool {
+        self.holder == holder && now.duration_since(self.at) < STATUS_AGE
+    }
+}
+
+/// The holder's account status, at most [`STATUS_AGE`] old; `None` when it
+/// did not answer. Concurrent pages wait for one request.
+pub(crate) async fn holder_status(state: &AppState, holder: &str) -> Option<AccountStatus> {
+    let mut last = state.sharing.network_holder_status.lock().await;
+    if let Some(known) = last
+        .as_ref()
+        .filter(|known| known.current(holder, Instant::now()))
+    {
+        return known.status.clone();
+    }
+    let status = ask(state, Some(holder), &Request::new(Op::Status), READ_TIMEOUT)
+        .await
+        .ok()
+        .and_then(|(_, body)| serde_json::from_slice(&body).ok());
+    *last = Some(HolderStatus {
+        holder: holder.to_owned(),
+        at: Instant::now(),
+        status: status.clone(),
+    });
+    status
+}
+
+/// The next status is asked for again: this node just changed what it says.
+pub(crate) async fn forget_status(state: &AppState) {
+    *state.sharing.network_holder_status.lock().await = None;
+}
+
+/// One node's own Tailscale setup, without anything secret: no sign-in link.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct NodeReport {
+    node_id: String,
+    name: String,
+    holds_key: bool,
+    setup_state: crate::sharing_host::SetupState,
+    tailscale_online: Option<bool>,
+    tailscale: Option<TailscaleIdentity>,
+    message: String,
+}
+
+async fn report(state: &AppState) -> NodeReport {
+    let setup = state.sharing.status().host_setup;
+    NodeReport {
+        node_id: state.node_id.clone(),
+        name: state.server_name.clone(),
+        holds_key: crate::sharing_network::holds_authorization(state).await,
+        setup_state: setup.state,
+        tailscale_online: setup.tailscale_online,
+        tailscale: setup.tailscale,
+        message: setup.message,
+    }
+}
+
+/// One `nodes` row; `None` for a node that did not answer for itself.
+fn node_row(node_id: &str, is_self: bool, report: Option<NodeReport>) -> Value {
+    let tailscale = report
+        .as_ref()
+        .and_then(|r| r.tailscale.as_ref())
+        .map(|t| {
+            json!({"dns_name":t.dns_name,"ipv4":t.ipv4,"login_name":t.login_name,"tailnet":t.tailnet})
+        });
+    json!({
+        "node_id": node_id,
+        "name": report.as_ref().map(|r| r.name.as_str()).unwrap_or(node_id),
+        "is_self": is_self,
+        "reachable": report.is_some(),
+        "holds_key": report.as_ref().map(|r| r.holds_key),
+        "setup_state": report.as_ref().map(|r| r.setup_state),
+        "tailscale_online": report.as_ref().and_then(|r| r.tailscale_online),
+        "tailscale": tailscale,
+        "message": report.as_ref().map(|r| r.message.as_str()),
+    })
+}
+
+/// Every committed member's own report, this node first. A member that does
+/// not answer in time is listed as unreachable, never guessed.
+pub(crate) async fn nodes(state: &AppState) -> Value {
+    // Without a roster there is no one to ask; this node still answers.
+    let peers = members(state).await.unwrap_or_default();
+    let body = serde_json::to_vec(&Request::new(Op::Node)).unwrap_or_default();
+    let deadline = deadline_after(READ_TIMEOUT);
+    let mut remote = stream::iter(peers.into_iter().map(|peer| {
+        let body = body.clone();
+        async move {
+            let report = call(state, &peer, Op::Node, body, deadline)
+                .await
+                .filter(|(status, _)| status.is_success())
+                .and_then(|(_, reply)| serde_json::from_slice::<NodeReport>(&reply).ok())
+                .filter(|report| report.node_id == peer.node_id);
+            (peer.node_id, report)
+        }
+    }))
+    .buffer_unordered(NODE_CONCURRENCY)
+    .collect::<Vec<_>>()
+    .await;
+    remote.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut rows = vec![node_row(&state.node_id, true, Some(report(state).await))];
+    rows.extend(
+        remote
+            .into_iter()
+            .map(|(node, report)| node_row(&node, false, report)),
+    );
+    json!({ "nodes": rows })
+}
+
 // ---- Holder side ----
 
-/// `POST /internal/cluster/sharing/node/key`: act for the requesting member's
-/// own device. Every answer from the holder logic, refusals included, is
+/// `POST /internal/cluster/sharing/node/key`: act for the requesting member. Every answer from the holder logic, refusals included, is
 /// signed for that member; only a request that fails peer authentication, or a
 /// reply that cannot be signed, gets a bare status the member ignores.
 pub(crate) async fn receive(
@@ -383,6 +740,12 @@ fn refusal(status: StatusCode, code: &'static str) -> (StatusCode, Value) {
 fn failure_status(code: &str) -> StatusCode {
     match code {
         "sharing_network_rate_limited" => StatusCode::TOO_MANY_REQUESTS,
+        // Never 404: that says this node is not the holder.
+        "sharing_not_found"
+        | "sharing_invalid_request"
+        | "sharing_network_not_stranded"
+        | "sharing_network_capacity"
+        | "sharing_network_device_mismatch" => StatusCode::CONFLICT,
         _ => StatusCode::BAD_GATEWAY,
     }
 }
@@ -393,6 +756,18 @@ async fn act(state: &AppState, member: &str, body: &[u8]) -> (StatusCode, Value)
     };
     if !request.valid() {
         return refusal(StatusCode::BAD_REQUEST, "sharing_handoff_invalid_request");
+    }
+    match request.op {
+        Op::Node => return (StatusCode::OK, json!(report(state).await)),
+        // The designated node answers even when its key is unusable: that is
+        // what the other nodes' pages must show.
+        Op::Status if matches!(crate::sharing_network::is_designated(state).await, Ok(true)) => {
+            return (
+                StatusCode::OK,
+                json!(crate::sharing_network::account_status(state).await),
+            )
+        }
+        _ => {}
     }
     if !crate::sharing_network::holds_authorization(state).await {
         return refusal(StatusCode::NOT_FOUND, "sharing_handoff_not_holder");
@@ -417,7 +792,7 @@ async fn act(state: &AppState, member: &str, body: &[u8]) -> (StatusCode, Value)
                 Ok(key) => key,
                 Err(code) => return refusal(failure_status(code), code),
             };
-            match seal(&key, &public, member, &state.node_id) {
+            match seal(&JOIN_KEY, &key, &public, member, &state.node_id) {
                 Ok(sealed) => {
                     tracing::info!(
                         member,
@@ -428,6 +803,41 @@ async fn act(state: &AppState, member: &str, body: &[u8]) -> (StatusCode, Value)
                 Err(code) => refusal(StatusCode::INTERNAL_SERVER_ERROR, code),
             }
         }
+        Op::Issue => {
+            let public = request
+                .public_key
+                .as_deref()
+                .and_then(member_public_key)
+                .unwrap_or_default();
+            let invite = request
+                .invitation
+                .map(Secret::from_cleartext)
+                .and_then(|blob| Invitation::parse(&blob).ok());
+            let Some(invite) = invite else {
+                return refusal(StatusCode::BAD_REQUEST, "sharing_handoff_invalid_request");
+            };
+            let invitation_id = invite.id;
+            let combined = match crate::sharing_network::issue_for_member(state, invite).await {
+                Ok(combined) => combined,
+                Err(code) => {
+                    tracing::warn!(member, %invitation_id, code, "a cluster member's invitation with Tailscale device shares could not be created");
+                    return refusal(failure_status(code), code);
+                }
+            };
+            match seal(&INVITATION, &combined, &public, member, &state.node_id) {
+                Ok(sealed) => (StatusCode::OK, json!(sealed)),
+                Err(code) => refusal(StatusCode::INTERNAL_SERVER_ERROR, code),
+            }
+        }
+        Op::Discard => {
+            let invitation = request.invitation_id.unwrap_or_default();
+            match crate::sharing_network::discard_here(state, invitation).await {
+                Ok(()) => (StatusCode::OK, json!({})),
+                Err(code) => refusal(failure_status(code), code),
+            }
+        }
+        // Answered above by any node, or by the designated one.
+        Op::Status | Op::Node => refusal(StatusCode::NOT_FOUND, "sharing_handoff_not_holder"),
         Op::Keep | Op::Remove => {
             let device = request.device.unwrap_or_default();
             let found = match crate::sharing_network::device_match(state, &device, &hostname).await
@@ -496,22 +906,19 @@ impl Request {
     /// The whole request is checked before the holder spends anything on it,
     /// so a malformed one never mints a key or uses the member's turn.
     fn valid(&self) -> bool {
+        let key = self
+            .public_key
+            .as_deref()
+            .map(|key| member_public_key(key).is_some());
+        let device = self.device.as_deref().map(crate::sharing_network::good_id);
+        let invitation = self.invitation.as_deref().map(|text| !text.is_empty());
+        let named = (key, device, invitation, self.invitation_id.is_some());
         match self.op {
-            Op::Join => {
-                self.device.is_none()
-                    && self
-                        .public_key
-                        .as_deref()
-                        .and_then(member_public_key)
-                        .is_some()
-            }
-            Op::Keep | Op::Remove => {
-                self.public_key.is_none()
-                    && self
-                        .device
-                        .as_deref()
-                        .is_some_and(crate::sharing_network::good_id)
-            }
+            Op::Join => named == (Some(true), None, None, false),
+            Op::Keep | Op::Remove => named == (None, Some(true), None, false),
+            Op::Issue => named == (Some(true), None, Some(true), false),
+            Op::Discard => named == (None, None, None, true),
+            Op::Status | Op::Node => named == (None, None, None, false),
         }
     }
 }
@@ -663,8 +1070,14 @@ mod tests {
 
     fn exchange(member: &str, holder: &str, open_as: (&str, &str)) -> Result<Secret> {
         let opener = Opener::new()?;
-        let sealed = seal(&Secret::from_cleartext(KEY), &opener.public, member, holder)?;
-        opener.open(&sealed, open_as.0, open_as.1)
+        let sealed = seal(
+            &JOIN_KEY,
+            &Secret::from_cleartext(KEY),
+            &opener.public,
+            member,
+            holder,
+        )?;
+        opener.open(&JOIN_KEY, &sealed, open_as.0, open_as.1)
     }
 
     #[test]
@@ -678,28 +1091,64 @@ mod tests {
     #[test]
     fn a_sealed_join_key_does_not_contain_the_key_and_refuses_tampering() {
         let opener = Opener::new().expect("opener");
-        let mut sealed =
-            seal(&Secret::from_cleartext(KEY), &opener.public, "b", "a").expect("seal");
+        let mut sealed = seal(
+            &JOIN_KEY,
+            &Secret::from_cleartext(KEY),
+            &opener.public,
+            "b",
+            "a",
+        )
+        .expect("seal");
         let raw = STANDARD.decode(&sealed.sealed).expect("base64");
         assert!(!raw.windows(KEY.len()).any(|w| w == KEY.as_bytes()));
         let mut flipped = raw.clone();
         flipped[0] ^= 1;
         sealed.sealed = STANDARD.encode(flipped);
-        assert!(opener.open(&sealed, "b", "a").is_err());
+        assert!(opener.open(&JOIN_KEY, &sealed, "b", "a").is_err());
     }
 
     #[test]
     fn a_sealed_reply_must_carry_a_real_auth_key() {
         let opener = Opener::new().expect("opener");
         let sealed = seal(
+            &JOIN_KEY,
             &Secret::from_cleartext("tskey-api-not-a-join-key"),
             &opener.public,
             "b",
             "a",
         )
         .expect("seal");
-        assert!(opener.open(&sealed, "b", "a").is_err());
-        assert!(seal(&Secret::from_cleartext(KEY), &[0; 31], "b", "a").is_err());
+        let opened = opener.open(&JOIN_KEY, &sealed, "b", "a").expect("opens");
+        assert!(crate::sharing_network::auth_key(opened.expose()).is_err());
+        assert!(seal(&JOIN_KEY, &Secret::from_cleartext(KEY), &[0; 31], "b", "a").is_err());
+    }
+
+    #[test]
+    fn a_sealed_invitation_opens_only_for_its_node_pair_and_never_as_a_join_key() {
+        let invitation = Secret::from_cleartext("cinema-connect-v1:example");
+        let sealed = |opener: &Opener| {
+            seal(&INVITATION, &invitation, &opener.public, "node-b", "node-a").expect("seal")
+        };
+        let opener = Opener::new().expect("opener");
+        let reply = sealed(&opener);
+        assert_eq!(
+            opener
+                .open(&INVITATION, &reply, "node-b", "node-a")
+                .expect("opens")
+                .expose(),
+            invitation.expose()
+        );
+        for (envelope, member, holder) in [
+            (&INVITATION, "node-c", "node-a"),
+            (&INVITATION, "node-b", "node-c"),
+            (&JOIN_KEY, "node-b", "node-a"),
+        ] {
+            let opener = Opener::new().expect("opener");
+            let reply = sealed(&opener);
+            assert!(opener.open(envelope, &reply, member, holder).is_err());
+        }
+        let other = Opener::new().expect("opener");
+        assert!(other.open(&INVITATION, &reply, "node-b", "node-a").is_err());
     }
 
     #[test]
@@ -739,6 +1188,18 @@ mod tests {
         }
         assert!(parse(r#"{"op":"keep","device":"../n"}"#.into()).is_none());
         assert!(parse(r#"{"op":"remove","device":""}"#.into()).is_none());
+        let id = "8ab154b2-8186-4e80-9a04-7eacb3425a18";
+        assert!(parse(r#"{"op":"status"}"#.into()).is_some());
+        assert!(parse(r#"{"op":"node"}"#.into()).is_some());
+        assert!(parse(format!(r#"{{"op":"discard","invitation_id":"{id}"}}"#)).is_some());
+        assert!(parse(format!(
+            r#"{{"op":"issue","public_key":"{key}","invitation":"cinema-share-v1:x"}}"#
+        ))
+        .is_some());
+        assert!(parse(r#"{"op":"status","device":"nABC"}"#.into()).is_none());
+        assert!(parse(r#"{"op":"discard"}"#.into()).is_none());
+        assert!(parse(r#"{"op":"issue","invitation":"cinema-share-v1:x"}"#.into()).is_none());
+        assert!(parse(format!(r#"{{"op":"issue","public_key":"{key}"}}"#)).is_none());
     }
 
     #[test]
@@ -763,6 +1224,11 @@ mod tests {
         assert!(!admitted(Op::Keep, "rate-b", now + Duration::from_secs(2)));
         assert!(admitted(Op::Join, "rate-c", now));
         assert!(admitted(Op::Join, "rate-b", now + REQUEST_INTERVAL));
+        assert!(admitted(Op::Issue, "rate-b", now));
+        assert!(!admitted(Op::Issue, "rate-b", now + Duration::from_secs(1)));
+        assert!(admitted(Op::Issue, "rate-b", now + OWNER_INTERVAL));
+        assert!(admitted(Op::Status, "rate-b", now));
+        assert!(admitted(Op::Status, "rate-b", now));
     }
 
     #[test]
