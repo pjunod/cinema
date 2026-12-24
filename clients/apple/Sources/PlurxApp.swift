@@ -234,7 +234,7 @@ struct RootView: View {
         .overlay(alignment: .bottom) {
             VStack {
                 if invitations.pendingTapNotice != nil {
-                    Button("Review screen invitation") { invitationRecoveryPresented = true }.buttonStyle(.borderedProminent)
+                    Button("Review screen invitation") { invitationRecoveryPresented = true }.buttonStyle(.accentProminent)
                 }
                 if !invitationForegroundPresented { RemoteSuggestionCard() }
             }.padding()
