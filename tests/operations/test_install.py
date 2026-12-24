@@ -353,6 +353,50 @@ class InstallerCase(unittest.TestCase):
             self.assertIn(log, result.stderr, mode)
             self.assertNotIn("ready:", result.stdout, mode)
 
+    def slow_macos_start(self, *, answers_after: int | None, pids: str, env: dict[str, str]):
+        """A fresh macOS install whose /readyz fails `answers_after - 1` times
+        (always, when None) while launchd reports `pids`, a shell expression
+        over `$n`, the count of `launchctl print` calls so far."""
+        count = self.tmp / "readyz-count"
+        ready = f'[ "$n" -ge {answers_after} ] && exit 0\n' if answers_after else ""
+        self.host.stub(
+            "curl",
+            'case "$*" in *readyz*) ;; *api/v1/server*) echo \'{"version":"0.0.0-test"}\'; exit 0 ;; *) exit 7 ;; esac\n'
+            f'n=$(cat "{count}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "{count}"\n'
+            + ready
+            + "exit 7\n",
+        )
+        prints = self.tmp / "print-count"
+        self.host.stub(
+            "launchctl",
+            '[ "$1" = print ] || exit 0\n'
+            f'n=$(cat "{prints}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "{prints}"\n'
+            f'printf \'\\tstate = running\\n\\tpid = %s\\n\' "{pids}"\n',
+        )
+        return self.host.run(
+            "macos", "--binary", str(self.host.fake_binary), "--prefix", str(self.tmp / "macos"),
+            "--ffmpeg-archive", str(self.host.fake_binary), env={"PLURX_INSTALL_READY_TIMEOUT": "2", **env},
+        )
+
+    def test_a_macos_start_slower_than_the_ordinary_wait_completes_while_its_process_lives(self):
+        result = self.slow_macos_start(answers_after=5, pids="4242", env={})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("the server is still starting (process 4242, 2s so far)", result.stdout)
+        self.assertIn("ready:", result.stdout)
+        self.assertNotIn("did not become ready", result.stderr)
+
+    def test_a_followed_macos_start_fails_when_its_process_is_replaced(self):
+        result = self.slow_macos_start(answers_after=None, pids="$((4241 + (n > 1 ? 2 : 1)))", env={})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("server process 4242 ended before it became ready", result.stderr)
+        self.assertIn("Library/Logs/plurxd.log", result.stderr)
+
+    def test_a_macos_start_that_never_answers_ends_at_the_longer_limit(self):
+        result = self.slow_macos_start(answers_after=None, pids="4242", env={"PLURX_INSTALL_STARTING_TIMEOUT": "4"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("server was still starting after 4s", result.stderr)
+        self.assertNotIn("ready:", result.stdout)
+
     def test_linux_uninstall_removes_the_service_and_keeps_the_data(self):
         self.host.stub("systemctl", "")
         data = self.host.destdir / "var/lib/plurx"
