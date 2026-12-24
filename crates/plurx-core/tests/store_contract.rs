@@ -34521,12 +34521,7 @@ async fn settings_contract_runs_through_dyn_store() {
 #[tokio::test]
 async fn clustered_page_read_primitives_have_bounded_client_calls() {
     let _case = HIQLITE_CASE.lock().await;
-    let cluster = ContractCluster::start().await;
-    let store = open_contract_hiqlite_store(&cluster).await;
-    store
-        .validation_reset_contract_state()
-        .await
-        .expect("reset replicated contract state");
+    let (_cluster, store) = open_empty_backend_contract_store().await;
     let values: Vec<(String, String)> = (0..64)
         .map(|index| (format!("page.setting.{index}"), format!("value-{index}")))
         .collect();
