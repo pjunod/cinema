@@ -58,13 +58,11 @@ async fn feature_toggles(state: &crate::state::AppState) -> LocalFeatureInputs {
     let on = |key: &'static str| async move {
         state.applied.setting(key).await.ok().flatten().as_deref() == Some("1")
     };
-    let live_tv = state.live_tv.config().await.ok().map(|config| {
-        (
-            config.enabled,
-            config.owner_node_id == state.node_id,
-            state.live_tv.device_ready(),
-        )
-    });
+    let live_tv = state
+        .live_tv
+        .config()
+        .await
+        .is_ok_and(|config| config.enabled);
     LocalFeatureInputs {
         remote_placement: on(plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED).await,
         session_takeover: on(plurx_core::store::keys::CLUSTER_SESSION_TAKEOVER_ENABLED).await,
@@ -81,6 +79,7 @@ async fn feature_toggles(state: &crate::state::AppState) -> LocalFeatureInputs {
         ),
         clock_enforced: state.cluster.clock().is_enforced(),
         live_tv,
+        live_tv_streams: state.live_tv.held_tuner_streams(),
         resource_ledger: state.resource_runtime.is_some(),
         replica_reader: state.catalogue.bounded_read_counts().is_some(),
     }

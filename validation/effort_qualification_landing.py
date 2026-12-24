@@ -2,8 +2,8 @@
 
 An `effort/<project>` or `integration/<project>-into-main` pull request into
 `main` merges only after the fast lane's `Main promotion gate` passes *and*
-the exact-tree `effort-qualification-<pr>` receipt exists for the current
-`main` (AGENTS.md, effort rules; docs/DEVELOPMENT_PIPELINE.md §5).
+the `effort-qualification-<pr>` receipt exists for its head and a base the
+current `main` contains (AGENTS.md, effort rules; docs/DEVELOPMENT_PIPELINE.md §5).
 `scripts/land --qualification-run <run>` names the `ci.yml` promotion dispatch
 that wrote it, and `verify` proves, from the forge alone, that the run:
 

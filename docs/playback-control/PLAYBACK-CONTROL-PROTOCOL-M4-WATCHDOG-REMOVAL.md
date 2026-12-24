@@ -454,7 +454,6 @@ The following classification is normative:
 |---|---|---|
 | Synthesized master using only a frozen presentation contract | `generation_metadata` | none |
 | Master whose body depends on attempt-produced init, playlist, or timeline data | `attempt_media` | consumes availability |
-| High-tier master route returning the live media-playlist envelope | `attempt_media` | consumes availability |
 | Video media playlist | `attempt_media` | consumes availability |
 | Subtitle media playlist or VTT segment | `attempt_media` | consumes availability |
 | Init or media segment, any satisfiable range, or `304` existence confirmation | `attempt_media` | consumes availability |
@@ -468,7 +467,7 @@ dependencies default to `attempt_media`.
 
 The session generation freezes a `PresentationContract` before serving stable
 metadata. It contains every master-affecting source, track, codec, HDR,
-dimension, bitrate, frame-rate, URL-topology, and high-tier-collapse fact.
+dimension, bitrate, frame-rate, and URL-topology fact.
 Request-time master rendering cannot reread a mutable library row or probe the
 current attempt's init. The initial policy and validated retry recipe carry the
 same presentation-contract fingerprint, and the actor compares it at Retry
