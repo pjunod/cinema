@@ -363,7 +363,9 @@ on, so a probe republish drops the record.
 - **Consumption.**
   - Every file read projects the graft into `MediaFile::audio_equivalence`,
     keeping only *equivalent* pairs whose identities still match the
-    probe and whose lag is at most 10 ms.
+    probe and whose lag is at most 45 ms.
+  - A copied sibling may present at most 45 ms later and 15 ms earlier than
+    the selected track, the lip-sync tolerance of ATSC IS-191.
   - A sync offset forces an encode, so the lag is tolerated, not applied.
   - Every `resolve_program_audio` call site therefore passes the same proof
     from the file it already holds, and a decision and its later re-proof
