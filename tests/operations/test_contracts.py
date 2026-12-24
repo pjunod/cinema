@@ -3213,8 +3213,13 @@ assert.equal(context.ACT_TIMER, null);
             ".PHONY:", 1
         )[0]
         self.assertIn(
-            "precommit-check: validation-lint fmt-check lint",
+            "precommit-check: validation-lint precommit-rust",
             precommit_gate,
+        )
+        # Skipping is the exception a proof earns: anything else runs Cargo.
+        self.assertIn(
+            "python3 -m validation.rust_gate staged || $(MAKE) --no-print-directory fmt-check lint",
+            makefile,
         )
         self.assertIn("scripts/js-check", precommit_gate)
 
