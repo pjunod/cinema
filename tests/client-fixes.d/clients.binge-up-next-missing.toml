@@ -6,3 +6,12 @@ source = "crates/plurxd/src/web/player/up-next.js"
 source_anchor = "function upNextPlace(status,after,library,shown=null){"
 test = "tests/web/up-next.test.js"
 test_anchor = "at the library's last episode the card names the one still downloading, and plays it when it lands"
+
+# Between an episode's import and its scan the card jumped to the one after it.
+[[fixes]]
+id = "clients.binge-up-next-waits-for-the-scan"
+commits = ["2fb4b87d2aafb51a292772954c0a5ef3df6243de"]
+source = "crates/plurxd/src/web/player/up-next.js"
+source_anchor = "const UP_NEXT_LANDING_POLLS=4;"
+test = "tests/web/up-next.test.js"
+test_anchor = "an episode on disk that is not scanned yet stays on the card until it is"
