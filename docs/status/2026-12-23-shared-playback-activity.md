@@ -1,0 +1,1 @@
+- **2026-12-23 · Shared playback in Activity:** Owner Claude, effort `E-7EC9AA5091`, branch `claude/shared-playback-activity`. Activity lists every stream served over a share with its title, the server it is shared with and a viewer code, and an admin can stop it. Direct plays and growing copies were in no list; the rest had placeholder names. In review. [API](../API.md).

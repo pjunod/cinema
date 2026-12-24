@@ -2208,7 +2208,7 @@ async fn source_actual_actor(
             .is_none());
         let stop_manager = Arc::clone(&manager);
         let mut stop =
-            tokio::spawn(async move { stop_manager.stop_source_processed_session(&stop_id).await });
+            tokio::spawn(async move { stop_manager.stop_source_session(&stop_id).await });
         tokio::time::timeout(Duration::from_secs(5), reader_closed)
             .await
             .expect("processed reader EOF deadline")

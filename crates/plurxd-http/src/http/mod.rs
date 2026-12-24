@@ -43,6 +43,7 @@ pub(crate) mod ai_subtitles;
 pub(crate) mod subtitle_translation;
 // Activity controls (activity redesign)
 pub(crate) mod activity_controls;
+mod activity_shared;
 mod fix_match;
 pub(crate) mod hls;
 mod hls_request_metrics;

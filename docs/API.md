@@ -1211,7 +1211,20 @@ kills its ffmpeg and ends the response. `live_tv[]` rows carry `stop_id`
 (`live-<sha256>` of the session capability, never the capability), stopped
 with `kind: "live"` on the row's `owner_node_id`. `kind: "shared"` takes a
 `source-s-…` or `receiver-s-…` stop id from `source_processed[]` /
-`receiver_processed[]`.
+`receiver_processed[]`, or the `source-s-…` id of a `shared` row below.
+
+A stream this server serves over a share is one `deliveries[]` row, whether it
+is an HLS session, a growing copy or a direct play. Its `user` and `title` are
+the fixed words `Shared viewer` and `Shared playback`. For an admin the row
+adds `shared`: `title`, `recipient_name` (the receiving server, as the share
+names it), `viewer` (a short one-way code that is the same for every stream one
+person opens through that share; the receiving server sends no name),
+`library` when known, `open` (`false` once a direct play or growing copy has
+been quiet for a minute; `idle_seconds` says how long), `upgrade` (the reason,
+when it is a processed upgrade) and `stop_id`, with `stop_kind: "shared"`. A
+household member's shared rows carry no `shared` and no stop handle, and their
+`file_id` and `item_id` are `0`, in `sessions[]` too. Growing copies and direct
+plays carry no byte count, position or device.
 
 For an admin the detail response also carries `local_node_id`,
 `leader_node_id` (the roster's current leader, for display; null when

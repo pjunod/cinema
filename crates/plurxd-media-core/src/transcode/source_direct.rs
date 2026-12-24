@@ -1002,6 +1002,11 @@ impl TranscodeManager {
         };
         #[cfg(not(target_os = "linux"))]
         let restart_admission = SourceRestartAdmission::new(restart_admission);
+        let subject = super::activity::SourceActivitySubject::new(
+            &prepared.file,
+            &prepared.target.library_id,
+            crate::delivery::Method::Direct,
+        );
         let direct_file = prepared.into_direct_file();
         #[cfg(target_os = "linux")]
         let mut direct_file = direct_file;
@@ -1028,6 +1033,7 @@ impl TranscodeManager {
             )),
             retirement_deadline: Default::default(),
             direct: true,
+            subject,
             state: std::sync::Mutex::new(SourceViewerState {
                 direct: Some(Arc::new(direct_file)),
                 restart_admission: Some(restart_admission),
@@ -1035,6 +1041,7 @@ impl TranscodeManager {
                 start: None,
                 retirement_requested: false,
                 retirement_mode: crate::sharing_connection_custody::DriverCloseMode::Drain,
+                admin_stopped: false,
                 settled: None,
                 finished: false,
                 bodies: 0,
@@ -1046,6 +1053,7 @@ impl TranscodeManager {
                 presentation_probe: None,
                 direct_start: None,
                 direct_activity: None,
+                last_body_closed: None,
                 processed_cancel: None,
                 processed_activity: None,
             }),

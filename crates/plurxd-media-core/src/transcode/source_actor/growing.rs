@@ -42,8 +42,11 @@ impl GrowingActivity {
         let mut last = self.0.lock().expect("Source growing activity");
         *last = (*last).max(now);
     }
-    pub(crate) fn expired_at(&self, now: Instant) -> bool {
+    pub(crate) fn idle_at(&self, now: Instant) -> Duration {
         now.saturating_duration_since(*self.0.lock().expect("Source growing activity"))
+    }
+    pub(crate) fn expired_at(&self, now: Instant) -> bool {
+        self.idle_at(now)
             >= Duration::from_millis(u64::from(GROWING_LEASE_TIMEOUT_MS))
     }
 }
@@ -180,6 +183,10 @@ impl SourceGrowingBacking {
     /// viewer activity. The retirement loop asks it for the current instant.
     pub(crate) fn activity_expired_at(&self, now: Instant) -> bool {
         self.activity.expired_at(now)
+    }
+    /// How long since the viewer last made contact.
+    pub(super) fn idle_at(&self, now: Instant) -> Duration {
+        self.activity.idle_at(now)
     }
     fn activity_expired(&self) -> bool {
         self.activity_expired_at(Instant::now())
