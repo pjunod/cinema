@@ -344,6 +344,8 @@ pub struct ResourceOwnershipDto {
     pub state: &'static str,
     pub scope: &'static str,
     pub unreconciled_custody: Option<bool>,
+    /// Rows of ended work, which `unreconciled_custody` leaves out.
+    pub ended_custody: Option<plurx_core::adaptive_resources::runtime::EndedCustodyDiagnostics>,
     pub accounting: Option<plurx_core::adaptive_resources::LedgerSnapshot>,
     pub history: Option<plurx_core::resource_history::HistoryDiagnostics>,
     pub planning: Option<plurx_core::adaptive_resources::runtime::PlanningOwnershipDiagnostics>,
@@ -360,6 +362,7 @@ impl ResourceOwnershipDto {
                 state: "not_installed",
                 scope,
                 unreconciled_custody: None,
+                ended_custody: None,
                 accounting: None,
                 history: None,
                 planning: None,
@@ -368,6 +371,7 @@ impl ResourceOwnershipDto {
             };
         };
         let unreconciled_custody = Some(runtime.has_unreconciled_custody());
+        let ended_custody = Some(runtime.ended_custody());
         #[cfg(target_os = "linux")]
         let local_direct_service = state.transcode.local_direct_service(Instant::now());
         #[cfg(not(target_os = "linux"))]
@@ -377,6 +381,7 @@ impl ResourceOwnershipDto {
                 state: "available",
                 scope,
                 unreconciled_custody,
+                ended_custody,
                 accounting: Some(accounting),
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),
@@ -387,6 +392,7 @@ impl ResourceOwnershipDto {
                 state: "accounting_unavailable",
                 scope,
                 unreconciled_custody,
+                ended_custody,
                 accounting: None,
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),
@@ -4585,10 +4591,9 @@ pub async fn update_settings(
         state.watched.settings_changed();
     }
     if let Some(on) = req.monarr_watched_sync {
-        state
-            .store
-            .put_setting(keys::MONARR_WATCHED_SYNC, if on { "1" } else { "0" })
-            .await?;
+        // A change also rotates every binge holder ref (the setting epoch is
+        // in each one), in the same write.
+        plurxd_app::binge::put_watch_sync(state.store.as_ref(), on).await?;
     }
     if let Some(on) = req.dv_disk_keep_original {
         state
@@ -7725,7 +7730,7 @@ pub(crate) async fn metrics(
         super::prometheus_http_request_metrics(),
         crate::panics::prometheus_panics(),
         crate::state::fragment_index_validation_prometheus() + &super::browse::detail_projection_prometheus(),
-        crate::subtitle_source::prometheus() + &crate::subtitle_translation::ttfc::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
+        crate::subtitle_source::prometheus() + &crate::subtitle_translation::ttfc::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &plurxd_media_core::peer_attestation::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
     );
     let process_metrics =
         process_metrics + &super::shared_source_playback::source_start_refusals_prometheus();

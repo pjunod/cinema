@@ -1,0 +1,18 @@
+# The controller now follows a server that is slow to start for up to ten
+# minutes, but both trays reported a restart as timed out after five or six.
+[[fixes]]
+id = "desktop.macos-restart-starting-wait"
+commits = ["7057268d572995685551711416223a88a26a655b"]
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/ControlCommand.swift"
+source_anchor = "case .restart: return 930"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/ProtocolTests.swift"
+test_anchor = "func testRestartIsAllowedTheControllersStartingWait()"
+
+[[fixes]]
+id = "desktop.tray-core-restart-starting-wait"
+commits = []
+supplements = "desktop.macos-restart-starting-wait"
+source = "crates/plurx-tray/src/command.rs"
+source_anchor = "Self::Restart => 990,"
+test = "crates/plurx-tray/src/tests.rs"
+test_anchor = "fn restart_is_allowed_the_controllers_starting_wait()"

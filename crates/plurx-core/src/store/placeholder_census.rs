@@ -256,12 +256,11 @@ const STATEMENT_KEYWORDS: [&str; 5] = ["UPDATE", "INSERT", "SELECT", "DELETE", "
 /// forbidden — it has to be looked at, and this number updated, which is what
 /// stops a whole statement from disappearing behind an interpolation.
 ///
-/// The ten today, each spliced into a host this census or its composition regression judges:
+/// The nine in these files, each spliced into a host this census or its composition regression judges:
 /// `hiqlite_media.rs`'s two `GENRE` predicates (into the item count and the
 /// item page), `hiqlite_durable.rs`'s two membership tombstone arms (into the
 /// offline-package insert, once per arm), and `hiqlite.rs`'s
-/// `CANONICAL_SETTINGS_GENERATION_PREDICATE`, `hiqlite_library_channels.rs`'s
-/// completed-request guard, and `hiqlite_publication.rs`'s artwork-repair
+/// `CANONICAL_SETTINGS_GENERATION_PREDICATE`, and `hiqlite_publication.rs`'s artwork-repair
 /// exclusion, plus `hiqlite_sessions.rs`'s `LocalSessionSql::existing_user`
 /// predicate, expanded through the actual finite helper at each host call.
 /// The remaining two are `hiqlite_media.rs`'s reconcile GUARD and its generated
@@ -288,7 +287,7 @@ const STATEMENT_KEYWORDS: [&str; 5] = ["UPDATE", "INSERT", "SELECT", "DELETE", "
 // `trial_domain::closed_hold_purge()`, a placeholder-free helper the scanner
 // cannot expand; the guard introduces `$1` then `$2`, so the composed
 // statement binds in order.
-const EXPECTED_FRAGMENTS: usize = 11;
+const EXPECTED_FRAGMENTS: usize = 10;
 
 /// One Rust string literal, with its escapes decoded.
 #[derive(Clone)]
@@ -1100,11 +1099,12 @@ fn store_sql_helper_call(expression: &str) -> Option<String> {
             Some(super::fragment_index_cluster::analysis_request_stranded_sql(&captures[1]))
         }
         "analysis_source_capacity_clause"
+        | "analysis_file_turn_clause"
         | "analysis_live_viewer_clause"
         | "analysis_cross_node_clause" => {
             static CALL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
             let call = CALL.get_or_init(|| {
-                regex::Regex::new(r#"^(?:[A-Za-z_][A-Za-z0-9_]*::)*(analysis_source_capacity_clause|analysis_live_viewer_clause|analysis_cross_node_clause)\(\s*"([?$][1-9][0-9]*)"\s*(?:,\s*"([?$][1-9][0-9]*)"\s*)?\)$"#)
+                regex::Regex::new(r#"^(?:[A-Za-z_][A-Za-z0-9_]*::)*(analysis_source_capacity_clause|analysis_file_turn_clause|analysis_live_viewer_clause|analysis_cross_node_clause)\(\s*"([?$][1-9][0-9]*)"\s*(?:,\s*"([?$][1-9][0-9]*)"\s*)?\)$"#)
                     .expect("analysis claim predicate helper grammar")
             });
             let captures = call
@@ -1119,6 +1119,9 @@ fn store_sql_helper_call(expression: &str) -> Option<String> {
                             .expect("capacity clause takes now and node placeholders")
                             .as_str(),
                     )
+                }
+                "analysis_file_turn_clause" => {
+                    super::fragment_index_cluster::analysis_file_turn_clause(&captures[2])
                 }
                 "analysis_live_viewer_clause" => {
                     super::fragment_index_cluster::analysis_live_viewer_clause(&captures[2])
@@ -2320,6 +2323,12 @@ fn is_sqlite_candidate(text: &str) -> bool {
 // 106 -> 107: media::files_missing_audio_equivalence (audio equivalence pass)
 // prepares its ?1/?2 page SELECT, then binds exactly [after_id, limit] in the
 // following query_map call, the same shape as its files_missing_* siblings.
+// 107 -> 108: fragment_index_cluster::fragment_index_peer_sources prepares its
+// ?1..?3 SELECT, then binds exactly [file_id, node_id, limit] in the following
+// query_map call. The store contract runs it on both backends.
+// 108 -> 107: due_watched prepares the shared watch_signal::CLAIM_SQL, which
+// the scanner does not read; the store contract claims through it on both
+// backends.
 // 107 -> 108: media::video_files_before (scrub preview sweep) prepares its
 // ?1/?2 page SELECT, then binds exactly [before_id, limit] in the following
 // query_map call, the same shape as its files_missing_* siblings.
@@ -2771,6 +2780,7 @@ mod scanner {
             let source = format!(
                 r#"fn claim() {{
                 let capacity = super::fragment_index_cluster::analysis_source_capacity_clause("{backend}3", "{backend}1");
+                let file_turn = super::fragment_index_cluster::analysis_file_turn_clause("{backend}3");
                 let viewer = if viewer_only {{
                     super::fragment_index_cluster::analysis_live_viewer_clause("{backend}3")
                 }} else {{ "1".to_owned() }};
@@ -2783,7 +2793,7 @@ mod scanner {
                 let order = super::fragment_index_cluster::analysis_claim_order("{backend}1", "{backend}3", "{backend}{boost}");
                 conn.query_row(&format!("SELECT {backend}1 FROM analysis_requests WHERE attempts < {backend}2
                     AND not_before_ms <= {backend}3 AND pipeline_version = {backend}{pipeline}
-                    AND {{cross}} AND {{capacity}} AND {{viewer}} AND {{exclusion}} ORDER BY {{order}}"),
+                    AND {{cross}} AND {{capacity}} AND {{file_turn}} AND {{viewer}} AND {{exclusion}} ORDER BY {{order}}"),
                     params![1, 2, 3, 4, 5, 6], |row| row.get(0));
             }}"#
             );

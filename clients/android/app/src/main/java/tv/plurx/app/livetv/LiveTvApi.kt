@@ -551,11 +551,11 @@ class LiveTvApi(origin: String, private val token: String, context: Context? = n
      */
     @Volatile private var protocols: LiveTvProtocolSupport = LiveTvProtocolSupport.legacy
     override val recoveryRoutes: Boolean get() = protocols.recoveryRoutes
-    private val client: OkHttpClient = Net.capabilityClient.newBuilder()
+    private val client: OkHttpClient = Net.accountClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS)
         .callTimeout(45, TimeUnit.SECONDS).build().let { transport ->
             val captured = Session.playbackAuthorization()
-            if (captured.origin == origin && captured.token == token) Net.capturedReceiptClient(captured, transport) else transport
+            if (Session.isSameServer(origin) && captured.token == token) Net.capturedReceiptClient(captured, transport) else transport
         }
     val mediaClient: OkHttpClient = Net.capabilityClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS)

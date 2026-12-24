@@ -569,6 +569,9 @@ paths = [
   "crates/plurx-core/src/adaptive_resources/runtime.rs",
   "crates/plurx-core/src/adaptive_resources/runtime/operations/finite_vod.rs",
   "crates/plurx-core/src/adaptive_resources/runtime/**",
+  "crates/plurx-core/src/pid_namespace_fixture.rs",
+  "scripts/container-restart-check",
+  "tests/operations/test_container_restart_check.py",
   "crates/plurx-core/src/resource_custody.rs",
   "crates/plurx-core/src/resource_custody/**",
   "crates/plurx-core/src/store/mod.rs",
@@ -701,6 +704,8 @@ paths = [
   "crates/plurx-core/tests/schema_lineage_upgrade.rs",
   "crates/plurx-core/src/store/hiqlite_import.rs",
   "crates/plurx-core/src/store/offload.rs",
+  "crates/plurx-core/src/store/binge.rs",
+  "crates/plurx-core/src/store/object_set.rs",
   "crates/plurx-core/src/store/sqlite/mod.rs",
   # K-05 section 3.9: poisoned-connection recovery and the boot integrity
   # check that refuses a corrupt database before migration touches it.
@@ -802,6 +807,7 @@ paths = [
   "crates/plurxd-http/src/http/applied_route_inventory.rs",
   "crates/plurx-core/tests/store_contract/scan_request_v2.rs",
   "crates/plurx-core/tests/store_contract/offload.rs",
+  "crates/plurx-core/tests/store_contract/binge.rs",
   "crates/plurx-core/src/store/hiqlite_catalog.rs",
   "crates/plurx-core/src/store/hiqlite_classification.rs",
   "crates/plurx-core/src/store/hiqlite_coordination.rs",
@@ -877,6 +883,9 @@ paths = [
   "crates/plurx-core/src/store/sqlite/library_channels.rs",
   "crates/plurx-core/src/store/sqlite/outbox.rs",
   "crates/plurx-core/src/store/sqlite/publication.rs",
+  "crates/plurx-core/src/store/watch_signal.rs",
+  "crates/plurx-core/src/store/binge.rs",
+  "crates/plurx-core/src/store/object_set.rs",
   "crates/plurx-core/src/store/watched_drain.rs",
   "crates/plurx-core/src/store/sqlite/pretranscode.rs",
   "crates/plurx-core/src/store/sqlite/sessions.rs",
@@ -1002,6 +1011,8 @@ paths = [
   "crates/plurxd-media/src/copyseg/split.rs",
   "crates/plurxd-media-core/src/fragment_index_cluster.rs",
   "crates/plurxd-cluster/src/source_attestation.rs",
+  "crates/plurxd-media-core/src/peer_attestation.rs",
+  "crates/plurxd-media-core/src/peer_attestation/**",
   "crates/plurxd-admission/src/checkpoint_lease.rs",
   "crates/plurxd-media-core/src/source_fence.rs",
   "crates/plurxd-media/src/subtitle_source_storage.rs",
@@ -1781,12 +1792,16 @@ paths = [
   "crates/plurxd-http/src/http/test_agents.rs",
   "crates/plurxd-http/src/http/tests.rs",
   "crates/plurx-core/src/store/sqlite/{outbox,trakt,watch}.rs",
+  "crates/plurx-core/src/store/watch_signal.rs",
+  "crates/plurx-core/src/store/binge.rs",
+  "crates/plurx-core/tests/store_contract/binge.rs",
   "crates/plurx-core/src/store/watched_drain.rs",
   "crates/plurx-core/src/trakt.rs",
   "crates/plurxd-app/src/watched.rs",
+  "crates/plurxd-app/src/{binge,binge_tests}.rs",
   "crates/plurxd-base/src/{progress,trakt}.rs",
   "crates/plurxd-http/src/http/mod.rs",
-  "crates/plurxd-http/src/http/{trakt,watch}.rs",
+  "crates/plurxd-http/src/http/{binge,trakt,watch}.rs",
 ]
 checks = ["rust-gate", "rust-gate-ci", "user-journey"]
 depends_on = ["core.media", "server.api", "library.catalog"]
@@ -2015,6 +2030,9 @@ paths = [
   # (THIRD-PARTY-NOTICES §7).
   "tests/vendor/**",
   "tests/web/**",
+  # Binge screen fixtures and copy: the web tests read them today, and the
+  # native screens will be held to the same answers (PIPELINE-CONTRACT-BINGE.md).
+  "tests/contracts/binge/**",
   # TypeScript, pinned by lockfile for scripts/web-types and installed by it;
   # dev-only, never served or shipped (THIRD-PARTY-NOTICES §7).
   "tools/web-types/**",

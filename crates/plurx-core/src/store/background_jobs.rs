@@ -3485,6 +3485,9 @@ pub struct ArtifactViewerInterest {
 pub struct AnalysisPreparationObservation {
     pub has_live_viewer: bool,
     pub shared_io_eligible: bool,
+    /// Another node is reading this film in full and this queued request
+    /// will reuse its digest. Not meaningful once the request runs.
+    pub film_being_read: bool,
     pub artifact_job_id: Option<String>,
     pub artifact_state: Option<String>,
     pub hydration_job_id: Option<String>,
@@ -5459,11 +5462,15 @@ impl<T: QueueSql> BackgroundJobStore for T {
         let viewer = super::fragment_index_cluster::analysis_live_viewer_clause(
             "json_extract($1, '$.now_ms')",
         );
+        let film_being_read = super::fragment_index_cluster::analysis_film_being_read_sql(
+            "json_extract($1, '$.now_ms')",
+        );
         let statement = format!(
             r#"
 SELECT json_object(
   'has_live_viewer', CASE WHEN {viewer} THEN json('true') ELSE json('false') END,
   'shared_io_eligible', CASE WHEN {capacity} THEN json('true') ELSE json('false') END,
+  'film_being_read', CASE WHEN {film_being_read} THEN json('true') ELSE json('false') END,
   'artifact_job_id', (SELECT waiter.job_id FROM background_job_waiters waiter
       WHERE waiter.request_scope = 'analysis' AND waiter.request_id = analysis_requests.request_id),
   'artifact_state', (SELECT job.state FROM background_jobs job JOIN background_job_waiters waiter

@@ -144,8 +144,9 @@ pub(super) fn register_http_refusal(
     prepare_http_refusal(status)
 }
 
-/// A remote Prepare that failed outside the worker's typed answers (its
-/// receipt was invalid or the original deadline passed): "Worker failed".
+/// A remote attempt that failed outside the worker's typed answers (its
+/// receipt was invalid, the original deadline passed, or its durable
+/// maintenance or restart fence refused the Claim): "Worker failed".
 #[cfg(target_os = "linux")]
 pub(super) fn record_worker_failure(worker: &str, detail: &str) {
     record_remote(
@@ -421,6 +422,21 @@ pub(super) async fn claim_original(
                     "adaptive candidate is durably bound",
                 )));
             }
+            Ok(Ok(AttemptMutation::Refused(AttemptRefusal::WorkerFenced))) => {
+                // Its offer predates its own maintenance or restart. Nothing
+                // was claimed, so the next candidate starts clean.
+                #[cfg(target_os = "linux")]
+                if original.claim.key.worker_node_id != state.node_id {
+                    record_worker_failure(
+                        &original.claim.key.worker_node_id,
+                        "worker entered maintenance or restart before Claim",
+                    );
+                }
+                context.attempts.pop();
+                return Err(AdaptiveOriginFailure::NextWorker(held(
+                    "adaptive worker entered maintenance or restart",
+                )));
+            }
             Ok(Ok(AttemptMutation::Refused(AttemptRefusal::StaleBinding))) if !stale_corrected => {
                 stale_corrected = true;
                 let status = current_status(state, &context.binding, deadline).await?;
@@ -460,10 +476,11 @@ fn fenced(status: &RequestStatus, claim: &AttemptClaim) -> bool {
                 )
         })
 }
-/// This control-plane observation relies on the worker's original positive
-/// close machinery: failed P/R owners publish Closed only after their actual
-/// cleanup and original coordinator join. A Fence, 202 or absent owner carries
-/// no such conclusion; the row itself is not a physical release receipt.
+/// This control-plane observation relies on the worker that the row names. It
+/// publishes Closed only after a failed P/R owner's actual cleanup and original
+/// coordinator join, or after proving that no owner exists or can exist. A
+/// Fence or 202 carries no such conclusion; the row itself is not a physical
+/// release receipt.
 fn policy_refusal_cleanup_confirmed(status: &RequestStatus, claim: &AttemptClaim) -> bool {
     status.binding == claim.binding
         && status.disposition == RequestDisposition::Open
@@ -608,11 +625,22 @@ pub(super) async fn fence_original(
     let fence = original.fence.as_ref().expect("retained original Fence");
     // First let the original worker retain and drive its own native cleanup.
     // Transport uncertainty never establishes that the worker reserved nothing.
-    let mut offered_application = false;
+    let offered_application;
     if claim.key.worker_node_id == state.node_id {
         if let Ok(receiver) = state.transcode.begin_adaptive_cancel(fence.clone()) {
             offered_application = true;
             let _ = tokio::time::timeout_at(deadline, receiver).await;
+        } else {
+            // This node refused before it registered the attempt. Only an
+            // `Ok(false)` says that the Fence was not applied.
+            offered_application = !matches!(
+                tokio::time::timeout_at(
+                    deadline,
+                    crate::http::internal_media_sessions::close_cancelled_ownerless(state, fence),
+                )
+                .await,
+                Ok(Ok(false))
+            );
         }
     } else {
         offered_application = true;
