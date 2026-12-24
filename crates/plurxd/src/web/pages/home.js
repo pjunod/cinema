@@ -61,9 +61,9 @@ async function viewHome(generation=++PAGE_RENDER_GENERATION){
   const page={kind:"home",
     hubs:{continue_watching:[],next_up:[],recently_added:[]},lists:{watchlist:[],favorite:[]},
     soon:{configured:false,entries:[]},libs:[],group:homeGroup(),sections:[],
-    hubsPending:true,previewsPending:true,soonPending:true,rowsPending:true,
-    hubsError:false,previewsError:false,soonError:false,rowsError:false,
-    homeRows:null,homeReorder:false};
+    hubsPending:true,previewsPending:true,soonPending:true,rowsPending:true,bingePending:true,
+    hubsError:false,previewsError:false,soonError:false,rowsError:false,bingeError:false,
+    homeRows:null,homeReorder:false,binge:null};
   registerLayoutPresentation(()=>recomposeHomePresentation(page),()=>!page.hubsPending||!page.previewsPending);
   const current=()=>generation===PAGE_RENDER_GENERATION&&location.hash===route;
   const commit=(name,content=false)=>{
@@ -116,6 +116,8 @@ async function viewHome(generation=++PAGE_RENDER_GENERATION){
     region("soon",api("/coming-soon"),value=>{ page.soon=value; return !!(value.entries||[]).length; }),
     // The reader's Home order and custom rows (CUSTOM-TAGS-PLAN.md §4).
     region("rows",api("/home/rows"),value=>{ page.homeReorder=homeRowsArrived(page,value); return false; }),
+    // The Binging rail (GET /binge): absent until it lands, absent if it fails.
+    region("binge",bingeHomeRail(),value=>{ page.binge=value; return false; }),
     // The reader's lists paint into the hubs region, so a person with none
     // sees exactly the Home they always did.
     Promise.all([api("/lists/watchlist?limit=20"),api("/lists/favorite?limit=20")]).then(([w,f])=>{
@@ -126,6 +128,7 @@ async function viewHome(generation=++PAGE_RENDER_GENERATION){
   ]);
   if(!current()) return;
   setPagePhase(route,generation,"settled");
+  bingeWatchHome(page,current);
 }
 
 // #/list/watchlist · #/list/favorite — one of the reader's lists, whole.

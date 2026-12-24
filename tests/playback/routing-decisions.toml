@@ -106,18 +106,11 @@ test = "crates/plurxd-http/src/http/stream/tests.rs"
 test_anchor = "preferred_truehd_audio_is_transcoded_for_android_hdr_remux"
 
 [[decisions]]
-id = "server.apple-high-tier-master"
-source = "crates/plurxd-http/src/http/hls.rs"
-source_anchor = "fn should_serve_high_tier_media_playlist("
+id = "server.high-tier-master"
+source = "crates/plurxd-http/src/http/hls/playlist.rs"
+source_anchor = "async fn native_master_local_before("
 test = "crates/plurxd-http/src/http/hls/tests/chunk_06.rs"
-test_anchor = "high_tier_hevc_without_native_subtitles_uses_the_media_playlist"
-
-[[decisions]]
-id = "server.apple-high-tier-init"
-source = "crates/plurxd-http/src/http/hls.rs"
-source_anchor = "fn normalize_high_tier_hevc_init("
-test = "crates/plurxd-http/src/http/hls/tests/chunk_06.rs"
-test_anchor = "high_tier_hdr_init_is_relabelled_for_apple_hls"
+test_anchor = "high_tier_hdr_without_native_subtitles_serves_a_complete_master"
 
 [[decisions]]
 id = "server.segmented-remux"
