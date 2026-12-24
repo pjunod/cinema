@@ -4,8 +4,8 @@
 2026-12-22 · Owner: `scripts/ci-source-times`,
 `.github/actions/cargo-cache/`, `crates/plurxd-version/build.rs`
 
-Reuse works and is complete when no crate file changes. It saves little in
-practice because consecutive builds on one disk are different branches, and
+Reuse works: a crate none of whose files changed is not rebuilt. It saves
+little in practice because consecutive builds on one disk are different branches, and
 almost any two branches differ under `plurx-core`; see "Measurements".
 
 ## What was wrong
@@ -117,7 +117,7 @@ for each crate it kept and `Dirty <crate>: <reason>` for each it rebuilt.
 
 | Build | Before | After |
 |---|---|---|
-| Unit archive, populated target, no plurx crate changed | 16.1 min, 21 plurx crates rebuilt | a fast Rust gate with 8 new times, none in a crate, compiled nothing (job 215624, 0.55 s); no archive has been seen without a new time under `plurx-core` |
+| Unit archive, populated target, no plurx crate changed | 16.1 min, 21 plurx crates rebuilt | a fast Rust gate with 8 new times, none under `crates/`: first Clippy pass 0.55 s, workspace pass 4 min 21 s rechecking only `plurxd-media-core`, which includes files from outside `crates/` (job 215624); no archive has been seen without a new time under `plurx-core` |
 | Fast Rust gate, populated target, no plurx crate changed | 11.8 min, 40 plurx package lines | 7.5 min of Cargo, 8 plurx package lines |
 
 The gate pair is run 19287 job 204014 (no manifest: 18 and 22 plurx crates
@@ -156,24 +156,28 @@ branch. That is the next section.
 
 ### Fast Rust gates on 2026-12-24: every build follows another branch
 
-Five consecutive fast Rust gates on one cache disk, read from the per-crate
-and last-seen-commit lines (#2950), with `git diff` between the two commits:
+Six consecutive fast Rust gates on one cache disk, read from the per-crate
+and last-seen-commit lines (#2950), with `git diff` between the two commits.
+The first two ran before a manifest with a commit existed:
 
 | Job | Kept | New times under `plurx-core` | Last saw → this | `git diff`, `plurx-core` files |
 |---|---|---|---|---|
 | 218154 | 9144 of 9254 | 1 | not recorded | |
+| 218457 | 9100 of 9254 | 11 | not recorded | |
 | 218556 | 9204 of 9264 | 17 | `83ce5d26e4` → `3f81d2951d` | 17 |
 | 218740 | 9190 of 9257 | 14 | `3f81d2951d` → `75b60484ec` | 15 |
 | 218849 | 9204 of 9258 | 23 | `75b60484ec` → `769db7b769` | 23 |
 | 219085 | 9115 of 9281 | 33 | `769db7b769` → `6a7985f6f7` | 34 |
 
-In no pair is the earlier commit an ancestor of the later one: each build is
-the head of another pull request. The script's counts match `git diff` to
-within one file, so it gives a new time to the files that differ and no
-others. Every gate rechecked `plurx-core` and the thirteen crates above it in
-each of its three Clippy passes: about 4, 7 and 3 minutes of Cargo.
+In no pair is the earlier commit an ancestor of the later one: the four named
+builds are the heads of four pull requests (#2935, #2937, #2925, #2877). The
+script's counts match `git diff` to within one file. Every gate rechecked
+`plurx-core` and the crates above it (11, 13 and 11 of them) in its three
+Clippy passes: about 4, 7 and 3 minutes of Cargo.
 
-The CI session's count over 23 hours agrees: on a second visit to a disk a
+The fleet's own count over the 23 hours to 09:08 EST on 2026-12-24 (201 VM
+jobs of 16 GB or more; data in the CI utilisation session's `ana2.json`)
+agrees: on a second visit to a disk a
 build compiled a median of 0 third-party crates (450 to 520 without a disk),
 and `plurx-core` was rebuilt in 18 of 18 archives and 30 of 31 gates, with a
 median of 92 to 221 files changed.
@@ -188,7 +192,8 @@ things would change that, and neither is in this script:
 - a smaller `plurx-core`, so a change rebuilds less (the split, same effort);
 - compiler outputs kept by content, not by last build, so a branch can reuse
   what any earlier build of the same sources made. `compile.yml` has this
-  for targeted checks (sccache), but on the 58 GiB cache disks the size rule
-  in `.github/actions/cargo-cache` leaves it no room: four of the five
-  checks read said `Cargo compiler cache: none`. The lanes do not use it, by
-  policy.
+  for targeted checks (sccache), but the size rule in
+  `.github/actions/cargo-cache` gives it free space less 50 GiB, which on a
+  58 GiB cache disk is nothing once about 7 GiB is in use: runs 20133, 19876,
+  19669 and 19490 each said `Cargo compiler cache: none`. The lanes do not
+  use it, by policy.
