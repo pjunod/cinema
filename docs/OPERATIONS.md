@@ -2097,9 +2097,6 @@ requested mount capability is unavailable; they do not silently count a skip as
 evidence. The P5 implementation run is retained in
 [`benchmarks/evidence/p5-storage-pressure-838f20cc.json`](../benchmarks/evidence/p5-storage-pressure-838f20cc.json).
 
-The container restart tests are opt-in too: see
-[running them](performance/ADAPTIVE-RESOURCE-CUSTODY.md#container-restart-tests).
-
 Setting `storage.cache_dir` migrates nothing. The legacy trees stay where they
 are; the daemon logs a warning while they still hold bytes and starts anyway.
 Copy each tree to its own new name, because the children do not nest the same
