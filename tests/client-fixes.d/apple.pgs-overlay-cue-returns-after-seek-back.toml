@@ -1,0 +1,8 @@
+# A picture-subtitle cue that already played shows again after a seek back.
+[[fixes]]
+id = "apple.pgs-overlay-cue-returns-after-seek-back"
+commits = ["22218512f2a246b03dcfcd734cb28d308595b9f0"]
+source = "clients/apple/Sources/PlayerSurface.swift"
+source_anchor = "// A seek back revisits the interval, so the animation stays for"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testPGSOverlayCueStaysScheduledAfterItsIntervalForASeekBack() throws {"
