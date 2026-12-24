@@ -1240,7 +1240,10 @@ jobs:
             echo "No positive voter role budget remains before the ten-minute evidence reserve"
             exit 1
           fi
-          make cluster-transport-recovery-voter-check \
+          # The role's cluster is gigabytes. Keep it in this job's workspace, never
+          # the host's /tmp: a cancel kills the role before it can clean up.
+          python3 -m validation.job_scratch run -- \
+            make cluster-transport-recovery-voter-check \
             RECOVERY_EXECUTION_ID="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             RECOVERY_OUTPUT_DIR=target/validation/transport-recovery-voter \
             RECOVERY_MAX_RUN_SECONDS="$role_budget" \
@@ -1312,7 +1315,10 @@ jobs:
             echo "No positive learner role budget remains before the ten-minute evidence reserve"
             exit 1
           fi
-          make cluster-transport-recovery-learner-check \
+          # The role's cluster is gigabytes. Keep it in this job's workspace, never
+          # the host's /tmp: a cancel kills the role before it can clean up.
+          python3 -m validation.job_scratch run -- \
+            make cluster-transport-recovery-learner-check \
             RECOVERY_EXECUTION_ID="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             RECOVERY_OUTPUT_DIR=target/validation/transport-recovery-learner \
             RECOVERY_MAX_RUN_SECONDS="$role_budget" \
