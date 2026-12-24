@@ -487,6 +487,8 @@ mod tests {
         assert!(resampled > 0);
     }
 
+    mod merged_landing;
+
     /// A sink that remembers what it was handed and can start refusing.
     #[derive(Default)]
     struct MemSink {
