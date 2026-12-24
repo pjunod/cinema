@@ -686,26 +686,124 @@ pub async fn bookkeeping_fixture() -> (
     AttemptRootLifecycle,
     AttemptRootClient,
 ) {
-    use crate::resource_custody::{DaemonLockGuard, InstallationContext, OpenOptions};
+    use crate::resource_custody::InstallationContext;
     let root = tempfile::tempdir().expect("protected fixture TMPDIR");
+    let runtime = open_fixture_journal(
+        root.path(),
+        fixture_owner(),
+        InstallationContext::FirstInstallation,
+    );
+    bookkeeping_fixture_in(root, runtime).await
+}
+
+/// Earlier daemon instances recorded by [`restarted_bookkeeping_fixture`].
+#[cfg(feature = "fixtures")]
+pub struct FixtureEarlierInstances {
+    /// It ran before the machine last booted, so its processes have ended.
+    pub rebooted: Uuid,
+    /// It was a container's init on this boot, and a later container's daemon
+    /// has registered since.
+    pub replaced: Uuid,
+    /// It ran on this boot outside a container, so its children may survive.
+    pub crashed: Uuid,
+}
+
+/// The bookkeeping fixture of a daemon that has earlier instances in the same
+/// actual journal.
+#[cfg(feature = "fixtures")]
+pub async fn restarted_bookkeeping_fixture() -> (
+    tempfile::TempDir,
+    Arc<NodeResourceRuntime>,
+    AttemptRootLifecycle,
+    AttemptRootClient,
+    FixtureEarlierInstances,
+) {
+    use crate::resource_custody::{BootIdentity, InstallationContext};
+    let root = tempfile::tempdir().expect("protected fixture TMPDIR");
+    let mut rebooted = fixture_owner();
+    rebooted.owner_id = Uuid::new_v4();
+    rebooted.os_boot = BootIdentity::Known {
+        value: Uuid::new_v4(),
+        provider: "linux_kernel_boot_id".into(),
+        version: 1,
+    };
+    let mut crashed = fixture_owner();
+    crashed.owner_id = Uuid::new_v4();
+    // Not the init of a PID namespace, even when the tests run as one.
+    crashed.daemon_process.pid = 4_242;
+    let container = |namespace: &str, marker: u64| {
+        let mut owner = fixture_owner();
+        owner.owner_id = Uuid::new_v4();
+        owner.daemon_process.pid = 1;
+        owner.daemon_process.creation_marker = Some(marker);
+        owner.platform_domain.namespace = Some(namespace.into());
+        owner.platform_domain.continuity_provider =
+            Some(crate::resource_custody::recovery::PID_NAMESPACE_PROVIDER.into());
+        owner
+    };
+    let replaced = container("7:4026532757", 1);
+    let later = container("7:4026532774", 2);
+    let earlier = FixtureEarlierInstances {
+        rebooted: rebooted.owner_id,
+        replaced: replaced.owner_id,
+        crashed: crashed.owner_id,
+    };
+    let mut installation = InstallationContext::FirstInstallation;
+    for owner in [rebooted, replaced, crashed, later] {
+        let previous = open_fixture_journal(root.path(), owner, installation);
+        Arc::into_inner(previous)
+            .expect("sole earlier owner")
+            .drain()
+            .expect("the earlier instance's journal closed");
+        installation = InstallationContext::Existing;
+    }
+    let runtime = open_fixture_journal(root.path(), fixture_owner(), installation);
+    let (root, runtime, lifecycle, client) = bookkeeping_fixture_in(root, runtime).await;
+    (root, runtime, lifecycle, client, earlier)
+}
+
+#[cfg(feature = "fixtures")]
+fn fixture_owner() -> crate::resource_custody::OwnerIdentity {
+    super::super::daemon_owner("attempt-fixture".into(), "fixture-cluster".into())
+}
+
+#[cfg(feature = "fixtures")]
+fn open_fixture_journal(
+    root: &std::path::Path,
+    owner: crate::resource_custody::OwnerIdentity,
+    installation: crate::resource_custody::InstallationContext,
+) -> Arc<NodeResourceRuntime> {
+    use crate::resource_custody::{DaemonLockGuard, OpenOptions};
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.path().join("attempt.lock"))
+        .open(root.join("attempt.lock"))
         .expect("fixture lock");
-    let runtime = Arc::new(
+    Arc::new(
         NodeResourceRuntime::open(OpenOptions {
-            data_dir: std::fs::canonicalize(root.path()).expect("canonical fixture"),
+            data_dir: std::fs::canonicalize(root).expect("canonical fixture"),
             excluded_roots: Vec::new(),
-            installation: InstallationContext::FirstInstallation,
-            owner: super::super::daemon_owner("attempt-fixture".into(), "fixture-cluster".into()),
+            installation,
+            owner,
             daemon_lock: DaemonLockGuard::from_held_lock(file),
             queue_capacity: 4,
         })
         .expect("actual journal"),
-    );
+    )
+}
+
+#[cfg(feature = "fixtures")]
+async fn bookkeeping_fixture_in(
+    root: tempfile::TempDir,
+    runtime: Arc<NodeResourceRuntime>,
+) -> (
+    tempfile::TempDir,
+    Arc<NodeResourceRuntime>,
+    AttemptRootLifecycle,
+    AttemptRootClient,
+) {
     runtime
         .ledger
         .observe_pinned_capacity(

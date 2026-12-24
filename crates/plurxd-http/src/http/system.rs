@@ -344,6 +344,8 @@ pub struct ResourceOwnershipDto {
     pub state: &'static str,
     pub scope: &'static str,
     pub unreconciled_custody: Option<bool>,
+    /// Rows of ended work, which `unreconciled_custody` leaves out.
+    pub ended_custody: Option<plurx_core::adaptive_resources::runtime::EndedCustodyDiagnostics>,
     pub accounting: Option<plurx_core::adaptive_resources::LedgerSnapshot>,
     pub history: Option<plurx_core::resource_history::HistoryDiagnostics>,
     pub planning: Option<plurx_core::adaptive_resources::runtime::PlanningOwnershipDiagnostics>,
@@ -360,6 +362,7 @@ impl ResourceOwnershipDto {
                 state: "not_installed",
                 scope,
                 unreconciled_custody: None,
+                ended_custody: None,
                 accounting: None,
                 history: None,
                 planning: None,
@@ -368,6 +371,7 @@ impl ResourceOwnershipDto {
             };
         };
         let unreconciled_custody = Some(runtime.has_unreconciled_custody());
+        let ended_custody = Some(runtime.ended_custody());
         #[cfg(target_os = "linux")]
         let local_direct_service = state.transcode.local_direct_service(Instant::now());
         #[cfg(not(target_os = "linux"))]
@@ -377,6 +381,7 @@ impl ResourceOwnershipDto {
                 state: "available",
                 scope,
                 unreconciled_custody,
+                ended_custody,
                 accounting: Some(accounting),
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),
@@ -387,6 +392,7 @@ impl ResourceOwnershipDto {
                 state: "accounting_unavailable",
                 scope,
                 unreconciled_custody,
+                ended_custody,
                 accounting: None,
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),

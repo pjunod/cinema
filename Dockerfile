@@ -252,7 +252,7 @@ COPY licenses/ /usr/share/doc/plurx/licenses/
 RUN rm -rf /usr/lib/plurx/dv-processing \
     && ln -s /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/local/bin/ffmpeg \
     && ln -s /usr/lib/jellyfin-ffmpeg/ffprobe /usr/local/bin/ffprobe \
-    # bookworm's curl is 7.88; scripts/provision-hiqlite-upstream needs 8.4
+    # bookworm's curl is 7.88; the lanes' bounded downloads need 8.4
     # (--max-filesize on unknown-length bodies). Only curl and libcurl4 come
     # from bookworm-backports, from a fixed snapshot so the build reproduces,
     # at exactly the versions below; the pin keeps every other package on
