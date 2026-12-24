@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 
 use plurx_core::domain::MediaFile;
 use plurx_core::error::StoreError;
-use plurx_core::fmp4::InBandParameterSets;
+use plurx_core::fmp4::SampledParameterSets;
 use plurx_core::store::Store;
 use plurx_core::transcode::hevc_census::{self, Census};
 
@@ -666,19 +666,11 @@ async fn measure_held(
                 None
             } else if let Some(input) = input.as_ref().filter(|input| input.source_read_failed()) {
                 // What the children saw came through a failed read; keep none
-                // of it. A spent read ceiling or a storage error is what the
-                // same reads of this file do again; a revoked budget, a spent
-                // pause or a lost authority is the moment's.
-                failures.push(
-                    if input.source_read_ceiling_exhausted() || input.source_physical_read_failed()
-                    {
-                        SampleFailure::Revision(
-                            "the held source read failed at the file".to_owned(),
-                        )
-                    } else {
-                        SampleFailure::Moment("the held source read was stopped".to_owned())
-                    },
-                );
+                // of it.
+                failures.push(held_read_failure(
+                    input.source_physical_read_failed(),
+                    input.source_read_ceiling_exhausted(),
+                ));
                 Some(conclude(file, &[], &failures, false))
             } else {
                 Some(conclude(file, &observations, &failures, timed_out))
@@ -693,6 +685,19 @@ async fn measure_held(
             .map_err(|error| error.to_string())?;
     }
     result
+}
+
+/// Why a held read failed the run. A storage error or a spent read ceiling is
+/// what the same reads of this file do again, and the record's log line says
+/// which; a revoked budget, a spent pause or a lost authority is the moment's.
+fn held_read_failure(storage_failed: bool, ceiling_spent: bool) -> SampleFailure {
+    if storage_failed {
+        SampleFailure::Revision("the storage failed the held source read".to_owned())
+    } else if ceiling_spent {
+        SampleFailure::Revision("the held source read spent its byte ceiling".to_owned())
+    } else {
+        SampleFailure::Moment("the held source read was stopped".to_owned())
+    }
 }
 
 /// How long the next of a held census's serial samples may run, or `None`
@@ -731,7 +736,7 @@ async fn sample_for_index(
     cancel: Option<&tokio_util::sync::CancellationToken>,
     work: plurx_core::process::ChildWork,
     observer: Option<SampleObserver<'_>>,
-) -> Result<InBandParameterSets, SampleFailure> {
+) -> Result<SampledParameterSets, SampleFailure> {
     if input_url.is_none() {
         file.rewind()
             .map_err(|error| SampleFailure::Moment(error.to_string()))?;
@@ -796,19 +801,23 @@ async fn measure(file: &MediaFile) -> Run {
     let mut samples = tokio::task::JoinSet::new();
     let keeper = plurx_core::process::bounded::original_keeper();
     let cancel = tokio_util::sync::CancellationToken::new();
-    for at in hevc_census::sample_points(file.duration_ms) {
+    for (order, at) in hevc_census::sample_points(file.duration_ms)
+        .into_iter()
+        .enumerate()
+    {
         let args = hevc_census::sample_args(&file.path, at);
         if let Some(keeper) = keeper.clone() {
             let cancel = cancel.clone();
             samples.spawn(async move {
-                plurx_core::process::bounded::with_original_work_keeper(
+                let observed = plurx_core::process::bounded::with_original_work_keeper(
                     keeper,
                     plurx_core::process::bounded::cancellable(cancel, sample(args)),
                 )
-                .await
+                .await;
+                (order, observed)
             });
         } else {
-            samples.spawn(sample(args));
+            samples.spawn(async move { (order, sample(args).await) });
         }
     }
     let deadline = tokio::time::Instant::now() + CENSUS_BUDGET;
@@ -817,8 +826,8 @@ async fn measure(file: &MediaFile) -> Run {
     let mut timed_out = false;
     loop {
         match tokio::time::timeout_at(deadline, samples.join_next()).await {
-            Ok(Some(Ok(Ok(observed)))) => observations.push(observed),
-            Ok(Some(Ok(Err(reason)))) => failures.push(reason),
+            Ok(Some(Ok((order, Ok(observed))))) => observations.push((order, observed)),
+            Ok(Some(Ok((_, Err(reason))))) => failures.push(reason),
             Ok(Some(Err(joined))) => failures.push(SampleFailure::Moment(joined.to_string())),
             Ok(None) => break,
             Err(_) => {
@@ -835,6 +844,12 @@ async fn measure(file: &MediaFile) -> Run {
             }
         }
     }
+    // The samples finish in any order; the verdict reads them in the film's.
+    observations.sort_by_key(|(order, _)| *order);
+    let observations: Vec<_> = observations
+        .into_iter()
+        .map(|(_, observed)| observed)
+        .collect();
     conclude(file, &observations, &failures, timed_out)
 }
 
@@ -847,7 +862,7 @@ async fn measure(file: &MediaFile) -> Run {
 /// run is recorded as inconclusive.
 fn conclude(
     file: &MediaFile,
-    observations: &[InBandParameterSets],
+    observations: &[SampledParameterSets],
     failures: &[SampleFailure],
     timed_out: bool,
 ) -> Run {
@@ -873,7 +888,7 @@ fn conclude(
     Run { census, transient }
 }
 
-async fn sample(args: Vec<OsString>) -> Result<InBandParameterSets, SampleFailure> {
+async fn sample(args: Vec<OsString>) -> Result<SampledParameterSets, SampleFailure> {
     let output = plurx_core::process::bounded::output(
         crate::ffmpeg::ffmpeg_bin(),
         &args,
@@ -892,7 +907,7 @@ async fn sample(args: Vec<OsString>) -> Result<InBandParameterSets, SampleFailur
 
 fn observe_sample(
     output: plurx_core::process::bounded::Output,
-) -> Result<InBandParameterSets, String> {
+) -> Result<SampledParameterSets, String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -955,6 +970,43 @@ mod tests {
             .arg(&changing);
         testfixtures::run(&mut mux);
         (dir.join("first.mkv"), changing)
+    }
+
+    /// `source` with its CodecPrivate cut to the 23-byte minimum `hvcC` (no
+    /// parameter-set arrays), the WEB-DL shape whose sets are only in band.
+    /// An EBML Void takes the freed bytes, so no offset in the file moves.
+    fn with_minimum_record(source: &std::path::Path) -> std::path::PathBuf {
+        let mut bytes = std::fs::read(source).expect("fixture");
+        // The track's CodecPrivate is the one after its CodecID.
+        let codec: &[u8] = b"V_MPEGH/ISO/HEVC";
+        let codec = bytes
+            .windows(codec.len())
+            .position(|id| id == codec)
+            .expect("HEVC CodecID");
+        let at = codec
+            + bytes[codec..]
+                .windows(2)
+                .position(|id| id == [0x63, 0xa2])
+                .expect("CodecPrivate");
+        let width = bytes[at + 2].leading_zeros() as usize + 1;
+        let size = bytes[at + 2..at + 2 + width]
+            .iter()
+            .fold(0_u64, |size, byte| (size << 8) | u64::from(*byte))
+            & !(1 << (7 * width));
+        let record = at + 2 + width;
+        let end = record + usize::try_from(size).expect("record size");
+        assert_eq!(bytes[record], 1, "an hvcC record");
+        let mut minimum = vec![0x63, 0xa2, 0x80 | 23];
+        minimum.extend_from_slice(&bytes[record..record + 22]);
+        minimum.push(0);
+        let void = end - at - minimum.len() - 9;
+        minimum.push(0xec);
+        minimum.extend_from_slice(&((1_u64 << 56) | void as u64).to_be_bytes());
+        minimum.resize(end - at, 0);
+        bytes[at..end].copy_from_slice(&minimum);
+        let out = source.with_extension("minimum.mkv");
+        std::fs::write(&out, bytes).expect("minimum-record fixture");
+        out
     }
 
     fn hevc_file(path: &std::path::Path, duration_ms: i64) -> MediaFile {
@@ -1247,6 +1299,110 @@ mod tests {
         );
     }
 
+    /// Production file 2586 (2026-12-21): ffmpeg wrote its 23-byte record as
+    /// an empty `hvcC` in every sample, so each index run ended inconclusive
+    /// and spent a charged attempt without ever reading the film.
+    #[tokio::test]
+    async fn a_source_with_the_minimum_record_reaches_a_verdict() {
+        let temp = crate::test_tempdir().expect("tempdir");
+        let (stable, changing) = changing_pps_fixture(temp.path());
+        let stable = hevc_file(&with_minimum_record(&stable), 2_000);
+        let changing = hevc_file(&with_minimum_record(&changing), 4_000);
+
+        let census = measure(&stable).await.census;
+        assert_eq!(census.verdict, hevc_census::Verdict::Constant, "{census:?}");
+        assert_eq!(census.samples, 7);
+        let census = measure(&changing).await.census;
+        assert_eq!(census.verdict, hevc_census::Verdict::Varying, "{census:?}");
+    }
+
+    /// An Annex B source is measured from its own packets, and what the index
+    /// may claim depends on the muxer: FFmpeg 9.1's `hvc1` output drops the
+    /// in-band sets of such a source and 8.1.3's keeps them.
+    #[tokio::test]
+    async fn a_retaining_index_never_describes_a_copy_that_lost_its_sets() {
+        use plurx_core::fmp4;
+
+        let temp = crate::test_tempdir().expect("tempdir");
+        let (_, changing) = changing_pps_fixture(temp.path());
+        let stream = temp.path().join("changing.ts");
+        let mut mux = Command::new(testfixtures::ffmpeg());
+        mux.args(["-y", "-v", "error", "-i"])
+            .arg(&changing)
+            .args(["-c", "copy", "-f", "mpegts"])
+            .arg(&stream);
+        testfixtures::run(&mut mux);
+        let mut file = hevc_file(&stream, 4_000);
+        file.container = Some("mpegts".into());
+        let census = measure(&file).await.census;
+        assert_eq!(census.verdict, hevc_census::Verdict::Varying, "{census:?}");
+
+        let retaining = CopyVideoOptions::new(true, false).with_parameter_set_retention(true);
+        let pipe = |file: &MediaFile, video| {
+            let output = Command::new(crate::ffmpeg::ffmpeg_bin())
+                .args(transcode::copy_index_pipe_args(file, video))
+                .output()
+                .expect("the copy pipe");
+            assert!(output.status.success(), "{output:?}");
+            output.stdout
+        };
+        let carried = |bytes: &[u8]| {
+            let mut reader = FragmentReader::new();
+            reader.push(bytes);
+            let mut init = None;
+            let mut carried = false;
+            while let Some(unit) = reader.next_unit().expect("copy pipe") {
+                match unit {
+                    Unit::Init(parsed) => init = Some(parsed),
+                    Unit::Fragment(fragment) => {
+                        carried |= fmp4::carries_in_band_parameter_sets(
+                            init.as_ref().expect("init first"),
+                            &fragment,
+                        );
+                    }
+                    Unit::Trailer => {}
+                }
+            }
+            carried
+        };
+        let kept = carried(&pipe(&file, retaining));
+        let outcome =
+            crate::fragindex::build(&file, retaining, temp.path(), Duration::from_secs(60)).await;
+        assert!(
+            kept || !matches!(outcome, crate::fragindex::IndexOutcome::Built(_)),
+            "an index claimed a retaining copy that kept nothing: {outcome:?}"
+        );
+
+        // The same refusal without depending on which FFmpeg this is: a copy
+        // that deleted its sets, read as one that promised to keep them.
+        let matroska = hevc_file(&changing, 4_000);
+        let stripped = pipe(&matroska, CopyVideoOptions::new(true, false));
+        assert!(!carried(&stripped));
+        for (retains, refused) in [(false, false), (true, true)] {
+            let outcome = crate::fragindex::index_pipe_bytes(&stripped, retains).await;
+            let lost = matches!(
+                &outcome,
+                crate::fragindex::IndexOutcome::Unsupported(reason)
+                    if reason.contains("dropped the in-band HEVC parameter sets")
+            );
+            assert_eq!(lost, refused, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_held_read_names_its_cause() {
+        let ceiling = held_read_failure(false, true);
+        let storage = held_read_failure(true, false);
+        assert!(ceiling.describe().contains("byte ceiling"));
+        assert!(storage.describe().contains("storage"));
+        assert!(matches!(ceiling, SampleFailure::Revision(_)));
+        assert!(matches!(storage, SampleFailure::Revision(_)));
+        assert!(matches!(
+            held_read_failure(false, false),
+            SampleFailure::Moment(_)
+        ));
+    }
+
     #[tokio::test]
     async fn retained_index_outcome_matches_the_actual_decoder_configuration() {
         use plurx_core::fmp4::{self, Fmp4Error, PromotionInputs};
@@ -1345,7 +1501,10 @@ mod tests {
     #[test]
     fn a_census_with_a_failed_sample_cannot_conclude_constant() {
         use hevc_census::Verdict;
-        use InBandParameterSets::*;
+        use plurx_core::fmp4::InBandParameterSets::{self, *};
+        fn seen<const N: usize>(observed: [InBandParameterSets; N]) -> Vec<SampledParameterSets> {
+            observed.into_iter().map(Into::into).collect()
+        }
         let file = hevc_file_at(std::path::PathBuf::from("/m/film.mkv"));
         let failed = || {
             [SampleFailure::Revision(
@@ -1353,23 +1512,23 @@ mod tests {
             )]
         };
         // Every sample agreed and none failed: agreement.
-        let agreed = conclude(&file, &[MatchSampleEntry, Absent], &[], false);
+        let agreed = conclude(&file, &seen([MatchSampleEntry, Absent]), &[], false);
         assert_eq!(agreed.census.verdict, Verdict::Constant);
         assert!(agreed.durable());
         // The opening keyframe agreed but a later one was never seen.
-        let unseen = conclude(&file, &[MatchSampleEntry], &failed(), false);
+        let unseen = conclude(&file, &seen([MatchSampleEntry]), &failed(), false);
         assert_eq!(unseen.census.verdict, Verdict::Inconclusive);
         // A sample its bytes failed is a fact about the revision, kept.
         assert!(!unseen.transient && unseen.durable());
         // Or the budget ran out before it was: the moment's, not kept.
-        let overrun = conclude(&file, &[MatchSampleEntry], &[], true);
+        let overrun = conclude(&file, &seen([MatchSampleEntry]), &[], true);
         assert_eq!(overrun.census.verdict, Verdict::Inconclusive);
         assert!(overrun.transient && !overrun.durable());
         // A sample that never ran to an answer is the moment's too, even
         // beside one the bytes failed.
         let stalled = conclude(
             &file,
-            &[MatchSampleEntry],
+            &seen([MatchSampleEntry]),
             &[
                 SampleFailure::Revision("ffmpeg exited 1".to_owned()),
                 SampleFailure::Moment("timed out".to_owned()),
@@ -1380,7 +1539,7 @@ mod tests {
         // A disagreement that was seen stands either way.
         let seen = conclude(
             &file,
-            &[MatchSampleEntry, DifferFromSampleEntry],
+            &seen([MatchSampleEntry, DifferFromSampleEntry]),
             &failed(),
             true,
         );

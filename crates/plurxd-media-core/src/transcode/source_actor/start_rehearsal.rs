@@ -546,6 +546,7 @@ mod tests {
             samples: 7,
             differing: 6,
             index_attempts: 0,
+            reader: 0,
         };
         let grafted = graft_census(stored, &census).expect("a grafted probe");
         let document: serde_json::Value = serde_json::from_str(&grafted).expect("probe JSON");

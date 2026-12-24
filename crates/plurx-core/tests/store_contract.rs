@@ -37321,6 +37321,28 @@ async fn media_contract_runs_through_dyn_store() {
                 ["index_attempts"],
             1
         );
+        // A newer reader's first try replaces an older one's count, and the
+        // older reader's next count does not undo it.
+        let newer_reader = r#"{"revision":1,"verdict":"inconclusive","size":1,"mtime":0,"samples":1,"differing":0,"reader":1}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                newer_reader
+            )
+            .await
+            .expect("a newer reader over an older one"));
+        let older_reader = r#"{"revision":1,"verdict":"inconclusive","size":1,"mtime":0,"samples":1,"differing":0,"index_attempts":2}"#;
+        assert!(!store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                older_reader
+            )
+            .await
+            .expect("an older reader over a newer one"));
         assert!(store
             .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, census)
             .await
