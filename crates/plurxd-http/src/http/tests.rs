@@ -9031,23 +9031,23 @@ async fn failed_fragment_build_admitted_by(
         .await
         .expect("read")
         .expect("job");
-    let ClaimOutcome::Claimed { job } = state
-        .store
-        .claim_job(ClaimJob {
-            job_id: id.clone(),
-            expected_revision: job.revision,
-            node_id: state.node_id.clone(),
-            boot_id: uuid::Uuid::new_v4().to_string(),
-            claim_id: uuid::Uuid::new_v4().to_string(),
-            kind: JobKind::FragmentIndexBuild,
-            payload_version: 1,
-            now_ms,
-            dispatched_at_ms: now_ms,
-        })
-        .await
-        .expect("claim")
-    else {
-        panic!("claimable");
+    let claim = ClaimJob {
+        job_id: id.clone(),
+        expected_revision: job.revision,
+        node_id: state.node_id.clone(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        kind: JobKind::FragmentIndexBuild,
+        payload_version: 1,
+        now_ms,
+        dispatched_at_ms: now_ms,
+    };
+    let job = match state.store.claim_job(claim.clone()).await.expect("claim") {
+        ClaimOutcome::Claimed { job } => job,
+        refused => panic!(
+            "claimable: {refused:?}, {:?}",
+            state.store.explain_job_claim(claim).await,
+        ),
     };
     assert!(state
         .store
@@ -9160,6 +9160,14 @@ async fn retry_of_an_analysis_build_reuses_its_request_on_a_live_target() {
     let local = crate::ffmpeg::fragment_index_engine_digest().await;
     let (failed, identity) =
         failed_request_build(&app, &admin, &state, &file, &local, &state.node_id).await;
+    // Hold the lane: a retry starts this node's worker, and a request it
+    // claimed before the cancel below would keep the source reserved.
+    let pause = plurx_core::store::background_jobs::job_pause_key(Some("analysis"));
+    state
+        .store
+        .put_setting(&pause, "true")
+        .await
+        .expect("pause");
     let click = uuid::Uuid::new_v4().to_string();
     let retry = |job: &str, click: &str| {
         post(
@@ -9206,6 +9214,7 @@ async fn retry_of_an_analysis_build_reuses_its_request_on_a_live_target() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{cancelled}");
+    state.store.put_setting(&pause, "false").await.expect("run");
     let (orphaned, _) =
         failed_request_build(&app, &admin, &state, &file, &local, "node-removed").await;
     let (status, body) = call(&app, retry(&orphaned, &uuid::Uuid::new_v4().to_string())).await;
