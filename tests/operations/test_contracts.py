@@ -2783,11 +2783,16 @@ assert.equal(context.ACT_TIMER, null);
                     # command they could answer for, and publishes what it decided.
                     order = list(steps)
                     receipts = steps["Authenticate compatible original native test receipts"]
-                    self.assertNotIn("if:", receipts)
+                    guard = "needs.preflight.outputs.apple_native_retained != 'true'"
+                    self.assertEqual(workflow_step_scalar(receipts, "if"), guard)
                     self.assertIn("fetch-depth: 0", job)
-                    self.assertLess(order.index("Preserve native adoption provenance"), order.index(desktop_name))
+                    self.assertLess(order.index("Authenticate compatible original native test receipts"),
+                                    order.index(desktop_name))
+                    # Its upload can fail, so it comes after every test.
+                    self.assertLess(order.index("Require native TV navigation journeys"),
+                                    order.index("Preserve native adoption provenance"))
                     self.assertEqual(workflow_step_scalar(steps["Preserve native adoption provenance"], "if"),
-                                     "always()")
+                                     "always() && " + guard)
                     # The unit tests ignore every receipt, and the journeys step
                     # always runs: only its plan may leave a journey out, and that
                     # plan is authenticated again right before it.

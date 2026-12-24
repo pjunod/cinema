@@ -41,10 +41,13 @@ fast lane's job does.
   journeys an authenticated pass covers; the rest are due. It is authenticated
   again right before that step. With every journey covered, the step checks
   the plan and starts no simulator.
-- **Lost evidence costs time only.** A dispatch without a promotion, a forge
-  that does not answer or a plan that no longer holds retains nothing, and
-  the whole suite runs. It does not fail the job, because a qualification lasts
-  hours and cannot be restarted.
+- **Lost evidence costs time only.** A dispatch without a promotion or a forge
+  that does not answer retains nothing, and the whole suite runs. A pass that
+  no longer authenticates is due again. Neither fails the job, because a
+  qualification lasts hours and cannot be restarted. The search stops after
+  ten minutes.
+- **`native-adoption-<run>-<attempt>` is uploaded after the journeys**, so it
+  records the plan they ran with.
 - **Its passes count in both lanes.** A dispatch has no pull request event, so
   its inputs must name the pull request, the run's own commit as head and a base
   in that commit's history; the run's branch must be that pull request's. Its
@@ -58,8 +61,8 @@ pass leads straight to the run that executed it.
 ## Where originals are found
 
 The candidate's own earlier runs are looked up by name first: up to
-12 runs of its branch (`ci.yml`) and its pull request (fast lane) whose inputs
-still match. The repository's 16 newest native uploads follow, which is how
+12 runs of its branch (`ci.yml`) and its pull request (fast lane) that left an
+artifact and whose inputs still match. The repository's 16 newest native uploads follow, which is how
 another pull request's merged pass is found; those reach back only a few hours.
 Finding a candidate proves nothing. Each one is authenticated in full.
 

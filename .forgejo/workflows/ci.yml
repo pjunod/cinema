@@ -2193,18 +2193,11 @@ jobs:
       # nothing and everything below runs.
       - name: Authenticate compatible original native test receipts
         id: native_receipts
+        if: needs.preflight.outputs.apple_native_retained != 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PROMOTION_BINDING: ${{ needs.scope.outputs.promotion_binding }}
         run: python3 -m validation.native_receipts
-      - name: Preserve native adoption provenance
-        if: always()
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: native-adoption-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .main-preflight-receipts/native/receipt.json
-          if-no-files-found: error
-          retention-days: 90
       - name: Build and test native macOS server tray
         if: needs.scope.outputs.desktop_macos == 'true' && needs.preflight.outputs.apple_native_retained != 'true'
         # Keep desktop XCTest namespaces out of mobile unit receipt parsing.
@@ -2314,6 +2307,16 @@ jobs:
             ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/navigation.xcresult
           if-no-files-found: warn
           retention-days: 3
+      # Last, so it holds what the journeys step really ran with, and so a
+      # failed upload cannot stop a test from running.
+      - name: Preserve native adoption provenance
+        if: always() && needs.preflight.outputs.apple_native_retained != 'true'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: native-adoption-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .main-preflight-receipts/native/receipt.json
+          if-no-files-found: error
+          retention-days: 90
       - name: Delete the run's simulators
         if: always() && needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
         run: |

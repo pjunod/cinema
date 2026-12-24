@@ -580,6 +580,7 @@ class NativeCaseReceiptTests(unittest.TestCase):
                          {'TVLiveNavigationTests/testGuide77ChannelsKeepsNativeFocusVisibleAndResponsive'})
         self.assertNotIn((historical[0], guide[1]), transitions)
 
+    @patch.dict('os.environ', {'GITHUB_EVENT_NAME': 'pull_request'})  # ci.yml runs these tests too
     def test_local_resume_plan_requires_reauthenticated_original_records(self):
         plan = {'scope': {'pr': 1}, 'current_commit': 'current', 'current_run': 2,
                 'tv_cases': {'passes': {'Suite/testOne': {'forged': True}}, 'pending': []}}
@@ -592,6 +593,7 @@ class NativeCaseReceiptTests(unittest.TestCase):
                 native.main(['--verify-tv-plan'])
 
 
+    @patch.dict('os.environ', {'GITHUB_EVENT_NAME': 'pull_request'})  # ci.yml runs these tests too
     def test_resume_verifies_each_exact_origin_once_without_new_discovery(self):
         sources = {'Suite/testOne': {'artifact': 7}, 'Suite/testTwo': {'artifact': 7},
                    'Suite/testThree': {'artifact': 9}}
@@ -864,8 +866,9 @@ class QualificationReceiptTests(unittest.TestCase):
                 if self.looked == self.fail:
                     raise ReceiptError('unavailable')
                 rid = int(query['name'].rsplit('-', 2)[1])
-                return [{'id': rid, 'name': query['name'], 'run_id': rid, 'expired': False}]
-        for fail, expected in ((0, native.MAX_OWN_RUNS), (3, 2)):
+                return [{'id': rid, 'name': query['name'], 'run_id': rid, 'expired': False}] if rid < 30 else []
+        # Runs 39 to 30 never had an Apple job, so they do not use up the bound.
+        for fail, expected in ((0, native.MAX_OWN_RUNS), (13, 2)):
             api = API()
             api.fail = fail
             with self.subTest(fail=fail), patch.object(native, 'commit_available', return_value=True), \
@@ -874,7 +877,7 @@ class QualificationReceiptTests(unittest.TestCase):
                 self.assertEqual(len(native.own_artifacts(api, {'pr': 12}, NOW, 50)), expected)
 
     def test_a_changed_input_makes_its_family_not_worth_a_lookup(self):
-        for path, families in (('docs/x.md', ['tv_navigation', 'desktop_macos']),
+        for path, families in (('README.md', ['tv_navigation', 'desktop_macos']),
                                ('clients/apple/App/New.swift', ['desktop_macos']),
                                ('clients/server-tray/macos/build', ['tv_navigation']),
                                ('clients/apple/UITests/TVLiveNavigationTests.swift',
@@ -893,6 +896,7 @@ class QualificationReceiptTests(unittest.TestCase):
                 report.write_text(json.dumps(patches.pop('plan')))
             with patch.dict('os.environ', {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_RUN_ID': '20',
                                            'GITHUB_OUTPUT': str(output)}), \
+                    patch.object(native, 'DEADLINE', None), \
                     patch.object(native, 'REPORT', report), patch.object(native, 'git', return_value=NOW), \
                     patch.object(native, 'required_tests', return_value=['S/a', 'S/b']), \
                     patch.multiple(native, **patches):
@@ -901,7 +905,8 @@ class QualificationReceiptTests(unittest.TestCase):
 
     def test_a_qualification_without_usable_evidence_runs_everything(self):
         everything = {'required_tests': ['S/a', 'S/b'], 'passes': {}, 'pending': ['S/a', 'S/b']}
-        for error in (ReceiptError('This run qualifies no promotion'), OSError('forge down'), KeyError('number')):
+        for error in (ReceiptError('This run qualifies no promotion'), OSError('forge down'), KeyError('number'),
+                      RecursionError('nesting'), AssertionError('a bug')):
             with self.subTest(error=error):
                 report, output = self.consume([], qualification_context=Mock(side_effect=error))
                 self.assertEqual((report['tv_cases'], report['adoptions']), (everything, {}))
@@ -922,7 +927,6 @@ class QualificationReceiptTests(unittest.TestCase):
                                       planned_artifacts=found, adopt_tv_cases=Mock(return_value=cases))
         self.assertEqual((report, output), (plan, ''))
         for name, edit, patches in (
-                ('evidence gone', {}, {'adopt_tv_cases': Mock(return_value={**cases, 'passes': {}})}),
                 ('another run', {'current_run': 19}, {}), ('another scope', {'scope': {'pr': 13}}, {}),
                 ('moved promotion', {}, {'qualification_context': Mock(side_effect=ReceiptError('moved'))})):
             with self.subTest(name):
@@ -931,6 +935,37 @@ class QualificationReceiptTests(unittest.TestCase):
                     'adopt_tv_cases': Mock(return_value=cases), **patches})
                 self.assertEqual((report['tv_cases']['passes'], report['tv_cases']['pending'], output),
                                  ({}, ['S/a', 'S/b'], ''))
+
+    def test_a_pass_that_no_longer_authenticates_is_due_and_the_others_stay(self):
+        kept, lost = {'artifact': 3, 'test': 'S/a'}, {'artifact': 4, 'test': 'S/b'}
+        plan = {'scope': {'pr': 12}, 'current_commit': NOW, 'current_run': 20,
+                'adoptions': {'desktop_macos': {'run': 9}},
+                'tv_cases': {'required_tests': ['S/a', 'S/b'], 'passes': {'S/a': kept, 'S/b': lost}, 'pending': []}}
+        context = Mock(return_value=(None, {'pr': 12}, NOW, 20))
+        for second in ({}, {'S/b': {**lost, 'artifact': 5}}):  # gone, or not the planned one
+            actual = {'required_tests': ['S/a', 'S/b'], 'passes': {'S/a': kept, **second}, 'pending': []}
+            with self.subTest(second=second):
+                report, _ = self.consume(['--verify-tv-plan'], plan=plan, qualification_context=context,
+                                         planned_artifacts=Mock(), adopt_tv_cases=Mock(return_value=actual))
+                self.assertEqual((report['tv_cases']['passes'], report['tv_cases']['pending']),
+                                 ({'S/a': kept}, ['S/b']))
+                self.assertEqual(report['adoptions'], plan['adoptions'])
+        report, _ = self.consume(['--verify-tv-plan'], plan=plan,
+                                 qualification_context=Mock(side_effect=ReceiptError('moved')))
+        self.assertEqual((report['tv_cases']['passes'], report['adoptions']), ({}, plan['adoptions']))
+
+    def test_the_search_stops_at_its_time_limit(self):
+        with patch.object(native, 'DEADLINE', 0), patch.object(native, 'required_tests', return_value=['S/a']), \
+                patch.object(native, 'origin', side_effect=AssertionError('searched on')):
+            self.assertEqual(native.adopt(None, {}, NOW, 20, [self.ARTIFACT]), {})
+            self.assertEqual(native.adopt_tv_cases(None, {}, NOW, 20, [self.ARTIFACT])['pending'], ['S/a'])
+
+    def test_two_passes_over_an_origin_ask_the_forge_once(self):
+        api = Mock()
+        read = api.bytes
+        read.side_effect = [b'one', b'two']
+        native.remember_reads(api)
+        self.assertEqual([api.bytes('/a'), api.bytes('/a'), api.bytes('/a', {'page': 2})], [b'one', b'one', b'two'])
 
     def test_the_current_qualification_is_bound_like_an_origin(self):
         forge = Forge()

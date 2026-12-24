@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import hashlib
 import http.client
 import json
@@ -28,6 +29,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -89,8 +91,14 @@ MAX_ARTIFACT_PAGES = 20
 # Runs of the candidate's own branch and pull request whose artifacts are looked
 # up by name. The newest uploads of the whole repository reach back only hours.
 MAX_OWN_RUNS = 12
+MAX_OWN_LOOKUPS = 36
 MAX_ORIGINS = MAX_CANDIDATES + 2 * MAX_OWN_RUNS
-UNADOPTABLE_NATIVE = UNADOPTABLE + (zlib.error,)
+# zipfile and json also raise RuntimeError (unsupported or encrypted members,
+# nesting) and EOFError for an archive or document they cannot read.
+UNADOPTABLE_NATIVE = UNADOPTABLE + (zlib.error, RuntimeError, EOFError)
+# Looking for evidence must not use up the job it is meant to shorten.
+MAX_SECONDS = 600
+DEADLINE = None
 REPORT = Path('.main-preflight-receipts/native/receipt.json')
 COMMON = ['Makefile', '.gitattributes']
 CASE_TRANSCRIPT = 'validation/native_tv_transcript.py'
@@ -238,6 +246,7 @@ def unchanged(commit, current, family):
     return input_digest(commit, row) == input_digest(current, row)
 
 
+@functools.lru_cache(maxsize=None)
 def full_source_digest(commit):
     """Reproduce schema-1 path+NUL+file-content hash from clean Git blobs.
 
@@ -542,6 +551,25 @@ def native_artifacts(api, current_run):
     return candidates
 
 
+def out_of_time():
+    if DEADLINE is None or time.monotonic() < DEADLINE:
+        return False
+    print('Native evidence search reached its time limit; what is left stays due')
+    return True
+
+
+def remember_reads(api):
+    """The two adoption passes read the same origins; ask the forge once."""
+    read, seen = api.bytes, {}
+
+    def remembered(path, query=None):
+        key = path, tuple(sorted((query or {}).items()))
+        if key not in seen:
+            seen[key] = read(path, query)
+        return seen[key]
+    api.bytes = remembered
+
+
 def reusable_families(commit, current):
     """What this source might supply, by one diff: saves requests, proves nothing."""
     changed = [path for path in git('diff', '--name-only', '--no-renames', '-z', commit, current).split('\0') if path]
@@ -569,24 +597,26 @@ def own_artifacts(api, scope, current, run_id):
             for run in batch['workflow_runs']:
                 if type(run.get('id')) is int and 0 < run['id'] < run_id:
                     runs[run['id']] = run['commit_sha']
-        families, looked = {}, 0
+        families, uploaded, looked = {}, 0, 0
         for rid in sorted(runs, reverse=True):
             commit = runs[rid]
             if commit not in families:
                 families[commit] = (reusable_families(commit, current)
                                     if commit_available(commit) and ancestor(commit, current) else [])
-            if not families[commit]:
-                continue
-            looked += 1
-            if looked > MAX_OWN_RUNS:
+            # Most runs of a branch never had an Apple job: only those that
+            # uploaded something count towards the run bound.
+            if uploaded == MAX_OWN_RUNS or looked >= MAX_OWN_LOOKUPS or out_of_time():
                 break
+            before = len(found)
             for family in families[commit]:
+                looked += 1
                 name = f'{names[family]}-{rid}-1'
                 rows = api.get('/actions/artifacts', {'name': name, 'page': 1, 'limit': 50})
                 require(isinstance(rows, list), 'Invalid artifact lookup')
                 found += [row for row in rows if isinstance(row, dict) and row.get('name') == name
                           and row.get('run_id') == rid and type(row.get('id')) is int
                           and row.get('expired') is False][:1]
+            uploaded += len(found) > before
     except IntegrityError:
         raise
     except UNADOPTABLE_NATIVE as error:
@@ -595,21 +625,24 @@ def own_artifacts(api, scope, current, run_id):
 
 
 def discover_artifacts(api, scope, current, run_id):
+    remember_reads(api)
     artifacts = {row['id']: row for row in own_artifacts(api, scope, current, run_id)}
     for row in native_artifacts(api, run_id):
         artifacts.setdefault(row['id'], row)
     return list(artifacts.values())
 
 
-def adopt(api, scope, current, run_id, artifacts):
+def adopt(api, scope, current, run_id, artifacts, families=tuple(INPUTS)):
     adopted = {}
     candidates = [item for item in artifacts if re.fullmatch(
         r'(?:tv-navigation|desktop-macos-check)-[1-9][0-9]*-1', str(item.get('name', '')))]
     candidates.sort(key=lambda item: item.get('run_id', 0), reverse=True)
     for artifact in candidates[:MAX_ORIGINS]:
         family = 'tv_navigation' if artifact['name'].startswith('tv-navigation-') else 'desktop_macos'
-        if family in adopted:
+        if family in adopted or family not in families:
             continue
+        if out_of_time():
+            break
         try:
             record = origin(api, artifact, scope, current, run_id)
             require(unchanged(record['commit'], current, family), 'Native input closure changed')
@@ -860,6 +893,8 @@ def adopt_tv_cases(api, scope, current, run_id, artifacts):
     for artifact in sorted(artifacts, key=lambda item: item.get('run_id', 0), reverse=True)[:MAX_ORIGINS]:
         if set(required) <= passes.keys():
             break  # nothing older can add a journey
+        if out_of_time():
+            break
         if not re.fullmatch(r'tv-navigation-[1-9][0-9]*-1', str(artifact.get('name', ''))):
             continue
         try:
@@ -946,13 +981,21 @@ def write_report(scope, current, run_id, adopted, tv_cases):
         'compatibility': 'Pinned workflow toolchain contract; schema 1 has no host OS fingerprint'})
 
 
-def verify_plan(api, scope, current, run_id):
+def verify_plan(api, scope, current, run_id, *, partial=False):
+    """Authenticate the plan again. `partial` keeps the passes that still hold."""
     safe_storage()
     plan = bounded_json(REPORT.read_bytes())
     require(plan.get('scope') == scope and plan.get('current_commit') == current
             and plan.get('current_run') == run_id, 'Native plan current CI identity mismatch')
     actual = adopt_tv_cases(api, scope, current, run_id, planned_artifacts(api, plan.get('tv_cases')))
-    require(plan.get('tv_cases') == actual, 'Native plan lacks reauthenticated original case evidence')
+    if partial and plan['tv_cases'] != actual:
+        planned = plan['tv_cases']['passes']
+        passes = {test: source for test, source in actual['passes'].items() if planned.get(test) == source}
+        actual = {**actual, 'passes': passes,
+                  'pending': [test for test in actual['required_tests'] if test not in passes]}
+        write_report(scope, current, run_id, plan['adoptions'], actual)
+    else:
+        require(plan.get('tv_cases') == actual, 'Native plan lacks reauthenticated original case evidence')
     print(f"Reauthenticated native plan: {len(actual['passes'])} retained; {len(actual['pending'])} due")
 
 
@@ -963,38 +1006,53 @@ def run_everything(error):
     a usable plan is the whole one, so losing the evidence costs time only.
     """
     print(f'Native evidence unavailable — {reason(error)}; builds and tests remain due')
-    current = git('rev-parse', 'HEAD')
-    write_report(None, current, int(os.environ['GITHUB_RUN_ID']), {}, nothing_retained(current))
+    current, run_id = git('rev-parse', 'HEAD'), int(os.environ['GITHUB_RUN_ID'])
+    adopted = {}
+    try:
+        # The tray may already have stood on an adoption: keep its record.
+        plan = bounded_json(REPORT.read_bytes())
+        if (plan['current_commit'], plan['current_run']) == (current, run_id):
+            adopted = plan['adoptions']
+    except UNADOPTABLE_NATIVE:
+        pass
+    write_report(None, current, run_id, adopted, nothing_retained(current))
 
 
 def main(argv=None):
+    global DEADLINE
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--verify-tv-plan', action='store_true',
                         help='Reauthenticate every original case immediately before native execution')
     options = parser.parse_args(argv)
     qualification = os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+    # A qualification survives anything its evidence search can raise.
+    unavailable = Exception if qualification else UNADOPTABLE_NATIVE
+    if qualification or not options.verify_tv_plan:
+        DEADLINE = time.monotonic() + MAX_SECONDS
     adopted = {}
     try:
         # Either context authenticates live same-repository PR/head/base and
         # rejects stale worktrees, reruns, and forged local event metadata.
         api, scope, current, run_id = qualification_context() if qualification else api_context()
         if options.verify_tv_plan:
-            verify_plan(api, scope, current, run_id)
+            verify_plan(api, scope, current, run_id, partial=qualification)
             return
     except IntegrityError:
         raise
-    except UNADOPTABLE_NATIVE as error:
+    except unavailable as error:
         if not qualification:
             raise
         run_everything(error)
     else:
         try:
             artifacts = discover_artifacts(api, scope, current, run_id)
-            adopted = adopt(api, scope, current, run_id, artifacts)
+            # A qualification plans its journeys one by one, never as a suite.
+            adopted = (adopt(api, scope, current, run_id, artifacts, families=('desktop_macos',)) if qualification
+                       else adopt(api, scope, current, run_id, artifacts))
             tv_cases = adopt_tv_cases(api, scope, current, run_id, artifacts)
         except IntegrityError:
             raise
-        except UNADOPTABLE_NATIVE as error:
+        except unavailable as error:
             print(f'Native history unavailable — {reason(error)}; builds and tests remain due')
             adopted, tv_cases = {}, nothing_retained(current)
         write_report(scope, current, run_id, adopted, tv_cases)
