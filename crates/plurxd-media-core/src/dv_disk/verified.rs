@@ -359,12 +359,8 @@ pub(super) async fn original_in_scratch(
     Ok(None)
 }
 
-/// Why nothing of a scratch may be deleted, if so. What is seen in it is not
-/// enough: the manifest may say more, and a film that is not at its path may
-/// be anywhere.
-pub(super) async fn may_hold_original(
+async fn original_seen_or_recorded(
     paths: &ConversionPaths,
-    file: &MediaFile,
     scratch: &OwnedScratch,
 ) -> Result<Option<String>, String> {
     if let Some(original) = original_in_scratch(paths, &scratch.directory).await? {
@@ -373,8 +369,53 @@ pub(super) async fn may_hold_original(
     let owner = &scratch.owner;
     // An older manifest does not say whether its rollback was completed.
     let staged = owner.staged.unwrap_or(owner.rollback_reason.is_some());
-    if staged || owner.discard_pending {
-        return Ok(Some("by its record the original may still be here".into()));
+    Ok((staged || owner.discard_pending)
+        .then(|| "by its record the original may still be here".to_owned()))
+}
+
+/// Why nothing of a scratch whose row is gone may be deleted, if so. Its row
+/// can go at any moment, also while the film is staged: removing a library
+/// asks nothing. A film missing from its path says nothing here, as it is
+/// normally why the row went. An original found at that path settles what an
+/// interrupted staging or an older rollback left open.
+pub(super) async fn orphan_may_hold_original(
+    paths: &ConversionPaths,
+    scratch: &OwnedScratch,
+    source: &Path,
+    node_id: &str,
+    loss: &CancellationToken,
+) -> Result<Option<String>, String> {
+    let Some(why) = original_seen_or_recorded(paths, scratch).await? else {
+        return Ok(None);
+    };
+    if original_in_scratch(paths, &scratch.directory)
+        .await?
+        .is_some()
+    {
+        return Ok(Some(why));
+    }
+    let folder = open_parent(source, "media source").await?;
+    let film = path_child_name(source, "media source")?;
+    if !child_exists(&folder, &film).await? {
+        return Ok(Some(why));
+    }
+    let owner = &scratch.owner;
+    let original = owner.rollback_restore.as_ref().unwrap_or(&owner.source);
+    let role = "film of an orphaned scratch";
+    let found = bind_matching_content(None, &folder, &film, original, node_id, loss, role).await?;
+    Ok(found.is_none().then_some(why))
+}
+
+/// Why nothing of a scratch may be deleted, if so. What is seen in it is not
+/// enough: the manifest may say more, and a film that is not at its path may
+/// be anywhere.
+pub(super) async fn may_hold_original(
+    paths: &ConversionPaths,
+    file: &MediaFile,
+    scratch: &OwnedScratch,
+) -> Result<Option<String>, String> {
+    if let Some(why) = original_seen_or_recorded(paths, scratch).await? {
+        return Ok(Some(why));
     }
     let folder = open_parent(&file.path, "media source").await?;
     let film = path_child_name(&file.path, "media source")?;

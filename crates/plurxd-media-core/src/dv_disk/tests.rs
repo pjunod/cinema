@@ -2383,7 +2383,7 @@ async fn orphan_guard_cleanup_converges_through_guard_then_scratch() {
             .state,
         RecoveryGuardWitnessState::GuardAttested
     );
-    remove_orphan_recovery_scratch(file.id, source_path, &intent.guard_id, &loss)
+    remove_orphan_recovery_scratch(file.id, source_path, &intent.guard_id, TEST_NODE_ID, &loss)
         .await
         .expect("remove orphan scratch");
     assert!(!path_entry_exists(&paths.directory)
@@ -2471,7 +2471,7 @@ async fn orphan_guard_cleanup_converges_when_intent_precedes_proof_creation() {
         b"original profile seven"
     );
 
-    remove_orphan_recovery_scratch(file.id, source_path, &intent.guard_id, &loss)
+    remove_orphan_recovery_scratch(file.id, source_path, &intent.guard_id, TEST_NODE_ID, &loss)
         .await
         .expect("remove unmaterialized orphan scratch");
     assert!(!path_entry_exists(&paths.directory)
@@ -2780,6 +2780,7 @@ async fn orphan_scratch_cleanup_recovers_a_crash_inside_the_private_anchor() {
         file.id,
         source.to_str().expect("utf8 source"),
         &intent.guard_id,
+        TEST_NODE_ID,
         &loss,
     )
     .await
@@ -2864,7 +2865,7 @@ async fn orphan_scratch_cleanup_recovers_a_crash_after_owner_quarantine() {
         .await
         .expect("durable owner quarantine");
 
-    remove_orphan_recovery_scratch(file.id, source_path, &intent.guard_id, &loss)
+    remove_orphan_recovery_scratch(file.id, source_path, &intent.guard_id, TEST_NODE_ID, &loss)
         .await
         .expect("recover marker and remove scratch");
     assert!(!path_entry_exists(&cleanup_path)

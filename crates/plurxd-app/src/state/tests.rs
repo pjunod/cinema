@@ -5569,6 +5569,48 @@ async fn a_recorded_dv_staging_that_never_happened_is_forgotten() {
         .await;
 }
 
+/// Removing a library removes its rows whatever their state, so the guard can
+/// be an orphan while the scratch holds the only original.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_library_removed_during_a_dv_publication_loses_no_original() {
+    for case in ["staged", "published", "rolling back"] {
+        let conversion = VerifiedDvConversion::new(false).await;
+        conversion.record_intent().await;
+        conversion.publish().await;
+        let scratch = conversion.scratch();
+        let guard = scratch.join("replacement.p81.public-proof");
+        assert!(guard.exists(), "{case}");
+        if case == "staged" {
+            std::fs::rename(&conversion.file.path, scratch.join("replacement.mkv"))
+                .expect("not published yet");
+        }
+        if case == "rolling back" {
+            std::fs::rename(&conversion.file.path, scratch.join("failed-published.mkv"))
+                .expect("taken away");
+            conversion.change_manifest(|manifest| {
+                manifest["rollback_restore"] = manifest["source"].clone();
+                manifest["rollback_reason"] = "its check failed".into();
+            });
+        }
+        assert!(conversion
+            .store
+            .delete_library(conversion.library)
+            .await
+            .expect("library removed"));
+        let guards = conversion.store.dv_recovery_guard_summary().await;
+        assert_eq!(guards.expect("guards").orphaned, 1, "{case}");
+        conversion.pass().await;
+        conversion.pass().await;
+        assert_eq!(
+            std::fs::read(scratch.join("source.p7.original")).expect("original"),
+            conversion.original,
+            "{case}"
+        );
+        assert!(guard.exists(), "{case}");
+    }
+}
+
 /// Somebody else's film at the path ends a rollback that can never happen. One
 /// that cannot be read does not.
 #[cfg(unix)]
@@ -6451,6 +6493,7 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
         file_id,
         source.to_str().expect("utf8 source"),
         &intent.guard_id,
+        jobs.coordinator.node_id(),
         &cleanup_loss,
     )
     .await

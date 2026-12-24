@@ -3348,6 +3348,7 @@ impl JobManager {
                     guard.file_id,
                     &guard.source_path,
                     &guard.guard_id,
+                    self.coordinator.node_id(),
                     &cleanup_loss,
                 )
                 .await

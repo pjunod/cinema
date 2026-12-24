@@ -85,6 +85,47 @@ impl Conversion {
             .owner
     }
 
+    async fn change_manifest(&self, change: impl FnOnce(&mut ScratchOwner)) {
+        let mut scratch = require_owned_scratch(&self.paths, &self.file, None)
+            .await
+            .expect("owned scratch");
+        change(&mut scratch.owner);
+        write_scratch_owner(&scratch.directory, &scratch.owner)
+            .await
+            .expect("manifest");
+    }
+
+    async fn remove_orphan_guard(&self) -> Result<(), String> {
+        let intent = recovery_guard_intent(&self.file)
+            .await
+            .expect("manifest")
+            .expect("intent");
+        remove_orphan_recovery_guard(
+            self.file.id,
+            self.source.to_str().expect("path"),
+            &intent.recovery_path,
+            &intent.guard_id,
+            TEST_NODE_ID,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn remove_orphan_scratch(&self) -> Result<(), String> {
+        let intent = recovery_guard_intent(&self.file)
+            .await
+            .expect("manifest")
+            .expect("intent");
+        remove_orphan_recovery_scratch(
+            self.file.id,
+            self.source.to_str().expect("path"),
+            &intent.guard_id,
+            TEST_NODE_ID,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
     /// What a worker does with a `verified` row after a restart.
     async fn resume(&self) -> Result<PublicationOutcome, String> {
         if let Ok(outcome) = self.recover().await {
@@ -566,4 +607,132 @@ async fn a_refused_exclusive_rename_moves_neither_film() {
     drop(refused);
     let outcome = conversion.publish().await.expect("published");
     conversion.finish(true, outcome, "after the refusal").await;
+}
+
+/// The move of the original is on disk, but the manifest still says staged.
+#[tokio::test]
+async fn a_stop_before_its_record_does_not_keep_the_scratch_for_ever() {
+    for case in ["retained", "retained before the commit", "quarantined"] {
+        let keep_original = case != "quarantined";
+        let conversion = Conversion::new(keep_original).await;
+        let mut outcome = conversion.publish().await.expect("published");
+        if keep_original {
+            conversion
+                .change_manifest(|owner| owner.staged = Some(true))
+                .await;
+        } else {
+            assert_eq!(conversion.manifest().await.staged, Some(true));
+            std::fs::rename(
+                &conversion.paths.staged_original,
+                conversion.paths.directory.join(DISCARD_PENDING_FILE),
+            )
+            .expect("quarantined");
+        }
+        if case != "retained before the commit" {
+            outcome = conversion.resume().await.expect(case);
+        }
+        if keep_original {
+            // Both steps settle it, and the scratch is gone once finished.
+            if case != "retained" {
+                conversion.finalize().await.expect(case);
+            }
+            assert_eq!(conversion.manifest().await.staged, Some(false), "{case}");
+        }
+        conversion.finish(keep_original, outcome, case).await;
+        if !keep_original {
+            let owner = conversion.manifest().await;
+            assert_eq!((owner.staged, owner.discard_pending), (Some(false), false));
+            conversion.remove_orphan_guard().await.expect(case);
+            conversion.remove_orphan_scratch().await.expect(case);
+            assert!(!conversion.paths.directory.exists(), "{case}");
+        }
+    }
+}
+
+/// An unfinished conversion loses its row with its library. What cannot be
+/// seen, as in a stale folder listing, still counts if the manifest says it.
+#[tokio::test]
+async fn an_orphaned_scratch_that_may_hold_the_original_is_not_deleted() {
+    for guard_removed in [false, true] {
+        for case in [
+            "staged, seen",
+            "staged",
+            "published",
+            "deletion begun, no film at the path",
+            "older manifest, rollback not finished",
+        ] {
+            let conversion = Conversion::new(false).await;
+            let guard = conversion.paths.directory.join(PUBLIC_PROOF_FILE);
+            if guard_removed {
+                // The state changes after the first of the two steps.
+                conversion.remove_orphan_guard().await.expect(case);
+            }
+            let unseen = conversion._root.path().join("unseen");
+            match case {
+                "staged, seen" => {
+                    std::fs::rename(&conversion.source, &conversion.paths.staged_original)
+                        .expect("staged");
+                }
+                _ => std::fs::rename(&conversion.source, &unseen).expect("unseen"),
+            }
+            if case != "staged" && case != "staged, seen" && !case.starts_with("deletion") {
+                std::fs::write(&conversion.source, &conversion.replacement).expect("published");
+            }
+            if !guard_removed {
+                std::fs::hard_link(&conversion.paths.replacement, &guard).expect("guard");
+            }
+            conversion
+                .change_manifest(|owner| match case {
+                    "deletion begun, no film at the path" => {
+                        owner.staged = Some(false);
+                        owner.discard_pending = true;
+                    }
+                    "older manifest, rollback not finished" => {
+                        owner.staged = None;
+                        owner.rollback_reason = Some("its check failed".to_owned());
+                        owner.rollback_restore = Some(owner.source.clone());
+                    }
+                    "staged, seen" => owner.staged = None,
+                    _ => owner.staged = Some(true),
+                })
+                .await;
+            if guard_removed {
+                conversion.remove_orphan_scratch().await.expect_err(case);
+            } else {
+                conversion.remove_orphan_guard().await.expect_err(case);
+                assert!(guard.exists(), "{case}");
+            }
+            assert!(conversion.paths.replacement.exists(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_finished_orphaned_scratch_is_removed() {
+    for case in [
+        "committed, film removed",
+        "older manifest, rolled back",
+        "never staged",
+    ] {
+        let conversion = Conversion::new(false).await;
+        if case == "committed, film removed" {
+            conversion.publish().await.expect("published");
+            conversion.finalize().await.expect("finalized");
+            std::fs::remove_file(&conversion.source).expect("removed");
+        } else {
+            conversion
+                .change_manifest(|owner| {
+                    owner.staged = Some(true);
+                    if case != "never staged" {
+                        owner.staged = None;
+                        owner.rollback_reason = Some("its check failed".to_owned());
+                        owner.rollback_restore = Some(owner.source.clone());
+                    }
+                })
+                .await;
+        }
+        conversion.remove_orphan_guard().await.expect(case);
+        conversion.remove_orphan_scratch().await.expect(case);
+        assert!(!conversion.paths.directory.exists(), "{case}");
+    }
 }

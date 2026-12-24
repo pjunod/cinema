@@ -25,7 +25,7 @@ pub use verified::{
     return_unpublished_original, rolled_back_film, verified_conversion, verified_source_change,
     FitBasis, RolledBackFilm, VerifiedConversion,
 };
-use verified::{may_hold_original, original_is_only_staged};
+use verified::{may_hold_original, original_is_only_staged, orphan_may_hold_original};
 
 #[cfg(unix)]
 use std::ffi::CString;
@@ -4544,6 +4544,7 @@ async fn retain_original_before_commit(
     context
         .bind_source(&source_parent, &retained_name, loss, "retained original")
         .await?;
+    record_retained_original(paths, context, loss).await?;
     Ok(Some(
         paths
             .retained_original
@@ -4551,6 +4552,27 @@ async fn retain_original_before_commit(
             .ok_or_else(|| "retained original path is not valid UTF-8".to_owned())?
             .to_owned(),
     ))
+}
+
+/// The original was just found under its retained name. A stop between that
+/// move and its record leaves the manifest saying that it is still staged.
+async fn record_retained_original(
+    paths: &ConversionPaths,
+    context: &mut PublicationContext,
+    loss: &CancellationToken,
+) -> Result<(), String> {
+    if context.scratch.owner.staged == Some(false)
+        || verified::original_in_scratch(paths, &context.scratch.directory)
+            .await?
+            .is_some()
+    {
+        return Ok(());
+    }
+    if loss.is_cancelled() {
+        return Err("conversion lease was lost before recording the retained original".to_owned());
+    }
+    context.scratch.owner.staged = Some(false);
+    write_scratch_owner(&context.scratch.directory, &context.scratch.owner).await
 }
 
 async fn finalize_verified_original_inner(
@@ -4572,6 +4594,7 @@ async fn finalize_verified_original_inner(
                 "verified retained original before ledger commit",
             )
             .await?;
+        record_retained_original(paths, context, loss).await?;
         return persisted_original_path(paths, context);
     }
     let scratch_directory = context.scratch.directory.clone();
@@ -4652,6 +4675,13 @@ async fn finalize_verified_original_inner(
         };
         if loss.is_cancelled() {
             return Err("conversion lease was lost before verified original deletion".to_owned());
+        }
+        // A stop just after the quarantine leaves it unrecorded. Once the file
+        // is gone, only this record tells a deletion from a missing original.
+        if !context.scratch.owner.discard_pending || context.scratch.owner.staged != Some(false) {
+            context.scratch.owner.discard_pending = true;
+            context.scratch.owner.staged = Some(false);
+            write_scratch_owner(&scratch_directory, &context.scratch.owner).await?;
         }
         let Some(public_after_unlink) = unlink_original_if_public_matches(
             &scratch_directory,
@@ -5895,17 +5925,14 @@ pub async fn remove_orphan_recovery_guard(
     if !held_identity.same_inode(scratch_identity) {
         return Err("recovery-guard scratch changed while its ownership was validated".to_owned());
     }
+    // The guard can be the last copy of the film once the original's deletion
+    // has begun, so it goes only when the scratch may go as well.
+    if let Some(why) = orphan_may_hold_original(&paths, &scratch, source, node_id, loss).await? {
+        return Err(format!(
+            "refusing to remove a recovery guard whose scratch retains an original: {why}"
+        ));
+    }
     if !logical_child_exists(&scratch.directory, PUBLIC_PROOF_FILE).await? {
-        let staged_original =
-            logical_child_exists(&scratch.directory, "source.p7.original").await?;
-        let discard_pending =
-            logical_child_exists(&scratch.directory, DISCARD_PENDING_FILE).await?;
-        if staged_original || discard_pending {
-            return Err(
-                "refusing an unmaterialized recovery guard while scratch retains an original"
-                    .to_owned(),
-            );
-        }
         // The Store intent is durable before publication creates the hard-link
         // proof. A crash in that interval may later leave an orphaned intent,
         // but it has not moved or deleted the source. Once the owned scratch
@@ -5974,6 +6001,7 @@ pub async fn remove_orphan_recovery_scratch(
     file_id: i64,
     source_path: &str,
     guard_id: &str,
+    node_id: &str,
     loss: &CancellationToken,
 ) -> Result<(), String> {
     let source = Path::new(source_path);
@@ -6024,11 +6052,9 @@ pub async fn remove_orphan_recovery_scratch(
         if logical_child_exists(&scratch.directory, PUBLIC_PROOF_FILE).await? {
             return Err("refusing to remove recovery scratch before its guard".to_owned());
         }
-        if scratch.owner.staged == Some(true)
-            || logical_child_exists(&scratch.directory, "source.p7.original").await?
-            || logical_child_exists(&scratch.directory, DISCARD_PENDING_FILE).await?
+        if let Some(why) = orphan_may_hold_original(&paths, &scratch, source, node_id, loss).await?
         {
-            return Err("refusing orphan scratch that still contains an original".to_owned());
+            return Err(format!("refusing to remove an orphan scratch: {why}"));
         }
         if loss.is_cancelled() {
             return Err("conversion lease was lost before orphan scratch quarantine".to_owned());
@@ -6075,11 +6101,15 @@ pub async fn remove_orphan_recovery_scratch(
     }
     let scratch =
         require_recovery_guard_scratch(&cleanup_paths, file_id, source_path, guard_id).await?;
-    if logical_child_exists(&scratch.directory, PUBLIC_PROOF_FILE).await?
-        || logical_child_exists(&scratch.directory, "source.p7.original").await?
-        || logical_child_exists(&scratch.directory, DISCARD_PENDING_FILE).await?
-    {
+    if logical_child_exists(&scratch.directory, PUBLIC_PROOF_FILE).await? {
         return Err("refusing non-terminal orphan recovery scratch".to_owned());
+    }
+    if let Some(why) =
+        orphan_may_hold_original(&cleanup_paths, &scratch, source, node_id, loss).await?
+    {
+        return Err(format!(
+            "refusing non-terminal orphan recovery scratch: {why}"
+        ));
     }
     let expected = scratch
         .directory
