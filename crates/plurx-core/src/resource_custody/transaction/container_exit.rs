@@ -1,11 +1,11 @@
-//! Journal half of the removal of an ended container's output.
+//! Journal half of the removal of an ended daemon's output.
 //!
 //! The rows are ordinary ones: asset events and a physical settlement, under
 //! the validation that any other writer's rows get. They carry no holder, so
 //! nothing but the caller's proof says who wrote them.
 use super::*;
 use crate::resource_custody::codec_v2 as v2;
-use crate::resource_custody::container_exit::Closure;
+use crate::resource_custody::container_exit::{finished_output, Closure};
 
 /// Write all of `closure` in one transaction, or nothing. `remove` removes the
 /// output. It runs once every row is written and accepted, and before the
@@ -35,7 +35,6 @@ pub(in crate::resource_custody) fn close(
         "SELECT manifest_json,
                 EXISTS(SELECT 1 FROM recovered_r_holders WHERE obligation_id=?1)
              OR EXISTS(SELECT 1 FROM recovered_s_holders WHERE obligation_id=?1)
-             OR EXISTS(SELECT 1 FROM retained_asset_owners WHERE obligation_id=?1)
          FROM obligations WHERE obligation_id=?1",
         [closure.obligation.as_bytes()],
         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -43,7 +42,28 @@ pub(in crate::resource_custody) fn close(
     let v2::ManifestDocument::V2(manifest) = v2::decode_manifest(&manifest)? else {
         return Err(codec::invalid());
     };
-    if graph != closure.graph
+    let kept: Option<String> = tx
+        .query_row(
+            "SELECT custody_json FROM retained_asset_owners WHERE obligation_id=?1",
+            [closure.obligation.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Finished output has a record of its transfer from the job, and only it.
+    let consistent = match &kept {
+        None => !finished_output(&manifest),
+        Some(json) => match v2::decode_retained_assets(json)? {
+            v2::RetainedAssetsDocument::V2(custody) => {
+                v2::validate_retained_assets_v2(&manifest, &custody)?;
+                finished_output(&manifest)
+                    && custody.target_obligation_id.uuid() == closure.obligation
+                    && custody.target_graph_id.uuid() == closure.graph
+            }
+            _ => false,
+        },
+    };
+    if !consistent
+        || graph != closure.graph
         || sequence != closure.prior_sequence
         || trial.is_some()
         || reowned
@@ -91,20 +111,26 @@ pub(in crate::resource_custody) fn close(
 pub(in crate::resource_custody) fn close_proven(
     storage: &mut storage::Storage,
     current: &OwnerIdentity,
-    exit: &crate::resource_custody::recovery::PositivePreviousRootExit,
+    ended: &crate::resource_custody::container_exit::Ended,
     closure: &Closure,
     remove: impl FnOnce() -> bool,
 ) -> Result<bool, CustodyError> {
+    use crate::resource_custody::container_exit::Ended;
     let proven = |tx: &Connection, witness: &storage::Witness| {
         let recovered = snapshot(tx, witness)?;
         let current = load_owner(tx, current.owner_id, witness)?;
-        Ok(exit.matches(
-            &recovered,
-            &current,
-            closure.obligation,
-            closure.graph,
-            exit.root_member_id(),
-        ) && exit.daemon_end().registered_in_order(tx))
+        let (obligation, graph) = (closure.obligation, closure.graph);
+        Ok(match ended {
+            Ended::Job(exit) => {
+                let root = exit.root_member_id();
+                exit.matches(&recovered, &current, obligation, graph, root)
+                    && exit.daemon_end().registered_in_order(tx)
+            }
+            Ended::FinishedOutput(end) => {
+                end.ended_retained_output(&recovered, &current, obligation, graph)
+                    && end.registered_in_order(tx)
+            }
+        })
     };
     #[cfg(test)]
     let proven = |tx: &Connection, witness: &storage::Witness| {

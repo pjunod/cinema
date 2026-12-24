@@ -238,7 +238,15 @@ keeps its rows unsettled, every start derives the answer again, and they still
 count toward the limit. At that limit the journal refuses new work; it always
 opens. Startup warns with the count and the limit, and
 `resource_ownership.ended_custody` in the system report shows both, because
-`unreconciled_custody` leaves these rows out.
+`unreconciled_custody` leaves these rows out. A reboot leaves two rows for each
+analysis that was running.
+
+A settlement for them needs a new format value: the audit that settles planning
+after a container's end, with an earlier boot as its proof instead of a later
+daemon of the same boot. It would name the ended and the closing daemon and the
+row's last operation, sequence and phase, and its validation would compare the
+two recorded boots. An older release refuses a journal with a value that it does
+not know, so one release has to read it before another writes it.
 
 Every proof from a later daemon relies on `.plurxd.lock`: a later daemon on the
 same data directory proves that the earlier one let go of the lock, and so
@@ -251,7 +259,7 @@ daemon that was not PID 1 proves nothing on the same boot.
 
 **Amendment, 2026-12-23 — the output of an encode or a rolling copy whose
 container ended is removed at the next start.** An indexed copy counts as an
-encode. This applies to a software root on the same boot, and only to removal:
+encode. This applies to a software root, and only to removal:
 output of the ended run is never served or continued. The old daemon must have
 been the init of the PID namespace that ended.
 
@@ -322,7 +330,29 @@ These stay held at every later start:
 | A write had already failed, a removal had an unknown result, or the output was being handed over for reuse | The record does not say what is on disk | None |
 | The process of the job was not recorded yet, or the daemon was not PID 1 | Nothing proves that every process has ended | Run the daemon as PID 1, before the crash |
 | A contained job whose daemon ended in a PID namespace that still exists | The process may be alive, and no row names its cgroup | Run the daemon as PID 1, before the crash |
-| Anything after a reboot, and finished output after a container restart | Not part of this change | None |
+| Output that an earlier start had adopted, once that daemon ended too and no daemon in its PID namespace follows | Only the end of the first owner is compared | None |
+| After a reboot: the rendition root is itself the top of a mount and the output directory is missing, or the rendition root was on a tmpfs | A disk may have another number now, so nothing says which filesystem is mounted | Make the rendition root a directory below the mount, before the reboot |
+
+**Amendment, 2026-12-24 — finished output of an ended container, and a job that
+a reboot ended, are removed too.** Finished output is what a daemon keeps for
+the next viewer once its encode is done. A daemon also keeps it when it shuts
+down in order. The next daemon imports and serves it only from the same PID
+namespace, mount namespace and mounts, which a restarted container does not
+have. Until this change such output stayed on disk, charged in full, and blocked
+a new encode at its path until the host rebooted. Now the start removes it with
+the checks above and settles it as an eviction by a live daemon does. If the
+kernel gave the new container all the old numbers, the import can still take the
+output, and this rule leaves it alone. Finished output of an earlier boot was
+already removed (`resource_custody/reboot_exit.rs`).
+
+A reboot ends every process of the boot before it, contained or not, and whether
+or not the daemon was PID 1. So an encode or a copy whose owner ran on an earlier
+boot is removed and settled in the same way. No device number is compared then,
+because a reboot may give a disk another one. The inodes and the one filesystem
+have to match. Two differences allow for a power loss, because file contents are
+not synced one by one: a recorded file may be shorter than recorded, and it may
+still have its temporary name. A file that the job had already removed and that
+the power loss brought back is a foreign entry, and holds the output.
 
 No supported action releases the charge of a job that is held for good. Do not
 edit or delete the journal to get it back.

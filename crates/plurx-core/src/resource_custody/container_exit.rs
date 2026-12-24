@@ -1,11 +1,15 @@
 //! Startup-only removal of what an encode or a rolling copy left on disk when
-//! the container of its daemon ended.
+//! the container of its daemon ended or the machine rebooted, and of finished
+//! output that such a container had kept.
 //!
-//! The old daemon was PID 1 of a PID namespace that is destroyed, so every
-//! process of the job has ended and nothing can still read or write its output.
-//! The output is only ever removed, never served or continued. A restarted
-//! container has another mount namespace, so [`Expected`] identifies the output
-//! by what a remount keeps.
+//! The old daemon was PID 1 of a PID namespace that is destroyed, or it ran on
+//! an earlier boot, so every process of the job has ended and nothing can still
+//! read or write its output. The output is only ever removed, never served or
+//! continued. A restarted container has another mount namespace, so
+//! [`Expected`] identifies the output by what a remount keeps.
+//!
+//! Finished output of an earlier boot is [`super::reboot_exit`]'s. Finished
+//! output that this daemon can adopt is left to its import (`native::adoptable`).
 //!
 //! One transaction writes the whole retirement and the settlement, and commits
 //! only once the output is gone. A second crash at any moment leaves the
@@ -25,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(target_os = "linux")]
 mod native;
 #[cfg(target_os = "linux")]
-pub(super) use native::close_previous;
+pub(super) use native::{close_previous, Ended};
 
 fn fixed_executable_binding(value: &str) -> bool {
     value
@@ -44,15 +48,15 @@ fn is_sha256(hex: &str) -> bool {
 ///
 /// An encode is bound by its rendition key. An indexed copy is bound by the
 /// digest of its command instead. That is enough only to remove its output,
-/// so only if `namespace_ended`.
+/// so only if `processes_ended`.
 pub(super) fn finite_output_is_bound(
     task: &v2::VodOutputTask,
     plan: &ScratchPlanV3,
-    namespace_ended: bool,
+    processes_ended: bool,
 ) -> bool {
     let binding = &task.source_association.recipe_source_binding;
     *binding == plan.rendition_id
-        || (namespace_ended
+        || (processes_ended
             && indexed_recovery::is_single_indexed_output(&plan.outputs)
             && is_sha256(binding))
 }
@@ -62,15 +66,15 @@ pub(super) fn finite_output_is_bound(
 /// A contained root, launched into a cgroup of its own, records neither. Its
 /// namespace is still known: a process creates children only in its own PID
 /// namespace or in one below it, and both end with the daemon that is their
-/// init. So the daemon's namespace stands for the root's, but only if
-/// `namespace_ended`. While the namespace exists the root may be alive, and no
+/// init, or with the boot. So the daemon's namespace stands for the root's, but
+/// only if `processes_ended`. Until then the root may be alive, and no
 /// row names the cgroup to look in. The executable is then the source that the
 /// root's own path names.
 pub(super) fn recorded_root<'a>(
     manifest: &'a v2::Manifest,
     root: &'a PlannedMember,
     daemon: &'a OwnerIdentity,
-    namespace_ended: bool,
+    processes_ended: bool,
 ) -> Option<(&'a str, &'a str)> {
     let (namespace, executable) = match &root.recovery {
         RecoveryMethod::TrustedFixedSoftwareSameBootV1 {
@@ -78,7 +82,7 @@ pub(super) fn recorded_root<'a>(
             executable_binding,
         } => (pid_namespace, executable_binding),
         RecoveryMethod::LiveOnly { reason }
-            if namespace_ended && reason == v2::FINITE_NATIVE_LIVE_ONLY_REASON =>
+            if processes_ended && reason == v2::FINITE_NATIVE_LIVE_ONLY_REASON =>
         {
             let executable = manifest.members.iter().find_map(|member| match member {
                 v2::MemberPlan::SourceV1 { slot, source }
@@ -111,6 +115,8 @@ pub(super) struct EndedRoot {
     pub(super) member_id: Uuid,
     pub(super) pid: u32,
     pub(super) creation_marker: u64,
+    /// It ended with its boot, not only with its PID namespace.
+    pub(super) rebooted: bool,
 }
 
 /// All that one journal transaction writes about one ended job.
@@ -120,6 +126,14 @@ pub(super) struct Closure {
     pub(super) prior_sequence: i64,
     pub(super) changes: Vec<(Id, AssetChangeV3)>,
     pub(super) settlement: v2::Settlement,
+}
+
+/// Whether a graph is only output that was kept after its producer had ended.
+pub(super) fn finished_output(manifest: &v2::Manifest) -> bool {
+    matches!(
+        manifest.members.as_slice(),
+        [v2::MemberPlan::ScratchAssetsV3 { .. }]
+    )
 }
 
 fn fresh() -> Option<Id> {
@@ -329,22 +343,28 @@ fn retire(plan: &ScratchPlanV3, fold: BootstrapFold) -> Option<Vec<(Id, AssetCha
     };
     // `Freezing`, `Frozen` and `RetirementUncertain` have no way back from
     // here. A directory step that acquires is refused by `observe_directory`.
+    let lifecycle = job.fold.state().asset.lifecycle;
     if matches!(
-        job.fold.state().asset.lifecycle,
-        ScratchLifecycleV1::Open | ScratchLifecycleV1::Retiring
+        lifecycle,
+        ScratchLifecycleV1::Open
+            | ScratchLifecycleV1::RetainedReadOnly
+            | ScratchLifecycleV1::Retiring
     ) {
         job = job.resolve_pending()?.close_readers()?;
     }
-    if job.fold.state().asset.lifecycle == ScratchLifecycleV1::Open {
-        let exact_head_before_cancellation = job.fold.state().asset.head?;
-        job = job.write(
-            fresh()?,
-            AssetEventV3::OutputV2 {
-                event: AssetEventV1::BeginProducerCancellation {
-                    exact_head_before_cancellation,
-                },
-            },
-        )?;
+    let head = job.fold.state().asset.head;
+    let begin = match lifecycle {
+        ScratchLifecycleV1::Open => Some(AssetEventV1::BeginProducerCancellation {
+            exact_head_before_cancellation: head?,
+        }),
+        // Finished output has no producer left to cancel.
+        ScratchLifecycleV1::RetainedReadOnly => Some(AssetEventV1::BeginRetirement {
+            exact_head_before_retirement: head?,
+        }),
+        _ => None,
+    };
+    if let Some(event) = begin {
+        job = job.write(fresh()?, AssetEventV3::OutputV2 { event })?;
     }
     if job.fold.state().bootstrap.phase == BootstrapPhase::SinkReady {
         job = job.remove_files()?;
@@ -366,17 +386,18 @@ fn retire(plan: &ScratchPlanV3, fold: BootstrapFold) -> Option<Vec<(Id, AssetCha
 }
 
 /// Every member of the job is closed: its process and descriptors ended with
-/// the namespace, and its output reached `head` in the terminal state.
+/// the namespace or the boot, and its output reached `head` in the terminal
+/// state. Finished output is the only member of its graph and has no `root`.
 fn settlement(
     manifest: &v2::Manifest,
-    root: &EndedRoot,
+    root: Option<&EndedRoot>,
     head: &AssetEventRefV1,
 ) -> Option<v2::Settlement> {
     let operation_id = fresh()?;
     let mut members = Vec::with_capacity(manifest.members.len());
     for member in &manifest.members {
-        let fact = match member {
-            v2::MemberPlan::SourceV1 { source, .. } => v2::ClosedFact::SourceV1 {
+        let fact = match (member, root) {
+            (v2::MemberPlan::SourceV1 { source, .. }, Some(_)) => v2::ClosedFact::SourceV1 {
                 holder_id: source.holder_id,
                 copies: source
                     .planned_copies
@@ -389,7 +410,9 @@ fn settlement(
                     })
                     .collect(),
             },
-            v2::MemberPlan::LegacyV1 { planned } if planned.member_id == root.member_id => {
+            (v2::MemberPlan::LegacyV1 { planned }, Some(root))
+                if planned.member_id == root.member_id =>
+            {
                 v2::ClosedFact::LegacyV1 {
                     fact: ClosedMemberFact {
                         member_id: planned.member_id,
@@ -397,11 +420,16 @@ fn settlement(
                         adapter_version: planned.adapter_version,
                         domain: planned.domain.clone(),
                         object_identity: format!("{}:{}", root.pid, root.creation_marker),
-                        evidence: "PID namespace of the software root and its daemon positively extinct under installation lock".into(),
+                        evidence: if root.rebooted {
+                            "kernel boot of the software root and its daemon positively ended under installation lock"
+                        } else {
+                            "PID namespace of the software root and its daemon positively extinct under installation lock"
+                        }
+                        .into(),
                     },
                 }
             }
-            v2::MemberPlan::VodOutputTaskV1 { task, .. }
+            (v2::MemberPlan::VodOutputTaskV1 { task, .. }, Some(root))
                 if task.root_member_id.uuid() == root.member_id =>
             {
                 v2::ClosedFact::VodOutputTaskDomainExtinctV1 {
@@ -412,11 +440,13 @@ fn settlement(
                     operation_id,
                 }
             }
-            v2::MemberPlan::ScratchAssetsV3 { plan, .. } => v2::ClosedFact::ScratchAssetsV3 {
-                plan: plan.clone(),
-                exact_head: head.clone(),
-                operation_id: head.operation_id,
-            },
+            (v2::MemberPlan::ScratchAssetsV3 { plan, .. }, _) => {
+                v2::ClosedFact::ScratchAssetsV3 {
+                    plan: plan.clone(),
+                    exact_head: head.clone(),
+                    operation_id: head.operation_id,
+                }
+            }
             _ => return None,
         };
         members.push(v2::MemberDisposition::Closed {
@@ -461,10 +491,11 @@ pub(super) fn restored(
 }
 
 /// The rows for `record`, or `None` to leave it held. This reads the journal
-/// only; the caller proves the end of the root and removes the output first.
+/// only; the caller proves the end of the root, or for finished output of its
+/// daemon, and removes the output first.
 pub(super) fn closure(
     record: &ObligationRecord,
-    root: &EndedRoot,
+    root: Option<&EndedRoot>,
     plan: &ScratchPlanV3,
     fold: BootstrapFold,
 ) -> Option<Closure> {
@@ -517,6 +548,9 @@ pub(super) struct Expected {
     files: BTreeMap<String, (u64, u64)>,
     /// The names that the write in flight can have on disk, and its length.
     unfinished: Option<([String; 2], u64)>,
+    /// The machine has rebooted since. That may have given every disk another
+    /// number, and a power loss may have undone what was not yet synced.
+    rebooted: bool,
 }
 
 /// Linux `major()`. The kernel gives major 0 to a filesystem without a block
@@ -526,7 +560,7 @@ fn anonymous(device: u64) -> bool {
 }
 
 impl Expected {
-    pub(super) fn new(plan: &ScratchPlanV3, fold: &BootstrapFold) -> Option<Self> {
+    pub(super) fn new(plan: &ScratchPlanV3, fold: &BootstrapFold, rebooted: bool) -> Option<Self> {
         let known = |value: &v2::NativeValue<u64>| match value {
             v2::NativeValue::Known { value } => Some(*value),
             v2::NativeValue::Unknown { .. } => None,
@@ -566,9 +600,18 @@ impl Expected {
         for file in fold.files() {
             let output = file.published?;
             let identity = (known(&file.native_object.inode)?, file.logical_len);
+            let name = output.file_name();
+            if rebooted {
+                // The rename to its name was not synced and may be undone.
+                let temporary = crate::fs_secure::publication::temporary_file_name(
+                    &name,
+                    file.creation_io_id.uuid(),
+                );
+                files.insert(temporary, identity);
+            }
             if file.temporary
                 || !plan.outputs.contains(&output)
-                || files.insert(output.file_name(), identity).is_some()
+                || files.insert(name, identity).is_some()
             {
                 return None;
             }
@@ -582,29 +625,36 @@ impl Expected {
             },
             files,
             unfinished,
+            rebooted,
         })
     }
 
     /// A block device keeps its number for as long as the machine runs, so
     /// another number is another disk. An anonymous number belongs to the mount
-    /// and may change when the container restarts.
+    /// and may change when the container restarts. After a reboot no number says
+    /// anything, and the output's own inodes have to.
     fn is_root(&self, root: &Object) -> bool {
         let (device, inode) = self.root;
         root.directory
             && root.inode == inode
-            && (root.device == device || (anonymous(root.device) && anonymous(device)))
+            && (self.rebooted
+                || root.device == device
+                || (anonymous(root.device) && anonymous(device)))
     }
 
     /// Whether a missing output directory proves that this output is gone.
     ///
-    /// It does not at the top of a mount with an anonymous device. Every btrfs
+    /// It does not at the top of a mount after a reboot, or with an anonymous
+    /// device. Every ext4 filesystem has root inode 2, and every btrfs
     /// subvolume has inode 256 there, and tmpfs, ZFS and NFS have fixed roots
     /// too. The recorded parent is always this job's own, so it does not say
     /// which filesystem is mounted now. An equal device number does not either,
     /// because the kernel reuses it. The files may still be on the other one.
     fn missing_is_removed(&self, root: &Root) -> bool {
         self.is_root(&root.object)
-            && (self.child_inode.is_none() || !anonymous(root.object.device) || !root.mount_point)
+            && (self.child_inode.is_none()
+                || !root.mount_point
+                || !(self.rebooted || anonymous(root.object.device)))
     }
 
     fn is_child(&self, root: &Object, child: &Object) -> bool {
@@ -617,10 +667,13 @@ impl Expected {
     fn is_file(&self, child: &Object, name: &str, file: &Object) -> bool {
         file.regular
             && (file.device, file.mount) == (child.device, child.mount)
-            && (self.files.get(name) == Some(&(file.inode, file.length))
-                || self.unfinished.as_ref().is_some_and(|(names, length)| {
-                    names.iter().any(|unfinished| unfinished == name) && file.length <= *length
-                }))
+            && (self.files.get(name).is_some_and(|(inode, length)| {
+                // Contents are not synced before the journal records a file.
+                file.inode == *inode
+                    && (file.length == *length || (self.rebooted && file.length < *length))
+            }) || self.unfinished.as_ref().is_some_and(|(names, length)| {
+                names.iter().any(|unfinished| unfinished == name) && file.length <= *length
+            }))
     }
 }
 

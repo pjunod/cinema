@@ -109,6 +109,7 @@ fn expected(device: u64) -> Expected {
         child_inode: Some(40),
         files: BTreeMap::from([("init.mp4".into(), (41, 900))]),
         unfinished: None,
+        rebooted: false,
     }
 }
 
@@ -118,6 +119,10 @@ impl Expected {
     pub(in crate::resource_custody) fn parts(&self) -> (Option<&[String; 2]>, bool) {
         let names = self.unfinished.as_ref().map(|(names, _)| names);
         (names, self.child_inode.is_some())
+    }
+
+    pub(in crate::resource_custody) fn names(&self) -> Vec<&str> {
+        self.files.keys().map(String::as_str).collect()
     }
 }
 
@@ -155,6 +160,57 @@ fn a_missing_output_is_removed_only_below_the_recorded_root() {
     // the same root inode, and may have been given the freed device number.
     assert!(!gone(OVERLAY, OVERLAY, 2, true));
     assert!(!gone(OVERLAY, OVERLAY + 1, 2, true));
+}
+
+/// A reboot may give a disk another number, and the number to another disk.
+#[test]
+fn after_a_reboot_the_inodes_alone_identify_the_output() {
+    let rebooted = |device| Expected {
+        rebooted: true,
+        ..expected(device)
+    };
+    let gone = |inode, mount_point| {
+        rebooted(DISK).missing_is_removed(&Root {
+            object: directory(DISK, inode),
+            mount_point,
+        })
+    };
+    for device in [DISK, DISK + 1, OVERLAY] {
+        let (root, child) = (directory(device, 2), directory(device, 40));
+        assert!(rebooted(DISK).is_child(&root, &child));
+        assert!(!rebooted(DISK).is_child(&directory(device, 3), &child));
+        assert!(!rebooted(DISK).is_child(&root, &directory(device, 39)));
+        let other_mount = Object { mount: 8, ..child };
+        assert!(!rebooted(DISK).is_child(&root, &other_mount));
+    }
+    assert!(gone(2, false));
+    assert!(!gone(3, false));
+    // Every ext4 disk has this root inode, and this may be another disk.
+    assert!(!gone(2, true));
+    assert!(expected(DISK).missing_is_removed(&Root {
+        object: directory(DISK, 2),
+        mount_point: true,
+    }));
+
+    // Contents that were not synced may be missing, but never more or other.
+    let child = directory(DISK, 40);
+    let file = |inode, length| Object {
+        directory: false,
+        regular: true,
+        inode,
+        length,
+        ..child
+    };
+    for (inode, length, before, after) in [
+        (41, 900, true, true),
+        (41, 0, false, true),
+        (41, 901, false, false),
+        (42, 900, false, false),
+    ] {
+        let file = file(inode, length);
+        assert_eq!(expected(DISK).is_file(&child, "init.mp4", &file), before);
+        assert_eq!(rebooted(DISK).is_file(&child, "init.mp4", &file), after);
+    }
 }
 
 #[test]

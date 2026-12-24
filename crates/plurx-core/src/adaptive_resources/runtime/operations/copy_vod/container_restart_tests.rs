@@ -22,7 +22,7 @@ use crate::adaptive_resources::runtime::operations::{
 };
 use crate::adaptive_resources::runtime::{daemon_owner, tests::options};
 use crate::pid_namespace_fixture::{spawn, spawn_unprivileged, Container};
-use crate::resource_custody::InstallationContext;
+use crate::resource_custody::{BootIdentity, InstallationContext};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,6 +40,9 @@ const CONTAINED: &str = "PLURX_CONTAINER_RESTART_CONTAINED";
 /// This daemon is no container's init, although the journal says that the one
 /// before it was.
 const RECORDED: &str = "PLURX_CONTAINER_RESTART_RECORDED";
+
+/// The boot that this daemon runs on. Without it, that of the test.
+const BOOT: &str = "PLURX_CONTAINER_RESTART_BOOT";
 
 fn contained() -> Option<PathBuf> {
     std::env::var_os(CONTAINED).map(PathBuf::from)
@@ -518,12 +521,15 @@ fn reopen(root: &Path) -> NodeResourceRuntime {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .expect("the first daemon");
+    let mut owner = daemon_owner(node, cluster);
+    if let Ok(boot) = std::env::var(BOOT) {
+        let BootIdentity::Known { value, .. } = &mut owner.os_boot else {
+            panic!("Linux reports its boot id");
+        };
+        *value = boot.parse().expect("a boot id");
+    }
     let mut runtime = NodeResourceRuntime::open_with_rendition_root(
-        options(
-            root,
-            daemon_owner(node, cluster),
-            InstallationContext::Existing,
-        ),
+        options(root, owner, InstallationContext::Existing),
         root.join("renditions"),
     )
     .expect("the restarted daemon opens");
@@ -1110,7 +1116,7 @@ impl Drop for Daemon {
 
 /// What the journal says about the end of the first daemon.
 #[derive(Clone, Copy, PartialEq)]
-enum Recorded {
+pub(in crate::adaptive_resources::runtime) enum Recorded {
     /// It was the init of a container, and a later container has started.
     ContainerEnded,
     /// The same, but it was not the init.
@@ -1135,7 +1141,7 @@ fn killed_daemon(writer: &str, end: Recorded) -> tempfile::TempDir {
 
 /// Replace the facts that only a real container has: the daemon's PID and the
 /// token of its namespace. Everything else is as the daemon wrote it.
-fn record(root: &Path, end: Recorded) {
+pub(in crate::adaptive_resources::runtime) fn record(root: &Path, end: Recorded) {
     let mut witness = {
         let journal = rusqlite::Connection::open(root.join("resource-custody/obligations.sqlite3"))
             .expect("custody journal");
@@ -1188,7 +1194,14 @@ fn record(root: &Path, end: Recorded) {
     let (journal, _) =
         crate::resource_custody::CustodyJournal::open(options).expect("the later container");
     journal.drain().expect("journal closed");
-    assert_ne!(row(root).0, "settled", "it is no proof for itself");
+    let held: i64 = self::journal(root)
+        .query_row(
+            "SELECT COUNT(*) FROM obligations WHERE phase!='settled'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the rows");
+    assert_eq!(held, 1, "it is no proof for itself");
 }
 
 fn restart_here(command: &mut Command) {
@@ -1304,4 +1317,52 @@ fn recorded_end_that_proves_nothing_keeps_the_output() {
         let root = killed_daemon("encode", end);
         restart_here(&mut step(root.path(), &format!("hold:{kind}")));
     }
+}
+
+/// The machine lost its power while a daemon worked. Nothing but the next boot
+/// is needed: the daemon was no container's init, and no other has started.
+#[test]
+fn a_reboot_removes_the_output_and_returns_its_charge() {
+    let boot = Uuid::new_v4().to_string();
+    for writer in [
+        "encode",
+        "encode+unfinished-write",
+        "encode+read",
+        "encode+remove-directory",
+        "copy",
+        "copy+unfinished-write",
+        "copy+read",
+        "indexed",
+        "indexed+write",
+    ] {
+        let root = killed_daemon(writer, Recorded::DaemonAlone);
+        restart_here(step(root.path(), "settle").env(BOOT, &boot));
+        only_the_bystander_is_left(root.path(), writer);
+        restart_here(step(root.path(), "replay").env(BOOT, &boot));
+    }
+}
+
+#[test]
+fn a_reboot_keeps_output_that_is_not_the_recorded_one() {
+    let boot = Uuid::new_v4().to_string();
+    for (writer, kind) in [
+        ("encode", "replaced-directory"),
+        ("encode", "replaced-root"),
+        ("indexed", "replaced-file"),
+        ("encode+write", "foreign-file"),
+    ] {
+        let root = killed_daemon(writer, Recorded::DaemonAlone);
+        restart_here(step(root.path(), &format!("hold:{kind}")).env(BOOT, &boot));
+        undo(root.path(), kind);
+        restart_here(step(root.path(), "settle").env(BOOT, &boot));
+        only_the_bystander_is_left(root.path(), kind);
+    }
+}
+
+/// The launch was armed and no process recorded, on this boot or an earlier.
+#[test]
+fn a_reboot_does_not_settle_a_job_whose_process_was_never_recorded() {
+    let root = killed_daemon("copy+unobserved", Recorded::DaemonAlone);
+    let boot = Uuid::new_v4().to_string();
+    restart_here(step(root.path(), "hold:unobserved").env(BOOT, &boot));
 }

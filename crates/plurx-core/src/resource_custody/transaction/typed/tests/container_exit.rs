@@ -439,7 +439,11 @@ impl Job {
 
     /// What the start has to find on disk, or `None` for a job it holds.
     fn expected(&self) -> Option<Expected> {
-        Expected::new(&self.plan, self.fold.as_ref().unwrap())
+        self.expected_after(false)
+    }
+
+    fn expected_after(&self, reboot: bool) -> Option<Expected> {
+        Expected::new(&self.plan, self.fold.as_ref().unwrap(), reboot)
     }
 
     /// The daemon ends here. Its container starts again.
@@ -515,6 +519,10 @@ impl Job {
     }
 
     fn closure(&self) -> Option<Closure> {
+        self.closure_after(false)
+    }
+
+    fn closure_after(&self, rebooted: bool) -> Option<Closure> {
         let snapshot = self.snapshot();
         let [record] = snapshot.obligations.as_slice() else {
             panic!("one job")
@@ -531,8 +539,9 @@ impl Job {
             member_id: self.root,
             pid: PID,
             creation_marker: MARKER,
+            rebooted,
         };
-        closure(record, &root, &self.plan, fold)
+        closure(record, Some(&root), &self.plan, fold)
     }
 
     fn close(&mut self, owner: Uuid, closure: &Closure) -> Result<(), CustodyError> {
@@ -928,6 +937,45 @@ fn a_write_in_flight_is_expected_under_its_two_names() {
             "seg00000.m4s".to_owned(),
             format!(".seg00000.m4s.{}.tmp", io_id.uuid())
         ])
+    );
+}
+
+/// A reboot writes the rows that the end of a container does, and says so in
+/// the evidence for the process.
+#[test]
+fn a_job_of_an_earlier_boot_is_retired_and_settled() {
+    for copy in [false, true] {
+        let mut job = Job::contained(copy);
+        job.publish(OutputKey::Init);
+        job.arm_publish(OutputKey::Segment { index: 0 });
+        let mut owner = init_owner("7:4026531836", 900);
+        owner.os_boot = BootIdentity::Known {
+            value: Uuid::new_v4(),
+            provider: "linux_kernel_boot_id".into(),
+            version: 1,
+        };
+        register_owner(&mut job.fixture.storage.connection, &owner).unwrap();
+        let closure = job.closure_after(true).unwrap();
+        let settlement = codec::encode(&closure.settlement).unwrap();
+        assert!(settlement.contains("kernel boot of the software root"));
+        assert!(!settlement.contains("PID namespace"));
+        job.close(owner.owner_id, &closure).unwrap();
+        let settled = job.snapshot();
+        assert!(settled.obligations.is_empty());
+        assert_eq!(settled.total, Default::default());
+    }
+}
+
+/// The rename to a file's name may be lost with the power.
+#[test]
+fn a_published_file_has_its_first_name_too_after_a_reboot() {
+    let mut job = Job::started(false);
+    let init = job.publish(OutputKey::Init);
+    let first = format!(".init.mp4.{}.tmp", init.creation_io_id.uuid());
+    assert_eq!(job.expected().unwrap().names(), ["init.mp4"]);
+    assert_eq!(
+        job.expected_after(true).unwrap().names(),
+        [first.as_str(), "init.mp4"]
     );
 }
 
