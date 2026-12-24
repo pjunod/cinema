@@ -307,7 +307,7 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
 
 internal enum class InfoTone { Plain, Muted, Changed, Ok, Warn, Bad, Info }
 
-internal enum class InfoGlyph { Play, Pause, Clock, Warning, Check, Swap, Download, Error }
+internal enum class InfoGlyph { Play, Pause, Clock, Warning, Info, Check, Swap, Download, Error }
 
 /** A glyph and its word, so status is never colour alone (reference §2). */
 /** A status word and its mark; [note] is drawn under the value on the line that shows it. */
@@ -600,11 +600,11 @@ internal fun phaseStatus(details: PlaybackInfoDetails): InfoStatus = when (detai
     InfoPhase.Failed -> InfoStatus("Failed", InfoGlyph.Error, InfoTone.Bad)
 }
 
-/** The badge's glyph and colour role for each method word (design §3.1: ok, info, warn, ok). */
+/** The badge's glyph and colour role for each method word (design §3.1: ok, info, info, ok), as [tv.plurx.app.ui.PlaybackMethodBadge] draws them. */
 internal fun methodStatus(method: InfoMethod): InfoStatus = when (method) {
     InfoMethod.DirectPlay -> InfoStatus(method.label, InfoGlyph.Check, InfoTone.Ok)
     InfoMethod.DirectStream -> InfoStatus(method.label, InfoGlyph.Swap, InfoTone.Info)
-    InfoMethod.Transcode -> InfoStatus(method.label, InfoGlyph.Warning, InfoTone.Warn)
+    InfoMethod.Transcode -> InfoStatus(method.label, InfoGlyph.Info, InfoTone.Info)
     InfoMethod.Offline -> InfoStatus(method.label, InfoGlyph.Download, InfoTone.Ok)
 }
 
