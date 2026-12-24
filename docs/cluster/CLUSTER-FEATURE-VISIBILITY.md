@@ -29,7 +29,7 @@ Prometheus label values.
 | `replica_reads` | Local catalogue reads | setting | `local`, `leader_fallback` |
 | `clock_guard` | Clock guard | enforced | `refused` |
 | `job_distribution` | Background job distribution | always | `done`, `failed` |
-| `livetv_ownership` | Live TV ownership | always | `owned` (gauge), `no_tuner` state |
+| `livetv_workers` | Live TV channel workers | Live TV enabled | `started`, `refused`, `failed`; `active` gauge |
 | `activity_aggregation` | Activity aggregation | always | `reported`, `unreachable` |
 
 An `admission_refused` detail names what refused: the node's Unknown
@@ -44,7 +44,7 @@ to this table first.
 *Settings.* `toggle` features read their setting: `remote_placement` (media
 pool remote placement), `session_takeover` (the takeover setting, which also
 needs remote placement), `shared_subtitles` (stored subtitle sources),
-`replica_reads` (bounded replica reads) and `livetv_ownership` (Live TV
+`replica_reads` (bounded replica reads) and `livetv_workers` (Live TV
 enabled). `clock_guard` is `enforced`, enabled while enforcement is on. Every
 other feature is `always`. A setting that is off makes the cell `off`.
 
@@ -93,9 +93,36 @@ Where the rest are recorded:
   is off is not a fallback and is not counted. Clock refusals are enforced
   ones only; one ring entry names each batch's cause and size.
   `replica_reads` is `not_applicable` without a replicated reader (SQLite).
-- `livetv_ownership` is a gauge, not an event: on the owner node the cell is
-  `working` when the device was last proved and `cannot_admit` when it was
-  not; on every other node it is `not_applicable`.
+- `livetv_workers`: Live TV has no single owner node. Each start picks a
+  channel worker (`select_start_worker`), so every node is a possible worker
+  and the row applies on every node. The row counts starts only, on the worker
+  that took them, and each once: a session counts its own start when it
+  publishes or ends (`record_session_start`), so waiters that left and replays
+  do not change the count, and `LiveTvManager::start_local` counts an attempt
+  that got no session. `started`; `refused` for a full tuner or encoder
+  (`tuner_capacity`, `encoder_capacity`, `tuner_unavailable`); `failed` for a
+  device, stream, startup or codec failure (the node's FFmpeg or FFprobe is
+  missing or cannot decode the channel), and for a start abandoned unpublished
+  once out of time (15 s with nothing from the tuner, otherwise 19 s, just
+  inside the 20 s a relayed start is given). Device reads made for anything
+  else (lineup, peer probes, recordings, readiness checks) are not counted: a
+  read has no success outcome here, and the device's reachability is
+  `plurx_live_tv_device_ready`. Not counted either
+  (`LiveTvError::worker_outcome`): the caller's mistakes and settings races
+  (malformed request, unknown or DRM channel, Live TV off, stale capability,
+  settings conflict, a player that claims no route the channel can take), a
+  start whose settings could not be read, a viewer who left early, and a start
+  that was not this worker's to take (`owner_unavailable`: another worker's,
+  the serving fence, the Live TV authority unavailable, the node yielding to
+  protected playback). The tuners are shared by every worker, so a `refused`
+  start can mean other nodes hold them all; with no success in the window it
+  still reads `cannot_admit` and raises the page banner, as for any feature.
+  The cell carries `active`, the tuner connections the node holds now
+  (`plurx_live_tv_transports`): held streams lift `idle` to `working` and
+  `cannot_admit` to `refusing_some`, never lower a state. Until 2026-12-05
+  this row was `livetv_ownership`, a gauge of the single-owner model removed
+  on 2026-09-25: it read every node as owner and showed `cannot_admit`
+  wherever the 30-second device-snapshot cache had expired.
 
 Existing `RemotePlacementOutcome::Failed` is split: admission refusals become
 `AdmissionRefused`; the rest stay `Failed` (exported as `failed`, shown as
@@ -151,7 +178,9 @@ only). One-voter mode answers with its own node only and does no peer polling.
 ```
 
 `outcomes` are counters since process start; `outcomes_window` are the same
-counters over the last `window_seconds`. A node that did not answer appears
+counters over the last `window_seconds`. `active`, present only for a feature
+with a gauge (`livetv_workers`) while it is enabled, is the work the node
+carries now. A node that did not answer appears
 with `reachable: false` and no feature cells; the UI shows "Not reporting",
 never a guess. `state` is one of `cannot_admit`, `working`, `idle`,
 `refusing_some`, `falling_back`, `off`, `not_applicable`, `not_reporting`,
