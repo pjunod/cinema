@@ -970,7 +970,7 @@ test("a cluster shows one account row for every server and one row per server de
 test("an unreachable key keeper and stranded records read plainly and a record is discarded after confirmation",async()=>{
  let stranded=[{invitation_id:id,created_at_ms:1000n,tailnet:"old.ts.net",devices:["alpha.old.ts.net"]}];
  const h=clusterHarness([nodeRow("node-a","alpha")],async(path,options)=>{
-  if(options.method==="DELETE"){stranded=[];return new Response(null,{status:204});}
+  if(options.method==="DELETE"){stranded=[];return reply({discarded:true});}
   if(path.endsWith("/sharing/status"))return reply({listener:"listening",node_id:"node-b"});
   if(path.endsWith("/network-authorization"))return reply(clusterStatus("node-b",{stranded}).network_authorization);
   return listReply(path)||reply({manifest:null});
@@ -987,4 +987,53 @@ test("a server without the server list keeps the earlier cluster card",async()=>
  const h=harness(async()=>new Response("",{status:404}));h.c.SERVER={cluster_enabled:true};
  h.m.panel({...h.data,sharingStatus:readyStatus()});await loadNodes(h);
  assert.doesNotMatch(h.element.innerHTML,/Servers in this cluster/);assert.match(h.element.innerHTML,/shared by the whole cluster/);assert.match(h.element.innerHTML,/Invites to other Tailscale accounts/);
+});
+
+const buttonDisabled=(html,label)=>new RegExp('<button[^>]* disabled[^>]*>'+label+'</button>').test(html);
+const downStatus=(authorization,setup={})=>({...clusterStatus("node-c",authorization),host_setup:{state:"tailscale_missing",checked_at_ms:Date.now(),...setup}});
+async function clusterPage(nodes,status){const h=clusterHarness(nodes);h.m.panel({...h.data,sharingStatus:status});await loadNodes(h);return h;}
+
+test("a cluster creates invitations through any ready server while accepting needs this one",async()=>{
+ const h=await clusterPage([nodeRow("node-c","gamma",{is_self:true,setup_state:"tailscale_missing",tailscale_online:null,tailscale:null}),nodeRow("node-a","alpha")],downStatus());
+ let html=h.element.innerHTML;
+ assert.equal(buttonDisabled(html,"Create invitation"),false);assert.equal(buttonDisabled(html,"Accept invitation"),true);
+ assert.match(html,/needs Tailscale connected on this server\. Open alpha to do that\./);
+ const none=await clusterPage([nodeRow("node-a","alpha",{tailscale_online:false})],downStatus());
+ assert.equal(buttonDisabled(none.element.innerHTML,"Create invitation"),true);
+ const unknown=clusterHarness([]);const before=unknown.m.panel({...unknown.data,sharingStatus:downStatus()});assert.equal(buttonDisabled(before,"Create invitation"),true);
+ const alone=harness();assert.equal(buttonDisabled(alone.m.panel({...alone.data,sharingStatus:downStatus()}),"Create invitation"),true);
+});
+test("an unsigned device never asks for a second account link in a cluster that has one",async()=>{
+ const link="https://login.tailscale.com/a/abc",setup={state:"node_sign_in_required",own_node:true,sign_in_url:link};
+ const nodes=[nodeRow("node-a","alpha")];
+ const up=(await clusterPage(nodes,downStatus({},setup))).element.innerHTML;
+ assert.match(up,/alpha, the server that keeps the key, signs this server's device in by itself\. This usually takes under a minute\./);assert.doesNotMatch(up,/Link your Tailscale account/);assert.match(up,/Or <a href="https:\/\/login\.tailscale\.com\/a\/abc"/);
+ const gone=(await clusterPage(nodes,downStatus({holder_reachable:false},setup))).element.innerHTML;
+ assert.match(gone,/alpha, the server that keeps the key, can't be reached, so it can't sign/);assert.doesNotMatch(gone,/Link your Tailscale account/);assert.match(gone,/You can <a href=/);
+ const none=(await clusterPage(nodes,downStatus({configured:false,holder_node_id:null,holder_reachable:false},setup))).element.innerHTML;
+ assert.match(none,/Link your Tailscale account/);assert.match(none,/Not set up\. Only needed/);assert.doesNotMatch(none,/keeps the key, can't be reached/);
+});
+test("an unreachable server takes a name the app already holds and otherwise shows its id",async()=>{
+ const gone=nodeRow("node-b","node-b",{reachable:false,holds_key:null,setup_state:null,tailscale_online:null,tailscale:null});
+ const h=await clusterPage([gone],clusterStatus("node-a",{holder_node_id:"node-b",holder_reachable:false}));
+ assert.match(h.element.innerHTML,/<h4>node-b /);assert.match(h.element.innerHTML,/node-b, the server that keeps the key/);
+ vm.runInContext("SETTINGS_DATA.cluster={nodes:[{node_id:'node-b',hostname:'beta'}]};sharingPaint()",h.c);
+ assert.match(h.element.innerHTML,/<h4>beta /);assert.match(h.element.innerHTML,/beta, the server that keeps the key/);assert.equal(h.requests.length,1);
+});
+test("an unreadable cluster answer is not reported as not set up",async()=>{
+ const h=harness(async(path)=>path.endsWith("/network-authorization")?reply({code:"sharing_authority_unavailable",message:"sharing authority unavailable"},503):path.endsWith("/sharing/status")?reply({node_id:"node-a",listener:"listening",host_setup:{state:"ready",tailscale_online:true,checked_at_ms:BigInt(Date.now())}}):listReply(path)||reply({manifest:null}));
+ const status=await h.m.read("/sharing/status"),html=h.m.panel({...h.data,sharingStatus:status});
+ assert.match(html,/Could not be checked right now/);assert.doesNotMatch(html,/Not set up\./);
+});
+test("stranded device names show and each refused discard reads plainly",async()=>{
+ const stranded=[{invitation_id:id,created_at_ms:1000n,tailnet:null,devices:[{id:"dev-1",name:"alpha.old.ts.net"},{id:"dev-2",name:null}]}];
+ for(const [status,code,text] of [[404,"sharing_not_found",/already gone/],[409,"sharing_network_not_stranded",/so it was kept/],[409,"sharing_network_authorization_required",/can’t be reached, so the record was kept/],[503,"sharing_authority_unavailable",/store is away/]]){
+  const h=clusterHarness([nodeRow("node-a","alpha")],async(path,options)=>options.method==="DELETE"?reply({code,message:"store is away"},status):path.endsWith("/sharing/status")?reply({node_id:"node-a",listener:"listening"}):path.endsWith("/network-authorization")?reply(clusterStatus("node-a",{stranded}).network_authorization):listReply(path)||reply({manifest:null}));
+  h.m.panel({...h.data,sharingStatus:clusterStatus("node-a",{stranded})});await loadNodes(h);assert.match(h.element.innerHTML,/alpha\.old\.ts\.net, dev-2/);
+  await vm.runInContext("sharingDiscardStranded('"+id+"')",h.c);assert.match(h.m.state().error,text,code);assert.doesNotMatch(h.element.innerHTML,/Record discarded/);
+ }
+});
+test("a read worker's refusal of a change is readable",async()=>{
+ const h=harness(async()=>reply({code:"learner_route_ineligible",message:"this non-voting learner serves only bounded catalogue reads"},503));
+ await assert.rejects(h.m.request("/sharing/invitations",{method:"POST",body:{}}),/non-voting read worker, so it can’t change sharing\. Open a voting server/);
 });

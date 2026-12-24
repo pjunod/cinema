@@ -160,7 +160,7 @@ async function sharingRequest(path,{method="GET",body=null,capture=sharingCaptur
   if(res.status===204)return null;
   let data;try{data=await sharingBody(res,limit,capture);}catch(error){if(!res.ok&&sharingCurrent(capture))Object.assign(error,{status:res.status});throw error;}
   if(!sharingCurrent(capture))throw new Error("Sharing authorization changed");
-  if(!res.ok){const diagnosis=sharingDiagnosis(data?.diagnosis);const message=diagnosis?[diagnosis.summary,diagnosis.next_step].filter(Boolean).join(" "):data?.code==="sharing_peer_unavailable"?"Could not verify the source Cinema’s private connection. Check both Cinemas’ Sharing setup status. If the source addresses or certificate changed, create a fresh invitation.":typeof data?.message==="string"?data.message:typeof data?.error==="string"?data.error:"Sharing request refused. Reload before trying again.";const error=new Error(message);Object.assign(error,{status:res.status,code:data?.code,diagnosis});throw error;}
+  if(!res.ok){const diagnosis=sharingDiagnosis(data?.diagnosis);const message=data?.code==="learner_route_ineligible"?"This server is a non-voting read worker, so it can’t change sharing. Open a voting server to do this.":diagnosis?[diagnosis.summary,diagnosis.next_step].filter(Boolean).join(" "):data?.code==="sharing_peer_unavailable"?"Could not verify the source Cinema’s private connection. Check both Cinemas’ Sharing setup status. If the source addresses or certificate changed, create a fresh invitation.":typeof data?.message==="string"?data.message:typeof data?.error==="string"?data.error:"Sharing request refused. Reload before trying again.";const error=new Error(message);Object.assign(error,{status:res.status,code:data?.code,diagnosis});throw error;}
   return data;
 }
 async function sharingManagementRead(path,capture=sharingCapture()){
@@ -284,7 +284,18 @@ function sharingCheckHTML(kind,label,text,detail=""){
   return `<li class="sharing-check sharing-check-${kind}"><span class="sharing-check-mark" aria-hidden="true">${mark}</span><span class="sharing-check-text"><strong>${esc(label)}:</strong> ${esc(text)}${detail}</span></li>`;
 }
 function sharingClustered(){return typeof SERVER!=="undefined"&&!!SERVER?.cluster_enabled;}
-function sharingNodeName(nodes,id){const n=(nodes||[]).find(r=>r.node_id===id);return typeof n?.name==="string"&&n.name?n.name:"";}
+// An unreachable server is listed under its id. Use a roster another page has
+// already read, never a new request; the app shows an unnamed node by its id.
+function sharingRosterName(id){
+  const roster=typeof SETTINGS_DATA!=="undefined"?SETTINGS_DATA.cluster?.nodes:null;
+  const activity=typeof ACTIVITY_DATA!=="undefined"?ACTIVITY_DATA.detail?.node_hostnames||ACTIVITY_DATA.overview?.node_hostnames:null;
+  const name=(Array.isArray(roster)?roster.find(r=>r?.node_id===id)?.hostname:null)||activity?.[id];
+  return typeof name==="string"?name:"";
+}
+function sharingNodeName(nodes,id){
+  const n=(nodes||[]).find(r=>r.node_id===id),own=typeof n?.name==="string"&&n.name!==id?n.name:"";
+  return own||sharingRosterName(id)||(n?id:"");
+}
 // In a cluster there is one account link, and every server answers for it with
 // the same facts, so this row reads the same wherever the page is opened.
 function sharingAccountCheck(status,busy,cluster=null){
@@ -292,8 +303,8 @@ function sharingAccountCheck(status,busy,cluster=null){
   const link=t=>` <button type="button" class="linkbtn" onclick="sharingOpen('network')"${busy?" disabled":""}>${esc(t)}</button>`;
   if(!known)return {kind:"wait",html:sharingCheckHTML("wait",label,"Could not be checked right now"+(status?.network_authorization_error?" ("+status.network_authorization_error+")":""))};
   const keeper=cluster&&typeof a.holder_node_id==="string"?sharingNodeName(cluster.nodes,a.holder_node_id)||"one server in this cluster":"";
-  if(keeper&&a.holder_reachable===false){const name=sharingNodeName(cluster.nodes,a.holder_node_id)||"One server in this cluster";return {kind:"bad",html:sharingCheckHTML("bad",label,name+", the server that keeps the key, can't be reached. Invitations to other Tailscale accounts wait until it is back. Existing shares keep working.",link("Update key"))};}
   if(!a.configured)return {kind:"wait",html:sharingCheckHTML("wait",label,"Not set up. Only needed when the other person has their own Tailscale account.",link("Link account"))};
+  if(keeper&&a.holder_reachable===false){const name=sharingNodeName(cluster.nodes,a.holder_node_id)||"One server in this cluster";return {kind:"bad",html:sharingCheckHTML("bad",label,name+", the server that keeps the key, can't be reached. Invitations to other Tailscale accounts wait until it is back. Existing shares keep working.",link("Update key"))};}
   const problem=a.observation_error==="sharing_network_rate_limited"?"Tailscale is limiting this account's requests for now; Cinema checks again shortly.":a.observation_error==="sharing_network_authorization_required"?"Tailscale refused the saved API key. It may have expired.":a.observation_error?"The Tailscale account check failed ("+String(a.observation_error).replaceAll("_"," ")+").":a.last_error?"Removing ended Tailscale shares is failing ("+String(a.last_error).replaceAll("_"," ")+"); Cinema retries every 30 seconds.":"";
   const kept=keeper?" · the key is kept on "+keeper:"";
   return problem?{kind:"bad",html:sharingCheckHTML("bad",label,problem,link("Update key"))}:{kind:"ok",html:sharingCheckHTML("ok",label,"Ready · your Tailscale account is linked"+(typeof a.tailnet==="string"?" ("+a.tailnet+")":"")+kept,link("Update key"))};
@@ -304,7 +315,7 @@ function sharingStrandedHTML(s){
   const all=s.status?.network_authorization?.stranded;
   const rows=(Array.isArray(all)?all:[]).filter(r=>r&&sharedCatalogueUuid(r.invitation_id)).slice(0,64).map(r=>{
     const id=r.invitation_id,made=new Date(Number(r.created_at_ms));
-    const devices=(Array.isArray(r.devices)?r.devices:[]).filter(d=>typeof d==="string").slice(0,4);
+    const devices=(Array.isArray(r.devices)?r.devices:[]).slice(0,4).map(d=>typeof d==="string"?d:typeof d?.name==="string"&&d.name?d.name:typeof d?.id==="string"?d.id:"").filter(Boolean);
     const sub=esc([Number(r.created_at_ms)>0&&!Number.isNaN(made.getTime())?"Created "+made.toLocaleDateString([], {month:"short",day:"numeric",year:"numeric"}):"",typeof r.tailnet==="string"&&r.tailnet?"made under the Tailscale account "+r.tailnet:"",devices.join(", ")].filter(Boolean).join(" · "));
     const mark='<span class="shared-source-mark sx-mark-plain" aria-hidden="true">!</span>',title="Old Tailscale share record";
     if(sharingConfirming("stranded",id))return sharingRowHTML(mark,title,"",sub,"",sharingConfirmHTML("<strong>Discard this record?</strong> Cinema stops tracking it. This does not remove the share from Tailscale; check that account's admin console.","Discard record",`sharingDiscardStranded('${id}')`),"sx-deleting");
@@ -312,12 +323,18 @@ function sharingStrandedHTML(s){
   });
   return rows.length?`<div class="sx-list">${rows.join("")}</div>`:"";
 }
+const SHARING_DISCARD_REFUSED=Object.freeze({sharing_not_found:"That record is already gone.",sharing_network_not_stranded:"Cinema can act on this record again, so it was kept.",sharing_network_authorization_required:"The server that keeps the key can’t be reached, so the record was kept. Try again when it is back."});
 async function sharingDiscardStranded(id){
   await sharingWork(async(s)=>{
-    const c=s.requestCapture;
-    await sharingRequest("/sharing/network-authorization/stranded/"+sharingUUID(id),{method:"DELETE",capture:c});
-    s.confirm=null;s.flash="Record discarded.";
-    try{s.status=await sharingManagementRead("/sharing/status",c);}catch(_){s.flash+=" The status refreshes by itself shortly.";}
+    const c=s.requestCapture,reread=async()=>{s.status=await sharingManagementRead("/sharing/status",c);};
+    try{await sharingRequest("/sharing/network-authorization/stranded/"+sharingUUID(id),{method:"DELETE",capture:c});}
+    catch(error){
+      const plain=SHARING_DISCARD_REFUSED[error.code];if(!plain)throw error;
+      s.confirm=null;try{await reread();}catch(_){/* The next refresh shows it. */}
+      throw new Error(plain);
+    }
+    s.confirm=null;s.error="";s.flash="Record discarded.";
+    try{await reread();}catch(_){s.flash+=" The status refreshes by itself shortly.";}
   });
 }
 // Every server's own Tailscale device. Read at most every 30 seconds, off the
@@ -344,7 +361,7 @@ function sharingNodeShare(status,dns){
 }
 const SHARING_NODE_SETUP=Object.freeze({ready:"Ready for other Cinemas to reach",pending:"Still setting up",disabled:"Sharing is off on this server",tailscale_missing:"Tailscale isn't installed",sign_in_required:"Tailscale needs sign-in",node_sign_in_required:"Cinema's Tailscale device needs sign-in",permission_required:"Cinema isn't allowed to configure Tailscale",port_conflict:"Other Cinemas can't reach it: port 32443 is in use",native_setup_required:"Private forwarding isn't set up",tailnet_locked:"Waiting for a Tailnet Lock signature",unavailable:"Tailscale setup could not be checked"});
 function sharingNodeRowHTML(s,n){
-  const name=typeof n.name==="string"&&n.name?n.name:"Unnamed server",self=n.is_self===true?sharingPill("This page","acc"):"";
+  const name=sharingNodeName([n],n.node_id)||"Unnamed server",self=n.is_self===true?sharingPill("This page","acc"):"";
   const keeps=n.holds_key===true?sharingPill("Keeps the account key"):"",mark=sharingMarkHTML(name,n.node_id);
   if(n.reachable===false)return sharingRowHTML(mark,name,[self,sharingPill("Could not be reached","warn"),keeps].join(" "),"This server could not be reached, so its Tailscale details are unknown.","");
   const t=n.tailscale&&typeof n.tailscale==="object"?n.tailscale:null,dns=typeof t?.dns_name==="string"?t.dns_name:"",ipv4=typeof t?.ipv4==="string"?t.ipv4:"";
@@ -355,6 +372,7 @@ function sharingNodeRowHTML(s,n){
   const message=state!=="ready"&&typeof n.message==="string"&&n.message?`<p>${esc(n.message)}</p>`:"";
   return sharingRowHTML(mark,name,[self,online,keeps].join(" "),esc([device,reach,sharingNodeShare(s.status,dns)].filter(Boolean).join(" · ")),"",message);
 }
+function sharingReadyNodes(s){return sharingClustered()&&!s.nodesUnsupported?(s.nodes||[]).filter(n=>n.reachable!==false&&n.setup_state==="ready"&&n.tailscale_online===true):[];}
 function sharingNodesHTML(s){
   if(!s.nodes)return `<p class="hint" role="status">${s.nodesError?"The list of servers could not be read right now.":"Checking the servers in this cluster…"}</p>`;
   return `<div class="sx-list">${s.nodes.map(n=>sharingNodeRowHTML(s,n)).join("")}</div>`;
@@ -389,6 +407,14 @@ function sharingTailscaleModel(status,busy=false,cluster=null){
   if(phase==="sign_in_required")return steps("Nobody can reach your shared libraries and libraries shared with you are unavailable. Nothing is deleted.",[`Open the Tailscale app on <strong>${esc(host)}</strong>.`,"Sign in.","Come back here. Cinema finishes its setup by itself and this page updates within 30 seconds."],"Not connected. Tailscale is signed out on this computer.");
   if(phase==="node_sign_in_required"){
     const link=typeof setup?.sign_in_url==="string"&&/^https:\/\/login\.tailscale\.com\/[^\s"<>]+$/.test(setup.sign_in_url)?setup.sign_in_url:"";
+    const a=status?.network_authorization;
+    if(cluster&&a?.configured===true&&typeof a.holder_reachable==="boolean"){
+      // The key already exists: linking it here again would only move it.
+      const name=sharingNodeName(cluster.nodes,a.holder_node_id),keeper=a.holder_node_id===a.node_id?"This server, which keeps the key,":name?esc(name)+", the server that keeps the key,":"The server that keeps the key";
+      const manual=link?`<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">sign Cinema's device in to Tailscale</a> yourself, as the same Tailscale user that owns your other Cinema devices.`:"";
+      const list=a.holder_reachable?[keeper+" signs this server's device in by itself. This usually takes under a minute.",manual?"Or "+manual:""]:[keeper+" can't be reached, so it can't sign this server's device in.",manual?"You can "+manual:"Wait a few seconds for a sign-in link to appear here."];
+      return steps("Cinema joins Tailscale as its own device."+(detail?" <span class=\"muted\">"+esc(detail)+"</span>":""),[...list,"This page updates within 30 seconds."].filter(Boolean),"Not connected. Cinema's Tailscale device isn't signed in yet.");
+    }
     const linkAccount=`<button type="button" class="linkbtn" onclick="sharingOpen('network')"${busy?" disabled":""}>Link your Tailscale account</button>`;
     return steps("Cinema joins Tailscale as its own device. It needs nothing on the Docker host, only one sign-in."+(detail?" <span class=\"muted\">"+esc(detail)+"</span>":""),[linkAccount+" with an API key. Cinema then signs its device in by itself and keeps it signed in.",link?`Or <a href="${esc(link)}" target="_blank" rel="noopener noreferrer">sign Cinema's device in to Tailscale</a> yourself, as the same Tailscale user that owns your other Cinema devices.`:"Or wait a few seconds for a sign-in link to appear here.","This page updates within 30 seconds."],"Not connected. Cinema's Tailscale device isn't signed in yet.");
   }
@@ -440,9 +466,12 @@ function sharingConfirming(kind,id){const c=SHARING_MANAGEMENT?.confirm;return !
 // An editor belongs to a row by identity, not object: a reload replaces it.
 function sharingEditorIn(modes,row){const e=SHARING_MANAGEMENT?.editor,key=r=>r?.import?.id??r?.grant?.id;return !!e&&modes.includes(e.mode)&&(row===undefined||key(e.row)===key(row));}
 function sharingInvitationsHTML(s,blocked){
-  const disabled=s.busy||blocked;
-  const tools=sharingButton("Create invitation","sharingOpen('invite')",disabled||sharingEditorIn(["invite"]),"primary sm")+sharingButton("Accept invitation","sharingOpen('import')",disabled||sharingEditorIn(["import"]));
-  let body=blocked?'<p class="hint sx-blocked">Creating and accepting invitations needs Tailscale connected. See the status above.</p>':"";
+  // A created invitation carries the cluster's published addresses, so any
+  // ready server is enough; accepting one still needs this server connected.
+  const ready=sharingReadyNodes(s),createBlocked=blocked&&!ready.length;
+  const tools=sharingButton("Create invitation","sharingOpen('invite')",s.busy||createBlocked||sharingEditorIn(["invite"]),"primary sm")+sharingButton("Accept invitation","sharingOpen('import')",s.busy||blocked||sharingEditorIn(["import"]));
+  const other=ready.find(n=>n.is_self!==true)||ready[0];
+  let body=!blocked?"":createBlocked?'<p class="hint sx-blocked">Creating and accepting invitations needs Tailscale connected. See the status above.</p>':`<p class="hint sx-blocked">Accepting or approving an invitation needs Tailscale connected on this server. Open ${esc(sharingNodeName([other],other.node_id)||"a ready server")} to do that.</p>`;
   if(sharingEditorIn(["invite","import","repair"]))body+=`<div class="sx-panel">${sharingEditorHTML(s.editor)}</div>`;
   if(s.invitation)body+=sharingQRResultHTML(s);
   const rows=[];
