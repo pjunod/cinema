@@ -3728,14 +3728,15 @@ mod tests {
     /// is not offered to a new viewer, and any other difference still refuses.
     #[tokio::test]
     async fn a_copy_sealed_without_its_layout_only_resumes_an_issued_session() {
-        let (temp, old, rendition, facts) = durable_fixture().await;
-        let path = old
+        let (temp, old, rendition, mut facts) = durable_fixture().await;
+        let directory = old
             .shared
             .retained_artifacts
             .acquire_expected(&facts, &rendition)
             .expect("artifact")
             .directory
-            .join(super::super::retained_manifest::MANIFEST_NAME);
+            .clone();
+        let path = directory.join(super::super::retained_manifest::MANIFEST_NAME);
         drop(old);
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).expect("manifest")).expect("JSON");
@@ -3746,6 +3747,13 @@ mod tests {
             .expect("a copy records its layout");
         std::fs::write(&path, serde_json::to_vec(&manifest).expect("encode"))
             .expect("manifest of the older build");
+        // The older build issued the identity of the manifest it sealed.
+        facts.output_identity = hex::encode(
+            super::super::retained_manifest::ArtifactManifest::read(&directory)
+                .expect("older manifest")
+                .seal()
+                .expect("older seal"),
+        );
         let requested = rendition.recipe.retained_logical.clone();
         let mut shifted = serde_json::to_value(&requested).expect("logical");
         shifted["audio_offset_ms"] = serde_json::json!(250);
