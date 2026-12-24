@@ -506,88 +506,140 @@ mod tests {
         assert_eq!(with_genres(&store, &ids).await, 3);
     }
 
-    /// The acceptance case: kill a pass mid-run and the next one picks up
-    /// where it stopped.
-    ///
-    /// Proved by request accounting rather than by timing — every title is
-    /// fetched exactly ONCE across both passes. A backfill that restarted
-    /// would still end up correct, and would still look correct in every
-    /// assertion about stored genres; the only visible difference is that it
-    /// paid TMDB twice for the first half, which on a real catalogue is the
-    /// difference between finishing and being rate-limited.
-    #[tokio::test]
-    async fn an_interrupted_backfill_resumes_instead_of_restarting() {
-        const TITLES: i64 = 8;
-        let (store, ids) = seed(TITLES).await;
-        let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
-        // The provider holds its fourth answer back the first time it is asked,
-        // so the pass is cut at a request rather than at a point on the clock:
-        // a loaded machine cannot finish none of the titles, or all of them.
-        const HELD_REQUEST: usize = 4;
-        let reached = Arc::new(tokio::sync::Notify::new());
-        let base = serve(
-            details_mock(hits.clone(), false).layer(axum::middleware::from_fn({
-                let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let reached = reached.clone();
-                move |request: axum::extract::Request, next: axum::middleware::Next| {
-                    let nth = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    let reached = reached.clone();
-                    async move {
-                        let response = next.run(request).await;
-                        if nth == HELD_REQUEST {
-                            reached.notify_one();
-                            std::future::pending::<()>().await;
-                        }
-                        response
-                    }
-                }
-            })),
-        )
-        .await;
-        let tmdb = TmdbClient::new("k").with_base(&base, &base);
-        let anilist = AniListClient::new();
-
-        // Drop the pass mid-flight. This is a crash: the future is cancelled
-        // at whatever await it is on, with no chance to tidy up — which is
-        // exactly why progress has to be durable per title rather than
-        // written at the end.
-        tokio::select! {
-            _ = backfill_pass(&store, Some(&tmdb), &anilist, Duration::ZERO) => {
-                panic!("the pass must have been cut short")
-            }
-            () = reached.notified() => {}
-        }
-
-        let cursor: i64 = store
+    async fn stored_cursor(store: &SqliteStore) -> Option<i64> {
+        store
             .get_setting(keys::GENRE_BACKFILL_CURSOR)
             .await
             .expect("setting")
-            .expect("a cursor must be stamped before the pass ends")
-            .parse()
-            .expect("numeric cursor");
-        // The cursor is the durable resume point. Cancellation can also land
-        // in the small window after the next title's genres are stored but
-        // before its cursor stamp lands. In that case the store is one title
-        // ahead of the cursor, and the resume query correctly skips that
-        // already-patched title instead of fetching it again.
-        let done_first = ids
-            .iter()
-            .position(|id| *id == cursor)
-            .expect("the cursor names one of the seeded items")
-            + 1;
-        assert!(
-            done_first >= 1 && (done_first as i64) < TITLES,
-            "the interruption must land mid-run, not before or after it: \
-             {done_first} of {TITLES} done, cursor {cursor}"
-        );
-        let stored_first = with_genres(&store, &ids).await;
-        assert!(
-            (done_first..=done_first + 1).contains(&stored_first),
-            "every title behind the cursor has its genres, and at most the \
-             one being stamped may be ahead of it: cursor covers {done_first}, \
-             store has {stored_first}"
-        );
+            .map(|v| v.parse().expect("numeric cursor"))
+    }
 
+    /// Where a test kills a pass.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Cut {
+        /// The last finished title's cursor stamp has landed and the next
+        /// title has not been asked for.
+        CursorStamped,
+        /// The next title's genres are stored and its cursor stamp is not.
+        GenresStored,
+        /// The next title has been asked for and its answer never arrived.
+        RequestInFlight,
+    }
+
+    /// Occupy one of the runtime's blocking threads until the returned guard
+    /// is dropped.
+    #[must_use]
+    fn occupy_blocking_thread() -> std::sync::mpsc::Sender<()> {
+        let (guard, dropped) = std::sync::mpsc::channel();
+        tokio::task::spawn_blocking(move || dropped.recv());
+        guard
+    }
+
+    /// Drive `pass` until `reached` holds, then drop it: a crash at a known
+    /// await, with no chance to tidy up.
+    ///
+    /// The pass moves only when this polls it, and one poll issues at most one
+    /// store call: the runtime's only free blocking thread is occupied during
+    /// the poll, so the call cannot finish until the poll is over. Before the
+    /// next poll that call is allowed to land and `reached` is asked. So a
+    /// state the pass goes through cannot slip by between two looks, however
+    /// the machine schedules it.
+    async fn kill_when(
+        store: &SqliteStore,
+        pass: impl std::future::Future<Output = Option<GenreBackfillReport>>,
+        reached: impl AsyncFn() -> bool,
+    ) {
+        let mut pass = std::pin::pin!(pass);
+        loop {
+            store.wait_for_pending_operations().await;
+            if reached().await {
+                return;
+            }
+            // Exactly one poll of the pass, then sleep until it is woken.
+            let mut polled = false;
+            std::future::poll_fn(|cx| {
+                if polled {
+                    return std::task::Poll::Ready(());
+                }
+                polled = true;
+                let _no_store_call_finishes = occupy_blocking_thread();
+                assert!(
+                    pass.as_mut().poll(cx).is_pending(),
+                    "the pass must be cut short, but it finished first"
+                );
+                std::task::Poll::Pending
+            })
+            .await;
+        }
+    }
+
+    /// The acceptance case: kill a pass mid-run and the next one picks up
+    /// where it stopped.
+    ///
+    /// Proved by request accounting rather than by timing — a title is
+    /// fetched exactly ONCE across both passes unless its own request was the
+    /// one cut off. A backfill that restarted would still end up correct, and
+    /// would still look correct in every assertion about stored genres; the
+    /// only visible difference is that it paid TMDB twice for the first half,
+    /// which on a real catalogue is the difference between finishing and
+    /// being rate-limited.
+    #[test]
+    fn an_interrupted_backfill_resumes_instead_of_restarting() {
+        for cut in [Cut::CursorStamped, Cut::GenresStored, Cut::RequestInFlight] {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                // One to hold the clock, one for the store: see below and
+                // `kill_when`.
+                .max_blocking_threads(2)
+                .build()
+                .expect("runtime")
+                .block_on(interrupt_and_resume(cut));
+        }
+    }
+
+    async fn interrupt_and_resume(cut: Cut) {
+        const TITLES: usize = 8;
+        /// Titles finished, cursor and all, when the pass is killed.
+        const DONE: usize = 3;
+        // The TMDB client's own deadlines would otherwise run on real time,
+        // and on a starved machine one that expires sends a second request
+        // for the same title. A paused clock still jumps to the next deadline
+        // whenever the runtime is idle, which includes waiting for a socket.
+        // It does not jump while a blocking task is running, so keep one
+        // running.
+        let _clock_held = occupy_blocking_thread();
+        let (store, ids) = seed(TITLES as i64).await;
+        let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = serve(details_mock(hits.clone(), false)).await;
+        let tmdb = TmdbClient::new("k").with_base(&base, &base);
+        let anilist = AniListClient::new();
+
+        kill_when(
+            &store,
+            backfill_pass(&store, Some(&tmdb), &anilist, Duration::ZERO),
+            async || match cut {
+                Cut::CursorStamped => stored_cursor(&store).await == Some(ids[DONE - 1]),
+                Cut::GenresStored => with_genres(&store, &ids).await == DONE + 1,
+                // Seen before the pass is polled again, so the pass cannot
+                // have read the answer.
+                Cut::RequestInFlight => hits.lock().expect("hits").len() == DONE + 1,
+            },
+        )
+        .await;
+
+        // The cursor is the durable resume point. Killed between storing a
+        // title's genres and stamping its cursor, the store is one title
+        // ahead of it, and the resume query skips that already-patched title
+        // instead of fetching it again.
+        let cursor = ids[DONE - 1];
+        let stored_first = if cut == Cut::GenresStored {
+            DONE + 1
+        } else {
+            DONE
+        };
+        assert_eq!(stored_cursor(&store).await, Some(cursor), "{cut:?}");
+        assert_eq!(with_genres(&store, &ids).await, stored_first, "{cut:?}");
         let before_resume = hits.lock().expect("hits").len();
 
         // Resume. Same store, same settings, nothing handed over in memory.
@@ -596,37 +648,40 @@ mod tests {
             .expect("armed");
         assert_eq!(
             report.resumed_from, cursor,
-            "the second pass starts from the stamp the first one left"
+            "{cut:?}: the second pass starts from the stamp the first one left"
         );
         assert_eq!(
             report.backfilled,
-            TITLES as usize - stored_first,
-            "it does the rest, and only the rest"
+            TITLES - stored_first,
+            "{cut:?}: it does the rest, and only the rest"
         );
-        assert_eq!(with_genres(&store, &ids).await, TITLES as usize);
+        assert_eq!(with_genres(&store, &ids).await, TITLES, "{cut:?}");
 
-        // The proof. The resumed pass fetched EXACTLY the titles after the
-        // cursor — not one before it, not one twice.
+        // The proof. The resumed pass fetched EXACTLY the titles still
+        // without genres — not one behind them, not one twice.
         let fetched = hits.lock().expect("hits").clone();
-        let resumed: Vec<i64> = fetched[before_resume..].to_vec();
-        let expected: Vec<i64> = (stored_first as i64..TITLES).map(|n| BASE_ID + n).collect();
+        let titles = |from: usize, to: usize| -> Vec<i64> {
+            (from..to).map(|n| BASE_ID + n as i64).collect()
+        };
         assert_eq!(
-            resumed, expected,
-            "a resumed backfill re-fetches nothing behind its cursor; the \
-             whole list was {fetched:?}"
+            fetched[before_resume..],
+            titles(stored_first, TITLES),
+            "{cut:?}: a resumed backfill re-fetches nothing it already \
+             stored; the whole list was {fetched:?}"
         );
-        // At most ONE title can appear twice across both passes: the one the
-        // cancellation caught in flight, whose response never arrived to be
-        // stored. That repeat is inherent to being killed mid-request and is
-        // the bound worth stating — anything more is a restart.
-        let mut seen = fetched.clone();
-        seen.sort_unstable();
-        let total = seen.len();
-        seen.dedup();
-        let duplicates = total - seen.len();
-        assert!(
-            duplicates <= 1,
-            "only the in-flight title may be repeated, got {duplicates}: {fetched:?}"
+        // Before the kill, each title was fetched once too. So the only title
+        // that can appear twice across both passes is the one whose request
+        // was cut off, its answer never having arrived to be stored. That
+        // repeat is inherent to being killed mid-request.
+        let asked_first = if cut == Cut::CursorStamped {
+            DONE
+        } else {
+            DONE + 1
+        };
+        assert_eq!(
+            fetched[..before_resume],
+            titles(0, asked_first),
+            "{cut:?}: {fetched:?}"
         );
     }
 
