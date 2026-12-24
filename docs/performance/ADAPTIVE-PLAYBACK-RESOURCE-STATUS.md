@@ -426,14 +426,32 @@ reaped and started over. An upgrade or planned outage always ends it, because
 the drain waits for every restart admission. A conversion that cannot get
 capacity is deferred: its row stays selectable.
 
+Hashing media, authoring fitted RPUs and reading them back run inside `plurxd`,
+each on one blocking thread, under the same claim. The thread checks for a stop
+between 1 MiB chunks or single RPUs and returns, on every platform, and the
+claim goes back with it. If a filesystem call holds the thread for more than
+5 s the claim goes back without it, because a blocked call uses no CPU. A hash
+continues at its offset when the node is free; the RPU passes start over.
+
+Three kinds of work are uncharged on purpose:
+
+- Hashing during publication, rollback and recovery. The original may be in
+  scratch with its public path absent, so this must not wait for a viewer. It
+  reads the file only when this node did not record its identity itself, as
+  after another node's crash.
+- `ffprobe`. It reads headers and the first packets, twice per conversion. A
+  background permit would refuse a live start for that long.
+- The `dovi_tool` and `mkvmerge` version probes. They run once at startup, each
+  with a 5 s deadline.
+
 The adapter is incomplete:
 
 | Open row | Current state |
 |---|---|
 | Coexistence with idle-node maintenance | Conservatively serialized: a running tool makes the node non-idle, so maintenance waits for a gap between tools or for the batch to end. The plan's replacement of whole-budget reservations covers it. |
-| Source hashing, fitted-RPU authoring, RPU readback | Uncharged. They run in blocking workers with no way to yield. |
-| `ffprobe` and tool version probes | No CPU charge. `ffprobe` holds a restart admission and is not ended for an outage, so a drain can wait up to its 10 minute deadline. Both are reaped. |
-| Progress across a deferral | None is kept: the scratch is removed and the next attempt starts from the source. Where a stop cannot be verified (macOS, Windows), a node with regular viewers may repeat a long tool many times. |
+| `ffprobe` during an outage | It holds a restart admission and is not ended, so a drain can wait up to its 10 minute deadline. |
+| Progress across a deferral | None is kept: the scratch is removed and the next attempt starts from the source. Keeping it needs a durable record of each finished tool output with its content identity, checked on resume, and a limit on how long scratch of about the source's size may stay on the library disk. |
+| Pausing a tool outside Linux | macOS has no verified stop, so a tool is ended and reaped instead, and a node with regular viewers may repeat a long tool many times. Windows runs no conversion: descriptor-bound tools are unsupported there. |
 | Deferred rows in progress counts | Counted as running until a later pass takes them. |
 | `dovi_tool` and `mkvmerge` threads | Charged one thread each, an estimate from sampling whole runs; no option bounds them. |
 | Cluster conversion slot | A parked or waiting conversion keeps its slot and file leases, so with one slot a viewer on that node holds back conversions on every node. |

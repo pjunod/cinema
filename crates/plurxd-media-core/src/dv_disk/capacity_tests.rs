@@ -4,10 +4,18 @@
 use std::path::PathBuf;
 
 use plurx_core::fs_secure::SecureDirectory;
+use plurx_core::store::dv_refit_jobs::{
+    RefitCurveScene, RefitCurveTable, RefitTitle, RefitVerdict,
+};
 use plurxd_cluster::serving_fence::ServingFence;
 
-use super::super::tests::{test_capacity, tool_run};
-use super::super::{run_tool, ToolRun};
+use super::super::tests::{media_file, test_capacity, tool_run};
+use super::super::{
+    build_and_verify, hash_regular_file_exact, refit, run_tool, run_worker, DvDiskTools, HashStep,
+    PartialHash, ToolRun,
+};
+use sha2::{Digest, Sha256};
+
 use super::*;
 #[cfg(target_os = "linux")]
 use crate::admission::Priority;
@@ -349,5 +357,311 @@ async fn an_upgrade_holds_a_verification_probe_but_not_a_publication_probe() {
     let ((admitted, at), released) = tokio::join!(verification, release);
     admitted.expect("admitted after the upgrade");
     assert!(at >= released);
+    assert_eq!(capacity.test_software_threads_in_use(), 0);
+}
+
+/// The real pools, recording the threads of every CPU claim in order.
+struct Recorded {
+    node: TranscodeManager,
+    claims: Mutex<Vec<usize>>,
+}
+
+#[async_trait::async_trait]
+impl DvDiskCapacity for Recorded {
+    async fn try_admit_probe(&self) -> Option<RestartAdmission> {
+        self.node.try_admit_probe().await
+    }
+
+    async fn try_admit_threads(&self, threads: usize) -> Option<TranscodePermit> {
+        let permit = self.node.try_admit_threads(threads).await?;
+        self.claims.lock().expect("claims").push(threads);
+        Some(permit)
+    }
+
+    async fn demand(&self) -> ToolDemand {
+        self.node.demand().await
+    }
+}
+
+fn annex_b(nal: &[u8]) -> Vec<u8> {
+    // dovi_tool leaves out the two-byte NAL header.
+    [&[0, 0, 0, 1], &nal[2..]].concat()
+}
+
+/// A fitted one-picture title.
+fn fitted_table() -> RefitCurveTable {
+    RefitCurveTable {
+        title: RefitTitle {
+            file_id: 17,
+            source_size: 1,
+            source_mtime: 1,
+            video_index: 0,
+            probe_revision: 1,
+            helper_identity: "helper".into(),
+            fit_version: "fit".into(),
+            curve_digest: "digest".into(),
+            verdict: RefitVerdict::Fitted,
+            reason: None,
+            gain: None,
+            scene_count: 1,
+            frames: 1,
+        },
+        superseded_at_ms: None,
+        scenes: vec![RefitCurveScene {
+            first_frame: 0,
+            frames: 1,
+            first_pts: 0,
+            end_pts: 40,
+            time_base: "1/1000".into(),
+            curves: None,
+        }],
+    }
+}
+
+/// Every step of a fitted conversion that computes runs under a claim: the
+/// three hashes, the RPU author and its readback as well as the tools.
+#[tokio::test]
+async fn every_computing_step_of_a_conversion_is_charged() {
+    use plurx_core::scan::dv_title::{DvTitleStats, TitleConstant, TitleElKind};
+
+    let root = crate::test_tempdir().expect("conversion root");
+    let at = |name: &str| root.path().join(name);
+    let nal = plurx_core::testfixtures::p7_rpu();
+    std::fs::write(at("rpu"), annex_b(&nal)).expect("source RPU");
+    let timeline = format!("# 1/1000\n0 {}\n", hex::encode(Sha256::digest(&nal)));
+    std::fs::write(at("timeline"), timeline).expect("timeline");
+    let stats = DvTitleStats {
+        schema: 1,
+        complete: true,
+        decoded_frames: 1,
+        valid_l1_frames: 1,
+        missing_l1_frames: 0,
+        invalid_l1_frames: 0,
+        max_l1_pq: None,
+        mastering_luminance: TitleConstant::Unknown,
+        mastering_primaries: TitleConstant::Unknown,
+        el_kind: TitleConstant::Consistent(TitleElKind::Fel),
+    };
+    let stats = serde_json::to_vec(&stats).expect("stats");
+    std::fs::write(at("stats"), stats).expect("title stats");
+    let tool = |name: &str, body: &str| {
+        let script = format!("#!/bin/sh\nset -e\nhere=$(dirname \"$0\")\n{body}\n");
+        crate::write_test_executable(at(name), script, 0o700);
+        at(name).to_str().expect("UTF-8 tool").to_owned()
+    };
+    let scanner = tool(
+        "scanner",
+        "cp \"$here/timeline\" \"$4\"; cat \"$here/stats\"",
+    );
+    let tools = DvDiskTools::new(
+        tool("ffmpeg", "for last; do :; done; echo video > \"$last\""),
+        tool(
+            "dovi_tool",
+            "case $1 in\n\
+             info) echo 'Profile: 7 (FEL)';;\n\
+             inject-rpu) cp \"$5\" \"$here/fitted\"; echo video > \"$7\";;\n\
+             extract-rpu) case $5 in\n\
+               *verify*) cp \"$here/fitted\" \"$5\";;\n\
+               *) cp \"$here/rpu\" \"$5\";;\n\
+             esac;;\nesac",
+        ),
+        tool("mkvmerge", "echo replacement > \"$2\""),
+    );
+    let source = at("source.mkv");
+    std::fs::write(&source, b"source").expect("source");
+    let capacity = Recorded {
+        node: test_capacity(BUDGET).await,
+        claims: Mutex::default(),
+    };
+    let error = build_and_verify(
+        &capacity,
+        &tools,
+        &media_file(source),
+        "node",
+        &CancellationToken::new(),
+        true,
+        Some((&fitted_table(), std::path::Path::new(&scanner))),
+    )
+    .await
+    .expect_err("the stand-in replacement is no Matroska file")
+    .to_string();
+    assert!(
+        error.contains("ffprobe"),
+        "it got to the last step: {error}"
+    );
+    let (hash, rpu) = (WORKER_THREADS, WORKER_THREADS);
+    assert_eq!(
+        *capacity.claims.lock().expect("claims"),
+        [
+            hash,
+            TITLE_SCANNER_THREADS,
+            FFMPEG_COPY_THREADS,
+            DOVI_TOOL_THREADS,
+            DOVI_TOOL_THREADS,
+            rpu,
+            DOVI_TOOL_THREADS,
+            MKVMERGE_THREADS,
+            hash,
+            FFMPEG_COPY_THREADS,
+            DOVI_TOOL_THREADS,
+            rpu,
+            hash,
+        ]
+    );
+    assert_eq!(capacity.node.test_software_threads_in_use(), 0);
+}
+
+/// Both RPU passes notice a stop, and finish without one.
+#[tokio::test]
+async fn the_rpu_passes_stop_when_asked() {
+    let root = crate::test_tempdir().expect("RPU root");
+    let at = |name: &str| root.path().join(name);
+    let nal = plurx_core::testfixtures::p7_rpu();
+    std::fs::write(at("rpu"), annex_b(&nal)).expect("source RPU");
+    let timeline = format!("# 1/1000\n0 {}\n", hex::encode(Sha256::digest(&nal)));
+    std::fs::write(at("timeline"), timeline).expect("timeline");
+    let (go, stop) = (CancellationToken::new(), CancellationToken::new());
+    stop.cancel();
+    let author = |output: &str, stop: &CancellationToken| {
+        refit::author(
+            &at("rpu"),
+            &at("timeline"),
+            &at(output),
+            &fitted_table(),
+            stop,
+        )
+    };
+    assert_eq!(author("stopped", &stop), Ok(None));
+    let expected = author("fitted", &go).expect("authored").expect("finished");
+    assert_eq!(expected.len(), 1);
+    let readback = |stop| refit::verify_readback(&at("fitted"), &expected, stop);
+    assert_eq!(readback(&stop), Ok(None));
+    assert_eq!(readback(&go), Ok(Some(())));
+}
+
+/// A viewer gets a hash's CPU back on every platform, and the hash then goes
+/// on. While it waits, recovery can still use the node's one hash worker.
+#[tokio::test]
+async fn a_hash_yields_to_a_viewer_and_then_continues() {
+    // Sparse, and far more than the test ever hashes.
+    const LONG: u64 = 1 << 38;
+    let capacity = test_capacity(BUDGET).await;
+    let root = crate::test_tempdir().expect("hash root");
+    let open = |name: &str, size: u64| {
+        let path = root.path().join(name);
+        let file = std::fs::File::create(&path).expect("create");
+        file.set_len(size).expect("sparse length");
+        tokio::fs::File::from_std(std::fs::File::open(&path).expect("open"))
+    };
+    let (long, short) = (open("long", LONG), open("short", 4));
+    let loss = CancellationToken::new();
+    let charged = || capacity.test_software_threads_in_use();
+    let viewer = async {
+        until("the hash is charged", || charged() == WORKER_THREADS).await;
+        tokio::time::sleep(PRODUCER_POLL).await;
+        assert_eq!(charged(), WORKER_THREADS, "charged for as long as it runs");
+        let waiting = capacity.test_mark_live_waiting();
+        until("the CPU is free", || charged() == 0).await;
+        tokio::time::timeout(
+            HANG,
+            hash_regular_file_exact(None, &short, 4, &loss, "recovery"),
+        )
+        .await
+        .expect("the stopped hash gave the worker back")
+        .expect("recovery hashes under a viewer");
+        tokio::time::sleep(PRODUCER_POLL * 3).await;
+        assert_eq!(charged(), 0, "stopped for as long as they play");
+        drop(waiting);
+        until("the hash goes on", || charged() == WORKER_THREADS).await;
+    };
+    tokio::select! {
+        hashed = hash_regular_file_exact(Some(&capacity), &long, LONG, &loss, "long") => {
+            panic!("the hash ended: {:?}", hashed.map(|identity| identity.sha256))
+        }
+        () = viewer => {}
+    }
+    assert_eq!(charged(), 0, "a dropped hash holds nothing");
+}
+
+#[test]
+fn a_stopped_hash_continues_at_its_offset() {
+    let root = crate::test_tempdir().expect("hash root");
+    let path = root.path().join("media");
+    let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &bytes).expect("media");
+    let deadline = std::time::Instant::now() + HANG;
+    let (go, stop) = (CancellationToken::new(), CancellationToken::new());
+    stop.cancel();
+    let file = std::fs::File::open(&path).expect("open");
+    let mut partial = PartialHash::new(file, bytes.len() as u64);
+    partial.size = 1_234_567;
+    partial.hasher.update(&bytes[..1_234_567]);
+    let HashStep::Stopped(partial) = partial.run(&stop, &go, deadline, "media").expect("stops")
+    else {
+        panic!("a stopped hash finished");
+    };
+    let HashStep::Finished(identity) = partial.run(&go, &go, deadline, "media").expect("goes on")
+    else {
+        panic!("nothing asked it to stop");
+    };
+    assert_eq!(identity.size, bytes.len() as u64);
+    assert_eq!(identity.sha256, hex::encode(Sha256::digest(&bytes)));
+}
+
+/// An outage gets a worker's restart admission back only once its thread has
+/// returned, and the worker then starts over on an empty output.
+#[tokio::test]
+async fn an_outage_ends_a_worker_and_drains() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    let fence = ServingFence::local();
+    let capacity = test_capacity(BUDGET)
+        .await
+        .with_serving_authority(fence.authority());
+    let root = crate::test_tempdir().expect("worker root");
+    let directory = SecureDirectory::open(root.path()).await.expect("directory");
+    let output = root.path().join("fitted");
+    let (starts, running, release) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let job = {
+        let (output, starts) = (output.clone(), Arc::clone(&starts));
+        let (running, release) = (Arc::clone(&running), Arc::clone(&release));
+        move |stop: &CancellationToken| {
+            std::fs::File::create_new(&output).map_err(|error| error.to_string())?;
+            starts.fetch_add(1, SeqCst);
+            running.store(true, SeqCst);
+            while !stop.is_cancelled() && !release.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            running.store(false, SeqCst);
+            Ok((!stop.is_cancelled()).then_some("finished"))
+        }
+    };
+    let loss = CancellationToken::new();
+    let work = run_worker(&capacity, "author", Some((&directory, &output)), &loss, job);
+    let outage = async {
+        until("the worker runs", || running.load(SeqCst)).await;
+        assert_eq!(capacity.test_software_threads_in_use(), WORKER_THREADS);
+        let token = fence
+            .begin_maintenance_preparation_until(deadline_ms())
+            .await
+            .expect("outage begins");
+        assert!(
+            fence
+                .wait_for_restart_admissions_until(token, &CancellationToken::new())
+                .await,
+            "the worker gave its restart admission back"
+        );
+        assert!(!running.load(SeqCst), "drained only once it returned");
+        fence.cancel_planned_outage_preparation(token, 0).await;
+        until("the worker runs again", || running.load(SeqCst)).await;
+        release.store(true, SeqCst);
+    };
+    let (result, ()) = tokio::join!(work, outage);
+    assert_eq!(result.expect("the second run finishes"), "finished");
+    assert_eq!(starts.load(SeqCst), 2);
     assert_eq!(capacity.test_software_threads_in_use(), 0);
 }

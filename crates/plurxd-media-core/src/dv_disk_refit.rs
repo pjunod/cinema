@@ -12,6 +12,7 @@ use std::{
     io::{BufWriter, Write},
     path::Path,
 };
+use tokio_util::sync::CancellationToken;
 
 const MAX_RPU_STREAM_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TIMELINE_BYTES: u64 = 96 * 1024 * 1024;
@@ -120,12 +121,14 @@ fn scene_for_pts(scenes: &[RefitCurveScene], pts: i64) -> Result<&RefitCurveScen
     Ok(scene)
 }
 
+/// `None` when `stop` ended it between two RPUs, leaving part of `output`.
 pub(super) fn author(
     input: &Path,
     timeline_path: &Path,
     output: &Path,
     table: &RefitCurveTable,
-) -> Result<Vec<Hash>, String> {
+    stop: &CancellationToken,
+) -> Result<Option<Vec<Hash>>, String> {
     if table.title.verdict != RefitVerdict::Fitted || table.scenes.is_empty() {
         return Err("disk F+ author requires a fitted title".into());
     }
@@ -139,6 +142,7 @@ pub(super) fn author(
     let mut writer = BufWriter::new(file);
     let mut expected = Vec::with_capacity(rows.len());
     let count = units(&bytes, |nal, ordinal| {
+        proceed(stop)?;
         let (pts, source_hash) = rows
             .get(ordinal)
             .ok_or("more extracted RPUs than source pictures")?;
@@ -169,7 +173,11 @@ pub(super) fn author(
         hash.copy_from_slice(&Sha256::digest(&written));
         expected.push(hash);
         Ok(())
-    })?;
+    });
+    let count = match count {
+        Err(_) if stop.is_cancelled() => return Ok(None),
+        count => count?,
+    };
     if count != rows.len() {
         return Err("extracted RPU count differs from source pictures".into());
     }
@@ -181,12 +189,25 @@ pub(super) fn author(
         .map_err(|e| format!("closing fitted RPUs: {e}"))?
         .sync_all()
         .map_err(|e| format!("syncing fitted RPUs: {e}"))?;
-    Ok(expected)
+    Ok(Some(expected))
 }
 
-pub(super) fn verify_readback(path: &Path, expected: &[Hash]) -> Result<(), String> {
+fn proceed(stop: &CancellationToken) -> Result<(), String> {
+    if stop.is_cancelled() {
+        return Err("stopped for other work".into());
+    }
+    Ok(())
+}
+
+/// `None` when `stop` ended it between two RPUs.
+pub(super) fn verify_readback(
+    path: &Path,
+    expected: &[Hash],
+    stop: &CancellationToken,
+) -> Result<Option<()>, String> {
     let bytes = bounded_read(path, MAX_RPU_STREAM_BYTES)?;
     let count = units(&bytes, |nal, ordinal| {
+        proceed(stop)?;
         let want = expected.get(ordinal).ok_or("replacement has extra RPUs")?;
         DoviRpu::parse_unspec62_nalu(nal)
             .map_err(|e| format!("replacement RPU {ordinal} did not parse: {e}"))?;
@@ -198,11 +219,15 @@ pub(super) fn verify_readback(path: &Path, expected: &[Hash]) -> Result<(), Stri
             ));
         }
         Ok(())
-    })?;
+    });
+    let count = match count {
+        Err(_) if stop.is_cancelled() => return Ok(None),
+        count => count?,
+    };
     if count != expected.len() {
         return Err("replacement dropped fitted RPUs".into());
     }
-    Ok(())
+    Ok(Some(()))
 }
 
 #[cfg(test)]

@@ -7,7 +7,9 @@ pub(super) async fn prepare_fresh_directory(
     paths: &ConversionPaths,
     file: &MediaFile,
 ) -> Result<(), String> {
-    super::prepare_fresh_directory(paths, file, TEST_NODE_ID, &CancellationToken::new()).await
+    super::prepare_fresh_directory(None, paths, file, TEST_NODE_ID, &CancellationToken::new())
+        .await
+        .map_err(String::from)
 }
 
 pub(super) async fn publication_context(
@@ -30,7 +32,9 @@ pub(super) async fn bind_child(
     child: &str,
     role: &str,
 ) -> Result<BoundMedia, String> {
-    bind_child_fresh(parent, child, &CancellationToken::new(), role).await
+    bind_child_fresh(None, parent, child, &CancellationToken::new(), role)
+        .await
+        .map_err(String::from)
 }
 
 pub(super) async fn bind_test_replacement(

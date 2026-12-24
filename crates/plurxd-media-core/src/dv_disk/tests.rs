@@ -113,7 +113,7 @@ async fn remove_flat_tree_expected(
         .await
 }
 
-fn media_file(path: PathBuf) -> MediaFile {
+pub(super) fn media_file(path: PathBuf) -> MediaFile {
     let metadata = std::fs::metadata(&path).expect("source metadata");
     MediaFile {
         audio_equivalence: Vec::new(),
@@ -1325,11 +1325,16 @@ async fn full_hash_cancellation_interrupts_a_blocked_reader() {
 #[tokio::test]
 async fn timed_out_blocking_hash_keeps_the_bounded_worker_charged() {
     let state = Arc::new(HashWorkerState::new());
+    let in_a_second = || tokio::time::Instant::now() + Duration::from_secs(1);
     let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let worker_release = Arc::clone(&release);
     let loss = CancellationToken::new();
+    let worker = acquire_hash_worker(&state, &loss, in_a_second(), "blocked regular file")
+        .await
+        .expect("a free worker");
     let error = run_bounded_hash_job(
         Arc::clone(&state),
+        worker,
         &loss,
         tokio::time::Instant::now() + Duration::from_millis(30),
         "blocked regular file",
@@ -1339,25 +1344,16 @@ async fn timed_out_blocking_hash_keeps_the_bounded_worker_charged() {
             while !*released {
                 released = wake.wait(released).expect("release wait");
             }
-            Ok(MediaContentIdentity {
-                size: 0,
-                sha256: String::new(),
-            })
+            Ok(())
         },
     )
     .await
     .expect_err("blocked job must time out");
     assert!(error.contains("remains charged"));
 
-    let retry = run_bounded_hash_job(
-        Arc::clone(&state),
-        &loss,
-        tokio::time::Instant::now() + Duration::from_secs(1),
-        "retry",
-        || unreachable!("residual worker must reject before spawning"),
-    )
-    .await
-    .expect_err("retry must be visibly suppressed");
+    let retry = acquire_hash_worker(&state, &loss, in_a_second(), "retry")
+        .await
+        .expect_err("retry must be visibly suppressed");
     assert!(retry.contains("still occupying the bounded hash worker"));
 
     let (lock, wake) = &*release;
@@ -1403,14 +1399,18 @@ async fn delayed_hash_job_owns_its_descriptor_before_path_and_fd_reuse() {
         reused.push(std::fs::File::open(&path).expect("reused descriptor"));
     }
 
-    let identity = hash_regular_file_exact_blocking(
-        owned,
-        b"manifest-bound bytes".len() as u64,
-        &CancellationToken::new(),
-        std::time::Instant::now() + Duration::from_secs(5),
-        "delayed owned descriptor",
-    )
-    .expect("owned descriptor still hashes the manifest object");
+    let never = CancellationToken::new();
+    let step = PartialHash::new(owned, b"manifest-bound bytes".len() as u64)
+        .run(
+            &never,
+            &never,
+            std::time::Instant::now() + Duration::from_secs(5),
+            "delayed owned descriptor",
+        )
+        .expect("owned descriptor still hashes the manifest object");
+    let HashStep::Finished(identity) = step else {
+        panic!("nothing asked the hash to stop");
+    };
     assert_eq!(identity.size, b"manifest-bound bytes".len() as u64);
     assert_eq!(
         identity.sha256,

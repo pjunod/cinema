@@ -17,6 +17,12 @@
 //!   parked tool still holds. It therefore ends the tool rather than park it.
 //!   A running `ffprobe` is not ended: the drain waits out its own deadline.
 //!
+//! Work in this process (hashing media, authoring and reading back fitted RPUs)
+//! runs on a blocking thread under the same claim. That thread checks for a
+//! stop between small steps and returns, so its exit is the proof on every
+//! platform and the whole claim goes back at once. A hash continues where it
+//! stopped; the RPU passes take seconds and start over.
+//!
 //! A conversion that cannot finish under these rules is *deferred*: its ledger
 //! row stays selectable. That is not a failure of the file. Its scratch goes,
 //! so the next attempt starts from the source again.
@@ -40,13 +46,15 @@ pub(super) const DOVI_TOOL_THREADS: usize = 1;
 pub(super) const MKVMERGE_THREADS: usize = 1;
 /// The title scanner only demuxes; it opens no codec.
 pub(super) const TITLE_SCANNER_THREADS: usize = 1;
+/// In-process hashing and RPU work runs on one blocking thread.
+pub(super) const WORKER_THREADS: usize = 1;
 
 /// How long a tool may wait for capacity, and how long it may stay stopped.
 pub(super) const MAX_CAPACITY_WAIT: Duration = Duration::from_secs(18 * 60 * 60);
 /// How many times one tool may be ended for foreground work and started over.
 pub(super) const MAX_TOOL_RESTARTS: usize = 3;
-/// How long a stop may stay unverified before the tool is ended instead.
-#[cfg(target_os = "linux")]
+/// How long a stop may stay unverified before a tool is ended instead, or a
+/// worker's claim is returned without it.
 const PARK_STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Why a conversion stopped short of a verified replacement.
@@ -61,6 +69,13 @@ pub enum ConversionError {
 impl From<String> for ConversionError {
     fn from(reason: String) -> Self {
         Self::Failed(reason)
+    }
+}
+
+/// Publication and recovery report both alike: their row stays selectable.
+impl From<ConversionError> for String {
+    fn from(error: ConversionError) -> Self {
+        error.to_string()
     }
 }
 
@@ -91,7 +106,9 @@ pub enum ToolDemand {
 /// The node capacity conversion tools are admitted against.
 #[async_trait::async_trait]
 pub trait DvDiskCapacity: Send + Sync {
-    /// The restart admission alone, for a bounded `ffprobe`.
+    /// The restart admission alone, for a bounded `ffprobe`. It reads headers
+    /// and the first packets, twice per conversion: too little to refuse a
+    /// live start for, which any background permit does.
     async fn try_admit_probe(&self) -> Option<RestartAdmission>;
     /// A background permit for `threads`, clamped to this node's budget.
     async fn try_admit_threads(&self, threads: usize) -> Option<TranscodePermit>;
@@ -231,18 +248,46 @@ pub(super) enum Interrupted {
     PauseExhausted,
 }
 
-/// Watch the node while a tool runs. Returns only when the tool must end.
-#[cfg(not(target_os = "linux"))]
-pub(super) async fn yield_to_demand(capacity: &dyn DvDiskCapacity) -> Interrupted {
+/// Wait until other work wants what a running claim holds.
+pub(super) async fn demanded(capacity: &dyn DvDiskCapacity) -> &'static str {
     loop {
         tokio::time::sleep(PRODUCER_POLL).await;
         match capacity.demand().await {
             ToolDemand::None => {}
-            ToolDemand::Park(reason) | ToolDemand::End(reason) => {
-                return Interrupted::Restart(reason)
-            }
+            ToolDemand::Park(reason) | ToolDemand::End(reason) => return reason,
         }
     }
+}
+
+/// Watch the node while a tool runs. Returns only when the tool must end.
+#[cfg(not(target_os = "linux"))]
+pub(super) async fn yield_to_demand(capacity: &dyn DvDiskCapacity) -> Interrupted {
+    Interrupted::Restart(demanded(capacity).await)
+}
+
+/// Await `worker`, a blocking thread that returns soon after `stop`, and stop
+/// it when other work wants the node. `claim` goes back once it has returned.
+pub(super) async fn yield_worker<T>(
+    capacity: &dyn DvDiskCapacity,
+    claim: Arc<ToolAdmission>,
+    stop: &CancellationToken,
+    worker: impl std::future::Future<Output = T>,
+) -> T {
+    // A dropped conversion must not leave its thread running to the end.
+    let _stop = stop.clone().drop_guard();
+    tokio::pin!(worker);
+    tokio::select! {
+        biased;
+        done = &mut worker => return done,
+        _ = demanded(capacity) => stop.cancel(),
+    }
+    if let Ok(done) = tokio::time::timeout(PARK_STOP_GRACE, &mut worker).await {
+        return done;
+    }
+    // Only a filesystem call can keep it this long. That uses no CPU, and the
+    // thread stops as soon as the call returns.
+    drop(claim);
+    worker.await
 }
 
 /// Watch the node while a tool runs, parking the tool for foreground demand.
