@@ -5,7 +5,7 @@
 //! non-API GET path.
 //!
 //! The app is not one file. `index.html` is a 97-line shell of markup and tags;
-//! the CSS and the JavaScript live in the one hundred eight files of [`WEB_ASSETS`],
+//! the CSS and the JavaScript live in the one hundred eleven files of [`WEB_ASSETS`],
 //! which is also their load order. There is no bundler and no build step —
 //! `docs/clients/WEB-SHELL-LAYOUT.md` is the map, and adding a file means a row
 //! there, a row here, and a tag in the shell, or the tests below say so.
@@ -165,6 +165,9 @@ pub const WEB_ASSETS: &[(&str, WebAsset, &str)] = &[
     ("pages/activity-starts.js",               WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/pages/activity-starts.js")),
     ("curator-login.js", WebAsset::BodyScript, include_str!("../../../plurxd/src/web/curator-login.js")),
     ("pages/curation.js",                      WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/pages/curation.js")),
+    ("pages/binge-model.js",                   WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/pages/binge-model.js")),
+    ("pages/binge.js",                         WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/pages/binge.js")),
+    ("player/up-next.js",                      WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/player/up-next.js")),
     ("router.js",                              WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/router.js")),
 ];
 

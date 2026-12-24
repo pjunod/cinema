@@ -17,14 +17,16 @@ pull request and main, merges with the landing message (the
 description and `Reviewed-on:`), deletes the branch, reads
 the landing commit back and prints its SHA.
 
-It does not ask the head to contain current main (only the exact-tree
-proofs do: --source-gate-run, and --qualification-run, which an effort/ or
-integration/*-into-main promotion must name; it is refused without the
-ci.yml effort-qualification-<pr> receipt bound to its head and current main). A green head that merges cleanly lands as it is;
-when main has moved past the head's base it says how far, and that main
-moving needs no re-merge or new lane. AGENTS.md "Landing on main" lists the
-few reasons to merge main: a conflict reported here, a real interaction with
-main's new commits, a red head fixed on main, or an exact-tree proof.
+It does not ask the head to contain current main; only --source-gate-run, an
+ordinary pull request's exact-tree proof, does. An effort/ or
+integration/*-into-main promotion must name --qualification-run: it is refused
+without the ci.yml effort-qualification-<pr> receipt, which binds its head and
+a base that current main contains. A green head that merges cleanly lands as it
+is; when main has moved past the head's base it says how far, and that main
+moving needs no re-merge, new lane or new qualification. AGENTS.md "Landing on
+main" lists the few reasons to merge main: a conflict reported here, a real
+interaction with main's new commits, a red head fixed on main, or
+--source-gate-run.
 
 Exit codes: 0 landed; 1 refused or conflicting, nothing merged; 2 usage or
 forge error, nothing merged; 3 merged, but the landing commit is wrong and

@@ -2097,6 +2097,9 @@ requested mount capability is unavailable; they do not silently count a skip as
 evidence. The P5 implementation run is retained in
 [`benchmarks/evidence/p5-storage-pressure-838f20cc.json`](../benchmarks/evidence/p5-storage-pressure-838f20cc.json).
 
+The container restart tests are opt-in too: see
+[running them](performance/ADAPTIVE-RESOURCE-CUSTODY.md#container-restart-tests).
+
 Setting `storage.cache_dir` migrates nothing. The legacy trees stay where they
 are; the daemon logs a warning while they still hold bytes and starts anyway.
 Copy each tree to its own new name, because the children do not nest the same
@@ -5602,7 +5605,7 @@ curl -s $HOST/metrics | grep plurx_live_tv
 | Metric | Read it as |
 |---|---|
 | `plurx_live_tv_enabled` | the replicated runtime setting, not "is it working" |
-| `plurx_live_tv_device_ready` | whether this node last proved the device |
+| `plurx_live_tv_device_ready` | whether this node proved the device within the last 30 s (freshness of its lineup snapshot, not health: any node may be a channel worker) |
 | `plurx_live_tv_lineup_channels{support="ready"\|"drm_unsupported"}` | how much of the lineup is playable at all |
 | `plurx_live_tv_sessions{state="starting"\|"active"}` | process-local: read it on each node |
 | `plurx_live_tv_starts_total{outcome="created"\|"recovered"\|"failed"}` | a climbing `failed` with a flat `created` is the shape of a device problem |

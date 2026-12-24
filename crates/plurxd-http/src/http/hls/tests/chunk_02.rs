@@ -1798,7 +1798,7 @@ mod seek_coalescing {
             .to_bytes();
         assert_eq!(
             body.as_ref(),
-            b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:5400000,LOCAL:00:00:00.000\n\n",
+            b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:5400000,LOCAL:00:01:00.000\n\n",
             "the empty fallback maps to the requested segment on the video timeline"
         );
         assert_eq!(
@@ -1854,7 +1854,7 @@ mod seek_coalescing {
                 .expect("cold body")
                 .to_bytes()
                 .as_ref(),
-            b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:5400000,LOCAL:00:00:00.000\n\n",
+            b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:5400000,LOCAL:00:01:00.000\n\n",
             "a request that finds no live flight does not stand still for one"
         );
         producer_started(source.as_ref()).await;
@@ -1922,7 +1922,7 @@ mod seek_coalescing {
                 .expect("empty body")
                 .to_bytes()
                 .as_ref(),
-            b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:5400000,LOCAL:00:00:00.000\n\n"
+            b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:5400000,LOCAL:00:01:00.000\n\n"
         );
         // Both bounds. The ceiling alone passes with the wait deleted,
         // and "it did not wait at all" is precisely what this test is
@@ -1974,7 +1974,7 @@ mod seek_coalescing {
                 .expect("empty body")
                 .to_bytes()
                 .as_ref(),
-            b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:5400000,LOCAL:00:00:00.000\n\n"
+            b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:5400000,LOCAL:00:01:00.000\n\n"
         );
         assert_eq!(
             crate::subtitles::sidecar_state(&fixture.state.subs_dir, &file, 0).await,

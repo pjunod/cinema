@@ -1,0 +1,167 @@
+{
+  "plans": [
+    {
+      "plan_id": 41,
+      "state": "active",
+      "waiting": null,
+      "tmdb": 95396,
+      "show": 100,
+      "requested_by": {
+        "user_id": 3,
+        "user": "sam"
+      },
+      "approver": "Paul",
+      "lookahead": 3,
+      "keep_after": 1,
+      "pause_days": 21,
+      "members": [
+        {
+          "user_id": 2,
+          "user": "mia",
+          "state": "active",
+          "next": {
+            "season": 1,
+            "episode": 7
+          },
+          "pauses_at": 1765772800
+        },
+        {
+          "user_id": 3,
+          "user": "sam",
+          "state": "active",
+          "next": {
+            "season": 1,
+            "episode": 6
+          },
+          "pauses_at": null
+        },
+        {
+          "user_id": null,
+          "user": "guest",
+          "state": "active",
+          "next": {
+            "season": 1,
+            "episode": 5
+          },
+          "pauses_at": null
+        }
+      ]
+    },
+    {
+      "plan_id": 45,
+      "state": "active",
+      "waiting": null,
+      "tmdb": 7,
+      "show": null
+    }
+  ],
+  "plan_shows": [
+    {
+      "plan_id": 41,
+      "tmdb": 95396
+    },
+    {
+      "plan_id": 42,
+      "imdb": "tt0000001"
+    },
+    {
+      "plan_id": 45,
+      "tmdb": 7
+    },
+    {
+      "plan_id": 50,
+      "tmdb": 8
+    },
+    {
+      "plan_id": 46,
+      "tmdb": 9
+    },
+    {
+      "plan_id": 47,
+      "tmdb": 10
+    }
+  ],
+  "supported": true,
+  "me": 2,
+  "local": {
+    "starting": [
+      {
+        "show": 104,
+        "from": {
+          "season": 1,
+          "episode": 1
+        },
+        "at": 1765500000,
+        "accepted": false,
+        "leaving": false
+      }
+    ],
+    "asked": [
+      46
+    ],
+    "joined": [
+      41
+    ],
+    "leaving": [],
+    "invitations": [
+      {
+        "id": "inv-3",
+        "show": 102,
+        "inviter": 3,
+        "plan_id": 43,
+        "created_at": 1765500000
+      }
+    ],
+    "invited": [
+      {
+        "id": "inv-9",
+        "show": 100,
+        "invitee": 4,
+        "plan_id": 41,
+        "created_at": 1765500000
+      }
+    ],
+    "skips": []
+  },
+  "open_plans": [
+    {
+      "plan_id": 42,
+      "state": "dormant",
+      "waiting": "join",
+      "open": true,
+      "requested_by": null,
+      "imdb": "tt0000001",
+      "show": 101,
+      "approver": "Paul",
+      "lookahead": 3,
+      "keep_after": 1,
+      "pause_days": 21
+    },
+    {
+      "plan_id": 46,
+      "state": "active",
+      "waiting": null,
+      "open": true,
+      "requested_by": null,
+      "tmdb": 9,
+      "show": 103,
+      "approver": "Paul",
+      "lookahead": 3,
+      "keep_after": 1,
+      "pause_days": 21
+    },
+    {
+      "plan_id": 47,
+      "state": "active",
+      "waiting": null,
+      "open": true,
+      "requested_by": null,
+      "tmdb": 10,
+      "show": 104,
+      "approver": "Paul",
+      "lookahead": 3,
+      "keep_after": 1,
+      "pause_days": 21
+    }
+  ]
+}

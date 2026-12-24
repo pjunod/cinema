@@ -25,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawOutline
@@ -39,6 +40,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.semantics.SemanticsPropertyKey
 import androidx.compose.ui.semantics.SemanticsPropertyReceiver
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -49,6 +51,16 @@ import tv.plurx.app.ui.currentFormFactor
 
 internal val TvFocusVisibleKey = SemanticsPropertyKey<Boolean>("TvFocusVisible")
 internal var SemanticsPropertyReceiver.tvFocusVisible by TvFocusVisibleKey
+
+/**
+ * A button whose action is in flight: it looks and reads as disabled but
+ * stays focusable, so the D-pad focus on it is not dropped while a write
+ * runs (an `enabled = false` button gives its focus up, and nothing brings
+ * it back). The button stays `enabled`; its click must do nothing while
+ * [busy] — the caller's guard, as every in-flight write already has one.
+ */
+fun Modifier.inFlight(busy: Boolean): Modifier =
+    if (busy) this.alpha(0.5f).semantics { disabled() } else this
 
 /** Requests focus after the target has been attached and laid out for a frame. */
 @Composable

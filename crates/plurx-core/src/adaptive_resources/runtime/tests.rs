@@ -306,62 +306,119 @@ pub(super) fn options(
     }
 }
 
+/// A drained journal left by a former daemon instance. Its one prepared trial
+/// obligation has no positive recovery backend, so no startup can settle it.
+#[cfg(unix)]
+pub(super) struct UnreconcilableCustody {
+    pub(super) root: tempfile::TempDir,
+    pub(super) former_owner: Uuid,
+    pub(super) protected: PathBuf,
+}
+
+#[cfg(unix)]
+impl UnreconcilableCustody {
+    pub(super) async fn prepare() -> Self {
+        let root = tempfile::tempdir().expect("durable TMPDIR fixture");
+        let mut owner = daemon_owner("fixture-node".into(), "fixture-cluster".into());
+        // Model a former instance. Reusing this process's real singleton UUID on
+        // reopen must conflict: only actual daemon restart creates a new instance.
+        owner.owner_id = Uuid::new_v4();
+        let (journal, _) = CustodyJournal::open(options(
+            root.path(),
+            owner.clone(),
+            InstallationContext::FirstInstallation,
+        ))
+        .expect("real journal");
+        let ledger = ResourceLedger::new(1, Metric::Known(vector(100))).expect("fixture ledger");
+        let (reservation, _) = ledger
+            .reserve(WorkloadDemand {
+                resources: Metric::Known(vector(2)),
+                limit_epoch: 1,
+                trial: true,
+            })
+            .expect("fixture binding");
+        let protected = root.path().join("pending-source-scratch");
+        let mut manifest = manifest(owner.owner_id);
+        manifest.members[0]
+            .protected_paths
+            .push(protected.to_str().expect("fixture path").into());
+        let operation = Uuid::new_v4();
+        let result = journal
+            .prepare(
+                operation,
+                PrepareBatch {
+                    obligations: vec![NewObligation {
+                        runtime_binding: reservation.custody_binding(),
+                        allocation_epoch: 1,
+                        resources: vector(2),
+                        manifest,
+                    }],
+                    families: vec![FamilyRequest {
+                        family: journal.new_family(),
+                        roles: vec![(Role::Video, RoleTarget::New(0))],
+                    }],
+                    trial: true,
+                },
+                Instant::now() + Duration::from_secs(30),
+            )
+            .expect("prepare enqueued")
+            .wait()
+            .await
+            .expect("prepare committed");
+        assert!(matches!(result, OperationResult::Prepared(_)));
+        journal.acknowledge(operation).expect("ack");
+        journal
+            .drain()
+            .expect("actual DB owner joined before reopen");
+        Self {
+            root,
+            former_owner: owner.owner_id,
+            protected,
+        }
+    }
+
+    /// The next daemon, opened the way the daemon's own startup opens it.
+    pub(super) fn reopen_as_daemon(&self) -> NodeResourceRuntime {
+        let renditions = self.root.path().join("renditions");
+        std::fs::create_dir_all(&renditions).expect("configured rendition root");
+        NodeResourceRuntime::open_with_rendition_root(
+            options(
+                self.root.path(),
+                daemon_owner("fixture-node".into(), "fixture-cluster".into()),
+                InstallationContext::Existing,
+            ),
+            renditions,
+        )
+        .expect("daemon reopens the former journal")
+    }
+
+    /// Nothing about the former job was freed, undercounted or unprotected.
+    pub(super) fn assert_still_held(&self, runtime: &NodeResourceRuntime) {
+        assert!(runtime.has_unreconciled_custody());
+        let accounting = runtime.accounting().expect("held accounting");
+        assert_eq!(accounting.used, vector(2), "the full charge stays");
+        assert_eq!(accounting.held, 1);
+        assert_eq!(accounting.unknown_held, 1);
+        assert!(accounting.trial_held, "the trial latch stays");
+        assert!(runtime.protects_output_path(&self.protected));
+        assert!(runtime.protects_output_path(&self.protected.join("segment")));
+        assert!(
+            !runtime.protects_output_path(&self.root.path().join("unrelated")),
+            "only the held job's own paths are withheld"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn actual_journal_reopen_retains_prepared_trial_cost_paths_and_owner_data() {
-    let root = tempfile::tempdir().expect("durable TMPDIR fixture");
-    let mut owner = daemon_owner("fixture-node".into(), "fixture-cluster".into());
-    // Model a former instance. Reusing this process's real singleton UUID on
-    // reopen must conflict: only actual daemon restart creates a new instance.
-    owner.owner_id = Uuid::new_v4();
-    let (journal, _) = CustodyJournal::open(options(
-        root.path(),
-        owner.clone(),
-        InstallationContext::FirstInstallation,
-    ))
-    .expect("real journal");
-    let ledger = ResourceLedger::new(1, Metric::Known(vector(100))).expect("fixture ledger");
-    let (reservation, _) = ledger
-        .reserve(WorkloadDemand {
-            resources: Metric::Known(vector(2)),
-            limit_epoch: 1,
-            trial: true,
-        })
-        .expect("fixture binding");
-    let protected = root.path().join("pending-source-scratch");
-    let mut manifest = manifest(owner.owner_id);
-    manifest.members[0]
-        .protected_paths
-        .push(protected.to_str().expect("fixture path").into());
-    let operation = Uuid::new_v4();
-    let result = journal
-        .prepare(
-            operation,
-            PrepareBatch {
-                obligations: vec![NewObligation {
-                    runtime_binding: reservation.custody_binding(),
-                    allocation_epoch: 1,
-                    resources: vector(2),
-                    manifest,
-                }],
-                families: vec![FamilyRequest {
-                    family: journal.new_family(),
-                    roles: vec![(Role::Video, RoleTarget::New(0))],
-                }],
-                trial: true,
-            },
-            Instant::now() + Duration::from_secs(30),
-        )
-        .expect("prepare enqueued")
-        .wait()
-        .await
-        .expect("prepare committed");
-    assert!(matches!(result, OperationResult::Prepared(_)));
-    journal.acknowledge(operation).expect("ack");
-    journal
-        .drain()
-        .expect("actual DB owner joined before reopen");
-    let runtime = NodeResourceRuntime::open(options(
+    let fixture = UnreconcilableCustody::prepare().await;
+    let UnreconcilableCustody {
+        root,
+        former_owner,
+        protected,
+    } = &fixture;
+    let mut runtime = NodeResourceRuntime::open(options(
         root.path(),
         daemon_owner("fixture-node".into(), "fixture-cluster".into()),
         InstallationContext::Existing,
@@ -378,6 +435,28 @@ async fn actual_journal_reopen_retains_prepared_trial_cost_paths_and_owner_data(
         .snapshot()
         .expect("restored before native imports");
     let obligation = runtime.recovery().obligations[0].obligation_id;
+    // A row that nothing holds any more is no reason to refuse to start over a
+    // failure that would only withhold recovered work.
+    let failure = |kind| {
+        super::RuntimeOpenError::from(crate::resource_custody::CustodyError {
+            kind,
+            operation_id: None,
+            obligations: Vec::new(),
+            certainty: crate::resource_custody::CommitCertainty::NotStarted,
+            message: "fixture reconciliation failure",
+        })
+    };
+    for ended in [false, true] {
+        if ended {
+            runtime.ended_obligations.insert(obligation);
+        }
+        assert_eq!(runtime.has_recovered_obligations(), !ended);
+        assert_eq!(runtime.ended_custody().unsettled, usize::from(ended));
+        assert!(runtime.serves_despite(&failure(crate::resource_custody::ErrorKind::Conflict)));
+        assert!(!runtime.serves_despite(&failure(crate::resource_custody::ErrorKind::Storage)));
+    }
+    assert_eq!(runtime.ended_custody().active_limit, 1024);
+    runtime.ended_obligations.clear();
     assert_eq!(census.records().count(), 1);
     assert_eq!(
         census.records().next().unwrap().identity,
@@ -407,8 +486,8 @@ async fn actual_journal_reopen_retains_prepared_trial_cost_paths_and_owner_data(
         vec![protected.as_path()]
     );
     assert_eq!(runtime.recovery().owners.len(), 1);
-    assert_eq!(runtime.recovery().owners[0].owner_id, owner.owner_id);
-    assert_ne!(runtime.owner().owner_id, owner.owner_id);
+    assert_eq!(runtime.recovery().owners[0].owner_id, *former_owner);
+    assert_ne!(runtime.owner().owner_id, *former_owner);
     runtime.drain().expect("actual composed DB owner joined");
     std::fs::remove_file(root.path().join("resource-custody/installation.json"))
         .expect("fault fixture only");
@@ -422,6 +501,61 @@ async fn actual_journal_reopen_retains_prepared_trial_cost_paths_and_owner_data(
         .path()
         .join("resource-custody/obligations.sqlite3")
         .exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_startup_serves_while_an_unreconcilable_job_stays_held_and_charged() {
+    let fixture = UnreconcilableCustody::prepare().await;
+    let runtime = fixture.reopen_as_daemon();
+    fixture.assert_still_held(&runtime);
+    runtime
+        .finish_daemon_startup()
+        .await
+        .expect("one unreconcilable job never stops the daemon");
+    fixture.assert_still_held(&runtime);
+    runtime.drain().expect("runtime DB owner joined");
+}
+
+#[test]
+fn only_one_jobs_reconciliation_failure_may_retain_custody_and_serve() {
+    use crate::resource_custody::{CommitCertainty, ErrorKind};
+
+    assert!(RuntimeOpenError::Accounting(AdmissionRefusal::Unavailable).can_retain_custody());
+    for kind in [
+        ErrorKind::UnsupportedStorage,
+        ErrorKind::UnreadableAuthority,
+        ErrorKind::IdentityMismatch,
+        ErrorKind::InvalidCommand,
+        ErrorKind::Conflict,
+        ErrorKind::Exhausted,
+        ErrorKind::QueueFull,
+        ErrorKind::Deadline,
+        ErrorKind::WorkerStopped,
+        ErrorKind::Storage,
+    ] {
+        // Exhaustive on purpose: a new kind must choose a side here.
+        let retained = match kind {
+            ErrorKind::Conflict
+            | ErrorKind::QueueFull
+            | ErrorKind::Deadline
+            | ErrorKind::IdentityMismatch => true,
+            ErrorKind::UnsupportedStorage
+            | ErrorKind::UnreadableAuthority
+            | ErrorKind::InvalidCommand
+            | ErrorKind::Exhausted
+            | ErrorKind::WorkerStopped
+            | ErrorKind::Storage => false,
+        };
+        let error = RuntimeOpenError::Custody(CustodyError {
+            kind,
+            operation_id: None,
+            obligations: Vec::new(),
+            certainty: CommitCertainty::NotStarted,
+            message: "fixture",
+        });
+        assert_eq!(error.can_retain_custody(), retained, "{kind:?}");
+    }
 }
 
 #[test]
@@ -563,6 +697,53 @@ fn proven_extinct_copy_releases_producer_capacity_but_retains_scratch_and_other_
         }),
         0
     );
+}
+
+/// What only an ended daemon held keeps its binding, so that nothing takes it
+/// for unknown custody, but it has no charge. The others keep theirs in full.
+#[test]
+fn an_ended_obligation_restores_without_a_charge_and_leaves_the_others_held() {
+    let mut recovered = snapshot(&[Phase::AcquisitionPossible, Phase::UnknownHeld], false);
+    recovered.obligations[0].memory_claim =
+        crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    let (ended, held) = (
+        recovered.obligations[0].obligation_id,
+        recovered.obligations[1].obligation_id,
+    );
+    let (ledger, bindings) = restore_accounting_after_exits(
+        2,
+        Metric::Known(vector(100)),
+        &recovered,
+        |_| false,
+        &BTreeSet::from([ended]),
+    )
+    .expect("restore beside an unrelated hold");
+    let accounting = ledger.snapshot().expect("effective capacity");
+    assert_eq!(accounting.used, vector(2));
+    assert_eq!(accounting.held, 1);
+    assert_eq!(accounting.unknown_held, 1);
+    assert_eq!(accounting.unknown_peak_producers, 0);
+    assert_eq!(bindings.len(), 2);
+    {
+        let state = ledger.inner.lock().expect("private accounting");
+        assert!(!state.entries.contains_key(&bindings[&ended].reservation));
+        assert!(state.entries.contains_key(&bindings[&held].reservation));
+    }
+    let (ledger, _) = restore_accounting_after_exits(
+        2,
+        Metric::Known(vector(100)),
+        &recovered,
+        |_| false,
+        &BTreeSet::from([ended, held]),
+    )
+    .expect("restore when nothing is held");
+    let _new_work = ledger
+        .reserve(WorkloadDemand {
+            resources: Metric::Known(vector(100)),
+            limit_epoch: 2,
+            trial: false,
+        })
+        .expect("the whole charge is available again");
 }
 
 /// A joined copy's live demotion writes no journal transition, so restart
@@ -750,4 +931,176 @@ fn restored_bounded_active_root_has_an_unknown_task_peak_and_serializes_containe
         Err(AdmissionRefusal::InsufficientEvidence)
     );
     assert_eq!(ledger.snapshot().expect("unchanged").used, vector(2));
+}
+
+/// In a container the daemon is the init of its PID namespace. On the same
+/// boot, a later init in another namespace proves that an earlier one ended.
+/// It proves nothing about a daemon that was not an init.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_earlier_container_init_has_exited_once_a_later_one_registered() {
+    let root = tempfile::tempdir().expect("durable TMPDIR fixture");
+    let earlier = |pid: u32, namespace: &str, marker: u64| {
+        let mut owner = daemon_owner("fixture-node".into(), "fixture-cluster".into());
+        owner.owner_id = Uuid::new_v4();
+        owner.daemon_process.pid = pid;
+        owner.daemon_process.creation_marker = Some(marker);
+        owner.platform_domain.namespace = Some(namespace.into());
+        owner.platform_domain.continuity_provider =
+            Some(crate::resource_custody::recovery::PID_NAMESPACE_PROVIDER.into());
+        owner
+    };
+    let first = earlier(1, "7:4026532757", 1);
+    let shimmed = earlier(7, "7:4026532774", 2);
+    let second = earlier(1, "7:4026532811", 3);
+    let mut installation = InstallationContext::FirstInstallation;
+    for owner in [&first, &shimmed, &second] {
+        CustodyJournal::open(options(root.path(), owner.clone(), installation))
+            .expect("earlier instance")
+            .0
+            .drain()
+            .expect("earlier instance closed");
+        installation = InstallationContext::Existing;
+    }
+    let runtime = NodeResourceRuntime::open(options(
+        root.path(),
+        daemon_owner("fixture-node".into(), "fixture-cluster".into()),
+        InstallationContext::Existing,
+    ))
+    .expect("this instance");
+    assert!(
+        runtime.previous_instance_settled(first.owner_id),
+        "the second init registered after the first one ended"
+    );
+    assert!(
+        !runtime.previous_instance_settled(shimmed.owner_id),
+        "a daemon under an init shim may leave children behind"
+    );
+    assert_eq!(
+        runtime.previous_instance_settled(second.owner_id),
+        std::process::id() == 1,
+        "only this instance came later, and it proves this only as an init"
+    );
+}
+
+/// An earlier instance is settled only when a reboot ended its processes and
+/// nothing it recorded is still charged. A same-boot crash outside a container
+/// proves neither.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_earlier_instance_settles_only_after_its_processes_and_charges_are_gone() {
+    let root = tempfile::tempdir().expect("durable TMPDIR fixture");
+    let earlier = |rebooted: bool| {
+        let mut owner = daemon_owner("fixture-node".into(), "fixture-cluster".into());
+        owner.owner_id = Uuid::new_v4();
+        // Not the init of a PID namespace, even when the tests run as one.
+        owner.daemon_process.pid = 4_242;
+        if rebooted {
+            owner.os_boot = BootIdentity::Known {
+                value: Uuid::new_v4(),
+                provider: "linux_kernel_boot_id".into(),
+                version: 1,
+            };
+        }
+        owner
+    };
+    let (charged, clean, crashed) = (earlier(true), earlier(true), earlier(false));
+    let (journal, _) = CustodyJournal::open(options(
+        root.path(),
+        charged.clone(),
+        InstallationContext::FirstInstallation,
+    ))
+    .expect("first instance");
+    let ledger = ResourceLedger::new(1, Metric::Known(vector(100))).expect("fixture ledger");
+    let (reservation, _) = ledger
+        .reserve(WorkloadDemand {
+            resources: Metric::Known(vector(2)),
+            limit_epoch: 1,
+            trial: false,
+        })
+        .expect("fixture binding");
+    let operation = Uuid::new_v4();
+    journal
+        .prepare(
+            operation,
+            PrepareBatch {
+                obligations: vec![NewObligation {
+                    runtime_binding: reservation.custody_binding(),
+                    allocation_epoch: 1,
+                    resources: vector(2),
+                    manifest: manifest(charged.owner_id),
+                }],
+                families: vec![FamilyRequest {
+                    family: journal.new_family(),
+                    roles: vec![(Role::Video, RoleTarget::New(0))],
+                }],
+                trial: false,
+            },
+            Instant::now() + Duration::from_secs(30),
+        )
+        .expect("prepare enqueued")
+        .wait()
+        .await
+        .expect("prepare committed");
+    journal.acknowledge(operation).expect("ack");
+    journal.drain().expect("first instance closed");
+    for owner in [&clean, &crashed] {
+        CustodyJournal::open(options(
+            root.path(),
+            owner.clone(),
+            InstallationContext::Existing,
+        ))
+        .expect("later instance")
+        .0
+        .drain()
+        .expect("later instance closed");
+    }
+    let mut runtime = NodeResourceRuntime::open(options(
+        root.path(),
+        daemon_owner("fixture-node".into(), "fixture-cluster".into()),
+        InstallationContext::Existing,
+    ))
+    .expect("this instance");
+    assert_eq!(runtime.accounting().expect("restored").used, vector(2));
+    assert!(runtime.previous_instance_settled(clean.owner_id));
+    assert!(
+        !runtime.previous_instance_settled(charged.owner_id),
+        "its restored custody is still charged"
+    );
+    assert!(
+        !runtime.previous_instance_settled(crashed.owner_id),
+        "its children may still run"
+    );
+    assert!(!runtime.previous_instance_settled(runtime.owner().owner_id));
+    assert!(
+        !runtime.previous_instance_settled(Uuid::new_v4()),
+        "never recorded here"
+    );
+
+    // The restart check exempts a quarantined extinct copy under the canonical
+    // rendition root, and only there. This proof has to agree with it.
+    let renditions = std::fs::canonicalize(root.path())
+        .expect("canonical fixture")
+        .join("renditions");
+    let obligation = runtime.recovery().obligations[0].obligation_id;
+    runtime
+        .journal
+        .quarantine_extinct_copy_for_test(obligation, renditions.join("copy"));
+    runtime.rendition_root = Some(renditions);
+    for canonical in [false, true] {
+        runtime.rendition_root_is_canonical = canonical;
+        assert_eq!(
+            runtime.previous_instance_settled(charged.owner_id),
+            canonical
+        );
+        assert_eq!(
+            runtime.has_unreconciled_custody_outside_rolling_copy_quarantine(),
+            !canonical
+        );
+    }
+    assert_eq!(
+        runtime.accounting().expect("restored").used,
+        vector(2),
+        "the exemption refunds nothing"
+    );
 }
