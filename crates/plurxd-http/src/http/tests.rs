@@ -6716,6 +6716,57 @@ async fn android_display_mode_checkbox_saves_without_live_tv_generation() {
     }
 }
 
+/// `cluster.present_nodes` is off until saved, is reported to every client,
+/// and changes nothing a standalone server presents — even one with a cluster
+/// address configured, which used to present its node id here.
+#[tokio::test]
+async fn present_nodes_saves_is_public_and_leaves_a_standalone_identity_alone() {
+    let mut state = test_state_without_router();
+    state.cluster_advertisement = true;
+    let app = router(state.clone());
+    let admin = setup_admin(&app).await;
+    let instance_id = state.store.instance_id().await.expect("instance id");
+    let machine_identifier = format!("machineIdentifier=\"{instance_id}\"");
+
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert_eq!(info["present_nodes"], false, "{info}");
+    for enabled in [true, false] {
+        let (status, saved) = call(
+            &app,
+            put(
+                "/api/v1/settings",
+                Some(&admin),
+                json!({"cluster_present_nodes": enabled}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["cluster_present_nodes"], json!(enabled));
+        assert_eq!(
+            state
+                .store
+                .get_setting(plurx_core::store::keys::CLUSTER_PRESENT_NODES)
+                .await
+                .expect("setting")
+                .as_deref(),
+            Some(if enabled { "1" } else { "0" })
+        );
+        let (_, info) = call(&app, get("/api/v1/server", None)).await;
+        assert_eq!(info["present_nodes"], json!(enabled), "{info}");
+
+        let response = app
+            .clone()
+            .oneshot(get("/identity", None))
+            .await
+            .expect("response");
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains(&machine_identifier), "{body}");
+    }
+}
+
 /// Readiness is advisory. Malformed or public addresses still refuse,
 /// and stale generations return 409. But "the tuner did not answer just now" is a thing the operator is
 /// *told*, not a thing they are held to — a feature nobody can switch on

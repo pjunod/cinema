@@ -81,39 +81,47 @@ fn xml(el: plex::Element) -> Response {
         .into_response()
 }
 
-fn plex_machine_identifier<'a>(
-    instance_id: &'a str,
-    node_id: &'a str,
-    cluster_advertisement: bool,
-) -> &'a str {
-    if cluster_advertisement {
-        node_id
-    } else {
-        instance_id
-    }
+/// The `machineIdentifier` this node presents, which is what its GDM record
+/// advertised: both ask `presented_identifier`. The switch is read per
+/// request, so it needs no restart.
+async fn machine_identifier(state: &AppState) -> Result<String, ApiError> {
+    let instance_id = state.store.instance_id().await?;
+    let present_nodes = state
+        .applied
+        .switch(plurx_core::store::keys::CLUSTER_PRESENT_NODES, false)
+        .await?;
+    let member_node_id = crate::discovery::member_node_id(
+        state
+            .cluster
+            .deployment_enabled(state.cluster_advertisement),
+        state.cluster.role().standing,
+        &state.node_id,
+    );
+    Ok(
+        plurx_compat_plex::gdm::presented_identifier(&instance_id, member_node_id, present_nodes)
+            .to_owned(),
+    )
 }
 
 /// GET /identity — unauthenticated identity probe.
 ///
-/// Clustered GDM exposes one Plex-compatible record per node, so this facade
-/// must echo the same node identifier that record advertised. The native API
-/// remains authoritative for the replicated logical `instance_id`.
+/// A cluster is one server here: every node answers with the cluster id,
+/// unless `cluster.present_nodes` shows each node as its own server. The native
+/// API remains authoritative for the replicated logical `instance_id`.
 pub async fn identity(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let instance_id = state.store.instance_id().await?;
-    let id = plex_machine_identifier(&instance_id, &state.node_id, state.cluster_advertisement);
-    Ok(xml(plex::identity_container(id, version())))
+    let id = machine_identifier(&state).await?;
+    Ok(xml(plex::identity_container(&id, version())))
 }
 
 /// GET / for Plex clients — server capabilities.
 pub async fn root(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let instance_id = state.store.instance_id().await?;
-    let id = plex_machine_identifier(&instance_id, &state.node_id, state.cluster_advertisement);
+    let id = machine_identifier(&state).await?;
     let name = state
         .store
         .get_setting(plurx_core::store::keys::SERVER_NAME)
         .await?
         .unwrap_or_else(|| state.server_name.clone());
-    Ok(xml(plex::root_container(id, &name, version())))
+    Ok(xml(plex::root_container(&id, &name, version())))
 }
 
 /// GET /library — the library root container clients load before sections.
@@ -504,14 +512,5 @@ mod tests {
     fn urldecodes() {
         assert_eq!(urldecode("the%20matrix"), "the matrix");
         assert_eq!(urldecode("a+b"), "a b");
-    }
-
-    #[test]
-    fn plex_identity_is_logical_for_legacy_and_node_specific_for_a_cluster() {
-        assert_eq!(
-            plex_machine_identifier("logical", "node-b", false),
-            "logical"
-        );
-        assert_eq!(plex_machine_identifier("logical", "node-b", true), "node-b");
     }
 }

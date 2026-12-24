@@ -134,7 +134,7 @@ function toggleMobileSearch(){
 // A feature that works leaves for its proper section, or loses its switch.
 function developerPanel(settings,readiness){
   return `${setHead("Developer","Features still in development.")}
-      ${macosVideoProcessingCard(settings,readiness)}${macosHevcOutputCard(settings,readiness)}${hevcCopyCard(settings)}`;
+      ${macosVideoProcessingCard(settings,readiness)}${macosHevcOutputCard(settings,readiness)}${hevcCopyCard(settings)}${presentNodesCard(settings)}`;
 }
 function subtitleTranscriptionCard(){
   return setCard(`${cardHead("Generate subtitles offline","Create machine-generated captions locally with whisper.cpp.")}
@@ -334,6 +334,26 @@ async function saveHevcCopy(btn){
     cacheSettings(saved);
     const card=document.getElementById("hevc-copy-card"); if(card)card.outerHTML=hevcCopyCard(saved);
     toast("HEVC copy preference saved");
+  }catch(error){if(err)err.textContent=error.message;if(btn)btn.disabled=false;}
+}
+
+function presentNodesCard(settings){
+  const enabled=!!settings.cluster_present_nodes;
+  return setCard(`${cardHead("Show individual nodes","Clients see each cluster node as well as the server. Off shows one server.",`<span class="pill">${enabled?"Each node":"One server"}</span>`)}
+    ${togRow("present-nodes","Show individual nodes","Applies on every node without a restart.",enabled)}
+    <details class="setdetails"><summary>Details</summary><div class="setdetails-body">
+    <div class="hint">On, Plex apps list each node as its own server. A server that is not in a cluster looks the same either way. Plex apps may need to find the server again after a change.</div>
+    </div></details>
+    <div class="err" id="present-nodes-error" role="alert"></div>${setCardFoot("savePresentNodes")}`,{id:"present-nodes-card"});
+}
+async function savePresentNodes(btn){
+  const err=document.getElementById("present-nodes-error"); if(err)err.textContent="";
+  if(btn)btn.disabled=true;
+  try{
+    const saved=await api("/settings",{method:"PUT",body:{cluster_present_nodes:!!(/** @type {HTMLInputElement} */ (document.getElementById("present-nodes"))).checked}});
+    cacheSettings(saved);
+    const card=document.getElementById("present-nodes-card"); if(card)card.outerHTML=presentNodesCard(saved);
+    toast("Individual nodes preference saved");
   }catch(error){if(err)err.textContent=error.message;if(btn)btn.disabled=false;}
 }
 

@@ -2,6 +2,7 @@
 use std::future::Future;
 
 use anyhow::Context;
+use plurx_core::store::{keys, AppliedView, StoreError};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -83,9 +84,27 @@ impl Drop for Advertisement {
     }
 }
 
-pub(crate) struct Gdm {
+/// This node's id while it is a member of a deployed cluster, which is what
+/// lets a surface present the node at all. `deployed` is the facade's
+/// `deployment_enabled`: a never-joined server that runs its store on a local
+/// one-voter Raft has a standing too, and is still a standalone server.
+pub(crate) fn member_node_id(deployed: bool, standing: Standing, node_id: &str) -> Option<&str> {
+    (deployed && standing != Standing::Standalone).then_some(node_id)
+}
+
+/// What a responder needs to say who this node is.
+#[derive(Clone)]
+pub(crate) struct Identity {
     pub(crate) instance_id: String,
-    pub(crate) node_id: Option<String>,
+    pub(crate) node_id: String,
+    /// `Cluster::deployment_enabled`, fixed for the life of the process.
+    pub(crate) deployed: bool,
+    pub(crate) applied: AppliedView,
+}
+
+pub(crate) struct Gdm {
+    pub(crate) identity: Identity,
+    /// The server name at boot, until the settings view answers.
     pub(crate) name: String,
     pub(crate) http_port: u16,
     pub(crate) port: u16,
@@ -114,7 +133,7 @@ impl Owner {
                 tokio::select! {
                     biased;
                     () = stop.cancelled() => {}
-                    result = super::gdm_responder(gdm.instance_id, gdm.node_id, gdm.name, gdm.http_port, gdm.port, standing) => {
+                    result = super::gdm_responder(gdm, standing) => {
                         if let Err(error) = result {
                             tracing::warn!(%error, "GDM discovery responder unavailable");
                         }
@@ -203,6 +222,79 @@ impl Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         self.stop.cancel();
+    }
+}
+
+/// The replicated server name and the `cluster.present_nodes` switch, as this
+/// node has applied them.
+async fn advertised_settings(applied: &AppliedView) -> Result<(Option<String>, bool), StoreError> {
+    let (name, present_nodes) = applied
+        .setting_pair(keys::SERVER_NAME, keys::CLUSTER_PRESENT_NODES)
+        .await?;
+    Ok((
+        name,
+        plurx_core::store::stored_switch(present_nodes.as_deref(), false),
+    ))
+}
+
+/// Answer GDM searches on an already-bound socket, forever.
+///
+/// Split from the socket setup so the *protocol* half is reachable without
+/// joining a multicast group: what matters here is that only a real `M-SEARCH`
+/// draws a reply. Answering anything else would turn the server into an
+/// amplification reflector for whatever else arrives on the port.
+///
+/// Standing, name and `cluster.present_nodes` are read for each answer, so a
+/// role change, a rename or the switch reaches the next search without a
+/// restart. Settings that cannot be read leave the last answer in place.
+pub(crate) async fn gdm_serve<S: StandingSource>(
+    socket: &tokio::net::UdpSocket,
+    gdm: Gdm,
+    standing: &S,
+) -> anyhow::Result<()> {
+    // Plex clients parse what GDM advertises, so this stays bare semver — the
+    // git build stamp would not survive their version comparisons.
+    let version = crate::version::SEMVER;
+    let Gdm {
+        identity,
+        mut name,
+        http_port,
+        ..
+    } = gdm;
+    let mut present_nodes = false;
+    let mut buf = [0u8; 1024];
+    loop {
+        let (n, addr) = socket.recv_from(&mut buf).await?;
+        if !plurx_compat_plex::gdm::is_search(&buf[..n]) || !visible(standing.current()) {
+            continue;
+        }
+        match advertised_settings(&identity.applied).await {
+            Ok((applied_name, applied_present_nodes)) => {
+                name = applied_name.unwrap_or(name);
+                present_nodes = applied_present_nodes;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "GDM settings unreadable; answering with the last known");
+            }
+        }
+        // The read can wait; a demotion during it must still silence the node.
+        let standing = standing.current();
+        if !visible(standing) {
+            continue;
+        }
+        let response = plurx_compat_plex::gdm::response_for(
+            &plurx_compat_plex::gdm::Advertisement {
+                instance_id: &identity.instance_id,
+                name: &name,
+                node_id: member_node_id(identity.deployed, standing, &identity.node_id),
+                present_nodes,
+            },
+            version,
+            http_port,
+        );
+        if let Err(error) = socket.send_to(&response, addr).await {
+            tracing::warn!(%error, "GDM response send failed");
+        }
     }
 }
 
@@ -489,6 +581,124 @@ mod tests {
         withdrawn(&daemon).await;
     }
 
+    fn store() -> plurx_core::store::SqliteStore {
+        plurx_core::store::SqliteStore::open_in_memory().expect("store")
+    }
+
+    fn gdm(deployed: bool, store: Arc<dyn plurx_core::store::Store>) -> Gdm {
+        Gdm {
+            identity: Identity {
+                instance_id: "logical".into(),
+                node_id: "node-b".into(),
+                deployed,
+                applied: AppliedView::authority(store),
+            },
+            name: "Boot name".into(),
+            http_port: 32400,
+            port: 0,
+        }
+    }
+
+    #[test]
+    fn a_node_is_named_only_as_a_member_of_a_deployed_cluster() {
+        for (deployed, standing, member) in [
+            (false, Standing::Standalone, false),
+            // An address configured ahead of any join.
+            (true, Standing::Standalone, false),
+            // A never-joined server on a local one-voter Raft.
+            (false, Standing::Voter, false),
+            (true, Standing::Voter, true),
+            (true, Standing::Learner, true),
+            (true, Standing::Absent, true),
+        ] {
+            assert_eq!(
+                member_node_id(deployed, standing, "node-b"),
+                member.then_some("node-b"),
+                "deployed={deployed} {standing:?}"
+            );
+        }
+    }
+
+    /// One running responder follows the switch, a rename and a change of
+    /// standing; nothing restarts it.
+    #[tokio::test]
+    async fn gdm_follows_the_switch_and_a_rename_without_a_restart() {
+        use plurx_core::store::SettingsStore;
+        let (source, standing) = tokio::sync::watch::channel(Standing::Voter);
+        let settings = Arc::new(store());
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("server");
+        let address = socket.local_addr().expect("address");
+        let responder = gdm(true, settings.clone());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move { gdm_serve(&socket, responder, &standing).await });
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("client");
+        client.connect(address).await.expect("connect");
+        let search = || async {
+            client
+                .send(b"M-SEARCH * HTTP/1.0\r\n\r\n")
+                .await
+                .expect("search");
+            let mut buf = [0; 2048];
+            let read = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buf))
+                .await
+                .expect("a GDM reply")
+                .expect("bytes");
+            String::from_utf8_lossy(&buf[..read]).into_owned()
+        };
+
+        let reply = search().await;
+        assert!(
+            reply.contains("Resource-Identifier: logical\r\n"),
+            "{reply}"
+        );
+        assert!(
+            reply.contains("Logical-Identifier: logical\r\n"),
+            "{reply}"
+        );
+        assert!(reply.contains("Node-Identifier: node-b\r\n"), "{reply}");
+        assert!(reply.contains("Name: Boot name\r\n"), "{reply}");
+
+        settings
+            .put_setting(keys::CLUSTER_PRESENT_NODES, "1")
+            .await
+            .expect("switch on");
+        settings
+            .put_setting(keys::SERVER_NAME, "Cinema")
+            .await
+            .expect("rename");
+        let reply = search().await;
+        assert!(
+            reply.contains("Resource-Identifier: node-b\r\n"),
+            "{reply}"
+        );
+        assert!(reply.contains("Name: Cinema\r\n"), "{reply}");
+
+        // On, but no longer a member: the switch has nothing to show.
+        source.send_replace(Standing::Standalone);
+        let reply = search().await;
+        assert!(
+            reply.contains("Resource-Identifier: logical\r\n"),
+            "{reply}"
+        );
+        assert!(!reply.contains("Node-Identifier"), "{reply}");
+
+        source.send_replace(Standing::Voter);
+        settings
+            .put_setting(keys::CLUSTER_PRESENT_NODES, "0")
+            .await
+            .expect("switch off");
+        let reply = search().await;
+        assert!(
+            reply.contains("Resource-Identifier: logical\r\n"),
+            "{reply}"
+        );
+        tasks.abort_all();
+    }
+
     #[tokio::test]
     async fn gdm_answers_only_current_client_serving_standing() {
         let (source, standing) = tokio::sync::watch::channel(Standing::Learner);
@@ -498,15 +708,7 @@ mod tests {
         let address = socket.local_addr().expect("address");
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(async move {
-            crate::gdm_serve(
-                &socket,
-                "standing-node",
-                None,
-                "Discovery",
-                32400,
-                &standing,
-            )
-            .await
+            gdm_serve(&socket, gdm(true, Arc::new(store())), &standing).await
         });
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await

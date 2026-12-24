@@ -4998,7 +4998,8 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-app/src/job_manager.rs" = 1
 "crates/plurxd-base/src/mkv_sparse.rs" = 2
 "crates/plurxd-http/src/desktop_control.rs" = 1
-"crates/plurxd-http/src/discovery.rs" = 3
+# discovery.rs GDM live-follow test (2026-12-23): one responder task in a test-owned JoinSet. No production owner is added.
+"crates/plurxd-http/src/discovery.rs" = 4
 "crates/plurxd-http/src/http/activity_starts/tests.rs" = 1
 "crates/plurxd-http/src/http/browse.rs" = 1
 "crates/plurxd-http/src/http/cluster_operations.rs" = 1
@@ -5338,7 +5339,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/cluster_feature_facts.rs" = 1
 "crates/plurxd-http/src/desktop_control.rs" = 1
 "crates/plurxd-http/src/diagnostics/snapshot_lifecycle_tests.rs" = 2
-"crates/plurxd-http/src/discovery.rs" = 14
+# discovery.rs GDM live-follow test (2026-12-23): one test-only timeout bounds each reply. No production owner is added.
+"crates/plurxd-http/src/discovery.rs" = 15
 "crates/plurxd-http/src/http/activity_starts.rs" = 1
 # Fix Match bounds its initial provider enrichment while holding the two leases.
 "crates/plurxd-http/src/http/activity_starts/tests.rs" = 3
@@ -8246,7 +8248,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-cluster/src/cluster.rs" = 8
 "crates/plurxd-http/src/desktop_control.rs" = 1
 "crates/plurxd-http/src/diagnostics/snapshot_lifecycle_tests.rs" = 2
-"crates/plurxd-http/src/discovery.rs" = 4
+# discovery.rs GDM live-follow test (2026-12-23): one responder task in a test-owned JoinSet, not a process. No production owner is added.
+"crates/plurxd-http/src/discovery.rs" = 5
 "crates/plurxd-http/src/http/activity_controls/tests.rs" = 1
 "crates/plurxd-http/src/http/activity_starts/tests.rs" = 3
 "crates/plurxd-http/src/http/browse.rs" = 2

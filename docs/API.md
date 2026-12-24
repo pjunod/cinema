@@ -444,7 +444,10 @@ stranger should not read. The cluster's other ingress origins are therefore
 
 Fields: `name`, `version` (bare semver, which is what clients compare), `build`
 (git description), `built_at`, `instance_id`, `node_id`,
-`cluster_advertisement`, `uptime_seconds`, `setup_required`, `android_app`,
+`cluster_advertisement`, `present_nodes` (the replicated
+`cluster.present_nodes` switch, default `false`: whether Plex clients are
+shown each cluster node instead of one server; it has no effect on a server
+outside a cluster), `uptime_seconds`, `setup_required`, `android_app`,
 `playback_auto_abr` (always `true`: adaptive Auto is always on),
 `display_mode_match` (the replicated Android-TV cadence switch; missing storage
 is `false`). Also `decoder_compaction_contract`, `display_aware_auto_protocol`
@@ -744,6 +747,11 @@ The Developer readiness item `macos_hevc_output` reports
 `hevc_delivery_qualification` requirements. Missing
 observations mean unobserved, not supported; a pending probe means unknown.
 These observations never reject a saved choice.
+
+`cluster_present_nodes` is an admin-writable boolean (default `false`), stored
+as `cluster.present_nodes` and reported to every client as `present_nodes` on
+`GET /api/v1/server` (§4). On, each cluster member presents its node id to Plex
+clients instead of the cluster id. Saving it never depends on readiness.
 
 `hevc_unverified_copy` is an admin-writable boolean (default `false`). It
 allows new HEVC copy starts without configuration proof, including rolling and
@@ -4881,9 +4889,12 @@ of `X-Plex-Token`, `X-Plex-Client-Identifier` or `X-Plex-Product`, or an
 container; everything else gets the web app shell. (A separate User-Agent
 classifier exists for playback network priors and is not consulted here.)
 
-**The machine identifier** is the node id when the cluster advertises itself
-and the replicated instance id otherwise. It must match what GDM advertises as
-`Resource-Identifier`, because Plex clients dedupe GDM records on that field.
+**The machine identifier** is the replicated instance id, on a standalone
+server and on every node of a cluster, so a cluster is one server to a Plex
+client. `cluster.present_nodes` changes it to the node id on cluster members.
+It always matches what GDM advertises as `Resource-Identifier`, because Plex
+clients dedupe GDM records on that field; the switch reaches both without a
+restart.
 The advertised version is bare semver on purpose: several clients compare it
 numerically and a git build stamp would not parse.
 

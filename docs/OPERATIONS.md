@@ -3540,10 +3540,17 @@ host-network companion. The companion fetches the public server identity at
 `http://127.0.0.1:32400`, then publishes that same `_plurx._tcp` service on the
 physical LAN. In cluster mode each Bonjour record has the shared logical `id`
 and name plus its local `node_id`, node-derived hostname, and distinct service
-label. GDM likewise publishes the node id as Plex `Resource-Identifier`, keeps
-the logical id in `Logical-Identifier`, and returns that node id from the Plex
-`/identity` facade. Native `/api/v1/server` continues to expose the logical
-`instance_id` for grouping all voters. A never-joined install keeps the legacy
+label. GDM presents the cluster as one server: every voter answers with the
+logical id as Plex `Resource-Identifier`, the Plex `/identity` facade returns
+the same id, and a Plex client shows one row. Each answer also carries the
+logical id in `Logical-Identifier` and the node's own id in `Node-Identifier`.
+To list each node as its own Plex server, turn on Settings → Developer → Show
+individual nodes (`cluster.present_nodes`, off by default): members then
+present their node id in both places. The switch and a server rename reach GDM
+and the facade without a restart; the Bonjour record keeps the name it was
+registered with until the process restarts. Native `/api/v1/server` continues
+to expose the logical `instance_id` for grouping all voters, and reports the
+switch as `present_nodes`. A never-joined install keeps the legacy
 single-record bytes. Do not expose UDP 5353 to the internet.
 
 The Compose companion shares the host's UTS namespace only to read its

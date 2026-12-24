@@ -1311,12 +1311,14 @@ async fn gdm_answers_a_search_and_ignores_everything_else() {
         .expect("bind server");
     let server_addr = server.local_addr().expect("addr");
     let responder = tokio::spawn(async move {
-        let _ = gdm_serve(
+        let _ = discovery::gdm_serve(
             &server,
-            "instance-id",
-            None,
-            "Living Room",
-            32400,
+            discovery::Gdm {
+                identity: standalone_identity(),
+                name: "Living Room".to_owned(),
+                http_port: 32400,
+                port: 0,
+            },
             &standalone_discovery(),
         )
         .await;
@@ -1972,8 +1974,7 @@ async fn a_loopback_server_starts_no_discovery_at_all() {
     assert!(
         start_discovery(
             &config,
-            "instance-1",
-            None,
+            standalone_identity(),
             advertiser_that_fails,
             standalone_discovery()
         )
@@ -2463,8 +2464,7 @@ async fn a_lan_server_answers_plex_searches_on_the_configured_port() {
     // stub advertiser keeps Bonjour off the network.
     let discovery = start_discovery(
         &config,
-        "instance-1",
-        None,
+        standalone_identity(),
         advertiser_that_fails,
         standalone_discovery(),
     )
@@ -2695,8 +2695,7 @@ async fn a_gdm_port_that_cannot_be_bound_is_a_warning_not_a_failure() {
         standalone_discovery(),
         || None,
         Some(discovery::Gdm {
-            instance_id: "instance-1".into(),
-            node_id: None,
+            identity: standalone_identity(),
             name: config.server.name.clone(),
             http_port: config.server.bind.port(),
             port: taken,
@@ -3414,6 +3413,16 @@ fn a_dead_raft_core_drains_like_a_signal_and_exits_non_zero() {
         !source.contains("std::process::exit(code)"),
         "process exit belongs to the daemon after the runtime shuts down"
     );
+}
+
+fn standalone_identity() -> discovery::Identity {
+    let store = plurx_core::store::SqliteStore::open_in_memory().expect("store");
+    discovery::Identity {
+        instance_id: "instance-1".to_owned(),
+        node_id: "node-1".to_owned(),
+        deployed: false,
+        applied: plurx_core::store::AppliedView::authority(Arc::new(store)),
+    }
 }
 
 fn standalone_discovery() -> tokio::sync::watch::Receiver<crate::cluster::Standing> {

@@ -163,7 +163,7 @@ below are history. Per-item rulings and the Fable review are in
 
 | Where it is now | Items |
 |---|---|
-| Developer | Mac video processing · Mac HEVC output · Unverified HEVC copy |
+| Developer | Mac video processing · Mac HEVC output · Unverified HEVC copy · Show individual nodes (2026-12-23) |
 | Playback → Dolby Vision and HDR | Dolby Vision processing · Display-targeted HDR10-E / SDR · FEL preservation (P8.1) · F+ curves (with spool delete) |
 | Playback → Reusable output | Complete-output preparation (plus the player's per-playback "Keep a reusable copy" switch) |
 | Playback → Advanced server delivery | Reordered VOD frames |
