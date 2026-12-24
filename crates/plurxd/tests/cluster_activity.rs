@@ -910,8 +910,24 @@ fn stripping_terminal_color_preserves_diagnostic_fields() {
     assert_eq!(strip_ansi_csi(line), "store operation reads=1");
 }
 
-fn write_av_fixture(path: &Path) {
-    write_av_fixture_secs(path, 30);
+/// Thirty seconds of the same video as `write_av_fixture_secs`, with no audio
+/// track. An indexed copy that carries audio starts as rolling until this node
+/// has verified that audio once; a copy without audio is VOD from its first
+/// play.
+fn write_video_fixture(path: &Path) {
+    let output = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=96x64:rate=2:duration=30")
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "4"])
+        .args(["-pix_fmt", "yuv420p", "-y"])
+        .arg(path)
+        .output()
+        .expect("run ffmpeg fixture generator");
+    assert!(
+        output.status.success(),
+        "ffmpeg fixture failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn write_av_fixture_secs(path: &Path, seconds: u32) {
@@ -3233,7 +3249,7 @@ async fn measure_create_shapes() -> Result<(), String> {
     let root = canonical_tempdir();
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
-    write_av_fixture(&media.join("Create Path Indexed.mp4"));
+    write_video_fixture(&media.join("Create Path Indexed.mp4"));
 
     let mut ports = reserved_ports(6).into_iter();
     let mut a_http = ports.next().expect("node A HTTP reservation");

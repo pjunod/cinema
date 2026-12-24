@@ -218,6 +218,8 @@ pub struct AppStateFields {
     pub coming_soon: Arc<crate::http::ComingSoonCache>,
     /// Pushes watch state to Curator when enabled (plan §11.1).
     pub watched: Arc<crate::watched::WatchedNotifier>,
+    /// This node's cached `binge_status` reads for the binge screens.
+    pub binge: Arc<plurxd_app::binge::BingeClient>,
     /// Leading/trailing progress write coalescer. Every player may report as
     /// often as it likes; durable watch commits stay bounded for Raft.
     pub progress: Arc<crate::progress::ProgressCoalescer>,
@@ -675,6 +677,7 @@ impl AppState {
         );
         let coming_soon = crate::http::ComingSoonCache::new();
         let watched = crate::watched::WatchedNotifier::new(Arc::clone(&store));
+        let binge = Arc::new(plurxd_app::binge::BingeClient::new(Arc::clone(&store)));
         let progress = crate::progress::ProgressCoalescer::new(Arc::clone(&store));
         let shared_cache = crate::shared_cache::SharedCacheCoordinator::new(
             shared_cache_dir,
@@ -870,6 +873,7 @@ impl AppState {
             sharing_logs: logs.sharing,
             coming_soon,
             watched,
+            binge,
             progress,
             storage: Arc::new(tokio::sync::RwLock::new(Default::default())),
             tone_map_census: Default::default(),

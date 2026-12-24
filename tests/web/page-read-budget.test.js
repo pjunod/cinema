@@ -155,6 +155,7 @@ test("Home uses one fixed preview batch and preserves category grouping", async 
   assert.match(source, /api\("\/hubs"\)/);
   assert.match(source, /api\("\/home\/previews"\)/);
   assert.match(source, /api\("\/coming-soon"\)/);
+  assert.match(source, /region\("binge",bingeHomeRail\(\)/, "the Binging rail is one more independent region");
   assert.doesNotMatch(source, /\/libraries\/\$\{/);
 });
 
@@ -665,7 +666,7 @@ test("Home render generations refuse out-of-order route completions", async () =
   const phases = [];
   const api = (url) => new Promise((resolve, reject) => requests.push({ url, resolve, reject }));
   const harness = new Function(
-    "document", "location", "api", "homeGroup", "buildHomeSections", "layoutChrome", "layoutView", "wireRails", "restoreScroll", "setPagePhase", "registerLayoutPresentation", "homeRowsArrived",
+    "document", "location", "api", "homeGroup", "buildHomeSections", "layoutChrome", "layoutView", "wireRails", "restoreScroll", "setPagePhase", "registerLayoutPresentation", "homeRowsArrived", "bingeHomeRail", "bingeWatchHome",
     `let PAGE_RENDER_GENERATION=0,PHOTO_SET=[],LB_AT=-1;
      ${shippedTopLevelSource("viewHome")};
      return {viewHome,navigate:(hash)=>{location.hash=hash;PAGE_RENDER_GENERATION++;}};`,
@@ -675,6 +676,8 @@ test("Home render generations refuse out-of-order route completions", async () =
     (_, inner) => { main.innerHTML = inner; }, (_, page) => JSON.stringify(page),
     () => {}, () => {}, (_, generation, phase) => phases.push({ generation, phase }), () => {},
     (page, value) => { page.homeRows = value; return false; },
+    // The Binging rail has its own read (pages/binge.js); Home only waits on it.
+    () => Promise.resolve(null), () => {},
   );
 
   const current = harness.viewHome();

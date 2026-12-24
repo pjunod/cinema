@@ -114,8 +114,9 @@ pub struct FiniteNativePlan {
 }
 
 impl NodeResourceRuntime {
-    /// Immutable startup discovery only: no factory, domain, reservation or
-    /// reaper is created. An override names an existing delegated OS location.
+    /// Startup discovery only: no factory, domain, reservation or reaper is
+    /// created. The empty leaves of earlier daemons are removed. An override
+    /// names an existing delegated OS location.
     pub fn configure_finite_native_root(
         &mut self,
         override_path: Option<PathBuf>,
@@ -155,6 +156,15 @@ impl NodeResourceRuntime {
                 let (identity, limits) = NativeDomainRoot::probe_finite_startup(&path)?;
                 if let Some(leaf) = leaf_limits {
                     NativeDomainRoot::verify_finite_leaf_limits(limits, leaf)?;
+                }
+                match NativeDomainRoot::remove_ended_leaves(&path) {
+                    Ok(0) => {}
+                    Ok(leaves) => {
+                        tracing::info!(leaves, "removed the empty native cgroups of earlier daemons");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not look for native cgroups of earlier daemons");
+                    }
                 }
                 Ok(FiniteNativeRoot {
                     path,
