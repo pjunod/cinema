@@ -84,7 +84,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Authored HDR10+ (E-A5CB6B03B7) checks its shape and marker: two more.
     // The DV active-area table checks its committed shape: one more.
     // Fresh index files (E-D92D1C5E0C) check their shape and marker: two more.
-    ("hiqlite.rs", 121),
+    // The queue maintenance indexes check their committed statements.
+    ("hiqlite.rs", 122),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -615,6 +616,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("has_dvr_recording_airing_index", STARTUP),
     ("subtitle_translation_index_count", STARTUP),
     ("has_waiter_consumer_index", STARTUP),
+    ("has_maintenance_indexes", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
     ("dv_active_area_schema", STARTUP),

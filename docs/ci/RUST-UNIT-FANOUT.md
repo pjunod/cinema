@@ -146,7 +146,8 @@ preparation instead of crediting a skip. Default unenrolled execution is unchang
 
 The source-gate provider uses unchanged `rust_units.Keys` with one closed
 metadata projection: only the scope step's API-token env plumbing is removed.
-Original compile/test recipe bytes must match their reviewed digest. Actual
+Original compile/test recipe bytes must match their
+[reviewed pins](RECIPE-PINS.md). Actual
 workflow hashes and projected recipe hashes are both retained in the completion
 witness. Standard Rust selector/cache keys and ordinary branch behavior are
 unchanged; no projected key is published as a standard crate receipt.
@@ -180,9 +181,9 @@ The stage is six jobs (names are part of receipt authentication):
    shard for a small change, about 15 for the whole suite; §8 says why shards are
    this small).
 3. **`Rust units shard i`** (matrix from the plan, each in a fresh one-job
-   CI Fleet Firecracker VM of 3 vCPU and 6 GiB on the non-voter slots the
+   CI Fleet Firecracker VM of 3 vCPU and 5 GiB on the non-voter slots the
    `ci-fleet-plurx-shards-v1` policy lists, the same `plurx-ci` image in a
-   container of 3 CPUs and 4 GiB without swap, which a first step checks;
+   container of 3 CPUs and 3 GiB without swap, which a first step checks;
    sized from measured shard VMs, see the workflow).
    Runs `cargo-nextest nextest run --archive-file …
    --partition slice:i/N --profile ci --test-threads 3` with the plan's
@@ -461,7 +462,7 @@ reclaimed VMs replaced without a lost batch.
 - `hiqlite-store`: kept by building the whole unit workspace (§1).
   `plurx-cluster-check`, `cluster-integration-tests` and `hiqlite-contract-tests`
   stay in their ci.yml lanes.
-- Memory: three test threads per shard inside the shard VM's 4 GiB container; the
+- Memory: three test threads per shard inside the shard VM's 3 GiB container; the
   `unit-memory-*` labels remain reserved for coverage.
 - Pre-existing failures: the merge-base check diagnoses their origin; it never
   authorizes promotion. Every failing case remains due until a valid positive

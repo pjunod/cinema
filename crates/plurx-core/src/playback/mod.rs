@@ -999,7 +999,7 @@ fn evaluate(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> (Ch
     // base layer, so the base layer's own HDR has to be presentable, and the
     // DV copy-remux normalization has nothing to normalize.
     let dolby_vision_claimed = is_dolby_vision(file)
-        && !dolby_vision_in_band_only(file)
+        && (!dolby_vision_in_band_only(file) || dolby_vision_converts_to_p81(file, profile, node))
         && profile.allows_dolby_vision(file);
     let hdr_ok = file.hdr.is_none() || profile.supports_hdr || dolby_vision_claimed;
     if !hdr_ok {
@@ -1488,6 +1488,20 @@ pub fn dolby_vision_in_band_only(file: &MediaFile) -> bool {
     is_dolby_vision(file) && file.dolby_vision.in_band_only
 }
 
+/// Does this Profile 7 source keep its enhancement layer and RPUs in a track
+/// of their own?
+///
+/// A plain copy of its picture is the HDR10 base and nothing more, which is
+/// what [`dolby_vision_in_band_only`] says. Unlike a sampled stream it has a
+/// configuration record, so a converting copy and the reconstruction, which
+/// both read the second track, can deliver its Dolby Vision.
+pub fn dolby_vision_layers_are_split(file: &MediaFile) -> bool {
+    dolby_vision_in_band_only(file)
+        && file.dolby_vision.profile == Some(7)
+        && file.dolby_vision.level.is_some()
+        && file.dolby_vision.el_present == Some(true)
+}
+
 pub fn has_compatible_dv_base(file: &MediaFile) -> bool {
     if let Some(compat) = file.dolby_vision.bl_compat_id {
         return matches!(compat, 1 | 4 | 6);
@@ -1582,7 +1596,9 @@ pub fn dolby_vision_converts_to_p81(
     node.dolby_vision_convert
         && file_can_convert_to_p81(file)
         && profile.dolby_vision_profiles.contains(&8)
-        && !profile.dolby_vision_profiles.contains(&7)
+        // A client that lists 7 is handed the source's own layers, except
+        // where no copy can carry them.
+        && (!profile.dolby_vision_profiles.contains(&7) || dolby_vision_in_band_only(file))
 }
 
 /// The half of [`dolby_vision_converts_to_p81`] that is about the **file**
@@ -1637,14 +1653,13 @@ fn dv_handling(
     node: &RenderCaps,
     target: OutputGrade,
 ) -> DvHandling {
-    if !is_dolby_vision(file)
-        || profile.decodes_dolby_vision_as_copied(file)
-        // Nothing to strip: the compatible base is what every client decodes.
-        || (dolby_vision_in_band_only(file) && has_compatible_dv_base(file))
-    {
+    if !is_dolby_vision(file) || profile.decodes_dolby_vision_as_copied(file) {
         DvHandling::None
     } else if dolby_vision_converts_to_p81(file, profile, node) {
         DvHandling::Convert
+    } else if dolby_vision_in_band_only(file) && has_compatible_dv_base(file) {
+        // Nothing to strip: the compatible base is what every client decodes.
+        DvHandling::None
     } else if node.dv_strippable && has_compatible_dv_base(file) {
         DvHandling::Strip
     } else {

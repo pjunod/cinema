@@ -379,6 +379,8 @@ async fn evaluate_title(
     };
     if !plurx_core::playback::file_can_convert_to_p81(context.file)
         || context.file.dolby_vision.profile != Some(7)
+        // The census and the reference both read one interleaved stream.
+        || plurx_core::playback::dolby_vision_layers_are_split(context.file)
     {
         return Ok(Evaluated::NotApplicable);
     }

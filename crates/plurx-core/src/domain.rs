@@ -656,16 +656,18 @@ pub struct DolbyVisionFacts {
     /// Is there an RPU? Without one there is no Dolby Vision to preserve,
     /// whatever the container says.
     pub rpu_present: Option<bool>,
-    /// Were these RPUs found only in the stream's own pictures, with no
-    /// configuration record beside them?
+    /// Does a plain copy of the picture stream carry no Dolby Vision
+    /// signalling, although the title has RPUs?
     ///
-    /// True only for a stream promoted from a verified packet sample
-    /// (`plurx_dv_packet_sample_v1` in its probe document, which both stores
-    /// project at load). A copy of such a stream hands a client no Dolby
-    /// Vision signalling at all, so routing must not count on one: a DV
-    /// decoder would read the base layer, and a non-DV decoder has no
-    /// configuration to reject. Not a column: the graft is the verified
-    /// observation, and it travels with the probe document.
+    /// True for two kinds of source, each named by a graft in its probe
+    /// document that both stores project at load. One was promoted from a
+    /// verified packet sample: the RPUs are in the pictures, with no
+    /// configuration record beside them (`plurx_dv_packet_sample_v1`). The
+    /// other keeps its enhancement layer and RPUs in a second video track
+    /// (`plurx_dv_layers_v1`). Routing must not count on a copy of either to
+    /// be Dolby Vision: a DV decoder would read the base layer, and a non-DV
+    /// decoder has no configuration to reject. Not a column: the graft is the
+    /// verified observation, and it travels with the probe document.
     #[serde(default)]
     pub in_band_only: bool,
 }

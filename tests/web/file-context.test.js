@@ -14,7 +14,7 @@ function detail(ref=reference,locator="L".repeat(236)){return {file_base:`/api/v
 test("same numeric source file cannot collide with local playback resources or source keys",()=>{
   const h=harness(),local=h.localPlaybackFileContext(7),shared=h.sharedPlaybackFileContextFromDetail(reference,detail());
   assert.equal(h.playbackFileUrl(local,"decision"),"/api/v1/files/7/decision");
-  for(const suffix of ["decision","hls/sessions","direct","stream.mp4","subs/0.vtt","subs/0/overlay.json","chapters/0/thumb"]){
+  for(const suffix of ["decision","hls/sessions","direct","stream.mp4","subs/0.vtt","subs/0/overlay.json","chapters/0/thumb","scrub-previews","scrub-previews/00112233aabbccdd/28"]){
     const url=h.playbackFileUrl(shared,suffix);
     assert.equal(url,detail().file_base+"/"+suffix);
     assert.ok(!url.startsWith("/api/v1/files/7/"));
@@ -43,7 +43,7 @@ test("contexts copy source authority and retain exact unsafe-for-Number source I
 });
 test("file suffixes and query keys stay closed and typed",()=>{
   const h=harness(),c=h.sharedPlaybackFileContextFromDetail(reference,detail());
-  for(const suffix of ["../direct","direct?url=x","/direct","subs/-1","subs/01","chapters/1000000/thumb","download","content","subs/0/overlay/../objects/x.png"])
+  for(const suffix of ["../direct","direct?url=x","/direct","subs/-1","subs/01","chapters/1000000/thumb","download","content","scrub-previews/","scrub-previews/28","scrub-previews/00112233aabbccdd/01","scrub-previews/00112233aabbccdd/4096","scrub-previews/../0/1","subs/0/overlay/../objects/x.png"])
     assert.throws(()=>h.playbackFileUrl(c,suffix));
   for(const query of [{url:"https://upstream"},{token:"secret"},{session:reference.import_id},{start:Infinity},{audio:1.1},{audio_offset_ms:15001},{vcodec:"hevc&token=x"},{force:"unknown"}])
     assert.throws(()=>h.playbackFileUrl(c,"stream.mp4",query));

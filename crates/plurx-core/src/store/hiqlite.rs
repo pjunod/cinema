@@ -2565,6 +2565,7 @@ impl HiqliteAuthStore {
         store.install_subtitle_translation_indexes(None).await?;
         store.install_waiter_consumer_index(None).await?;
         store.install_dv_active_area_schema(None).await?;
+        store.install_maintenance_indexes(None).await?;
         Ok(store)
     }
 
@@ -2818,7 +2819,8 @@ impl HiqliteAuthStore {
                     self.install_dvr_recording_airing_index(admission).await?;
                     self.install_subtitle_translation_indexes(admission).await?;
                     self.install_waiter_consumer_index(admission).await?;
-                    return self.install_dv_active_area_schema(admission).await;
+                    self.install_dv_active_area_schema(admission).await?;
+                    return self.install_maintenance_indexes(admission).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -6164,6 +6166,52 @@ impl HiqliteAuthStore {
         installed?;
         Err(StoreError::Migration(
             "subtitle translation indexes install did not settle".into(),
+        ))
+    }
+
+    async fn has_maintenance_indexes(&self) -> Result<bool, StoreError> {
+        let expected = super::background_job_maintenance_indexes::indexes();
+        let statements =
+            serde_json::to_string(&expected.iter().map(|(_, sql)| *sql).collect::<Vec<_>>())
+                .map_err(|error| StoreError::Task(error.to_string()))?;
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the indexes must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "has_maintenance_indexes",
+                "SELECT count(*) AS count FROM sqlite_master WHERE type='index' AND sql IN (SELECT value FROM json_each($1))",
+                params!(statements),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == expected.len() as i64))
+    }
+
+    /// The queue maintenance indexes standalone SQLite adds as v168. Indexes
+    /// change no rows and no query names one, so a catalog without them
+    /// gives the same results, only more slowly.
+    async fn install_maintenance_indexes(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_maintenance_indexes().await? {
+            return Ok(());
+        }
+        // An index of the same name with other text is replaced in the same
+        // transaction.
+        let statements = super::background_job_maintenance_indexes::indexes()
+            .into_iter()
+            .flat_map(|(name, sql)| [format!("DROP INDEX IF EXISTS {name}"), sql.to_owned()])
+            .map(|sql| validate_sql(&sql).map(|()| (sql, params!())))
+            .collect::<Result<Vec<_>, _>>()?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction(statements).await;
+        if self.has_maintenance_indexes().await? {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "maintenance index install did not settle".into(),
         ))
     }
 

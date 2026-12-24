@@ -151,6 +151,14 @@ fn x265_params(kind: &str) -> &'static str {
             "keyint=42:min-keyint=42:open-gop=1:bframes=0:scenecut=0:\
              repeat-headers=1:log-level=none"
         }
+        // One GOP of a single picture: frame 85 is forced to a keyframe
+        // straight after the keyframe the cadence puts at 84 (see `source`).
+        // Disc remuxes have these, and a seek that lands on one is written
+        // by the audio-carrying muxer together with the GOP after it.
+        "short-gop" => {
+            "keyint=42:min-keyint=1:open-gop=0:bframes=0:scenecut=0:\
+             repeat-headers=1:log-level=none"
+        }
         // Different reference structure produces a second encoder-authored,
         // syntactically valid PPS for the multi-description fixture.
         "alternate-pps" => {
@@ -213,7 +221,8 @@ fn scratch_path(dir: &Path, stem: &str) -> PathBuf {
 
 /// Path to a source fixture, generating it on first use.
 ///
-/// Known kinds: `open-gop`, `closed-gop`, `clean-cra`, `alternate-pps`, `h264`, `vp9`.
+/// Known kinds: `open-gop`, `closed-gop`, `clean-cra`, `alternate-pps`, `short-gop`,
+/// `h264`, `vp9`.
 pub fn source(kind: &str) -> PathBuf {
     require_ffmpeg();
     let dir = fixture_dir();
@@ -253,8 +262,12 @@ pub fn source(kind: &str) -> PathBuf {
             }
             _ => {
                 cmd.args(["-c:v", "libx265", "-preset", "ultrafast"])
-                    .args(["-x265-params", x265_params(kind)])
-                    .args(["-c:a", "aac"]);
+                    .args(["-x265-params", x265_params(kind)]);
+                if kind == "short-gop" {
+                    cmd.args(["-forced-idr", "1"])
+                        .args(["-force_key_frames", "expr:eq(n,85)"]);
+                }
+                cmd.args(["-c:a", "aac"]);
             }
         }
         // `-f matroska` because the temp name has no extension ffmpeg knows;

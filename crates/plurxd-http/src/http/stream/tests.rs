@@ -1025,9 +1025,15 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
     }
 
     let direct = body(planned(playback::PlaybackMethod::DirectPlay));
+    // Direct play hands the file's own Dolby Vision to the display: the rows
+    // say what it gets, and no badge claims it as the server's work.
     assert_eq!(
         direct.pointer("/enhancement/active"),
-        Some(&serde_json::json!(["DYN"]))
+        Some(&serde_json::json!([]))
+    );
+    assert_eq!(
+        direct.pointer("/enhancement/details/1/badge"),
+        Some(&serde_json::json!("DYN"))
     );
     let converted = body(planned(playback::PlaybackMethod::Remux));
     assert!(
@@ -1148,18 +1154,16 @@ fn direct_enhancement_reports_only_preserved_original_dolby_vision_metadata() {
     let decision = planned(playback::PlaybackMethod::DirectPlay);
     let (_, delivery) = delivery_plan(file.id, &decision, None, false);
     let enhancement = direct_enhancement(&file, &decision, &delivery, None)
-        .expect("preserved original Dolby Vision exposes dynamic metadata");
-    assert_eq!(enhancement.active, vec![EnhancementBadge::Dyn]);
+        .expect("preserved original Dolby Vision describes its metadata");
+    assert!(enhancement.active.is_empty());
     assert!(!enhancement.requires_effective_processing);
-    assert!(enhancement
-        .details
-        .iter()
-        .all(|detail| { detail.badge == EnhancementBadge::Dyn || !detail.active }));
     let wire = serde_json::to_value(&enhancement).expect("serialize enhancement report");
-    assert_eq!(wire["active"], serde_json::json!(["DYN"]));
-    assert!(enhancement.details.iter().any(|detail| {
-        detail.badge == EnhancementBadge::Rpu && !detail.active && detail.text.contains("display")
-    }));
+    assert_eq!(wire["active"], serde_json::json!([]));
+    for badge in [EnhancementBadge::Rpu, EnhancementBadge::Dyn] {
+        assert!(enhancement.details.iter().any(|detail| {
+            detail.badge == badge && !detail.active && detail.text.contains("display")
+        }));
+    }
 
     for rpu_present in [None, Some(false)] {
         let mut unknown_metadata = file.clone();
