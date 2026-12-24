@@ -2108,8 +2108,10 @@ impl MediaStore for SqliteStore {
                         AND json_extract(probe_json, '$.plurx_hevc_parameter_sets.mtime') IS json_extract(?1, '$.mtime')
                         AND (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.verdict'), '') IN ('constant', 'varying')
                              OR (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.verdict'), '') = 'inconclusive'
-                                 AND COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.index_attempts'), 0)
-                                    >= COALESCE(json_extract(?1, '$.index_attempts'), 0))))",
+                                 AND (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.reader'), 0) > COALESCE(json_extract(?1, '$.reader'), 0)
+                                      OR (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.reader'), 0) = COALESCE(json_extract(?1, '$.reader'), 0)
+                                          AND COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.index_attempts'), 0)
+                                             >= COALESCE(json_extract(?1, '$.index_attempts'), 0))))))",
                 params![census, file_id, size, mtime],
             )? == 1)
         })
@@ -2663,8 +2665,9 @@ impl MediaStore for SqliteStore {
         self.with_conn(move |conn| {
             let facts = promotion.dolby_vision;
             Ok(conn.execute(
-                "UPDATE files SET probe_json = json_set(probe_json, '$.plurx_dv_packet_sample_v1', json(?1)), hdr = 'dolby_vision', hdr_format = ?2, dv_profile = ?3, dv_level = ?4, dv_bl_compat_id = ?5, dv_el_present = ?6, dv_rpu_present = ?7, max_cll = ?8, max_fall = ?9, mastering_max_luminance = ?10, luminance_source = ?11, scanned_at = ?12 WHERE id = ?13 AND path = ?14 AND size = ?15 AND mtime = ?16 AND scanned_at = ?17 AND json_valid(probe_json) AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision')",
+                "UPDATE files SET probe_json = CASE ?1 WHEN 'plurx_dv_layers_v1' THEN json_set(probe_json, '$.plurx_dv_layers_v1', json(?2)) ELSE json_set(probe_json, '$.plurx_dv_packet_sample_v1', json(?2)) END, hdr = 'dolby_vision', hdr_format = ?3, dv_profile = ?4, dv_level = ?5, dv_bl_compat_id = ?6, dv_el_present = ?7, dv_rpu_present = ?8, max_cll = ?9, max_fall = ?10, mastering_max_luminance = ?11, luminance_source = ?12, scanned_at = ?13 WHERE id = ?14 AND path = ?15 AND size = ?16 AND mtime = ?17 AND scanned_at = ?18 AND json_valid(probe_json) AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 AND instr(probe_json, 'plurx_dv_layers_v1') = 0 AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision')",
                 params![
+                    promotion.field,
                     promotion.graft,
                     promotion.hdr_format,
                     facts.profile,

@@ -360,8 +360,10 @@ fn error_status(error: crate::live_tv::LiveTvError) -> StatusCode {
         | LiveTvError::EncoderCapacity(_)
         | LiveTvError::TunerUnavailable(_)
         | LiveTvError::CodecUnsupported(_)
+        | LiveTvError::ClientRouteUnsupported(_)
         | LiveTvError::StreamFailed(_)
         | LiveTvError::DeviceUnavailable(_)
+        | LiveTvError::SettingsUnavailable(_)
         | LiveTvError::OwnerUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }

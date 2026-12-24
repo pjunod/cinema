@@ -272,6 +272,17 @@ test("a lane says when the overview lists fewer running jobs than the group runs
   assert.match(html, /4 more jobs running, not listed here/);
 });
 
+test("a finished library scan says what it added, and only when every scan's result is known", () => {
+  const done = {group: "library", kind: "library_scan", count: 1, succeeded: 1, failed: 0, last_ms: Date.now(), title: "Movies scan"};
+  const scan = {jobs: 1, added: 3, updated: 1, unchanged: 2114, removed: 0};
+  const h = load({});
+  const say = (row) => h.run(`activityFinishedDetail(${j(row)})`);
+  assert.equal(say({...done, scan}), "Library scan · 3 added, 1 updated, 2,114 unchanged");
+  assert.equal(say({...done, scan: null}), "Library · all succeeded");
+  assert.equal(say({...done, count: 3, succeeded: 2, failed: 1, scan: {...scan, jobs: 2, removed: 4}}),
+    "Library · 2 succeeded, 1 failed · 3 added, 1 updated, 2,114 unchanged, 4 removed");
+});
+
 test("an offline download opens with a link to its title, and a stream's detail names its control path", () => {
   const h = load({clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "atlas", [NODE_B]: "birch"}});
   h.run("ACTIVITY_UI.open.add('offline:o1')");
