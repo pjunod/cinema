@@ -1,0 +1,1 @@
+- **2026-12-23 · Cluster identity presentation:** Claude session (effort `E-165E63C85B`), design open. The record proposes one presented server per cluster, a reversible switch that also shows nodes, and one public address for the web UI; nothing is implemented. Next: the owner reads the design, then slice 1. [Design](../cluster/CLUSTER-IDENTITY-PRESENTATION.md).
