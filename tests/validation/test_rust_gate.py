@@ -286,6 +286,17 @@ class StagedTests(Case):
         self.repo.write("crates/leaf/src/extra.rs", "pub fn not_staged() {}\n")
         self.assertTrue(self.skipped())
 
+    def test_the_index_git_hands_the_hook_is_the_one_judged(self):
+        # `git commit -a` and `git commit <paths>` run the hook on a temporary index.
+        self.stage("manual/guide.md", "new\n")
+        other = str(self.repo.root / ".git/commit-index")
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": other}):
+            self.repo.git("read-tree", "HEAD")
+            self.repo.write("crates/leaf/src/extra.rs", "pub fn committed_by_path() {}\n")
+            self.repo.git("add", "--", "crates/leaf/src/extra.rs")
+            self.assertFalse(self.skipped())
+        self.assertTrue(self.skipped())
+
     def test_nothing_staged_or_no_key_runs_cargo(self):
         self.assertFalse(self.skipped())
         self.stage("Makefile", None)
