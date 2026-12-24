@@ -6344,6 +6344,8 @@ pub(crate) enum MeasuredMergeError {
     Presentation(PresentationError),
 }
 
+/// [`merge_retaining`] for a shared library's copy, which also reports how long
+/// the segment presents. Like every copy segmented here, its audio leads.
 pub(crate) fn merge_retaining_measured(
     fragments: &[Fragment],
     init: &Init,
@@ -6358,7 +6360,7 @@ pub(crate) fn merge_retaining_measured(
         retain_parameter_sets,
         None,
         Some(&mut duration),
-        PayloadOrder::TrackOrder,
+        PayloadOrder::SoundtrackFirst,
     )
     .map_err(MeasuredMergeError::Media)?;
     Ok((segment, duration.map_err(MeasuredMergeError::Presentation)?))
@@ -7590,7 +7592,8 @@ impl Segmenter {
         self
     }
 
-    /// Write each segment's audio ahead of its video. Every muxed copy does.
+    /// Write each segment's audio ahead of its video. Every muxed copy that
+    /// this segmenter cuts does; FFmpeg's own HLS muxer keeps its own order.
     /// Encoded output keeps track order, so its bytes and cache keys stand.
     pub fn leading_with_soundtrack(mut self, lead: bool) -> Segmenter {
         self.payload_order = if lead {

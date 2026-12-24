@@ -1562,7 +1562,7 @@ impl RetainedArtifactRegistry {
         };
         let artifact = self.acquire(&origin)?;
         (artifact.facts() == *facts
-            && artifact.logical == *incoming_logical
+            && super::retained_manifest::resumes(&artifact.logical, incoming_logical)
             && (artifact.recipe_key == probe.key
                 || ((artifact.durable
                     || artifact
@@ -1850,7 +1850,7 @@ impl RetainedArtifactRegistry {
         if artifact.facts() != *facts
             || !artifact.durable
             || artifact.logical.is_none()
-            || artifact.logical != *incoming_logical
+            || !super::retained_manifest::resumes(&artifact.logical, incoming_logical)
             || artifact.observation.preimage.playlist.as_slice() != rendition.playlist.as_slice()
             // The collector and validation locks are held here: check in
             // place, so they are never held while queued for a media slot.
@@ -3723,6 +3723,55 @@ mod tests {
         assert!(manifest.observation().is_err());
     }
 
+    /// A copy sealed before the sample order was recorded still resumes the
+    /// session it was issued to, so an upgrade does not end that session. It
+    /// is not offered to a new viewer, and any other difference still refuses.
+    #[tokio::test]
+    async fn a_copy_sealed_without_its_layout_only_resumes_an_issued_session() {
+        let (temp, old, rendition, facts) = durable_fixture().await;
+        let path = old
+            .shared
+            .retained_artifacts
+            .acquire_expected(&facts, &rendition)
+            .expect("artifact")
+            .directory
+            .join(super::super::retained_manifest::MANIFEST_NAME);
+        drop(old);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("manifest")).expect("JSON");
+        manifest["logical"]
+            .as_object_mut()
+            .expect("logical fields")
+            .remove("copy_layout")
+            .expect("a copy records its layout");
+        std::fs::write(&path, serde_json::to_vec(&manifest).expect("encode"))
+            .expect("manifest of the older build");
+        let requested = rendition.recipe.retained_logical.clone();
+        let mut shifted = serde_json::to_value(&requested).expect("logical");
+        shifted["audio_offset_ms"] = serde_json::json!(250);
+        let shifted = serde_json::from_value(shifted).expect("different logical");
+
+        let fresh = crate::vodserve::tests::bare_serve(temp.path());
+        let registry = &fresh.shared.retained_artifacts;
+        registry.collect(temp.path()).await;
+        let budget = Duration::from_secs(5);
+        assert!(registry
+            .reacquire_expected_for_request(&facts, &fresh.shared, &rendition, &shifted, budget)
+            .await
+            .is_none());
+        let artifact = registry
+            .reacquire_expected_for_request(&facts, &fresh.shared, &rendition, &requested, budget)
+            .await
+            .expect("the issued session resumes");
+        assert!(artifact.logical != requested, "a new viewer needs equality");
+        // The shared video of a split copy never had an order to record.
+        assert!(
+            artifact.logical
+                == requested
+                    .map(super::super::retained_manifest::LogicalOutput::without_soundtrack)
+        );
+    }
+
     #[tokio::test]
     async fn durable_reacquisition_ignores_the_dispatch_owner_of_the_sealed_tuple() {
         // A first preparation seals with its bound dispatch owner, while
@@ -3761,8 +3810,7 @@ mod tests {
         let sealed = serde_json::to_value(&recovered).expect("logical");
         let mut shifted = sealed.clone();
         shifted["audio_offset_ms"] = serde_json::json!(250);
-        // Copies sealed before the layout was recorded lack the field. The
-        // playlist is the same, so only this tells their bytes apart.
+        // A request that records no layout never resumes output that does.
         let mut unrecorded = sealed.clone();
         unrecorded
             .as_object_mut()

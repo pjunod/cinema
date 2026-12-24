@@ -105,10 +105,24 @@ pub(super) struct LogicalOutput {
     candidate: Option<LogicalCandidate>,
     owner_node_id: Option<String>,
     production: Option<LogicalProduction>,
-    /// How a copy orders its samples. A playlist cannot show it, so output
-    /// sealed before the field existed reads as `None` and matches no copy.
+    /// How a muxed copy orders its samples. A playlist cannot show it, so a
+    /// muxed copy sealed before the field existed reads as `None` and equals no
+    /// new one. Video-only copies and encoded output have no order to record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     copy_layout: Option<CopyLayout>,
+}
+
+/// Whether sealed output may resume a session it was already issued to. An
+/// unrecorded layout is allowed there: the segments locate their own samples,
+/// so they play on beside new ones, while a refusal would end the session at
+/// the first restart after an upgrade. A new viewer needs equality.
+pub(super) fn resumes(sealed: &Option<LogicalOutput>, requested: &Option<LogicalOutput>) -> bool {
+    match (sealed, requested) {
+        (Some(sealed), Some(requested)) if sealed.copy_layout.is_none() => {
+            *sealed == requested.clone().without_soundtrack()
+        }
+        _ => sealed == requested,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -355,6 +369,13 @@ impl LogicalOutput {
         }
         serde_json::Value::Object(fields)
     }
+    /// The shared video of a split copy. It holds one track, so it has no
+    /// sample order, and output sealed before the field existed still matches.
+    pub(super) fn without_soundtrack(mut self) -> Self {
+        self.copy_layout = None;
+        self
+    }
+
     pub(super) fn resolve(
         request: &SessionRequest,
         encoding: Option<&crate::vodencode::Encoding>,
