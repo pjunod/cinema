@@ -320,6 +320,8 @@ mod tests {
             has_edit_list: false,
             codec: None,
             dolby_vision_config: false,
+            joined_rpus: false,
+            empty_hvcc: false,
             nal_length_size: 0,
             default_sample_duration: 0,
             default_sample_size: 0,
