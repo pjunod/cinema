@@ -421,6 +421,24 @@ class KnownRedContractTest(unittest.TestCase):
             "crates/plurxd-media-core/src/source_probe/fel_qualification.rs::source_probe::fel_qualification::tests::"
             "actual_vendor_fel_qualification_measures_and_stores_its_own_recipe"
         ] = "requires an actual P7 FEL source, deployed renderer and actual GPU/driver"
+        # Two-track Profile 7 (E-F50C4EBE88) copies one real title whose
+        # enhancement layer is its own track, named by PLURX_TWO_TRACK_SOURCE.
+        for name in (
+            "a_real_split_source_converts_as_one_stream",
+            "a_real_split_source_seeks_like_its_base_picture",
+            "a_real_split_source_measures_as_its_served_copy",
+        ):
+            additional_fixture_reasons[
+                "crates/plurx-core/src/transcode/index_pipe_tests.rs::"
+                "transcode::index_pipe_tests::" + name
+            ] = (
+                "copies the file named by PLURX_TWO_TRACK_SOURCE with ffmpeg"
+            )
+        # The object renderer's real-sample check (E-292F8E56AD) decodes a
+        # private elementary TrueHD Atmos stream that no runner carries.
+        additional_fixture_reasons[
+            "crates/plurx-object-render/src/lib.rs::tests::renders_a_real_atmos_sample"
+        ] = "needs PLURX_TRUEHD_ATMOS_SAMPLE"
         additional_fixtures = tuple(
             item for item in ignored if item.identity in additional_fixture_reasons
         )
@@ -428,13 +446,13 @@ class KnownRedContractTest(unittest.TestCase):
             {item.identity: item.reason for item in additional_fixtures},
             additional_fixture_reasons,
         )
-        self.assertEqual(len(additional_fixtures), 16)
+        self.assertEqual(len(additional_fixtures), 20)
         # HDR/DV and the explicit Mac graph check are operator-run fixtures.
         # Explicitly registered CGNAT and private F+ acceptance fixtures are
         # excluded from this unchanged unadmitted-identity bound; each has an
         # exact identity, owner, input requirements and opt-in command above.
         # They are not known-red exemptions.
-        self.assertEqual(len(tuple(item for item in ignored if item.identity not in admitted_identities)), 40)
+        self.assertEqual(len(tuple(item for item in ignored if item.identity not in admitted_identities)), 44)
         validate_listed_tests(public_wires, (public_wire.cargo_name,))
         with self.assertRaisesRegex(KnownRedError, "absent"):
             validate_listed_tests(public_wires, ())

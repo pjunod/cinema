@@ -226,6 +226,10 @@ struct RootView: View {
             #endif
         }
         .overlay { RemotePairingApprovalView() }
+        .alert("That didn't work", isPresented: Binding(
+            get: { model.titleActionError != nil }, set: { if !$0 { model.titleActionError = nil } }
+        )) { Button("OK", role: .cancel) { model.titleActionError = nil } }
+        message: { Text(model.titleActionError ?? "") }
         #if os(iOS)
         .overlay(alignment: .bottom) {
             VStack {

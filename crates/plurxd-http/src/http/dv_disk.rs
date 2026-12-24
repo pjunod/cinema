@@ -162,7 +162,9 @@ pub async fn file_status(
         && file.dolby_vision.profile == Some(7)
         && matches!(file.dolby_vision.bl_compat_id, Some(1 | 6))
         && file.dolby_vision.el_present == Some(true)
-        && file.dolby_vision.rpu_present == Some(true);
+        && file.dolby_vision.rpu_present == Some(true)
+        // The rewrite reads the RPUs out of the picture's own stream.
+        && !plurx_core::playback::dolby_vision_layers_are_split(&file);
     Ok(Json(serde_json::json!({
         "file_id": file_id.to_string(),
         "eligible": eligible,

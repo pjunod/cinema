@@ -963,6 +963,42 @@ fn recovery_transaction_is_followed_and_blocks_start() {
 }
 
 #[test]
+fn superseded_transaction_releases_the_controls() {
+    let gone = || {
+        Err(ControlFailure::Controller(ControlErrorV1 {
+            code: ErrorCode::Unavailable,
+            message: "requested transaction is not the current public progress snapshot".into(),
+            retryable: false,
+        }))
+    };
+    for state in [UpdateState::RecoveryRequired, UpdateState::Restarting] {
+        let mut core = core_with(ServiceState::Running);
+        core.snapshot.update = Some(update(state, "0.7.1"));
+        assert!(!find(&core.entries(), &Action::Stop).unwrap().enabled);
+
+        // Status still names it, or could not be read: keep following.
+        core.snapshot.status.as_mut().unwrap().transaction_id = Some(TXN.into());
+        core.completed(Purpose::PollUpdate(TXN.into()), gone());
+        assert_eq!(core.snapshot.active_transaction(), Some(TXN));
+        core.snapshot.status.as_mut().unwrap().transaction_id = None;
+        core.snapshot.status_failure = Some(ControlFailure::TimedOut(5));
+        core.completed(Purpose::PollUpdate(TXN.into()), gone());
+        assert_eq!(core.snapshot.active_transaction(), Some(TXN));
+
+        core.snapshot.status_failure = None;
+        core.completed(
+            Purpose::PollUpdate(TXN.into()),
+            Err(ControlFailure::TimedOut(5)),
+        );
+        assert_eq!(core.snapshot.active_transaction(), Some(TXN));
+        let effects = core.completed(Purpose::PollUpdate(TXN.into()), gone());
+        assert_eq!(core.snapshot.active_transaction(), None);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::ShowError(_))));
+        assert!(find(&core.entries(), &Action::Stop).unwrap().enabled);
+    }
+}
+
+#[test]
 fn polls_coalesce() {
     let mut core = core_with(ServiceState::Running);
     assert_eq!(core.poll().len(), 1);

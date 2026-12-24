@@ -18,14 +18,13 @@ use crate::live_tv::{
     LiveTvError, LiveTvGuide, LiveTvResourceRequest, LiveTvSessionStatus, LiveTvSnapshot,
     LiveTvStartRequest, LiveTvStartRequestV2, LiveTvStopRequest, SnapshotFreshness,
     SnapshotRequest, ACTIVATE_PATH, GUIDE_PATH, MAX_SNAPSHOT_BYTES, RESOURCE_PATH, RESUME_PATH,
-    RETIRE_PATH, SNAPSHOT_PATH, START_PATH, START_SPLIT_PATH, START_SPLIT_PROTOCOL,
-    START_STATE_PATH, START_V2_PATH, STOP_PATH,
+    RETIRE_PATH, SNAPSHOT_PATH, START_EXCHANGE_ATTEMPT, START_PATH, START_SPLIT_PATH,
+    START_SPLIT_PROTOCOL, START_STATE_PATH, START_V2_PATH, STOP_PATH,
 };
 use crate::live_tv_delivery::LivePlaybackRequest;
 use crate::state::AppState;
 
 const SNAPSHOT_DEADLINE: Duration = Duration::from_secs(25);
-const START_EXCHANGE_ATTEMPT: Duration = Duration::from_secs(20);
 const CONTROL_EXCHANGE_DEADLINE: Duration = Duration::from_secs(5);
 /// Everything a public start may spend, snapshot read through activation. The
 /// clients give up at 45 s; a start that outlives that leaves a session with
@@ -510,7 +509,7 @@ pub(crate) async fn issue_start(
     }
     let request = LiveTvStartRequest {
         expected_owner_node_id: config.owner_node_id,
-        source_node_id: state.node_id,
+        source_node_id: state.node_id.clone(),
         user_id: user.id,
         user_name: user.username,
         request_id,
@@ -1993,10 +1992,12 @@ fn retry_advice(error: &LiveTvError) -> &'static str {
         LiveTvError::Disabled(_)
         | LiveTvError::ChannelNotFound(_)
         | LiveTvError::DrmUnsupported(_)
-        | LiveTvError::CodecUnsupported(_) => "never",
+        | LiveTvError::CodecUnsupported(_)
+        | LiveTvError::ClientRouteUnsupported(_) => "never",
         LiveTvError::InvalidConfig(_)
         | LiveTvError::InvalidResponse(_)
         | LiveTvError::DeviceUnavailable(_)
+        | LiveTvError::SettingsUnavailable(_)
         | LiveTvError::Capacity(_)
         | LiveTvError::EncoderCapacity(_)
         | LiveTvError::StartupTimeout(_) => "later",
@@ -2039,7 +2040,9 @@ pub(crate) fn api_error_from(error: LiveTvError, decided: Decided) -> ApiError {
         LiveTvError::InvalidConfig(message) | LiveTvError::InvalidResponse(message) => {
             (StatusCode::BAD_REQUEST, message.clone())
         }
-        LiveTvError::DeviceUnavailable(message) | LiveTvError::OwnerUnavailable(message) => (
+        LiveTvError::DeviceUnavailable(message)
+        | LiveTvError::SettingsUnavailable(message)
+        | LiveTvError::OwnerUnavailable(message) => (
             StatusCode::SERVICE_UNAVAILABLE,
             sanitize_public_error(message),
         ),
@@ -2050,7 +2053,9 @@ pub(crate) fn api_error_from(error: LiveTvError, decided: Decided) -> ApiError {
             (StatusCode::SERVICE_UNAVAILABLE, message.clone())
         }
         LiveTvError::ChannelNotFound(message) => (StatusCode::NOT_FOUND, message.clone()),
-        LiveTvError::DrmUnsupported(message) | LiveTvError::CodecUnsupported(message) => {
+        LiveTvError::DrmUnsupported(message)
+        | LiveTvError::CodecUnsupported(message)
+        | LiveTvError::ClientRouteUnsupported(message) => {
             (StatusCode::UNSUPPORTED_MEDIA_TYPE, message.clone())
         }
         LiveTvError::StartupTimeout(message) => (StatusCode::REQUEST_TIMEOUT, message.clone()),

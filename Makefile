@@ -282,6 +282,9 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	PLURX_EXPECT_TEST_COUNT=2 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  store::state_machine::sqlite::state_machine::writer_plan_contracts:: --lib
+	PLURX_EXPECT_TEST_COUNT=2 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  stages_ --lib
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::frame_io::tests::raw_write_frame_stays_idle_after_transport_recovers_until_an_explicit_flush \
@@ -1708,6 +1711,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	# resume point. One failed session used to erase it for good.
 	@node --test tests/web/progress-never-presented.test.js
 	@node --test tests/web/seek-telemetry.test.js
+	# The picture over the seek bar: tile mapping, one load at a time, no part in a seek.
+	@node --test tests/web/scrub-preview.test.js
 	# Continuous quality: protocol refusals, adapter reservations, fMP4 inspection.
 	@node --test tests/web/continuous-quality.test.js tests/web/continuous-adapter.test.js tests/web/continuous-media.test.js
 	@node tests/web/nav-keyboard.test.js

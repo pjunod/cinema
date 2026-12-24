@@ -436,7 +436,8 @@ fn delivery_plan(
 
 /// Enhancement facts for original-file delivery, before any HLS session exists.
 /// Direct play sends the source unchanged: only a preserved, profile-matching
-/// Dolby Vision delivery with a probed RPU can claim dynamic metadata. Session
+/// Dolby Vision delivery with a probed RPU describes its metadata, as rows
+/// with no active badge (a badge is the server's own work). Session
 /// routes publish their own facts after their actual processing plan is known.
 fn direct_enhancement(
     file: &MediaFile,
@@ -4152,22 +4153,35 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
 
     // Probe after the remux starts opening the source, matching the HLS copy
     // path: the work overlaps instead of adding its full latency to startup.
-    // `make_zero` makes the preceding keyframe local time zero, so the
-    // requested seek is not an accurate source-time origin for copied video.
+    // `make_zero` makes the earliest packet local time zero, so the requested
+    // seek is not an accurate source-time origin for copied video.
     let start_seconds = start.unwrap_or(0.0).max(0.0);
+    let origin_file = {
+        let mut file = media.clone();
+        file.path = path.to_owned();
+        file.audio_offset_ms = audio_offset_ms;
+        file
+    };
     #[cfg(target_os = "linux")]
     let origin = {
         let keeper: std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
             protection.clone();
         let cancellation = tokio_util::sync::CancellationToken::new();
         let cancel_on_drop = cancellation.clone().drop_guard();
-        let path = path.to_owned();
+        let audio_delivery = audio_delivery.cloned();
         let worker = tokio::spawn(async move {
             plurx_core::process::bounded::with_original_work_keeper(
                 keeper,
                 plurx_core::process::bounded::cancellable(
                     cancellation,
-                    crate::transcode::probe_media_origin(&path, start_seconds),
+                    crate::transcode::probe_media_zero(crate::transcode::CopyOriginRequest {
+                        file: &origin_file,
+                        start_seconds,
+                        audio_index: Some(audio_index),
+                        transcode_audio,
+                        audio: audio_delivery.as_ref(),
+                        keeps_track_starts: false,
+                    }),
                 ),
             )
             .await
@@ -4178,7 +4192,14 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         }
     };
     #[cfg(not(target_os = "linux"))]
-    let origin = crate::transcode::probe_media_origin(path, start_seconds);
+    let origin = crate::transcode::probe_media_zero(crate::transcode::CopyOriginRequest {
+        file: &origin_file,
+        start_seconds,
+        audio_index: Some(audio_index),
+        transcode_audio,
+        audio: audio_delivery,
+        keeps_track_starts: false,
+    });
     let media_origin_seconds = tokio::select! {
         origin = bounded_progressive_media_origin(
             start_seconds,

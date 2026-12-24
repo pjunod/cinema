@@ -27,9 +27,12 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.components.formatTime
 import tv.plurx.app.ui.components.tvFocusRing
+import tv.plurx.app.ui.currentFormFactor
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Palette
 import tv.plurx.app.ui.theme.VideoChrome
@@ -56,6 +59,10 @@ internal fun TimelineRow(
     modifier: Modifier = Modifier,
     /** How tall a finger may land; the bar itself is always 4 dp. */
     touchHeight: Dp = 24.dp,
+    /** The file's preview tiles; the tip shows the time alone without them. */
+    previews: ScrubPreviews? = null,
+    /** False where the pending position is already shown over the picture. */
+    tip: Boolean = true,
 ) {
     val shownMs = pendingMs ?: positionMs
     // On the black scrim in both modes, so Marquee takes its dark accent.
@@ -143,6 +150,10 @@ internal fun TimelineRow(
                     radius = 6.dp.toPx(),
                     center = Offset(size.width * thumbFraction, size.height / 2f),
                 )
+            }
+            if (tip && pendingMs != null) {
+                val tileBox = if (currentFormFactor() == FormFactor.Television) DpSize(256.dp, 144.dp) else DpSize(192.dp, 120.dp)
+                ScrubTip(previews, pendingMs, previewFraction ?: 0f, tileBox, Modifier.matchParentSize())
             }
         }
         Text(

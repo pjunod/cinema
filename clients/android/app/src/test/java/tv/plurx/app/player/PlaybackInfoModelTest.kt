@@ -61,6 +61,105 @@ class PlaybackInfoModelTest {
 
     private fun PlaybackInfo.lines() = pages.flatMap { page -> page.groups.flatMap { group -> group.lines.map { page.page to it } } }
 
+    private fun PlaybackInfo.diagnosticsGroup(title: String) =
+        page(InfoPage.Diagnostics)?.groups?.firstOrNull { it.title == title }?.lines?.filterIsInstance<InfoLine.Pair>()
+
+    @Test
+    fun theSurfaceGroupExistsOnlyAfterASurfaceEvent() {
+        assertNull(surfaceKindLabel(PlaybackSurface.None, surfaceEventSeen = false))
+        assertEquals("None", surfaceKindLabel(PlaybackSurface.None, surfaceEventSeen = true))
+        assertNull(surfaceHistoryLine(emptyList(), epochMs = 0))
+        val plain = buildPlaybackInfo(rich.copy(surfaceKind = null))
+        assertNotNull(plain.page(InfoPage.Diagnostics))
+        assertNull(plain.diagnosticsGroup("Surface"))
+        val faulted = buildPlaybackInfo(rich.copy(surfaceKind = "None"))
+        assertEquals(listOf("None"), faulted.diagnosticsGroup("Surface")?.map { it.value })
+    }
+
+    @Test
+    fun surfaceHistoryIsOneLineAFaultInWordsFromThePlayersStart() {
+        fun row(seq: Long, cls: SurfaceClass, source: String, raised: Long, cleared: Long?) = SurfaceLedgerRow(
+            seq = seq, cls = cls, source = source, attached = 1, intent = null, raisedAtMs = raised,
+            playerAtRaise = SurfacePlayerSample(rate = 0f, positionMs = 0, presenting = false, stoppedByOwner = false),
+            clearedAtMs = cleared, clearedBy = cleared?.let { "presenting" },
+        )
+        val text = surfaceHistoryLine(
+            listOf(
+                row(1, SurfaceClass.Preparing, "client_preparing", 252_848_100, 252_848_900),
+                row(2, SurfaceClass.Recovering, "owner_recovery_step", 252_848_922, null),
+            ),
+            epochMs = 252_848_000,
+        )
+        assertEquals(
+            "recovering · owner_recovery_step · 922 ms → open · rate 0.0 · 0 ms · not presenting · owner running\n" +
+                "preparing · client_preparing · 100 ms → 900 ms (presenting) · rate 0.0 · 0 ms · not presenting · owner running",
+            text,
+        )
+    }
+
+    @Test
+    fun aPlayWithNoSwitchHasNoPreparedSwitchRowsOrAvailability() {
+        val direct = rich.copy(kind = SessionKind.DirectPlay, preparedSwitch = null)
+        val info = buildPlaybackInfo(direct)
+        assertNotNull(info.page(InfoPage.Diagnostics))
+        assertNull(info.diagnosticsGroup("Prepared switch"))
+        val switchLabels = listOf("Frames at the switch", "Audio at the switch", "Tap to new quality")
+        assertTrue(info.dataAvailability.none { it.first in switchLabels })
+        // The same play with a reading has the rows, so their absence above means something.
+        val switched = buildPlaybackInfo(
+            direct.copy(preparedSwitch = PreparedSwitchReading(frames = "f", audio = "a", visibleIn = "v", settled = true)),
+        )
+        assertEquals(switchLabels, switched.diagnosticsGroup("Prepared switch")?.map { it.label })
+    }
+
+    @Test
+    fun aSwitchDrawsWhatItMeasuredAndListsTheRest() {
+        val info = buildPlaybackInfo(rich.copy(preparedSwitch = PreparedSwitchReading(frames = null, audio = "0 audio underruns · ±2.0 s", visibleIn = null, settled = true)))
+        assertEquals(listOf("Audio at the switch"), info.diagnosticsGroup("Prepared switch")?.map { it.label })
+        assertTrue(info.dataAvailability.contains("Frames at the switch" to "Not measured at this switch"))
+        assertTrue(info.dataAvailability.contains("Tap to new quality" to "Not measured at this switch"))
+        val none = buildPlaybackInfo(rich.copy(preparedSwitch = PreparedSwitchReading(null, null, null, settled = true)))
+        assertNull(none.diagnosticsGroup("Prepared switch"))
+    }
+
+    @Test
+    fun aSwitchStillBeingMeasuredIsPendingNotMissing() {
+        val labels = setOf("Frames at the switch", "Audio at the switch", "Tap to new quality")
+        fun missing(settled: Boolean) = buildPlaybackInfo(
+            rich.copy(preparedSwitch = PreparedSwitchReading(null, null, null, settled = settled)),
+        ).dataAvailability.map { it.first }.filter { it in labels }
+        assertEquals(emptyList<String>(), missing(settled = false))
+        assertEquals(labels, missing(settled = true).toSet())
+    }
+
+    @Test
+    fun theTextExportKeepsOneLineARow() {
+        val details = rich.copy(surfaceKind = "None", surfaceHistory = "newest fault\nolder fault")
+        val report = playbackInfoReport(details, playbackInfoRows(details), emptyList())
+        val lines = report.lines()
+        assertTrue(report, lines.any { it.endsWith(": newest fault  |  older fault") })
+        assertTrue(report, lines.none { it.startsWith("older fault") })
+    }
+
+    @Test
+    fun theOutputRouteQualifierIsANoteNotPartOfTheValue() {
+        fun route(note: String?) = buildPlaybackInfo(rich.copy(deviceAudioNote = note)).lines()
+            .map { it.second }.filterIsInstance<InfoLine.Pair>().single { it.label == "Output route" }
+        val plain = route(null)
+        assertEquals("HDMI · 8 ch", plain.value)
+        assertEquals("Reported by the device", plain.note)
+        val withheld = route("Tunnelling off: it could not start this sound on this device")
+        assertEquals("HDMI · 8 ch", withheld.value)
+        assertEquals("Reported by the device\nTunnelling off: it could not start this sound on this device", withheld.note)
+    }
+
+    @Test
+    fun transcodeIsDeliveryInformationNotAWarning() {
+        val expected = InfoStatus("Transcode", InfoGlyph.Info, InfoTone.Info)
+        assertEquals(expected, methodStatus(InfoMethod.Transcode))
+        assertEquals(expected, buildPlaybackInfo(rich).method)
+    }
+
     @Test
     fun missingProducerStateDoesNotImplyCompletionOrRunning() {
         val sample = PlaybackSessionStatus(id = "s-1", recent_speed = 3.2)

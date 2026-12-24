@@ -818,6 +818,7 @@ private struct FeaturedHero: View {
         }
         .marqueeDarkGround()
         .featuredButtonStyle()
+        .titleQuickActions(item)
         .accessibilityLabel("\(heroAction) \(item.title)")
         #if os(iOS)
         // The outer inset is applied to the link. The card itself separately

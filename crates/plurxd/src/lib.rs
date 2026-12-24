@@ -68,7 +68,7 @@ use tracing_subscriber::EnvFilter;
 
 #[cfg(any(feature = "cluster", test))]
 use crate::job_lease::acquire_cluster_job;
-use plurxd_media_core::system_info::SystemInfo;
+use plurxd_media_core::system_info::{DecodeProbeBinding, SystemInfo};
 
 #[cfg(test)]
 #[path = "../../../tests/support/plurxd_test_tempdir.rs"]
@@ -1839,6 +1839,34 @@ fn create_dirs(data_dir: &std::path::Path) -> anyhow::Result<crate::dirs::Dirs> 
     })
 }
 
+async fn start_decode_probe_discovery(
+    discovery: impl std::future::Future<
+            Output = Result<
+                crate::decode_facts::DecodeProbeIdentity,
+                crate::decode_facts::DecodeFactError,
+            >,
+        > + Send
+        + 'static,
+) -> DecodeProbeBinding {
+    let (binding, discoverer) = DecodeProbeBinding::discovering();
+    let discover = async move {
+        let result = discovery.await.map_err(|error| {
+            tracing::warn!(%error, "FFprobe identity is unavailable");
+            error.fallback_reason()
+        });
+        discoverer.complete(result);
+    };
+    // macOS must compile the packaged parser. Allow the same discovery to
+    // finish after startup while the other platforms keep boot-time binding.
+    // Playback planning waits for it to settle; startup and health do not.
+    if cfg!(target_os = "macos") {
+        tokio::spawn(discover);
+    } else {
+        discover.await;
+    }
+    binding
+}
+
 /// Measure this node's encoders and tone-map graph, and record what was found.
 ///
 /// The subprocess shell of startup: everything here that decides something —
@@ -1854,17 +1882,11 @@ async fn probe_system(
     let ffmpeg = crate::ffmpeg::ffmpeg_bin();
     let configured_ffprobe = crate::ffmpeg::ffprobe_bin();
     let configured_bound_ffprobe = crate::ffmpeg::bound_ffprobe_bin();
-    let decode_probe_identity = match crate::decode_facts::DecodeProbeIdentity::discover(
-        &configured_bound_ffprobe,
-    )
-    .await
-    {
-        Ok(identity) => Some(identity),
-        Err(error) => {
-            tracing::warn!(%error, "FFprobe identity is unavailable; explicit decoder facts remain unavailable");
-            None
-        }
-    };
+    let decode_probe_identity = start_decode_probe_discovery(async move {
+        crate::decode_facts::DecodeProbeIdentity::discover_at_startup(&configured_bound_ffprobe)
+            .await
+    })
+    .await;
     let ffprobe = configured_ffprobe;
     // Detect available hardware encoders once at startup.
     let encoder_caps = plurx_core::transcode::detect_encoders(&ffmpeg).await;
@@ -1944,9 +1966,6 @@ async fn probe_system(
     install_decoder_diagnostic_policy(&ffmpeg).await;
     let measured = Measured {
         ffmpeg_version: ffmpeg_version(&ffmpeg).await,
-        ffprobe_build_digest: decode_probe_identity
-            .as_ref()
-            .map(|identity| identity.build_digest().to_owned()),
         decode_probe_identity,
         pacing: crate::ffmpeg::pacing_caps().await,
         dovi_rpu: crate::ffmpeg::has_dovi_rpu().await,
@@ -2002,8 +2021,7 @@ async fn probe_system(
 /// What the boot probes learned about this machine's ffmpeg.
 struct Measured {
     ffmpeg_version: Option<String>,
-    ffprobe_build_digest: Option<String>,
-    decode_probe_identity: Option<crate::decode_facts::DecodeProbeIdentity>,
+    decode_probe_identity: DecodeProbeBinding,
     pacing: crate::ffmpeg::PacingCaps,
     dovi_rpu: bool,
     dovi_reshape: bool,
@@ -2037,7 +2055,6 @@ fn system_info(
     SystemInfo {
         data_dir: config.storage.data_dir.display().to_string(),
         ffmpeg_version: measured.ffmpeg_version,
-        ffprobe_build_digest: measured.ffprobe_build_digest,
         decode_probe_identity: measured.decode_probe_identity,
         ffmpeg,
         ffprobe,

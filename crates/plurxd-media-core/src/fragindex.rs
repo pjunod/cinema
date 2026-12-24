@@ -905,6 +905,25 @@ pub async fn index_stream<R: AsyncRead + Unpin>(
         identity,
         expectation.as_ref(),
         dolby_vision,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+/// A captured copy pipe's index, as a copy that promised (or did not promise)
+/// to keep its in-band HEVC parameter sets.
+#[cfg(test)]
+pub(crate) async fn index_pipe_bytes(pipe: &[u8], retains_parameter_sets: bool) -> IndexOutcome {
+    index_stream_with_progress(
+        pipe,
+        SourceIdentity::new(1, 1, "captured-pipe"),
+        None,
+        DolbyVisionPass::Untouched,
+        retains_parameter_sets,
         None,
         None,
         None,
@@ -1191,6 +1210,7 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     identity: SourceIdentity,
     expectation: Option<&VideoCompletionExpectation>,
     dolby_vision: DolbyVisionPass,
+    retains_parameter_sets: bool,
     progress: Option<&IndexProgress>,
     refit: Option<Arc<plurx_core::transcode::dv_refit_serve::ServedCurveTable>>,
     refit_origin: Option<RefitPacketOrigin>,
@@ -1225,6 +1245,9 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     let mut promotion: Option<PromotionInputs> = None;
     let mut parameter_sets_constant = true;
     let mut hdr10 = fmp4::Hdr10IndexMetadata::default();
+    // Whether the copy this describes promised its in-band parameter sets and
+    // no fragment has shown one yet.
+    let mut awaiting_parameter_sets = retains_parameter_sets;
     let mut buf = vec![0u8; READ_CHUNK];
 
     loop {
@@ -1443,6 +1466,10 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                         }
                     }
                     let fragment = fragment;
+                    if awaiting_parameter_sets {
+                        awaiting_parameter_sets =
+                            !fmp4::carries_in_band_parameter_sets(init, &fragment);
+                    }
                     let mut row = match IndexRow::from_fragment(&fragment, init) {
                         Ok(row) => row,
                         Err(reason) => return IndexOutcome::Unsupported(reason.into()),
@@ -1662,6 +1689,16 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
             "validating the HEVC decoder configuration: {error}"
         ));
     }
+    // Retention is chosen only for a source whose sets change in band, and a
+    // retaining copy skips the configuration proof. FFmpeg 9.1's hvc1 muxer
+    // drops the sets of an Annex B source (8.1.3 keeps them), so a stream
+    // with none left is that loss: every later picture would decode against
+    // the opening definitions.
+    if awaiting_parameter_sets {
+        return IndexOutcome::Unsupported(
+            "the copy dropped the in-band HEVC parameter sets it has to keep".into(),
+        );
+    }
 
     let mut built = FragmentIndex::new(timescale, rows, init_sha, identity);
     built.promotion = promotion;
@@ -1709,11 +1746,21 @@ pub(crate) fn converted_dolby_vision_record(
         .map_err(|error| error.to_string())
 }
 
-// The current hvc1 muxer drops in-band parameter sets after the conversion
-// filter. Do not claim a fitted retaining identity, even with known DTS.
-fn fitted_parameter_set_refusal(video: transcode::CopyVideoOptions) -> Option<&'static str> {
-    (video.dolby_vision_refit().is_some() && video.retains_hevc_parameter_sets())
-        .then_some("fitted copy cannot preserve the required in-band HEVC parameter sets with the current muxer")
+// A copy whose packets go through the Annex B conversion filter (a fitted one,
+// or one that promotes its record) cannot count on the hvc1 muxer to keep
+// in-band parameter sets: FFmpeg 8.1.3 does, 9.1 drops them. Do not claim a
+// retaining identity for either, even with known DTS. A retaining copy skips
+// the configuration proof, so nothing later would notice the loss.
+fn retained_parameter_set_refusal(video: transcode::CopyVideoOptions) -> Option<&'static str> {
+    if !video.retains_hevc_parameter_sets() {
+        return None;
+    }
+    if video.dolby_vision_refit().is_some() {
+        return Some("fitted copy cannot preserve the required in-band HEVC parameter sets with the current muxer");
+    }
+    video.promotes_parameter_sets().then_some(
+        "a copy that promotes its HEVC configuration cannot preserve parameter sets that change in band",
+    )
 }
 
 fn identity_for_transform(
@@ -3282,7 +3329,7 @@ async fn build_attested_pass(
     let mut outputs = Vec::with_capacity(videos.len());
     let mut slots = Vec::with_capacity(videos.len());
     for (slot, video) in videos.iter().enumerate() {
-        if let Some(reason) = fitted_parameter_set_refusal(*video) {
+        if let Some(reason) = retained_parameter_set_refusal(*video) {
             builds[slot] = Some(IndexBuild::plain(IndexOutcome::Unsupported(reason.into())));
             continue;
         }
@@ -4008,6 +4055,7 @@ async fn build_with_args_owned(
         identities[0].clone(),
         &expectation,
         first.dolby_vision,
+        first.video.retains_hevc_parameter_sets(),
         first.refit,
         first.refit_origin.or(refit_origin),
         first.hdr10plus,
@@ -4024,6 +4072,7 @@ async fn build_with_args_owned(
             identity.clone(),
             &expectation,
             output.dolby_vision,
+            output.video.retains_hevc_parameter_sets(),
             output.refit,
             output.refit_origin.or(refit_origin),
             output.hdr10plus,
@@ -4318,6 +4367,7 @@ async fn index_output<R: AsyncRead + Unpin>(
     identity: SourceIdentity,
     expectation: &VideoCompletionExpectation,
     dolby_vision: DolbyVisionPass,
+    retains_parameter_sets: bool,
     refit: Option<Arc<plurx_core::transcode::dv_refit_serve::ServedCurveTable>>,
     refit_origin: Option<RefitPacketOrigin>,
     hdr10plus: Option<Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>>,
@@ -4329,6 +4379,7 @@ async fn index_output<R: AsyncRead + Unpin>(
         identity,
         Some(expectation),
         dolby_vision,
+        retains_parameter_sets,
         progress,
         refit,
         refit_origin,
