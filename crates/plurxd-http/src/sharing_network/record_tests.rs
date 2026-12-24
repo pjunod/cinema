@@ -22,6 +22,12 @@ pub(crate) struct Api {
     /// The open device invites, by ID, with their device.
     invites: BTreeMap<String, String>,
     calls: Vec<String>,
+    /// Refuse to end any share.
+    keep_shares: bool,
+    /// How long a created share takes to be answered.
+    share_delay: std::time::Duration,
+    /// Runs when Tailscale has created a share, before it answers.
+    on_share: Option<Box<dyn FnOnce() + Send>>,
 }
 pub(crate) type Shared = Arc<Mutex<Api>>;
 
@@ -66,16 +72,26 @@ async fn serve_api(api: Shared) -> String {
     async fn revoke(State(api): State<Shared>, Route(id): Route<String>) -> StatusCode {
         let mut api = api.lock().expect("api");
         api.calls.push(format!("delete {id}"));
+        if api.keep_shares {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
         match api.invites.remove(&id) {
             Some(_) => StatusCode::OK,
             None => StatusCode::NOT_FOUND,
         }
     }
     async fn share(State(api): State<Shared>, Route(device): Route<String>) -> Json<Value> {
-        let mut api = api.lock().expect("api");
-        api.calls.push(format!("share {device}"));
-        let id = format!("{}", 900 + api.invites.len());
-        api.invites.insert(id.clone(), device);
+        let (id, delay) = {
+            let mut api = api.lock().expect("api");
+            api.calls.push(format!("share {device}"));
+            let id = format!("{}", 900 + api.invites.len());
+            api.invites.insert(id.clone(), device);
+            if let Some(meanwhile) = api.on_share.take() {
+                meanwhile();
+            }
+            (id, api.share_delay)
+        };
+        tokio::time::sleep(delay).await;
         Json(
             json!([{"id":id,"inviteUrl":format!("https://login.tailscale.com/admin/invite/code{id}")}]),
         )
@@ -118,6 +134,9 @@ pub(crate) struct Cluster {
     base: String,
 }
 impl Cluster {
+    fn database(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.root.path().join("store.sqlite")).expect("database")
+    }
     pub(crate) async fn new() -> Self {
         let root = tempfile::tempdir().expect("fixture root");
         let store = plurx_core::store::SqliteStore::open(&root.path().join("store.sqlite"))
@@ -166,6 +185,7 @@ impl Cluster {
         *state.sharing.network_fixture.lock().expect("fixture") = crate::sharing::NetworkFixture {
             api: Some(self.base.clone()),
             clustered: Some(clustered),
+            issue_timeout: None,
             members: Vec::new(),
         };
         state
@@ -189,6 +209,13 @@ pub(crate) fn joined(state: &AppState, member: &AppState) {
         .expect("fixture")
         .members
         .push(member.clone());
+}
+async fn jobs(state: &AppState) -> Result<Vec<Job>> {
+    Ok(records(state).await?.jobs)
+}
+/// The record exactly as given, over whatever is stored.
+async fn store_job(state: &AppState, job: &Job) -> Result<()> {
+    write(state, job).await
 }
 /// A key saved by a release from before the designation existed.
 async fn legacy_key(state: &AppState, key: &str) {
@@ -260,6 +287,7 @@ async fn saving_a_key_moves_the_designation_and_the_old_holder_discards_its_own(
     let cluster = Cluster::new().await;
     let a = cluster.node("node-a", true);
     let b = cluster.node("node-b", true);
+    joined(&a, &b);
     authorize(&a, KEY_A).await.expect("first key");
     assert_eq!(cluster.holder().await.as_deref(), Some("node-a"));
     assert!(holds_authorization(&a).await);
@@ -278,30 +306,163 @@ async fn saving_a_key_moves_the_designation_and_the_old_holder_discards_its_own(
     assert_eq!(last_error(&a), None);
 }
 
+const EXPIRED: &str = "tskey-api-expired";
+
 #[tokio::test]
-async fn an_open_designation_is_claimed_once_and_only_by_a_key_tailscale_accepts() {
+async fn an_open_designation_is_claimed_once_and_never_during_an_outage() {
     let cluster = Cluster::new().await;
-    let expired = cluster.node("node-a", true);
     let b = cluster.node("node-b", true);
     let c = cluster.node("node-c", true);
-    legacy_key(&expired, "tskey-api-expired").await;
+    joined(&c, &b);
     legacy_key(&b, KEY_A).await;
     legacy_key(&c, KEY_A).await;
-
-    pass(&expired).await;
-    assert_eq!(cluster.holder().await, None);
-    assert_eq!(last_error(&expired), Some(UNAUTHORIZED));
     cluster.listing_status(Some(503));
     pass(&b).await;
     assert_eq!(cluster.holder().await, None, "an outage claims nothing");
     cluster.listing_status(None);
+    pass(&b).await;
+    pass(&c).await;
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-b"));
+    assert!(keyed(&b) && !keyed(&c));
+}
 
+#[tokio::test]
+async fn a_refused_key_claims_an_open_designation_and_every_member_says_so() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    joined(&b, &a);
+    legacy_key(&a, EXPIRED).await;
+    pass(&a).await;
+    observe(&a).await;
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-a"));
+    let holder = status(&a).await.expect("status");
+    let member = status(&b).await.expect("status");
+    for answer in [&holder, &member] {
+        assert_eq!(answer["configured"], true);
+        assert_eq!(answer["holder_node_id"], "node-a");
+        assert_eq!(answer["observation_error"], UNAUTHORIZED);
+        assert_eq!(answer["last_error"], Value::Null);
+    }
+}
+
+#[tokio::test]
+async fn an_accepted_key_replaces_only_a_holder_whose_key_is_refused() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    joined(&a, &b);
+    legacy_key(&a, EXPIRED).await;
+    legacy_key(&b, KEY_A).await;
+    pass(&a).await;
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-a"));
+
+    // Not a member it can reach, then one that has not checked its key yet.
+    pass(&b).await;
+    joined(&b, &a);
+    pass(&b).await;
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-a"));
+    assert!(keyed(&b), "nothing is decided about a silent holder");
+
+    // The holder cannot reach Tailscale: that says nothing about its key.
+    cluster.listing_status(Some(503));
+    observe(&a).await;
+    cluster.listing_status(None);
+    pass(&b).await;
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-a"));
+    assert!(keyed(&b));
+
+    observe(&a).await;
+    // Nor does an outage while this node checks its own.
+    cluster.listing_status(Some(503));
+    pass(&b).await;
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-a"));
+    cluster.listing_status(None);
     pass(&b).await;
     assert_eq!(cluster.holder().await.as_deref(), Some("node-b"));
-    pass(&c).await;
-    pass(&expired).await;
+    pass(&a).await;
+    assert!(!keyed(&a) && keyed(&b));
+
+    // A holder that works is never replaced.
+    legacy_key(&a, KEY_A).await;
+    pass(&a).await;
     assert_eq!(cluster.holder().await.as_deref(), Some("node-b"));
-    assert!(keyed(&b) && !keyed(&c) && !keyed(&expired));
+    assert!(!keyed(&a));
+}
+
+/// As if the member had been missed for the whole grace period.
+fn grace_passes(state: &AppState) {
+    let mut absent = state.sharing.network_holder_absent.lock().expect("absent");
+    absent.as_mut().expect("the holder is missed").1 -=
+        crate::sharing_handoff::DEPARTED_GRACE_MS as i64;
+}
+
+#[tokio::test]
+async fn a_holder_that_left_the_cluster_is_released_after_the_grace_period() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    let c = cluster.node("node-c", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    legacy_key(&b, KEY_A).await;
+
+    // Without a roster nobody can be said to have left.
+    pass(&b).await;
+    assert!(b
+        .sharing
+        .network_holder_absent
+        .lock()
+        .expect("absent")
+        .is_none());
+    assert_eq!(
+        status(&b).await.expect("status")["holder_in_cluster"],
+        Value::Null
+    );
+
+    joined(&b, &c);
+    pass(&b).await;
+    let answer = status(&b).await.expect("status");
+    assert_eq!(answer["holder_in_cluster"], false);
+    assert_eq!(answer["holder_reachable"], false);
+    assert!(keyed(&b), "never discarded for a node that left");
+
+    // Back within the grace period: it starts again.
+    joined(&b, &a);
+    pass(&b).await;
+    assert!(b
+        .sharing
+        .network_holder_absent
+        .lock()
+        .expect("absent")
+        .is_none());
+    crate::sharing_handoff::forget_status(&b).await;
+    assert_eq!(status(&b).await.expect("status")["holder_in_cluster"], true);
+
+    // Gone for good; a member without a key is enough to notice.
+    joined(&c, &b);
+    pass(&c).await;
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-a"));
+    grace_passes(&c);
+    pass(&c).await;
+    assert_eq!(cluster.holder().await, None);
+    legacy_key(&b, KEY_A).await;
+    pass(&b).await;
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-b"));
+}
+
+#[tokio::test]
+async fn a_newer_holder_is_not_released_for_the_one_that_left() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    let c = cluster.node("node-c", true);
+    joined(&c, &b);
+    authorize(&a, KEY_A).await.expect("holder");
+    pass(&c).await;
+    grace_passes(&c);
+    authorize(&b, KEY_A).await.expect("linked again");
+    pass(&c).await;
+    assert_eq!(cluster.holder().await.as_deref(), Some("node-b"));
 }
 
 #[tokio::test]
@@ -341,6 +502,7 @@ async fn a_record_file_is_deleted_only_after_the_store_holds_it() {
     let cluster = Cluster::new().await;
     let a = cluster.node("node-a", true);
     let b = cluster.node("node-b", true);
+    joined(&a, &b);
     authorize(&b, KEY_A).await.expect("holder");
     legacy_key(&a, KEY_A).await;
     let (invitation, file) = legacy_file(&a, Some("11"), vec![share("11", "500")]);
@@ -452,7 +614,7 @@ async fn a_present_device_keeps_its_unknown_outcome_and_loses_only_ended_shares(
         Some("11"),
         vec![share("11", "500"), share("99", "501")],
     );
-    save(&a, &job).await.expect("record");
+    store_job(&a, &job).await.expect("record");
     pass(&a).await;
     let left = jobs(&a).await.expect("records");
     assert_eq!(left.len(), 1);
@@ -470,7 +632,7 @@ async fn a_failed_listing_finishes_nothing() {
     let a = cluster.node("node-a", true);
     authorize(&a, KEY_A).await.expect("holder");
     let job = record(Some("tail-a.ts.net"), Some("99"), vec![share("99", "501")]);
-    save(&a, &job).await.expect("record");
+    store_job(&a, &job).await.expect("record");
     cluster.listing_status(Some(503));
     pass(&a).await;
     assert_eq!(jobs(&a).await.expect("records"), [job]);
@@ -498,8 +660,8 @@ async fn another_tailnets_records_are_stranded_untouched_and_not_an_error() {
         device_names: [("22".to_owned(), "other.tail-b.ts.net".to_owned())].into(),
         ..foreign
     };
-    save(&a, &foreign).await.expect("record");
-    save(&a, &unknown).await.expect("record");
+    store_job(&a, &foreign).await.expect("record");
+    store_job(&a, &unknown).await.expect("record");
     cluster.calls();
     pass(&a).await;
     let mut kept = jobs(&a).await.expect("records");
@@ -549,13 +711,13 @@ async fn only_a_stranded_record_can_be_discarded_and_from_any_member() {
     joined(&b, &a);
     authorize(&a, KEY_A).await.expect("holder");
     let stranded = record(Some("tail-b.ts.net"), None, vec![share("22", "501")]);
-    let finishable = record(Some("tail-a.ts.net"), Some("11"), vec![]);
+    let finishable = record(Some("tail-a.ts.net"), None, vec![share("11", "500")]);
     let live = Job {
         cleanup: false,
         ..record(Some("tail-b.ts.net"), None, vec![share("22", "503")])
     };
     for job in [&stranded, &finishable, &live] {
-        save(&a, job).await.expect("record");
+        store_job(&a, job).await.expect("record");
     }
     let owner = format!("{INVITE_PREFIX}501");
     a.store
@@ -597,7 +759,7 @@ async fn every_member_answers_with_the_holders_status() {
     assert_eq!(nobody["holder_reachable"], false);
 
     authorize(&a, KEY_A).await.expect("holder");
-    save(
+    store_job(
         &a,
         &record(Some("tail-b.ts.net"), Some("22"), vec![share("22", "501")]),
     )
@@ -606,7 +768,7 @@ async fn every_member_answers_with_the_holders_status() {
     pass(&a).await;
     observe(&a).await;
 
-    let away = status(&b).await.expect("status");
+    let mut away = status(&b).await.expect("status");
     assert_eq!(away["configured"], true);
     assert_eq!(away["holder_node_id"], "node-a");
     assert_eq!(away["holder_reachable"], false);
@@ -614,7 +776,10 @@ async fn every_member_answers_with_the_holders_status() {
     assert_eq!(away["unknown_outcomes"], Value::Null);
     assert_eq!(away["shares"], json!([]));
 
+    assert_eq!(away["holder_in_cluster"], Value::Null);
+
     joined(&b, &a);
+    away["holder_in_cluster"] = json!(true);
     assert_eq!(
         status(&b).await.expect("status"),
         away,
@@ -729,7 +894,7 @@ async fn a_member_issues_through_the_holder_only_for_published_endpoints() {
         expires_at_ms: invite.expires_at_ms,
     };
     authorize(&a, KEY_A).await.expect("holder");
-    assert_eq!(issue(&b, unreachable).await.err(), Some(UNAUTHORIZED));
+    assert_eq!(issue(&b, unreachable).await.err(), Some(HOLDER_UNREACHABLE));
     // The endpoint is not in the published manifest yet.
     assert_eq!(
         issue_for_member(&a, refused).await.err(),
@@ -768,14 +933,16 @@ async fn an_invitation_with_a_record_is_never_issued_again() {
     let invite = open_invitation(&a).await;
     let job = Job {
         invitation: invite.id,
-        ..record(Some("tail-a.ts.net"), Some("11"), vec![])
+        cleanup: false,
+        ..record(Some("tail-a.ts.net"), None, vec![share("11", "500")])
     };
-    save(&a, &job).await.expect("unknown outcome");
+    store_job(&a, &job).await.expect("live record");
     cluster.calls();
     assert_eq!(
-        issue_inner(&a, &invite).await.err(),
+        issue_owned(&a, invite, false).await.err(),
         Some("sharing_network_outcome_unknown")
     );
+    settle_down().await;
     assert_eq!(cluster.calls(), ["list"], "no second share is requested");
     assert_eq!(jobs(&a).await.expect("records"), [job]);
 }
@@ -787,10 +954,11 @@ async fn a_key_for_another_account_is_refused_while_shares_are_open() {
     let b = cluster.node("node-b", true);
     authorize(&a, KEY_A).await.expect("holder");
     let open = Job {
+        invitation: open_invitation(&a).await.id,
         cleanup: false,
         ..record(Some("tail-a.ts.net"), None, vec![share("11", "500")])
     };
-    save(&a, &open).await.expect("record");
+    store_job(&a, &open).await.expect("record");
     assert_eq!(
         authorize(&b, KEY_B).await,
         Err("sharing_network_account_mismatch")
@@ -802,7 +970,7 @@ async fn a_key_for_another_account_is_refused_while_shares_are_open() {
         shares: vec![share("99", "500")],
         ..open
     };
-    save(&a, &gone).await.expect("record");
+    store_job(&a, &gone).await.expect("record");
     authorize(&b, KEY_A).await.expect("same account");
     assert_eq!(cluster.holder().await.as_deref(), Some("node-b"));
 }
@@ -832,7 +1000,7 @@ async fn failed_issue_reports_cancellation_failure_and_preserves_cleanup_intent(
         cleanup: false,
         ..record(None, None, vec![])
     };
-    save(&a, &job).await.expect("record");
+    store_job(&a, &job).await.expect("record");
     observe_failed_issue_cleanup(&a, invitation).await;
     assert!(
         jobs(&a).await.expect("records")[0].cleanup,
@@ -849,7 +1017,9 @@ async fn abandoned_completed_record_keeps_durable_cleanup_intent() {
         cleanup: false,
         ..record(Some("tail-a.ts.net"), None, vec![share("11", "456")])
     };
-    save(&a, &job).await.expect("completed before delivery");
+    store_job(&a, &job)
+        .await
+        .expect("completed before delivery");
     abandon(&a, job.invitation).await.expect("abandoned");
     assert_eq!(
         jobs(&a).await.expect("records"),
@@ -869,4 +1039,314 @@ fn a_logged_route_names_no_device_or_invite() {
         route_template("device/nABC/device-invites"),
         "device/{id}/device-invites"
     );
+}
+
+/// Let the detached end of an issue finish.
+async fn settle_down() {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+fn copy(invite: &Invitation) -> Invitation {
+    Invitation {
+        identity: invite.identity.clone(),
+        name: invite.name.clone(),
+        endpoints: invite.endpoints.clone(),
+        id: invite.id,
+        secret: Secret::from_cleartext(invite.secret.expose()),
+        expires_at_ms: invite.expires_at_ms,
+    }
+}
+async fn published(state: &AppState) -> Invitation {
+    let invite = open_invitation(state).await;
+    state
+        .store
+        .set_sharing_endpoint_manifest(0, invite.endpoints.clone())
+        .await
+        .expect("published endpoints");
+    invite
+}
+
+#[tokio::test]
+async fn a_member_cannot_reissue_and_thereby_end_a_live_share() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    let invite = published(&a).await;
+    issue_for_member(&a, copy(&invite)).await.expect("issued");
+    let live = jobs(&a).await.expect("records");
+    assert!(live[0].completed && !live[0].cleanup);
+    cluster.calls();
+    // Open with a record, then accepted, then accepted without a record.
+    let refused = Some("sharing_invalid_request");
+    assert_eq!(issue_for_member(&a, copy(&invite)).await.err(), refused);
+    let now = clock_ms();
+    let hash = |domain| plurx_core::sharing::secret_hash(domain, &invite.secret);
+    let claimed = a
+        .store
+        .claim_share(plurx_core::sharing::ShareClaim {
+            invitation_id: invite.id,
+            invitation_hash: hash(plurx_core::sharing::SecretDomain::Invitation),
+            claim_id: Uuid::new_v4(),
+            grant_id: Uuid::new_v4(),
+            recipient_server_id: Uuid::new_v4(),
+            recipient_name: "Friend".into(),
+            credential_hash: "b".repeat(64),
+            now_ms: now,
+        })
+        .await
+        .expect("claim");
+    assert!(matches!(
+        claimed,
+        plurx_core::sharing::ClaimOutcome::Created(_)
+    ));
+    assert_eq!(issue_for_member(&a, copy(&invite)).await.err(), refused);
+    settle_down().await;
+    assert_eq!(jobs(&a).await.expect("records"), live);
+    remove(&a, &live[0]).await.expect("record lost");
+    assert_eq!(issue_for_member(&a, copy(&invite)).await.err(), refused);
+    settle_down().await;
+    assert!(a
+        .store
+        .sharing_network_retained(invite.id, clock_ms())
+        .await
+        .expect("grant"));
+    assert!(cluster.calls().is_empty(), "Tailscale was not asked");
+}
+
+#[tokio::test]
+async fn a_share_that_cannot_be_recorded_is_ended_with_the_key_at_hand() {
+    for keep_shares in [false, true] {
+        let cluster = Cluster::new().await;
+        let a = cluster.node("node-a", true);
+        authorize(&a, KEY_A).await.expect("holder");
+        let invite = published(&a).await;
+        cluster.api.lock().expect("api").keep_shares = keep_shares;
+        cluster
+            .database()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON settings
+                 WHEN NEW.value LIKE '%\"id\":\"900\"%'
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("fail the write that follows the share");
+        assert_eq!(
+            issue_for_member(&a, invite).await.err(),
+            Some(AUTHORITY),
+            "keep_shares={keep_shares}"
+        );
+        settle_down().await;
+        assert!(cluster.calls().contains(&"delete 900".to_owned()));
+        let left = jobs(&a).await.expect("records");
+        let api = cluster.api.lock().expect("api");
+        if keep_shares {
+            assert_eq!(left[0].attempting.as_deref(), Some("11"));
+            assert!(left[0].cleanup && api.invites.contains_key("900"));
+        } else {
+            assert!(left.is_empty() && api.invites.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_issue_deadline_never_cuts_off_a_share_already_asked_for() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    let invite = published(&a).await;
+    let timeout = Duration::from_secs(1);
+    a.sharing
+        .network_fixture
+        .lock()
+        .expect("fixture")
+        .issue_timeout = Some(timeout);
+    cluster.api.lock().expect("api").share_delay = timeout + Duration::from_millis(500);
+    issue_for_member(&a, invite).await.expect("issued");
+    let job = jobs(&a).await.expect("records").remove(0);
+    assert_eq!(job.shares, [share("11", "900")]);
+    assert!(job.completed && job.attempting.is_none());
+}
+
+#[tokio::test]
+async fn an_issue_fails_when_its_node_or_record_is_replaced_meanwhile() {
+    let moved = "UPDATE settings SET value = 'node-b' WHERE key = 'sharing.network.holder';";
+    let ended = "UPDATE settings SET value = json_set(value, '$.cleanup', json('true'))
+         WHERE key LIKE 'sharing.network.job.%';";
+    let removed = "DELETE FROM settings WHERE key LIKE 'sharing.network.job.%';";
+    for change in [moved, ended, removed] {
+        let cluster = Cluster::new().await;
+        let a = cluster.node("node-a", true);
+        let b = cluster.node("node-b", true);
+        authorize(&a, KEY_A).await.expect("holder");
+        legacy_key(&b, KEY_A).await;
+        let invite = published(&a).await;
+        let id = invite.id;
+        let database = cluster.database();
+        cluster.api.lock().expect("api").on_share = Some(Box::new(move || {
+            database.execute_batch(change).expect("meanwhile");
+        }));
+        assert_eq!(
+            issue_for_member(&a, invite).await.err(),
+            Some(UNAVAILABLE),
+            "{change}"
+        );
+        settle_down().await;
+        for job in jobs(&a).await.expect("records") {
+            assert!(job.cleanup && !job.completed, "{change}");
+        }
+        // Whoever holds the key now ends the share nobody received.
+        pass(&b).await;
+        assert!(jobs(&a).await.expect("records").is_empty(), "{change}");
+        assert!(cluster.api.lock().expect("api").invites.is_empty());
+        assert!(!a
+            .store
+            .sharing_network_retained(id, clock_ms())
+            .await
+            .expect("cancelled"));
+    }
+}
+
+#[tokio::test]
+async fn a_saved_record_never_loses_its_cleanup_mark() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let ended = record(None, None, vec![share("11", "500")]);
+    store_job(&a, &ended).await.expect("record");
+    let mut stale = Job {
+        cleanup: false,
+        ..ended.clone()
+    };
+    save(&a, &mut stale).await.expect("saved");
+    assert!(stale.cleanup);
+    assert_eq!(jobs(&a).await.expect("records"), [ended]);
+}
+
+#[tokio::test]
+async fn another_account_can_be_linked_over_ended_records_and_discard_them() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    // Never swept, so not known to be stranded by anyone.
+    let marked = record(Some("tail-a.ts.net"), Some("11"), vec![share("11", "500")]);
+    let unmarked = Job {
+        cleanup: false,
+        ..record(Some("tail-a.ts.net"), None, vec![share("11", "501")])
+    };
+    for job in [&marked, &unmarked] {
+        store_job(&a, job).await.expect("record");
+    }
+    authorize(&b, KEY_B).await.expect("another account");
+    pass(&b).await;
+    let answer = status(&b).await.expect("status");
+    assert_eq!(answer["stranded"].as_array().expect("stranded").len(), 2);
+    assert_eq!(answer["stranded"][0]["reason"], "other_account");
+    // The former holder is not even a member any more.
+    for job in [&marked, &unmarked] {
+        discard(&b, job.invitation).await.expect("discarded");
+    }
+    assert!(jobs(&b).await.expect("records").is_empty());
+}
+
+#[tokio::test]
+async fn unfinishable_records_cost_one_listing_until_the_recheck() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    let unknown = record(Some("tail-a.ts.net"), Some("11"), vec![]);
+    let foreign = record(Some("tail-b.ts.net"), None, vec![share("22", "501")]);
+    store_job(&a, &unknown).await.expect("record");
+    store_job(&a, &foreign).await.expect("record");
+    cluster.calls();
+    for _ in 0..3 {
+        pass(&a).await;
+    }
+    assert_eq!(cluster.calls(), ["list"]);
+    assert_eq!(account_status(&a).await.stranded.len(), 2);
+    // A record the last listing did not judge is looked at right away.
+    let ended = record(Some("tail-a.ts.net"), None, vec![share("99", "502")]);
+    store_job(&a, &ended).await.expect("record");
+    pass(&a).await;
+    assert_eq!(cluster.calls(), ["list"]);
+    assert_eq!(jobs(&a).await.expect("records").len(), 2);
+    a.sharing.network_swept.lock().expect("swept").at_ms = Some(clock_ms() - ACCOUNT_RECHECK_MS);
+    pass(&a).await;
+    assert_eq!(cluster.calls(), ["list"]);
+}
+
+#[tokio::test]
+async fn unknown_and_unreadable_records_are_shown_and_can_be_discarded() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    joined(&b, &a);
+    authorize(&a, KEY_A).await.expect("holder");
+    let unknown = record(Some("tail-a.ts.net"), Some("11"), vec![]);
+    let finishable = record(Some("tail-a.ts.net"), None, vec![share("99", "501")]);
+    store_job(&a, &unknown).await.expect("record");
+    store_job(&a, &finishable).await.expect("record");
+    let broken = Uuid::new_v4();
+    a.store
+        .put_setting(&job_key(broken), "{\"invitation\":")
+        .await
+        .expect("undecodable record");
+    pass(&a).await;
+    assert_eq!(
+        jobs(&a).await.expect("records"),
+        [unknown.clone()],
+        "an undecodable record holds up no other"
+    );
+    let answer = status(&b).await.expect("status");
+    assert_eq!(answer["last_error"], Value::Null);
+    assert_eq!(
+        answer["stranded"],
+        json!([
+            {"invitation_id":unknown.invitation,"created_at_ms":7,"tailnet":"tail-a.ts.net",
+             "reason":"unknown_outcome","devices":[{"id":"11","name":"cinema.tail-a.ts.net"}]},
+            {"invitation_id":broken,"created_at_ms":null,"tailnet":null,
+             "reason":"unreadable","devices":[]},
+        ])
+    );
+    authorize(&a, KEY_A).await.expect("renewed key");
+    discard_here(&a, unknown.invitation)
+        .await
+        .expect("discarded");
+    discard(&b, broken).await.expect("discarded");
+    let left = a.store.settings_with_prefix(JOB_PREFIX).await;
+    assert!(left.expect("records").is_empty());
+}
+
+#[tokio::test]
+async fn a_silent_holder_is_not_a_missing_key_and_a_failure_refreshes_the_status() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-codes", true);
+    let id = Uuid::new_v4();
+    let invite = open_invitation(&b).await;
+    assert_eq!(discard(&b, id).await, Err(UNAUTHORIZED));
+    assert_eq!(issue(&b, copy(&invite)).await.err(), Some(UNAUTHORIZED));
+
+    authorize(&a, KEY_A).await.expect("holder");
+    assert_eq!(discard(&b, id).await, Err(HOLDER_UNREACHABLE));
+    assert_eq!(
+        issue(&b, copy(&invite)).await.err(),
+        Some(HOLDER_UNREACHABLE)
+    );
+    let answer = status(&b).await.expect("status");
+    assert_eq!(answer["configured"], true);
+    assert_eq!(answer["observation_error"], HOLDER_UNREACHABLE);
+    // Its own node still falls back to a sign-in link.
+    assert_eq!(
+        crate::sharing_handoff::join_key(&b).await.err(),
+        Some(UNAUTHORIZED)
+    );
+
+    joined(&b, &a);
+    crate::sharing_handoff::forget_status(&b).await;
+    status(&b).await.expect("status");
+    assert!(b.sharing.network_holder_status.lock().await.is_some());
+    // Nothing is published, so the holder refuses.
+    assert_eq!(
+        issue(&b, copy(&invite)).await.err(),
+        Some("sharing_invalid_request")
+    );
+    assert!(b.sharing.network_holder_status.lock().await.is_none());
 }

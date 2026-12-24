@@ -104,8 +104,13 @@ async fn a_former_holders_own_device_is_known_to_the_next() {
     let cluster = Cluster::new().await;
     let a = cluster.node("own-a", true);
     let b = cluster.node("own-b", true);
+    joined(&a, &b);
     runs_own_node(&a, "nA");
     authorize(&a, KEY_A).await.expect("holder");
+    // The device this node had before it was set up again.
+    put(&a, "own-a", &owned("nOld"))
+        .await
+        .expect("stale record");
     authorize(&b, KEY_A).await.expect("designation moves");
     crate::sharing_network::pass(&a).await;
     assert!(!keyed(&a));
@@ -192,4 +197,23 @@ async fn a_device_is_kept_only_once_its_owner_is_recorded() {
         ["list"],
         "the member still has an expiry, so it asks again"
     );
+}
+
+#[tokio::test]
+async fn an_unreadable_device_file_holds_up_neither_the_key_nor_the_cluster() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("corrupt-a", true);
+    authorize(&a, KEY_A).await.expect("key");
+    a.store
+        .delete_settings(&["sharing.network.holder"])
+        .await
+        .expect("open designation");
+    let file = legacy_file(&a, &Records::new());
+    std::fs::write(&file, "{").expect("corrupt file");
+    crate::sharing_network::pass(&a).await;
+    assert!(crate::sharing_network::is_designated(&a)
+        .await
+        .expect("designation"));
+    assert_eq!(last_error(&a), Some(STORAGE));
+    assert!(file.exists());
 }

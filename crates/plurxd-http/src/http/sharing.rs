@@ -17,9 +17,11 @@ use std::{sync::LazyLock, time::Duration};
 use uuid::Uuid;
 
 const BODY_LIMIT: usize = 16 * 1024;
-/// Admin reads every node answers alike, whatever its role: the Tailscale
-/// account (from its key's holder) and each node's own setup.
+/// Admin reads the sharing page needs from every node, whatever its role: the
+/// Tailscale account (from its key's holder), each node's own setup, and this
+/// node's own transport state, which is read from memory.
 pub(crate) const SERVER_VIEWS: &[&str] = &[
+    "/api/v1/sharing/status",
     "/api/v1/sharing/network-authorization",
     "/api/v1/sharing/nodes",
 ];
@@ -668,7 +670,11 @@ async fn invite(
                     .cancel_share_invitation(invitation_id)
                     .await
                     .map_err(authority)?;
-                return Err(failure(StatusCode::CONFLICT, code));
+                let status = match code {
+                    crate::sharing_network::HOLDER_UNREACHABLE => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::CONFLICT,
+                };
+                return Err(failure(status, code));
             }
         }
     }
@@ -1494,7 +1500,8 @@ async fn discard_stranded(
             failure(
                 match code {
                     "sharing_not_found" => StatusCode::NOT_FOUND,
-                    "sharing_authority_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+                    "sharing_authority_unavailable"
+                    | crate::sharing_network::HOLDER_UNREACHABLE => StatusCode::SERVICE_UNAVAILABLE,
                     _ => StatusCode::CONFLICT,
                 },
                 code,

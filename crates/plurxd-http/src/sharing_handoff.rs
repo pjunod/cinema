@@ -50,7 +50,7 @@ use crate::cluster::calls::{
 };
 use crate::cluster::Purpose;
 use crate::sharing_host::TailscaleIdentity;
-use crate::sharing_network::{AccountStatus, DeviceMatch, Result};
+use crate::sharing_network::{AccountStatus, DeviceMatch, Result, HOLDER_UNREACHABLE};
 use crate::state::AppState;
 
 pub(crate) const PATH: &str = "/internal/cluster/sharing/node/key";
@@ -66,7 +66,7 @@ const REQUEST_INTERVAL: Duration = Duration::from_secs(20);
 /// A recorded member must be missing from the roster this long, across
 /// passes, before the holder deletes its device. A roster read during a
 /// restart or a brief removal and re-add costs nothing.
-const DEPARTED_GRACE_MS: u64 = 10 * 60 * 1000;
+pub(crate) const DEPARTED_GRACE_MS: u64 = 10 * 60 * 1000;
 /// A mutation the owner asked for from a member's page: short enough for two
 /// invitations in a row, long enough to stop a member stuck in a loop.
 const OWNER_INTERVAL: Duration = Duration::from_secs(2);
@@ -326,7 +326,20 @@ impl Opener {
 /// as a node without a key always has.
 async fn ask_holder(state: &AppState, request: &Request) -> Result<(String, Vec<u8>)> {
     let holder = crate::sharing_network::designated(state).await?;
-    ask(state, holder.as_deref(), request, TIMEOUT).await
+    ask(state, holder.as_deref(), request, TIMEOUT, UNAUTHORIZED).await
+}
+
+/// Every committed member's node ID, this node's included; `None` when the
+/// roster could not be read or names nobody else, which shows nothing about
+/// who left.
+pub(crate) async fn roster(state: &AppState) -> Option<BTreeSet<String>> {
+    let peers = members(state).await.filter(|peers| !peers.is_empty())?;
+    let peers = peers.into_iter().map(|peer| peer.node_id);
+    Some(
+        peers
+            .chain(std::iter::once(state.node_id.clone()))
+            .collect(),
+    )
 }
 
 /// The other committed members, reachable or not.
@@ -400,26 +413,29 @@ async fn call(
     Some((response.status, response.body))
 }
 
-/// Ask `only`, or every member in turn until one answers.
+/// Ask `only`, or every member in turn until one answers. `unanswered` is the
+/// failure when none of them did.
 async fn ask(
     state: &AppState,
     only: Option<&str>,
     request: &Request,
     timeout: Duration,
+    unanswered: &'static str,
 ) -> Result<(String, Vec<u8>)> {
-    let peers = members(state).await.ok_or(UNAUTHORIZED)?;
+    let peers = members(state).await.ok_or(unanswered)?;
     let body = serde_json::to_vec(request).map_err(|_| "sharing_handoff_invalid_request")?;
     // One deadline shared by all peers.
     let deadline = deadline_after(timeout);
-    let mut failure = UNAUTHORIZED;
+    let mut failure = unanswered;
     for peer in peers {
         if only.is_some_and(|only| only != peer.node_id) {
             continue;
         }
         match call(state, &peer, request.op, body.clone(), deadline).await {
             Some((status, reply)) if status.is_success() => return Ok((peer.node_id, reply)),
+            None => {}
             // Not the holder, or a node from before the hand-off existed.
-            Some((StatusCode::NOT_FOUND, _)) | None => {}
+            Some((StatusCode::NOT_FOUND, _)) => failure = UNAUTHORIZED,
             Some((_, reply)) => failure = reply_code(&reply),
         }
     }
@@ -552,11 +568,13 @@ pub(crate) async fn issue(state: &AppState, holder: &str, invite: &Invitation) -
         ),
         ..Request::new(Op::Issue)
     };
-    let (holder, body) = ask(state, Some(holder), &request, TIMEOUT).await?;
+    let reply = ask(state, Some(holder), &request, TIMEOUT, HOLDER_UNREACHABLE).await;
+    // A failed issue changes the holder's records too.
+    forget_status(state).await;
+    let (holder, body) = reply?;
     let reply: Sealed =
         serde_json::from_slice(&body).map_err(|_| "sharing_network_invalid_response")?;
     let combined = opener.open(&INVITATION, &reply, &state.node_id, &holder)?;
-    forget_status(state).await;
     combine(invite, &combined)
 }
 
@@ -566,7 +584,7 @@ pub(crate) async fn discard(state: &AppState, holder: &str, invitation: uuid::Uu
         invitation_id: Some(invitation),
         ..Request::new(Op::Discard)
     };
-    let result = ask(state, Some(holder), &request, TIMEOUT)
+    let result = ask(state, Some(holder), &request, TIMEOUT, HOLDER_UNREACHABLE)
         .await
         .map(|_| ());
     forget_status(state).await;
@@ -596,16 +614,48 @@ pub(crate) async fn holder_status(state: &AppState, holder: &str) -> Option<Acco
     {
         return known.status.clone();
     }
-    let status = ask(state, Some(holder), &Request::new(Op::Status), READ_TIMEOUT)
-        .await
-        .ok()
-        .and_then(|(_, body)| serde_json::from_slice(&body).ok());
+    let status = ask_status(state, holder).await;
     *last = Some(HolderStatus {
         holder: holder.to_owned(),
         at: Instant::now(),
         status: status.clone(),
     });
     status
+}
+
+async fn ask_status(state: &AppState, holder: &str) -> Option<AccountStatus> {
+    let request = Request::new(Op::Status);
+    let (_, body) = ask(
+        state,
+        Some(holder),
+        &request,
+        READ_TIMEOUT,
+        HOLDER_UNREACHABLE,
+    )
+    .await
+    .ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+/// What the holder's last check of its own key showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HolderKey {
+    Accepted,
+    /// Tailscale refused it.
+    Refused,
+    /// The holder did not answer, has not checked, or could not.
+    Unknown,
+}
+
+pub(crate) async fn holder_key(state: &AppState, holder: &str) -> HolderKey {
+    let Some(status) = ask_status(state, holder).await else {
+        return HolderKey::Unknown;
+    };
+    match status.observation_error.as_deref() {
+        Some(UNAUTHORIZED) => HolderKey::Refused,
+        None if status.configured && status.observed_at_ms.is_some() => HolderKey::Accepted,
+        _ => HolderKey::Unknown,
+    }
 }
 
 /// The next status is asked for again: this node just changed what it says.
@@ -1042,7 +1092,7 @@ pub(crate) async fn record_own_device(state: &AppState) -> Result<()> {
         device,
         absent_since_ms: None,
     };
-    put_if_absent(state, &state.node_id, &record).await
+    put(state, &state.node_id, &record).await
 }
 
 /// Move this node's record file into the replicated store. The file goes only
@@ -1102,13 +1152,7 @@ async fn mark_departed(state: &AppState) -> Result<Vec<(String, String)>> {
         records.entry(state.node_id.clone()).or_default().device = device;
     }
     let mut gone = Vec::new();
-    let peers = members(state).await.unwrap_or_default();
-    if !peers.is_empty() {
-        let members: BTreeSet<String> = peers
-            .into_iter()
-            .map(|peer| peer.node_id)
-            .chain(std::iter::once(state.node_id.clone()))
-            .collect();
+    if let Some(members) = roster(state).await {
         gone = departed(&mut records, &members, now_ms());
     }
     for (node, record) in &records {

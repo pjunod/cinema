@@ -1590,6 +1590,10 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         (Method::GET, "/api/v1/search"),
         (Method::GET, "/api/v1/settings"),
         (Method::PUT, "/api/v1/sharing/network-authorization"),
+        (
+            Method::DELETE,
+            "/api/v1/sharing/network-authorization/stranded/0b6b3a52-8a3e-4b0f-9d0c-0f6f0c1e2d3a",
+        ),
         (Method::GET, "/api/v1/live-tv/readiness"),
         (Method::GET, "/api/v1/live-tv/channels"),
         (Method::GET, "/api/v1/live-tv/guide"),
@@ -1655,7 +1659,8 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         (Method::POST, internal_activity::SOURCE_STOP_PATH),
         // A key holder answers its members whatever its own role.
         (Method::POST, crate::sharing_handoff::PATH),
-        // The server-wide sharing views read the same from every node.
+        // What the sharing page reads, from any node.
+        (Method::GET, "/api/v1/sharing/status"),
         (Method::GET, "/api/v1/sharing/network-authorization"),
         (Method::GET, "/api/v1/sharing/nodes"),
         // Peer hydration of a fragment index. `media_peers()` names
@@ -1766,7 +1771,8 @@ fn maintenance_route_matrix_keeps_admin_and_existing_sessions_but_blocks_new_wor
         (Method::POST, internal_activity::SOURCE_STOP_PATH),
         // A key holder answers its members whatever its own role.
         (Method::POST, crate::sharing_handoff::PATH),
-        // The server-wide sharing views read the same from every node.
+        // What the sharing page reads, from any node.
+        (Method::GET, "/api/v1/sharing/status"),
         (Method::GET, "/api/v1/sharing/network-authorization"),
         (Method::GET, "/api/v1/sharing/nodes"),
         (Method::POST, "/api/v1/auth/login"),
@@ -1832,6 +1838,10 @@ fn maintenance_route_matrix_keeps_admin_and_existing_sessions_but_blocks_new_wor
         (Method::POST, crate::media_sessions::START_PATH),
         (Method::POST, crate::media_sessions::ACTIVATE_PATH),
         (Method::PUT, "/api/v1/sharing/network-authorization"),
+        (
+            Method::DELETE,
+            "/api/v1/sharing/network-authorization/stranded/0b6b3a52-8a3e-4b0f-9d0c-0f6f0c1e2d3a",
+        ),
         (Method::GET, "/api/v1/live-tv/readiness"),
         (Method::GET, "/api/v1/live-tv/channels"),
         (Method::GET, "/api/v1/live-tv/guide"),
@@ -13811,6 +13821,54 @@ async fn sharing_server_views_and_stranded_discard_are_admin_routes() {
         refused["code"],
         json!("sharing_network_authorization_required")
     );
+    // In a cluster whose key holder does not answer, that is said instead.
+    state
+        .sharing
+        .network_fixture
+        .lock()
+        .expect("fixture")
+        .clustered = Some(true);
+    state
+        .store
+        .put_setting("sharing.network.holder", "elsewhere")
+        .await
+        .expect("designation");
+    let gone = format!("{stranded}/{}", uuid::Uuid::new_v4());
+    let (status, refused) = call(&app, delete(&gone, Some(&admin))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused["code"], json!("sharing_network_holder_unreachable"));
+    let library = state
+        .store
+        .create_library(&plurx_core::domain::NewLibrary {
+            name: "Movies".into(),
+            kind: plurx_core::domain::LibraryKind::Movies,
+            paths: vec![],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    state
+        .store
+        .set_sharing_endpoint_manifest(
+            0,
+            vec![plurx_core::sharing::Endpoint {
+                ipv4: "100.64.1.2".parse().expect("address"),
+                ipv6: None,
+                ts_fqdn: "cinema.fixture.ts.net".into(),
+                port: 32443,
+                spki_sha256: "a".repeat(64),
+            }],
+        )
+        .await
+        .expect("published endpoints");
+    let request = json!({"library_ids":[library.id.to_string()]});
+    let (status, refused) = call(
+        &app,
+        post("/api/v1/sharing/invitations", Some(&admin), request),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["code"], json!("sharing_network_holder_unreachable"));
 }
 
 #[tokio::test]

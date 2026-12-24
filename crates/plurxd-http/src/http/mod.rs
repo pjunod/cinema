@@ -2934,7 +2934,7 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
     if method == Method::POST && path == crate::sharing_handoff::PATH {
         return true;
     }
-    // The two sharing views that answer for the whole server from any node.
+    // What the sharing page reads, from any node.
     if method == Method::GET && sharing::SERVER_VIEWS.contains(&path) {
         return true;
     }
@@ -3106,7 +3106,7 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
     if method == Method::POST && path == crate::sharing_handoff::PATH {
         return true;
     }
-    // The two sharing views that answer for the whole server from any node.
+    // What the sharing page reads, from any node.
     if method == Method::GET && sharing::SERVER_VIEWS.contains(&path) {
         return true;
     }
