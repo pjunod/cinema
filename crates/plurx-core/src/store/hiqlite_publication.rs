@@ -2895,7 +2895,7 @@ impl FencedPublicationStore for HiqliteAuthStore {
                 replacement,
                 vec![(
                     "UPDATE dv_conversions SET error = $1
-                          WHERE file_id = $2 AND state = 'verified'
+                          WHERE file_id = $2 AND state IN ('queued', 'running', 'verified')
                             AND EXISTS (SELECT 1 FROM job_leases
                               WHERE resource = $3 AND owner_node_id = $4
                                 AND fence = $5 AND revision = $6 AND expires_at_ms = $7)"

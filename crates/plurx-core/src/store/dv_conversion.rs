@@ -647,7 +647,7 @@ pub trait DvConversionStore: Send + Sync + 'static {
         guard_id: &str,
     ) -> Result<bool, StoreError>;
 
-    /// Say on a `verified` row why it is not finished yet; `None` clears it.
+    /// Say on a row that is not finished why it waits; `None` clears it.
     async fn note_dv_conversion_held(
         &self,
         file_id: i64,

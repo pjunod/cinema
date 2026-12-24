@@ -38094,10 +38094,33 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
             .await
             .expect("terminal row"));
 
-        assert!(store
-            .mark_dv_conversion_running(p7_second, 81_000)
-            .await
-            .expect("second cleanup candidate running"));
+        // A queued or interrupted row can wait too, and says so until it runs.
+        for state in [DvConversionState::Queued, DvConversionState::Running] {
+            assert!(store
+                .note_dv_conversion_held(p7_second, Some("waits"))
+                .await
+                .expect("note an unstarted row"));
+            let row = store
+                .dv_conversion(p7_second)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(
+                (row.state, row.error.as_deref()),
+                (state, Some("waits")),
+                "{backend}"
+            );
+            assert!(store
+                .mark_dv_conversion_running(p7_second, 81_000)
+                .await
+                .expect("second cleanup candidate running"));
+            let row = store
+                .dv_conversion(p7_second)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(row.error, None, "{backend}");
+        }
         assert!(store
             .mark_dv_conversion_verified(p7_second, Some("fel"), 61_000)
             .await
@@ -38576,14 +38599,6 @@ async fn dv_recovery_guard_fenced_contract_runs_through_dyn_store() {
                 .expect("queue fenced guard conversion"),
             QueueDvConversionOutcome::Queued(_)
         ));
-        assert!(store
-            .mark_dv_conversion_running(file_id, 80_000)
-            .await
-            .expect("running fenced guard conversion"));
-        assert!(store
-            .mark_dv_conversion_verified(file_id, Some("fel"), 60_000)
-            .await
-            .expect("verified fenced guard conversion"));
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -38601,6 +38616,23 @@ async fn dv_recovery_guard_fenced_contract_runs_through_dyn_store() {
         let guard_id = format!("fenced-guard-{backend}");
         let recovery_path = format!("/contract/dv-fenced-{backend}/.guard.mkv");
         let mut current = first.clone();
+        // The worker says why a row waits before it starts it.
+        for _ in ["queued", "running"] {
+            let replacement = publication_successor(&current);
+            assert!(store
+                .note_dv_conversion_held_fenced(file_id, Some("waits"), &current, &replacement)
+                .await
+                .expect("fenced reason of an unstarted row"));
+            current = replacement;
+            assert!(store
+                .mark_dv_conversion_running(file_id, 80_000)
+                .await
+                .expect("running fenced guard conversion"));
+        }
+        assert!(store
+            .mark_dv_conversion_verified(file_id, Some("fel"), 60_000)
+            .await
+            .expect("verified fenced guard conversion"));
         let replacement = publication_successor(&current);
         assert!(store
             .begin_dv_recovery_guard_fenced(

@@ -1631,7 +1631,7 @@ impl DvConversionStore for HiqliteAuthStore {
             .execute(
                 "note_dv_conversion_held",
                 "UPDATE dv_conversions SET error = $1
-                  WHERE file_id = $2 AND state = 'verified'",
+                  WHERE file_id = $2 AND state IN ('queued', 'running', 'verified')",
                 params!(held_reason(reason), file_id),
             )
             .await?

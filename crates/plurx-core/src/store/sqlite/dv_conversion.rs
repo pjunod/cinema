@@ -185,7 +185,8 @@ pub(super) fn note_held(
     reason: Option<&str>,
 ) -> Result<bool, StoreError> {
     Ok(conn.execute(
-        "UPDATE dv_conversions SET error = ?2 WHERE file_id = ?1 AND state = 'verified'",
+        "UPDATE dv_conversions SET error = ?2
+          WHERE file_id = ?1 AND state IN ('queued', 'running', 'verified')",
         params![file_id, reason],
     )? == 1)
 }

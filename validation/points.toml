@@ -1342,6 +1342,7 @@ paths = [
   "crates/plurxd-media-core/src/dv_disk_refit.rs",
   "crates/plurxd-media-core/src/dv_disk/capacity.rs",
   "crates/plurxd-media-core/src/dv_disk/verified.rs",
+  "crates/plurxd-media-core/src/dv_disk/exclusive_rename.rs",
   "crates/plurxd-media-core/src/dv_disk/exclusive_rename_refusal.rs",
   "crates/plurxd-media/src/planning.rs",
   "crates/plurxd-media-core/src/media_sessions.rs",

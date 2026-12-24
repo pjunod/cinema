@@ -5,6 +5,7 @@
 //! scanner then sees an ordinary Profile 8 file on its next read.
 
 mod capacity;
+mod exclusive_rename;
 #[path = "dv_disk_refit.rs"]
 mod refit;
 mod verified;
@@ -15,11 +16,14 @@ use capacity::{
     MKVMERGE_THREADS, TITLE_SCANNER_THREADS, WORKER_THREADS,
 };
 pub use capacity::{ConversionError, DvDiskCapacity, ToolDemand};
+pub use exclusive_rename::{drop_large_files, exclusive_rename_refused, publication_refusal};
+use exclusive_rename::{return_rehearsed_replacement, undo_placement, PublicationRefusal};
 pub use verified::{
-    exclusive_rename_refused, held_original, keep_verified_original, return_unpublished_original,
+    held_original, keep_verified_original, replaced_after_rollback, return_unpublished_original,
     rolled_back_film, verified_conversion, verified_source_change, FitBasis, RolledBackFilm,
     VerifiedConversion,
 };
+use verified::{original_in_scratch, original_is_only_staged};
 
 #[cfg(unix)]
 use std::ffi::CString;
@@ -530,6 +534,9 @@ struct ScratchOwner {
     /// The F+ fit an FEL film was converted under; absent for a MEL film.
     #[serde(default)]
     fit: Option<FitBasis>,
+    /// The last attempt to publish had to put the film back.
+    #[serde(default)]
+    publication_refused: Option<PublicationRefusal>,
 }
 
 impl ScratchOwner {
@@ -552,6 +559,7 @@ impl ScratchOwner {
             recovery_guard_id: None,
             publication_checked: true,
             fit: None,
+            publication_refused: None,
         })
     }
 
@@ -2283,6 +2291,10 @@ async fn remove_owned_scratch(
     if loss.is_cancelled() {
         return Err("conversion lease was lost before cleanup quarantine rename".to_owned());
     }
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    if exclusive_rename_refusal::applies_to(parent.raw_fd(), c"", c"").map_err(|e| e.to_string())? {
+        return Err("quarantining conversion scratch: refused in a test".to_owned());
+    }
     if !parent
         .rename_child_noreplace(&paths.directory_name, &quarantine)
         .await
@@ -2995,7 +3007,7 @@ fn rename_noreplace_raw(
     to: &CString,
 ) -> io::Result<bool> {
     #[cfg(any(test, feature = "test-support"))]
-    if exclusive_rename_refusal::applies_to(from_parent)? {
+    if exclusive_rename_refusal::applies_to(from_parent, from, to)? {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
     #[cfg(target_os = "macos")]
@@ -3311,7 +3323,6 @@ async fn drain_private_delete_anchor(
             PUBLIC_PROOF_FILE,
             FAILED_PUBLISHED_FILE,
             RENAME_PROBE_FILE,
-            RENAME_PROBE_MOVED_FILE,
         ]
         .into_iter()
         .any(|owned| private_delete_slot(owned, PrivateDeleteKind::File) == name);
@@ -4348,7 +4359,6 @@ async fn remove_flat_tree_expected(
 const FAILED_PUBLISHED_FILE: &str = "failed-published.mkv";
 /// Empty files with which a publication asks for an exclusive rename.
 const RENAME_PROBE_FILE: &str = ".plurx-rename-probe";
-const RENAME_PROBE_MOVED_FILE: &str = ".plurx-rename-probe.moved";
 
 struct PublicationContext {
     scratch: OwnedScratch,
@@ -5138,26 +5148,12 @@ async fn published_probe_and_metadata(
     Ok((probe, public))
 }
 
-pub async fn publish_verified(
-    capacity: &dyn DvDiskCapacity,
+/// Move the film aside and its replacement into its place.
+async fn place_replacement(
     file: &MediaFile,
-    node_id: &str,
+    context: &mut PublicationContext,
     loss: &CancellationToken,
-    expected_bytes: i64,
-) -> Result<PublicationOutcome, String> {
-    let paths = ConversionPaths::for_file(file)?;
-    let mut context = publication_context(&paths, file, node_id, expected_bytes).await?;
-    if loss.is_cancelled() {
-        return Err("conversion lease was lost before publication".to_owned());
-    }
-    if context.keep_original && child_exists(&context.source_parent, &context.retained_name).await?
-    {
-        return Err(format!(
-            "refusing to overwrite retained original {}",
-            paths.retained_original.display()
-        ));
-    }
-
+) -> Result<(), String> {
     let source_exists = child_exists(&context.source_parent, &context.source_name).await?;
     let staged_exists = child_exists(&context.scratch.directory, "source.p7.original").await?;
     let replacement_exists = child_exists(&context.scratch.directory, "replacement.mkv").await?;
@@ -5224,6 +5220,8 @@ pub async fn publish_verified(
         if loss.is_cancelled() || !fence.unchanged().await || loss.is_cancelled() {
             return Err("source changed while the replacement was made durable".to_owned());
         }
+        // A manifest that cannot be written must fail before the film moves.
+        write_scratch_owner(&context.scratch.directory, &context.scratch.owner).await?;
         let Some(staged_local) = rename_expected_noreplace_between(
             &context.source_parent,
             &context.source_name,
@@ -5300,6 +5298,32 @@ pub async fn publish_verified(
             return Err("a newer source appeared before replacement publication".to_owned());
         };
         context.rebaseline_replacement(public_local).await?;
+    }
+    Ok(())
+}
+
+pub async fn publish_verified(
+    capacity: &dyn DvDiskCapacity,
+    file: &MediaFile,
+    node_id: &str,
+    loss: &CancellationToken,
+    expected_bytes: i64,
+) -> Result<PublicationOutcome, String> {
+    let paths = ConversionPaths::for_file(file)?;
+    let mut context = publication_context(&paths, file, node_id, expected_bytes).await?;
+    if loss.is_cancelled() {
+        return Err("conversion lease was lost before publication".to_owned());
+    }
+    if context.keep_original && child_exists(&context.source_parent, &context.retained_name).await?
+    {
+        return Err(format!(
+            "refusing to overwrite retained original {}",
+            paths.retained_original.display()
+        ));
+    }
+
+    if let Err(error) = place_replacement(file, &mut context, loss).await {
+        return Err(undo_placement(file, &paths, node_id, error, loss).await);
     }
 
     let (probe, durable_public) =
@@ -5514,45 +5538,35 @@ pub async fn recover_published(
 }
 
 pub async fn cleanup_after_failure(file: &MediaFile, loss: &CancellationToken) {
-    let Ok(paths) = ConversionPaths::for_file(file) else {
-        return;
-    };
-    if let Err(error) = reconcile_cleanup_quarantine(&paths, file, loss).await {
-        tracing::warn!(%error, "reconciling failed Dolby Vision cleanup quarantine");
-        return;
-    }
-    if !path_entry_exists(&paths.directory).await.unwrap_or(true) {
-        return;
-    }
-    let scratch = match require_owned_scratch(&paths, file, None).await {
-        Ok(scratch) => scratch,
-        Err(error) => {
-            tracing::warn!(%error, "refusing to clean unowned Dolby Vision scratch");
-            return;
-        }
-    };
-    match scratch.directory.child_metadata("source.p7.original").await {
-        Ok(_) => {
-            // A staged original is crash-recovery state, never scratch.
-            return;
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            tracing::warn!(%error, "inspecting Dolby Vision scratch before cleanup");
-            return;
-        }
-    }
-    if child_exists(&scratch.directory, DISCARD_PENDING_FILE)
-        .await
-        .unwrap_or(true)
-    {
-        // This may be the only original after an interrupted verified
-        // finalization. Only the verified recovery path may interpret it.
-        return;
-    }
-    if let Err(error) = remove_owned_scratch(&paths, file, None, loss).await {
+    if let Err(error) = remove_failed_scratch(file, loss).await {
         tracing::warn!(%error, "cleaning failed Dolby Vision conversion scratch");
     }
+}
+
+async fn remove_failed_scratch(file: &MediaFile, loss: &CancellationToken) -> Result<(), String> {
+    let paths = ConversionPaths::for_file(file)?;
+    let reconciled = reconcile_cleanup_quarantine(&paths, file, loss).await;
+    if !path_entry_exists(&paths.directory).await? {
+        return reconciled;
+    }
+    let scratch = require_owned_scratch(&paths, file, None).await?;
+    // An original here is crash-recovery state, never scratch. It may be the
+    // only one after an interrupted verified finalization, which only the
+    // verified recovery path may interpret.
+    if original_in_scratch(&paths, &scratch.directory)
+        .await?
+        .is_some()
+    {
+        return reconciled;
+    }
+    let removed = match reconciled {
+        Ok(()) => remove_owned_scratch(&paths, file, None, loss).await,
+        Err(error) => Err(error),
+    };
+    if removed.is_err() && path_entry_exists(&paths.directory).await? {
+        drop_large_files(file, loss).await?;
+    }
+    removed
 }
 
 pub async fn cleanup_after_commit(file: &MediaFile, node_id: &str, loss: &CancellationToken) {

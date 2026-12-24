@@ -3008,8 +3008,11 @@ impl JobManager {
                         // One that only waits for its library must not use up
                         // the slot's turn.
                         if self
-                            .hold_unmoved_dv_conversion(&candidate, &file_lease)
+                            .hold_unstarted_dv_conversion(&candidate, &file_lease)
                             .await
+                            || self
+                                .hold_unmoved_dv_conversion(&candidate, &file_lease)
+                                .await
                         {
                             let _ = file_lease.release().await;
                             continue;
@@ -3918,7 +3921,21 @@ impl JobManager {
         held_before: Option<&str>,
         loss: &CancellationToken,
     ) -> Result<bool, String> {
-        crate::dv_disk::return_unpublished_original(file, self.coordinator.node_id(), loss).await?;
+        let node_id = self.coordinator.node_id();
+        if let Some(reason) = crate::dv_disk::replaced_after_rollback(file, node_id, loss).await? {
+            self.end_replaced_dv_rollback(publisher, file, loss, &reason)
+                .await
+                .map_err(|error| format!("{reason}; recording that: {error}"))?;
+            return Ok(false);
+        }
+        // Another node may reach these films over another mount, and have begun
+        // what this one can neither finish nor undo.
+        if !crate::dv_disk::verified_conversion(file).await?.untouched
+            && crate::dv_disk::exclusive_rename_refused(file, loss).await?
+        {
+            return Err(DV_HELD_BEGUN_ELSEWHERE.to_owned());
+        }
+        crate::dv_disk::return_unpublished_original(file, node_id, loss).await?;
         let conversion = crate::dv_disk::verified_conversion(file).await?;
         let mut keep_original = conversion.keep_original;
         if conversion.untouched {
@@ -3926,12 +3943,9 @@ impl JobManager {
                 .unmoved_dv_conversion_waits(library_id, file, loss)
                 .await?
             {
-                return Err(waits.to_owned());
+                return Err(waits);
             }
-            if matches!(
-                held_before,
-                Some(DV_HELD_WHILE_OFF | DV_HELD_WITHOUT_EXCLUSIVE_RENAME)
-            ) {
+            if held_before.is_some_and(|reason| reason.starts_with(DV_HELD_UNMOVED)) {
                 publisher
                     .note_dv_conversion_held(file.id, None)
                     .await
@@ -3985,17 +3999,63 @@ impl JobManager {
         library_id: i64,
         file: &MediaFile,
         loss: &CancellationToken,
-    ) -> Result<Option<&'static str>, String> {
+    ) -> Result<Option<String>, String> {
         if self
             .dv_disk_mode_is_off(library_id)
             .await
             .map_err(|error| format!("reading the library's conversion mode: {error}"))?
         {
-            return Ok(Some(DV_HELD_WHILE_OFF));
+            return Ok(Some(DV_HELD_WHILE_OFF.to_owned()));
         }
-        Ok(crate::dv_disk::exclusive_rename_refused(file, loss)
-            .await?
-            .then_some(DV_HELD_WITHOUT_EXCLUSIVE_RENAME))
+        if crate::dv_disk::exclusive_rename_refused(file, loss).await? {
+            return Ok(Some(DV_HELD_WITHOUT_EXCLUSIVE_RENAME.to_owned()));
+        }
+        crate::dv_disk::publication_refusal(file, self.coordinator.node_id(), loss).await
+    }
+
+    /// Leave a film queued whose conversion could not be published, before any
+    /// work is done for it, and say why. It starts by itself in the pass that
+    /// finds the filesystem able to move it.
+    async fn hold_unstarted_dv_conversion(
+        &self,
+        candidate: &DvConversionCandidate,
+        lease: &ActiveJobLease,
+    ) -> bool {
+        let (Ok(Some(file)), Ok(Some(ledger))) = (
+            self.store.get_file(candidate.file_id).await,
+            self.store.dv_conversion(candidate.file_id).await,
+        ) else {
+            return false;
+        };
+        if !matches!(
+            ledger.state,
+            DvConversionState::Queued | DvConversionState::Running
+        ) {
+            return false;
+        }
+        let loss = lease.loss_token();
+        let reason = match crate::dv_disk::exclusive_rename_refused(&file, &loss).await {
+            Ok(false) => None,
+            Ok(true) => Some(DV_NOT_STARTED_WITHOUT_EXCLUSIVE_RENAME.to_owned()),
+            Err(error) => Some(format!("Not started: {error}")),
+        };
+        if ledger.error != reason && !loss.is_cancelled() {
+            if reason.as_deref() == Some(DV_NOT_STARTED_WITHOUT_EXCLUSIVE_RENAME) {
+                // An earlier attempt may have left its large files.
+                crate::dv_disk::cleanup_after_failure(&file, &loss).await;
+            }
+            if let Some(reason) = &reason {
+                tracing::warn!(file_id = file.id, %reason, "Dolby Vision conversion not started");
+            }
+            if let Err(error) = lease
+                .publisher(self.store.as_ref())
+                .note_dv_conversion_held(file.id, reason.as_deref())
+                .await
+            {
+                tracing::warn!(file_id = file.id, %error, "recording why a Dolby Vision conversion waits");
+            }
+        }
+        reason.is_some()
     }
 
     /// Whether a row is already held for its library's mode, which only a pass
@@ -4043,7 +4103,7 @@ impl JobManager {
             &lease.publisher(self.store.as_ref()),
             &file,
             ledger.error.as_deref(),
-            waits,
+            &waits,
             &loss,
         )
         .await;
@@ -4125,6 +4185,39 @@ impl JobManager {
         }
         crate::dv_disk::cleanup_after_failure(file, loss).await;
         tracing::warn!(file_id = file.id, %reason, "Dolby Vision conversion ended before publication");
+        Ok(())
+    }
+
+    /// End a row whose rollback somebody forestalled with another film. That
+    /// film and every original stay where they are.
+    async fn end_replaced_dv_rollback(
+        &self,
+        publisher: &PublicationStore<'_>,
+        file: &MediaFile,
+        loss: &CancellationToken,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        let reason = match crate::dv_disk::held_original(file).await {
+            Some(original) => format!("{reason}. The original is at {}", original.display()),
+            None => reason.to_owned(),
+        };
+        let guarded = publisher.dv_recovery_guard(file.id).await?.is_some();
+        if !publisher
+            .mark_dv_conversion_failed(file.id, &reason, clock_ms())
+            .await?
+        {
+            return Err(StoreError::Task(
+                "ledger refused the verified-to-failed transition".to_owned(),
+            ));
+        }
+        tracing::warn!(file_id = file.id, %reason, "Dolby Vision conversion ended after its rollback");
+        // A scratch that stays, for its guard or its original, keeps only that.
+        if let Err(error) = crate::dv_disk::drop_large_files(file, loss).await {
+            tracing::warn!(file_id = file.id, %error, "freeing an ended Dolby Vision conversion");
+        }
+        if !guarded {
+            crate::dv_disk::cleanup_after_failure(file, loss).await;
+        }
         Ok(())
     }
 
@@ -13647,6 +13740,13 @@ const DV_HELD_WHILE_OFF: &str = "Finished, but not published: the library's Dolb
 /// Why a verified conversion waits on a filesystem that cannot refuse to
 /// replace a name.
 const DV_HELD_WITHOUT_EXCLUSIVE_RENAME: &str = "Finished, but not published: this library's filesystem refuses renames that never replace a file, and publishing there is not supported yet. The film is untouched, and the finished replacement is kept in its working directory";
+
+/// How the reasons begin that hold a conversion which has moved nothing.
+const DV_HELD_UNMOVED: &str = "Finished, but not published";
+
+const DV_NOT_STARTED_WITHOUT_EXCLUSIVE_RENAME: &str = "Not started: this library's filesystem refuses renames that never replace a file, so the converted film could not be published. The film is untouched. The conversion starts by itself once the filesystem allows them";
+
+const DV_HELD_BEGUN_ELSEWHERE: &str = "Publishing has begun, but this node's mount of the library refuses renames that never replace a file. It continues on another node, or here once the mount allows them";
 
 const DV_FIT_SUPERSEDED: &str = "the F+ fit or helper this replacement was made with is not shown to be current; retry the conversion";
 

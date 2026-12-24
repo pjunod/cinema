@@ -61,81 +61,24 @@ pub async fn verified_conversion(file: &MediaFile) -> Result<VerifiedConversion,
     describe(&require_owned_scratch(&paths, file, None).await?).await
 }
 
-/// Whether this library's filesystem refuses a rename that never replaces a
-/// name, which every step of a publication needs. Asked with an empty file of
-/// our own in the scratch, so the film and its replacement are neither moved
-/// nor read. The caller holds the file's lease.
-#[cfg(unix)]
-pub async fn exclusive_rename_refused(
+/// Whether the film is in the scratch, with nothing in its place and its
+/// replacement not moved yet.
+pub(super) async fn original_is_only_staged(
     file: &MediaFile,
-    loss: &CancellationToken,
+    scratch: &OwnedScratch,
 ) -> Result<bool, String> {
-    let paths = ConversionPaths::for_file(file)?;
-    let directory = require_owned_scratch(&paths, file, None).await?.directory;
-    if loss.is_cancelled() {
-        return Err("conversion lease was lost before asking for an exclusive rename".to_owned());
-    }
-    tokio::task::spawn_blocking(move || {
-        let folder = directory.raw_fd();
-        let from = CString::new(RENAME_PROBE_FILE)?;
-        let to = CString::new(RENAME_PROBE_MOVED_FILE)?;
-        let remove = |name: &CString| {
-            if unsafe { libc::unlinkat(folder, name.as_ptr(), 0) } == 0 {
-                return Ok(());
-            }
-            let error = io::Error::last_os_error();
-            match error.kind() {
-                io::ErrorKind::NotFound => Ok(()),
-                _ => Err(error),
-            }
-        };
-        // A stop can have left either name.
-        remove(&to)?;
-        let raw = unsafe {
-            libc::openat(
-                folder,
-                from.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
-            )
-        };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        drop(unsafe { OwnedFd::from_raw_fd(raw) });
-        let renamed = rename_noreplace_raw(folder, &from, folder, &to);
-        remove(&from)?;
-        remove(&to)?;
-        match renamed {
-            Ok(_) => Ok(false),
-            Err(error)
-                if error.kind() == io::ErrorKind::Unsupported
-                    || matches!(
-                        error.raw_os_error(),
-                        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
-                    ) =>
-            {
-                Ok(true)
-            }
-            Err(error) => Err(error),
-        }
-    })
-    .await
-    .map_err(|error| format!("joining the exclusive-rename check: {error}"))?
-    .map_err(|error: io::Error| format!("checking for exclusive renames: {error}"))
-}
-
-#[cfg(not(unix))]
-pub async fn exclusive_rename_refused(
-    _file: &MediaFile,
-    _loss: &CancellationToken,
-) -> Result<bool, String> {
-    Ok(false)
+    let folder = open_parent(&file.path, "media source").await?;
+    let film = path_child_name(&file.path, "media source")?;
+    Ok(scratch.owner.rollback_reason.is_none()
+        && !scratch.owner.discard_pending
+        && child_exists(&scratch.directory, "source.p7.original").await?
+        && child_exists(&scratch.directory, "replacement.mkv").await?
+        && !child_exists(&folder, &film).await?)
 }
 
 /// Put a film back that a stopped publication had moved into the scratch
 /// before any replacement took its place, so that the publication is decided
-/// from the start. Whatever film that is goes back: a changed one is told by
+/// from the start. A replacement that was out on trial goes back first. Whatever film that is goes back: a changed one is told by
 /// the check that follows. `false` when there is none.
 pub async fn return_unpublished_original(
     file: &MediaFile,
@@ -147,12 +90,8 @@ pub async fn return_unpublished_original(
     let directory = scratch.directory.clone();
     let folder = open_parent(&file.path, "media source").await?;
     let film = path_child_name(&file.path, "media source")?;
-    if scratch.owner.rollback_reason.is_some()
-        || scratch.owner.discard_pending
-        || !child_exists(&directory, "source.p7.original").await?
-        || !child_exists(&directory, "replacement.mkv").await?
-        || child_exists(&folder, &film).await?
-    {
+    return_rehearsed_replacement(&paths, &mut scratch, &folder, None, node_id, loss).await?;
+    if !original_is_only_staged(file, &scratch).await? {
         return Ok(false);
     }
     let staged = child_identity(&directory, "source.p7.original").await?;
@@ -232,6 +171,58 @@ pub async fn rolled_back_film(
     Ok(Some(RolledBackFilm { size, mtime, probe }))
 }
 
+/// Why a recorded rollback can never be carried out: the film's path holds
+/// neither the film to restore nor the replacement to take away, so somebody
+/// put another one there. An error means that this could not be told now.
+pub async fn replaced_after_rollback(
+    file: &MediaFile,
+    node_id: &str,
+    loss: &CancellationToken,
+) -> Result<Option<String>, String> {
+    let paths = ConversionPaths::for_file(file)?;
+    let mut scratch = require_owned_scratch(&paths, file, None).await?;
+    let (Some(rolled_back), Some(restore), Some(replacement)) = (
+        scratch.owner.rollback_reason.clone(),
+        scratch.owner.rollback_restore.clone(),
+        scratch.owner.replacement.clone(),
+    ) else {
+        return Ok(None);
+    };
+    let folder = open_parent(&file.path, "media source").await?;
+    let name = path_child_name(&file.path, "media source")?;
+    if !child_exists(&folder, &name).await? {
+        return Ok(None);
+    }
+    for (mut expected, is_restore) in [(restore, true), (replacement, false)] {
+        let role = "film after a rollback";
+        let Some((film, rebound)) =
+            bind_matching_content(None, &folder, &name, &expected, node_id, loss, role).await?
+        else {
+            continue;
+        };
+        if rebound {
+            // The rollback that follows need not read the whole film again.
+            expected.rebaseline(node_id, film.local);
+            if is_restore {
+                scratch.owner.rollback_restore = Some(expected);
+            } else {
+                scratch.owner.replacement = Some(expected);
+            }
+            write_scratch_owner(&scratch.directory, &scratch.owner).await?;
+        }
+        return Ok(None);
+    }
+    let mut reason =
+        format!("{rolled_back}. The film was replaced since, and the new one is left as it is");
+    if scratch.owner.keep_original == Some(true)
+        && path_entry_exists(&paths.retained_original).await?
+    {
+        let retained = paths.retained_original.display();
+        reason = format!("{reason}, as is {retained}");
+    }
+    Ok(Some(reason))
+}
+
 /// Why the film is no longer the one an untouched conversion was made from,
 /// or `None` while it is. An error means that this could not be told now: only
 /// a different object, size or content is an answer.
@@ -290,24 +281,35 @@ pub async fn keep_verified_original(
     write_scratch_owner(&scratch.directory, &scratch.owner).await
 }
 
-/// Where the original of an unfinished publication is while it is not at the
-/// film's own path.
-pub async fn held_original(file: &MediaFile) -> Option<PathBuf> {
-    let paths = ConversionPaths::for_file(file).ok()?;
-    let scratch = require_owned_scratch(&paths, file, None).await.ok()?;
+/// The original inside a scratch, under any name its deletion could give it.
+pub(super) async fn original_in_scratch(
+    paths: &ConversionPaths,
+    directory: &SecureDirectory,
+) -> Result<Option<PathBuf>, String> {
     for name in ["source.p7.original", DISCARD_PENDING_FILE] {
         for name in [
             name.to_owned(),
             delete_quarantine_name(name),
             final_delete_quarantine_name(name),
         ] {
-            if child_exists(&scratch.directory, &name).await.ok()? {
-                return Some(paths.directory.join(name));
+            if child_exists(directory, &name).await? {
+                return Ok(Some(paths.directory.join(name)));
             }
         }
-        if logical_child_exists(&scratch.directory, name).await.ok()? {
-            return Some(paths.directory.join(PRIVATE_DELETE_ANCHOR));
+        if logical_child_exists(directory, name).await? {
+            return Ok(Some(paths.directory.join(PRIVATE_DELETE_ANCHOR)));
         }
+    }
+    Ok(None)
+}
+
+/// Where the original of an unfinished publication is while it is not at the
+/// film's own path.
+pub async fn held_original(file: &MediaFile) -> Option<PathBuf> {
+    let paths = ConversionPaths::for_file(file).ok()?;
+    let scratch = require_owned_scratch(&paths, file, None).await.ok()?;
+    if let Some(original) = original_in_scratch(&paths, &scratch.directory).await.ok()? {
+        return Some(original);
     }
     (scratch.owner.keep_original == Some(true)
         && scratch.owner.rollback_reason.is_none()

@@ -1,39 +1,53 @@
 //! Test support: a folder whose filesystem refuses an exclusive rename, as the
 //! Linux NFS client is expected to.
+use std::ffi::CStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-static FOLDERS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// A folder, and the names a refused rename moves from and to, if not all.
+type Refusal = (PathBuf, Option<&'static str>, Option<&'static str>);
 
-/// Every exclusive rename out of `folder` and below fails with EINVAL until
+static REFUSALS: Mutex<Vec<Refusal>> = Mutex::new(Vec::new());
+
+/// Exclusive renames out of a folder and all below it fail with EINVAL until
 /// this is dropped.
-pub struct RefusedExclusiveRenames(PathBuf);
+pub struct RefusedExclusiveRenames(Refusal);
 
 impl RefusedExclusiveRenames {
     pub fn below(folder: &Path) -> Self {
-        let folder = folder.canonicalize().expect("folder");
-        FOLDERS.lock().expect("folders").push(folder.clone());
-        Self(folder)
+        Self::between(folder, None, None)
+    }
+
+    /// Refuse only the renames from the name `from` and to the name `to`.
+    pub fn between(folder: &Path, from: Option<&'static str>, to: Option<&'static str>) -> Self {
+        let refusal = (folder.canonicalize().expect("folder"), from, to);
+        REFUSALS.lock().expect("refusals").push(refusal.clone());
+        Self(refusal)
     }
 }
 
 impl Drop for RefusedExclusiveRenames {
     fn drop(&mut self) {
-        FOLDERS
+        REFUSALS
             .lock()
-            .expect("folders")
-            .retain(|folder| folder != &self.0);
+            .expect("refusals")
+            .retain(|refusal| refusal != &self.0);
     }
 }
 
-pub(super) fn applies_to(directory: i32) -> io::Result<bool> {
-    let folders = FOLDERS.lock().expect("folders");
-    if folders.is_empty() {
+pub(super) fn applies_to(directory: i32, from: &CStr, to: &CStr) -> io::Result<bool> {
+    let refusals = REFUSALS.lock().expect("refusals");
+    if refusals.is_empty() {
         return Ok(false);
     }
     let path = path_of(directory)?;
-    Ok(folders.iter().any(|folder| path.starts_with(folder)))
+    let named = |name: Option<&str>, actual: &CStr| {
+        name.is_none_or(|name| name.as_bytes() == actual.to_bytes())
+    };
+    Ok(refusals
+        .iter()
+        .any(|(folder, a, b)| path.starts_with(folder) && named(*a, from) && named(*b, to)))
 }
 
 #[cfg(target_os = "linux")]
