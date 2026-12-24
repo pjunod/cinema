@@ -8286,6 +8286,12 @@ final class PlayerController: ObservableObject {
             )
             reportedFailure = true
             if await retryMediaOnNextNode(item) { return }
+            // Asking a node who it is may have suspended. "No other node" and
+            // "this failure is no longer ours" both answer false, and only
+            // the first may go on to replace or blame the player's item.
+            guard attemptStillCurrent(failureAttempt, fence: .itemFailureAfterNodeRetry),
+                  player.currentItem === item,
+                  !isChangingStream else { return }
         }
         // Evaluated before anything recovers, because the log has to go out
         // before the ladder's own reopen replaces this item. An established
@@ -8366,7 +8372,7 @@ final class PlayerController: ObservableObject {
         #if os(iOS)
         if offlineId != nil { return false }
         #endif
-        let failedGeneration = openGeneration
+        let attempt = snapshotAttempt()
         guard player.currentItem === failedItem,
               let path = activeMediaPath,
               let url = await ClusterFailover.nextMediaURL(
@@ -8375,7 +8381,7 @@ final class PlayerController: ObservableObject {
               ),
               // Verifying a node may have suspended; a stop or another open
               // that happened meanwhile owns the player now.
-              openGeneration == failedGeneration,
+              attemptStillCurrent(attempt, fence: .mediaNodeRetryVerified),
               player.currentItem === failedItem, activeMediaPath == path else { return false }
         openGeneration &+= 1
         let generation = openGeneration
