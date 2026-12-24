@@ -6075,7 +6075,7 @@ assert.equal(context.ACT_TIMER, null);
         # for the rest. Never swap: the VM has none, and ci-fleet's catalog
         # refuses it.
         self.assertEqual(
-            "--memory 4096m --memory-swap 4096m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096",
+            "--memory 3072m --memory-swap 3072m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096",
             expected.group(2),
         )
         general_container = expected.group(0).replace(

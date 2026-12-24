@@ -182,9 +182,9 @@ The stage is six jobs (names are part of receipt authentication):
    shard for a small change, about 15 for the whole suite; §8 says why shards are
    this small).
 3. **`Rust units shard i`** (matrix from the plan, each in a fresh one-job
-   CI Fleet Firecracker VM of 3 vCPU and 6 GiB on the non-voter slots the
+   CI Fleet Firecracker VM of 3 vCPU and 5 GiB on the non-voter slots the
    `ci-fleet-plurx-shards-v1` policy lists, the same `plurx-ci` image in a
-   container of 3 CPUs and 4 GiB without swap, which a first step checks;
+   container of 3 CPUs and 3 GiB without swap, which a first step checks;
    sized from measured shard VMs, see the workflow).
    Runs `cargo-nextest nextest run --archive-file …
    --partition slice:i/N --profile ci --test-threads 3` with the plan's
@@ -465,7 +465,7 @@ reclaimed VMs replaced without a lost batch.
 - `hiqlite-store`: kept by building the whole unit workspace (§1).
   `plurx-cluster-check`, `cluster-integration-tests` and `hiqlite-contract-tests`
   stay in their ci.yml lanes.
-- Memory: three test threads per shard inside the shard VM's 4 GiB container; the
+- Memory: three test threads per shard inside the shard VM's 3 GiB container; the
   `unit-memory-*` labels remain reserved for coverage.
 - Pre-existing failures: the merge-base check diagnoses their origin; it never
   authorizes promotion. Every failing case remains due until a valid positive
