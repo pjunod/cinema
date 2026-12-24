@@ -1,11 +1,12 @@
 # Why a warm Cargo target rebuilt every plurx crate, and what stops it
 
-**Status:** open · Added 2026-12-22 · Owner: `scripts/ci-source-times`,
+**Status:** built; cause of the remaining rebuilds found 2026-12-24 · Added
+2026-12-22 · Owner: `scripts/ci-source-times`,
 `.github/actions/cargo-cache/`, `crates/plurxd-version/build.rs`
 
-Open until the per-crate line added on 2026-12-23 shows what makes
-`plurx-core` rebuild in a unit archive that keeps 97% of its source times; see
-"Measurements".
+Reuse works and is complete when no crate file changes. It saves little in
+practice because consecutive builds on one disk are different branches, and
+almost any two branches differ under `plurx-core`; see "Measurements".
 
 ## What was wrong
 
@@ -116,7 +117,7 @@ for each crate it kept and `Dirty <crate>: <reason>` for each it rebuilt.
 
 | Build | Before | After |
 |---|---|---|
-| Unit archive, populated target, no plurx crate changed | 16.1 min, 21 plurx crates rebuilt | not yet seen: every measured archive had a new time under `plurx-core` |
+| Unit archive, populated target, no plurx crate changed | 16.1 min, 21 plurx crates rebuilt | a fast Rust gate with 8 new times, none in a crate, compiled nothing (job 215624, 0.55 s); no archive has been seen without a new time under `plurx-core` |
 | Fast Rust gate, populated target, no plurx crate changed | 11.8 min, 40 plurx package lines | 7.5 min of Cargo, 8 plurx package lines |
 
 The gate pair is run 19287 job 204014 (no manifest: 18 and 22 plurx crates
@@ -150,8 +151,44 @@ that chain is the build: in job 211230 it is the only thing compiled and takes
 machines, so reuse pays only when no file under `plurx-core` or
 `plurx-support` has a new time.
 
-Why they had one is not yet known. A target is shared by every branch that
-builds on its disk, and a file gets a new time whenever its content differs
-from what the last build there saw, so two open branches that differ anywhere
-under `plurx-core` rebuild it on every alternation. The per-crate line above
-was added to count how often that is the cause.
+They had one because the build before them on the same disk was a different
+branch. That is the next section.
+
+### Fast Rust gates on 2026-12-24: every build follows another branch
+
+Five consecutive fast Rust gates on one cache disk, read from the per-crate
+and last-seen-commit lines (#2950), with `git diff` between the two commits:
+
+| Job | Kept | New times under `plurx-core` | Last saw → this | `git diff`, `plurx-core` files |
+|---|---|---|---|---|
+| 218154 | 9144 of 9254 | 1 | not recorded | |
+| 218556 | 9204 of 9264 | 17 | `83ce5d26e4` → `3f81d2951d` | 17 |
+| 218740 | 9190 of 9257 | 14 | `3f81d2951d` → `75b60484ec` | 15 |
+| 218849 | 9204 of 9258 | 23 | `75b60484ec` → `769db7b769` | 23 |
+| 219085 | 9115 of 9281 | 33 | `769db7b769` → `6a7985f6f7` | 34 |
+
+In no pair is the earlier commit an ancestor of the later one: each build is
+the head of another pull request. The script's counts match `git diff` to
+within one file, so it gives a new time to the files that differ and no
+others. Every gate rechecked `plurx-core` and the thirteen crates above it in
+each of its three Clippy passes: about 4, 7 and 3 minutes of Cargo.
+
+The CI session's count over 23 hours agrees: on a second visit to a disk a
+build compiled a median of 0 third-party crates (450 to 520 without a disk),
+and `plurx-core` was rebuilt in 18 of 18 archives and 30 of 31 gates, with a
+median of 92 to 221 files changed.
+
+So this cache cannot save more than it does. A target holds one version of
+each crate, the last one built, and a build reuses it only if the crate's
+files are the same as in the build before. `plurx-core` is 647,000 lines;
+97 of main's 294 merges in the seven days to 2026-12-24 changed it (44 of them
+under `store`, 235,000 lines), and open branches sit on different mains. Two
+things would change that, and neither is in this script:
+
+- a smaller `plurx-core`, so a change rebuilds less (the split, same effort);
+- compiler outputs kept by content, not by last build, so a branch can reuse
+  what any earlier build of the same sources made. `compile.yml` has this
+  for targeted checks (sccache), but on the 58 GiB cache disks the size rule
+  in `.github/actions/cargo-cache` leaves it no room: four of the five
+  checks read said `Cargo compiler cache: none`. The lanes do not use it, by
+  policy.
