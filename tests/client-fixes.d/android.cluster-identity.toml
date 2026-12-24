@@ -2,7 +2,7 @@
 # node's address only, and sent the sign-in token to any host it fetched from.
 [[fixes]]
 id = "android.cluster-identity"
-commits = ["4bafbe41c99dddf8b304891c5f32a67cb03f5451"]
+commits = ["4bafbe41c99dddf8b304891c5f32a67cb03f5451", "01208aa259faeb105c40a46d200e4a2464a23cb9"]
 source = "clients/android/app/src/main/java/tv/plurx/app/data/Session.kt"
 source_anchor = "fun mayReceiveToken(origin: String)"
 test = "clients/android/app/src/test/java/tv/plurx/app/data/ClusterIdentityTest.kt"
