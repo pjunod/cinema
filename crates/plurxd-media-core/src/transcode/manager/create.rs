@@ -1869,7 +1869,8 @@ impl TranscodeManager {
                         req.retain_output,
                         req.source_telemetry == Some(crate::transcode::SourceTelemetry::FilmV1),
                         allow_native_fel,
-                        req.split_audio,
+                        // A rolling split cannot carry the muxed source copy.
+                        req.split_audio && !req.offers_muxed_copy(),
                         linux_hdr10_in_band,
                         req.rolling_hls_layout.as_ref(),
                         plan,
@@ -3175,11 +3176,7 @@ impl TranscodeManager {
             };
             // The converted 8.1 copy this replaces already established the
             // client's Dolby Vision HLS signalling; HDR10-E is new HEVC.
-            if !profile81
-                && !caps
-                    .hls_hevc_sample_entries
-                    .as_ref()
-                    .is_some_and(|entries| entries.iter().any(|entry| entry == "hvc1"))
+            if !profile81 && !caps.accepts_hvc1_fmp4_hls()
                 || !caps.containers.iter().any(|container| container == "mp4")
                 || !caps.transports.iter().any(|transport| transport == "hls")
             {
@@ -5342,6 +5339,8 @@ impl TranscodeManager {
             audio.split_audio = false;
             audio.kind = SessionKind::Transcode { height };
             audio.audio_index = Some(stream.index);
+            // The muxed copy's authority belongs to the fallback alone.
+            audio.discard_muxed_audio();
             audio.audio_delivery = None;
             audio.candidate_context = None;
             audio.hdr10 = false;

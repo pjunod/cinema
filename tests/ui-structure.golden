@@ -1146,7 +1146,7 @@ catalog|home@1280x860|dom|div.s > span.stxt[text]|12
 catalog|home@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 catalog|home@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 catalog|home@1280x860|dom|h2.section[text] > a.px-seeall[text]|2
-catalog|home@1280x860|dom|main#main > div|9
+catalog|home@1280x860|dom|main#main > div|10
 catalog|home@1280x860|dom|nav.px-nav > a|2
 catalog|home@1280x860|dom|nav.px-nav[aria-label=*] > a.on[aria-current=page]|1
 catalog|home@1280x860|dom|nav.px-nav[aria-label=*] > a|6
@@ -1193,6 +1193,7 @@ catalog|home@1280x860|focus|029|a.px-seeall "See all 1"
 catalog|home@1280x860|focus|030|div.poster.k-show.unw "SH Signal Hill 2019"
 catalog|home@1280x860|focus|031|<wrap>
 catalog|home@1280x860|req|GET /api/v1/activity|2
+catalog|home@1280x860|req|GET /api/v1/binge|1
 catalog|home@1280x860|req|GET /api/v1/coming-soon|1
 catalog|home@1280x860|req|GET /api/v1/dvr/overview|1
 catalog|home@1280x860|req|GET /api/v1/features|1
@@ -1293,7 +1294,7 @@ catalog|home@390x780|dom|div.s > span.stxt[text]|12
 catalog|home@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 catalog|home@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 catalog|home@390x780|dom|h2.section[text] > a.px-seeall[text]|2
-catalog|home@390x780|dom|main#main > div|9
+catalog|home@390x780|dom|main#main > div|10
 catalog|home@390x780|dom|nav.px-nav > a|2
 catalog|home@390x780|dom|nav.px-nav[aria-label=*] > a.on[aria-current=page]|1
 catalog|home@390x780|dom|nav.px-nav[aria-label=*] > a|6
@@ -1338,6 +1339,7 @@ catalog|home@390x780|focus|027|a.px-tab "Shared"
 catalog|home@390x780|focus|028|a.px-tab "Activity"
 catalog|home@390x780|focus|029|<wrap>
 catalog|home@390x780|req|GET /api/v1/activity|2
+catalog|home@390x780|req|GET /api/v1/binge|1
 catalog|home@390x780|req|GET /api/v1/coming-soon|1
 catalog|home@390x780|req|GET /api/v1/dvr/overview|1
 catalog|home@390x780|req|GET /api/v1/features|1
@@ -2809,6 +2811,7 @@ catalog|player@1280x860|req|GET /api/v1/dvr/overview|1
 catalog|player@1280x860|req|GET /api/v1/features|1
 catalog|player@1280x860|req|GET /api/v1/files/<id>/direct|1
 catalog|player@1280x860|req|GET /api/v1/files/<id>/preparation|1
+catalog|player@1280x860|req|GET /api/v1/files/<id>/scrub-previews|1
 catalog|player@1280x860|req|GET /api/v1/items/<id>/annotations|1
 catalog|player@1280x860|req|GET /api/v1/items/<id>/tags|1
 catalog|player@1280x860|req|GET /api/v1/items/<id>|1
@@ -3001,6 +3004,7 @@ catalog|player@390x780|req|GET /api/v1/dvr/overview|1
 catalog|player@390x780|req|GET /api/v1/features|1
 catalog|player@390x780|req|GET /api/v1/files/<id>/direct|1
 catalog|player@390x780|req|GET /api/v1/files/<id>/preparation|1
+catalog|player@390x780|req|GET /api/v1/files/<id>/scrub-previews|1
 catalog|player@390x780|req|GET /api/v1/items/<id>/annotations|1
 catalog|player@390x780|req|GET /api/v1/items/<id>/tags|1
 catalog|player@390x780|req|GET /api/v1/items/<id>|1
@@ -4859,7 +4863,7 @@ classic|home@1280x860|dom|header.top > nav|1
 classic|home@1280x860|dom|header.top > span#activity.activity.on|1
 classic|home@1280x860|dom|header.top > span.spacer|1
 classic|home@1280x860|dom|main#main > div.versionstamp[text]|1
-classic|home@1280x860|dom|main#main > div|9
+classic|home@1280x860|dom|main#main > div|10
 classic|home@1280x860|dom|nav > a.active[text]|1
 classic|home@1280x860|dom|nav > a[text]|6
 classic|home@1280x860|dom|select > option[text]|2
@@ -4898,6 +4902,7 @@ classic|home@1280x860|focus|027|a.muted "· view all (1)"
 classic|home@1280x860|focus|028|div.poster.k-show.unw "SH Signal Hill 2019"
 classic|home@1280x860|focus|029|<wrap>
 classic|home@1280x860|req|GET /api/v1/activity|2
+classic|home@1280x860|req|GET /api/v1/binge|1
 classic|home@1280x860|req|GET /api/v1/coming-soon|1
 classic|home@1280x860|req|GET /api/v1/dvr/overview|1
 classic|home@1280x860|req|GET /api/v1/features|1
@@ -4978,7 +4983,7 @@ classic|home@390x780|dom|header.top > nav|1
 classic|home@390x780|dom|header.top > span#activity.activity.on|1
 classic|home@390x780|dom|header.top > span.spacer|1
 classic|home@390x780|dom|main#main > div.versionstamp[text]|1
-classic|home@390x780|dom|main#main > div|9
+classic|home@390x780|dom|main#main > div|10
 classic|home@390x780|dom|nav > a.active[text]|1
 classic|home@390x780|dom|nav > a[text]|6
 classic|home@390x780|dom|select > option[text]|2
@@ -5016,6 +5021,7 @@ classic|home@390x780|focus|026|a.muted "· view all (1)"
 classic|home@390x780|focus|027|div.poster.k-show.unw "SH Signal Hill 2019"
 classic|home@390x780|focus|028|<wrap>
 classic|home@390x780|req|GET /api/v1/activity|2
+classic|home@390x780|req|GET /api/v1/binge|1
 classic|home@390x780|req|GET /api/v1/coming-soon|1
 classic|home@390x780|req|GET /api/v1/dvr/overview|1
 classic|home@390x780|req|GET /api/v1/features|1
@@ -6261,6 +6267,7 @@ classic|player@1280x860|req|GET /api/v1/dvr/overview|1
 classic|player@1280x860|req|GET /api/v1/features|1
 classic|player@1280x860|req|GET /api/v1/files/<id>/direct|1
 classic|player@1280x860|req|GET /api/v1/files/<id>/preparation|1
+classic|player@1280x860|req|GET /api/v1/files/<id>/scrub-previews|1
 classic|player@1280x860|req|GET /api/v1/items/<id>/annotations|1
 classic|player@1280x860|req|GET /api/v1/items/<id>/tags|1
 classic|player@1280x860|req|GET /api/v1/items/<id>|1
@@ -6431,6 +6438,7 @@ classic|player@390x780|req|GET /api/v1/dvr/overview|1
 classic|player@390x780|req|GET /api/v1/features|1
 classic|player@390x780|req|GET /api/v1/files/<id>/direct|1
 classic|player@390x780|req|GET /api/v1/files/<id>/preparation|1
+classic|player@390x780|req|GET /api/v1/files/<id>/scrub-previews|1
 classic|player@390x780|req|GET /api/v1/items/<id>/annotations|1
 classic|player@390x780|req|GET /api/v1/items/<id>/tags|1
 classic|player@390x780|req|GET /api/v1/items/<id>|1
@@ -8391,7 +8399,7 @@ marquee|home@1280x860|dom|div.mq-ctl > a.mq-link.mq-tab.mq-tv-settings|1
 marquee|home@1280x860|dom|div.mq-ctl > div.mq-pop|2
 marquee|home@1280x860|dom|div.mq-foot > div.mq-status|1
 marquee|home@1280x860|dom|div.mq-foot > nav#marquee-foot-nav.mq-nav[aria-label=*]|1
-marquee|home@1280x860|dom|div.mq-home > div|9
+marquee|home@1280x860|dom|div.mq-home > div|10
 marquee|home@1280x860|dom|div.mq-home > h1.mq-page-title[text]|1
 marquee|home@1280x860|dom|div.mq-pop > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
 marquee|home@1280x860|dom|div.mq-pop > button.ghost.profile.sm[aria-label=*]|1
@@ -8480,6 +8488,7 @@ marquee|home@1280x860|focus|031|a.px-seeall "see all 1"
 marquee|home@1280x860|focus|032|div.poster.k-show.unw "SH Signal Hill 2019"
 marquee|home@1280x860|focus|033|<wrap>
 marquee|home@1280x860|req|GET /api/v1/activity|2
+marquee|home@1280x860|req|GET /api/v1/binge|1
 marquee|home@1280x860|req|GET /api/v1/coming-soon|1
 marquee|home@1280x860|req|GET /api/v1/dvr/overview|1
 marquee|home@1280x860|req|GET /api/v1/features|1
@@ -8560,7 +8569,7 @@ marquee|home@390x780|dom|div.mq-ctl > a.mq-link.mq-tab.mq-tv-settings|1
 marquee|home@390x780|dom|div.mq-ctl > div.mq-pop|2
 marquee|home@390x780|dom|div.mq-foot > div.mq-status|1
 marquee|home@390x780|dom|div.mq-foot > nav#marquee-foot-nav.mq-nav[aria-label=*]|1
-marquee|home@390x780|dom|div.mq-home > div|9
+marquee|home@390x780|dom|div.mq-home > div|10
 marquee|home@390x780|dom|div.mq-home > h1.mq-page-title[text]|1
 marquee|home@390x780|dom|div.mq-pop > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
 marquee|home@390x780|dom|div.mq-pop > button.ghost.profile.sm[aria-label=*]|1
@@ -8640,6 +8649,7 @@ marquee|home@390x780|focus|022|a.mq-link.mq-bar-item "Live TV"
 marquee|home@390x780|focus|023|button.mq-link.mq-bar-item "Search"
 marquee|home@390x780|focus|024|<wrap>
 marquee|home@390x780|req|GET /api/v1/activity|2
+marquee|home@390x780|req|GET /api/v1/binge|1
 marquee|home@390x780|req|GET /api/v1/coming-soon|1
 marquee|home@390x780|req|GET /api/v1/dvr/overview|1
 marquee|home@390x780|req|GET /api/v1/features|1
@@ -10290,6 +10300,7 @@ marquee|player@1280x860|req|GET /api/v1/dvr/overview|1
 marquee|player@1280x860|req|GET /api/v1/features|1
 marquee|player@1280x860|req|GET /api/v1/files/<id>/direct|1
 marquee|player@1280x860|req|GET /api/v1/files/<id>/preparation|1
+marquee|player@1280x860|req|GET /api/v1/files/<id>/scrub-previews|1
 marquee|player@1280x860|req|GET /api/v1/items/<id>/annotations|1
 marquee|player@1280x860|req|GET /api/v1/items/<id>/tags|1
 marquee|player@1280x860|req|GET /api/v1/items/<id>|1
@@ -10513,6 +10524,7 @@ marquee|player@390x780|req|GET /api/v1/dvr/overview|1
 marquee|player@390x780|req|GET /api/v1/features|1
 marquee|player@390x780|req|GET /api/v1/files/<id>/direct|1
 marquee|player@390x780|req|GET /api/v1/files/<id>/preparation|1
+marquee|player@390x780|req|GET /api/v1/files/<id>/scrub-previews|1
 marquee|player@390x780|req|GET /api/v1/items/<id>/annotations|1
 marquee|player@390x780|req|GET /api/v1/items/<id>/tags|1
 marquee|player@390x780|req|GET /api/v1/items/<id>|1
@@ -12557,7 +12569,7 @@ meridian|home@1280x860|dom|div.th-fg > h1.th-title[text]|1
 meridian|home@1280x860|dom|div.th-hprog[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
 meridian|home@1280x860|dom|div.th-meta > div.cleft[text]|1
 meridian|home@1280x860|dom|div.th-meta > span[text]|1
-meridian|home@1280x860|dom|div.th-rails > div|9
+meridian|home@1280x860|dom|div.th-rails > div|10
 meridian|home@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 meridian|home@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 meridian|home@1280x860|dom|h2.section[text] > a.muted[text]|2
@@ -12621,6 +12633,7 @@ meridian|home@1280x860|focus|033|a.muted "· view all (1)"
 meridian|home@1280x860|focus|034|div.poster.k-show.unw "SH Signal Hill 2019"
 meridian|home@1280x860|focus|035|<wrap>
 meridian|home@1280x860|req|GET /api/v1/activity|2
+meridian|home@1280x860|req|GET /api/v1/binge|1
 meridian|home@1280x860|req|GET /api/v1/coming-soon|1
 meridian|home@1280x860|req|GET /api/v1/dvr/overview|1
 meridian|home@1280x860|req|GET /api/v1/features|1
@@ -12713,7 +12726,7 @@ meridian|home@390x780|dom|div.th-fg > h1.th-title[text]|1
 meridian|home@390x780|dom|div.th-hprog[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
 meridian|home@390x780|dom|div.th-meta > div.cleft[text]|1
 meridian|home@390x780|dom|div.th-meta > span[text]|1
-meridian|home@390x780|dom|div.th-rails > div|9
+meridian|home@390x780|dom|div.th-rails > div|10
 meridian|home@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 meridian|home@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 meridian|home@390x780|dom|h2.section[text] > a.muted[text]|2
@@ -12768,6 +12781,7 @@ meridian|home@390x780|focus|024|button.ghost "Search"
 meridian|home@390x780|focus|025|button.ghost "More"
 meridian|home@390x780|focus|026|<wrap>
 meridian|home@390x780|req|GET /api/v1/activity|2
+meridian|home@390x780|req|GET /api/v1/binge|1
 meridian|home@390x780|req|GET /api/v1/coming-soon|1
 meridian|home@390x780|req|GET /api/v1/dvr/overview|1
 meridian|home@390x780|req|GET /api/v1/features|1
@@ -14171,6 +14185,7 @@ meridian|player@1280x860|req|GET /api/v1/dvr/overview|1
 meridian|player@1280x860|req|GET /api/v1/features|1
 meridian|player@1280x860|req|GET /api/v1/files/<id>/direct|1
 meridian|player@1280x860|req|GET /api/v1/files/<id>/preparation|1
+meridian|player@1280x860|req|GET /api/v1/files/<id>/scrub-previews|1
 meridian|player@1280x860|req|GET /api/v1/items/<id>/annotations|1
 meridian|player@1280x860|req|GET /api/v1/items/<id>/tags|1
 meridian|player@1280x860|req|GET /api/v1/items/<id>|1
@@ -14359,6 +14374,7 @@ meridian|player@390x780|req|GET /api/v1/dvr/overview|1
 meridian|player@390x780|req|GET /api/v1/features|1
 meridian|player@390x780|req|GET /api/v1/files/<id>/direct|1
 meridian|player@390x780|req|GET /api/v1/files/<id>/preparation|1
+meridian|player@390x780|req|GET /api/v1/files/<id>/scrub-previews|1
 meridian|player@390x780|req|GET /api/v1/items/<id>/annotations|1
 meridian|player@390x780|req|GET /api/v1/items/<id>/tags|1
 meridian|player@390x780|req|GET /api/v1/items/<id>|1
@@ -16176,7 +16192,7 @@ theater|home@1280x860|dom|div.th-pop > button.ghost.lookbtn.sm[aria-haspopup=men
 theater|home@1280x860|dom|div.th-pop > button.ghost.profile.sm|1
 theater|home@1280x860|dom|div.th-pop > div#lookmenu.amenu.lookmenu|1
 theater|home@1280x860|dom|div.th-pop > div#profilemenu.amenu|1
-theater|home@1280x860|dom|div.th-rails > div|9
+theater|home@1280x860|dom|div.th-rails > div|10
 theater|home@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 theater|home@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 theater|home@1280x860|dom|h2.section[text] > a.muted[text]|2
@@ -16233,6 +16249,7 @@ theater|home@1280x860|focus|029|a.muted "· VIEW ALL (1)"
 theater|home@1280x860|focus|030|div.poster.k-show.unw "SH Signal Hill 2019"
 theater|home@1280x860|focus|031|<wrap>
 theater|home@1280x860|req|GET /api/v1/activity|2
+theater|home@1280x860|req|GET /api/v1/binge|1
 theater|home@1280x860|req|GET /api/v1/coming-soon|1
 theater|home@1280x860|req|GET /api/v1/dvr/overview|1
 theater|home@1280x860|req|GET /api/v1/features|1
@@ -16310,7 +16327,7 @@ theater|home@390x780|dom|div.th-pop > button.ghost.lookbtn.sm[aria-haspopup=menu
 theater|home@390x780|dom|div.th-pop > button.ghost.profile.sm|1
 theater|home@390x780|dom|div.th-pop > div#lookmenu.amenu.lookmenu|1
 theater|home@390x780|dom|div.th-pop > div#profilemenu.amenu|1
-theater|home@390x780|dom|div.th-rails > div|9
+theater|home@390x780|dom|div.th-rails > div|10
 theater|home@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 theater|home@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 theater|home@390x780|dom|h2.section[text] > a.muted[text]|2
@@ -16367,6 +16384,7 @@ theater|home@390x780|focus|029|a "Activity"
 theater|home@390x780|focus|030|a "Settings"
 theater|home@390x780|focus|031|<wrap>
 theater|home@390x780|req|GET /api/v1/activity|2
+theater|home@390x780|req|GET /api/v1/binge|1
 theater|home@390x780|req|GET /api/v1/coming-soon|1
 theater|home@390x780|req|GET /api/v1/dvr/overview|1
 theater|home@390x780|req|GET /api/v1/features|1
@@ -17626,6 +17644,7 @@ theater|player@1280x860|req|GET /api/v1/dvr/overview|1
 theater|player@1280x860|req|GET /api/v1/features|1
 theater|player@1280x860|req|GET /api/v1/files/<id>/direct|1
 theater|player@1280x860|req|GET /api/v1/files/<id>/preparation|1
+theater|player@1280x860|req|GET /api/v1/files/<id>/scrub-previews|1
 theater|player@1280x860|req|GET /api/v1/items/<id>/annotations|1
 theater|player@1280x860|req|GET /api/v1/items/<id>/tags|1
 theater|player@1280x860|req|GET /api/v1/items/<id>|1
@@ -17796,6 +17815,7 @@ theater|player@390x780|req|GET /api/v1/dvr/overview|1
 theater|player@390x780|req|GET /api/v1/features|1
 theater|player@390x780|req|GET /api/v1/files/<id>/direct|1
 theater|player@390x780|req|GET /api/v1/files/<id>/preparation|1
+theater|player@390x780|req|GET /api/v1/files/<id>/scrub-previews|1
 theater|player@390x780|req|GET /api/v1/items/<id>/annotations|1
 theater|player@390x780|req|GET /api/v1/items/<id>/tags|1
 theater|player@390x780|req|GET /api/v1/items/<id>|1

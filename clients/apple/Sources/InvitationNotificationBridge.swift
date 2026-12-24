@@ -11,7 +11,9 @@ struct InvitationNotificationIdentity: Equatable {
     static func current() -> Self? {
         let settings = SettingsStore(), auth = Session.shared.playbackAuthorization
         guard let token = auth.token, let instance = settings.instanceId, let userID = settings.userId,
-              let origin = Session.canonicalOrigin(auth.origin), origin == Session.canonicalOrigin(settings.origin) else { return nil }
+              let current = Session.canonicalOrigin(auth.origin), current == Session.canonicalOrigin(settings.origin),
+              // The account's stable address, not the node serving it now.
+              let origin = Session.canonicalOrigin(settings.identityOrigin) else { return nil }
         let identity = InvitationIdentity(origin: origin, instance: instance, userID: userID)
         guard identity.valid else { return nil }
         return .init(identity: identity, generation: auth.generation, fingerprint: InvitationIdentity.fingerprint(token))

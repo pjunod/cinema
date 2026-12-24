@@ -12,6 +12,7 @@ function clearLocalSession(expectedGeneration,notice){
   if(typeof sharingRetire==="function")sharingRetire();
   if(typeof sharedArtworkRetire==="function")sharedArtworkRetire();
   if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
+  if(typeof bingeRetire==="function")bingeRetire();
   stopLiveTv().catch(()=>{});
   clearLibraryChannelDraft(true);
   LIBRARY_CHANNEL_TUNE.stop();
@@ -179,6 +180,7 @@ function renderSetup(){
       const r=await api("/setup",{method:"POST",body:{username:u.value.trim(),password:p.value}});
       if(typeof sharedArtworkRetire==="function")sharedArtworkRetire();
       if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
+      if(typeof bingeRetire==="function")bingeRetire();
       TOKEN=r.token; AUTH_GENERATION++; AUTH_NOTICE=""; localStorage.setItem("plurx_token",TOKEN); ME=r.user;
       refreshClientErrorReporterAuth(); await Promise.all([loadFeatures(),loadServerNode()]); location.hash=location.hash.startsWith("#/curator-consent?")?location.hash:"#/"; render();
     });
@@ -201,6 +203,7 @@ function renderLogin(){
       const r=await api("/auth/login",{method:"POST",body:{username:u.value.trim(),password:p.value,device:"Web"}});
       if(typeof sharedArtworkRetire==="function")sharedArtworkRetire();
       if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
+      if(typeof bingeRetire==="function")bingeRetire();
       TOKEN=r.token; AUTH_GENERATION++; AUTH_NOTICE=""; localStorage.setItem("plurx_token",TOKEN); ME=r.user;
       refreshClientErrorReporterAuth(); await Promise.all([loadFeatures(),loadServerNode()]); location.hash=location.hash.startsWith("#/curator-consent?")?location.hash:"#/"; render();
     },false);

@@ -808,6 +808,13 @@ fn spawn_background_loops(
         std::sync::Arc::clone(&state.transcode)
             .serving_fence_loop(state.cluster.subscribe_authority()),
     );
+    let maintenance_passed = tokio::sync::watch::Sender::new(());
+    #[cfg(target_os = "linux")]
+    tokio::spawn(close_previous_adaptive_attempts(
+        state.clone(),
+        maintenance_passed.subscribe(),
+        background_shutdown.clone(),
+    ));
     state.cluster.start_heartbeat_with_relay();
     tokio::spawn(std::sync::Arc::clone(&state.media_pool).poll_loop());
     tokio::spawn(
@@ -842,9 +849,10 @@ fn spawn_background_loops(
         state.settings_changes.clone(),
         media_session_takeover_placement(state),
     ));
-    tokio::spawn(crate::media_sessions::maintenance_loop(Arc::clone(
-        &state.store,
-    )));
+    tokio::spawn(crate::media_sessions::maintenance_loop(
+        Arc::clone(&state.store),
+        maintenance_passed,
+    ));
     tokio::spawn(crate::artifact_integrity::run(
         state.clone(),
         background_shutdown.clone(),
@@ -2005,6 +2013,79 @@ async fn boot(
         None,
     )
     .await
+}
+
+/// Close what earlier runs of this node claimed and can no longer own, so the
+/// rows neither hold their requests' trial domains nor stop the next planned
+/// restart. Resource custody has already settled what those runs left behind;
+/// a run whose processes might survive keeps its rows. The Store can answer
+/// once this node holds serving authority, so that is what starts the first
+/// pass.
+///
+/// A row that such a run had adopted also waits for its route's End, which
+/// lease maintenance on any node may write. This node's own maintenance runs
+/// whichever node that was, so while a row is left, each successful run of it
+/// starts another pass. After a failed pass, regained authority does too.
+/// Preparing a restart closes what it can of the rest.
+#[cfg(target_os = "linux")]
+pub(crate) async fn close_previous_adaptive_attempts(
+    state: AppState,
+    mut maintained: tokio::sync::watch::Receiver<()>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    use transcode::adaptive_attempts::{AttemptWorker, OwnerlessRows};
+    let Some(runtime) = state.resource_runtime.as_deref() else {
+        return;
+    };
+    let worker = AttemptWorker {
+        node_id: &state.node_id,
+        runtime,
+    };
+    let mut serving = state.cluster.subscribe_authority();
+    let sweep = async {
+        loop {
+            if serving.wait_for(|serving| serving.ready).await.is_err() {
+                return;
+            }
+            // Marked before the read, so an End that this pass misses is
+            // followed by a signal that it does not.
+            maintained.borrow_and_update();
+            let failed = match state
+                .transcode
+                .close_ownerless_rows(worker, OwnerlessRows::PreviousInstances)
+                .await
+            {
+                Ok(sweep) => {
+                    if sweep.closed > 0 {
+                        tracing::info!(
+                            closed = sweep.closed,
+                            held = sweep.held,
+                            "closed adaptive attempts of earlier runs"
+                        );
+                    }
+                    if sweep.held == 0 {
+                        return;
+                    }
+                    false
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "an earlier run's adaptive attempt stays held");
+                    true
+                }
+            };
+            let next = tokio::select! {
+                next = maintained.changed() => next,
+                next = serving.changed(), if failed => next,
+            };
+            if next.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        () = sweep => {}
+    }
 }
 
 /// One startup line naming every capacity dimension this node could not
