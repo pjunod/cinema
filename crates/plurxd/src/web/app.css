@@ -4192,6 +4192,7 @@ button.sx-danger{background:var(--bad);color:var(--bg)}
 .sharing-log{border-top:1px solid var(--line);margin-top:24px;padding-top:8px}.sharing-log-entries{list-style:none;padding:0;margin:12px 0;max-height:420px;overflow:auto;font-size:13px}.sharing-log-entries li{padding:4px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.sharing-log-entries time{color:var(--muted)}.sharing-log-warn strong,.sharing-log-error strong{color:var(--bad)}
   .sharing-invitation{margin-top:20px;padding:20px;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel2)}
 .sharing-qr-image{display:block;width:min(100%,360px);height:auto;background:white;image-rendering:pixelated;margin:16px 0}
+.sharing-qr-image.dense{width:min(100%,740px)}
 .sharing-invitation summary,.sharing-qr-upload{cursor:pointer;padding:12px 0;min-height:44px}
 .sharing-qr-upload{display:block}
 .sharing-qr-upload input{display:block;margin:8px 0;max-width:100%}
@@ -5142,3 +5143,18 @@ a.binge-card{display:block;color:inherit;text-decoration:none}
  [data-layout=marquee]:not([data-marquee-surface=tv]) .lth-card{min-height:36px;padding:4px 12px}
  [data-layout=marquee]:not([data-marquee-surface=tv]) .lth[data-mode="full"] .lth-captions{top:68px;right:16px}
 }
+/* Marquee palette: a status or brand colour is 4.5:1 on a surface but not on a
+   wash of itself, and fading takes any text under. Badges sit on the panel in
+   the muted colour, keeping their coloured border; what other palettes fade
+   steps down to a quieter colour. marquee-contrast.test.js holds this. */
+[data-theme=marquee] .vbadge.res,[data-theme=marquee] .vbadge.hdr,[data-theme=marquee] .vbadge.dv,[data-theme=marquee] .vbadge.audio,[data-theme=marquee] .vbadge.enh,[data-theme=marquee] .vbadge.tonemap{background:var(--panel);color:var(--muted)}
+[data-theme=marquee][data-layout=marquee] .mq-detail .herobg:after{background:linear-gradient(180deg,color-mix(in srgb,var(--hero-scrim) 88%,transparent),var(--hero-scrim) 72%)}
+/* White is not readable on this palette's gold, nor on the resolution colours. */
+[data-theme=marquee] .getapp a.btn,[data-theme=marquee]:not([data-layout=marquee]) .pavatar,[data-theme=marquee] .pbtn.on,[data-theme=marquee] .pbtn.on:hover,[data-theme=marquee] .pskip button:hover,[data-theme=marquee] .ploadAct button:hover,[data-theme=marquee] .psurfAct button:hover{color:var(--btn-ink)}
+[data-theme=marquee] .poster .resbadge{background:var(--panel);color:var(--muted);box-shadow:inset 0 0 0 1px var(--line)}
+[data-theme=marquee] .specs .fact.dv .fv{color:var(--warn)}
+[data-theme=marquee][data-layout=catalog] .px-nav a .px-ico,[data-theme=marquee][data-layout=catalog] .px-nav a .px-n,[data-theme=marquee][data-layout=catalog] .px-nav a.on .px-n,[data-theme=marquee][data-layout=catalog] .px-sec,[data-theme=marquee][data-layout=catalog] .px-seeall .px-n{opacity:1}
+[data-theme=marquee] .vbadge.off .vsrc{opacity:1;color:var(--text-3)}
+[data-theme=marquee] .mode-chip.vod,[data-theme=marquee] .mode-chip.live{background:transparent}
+[data-theme=marquee] .lt-row.locked,[data-theme=marquee] .tok-dim td:not(.rowactions),[data-theme=marquee] .tag-chip.archived,[data-theme=marquee] .home-entry.hidden-entry .home-entry-name{opacity:1;color:var(--muted)}
+[data-theme=marquee] .tok-chip span,[data-theme=marquee] .skipsamples,[data-theme=marquee] .amnote,[data-theme=marquee] .lc-programme>button,[data-theme=marquee] .diagnostic-card [aria-busy=true],[data-theme=marquee] .tag-chip .tag-lock{opacity:1}

@@ -128,7 +128,9 @@ private suspend fun downloadPdf(cacheDir: File, fileId: Long, expectedSize: Long
 fun PdfReaderScreen(fileId: Long, expectedSize: Long, onExit: () -> Unit) {
     val context = LocalContext.current
     val loaded by produceState<Result<LocalPdf>?>(null, fileId, expectedSize) {
-        value = runCatching { downloadPdf(context.cacheDir, fileId, expectedSize) }
+        // One file from one origin: held there, a change of origin is a change
+        // of account.
+        value = runCatching { Session.holdOrigin().use { downloadPdf(context.cacheDir, fileId, expectedSize) } }
     }
     val pdf = loaded?.getOrNull()
     DisposableEffect(pdf) {

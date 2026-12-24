@@ -38,6 +38,13 @@ final class ServerTrust: NSObject, URLSessionTaskDelegate, AVAssetResourceLoader
         selectedHosts.insert(host)
     }
 
+    /// Whether an unknown private certificate at this host would be enrolled.
+    func allowsFirstUse(origin: String) -> Bool {
+        guard let host = URL(string: origin)?.host?.lowercased() else { return false }
+        lock.lock(); defer { lock.unlock() }
+        return selectedHosts.contains(host)
+    }
+
     func changedOrigin(for origin: String) -> String? {
         guard let host = URL(string: origin)?.host?.lowercased() else { return nil }
         lock.lock(); defer { lock.unlock() }

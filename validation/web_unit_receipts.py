@@ -38,8 +38,9 @@ WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa872
 # and original-execution checks still bind receipt reuse.
 # #2779 moved it to the ci-fleet-plurx-light-v1 class, where it could not install tsc.
 # It is back on `general` with its earlier runs-on and options; the only other
-# difference from 38a5236165d8 is a comment. Steps unchanged.
-CURRENT_JOB_SHA256 = '5ad83d776316d19926dbf833b362e31d2bf733d2100b8bdda408499a47b81875'
+# difference from 38a5236165d8 is a comment. Steps unchanged. Then the CI image pin
+# moved (2026-12-23); passes from the earlier image are not reused.
+CURRENT_JOB_SHA256 = 'a9e1e5035ca8f268793808749a0dee4ed4de55fb1b8ea2281457943c60d8ce6d'
 # `make web-unit-check` is pinned by recipe, not by file: validation/recipe_pins.py.
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an

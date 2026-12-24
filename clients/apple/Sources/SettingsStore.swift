@@ -21,6 +21,10 @@ struct SettingsStore {
     private enum Key {
         static let origin = "plurx.origin"
         static let instanceId = "plurx.instanceId"
+        static let identityOrigin = "plurx.identityOrigin"
+        static let clusterNodes = "plurx.clusterNodes"
+        static let pinnedNode = "plurx.pinnedNode"
+        static let presentNodes = "plurx.presentNodes"
         static let token = "plurx.token"
         static let username = "plurx.username"
         static let userId = "plurx.userId"
@@ -62,6 +66,44 @@ struct SettingsStore {
         get { savedObject(forKey: Key.instanceId) as? String }
         nonmutating set { defaults.set(newValue, forKey: Key.instanceId) }
     }
+
+    // The saved server is the cluster (`instanceId`). `origin` is the node
+    // that last served it. Everything below is optional: a server saved by an
+    // earlier build has none of it and loads unchanged.
+
+    /// The address first signed in to, which keys per-account storage. It
+    /// stays when another node of the same cluster becomes `origin`.
+    var identityOrigin: String { savedObject(forKey: Key.identityOrigin) as? String ?? origin }
+
+    /// The nodes the cluster last listed, for a launch when `origin` is down.
+    var clusterNodes: [ClusterNode] {
+        get { ClusterNode.canonical(decoded([ClusterNode].self, forKey: Key.clusterNodes) ?? []) }
+        nonmutating set { encode(newValue.isEmpty ? nil : ClusterNode.canonical(newValue), forKey: Key.clusterNodes) }
+    }
+    /// The one node this server was pinned to. Stored while the server hides
+    /// its nodes, but in force only while it presents them.
+    var pinnedNode: ClusterNode? {
+        get { decoded(ClusterNode.self, forKey: Key.pinnedNode) }
+        nonmutating set { encode(newValue, forKey: Key.pinnedNode) }
+    }
+    /// What the server last said about `present_nodes`.
+    var presentNodes: Bool {
+        get { savedObject(forKey: Key.presentNodes) as? Bool ?? false }
+        nonmutating set { defaults.set(newValue, forKey: Key.presentNodes) }
+    }
+    var pinInForce: ClusterNode? { presentNodes ? pinnedNode : nil }
+
+    private func decoded<T: Decodable>(_ type: T.Type, forKey key: String) -> T? {
+        (savedObject(forKey: key) as? Data).flatMap { try? JSONDecoder().decode(type, from: $0) }
+    }
+    private func encode<T: Encodable>(_ value: T?, forKey key: String) {
+        guard let value, let data = try? JSONEncoder().encode(value) else {
+            defaults.removeObject(forKey: key)
+            return
+        }
+        defaults.set(data, forKey: key)
+    }
+
     var token: String? {
         get {
             if let secured = tokenVault.read() { return secured }
@@ -263,7 +305,18 @@ struct SettingsStore {
     /// changed server; pass the existing token only when the *same* server
     /// instance was rediscovered at a new address, which is a move, not a
     /// change of identity.
+    ///
+    /// Another node of the same cluster is a move: the node list, the pin and
+    /// the identity origin stay. Any other server starts without them.
     func setServer(origin: String, instanceId: String?, token: String?) {
+        if let instanceId, let saved = self.instanceId, !self.origin.isEmpty,
+           saved.caseInsensitiveCompare(instanceId) == .orderedSame {
+            defaults.set(identityOrigin, forKey: Key.identityOrigin)
+        } else {
+            for key in [Key.identityOrigin, Key.clusterNodes, Key.pinnedNode, Key.presentNodes] {
+                defaults.removeObject(forKey: key)
+            }
+        }
         defaults.set(origin, forKey: Key.origin)
         if let instanceId {
             defaults.set(instanceId, forKey: Key.instanceId)
@@ -276,6 +329,12 @@ struct SettingsStore {
             return
         }
         self.token = token
+    }
+
+    /// The session moved to another verified node of the same cluster.
+    func recordWorkingOrigin(_ origin: String) {
+        defaults.set(identityOrigin, forKey: Key.identityOrigin)
+        defaults.set(origin, forKey: Key.origin)
     }
 
     /// Leaving a server entirely (the "Change server" action). Address,

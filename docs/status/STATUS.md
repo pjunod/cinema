@@ -5,10 +5,12 @@ effort's own docs/status/<YYYY-MM-DD>-<slug>.md instead (docs/status/README.md).
 
 **Updated:** 2026-12-23 · Newest effort first; each entry links to its current ledger.
 
+- **2026-12-23 · An install follows a server that is slow to start:** Claude session (effort E-7B3A50B4C3), in review on `claude/install-settles-recovery`. `make install-macos` on a Mac busy with CI ended in `recovery_required` and a recovery command although nothing had failed: the installer gave the new server a fixed 60 s to open its control socket, ordinary starts on that Mac take 25 to 59 s (25 installs, 2026-12-21..23), and the start of 2026-12-24 01:19Z took 127 s at a load average above 100. The controller's readiness wait and the install script's `/readyz` wait now follow the process that is still starting once those 60 s have passed, and end when it becomes ready, when it exits or is replaced, when it proves to be another build, or after ten minutes. The start permit lasts as long as that wait and the trays allow a restart as long. Covered by unit tests of the wait and four installer tests; not yet run on a Mac under that load. Adversarial review done and addressed. Next: the requested lane, land.
 - **2026-12-23 · Cluster identity presentation:** Claude session (effort `E-165E63C85B`), design open. The record proposes one presented server per cluster, a reversible switch that also shows nodes, and one public address for the web UI; nothing is implemented. Next: the owner reads the design, then slice 1. [Design](../cluster/CLUSTER-IDENTITY-PRESENTATION.md).
 - **2026-12-23 · Amlogic Google TV box recheck of Playback info:** Claude session, in review. A recheck of Android build 2621 on an Amlogic S905X5 box found four Diagnostics defects (a raw surface history, "Surface: None" with no event, three empty prepared-switch rows, a run-on output route) and a start time that ignored repairs; branch `claude/gtv-pbinfo-diagnostics-rows` repairs them from unit tests, with no device run yet. The same recheck found two server faults fixed on their own branches: an MP4 whose audio entry says AC-3 over Dolby Digital Plus samples was sent as it is and stalled passthrough (`claude/audio-sample-entry-direct-play`), and a Dolby Vision copy resumed on a one-picture group answered 502 (`claude/dv-copy-landing-reposition`). Next: land the three, then repeat the device check on a published build and a deployed server.
 - **2026-12-22 · Scrub previews (trickplay).** Claude, effort `E-DD5EFED2C1`. Built: the idle sweep, manifest and sheet routes, shared-library and cluster reads, and the seek bar picture on web, Apple, Android and the Linux player. Next: a look on physical devices. [Design and measured cost](../server/SCRUB-PREVIEWS.md).
 - **2026-12-22 · F+ curves sooner:** Claude (E-7EDD818603). The refit lane alternates between recently played or added titles and the file-order backlog. A quick fit from random access pictures serves a title until its full fit replaces it. The four F+ switches stay off by default and nothing is deployed. [Ledger](../streaming/FEL-RPU-REFIT-QUICK.md).
+- **2026-12-18 · Binge mode:** Claude, effort E-7213BBB3D4. The Curator sync, the server routes and the screens on web, iPhone, iPad, Apple TV and Android reach `main` together in [PR #2734](http://forge.lan:3000/noirr/plurx/pulls/2734): the show strip, episode badges and Skip, the start and join dialogs, the Binging Home rail and the player's Up next card. The clients read shared fixtures and provisional copy in `tests/contracts/binge/`. Not yet checked on physical devices, nor with a remote on an Android TV. Next: the owner's copy pass against the mockups, then device walkthroughs. [Contract](../features/PIPELINE-CONTRACT-BINGE.md)
 - **2026-12-03 · Cinema Fix Match save.** Codex updated the match SQL to use the replicated database’s parameter syntax. The backend regression checks that applying a match updates the existing movie and rejects stale confirmations.
 - **2026-11-30 · Shared library posters:** Codex added verified thumbnail reuse on web, Apple and Android.
 - **2026-11-27 · Linux Player APT delivery:** Codex owns the Forgejo package producer. The private release workflow builds and verifies package revisions for the shared APT publisher. The end-to-end publish and upgrade receipt is pending. [Packaging](../../clients/linux-player/README.md#packaging).
@@ -19,14 +21,6 @@ effort's own docs/status/<YYYY-MM-DD>-<slug>.md instead (docs/status/README.md).
 - **2026-11-19 · Dolby Vision F+ curve fit (FEL RPU re-fit):** Owner Claude (claude-opus-5-5, from Codex 2026-11-18). Milestones 1–6 landed as #1565 (`8630ee431`) through `scripts/land` with the train off; all 50 Regression-Test lines carried. The nearest-Q12 production RPU passes all 48 native points and controls, and the full lane passed on `f8a7f5ab3`. The landed main merge ran preflight only (`Landed-Untested`, by Paul's order), so the combined tree has no lane run. Not deployed; physical playback and milestone 7 re-encode trials remain. [Ledger](../streaming/FEL-RPU-REFIT-BUILD.md).
 - **2026-11-18 · Settings → Cluster rebuilt:** owner Claude, branch `claude/cluster-settings-layout`. Status strip, alert slot, nodes table with per-node drawers, one settings list with advisory readiness chips, ledger, Maintenance, Backup, log; no folds or tabs. PR #1798. ([operator docs](../OPERATIONS.md))
 - **2026-11-18 · Developer tab cleanup:** Owner Claude (claude-opus-5-5); [PR #1802](http://forge.lan:3000/noirr/plurx/pulls/1802), [plan](../reviews/PLAN-developer-tab-cleanup-2026-11-18.md). Developer keeps three in-development switches; the rest moved, became always on or went.
-- **2026-11-17 · Web prepared-switch ownership:** owner GPT. New Moon's exposed
-  successor could report Waiting under its predecessor's control generation,
-  causing the server to cancel the prepared stream. Actual-source reproduction
-  confirms the mechanism; Astra reviewed the root cause and repair direction.
-  Generation-bound observation and immutable final commit are implemented;
-  33 focused regressions and independent Astra review pass. Runtime Safari
-  continuity after deployment and the preparation-deadline follow-up remain
-  open. Twilight's earlier Profile 8.1 FEL metadata upgrade was accepted.
 - **2026-11-16 · Native prepared forward rendezvous:** owner GPT. New Moon's
   native seeks trailed 90–97 ms; buffered forward aim+existing hold preserves the guard.
   Astra review and 103 focused tests pass; Safari acceptance, seam and deadline
@@ -62,14 +56,6 @@ effort's own docs/status/<YYYY-MM-DD>-<slug>.md instead (docs/status/README.md).
 - **2026-10-21 · Operation progress:** [live ledger](../cluster/OPERATION-PROGRESS-STATUS.md); wait map/model/checker built and qualified; Fable approved; live promotion and landing are in PR #1249. Owner: Codex coordinator.
 - **2026-10-20 · Adaptive playback resources and cluster placement:** Codex owns effort E-9D4B6E79FD. The first Linux compile passed on [PR #1248](http://forge.lan:3000/noirr/plurx/pulls/1248). Five focused playback regressions await verification of the local fix. Current-main integration, native trial and cgroup evidence, capture and cold-FEL qualification, independent Astra review, and landing remain open. [Ledger](../performance/ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md).
 
-## 2026-11-09 · Cinema uses the system renderer
-
-0.5.0 source selects system mpv and packages only Python/Lua Cinema controls.
-CLI/environment overrides, isolated config and scoped session ownership remain.
-Code, package and system-renderer interface qualification passed; coordinated
-installation and physical acceptance pending;
-[canonical ledger](../clients/LINUX-PLAYER-CINEMA-UI.md).
-
 ## 2026-11-07 · Playback start: one engine, index by first play, one clock
 
 Owner Claude (claude-fable-5-1, session 01BCWLA2SJPLAmibeaz9L5xb). [End-to-end review](../reviews/CINEMA-END-TO-END-REVIEW-2026-11-07.md) merged as #1400; [plan and lane status](../streaming/PLAYBACK-START-PLAN.md). On the fleet most starts fall to the rolling engine for `vod_index_pending` (18 of 29 since the last deploy) because the fragment-index queue is starved (13.6k published, 7.7k failed, 3.9k retry-wait, 16 claims in 2.7 days) and engine-keyed; the 16 s first-publication gate is the slow start. Paul ruled 2026-11-07: one copy engine with the first play building the index; source-keyed index; processed DV as an upgrade after the first frame; learners and idle voters index. Plan revision 3 (Fable adversarial review and Astra independent review applied) is the first revision build agents may claim; Phase 1 order H2 → C2 → C3 → C1 → D2 → G1 → R1/H1 → D1 on `effort/playback-start`; the processed-DV switch mechanism is the M6 prepared replacement (Paul, 2026-11-07). Phase 1 build contract: [PLAYBACK-START-BUILD.md](../streaming/PLAYBACK-START-BUILD.md). Nothing deployed.
@@ -86,10 +72,12 @@ B #1211 merged (`9753284e`, lane5600 green). Pixel diagnostics are captured; sim
 
 ## Older efforts — where each one now lives
 
-Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-09-26, 2026-09-27, 2026-09-28, 2026-10-04, 2026-10-17, 2026-10-19, 2026-10-26, 2026-11-07, 2026-11-15, 2026-11-18, 2026-11-19 and 2026-12-23 into the status history of their subject folder. One row per section, newest first.
+Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-09-26, 2026-09-27, 2026-09-28, 2026-10-04, 2026-10-17, 2026-10-19, 2026-10-26, 2026-11-07, 2026-11-15, 2026-11-18, 2026-11-19, 2026-12-23 and 2026-12-24 into the status history of their subject folder. One row per section, newest first.
 
 | First recorded | Effort | Now in |
 |---|---|---|
+| 2026-11-17 | Web prepared-switch ownership | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
+| 2026-11-09 | Cinema uses the system renderer | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-10-21 | Avatar Dolby Vision | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-10-20 | System settings | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-10-20 | Safari resume | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |

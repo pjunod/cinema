@@ -456,6 +456,14 @@ publishes versioned `sha-<12hex>` and `main` images to (see "Pull a prebuilt
 fleet image" above). `build-` tags are separate: a host's own build of a
 commit, not a published image.
 
+### Contained producers (opt-in)
+
+[`container-native-root/`](container-native-root/README.md) lets a
+containerized plurxd run each finite producer in its own cgroup. No default
+install uses it, and it is unproven on real hardware. Read
+[its guide](../docs/performance/ADAPTIVE-PLAYBACK-CONTAINER-ROOT.md) first: it
+loosens two container boundaries and restricts later downgrades.
+
 ### Project name
 
 The compose file pins `name: plurx`. Left to itself, Compose names the project
