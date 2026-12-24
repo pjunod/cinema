@@ -2131,6 +2131,26 @@ fn cluster_and_wal_commands_keep_credentials_and_mutation_out_of_argv() {
     ));
     assert!(Cli::try_parse_from(["plurxd", "cluster", "status", "--token", "secret"]).is_err());
 
+    for (flags, shown) in [(&[][..], false), (&["--show-nodes"][..], true)] {
+        let cli = Cli::try_parse_from(
+            ["plurxd", "cluster", "clear-public-url"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+        .expect("clear public URL command");
+        let Some(Command::Cluster {
+            command:
+                ClusterCommand::ClearPublicUrl {
+                    server, show_nodes, ..
+                },
+        }) = cli.command
+        else {
+            panic!("not the clear-public-url command");
+        };
+        assert_eq!(server, "http://127.0.0.1:32400");
+        assert_eq!(show_nodes, shown);
+    }
+
     let wal = Cli::try_parse_from([
         "plurxd",
         "wal",

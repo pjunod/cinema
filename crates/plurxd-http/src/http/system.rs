@@ -53,6 +53,10 @@ pub struct ServerInfo {
     /// shown each cluster node rather than the one server they form. It has
     /// no effect on a server outside a cluster.
     pub present_nodes: bool,
+    /// The one address people use for the web app (`cluster.public_url`).
+    /// Absent when none is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
     /// Explicit cluster configuration or a persisted network member.
     pub cluster_enabled: bool,
     pub uptime_seconds: u64,
@@ -94,14 +98,17 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
     let name = configured_server_name(&state).await?;
     let setup_required = state.store.count_users().await? == 0;
     let android_app = super::web::android_apk_path(&state.system.data_dir).is_some();
-    let (display_mode_match, present_nodes) = state
+    let settings = state
         .applied
-        .setting_pair(
+        .setting_values(&[
             keys::PLAYBACK_DISPLAY_MODE_MATCH,
             keys::CLUSTER_PRESENT_NODES,
-        )
+            keys::CLUSTER_PUBLIC_URL,
+        ])
         .await?;
-    let display_mode_match = display_mode_match.is_some_and(|value| value.trim() == "1");
+    let setting = |key: &str| settings.get(key).map(String::as_str);
+    let display_mode_match =
+        setting(keys::PLAYBACK_DISPLAY_MODE_MATCH).is_some_and(|value| value.trim() == "1");
     Ok(Json(ServerInfo {
         capability_features: plurx_core::playback::CAPABILITY_FEATURES,
         decoder_compaction_contract: plurx_core::playback::DECODER_COMPACTION_CONTRACT,
@@ -113,7 +120,11 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
         instance_id,
         node_id: state.node_id.clone(),
         cluster_advertisement: state.cluster_advertisement,
-        present_nodes: plurx_core::store::stored_switch(present_nodes.as_deref(), false),
+        present_nodes: plurx_core::store::stored_switch(
+            setting(keys::CLUSTER_PRESENT_NODES),
+            false,
+        ),
+        public_url: super::public_url::stored(setting(keys::CLUSTER_PUBLIC_URL)),
         cluster_enabled: state
             .cluster
             .deployment_enabled(state.cluster_advertisement),
@@ -2753,6 +2764,8 @@ pub struct SettingsDto {
     pub cluster_clock_guard_enforced: bool,
     /// Show Plex-family clients each cluster node (`cluster.present_nodes`).
     pub cluster_present_nodes: bool,
+    /// The one address for the web app (`cluster.public_url`); empty for none.
+    pub cluster_public_url: String,
     /// Developer switch: which complete-output preparation a VOD start may
     /// queue — `off` (the default), `copy`, or `copy_and_encoded`.
     pub vod_output_preparation: &'static str,
@@ -3286,6 +3299,7 @@ async fn settings_dto(
             setting(keys::CLUSTER_PRESENT_NODES).as_deref(),
             false,
         ),
+        cluster_public_url: setting(keys::CLUSTER_PUBLIC_URL).unwrap_or_default(),
         vod_output_preparation,
         vod_rolling_retention: true,
         probe_retry_mins,
@@ -3622,6 +3636,8 @@ pub struct UpdateSettings {
     /// refused: readiness prerequisites are advisory only.
     pub cluster_clock_guard_enforced: Option<bool>,
     pub cluster_present_nodes: Option<bool>,
+    /// An http(s) origin, or empty to clear it. Only its form is checked.
+    pub cluster_public_url: Option<String>,
     /// `off`, `copy` or `copy_and_encoded`. Never refused by readiness;
     /// turning it off cancels queued rows of the kinds it no longer admits.
     pub vod_output_preparation: Option<String>,
@@ -3780,6 +3796,7 @@ impl UpdateSettings {
             || self.cluster_session_takeover_enabled.is_some()
             || self.cluster_clock_guard_enforced.is_some()
             || self.cluster_present_nodes.is_some()
+            || self.cluster_public_url.is_some()
             || self.vod_output_preparation.is_some()
             || self.probe_retry_mins.is_some()
             || self.artwork_retry_mins.is_some()
@@ -3852,6 +3869,11 @@ pub async fn update_settings(
             )));
         }
     }
+    let cluster_public_url = req
+        .cluster_public_url
+        .as_deref()
+        .map(super::public_url::parse)
+        .transpose()?;
     // `live_tv_owner_node_id` and `live_tv_fenced_owner` are legacy fields of
     // the single-owner model #537 replaced; both are accepted and ignored: the
     // owner is always this node's id and the attestation is never read.
@@ -4976,6 +4998,12 @@ pub async fn update_settings(
         state
             .store
             .put_setting(keys::CLUSTER_PRESENT_NODES, if enabled { "1" } else { "0" })
+            .await?;
+    }
+    if let Some(url) = &cluster_public_url {
+        state
+            .store
+            .put_setting(keys::CLUSTER_PUBLIC_URL, url)
             .await?;
     }
     if let Some(enabled) = req.cluster_clock_guard_enforced {

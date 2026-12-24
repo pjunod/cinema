@@ -263,7 +263,7 @@ function catalogChrome(active, inner){
    <div class="px-shell" id="pxshell" data-layout-shell>
      <aside class="px-side">
        <div class="px-head">
-         <div class="px-brand"><a href="#/" class="logo">${APP_NAME}</a></div>
+         <div class="px-brand"><a href="#/" class="logo">${APP_NAME}</a>${nodeLabelHtml()}</div>
          ${headerSearchHtml()}
        </div>
        <div class="px-scroll" id="pxnav">

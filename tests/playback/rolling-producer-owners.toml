@@ -8315,6 +8315,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/mod.rs" = 4
 "crates/plurxd-http/src/http/offline.rs" = 6
 "crates/plurxd-http/src/http/offload.rs" = 1
+# public_url.rs save-time check (2026-12-24): the .status() of one HTTP response, not a process.
+"crates/plurxd-http/src/http/public_url.rs" = 1
 "crates/plurxd-http/src/http/remote.rs" = 3
 "crates/plurxd-http/src/http/remote/invitations.rs" = 1
 "crates/plurxd-http/src/http/remote/invitations/broker_client.rs" = 1
@@ -8364,7 +8366,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/subtitle_translation_tests.rs" = 4
 "crates/plurxd-http/src/http/system.rs" = 1
 "crates/plurxd-http/src/http/system/tests.rs" = 2
-"crates/plurxd-http/src/http/tests.rs" = 100
+# tests.rs page-load helper (2026-12-24): one more HTTP response .status(), not a process. No production owner is added.
+"crates/plurxd-http/src/http/tests.rs" = 101
 "crates/plurxd-http/src/http/tests/activity_routes.rs" = 3
 "crates/plurxd-http/src/http/tests/public_copy_wire.rs" = 2
 "crates/plurxd-http/src/http/trakt.rs" = 1

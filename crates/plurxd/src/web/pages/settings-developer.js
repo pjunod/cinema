@@ -134,7 +134,7 @@ function toggleMobileSearch(){
 // A feature that works leaves for its proper section, or loses its switch.
 function developerPanel(settings,readiness){
   return `${setHead("Developer","Features still in development.")}
-      ${macosVideoProcessingCard(settings,readiness)}${macosHevcOutputCard(settings,readiness)}${hevcCopyCard(settings)}${presentNodesCard(settings)}`;
+      ${macosVideoProcessingCard(settings,readiness)}${macosHevcOutputCard(settings,readiness)}${hevcCopyCard(settings)}${presentNodesCard(settings)}${publicUrlCard(settings)}`;
 }
 function subtitleTranscriptionCard(){
   return setCard(`${cardHead("Generate subtitles offline","Create machine-generated captions locally with whisper.cpp.")}
@@ -355,6 +355,39 @@ async function savePresentNodes(btn){
     const card=document.getElementById("present-nodes-card"); if(card)card.outerHTML=presentNodesCard(saved);
     toast("Individual nodes preference saved");
   }catch(error){if(err)err.textContent=error.message;if(btn)btn.disabled=false;}
+}
+
+function publicUrlCard(settings){
+  const url=settings.cluster_public_url||"";
+  return setCard(`${cardHead("Public address","The one address people use for the web app.",`<span class="pill">${url?"Set":"None"}</span>`)}
+    <div class="setfields"><div><label for="public-url">Address</label><input id="public-url" type="url" value="${esc(url)}" placeholder="https://cinema.example"></div></div>
+    <div class="hint" id="public-url-check" role="status"></div>
+    <details class="setdetails"><summary>Details</summary><div class="setdetails-body">
+    <div class="hint">While this is set and Show individual nodes is off, opening the web app at any other host name goes to this address. Apps, playback and the API keep using node addresses. This does not create the address: a DNS name, a proxy or a shared IP must already lead to a node, and a proxy must pass the original Host header. Leave it empty for no public address. If it stops working, run "plurxd cluster clear-public-url" on any node.</div>
+    </div></details>
+    <div class="err" id="public-url-error" role="alert"></div>${setCardFoot("savePublicUrl")}`,{id:"public-url-card"});
+}
+// Advice after a save. The address is already stored whatever this says.
+function publicUrlAdvice(check){
+  if(!check||!check.url) return "";
+  if(check.answer==="this_server") return `${check.url} answers as this server.`;
+  return check.answer==="another_server"
+    ?`Saved, but ${check.url} is not answering as this server.`
+    :`Saved, but this node got no answer from ${check.url}. Check that browsers can open it.`;
+}
+async function savePublicUrl(btn){
+  const err=document.getElementById("public-url-error"); if(err)err.textContent="";
+  if(btn)btn.disabled=true;
+  try{
+    const saved=await api("/settings",{method:"PUT",body:{cluster_public_url:(/** @type {HTMLInputElement} */ (document.getElementById("public-url"))).value.trim()}});
+    cacheSettings(saved);
+    const card=document.getElementById("public-url-card"); if(card)card.outerHTML=publicUrlCard(saved);
+    toast("Public address saved");
+  }catch(error){if(err)err.textContent=error.message;if(btn)btn.disabled=false;return;}
+  let advice="";
+  try{ advice=publicUrlAdvice(await api("/settings/public-url")); }
+  catch(error){ advice=`Saved, but the address could not be checked: ${error.message}`; }
+  const status=document.getElementById("public-url-check"); if(status)status.textContent=advice;
 }
 
 function subtitleTranslationCard(){

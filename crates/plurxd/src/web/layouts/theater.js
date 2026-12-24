@@ -98,7 +98,7 @@ function theaterChrome(active, inner){
     ? `<button class="ghost sm getappbtn" onclick="showInstall()" title="Install the ${APP_NAME} app">Get app</button>` : "";
   mountLayoutFrame(`
    <div class="layout-frame" data-layout-shell><header class="th-top">
-     <a href="#/" class="logo">${APP_NAME}</a>
+     <a href="#/" class="logo">${APP_NAME}</a>${nodeLabelHtml()}
      <nav class="th-nav" aria-label="Main">${theaterNavHtml(active)}</nav>
      <span class="spacer"></span>
      <button class="dvr-global" id="dvr-global" onclick="location.hash='#/activity'" aria-label="Recording status"></button>

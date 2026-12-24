@@ -470,6 +470,19 @@ enum ClusterCommand {
         #[arg(long)]
         node_id: Option<String>,
     },
+    /// Clear the web app's public address through any running node, when it
+    /// sends browsers somewhere that does not work.
+    ClearPublicUrl {
+        #[arg(long, default_value = "http://127.0.0.1:32400")]
+        server: String,
+        /// Owner-only file containing the admin bearer token.
+        #[arg(long, env = "PLURX_ADMIN_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
+        /// Also turn on "Show individual nodes", so page loads stay on each
+        /// node even if a public address is saved again.
+        #[arg(long)]
+        show_nodes: bool,
+    },
 }
 
 use plurxd_base::cli_exit::{cli_exit, CliExit};
@@ -894,6 +907,11 @@ async fn cluster_command(command: ClusterCommand) -> anyhow::Result<()> {
         } => {
             cluster_cancel_restart_command(&server, token_file.as_deref(), node_id.as_deref()).await
         }
+        ClusterCommand::ClearPublicUrl {
+            server,
+            token_file,
+            show_nodes,
+        } => clear_public_url_command(&server, token_file.as_deref(), show_nodes).await,
     }
 }
 
@@ -920,6 +938,32 @@ async fn cluster_backup_command(
         serde_json::to_string_pretty(&response)
             .map_err(|_| cli_exit(3, "cluster backup response could not be encoded"))?
     );
+    Ok(())
+}
+
+/// The settings API is never redirected to the public address, so this works
+/// on any node whatever that address says.
+async fn clear_public_url_command(
+    server: &str,
+    token_file: Option<&std::path::Path>,
+    show_nodes: bool,
+) -> anyhow::Result<()> {
+    let mut change = serde_json::json!({ "cluster_public_url": "" });
+    if show_nodes {
+        change["cluster_present_nodes"] = true.into();
+    }
+    cluster_api_request_method(
+        server,
+        token_file,
+        "/api/v1/settings",
+        reqwest::Method::PUT,
+        Some(change.to_string().into_bytes()),
+    )
+    .await?;
+    println!("public address cleared; every node serves the web app at its own address");
+    if show_nodes {
+        println!("individual nodes are shown");
+    }
     Ok(())
 }
 

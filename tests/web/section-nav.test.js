@@ -45,9 +45,10 @@ function harness(features, {admin = true, hash = "#/", nodes = {}, api} = {}) {
     constant("NAV_FEATURES"),
     // The settings cache's own bookkeeping globals, so the real cacheSettings()
     // runs: it is the path every admin save takes.
+    "var SERVER=null, SERVER_NODE=null;",
     "var SETTINGS=null, SETTINGS_DATA={}; const SETTINGS_LOADED=new Set();",
     ...["featureVisible", "classicNavHtml", "theaterNavItems", "catalogTabsHtml", "catalogMainNavHtml",
-      "catalogHomeOn", "loadFeatures", "refreshFeatures", "cacheSettings", "dvrPaintGlobal"].map(source),
+      "catalogHomeOn", "loadServerNode", "nodeLabelHtml", "loadFeatures", "refreshFeatures", "cacheSettings", "dvrPaintGlobal"].map(source),
     // `let` bindings are not context properties; expose FEATURES for asserting.
     "this.features=()=>FEATURES;",
   ].join("\n"), context);
@@ -208,4 +209,23 @@ test("the DVR header indicator tells an unread recorder from an old answer", () 
   assert.equal(paint({failures: 1}), "dvr-global unavailable unread");
   assert.equal(paint({overview: null, failures: 0}), "dvr-global unavailable unread");
   assert.equal(paint({overview: {counts: {}, availability: "unavailable"}}), "dvr-global unavailable unread");
+});
+
+test("the header names the serving node on a cluster member only, and never blocks the page", async () => {
+  const label = async (server, answer) => {
+    const requests = [];
+    const {context} = harness(null, {api: async (path) => { requests.push(path); if (answer instanceof Error) throw answer; return answer; }});
+    context.SERVER = server;
+    await context.loadServerNode();
+    return {html: context.nodeLabelHtml(), requests};
+  };
+  const member = await label({cluster_enabled: true, node_id: "node-id"}, {hostname: "lab6", display_name: "Cinema"});
+  assert.deepEqual(member.requests, ["/server/node"]);
+  assert.match(member.html, /class="nodelabel"[^>]*>lab6</);
+  assert.doesNotMatch(member.html, /node-id|Cinema/);
+  const alone = await label({cluster_enabled: false}, {hostname: "lab6"});
+  assert.deepEqual(alone, {html: "", requests: []}, "a standalone server is not asked and shows nothing");
+  assert.equal((await label({cluster_enabled: true}, {display_name: "Cinema"})).html, "", "no hostname, no label");
+  assert.equal((await label({cluster_enabled: true}, new Error("offline"))).html, "");
+  assert.equal(shell.split("${nodeLabelHtml()}").length - 1, 5, "all five layouts show it");
 });

@@ -6767,6 +6767,246 @@ async fn present_nodes_saves_is_public_and_leaves_a_standalone_identity_alone() 
     }
 }
 
+/// A browser's page load at `host`: its status and where it was sent.
+async fn page_load(app: &Router, uri: &str, host: &str) -> (StatusCode, Option<String>) {
+    let request = Request::builder()
+        .uri(uri)
+        .header("host", host)
+        .header("accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+        .body(Body::empty())
+        .expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    let location = response
+        .headers()
+        .get("location")
+        .map(|value| value.to_str().expect("location").to_owned());
+    if location.is_some() {
+        assert_eq!(response.headers()["cache-control"], "no-store", "{uri}");
+    }
+    (response.status(), location)
+}
+
+/// `cluster.public_url` is stored canonically, refused only when it is not an
+/// address, cleared by an empty value, and public only while it is set.
+#[tokio::test]
+async fn public_url_is_validated_canonical_public_and_clearable() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let save = |value: &str| {
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({"cluster_public_url": value, "server_name": format!("at {value}")}),
+        )
+    };
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert!(info.get("public_url").is_none(), "{info}");
+
+    let (status, saved) = call(&app, save(" HTTPS://Cinema.Example:443/ ")).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["cluster_public_url"], "https://cinema.example");
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert_eq!(info["public_url"], "https://cinema.example", "{info}");
+
+    for refused in ["cinema.example", "https://cinema.example/web"] {
+        let (status, body) = call(&app, save(refused)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
+        // Refused before the first write, so no other field was saved.
+        let (_, info) = call(&app, get("/api/v1/server", None)).await;
+        assert_eq!(info["public_url"], "https://cinema.example");
+        assert_eq!(info["name"], "at  HTTPS://Cinema.Example:443/");
+    }
+
+    let (status, saved) = call(&app, save("")).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["cluster_public_url"], "");
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert!(info.get("public_url").is_none(), "{info}");
+    assert_eq!(
+        state
+            .store
+            .get_setting(plurx_core::store::keys::CLUSTER_PUBLIC_URL)
+            .await
+            .expect("setting")
+            .as_deref(),
+        Some("")
+    );
+}
+
+#[tokio::test]
+async fn page_loads_follow_the_public_url_until_nodes_are_shown() {
+    use plurx_core::store::keys;
+    let (app, state) = test_app_with_state();
+    let node = "10.42.0.3:32400";
+    let served = (StatusCode::OK, None);
+    let sent = |path: &str| {
+        (
+            StatusCode::FOUND,
+            Some(format!("https://cinema.example{path}")),
+        )
+    };
+    assert_eq!(page_load(&app, "/", node).await, served);
+
+    state
+        .store
+        .put_setting(keys::CLUSTER_PUBLIC_URL, "https://cinema.example")
+        .await
+        .expect("public address");
+    assert_eq!(page_load(&app, "/", node).await, sent("/"));
+    assert_eq!(
+        page_load(&app, "/library/7/list?sort=added&x=a%20b", node).await,
+        sent("/library/7/list?sort=added&x=a%20b")
+    );
+    assert_eq!(page_load(&app, "/", "cinema.example").await, served);
+    assert_eq!(
+        page_load(&app, "/some/page", "cinema.example:32400").await,
+        served
+    );
+
+    // Even a request that looks like a page load gets its own answer anywhere
+    // but the web app's document.
+    for path in [
+        "/api/v1/server",
+        "/api/v1/settings",
+        "/api/v1/hls/session/index.m3u8",
+        "/api/nothing",
+        "/local/nothing",
+        "/assets/app.css",
+        "/assets/nothing.js",
+        "/manifest.webmanifest",
+        "/icons/icon-192.png",
+        "/healthz",
+        "/metrics",
+        "/identity",
+        "/library/sections",
+        "/library/parts/1/2/file.mkv",
+        "/photo/:/transcode",
+        "/jellyfin/System/Info/Public",
+        "/jellyfin/nothing",
+        "/download/plurx-android.apk",
+    ] {
+        let (status, location) = page_load(&app, path, node).await;
+        assert_eq!(location, None, "{path}");
+        assert_ne!(status, StatusCode::FOUND, "{path}");
+    }
+    let mut post = post("/some/page", None, json!({}));
+    post.headers_mut()
+        .insert("accept", "text/html".parse().expect("accept"));
+    post.headers_mut()
+        .insert("host", node.parse().expect("host"));
+    let response = app.clone().oneshot(post).await.expect("response");
+    assert!(response.headers().get("location").is_none());
+
+    for (switch, expected) in [("1", served.clone()), ("0", sent("/"))] {
+        state
+            .store
+            .put_setting(keys::CLUSTER_PRESENT_NODES, switch)
+            .await
+            .expect("switch");
+        assert_eq!(page_load(&app, "/", node).await, expected, "{switch}");
+    }
+    state
+        .store
+        .put_setting(keys::CLUSTER_PUBLIC_URL, "")
+        .await
+        .expect("clear");
+    assert_eq!(page_load(&app, "/", node).await, served);
+}
+
+/// The page is what an admin needs when the store is in trouble.
+#[tokio::test]
+async fn an_unreadable_public_url_serves_the_page_here() {
+    let dir = crate::test_tempdir().expect("database directory");
+    let db = dir.path().join("plurx.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    let state = test_state_with_store(store, "test-node".into());
+    let app = router(state.clone());
+    state
+        .store
+        .put_setting(
+            plurx_core::store::keys::CLUSTER_PUBLIC_URL,
+            "https://cinema.example",
+        )
+        .await
+        .expect("public address");
+    assert_eq!(page_load(&app, "/", "10.42.0.3").await.0, StatusCode::FOUND);
+    rusqlite::Connection::open(&db)
+        .expect("fixture connection")
+        .execute_batch("ALTER TABLE settings RENAME TO settings_gone")
+        .expect("break the settings table");
+    assert!(
+        state
+            .applied
+            .setting(plurx_core::store::keys::CLUSTER_PUBLIC_URL)
+            .await
+            .is_err(),
+        "the read this test is about fails"
+    );
+    for path in ["/", "/some/page"] {
+        assert_eq!(
+            page_load(&app, path, "10.42.0.3").await,
+            (StatusCode::OK, None),
+            "{path}"
+        );
+    }
+}
+
+/// The check names what answered at the saved address, for an admin only, and
+/// a save never waits for it or depends on it.
+#[tokio::test]
+async fn the_public_url_check_reports_who_answers() {
+    use std::future::IntoFuture;
+    let (app, _state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let path = "/api/v1/settings/public-url";
+    assert_eq!(
+        call(&app, get(path, None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, check) = call(&app, get(path, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(check, json!({"url": null, "answer": null}));
+
+    let listen = || async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        (listener, url)
+    };
+    let (this, this_url) = listen().await;
+    let (other, other_url) = listen().await;
+    let (closed, closed_url) = listen().await;
+    drop(closed);
+    let other_app = Router::new().fallback(|| async { "a router's own page" });
+    let checks = async {
+        for (url, answer) in [
+            (&this_url, "this_server"),
+            (&other_url, "another_server"),
+            (&closed_url, "no_answer"),
+        ] {
+            let (status, saved) = call(
+                &app,
+                put(
+                    "/api/v1/settings",
+                    Some(&admin),
+                    json!({"cluster_public_url": url}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{saved}");
+            let (status, check) = call(&app, get(path, Some(&admin))).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(check, json!({"url": url, "answer": answer}));
+        }
+    };
+    tokio::select! {
+        _ = axum::serve(this, app.clone()).into_future() => panic!("the server stopped"),
+        _ = axum::serve(other, other_app).into_future() => panic!("the other server stopped"),
+        () = checks => {}
+    }
+}
+
 /// Readiness is advisory. Malformed or public addresses still refuse,
 /// and stale generations return 409. But "the tuner did not answer just now" is a thing the operator is
 /// *told*, not a thing they are held to — a feature nobody can switch on
