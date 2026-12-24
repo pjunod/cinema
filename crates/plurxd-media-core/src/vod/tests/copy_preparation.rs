@@ -153,7 +153,7 @@ async fn manual_copy_queued_metadata_and_unsupported_versions_refuse_before_publ
         Arc::clone(&store), Arc::new(CopyPreparationAuthority), claimed.token.clone().expect("token"),
         tokio::time::Instant::now() + Duration::from_secs(30), JobKind::CopyOutputPrepare,
     ).await.expect("owner");
-    let admission = manager.admit_fragment(1).await.expect("background admission");
+    let admission = Arc::new(manager.admit_fragment(1).await.expect("background admission"));
     let error = manager.produce_copy_output_job(&current, &claimed, active.fence(),
         &admission, Instant::now() + Duration::from_secs(20)).await.expect_err("metadata refusal");
     assert_eq!(
@@ -235,7 +235,7 @@ async fn manual_copy_manager_queue_worker_and_matching_new_attachment_use_only_l
         claimed.token.clone().expect("token"),
         tokio::time::Instant::now() + Duration::from_secs(30), JobKind::CopyOutputPrepare,
     ).await.expect("owner");
-    let admission = manager.admit_fragment(1).await.expect("existing background admission");
+    let admission = Arc::new(manager.admit_fragment(1).await.expect("existing background admission"));
     assert!(manager.produce_copy_output_job(&file, &claimed, active.fence(),
         &admission, Instant::now() + Duration::from_secs(20)).await.expect("real copy worker"));
     drop(admission);
@@ -457,9 +457,11 @@ async fn prepared_copy_consumer(control: u8) {
             13 | 15 => hooks.private_materialize.arm("owned publication before write"),
             _ => hooks.private_registration.arm("owned child before registration"),
         };
+        let job_admission: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> = Arc::new(JobAdmission);
+        let claim = Arc::downgrade(&job_admission);
         let task = { let serve = Arc::clone(&serve); let incoming = incoming.clone(); let file = file.clone(); let object = object.clone(); let fence = active.fence();
             tokio::spawn(async move { serve.prepare_copy_output((&incoming).into(), &file, &settings(), &object, 64 << 20, fence, Instant::now() + Duration::from_secs(15), crate::admission::Admissions::new(),
-                (Arc::new(crate::ffmpeg::EncodedExecutable::capture().await.expect("executable")), crate::ffmpeg::EncodedEngine::capture(None).await.expect("engine")), || true).await }) };
+                (Arc::new(crate::ffmpeg::EncodedExecutable::capture().await.expect("executable")), crate::ffmpeg::EncodedEngine::capture(None).await.expect("engine")), job_admission, || true).await }) };
         let mut held = Some(pause.reached().await);
         let private_source = serve.shared.renditions.lock().await.values().find(|rendition| rendition.private_storage.is_some()).cloned();
         let reap_fault = Arc::new(PrivateWaitFailure { fail: AtomicBool::new(true), attempts: AtomicU64::new(0) });
@@ -505,6 +507,7 @@ async fn prepared_copy_consumer(control: u8) {
                 }
             }).await.expect("independent cleanup progresses during reap failure");
             assert!(!base.path().join(&other_key).exists(), "another cleanup progresses while this reaper fails");
+            assert!(claim.upgrade().is_some(), "the cancelled job's CPU claim was released before its producer was reaped");
             reap_fault.fail.store(false, Release);
         }
         if let Some(held) = held { held.release(); }
@@ -518,6 +521,9 @@ async fn prepared_copy_consumer(control: u8) {
             hooks.private_failures.lock().expect("clear unlink").remove(&format!("unlink:{}", source.key));
         }
         drain_private_cleanup(&serve).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while claim.upgrade().is_some() { tokio::time::sleep(Duration::from_millis(5)).await; }
+        }).await.expect("the job's CPU claim is released once nothing it launched remains");
         if let Some(source) = snapshot_source {
             assert!(!source.dir.path().exists(), "cleanup removed the private directory");
         }
@@ -534,7 +540,7 @@ async fn prepared_copy_consumer(control: u8) {
         (&incoming).into(), &file, &preparation_settings, &object, 64 << 20,
         active.fence(), Instant::now() + Duration::from_secs(15), crate::admission::Admissions::new(),
         (Arc::new(crate::ffmpeg::EncodedExecutable::capture().await.expect("executable")),
-         crate::ffmpeg::EncodedEngine::capture(None).await.expect("engine")), || true,
+         crate::ffmpeg::EncodedEngine::capture(None).await.expect("engine")), Arc::new(JobAdmission), || true,
     )).await.expect("bounded preparation");
     if control == 17 {
         assert!(matches!(prepared_result, Err(crate::background_jobs::PreparationError::Yield("retention_capacity"))), "an explicit zero output budget cannot borrow ordinary cache capacity");
@@ -882,6 +888,13 @@ async fn preparation_partial_retained_assembly_failure_keeps_source_cleanup_owne
 
 #[tokio::test]
 async fn prepared_copy_cleanup_store_failure_keeps_marker_and_capacity_for_retry() { prepared_copy_consumer(7).await; }
+
+struct JobAdmission;
+impl plurx_core::process::bounded::OriginalWorkKeeper for JobAdmission {
+    fn retain_uncertainty(&self, reason: plurx_core::process::bounded::OriginalWorkUncertainty) {
+        panic!("a reaped producer reports no uncertainty: {reason:?}");
+    }
+}
 
 struct PrivateWaitFailure { fail: AtomicBool, attempts: AtomicU64 }
 impl crate::prodrun::ProducerReapHooks for PrivateWaitFailure {

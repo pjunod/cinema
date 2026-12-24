@@ -1,6 +1,7 @@
 //! Durable artwork preparation. The queue owns execution and delivery; the
 //! existing artwork cache owns bytes, read admission, identity and eviction.
 use super::*;
+use plurx_core::process::bounded::{with_original_work_keeper, OriginalWorkKeeper};
 use plurx_core::store::background_jobs::{
     CandidateCursor, CandidateQuery, ClaimJob, JobKind, JobPayload, JobSettlement,
 };
@@ -21,6 +22,20 @@ pub(super) fn now_ms() -> i64 {
         .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
 }
+#[cfg(test)]
+tokio::task_local! {
+    /// Stands in for the derivative encoder of one directly awaited pass.
+    static DERIVATIVE_ENCODER: String;
+}
+
+fn derivative_encoder() -> String {
+    #[cfg(test)]
+    if let Ok(encoder) = DERIVATIVE_ENCODER.try_with(Clone::clone) {
+        return encoder;
+    }
+    crate::ffmpeg::ffmpeg_bin()
+}
+
 async fn pipeline() -> String {
     format!(
         "{ARTWORK_PIPELINE}:{}",
@@ -396,7 +411,7 @@ async fn prepare(
                 derived_name: &staging,
                 size: size(&spec).ok_or("unsupported width")?,
             },
-            &crate::ffmpeg::ffmpeg_bin(),
+            &derivative_encoder(),
             Some(cancel),
         )
         .await?;
@@ -660,7 +675,11 @@ async fn pass(
         return Ok(false);
     };
 
-    let local_pipeline = pipeline().await;
+    // A child keeps the admission until it is reaped, so a dropped pass cannot
+    // free the thread under a running encoder.
+    let admission = Arc::new(admission);
+    let keeper: Arc<dyn OriginalWorkKeeper> = admission.clone();
+    let local_pipeline = with_original_work_keeper(Arc::clone(&keeper), pipeline()).await;
     for candidate in page.jobs {
         let kind = match candidate.supported_payload() {
             Ok(JobPayload::ArtworkDerivative { spec, .. }) if spec.pipeline == local_pipeline => {
@@ -724,7 +743,10 @@ async fn pass(
         let fence = active.fence();
         let cancel = fence.loss_token().child_token();
         let result = {
-            let work = prepare(state, &job, &fence, &cancel);
+            let work = with_original_work_keeper(
+                Arc::clone(&keeper),
+                prepare(state, &job, &fence, &cancel),
+            );
             tokio::pin!(work);
             loop {
                 tokio::select! {
@@ -872,6 +894,71 @@ mod tests {
             .expect("corrupt lookup")
             .is_none());
         assert!(!root.join(ready_name).exists());
+    }
+
+    /// The current-thread runtime makes this exact: nothing runs between the
+    /// drop and the first reading, so no reaper can have finished by then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_artwork_pass_keeps_its_cpu_claim_until_the_encoder_is_reaped() {
+        let state = super::super::tests::derivative_state();
+        let source = "abandoned.png";
+        super::super::tests::write_test_image(
+            &state.artwork_dir.join(source),
+            "color=c=blue:s=640x360",
+            &["-frames:v", "1"],
+        );
+        let fallback = serve_derivative(&state, source, &HeaderMap::new(), ArtworkSize::W300)
+            .await
+            .expect("fallback queues the derivative");
+        drop(fallback);
+        let dir = crate::test_tempdir().expect("directory");
+        let program = dir.path().join("encoder");
+        let announced = dir.path().join("pid");
+        crate::write_test_executable(
+            &program,
+            format!(
+                "#!/bin/sh\necho $$ > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 300\n",
+                announced.display()
+            ),
+            0o700,
+        );
+        assert_eq!(state.transcode.test_software_threads_in_use(), 0);
+        let mut pass = Box::pin(DERIVATIVE_ENCODER.scope(
+            program.to_str().expect("program").to_owned(),
+            run_one(&state),
+        ));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !announced.exists() {
+                tokio::select! {
+                    result = &mut pass => panic!("the pass ended under its encoder: {result:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        })
+        .await
+        .expect("the encoder started");
+        let pid: i32 = std::fs::read_to_string(&announced)
+            .expect("pid")
+            .trim()
+            .parse()
+            .expect("number");
+        assert_eq!(state.transcode.test_software_threads_in_use(), 1);
+        drop(pass);
+        assert_eq!(
+            state.transcode.test_software_threads_in_use(),
+            1,
+            "the claim was released before the encoder was reaped"
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while state.transcode.test_software_threads_in_use() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the claim is released once the encoder is reaped");
+        // An unreaped child, even a zombie, still answers signal 0.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "released after the reap");
     }
 
     #[cfg(unix)]
