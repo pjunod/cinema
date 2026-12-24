@@ -5106,11 +5106,11 @@ disconnect appears; stale or failed checks become unconfirmed.
 Cluster members share one Cinema identity, library grants, addresses and
 Tailscale account link. The key stays on the server it was saved on; every
 member shows the same status and can invite other Tailscale accounts, except
-while that server is unreachable (existing shares keep working). If it leaves
+while it is unreachable (existing shares keep working). If it leaves
 the cluster, Cinema clears the link in about ten minutes; save a key again.
 That server removes ended shares. Discard records it lists as from another
 account, unknown outcome or unreadable, checking the latter two in Tailscale.
-Tailscale state and certificates stay per server (**Servers in this cluster**).
+Tailscale state and certificates stay per server.
 
 Linux Compose needs no host component: the container joins Tailscale as its
 own device while sharing is on ([own node](features/SHARING-OWN-NODE.md)).
