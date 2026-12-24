@@ -31,10 +31,23 @@ How to run it
      empty file `.plurx-dv-nfs-lab` in it. Without that file nothing is done.
   3. Copy dv-nfs-lab.example.json out of the repository and fill it in.
   4. scripts/dv-nfs-lab.py run --lab LAB.json [--mount v3] [--only frozen]
+     For the case one-tick, the server's file times must be coarser than a round
+     trip. An ext4 filesystem with 128-byte inodes has whole seconds. Export it
+     as a mount of its own, on the server:
+       truncate -s 1G /var/tmp/dv-nfs-lab.ext4
+       mkfs.ext4 -I 128 /var/tmp/dv-nfs-lab.ext4
+       mkdir /srv/dv-nfs-lab
+       mount -o loop /var/tmp/dv-nfs-lab.ext4 /srv/dv-nfs-lab
+     and in /etc/exports, for each client:
+       /srv/dv-nfs-lab CLIENT(rw,sync,insecure,no_subtree_check,mountpoint)
+     `mountpoint` exports nothing if that mount is missing. Create the marker
+     after mounting; `lost+found` may stay. mkfs warns about dates after 2038.
   5. If this script was killed: scripts/dv-nfs-lab.py cleanup --lab LAB.json
      Not while another run uses the same lab. It ends the processes of this
      test on the clients, frozen ones too, unmounts our export from the
      configured path, and with --films also deletes the films of old runs.
+     It does nothing unless the server answers, has the marker, and exports
+     only our directory; if its NFS is stopped, start that first.
 
 The clients' mount directories must be empty and nothing may be mounted there.
 The server may export nothing but our directory, or its NFS is not restarted.
@@ -366,9 +379,12 @@ class Lab:
         if not self.simulate:
             check_exports(self.server.run("exportfs -s", root=True), self.export)
 
+    def check_marker(self):
+        self.server.run(f"test -f {shlex.quote(f'{self.export}/{MARKER}')}")
+
     def install(self):
         self.check_exports()
-        self.server.run(f"test -f {shlex.quote(f'{self.export}/{MARKER}')}")
+        self.check_marker()
         for client in self.clients:
             client.install()
         if not self.simulate:
@@ -626,16 +642,43 @@ def library_name_removed(lab, films):
     it there, and before it deletes a hidden name. That one name may go; every
     other stays, and nothing comes back."""
     first, second = lab.clients
+    missed = []
     for name in ("movie.mkv", "movie.mkv.p7.orig"):
-        for step in range(3):
-            film = films(f"library-{'original' if name.endswith('orig') else 'film'}-{step}")
+        proven = 0
+        # The server lists the hidden names in any order, so a step can stop at
+        # the other film's.
+        for number in range(12):
+            if number >= 3 and proven:
+                break
+            film = films(f"library-{'original' if name.endswith('orig') else 'film'}-{number}")
             first.do("publish", film.folder)
             second.look(film.folder)
-            interrupted(film, first, step, lambda: remove_name(lab, film, name), action="clean")
+            sha256, before = film.files()[name]["sha256"], {}
+
+            def meanwhile():
+                remove_name(lab, film, name)
+                before.update(film.files())
+
+            interrupted(film, first, number % 3, meanwhile, action="clean")
+            proven += freed_own_name(before, film.files(), sha256)
             for client in (second, first):
                 client.do("clean", film.folder)
                 files = film.check(f"a cleanup after the removal of {name}")
                 require(name not in files, f"{name} came back")
+        print(f"    {name}: {proven} times stopped at its own hidden name")
+        if not proven:
+            missed.append(name)
+    if missed:
+        raise NotProven(f"no cleaner was stopped at a hidden name of {', '.join(missed)}")
+
+
+def freed_own_name(before, after, sha256):
+    """Whether the stopped cleaner deleted a hidden name of the film that was
+    removed. It looks for the film before each name, so that can only be the
+    one that it had stopped at."""
+    names = [name for name, facts in before.items() if facts["sha256"] == sha256 and name not in after]
+    require(len(names) <= 1, f"more was deleted than the one name: {names}")
+    return len(names) == 1
 
 
 def deleted(lab, films):
@@ -821,6 +864,18 @@ def clean_up(arguments):
     """After this script was killed. Whatever is not clearly ours is left."""
     lab = Lab(read_lab(arguments.lab))
     require(not lab.simulate, "a simulated lab leaves only local files")
+    # Only the server can tell that these are not somebody's real mounts.
+    try:
+        lab.server.run("true")
+    except (AssertionError, subprocess.SubprocessError, OSError) as error:
+        print(f"Nothing was done: the server cannot be reached: {error}")
+        return 1
+    try:
+        lab.check_marker()
+        lab.check_exports()
+    except (AssertionError, subprocess.SubprocessError, OSError) as error:
+        print(f"Nothing was done: this may not be a lab: {error}")
+        return 1
     failed = False
     for client in lab.clients:
         try:
@@ -831,7 +886,6 @@ def clean_up(arguments):
         except (AssertionError, subprocess.SubprocessError, OSError) as error:
             failed = True
             print(f"client {client.number}: FAILED: {error}")
-    lab.server.run(f"test -f {shlex.quote(f'{lab.export}/{MARKER}')}")
     command = f"python3 -I - tidy-server {shlex.quote(lab.export)}" + (" --films" if arguments.films else "")
     print(lab.server.run(command, root=True, data=Path(__file__).read_bytes()).strip())
     return int(failed)
@@ -868,7 +922,7 @@ def make_ticks(folder, rounds):
 
     name, times = os.path.join(folder, "tick-start"), set()
     open(name, "x").close()
-    until = time.monotonic() + 0.3
+    until = time.monotonic() + 2.5  # some filesystems only have whole seconds
     while time.monotonic() < until:
         os.utime(folder)
         times.add(os.stat(folder).st_ctime_ns)

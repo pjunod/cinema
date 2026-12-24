@@ -169,6 +169,73 @@ class NfsLabTests(unittest.TestCase):
             lab.restart_server()
         self.assertEqual(commands, ["exportfs -s"])
 
+    def clean_up(self, answers):
+        """Run `cleanup` against a server that fails the commands in `answers`
+        or gives that answer. Returns its code, its output and who was asked."""
+        asked = []
+
+        def run(host, command, **_):
+            asked.append(host.prefix[-1])
+            for part, answer in answers.items():
+                if command.startswith(part):
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+            return ""
+
+        with patch.object(LAB.Host, "run", run), redirect_stdout(io.StringIO()) as said:
+            code = LAB.main(["cleanup", "--lab", str(EXAMPLE)])
+        return code, said.getvalue(), set(asked)
+
+    def test_cleanup_does_nothing_unless_the_server_is_a_lab(self):
+        server = "operator@nfs-server.example"
+        ours = "/srv/dv-nfs-lab  *(sync,rw,insecure)\n"
+        failed = AssertionError("failed")
+        for case, answers in {
+            "unreachable": {"true": failed, "exportfs": ours},
+            "no marker": {"test -f": failed, "exportfs": ours},
+            "a real share": {"exportfs": ours + "/srv/films  *(sync,rw,insecure)\n"},
+            "no answer in time": {"true": LAB.subprocess.TimeoutExpired("ssh", 1), "exportfs": ours},
+        }.items():
+            with self.subTest(case):
+                code, said, asked = self.clean_up(answers)
+                self.assertEqual((code, asked), (1, {server}))
+                self.assertIn("Nothing was done", said)
+                self.assertEqual("cannot be reached" in said, "true" in answers)
+        code, _, asked = self.clean_up({"exportfs": ours})
+        self.assertEqual((code, len(asked)), (0, 3))
+
+    def test_a_removed_library_name_is_proven_only_at_its_own_hidden_name(self):
+        def names(*films):
+            return {f"hidden-{number}": {"sha256": film} for number, film in enumerate(films)}
+
+        before = names("a", "a", "b")
+        self.assertTrue(LAB.freed_own_name(before, names("a"), "b"))
+        self.assertFalse(LAB.freed_own_name(before, names("a", "a"), "a"))
+        with self.assertRaises(AssertionError):
+            LAB.freed_own_name(before, {}, "a")
+
+        lab = Mock(clients=(Mock(), Mock()))
+        library = {name: {"sha256": name} for name in ("movie.mkv", "movie.mkv.p7.orig")}
+        film = Mock(files=Mock(return_value=library), check=Mock(return_value={}))
+        with patch.object(LAB, "interrupted"), redirect_stdout(io.StringIO()):
+            with patch.object(LAB, "freed_own_name", return_value=False), self.assertRaises(LAB.NotProven):
+                LAB.library_name_removed(lab, lambda _: film)
+            with patch.object(LAB, "freed_own_name", return_value=True):
+                LAB.library_name_removed(lab, lambda _: film)
+
+    def test_whole_second_timestamps_are_recognised(self):
+        def whole_seconds(path):
+            facts = stat(path)
+            return Mock(st_ctime_ns=facts.st_ctime_ns // 10**9 * 10**9, st_mtime_ns=facts.st_mtime_ns // 10**9 * 10**9)
+
+        stat = os.stat
+        with tempfile.TemporaryDirectory() as directory, patch.object(LAB.os, "stat", whole_seconds):
+            made = LAB.make_ticks(directory, 3)
+        self.assertEqual(made["granularity_ns"] % 10**9, 0)
+        self.assertGreater(made["granularity_ns"], 0)
+        self.assertTrue(any(facts["same_time"] for facts in made["rounds"]))
+
     def test_cleanup_finds_only_its_own_processes_and_folders(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

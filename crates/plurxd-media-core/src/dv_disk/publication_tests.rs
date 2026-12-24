@@ -1484,6 +1484,31 @@ async fn a_committed_row_gets_its_converted_film_back() {
     }
 }
 
+/// A node that wakes up after the commit can take the converted film into the
+/// scratch. Nothing puts it back, as a user may have deleted it, but it is kept.
+#[tokio::test]
+async fn a_converted_film_taken_after_the_commit_is_kept_in_the_scratch() {
+    let conversion = Conversion::new(true).await;
+    let _by_links = conversion.by_links();
+    conversion.publish().await.expect("published");
+    conversion.finalize().await.expect("finalized");
+    let folder = SecureDirectory::open(&conversion.root).await;
+    let scratch = SecureDirectory::open(&conversion.paths.directory).await;
+    let (folder, scratch) = (folder.expect("folder"), scratch.expect("scratch"));
+    let film = child_identity(&folder, "movie.mkv").await.expect("film");
+    let (name, loss) = ("replacement.mkv", CancellationToken::new());
+    rename_expected_noreplace_between(&folder, "movie.mkv", &film, &scratch, name, &loss)
+        .await
+        .expect("moved")
+        .expect("taken");
+    for _ in 0..3 {
+        cleanup_after_commit(&conversion.file, OTHER_NODE, &loss).await;
+        assert!(!conversion.source.exists());
+        let kept = std::fs::read(&conversion.paths.replacement).expect("kept");
+        assert_eq!(kept, conversion.replacement);
+    }
+}
+
 /// The original has only two parked names left, and both cleaners still see it
 /// in the library. Each is about to delete a different one.
 #[tokio::test(flavor = "multi_thread")]
