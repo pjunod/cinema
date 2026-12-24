@@ -3776,7 +3776,8 @@ Every route here is admin.
 | GET | `/api/v1/dv-conversions` | Fleet progress and recovery guards, or a per-file ledger page |
 
 Mode is exactly three literals: **`off`** (the default — queueing is refused
-with 409 and the message *"library Dolby Vision conversion mode is Off"*),
+with 409 and the message *"library Dolby Vision conversion mode is Off"*, and
+[a finished conversion waits](#held-and-ended-conversions)),
 **`manual`** (only when an operator asks), **`auto`** (the daemon queues
 eligible files itself). Anything else is a 400 naming all three.
 
@@ -3790,6 +3791,32 @@ or `mkvmerge` is a 503.
 Ledger rows carry a state of `queued` · `running` · `verified` · `committed` ·
 `failed`, plus `el_type`, `original_path`, byte counts before and after, the
 error, timestamps, and an optional recovery guard.
+
+### Held and ended conversions
+
+A `verified` row has a finished replacement that is not committed yet. While
+something holds it, its `error` says what, and where the original film is if
+that is not at its own path. A later pass tries again by itself. Before the film
+is moved, these are decided again on every pass:
+
+- **The library is `off`:** the row and its working directory stay, and it
+  continues when the mode is `manual` or `auto`. Off does not abandon it.
+- **The film changed** (other bytes, size or modification time, or the file is
+  gone): the row becomes `failed` with the reason and its working directory is
+  removed. Storage that cannot be read, or a lost lease, only holds the row.
+- **The F+ fit or helper of an FEL film is no longer current:** it also becomes
+  `failed`, because the replacement carries the older fit. Retry it.
+- **Keep original:** the original is kept if the setting was on when the
+  conversion ran or is on now. Turning it off later does not delete the original
+  of an earlier conversion. A conversion finished by a build that did not yet
+  record that it can publish keeps its original whatever the setting says. An
+  older build ignores that record, and removes it if it rewrites the manifest,
+  so a mixed cluster errs towards keeping.
+
+Once the film has been moved, the publication finishes or is rolled back under
+its recorded choice, also while the library is `off`. If the published
+replacement fails its check before the deletion of the original has begun, the
+original is restored.
 
 `GET /api/v1/dv-conversions` has two shapes. With `?file_ids=` (comma
 separated, at most **256** ids and 6 KiB of raw input, each malformed token

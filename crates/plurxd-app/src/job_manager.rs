@@ -48,10 +48,10 @@ use plurx_core::store::fragment_index_fresh::FreshIndexFile;
 use plurx_core::store::{
     cluster_fragment_index_blob_sha256, cluster_fragment_index_generation_key,
     cluster_fragment_index_key, encode_cluster_fragment_index_blob, keys, AnalysisRequest,
-    ArtworkRepairFence, ClusterFragmentIndexArtifact, DvConversionMode, DvConversionQueueBatch,
-    DvConversionState, DvRecoveryGuardState, NewAnalysisRequest, NewClusterFragmentIndexJob,
-    PublicationStore, QueueDvConversionOutcome, SeriesHintOutcome, Store, SubtitleSourceStamp,
-    DV_CONVERSION_QUEUE_BATCH_MAX,
+    ArtworkRepairFence, ClusterFragmentIndexArtifact, DvConversionCandidate, DvConversionMode,
+    DvConversionQueueBatch, DvConversionState, DvRecoveryGuardState, NewAnalysisRequest,
+    NewClusterFragmentIndexJob, PublicationStore, QueueDvConversionOutcome, SeriesHintOutcome,
+    Store, SubtitleSourceStamp, DV_CONVERSION_QUEUE_BATCH_MAX,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -2997,11 +2997,23 @@ impl JobManager {
             let mut selected = None;
             for candidate in candidates.by_ref() {
                 last_examined = candidate.file_id;
+                if self.dv_conversion_stays_off(&candidate).await {
+                    continue;
+                }
                 match self
                     .acquire_job(format!("media:dv-disk-convert:file:{}", candidate.file_id))
                     .await
                 {
                     Ok(Some(file_lease)) => {
+                        // One that only waits for its library must not use up
+                        // the slot's turn.
+                        if self
+                            .hold_dv_conversion_while_off(&candidate, &file_lease)
+                            .await
+                        {
+                            let _ = file_lease.release().await;
+                            continue;
+                        }
                         selected = Some((candidate, file_lease));
                         break;
                     }
@@ -3038,7 +3050,7 @@ impl JobManager {
                 manager
                     .process_dv_candidate(
                         capacity.as_ref(),
-                        candidate.file_id,
+                        candidate,
                         keep_original,
                         &file_lease,
                         &conversion_loss,
@@ -3470,7 +3482,6 @@ impl JobManager {
         String,
     > {
         use plurx_core::scan::dv_title::{TitleConstant, TitleElKind};
-        use plurx_core::store::dv_refit_jobs::RefitVerdict;
         let (document, stats) = self.disk_refit_title(file.id).await?;
         match stats.el_kind {
             TitleConstant::Consistent(TitleElKind::Mel) => return Ok(None),
@@ -3516,24 +3527,25 @@ impl JobManager {
         if refit_keeps_el(&table.title) {
             return Err(EL_PAIRING_KEEPS_EL.into());
         }
-        if table.title.verdict == RefitVerdict::Fitted {
-            Ok(Some((table, tools)))
-        } else {
-            // Identity and a content refusal are terminal fit outcomes, and
-            // the existing dovi_tool conversion stays correct for both. A
-            // pairing refusal is not one of them (`refit_keeps_el`).
-            Ok(None)
-        }
+        // Identity and a content refusal are terminal fit outcomes too, and
+        // the plain dovi_tool conversion is correct for both while they are
+        // current. A pairing refusal is not one of them (`refit_keeps_el`).
+        Ok(Some((table, tools)))
     }
 
     async fn process_dv_candidate(
         &self,
         capacity: &dyn crate::dv_disk::DvDiskCapacity,
-        file_id: i64,
+        candidate: DvConversionCandidate,
         keep_original: bool,
         lease: &ActiveJobLease,
         loss: &CancellationToken,
     ) {
+        let DvConversionCandidate {
+            file_id,
+            library_id,
+            ..
+        } = candidate;
         let publisher = lease.publisher(self.store.as_ref());
         let Some(file) = (match self.store.get_file(file_id).await {
             Ok(file) => file,
@@ -3554,6 +3566,7 @@ impl JobManager {
             return;
         };
 
+        let held_before = ledger.error.as_deref();
         let verified = if ledger.state == DvConversionState::Verified {
             let Some(bytes_after) = ledger.bytes_after else {
                 tracing::warn!(
@@ -3562,8 +3575,34 @@ impl JobManager {
                 );
                 return;
             };
+            match self
+                .settle_verified_dv_conversion(
+                    &publisher,
+                    &file,
+                    library_id,
+                    ledger.el_type.as_deref(),
+                    ledger.error.as_deref(),
+                    loss,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    self.hold_dv_conversion(&publisher, &file, held_before, &error, loss)
+                        .await;
+                    return;
+                }
+            }
             if let Err(error) = self.begin_dv_recovery_guard_intent(&publisher, &file).await {
-                tracing::warn!(file_id, %error, "recording Dolby Vision recovery-guard intent");
+                self.hold_dv_conversion(
+                    &publisher,
+                    &file,
+                    held_before,
+                    &format!("recording the recovery-guard intent: {error}"),
+                    loss,
+                )
+                .await;
                 return;
             }
             let published_recovery_error = match crate::dv_disk::recover_published(
@@ -3580,7 +3619,14 @@ impl JobManager {
                         .finish_dv_publication(&publisher, &file, *published, loss)
                         .await
                     {
-                        tracing::warn!(file_id, %error, "finishing recovered Dolby Vision publication");
+                        self.hold_dv_conversion(
+                            &publisher,
+                            &file,
+                            held_before,
+                            &error.to_string(),
+                            loss,
+                        )
+                        .await;
                     }
                     return;
                 }
@@ -3617,12 +3663,12 @@ impl JobManager {
                     // entry, which could then strand the staged source. Leave
                     // the row verified so the next leased pass resumes the
                     // same publication artifacts.
-                    tracing::warn!(
-                        file_id,
-                        %error,
-                        published_recovery_error = published_recovery_error.as_deref(),
-                        "verified Dolby Vision publication remains pending recovery"
-                    );
+                    let error = match published_recovery_error {
+                        Some(recovery) => format!("{recovery}; {error}"),
+                        None => error,
+                    };
+                    self.hold_dv_conversion(&publisher, &file, held_before, &error, loss)
+                        .await;
                     return;
                 }
             }
@@ -3773,49 +3819,35 @@ impl JobManager {
                     return;
                 }
             }
-            if let Err(error) = self.begin_dv_recovery_guard_intent(&publisher, &file).await {
-                tracing::warn!(file_id, %error, "recording Dolby Vision recovery-guard intent");
-                return;
-            }
-            // The object version captured before the long pipeline is checked
-            // again immediately before the first source rename below.
-            let published = match crate::dv_disk::publish_verified(
-                capacity,
-                &file,
-                self.coordinator.node_id(),
-                loss,
-                verified.bytes_after,
-            )
-            .await
-            {
-                Ok(crate::dv_disk::PublicationOutcome::Published(published)) => *published,
-                Ok(crate::dv_disk::PublicationOutcome::SafelyRolledBack { reason }) => {
-                    if let Err(error) = self
-                        .finish_dv_safe_rollback(&publisher, &file, loss, &reason)
-                        .await
-                    {
-                        tracing::warn!(file_id, %error, "recording Dolby Vision publication rollback");
-                    }
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(file_id, %error, "publishing verified Dolby Vision replacement");
-                    return;
-                }
-            };
-            if let Err(error) = self
-                .finish_dv_publication(&publisher, &file, published, loss)
+            // The settings may have changed during the hours this took.
+            match self
+                .settle_verified_dv_conversion(
+                    &publisher,
+                    &file,
+                    library_id,
+                    verified.el_type,
+                    None,
+                    loss,
+                )
                 .await
             {
-                tracing::warn!(file_id, %error, "finishing Dolby Vision publication");
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    self.hold_dv_conversion(&publisher, &file, None, &error, loss)
+                        .await;
+                    return;
+                }
             }
-            return;
+            verified
         };
 
         if let Err(error) = self.begin_dv_recovery_guard_intent(&publisher, &file).await {
             tracing::warn!(file_id, %error, "recording Dolby Vision recovery-guard intent");
             return;
         }
+        // The object version captured before the long pipeline is checked
+        // again immediately before the first source rename.
         let published = match crate::dv_disk::publish_verified(
             capacity,
             &file,
@@ -3831,12 +3863,13 @@ impl JobManager {
                     .finish_dv_safe_rollback(&publisher, &file, loss, &reason)
                     .await
                 {
-                    tracing::warn!(file_id, %error, "recording resumed Dolby Vision rollback");
+                    tracing::warn!(file_id, %error, "recording Dolby Vision publication rollback");
                 }
                 return;
             }
             Err(error) => {
-                tracing::warn!(file_id, %error, "resuming verified Dolby Vision publication");
+                self.hold_dv_conversion(&publisher, &file, held_before, &error, loss)
+                    .await;
                 return;
             }
         };
@@ -3853,8 +3886,271 @@ impl JobManager {
             .finish_dv_publication(&publisher, &file, published, loss)
             .await
         {
-            tracing::warn!(file_id, %error, "finishing resumed Dolby Vision publication");
+            self.hold_dv_conversion(&publisher, &file, held_before, &error.to_string(), loss)
+                .await;
         }
+    }
+
+    /// Everything that can still change a verified conversion before its
+    /// publication moves the film. `false` when it ended here; an error holds
+    /// the row for a later pass. Once anything has moved, the publication
+    /// finishes under the choice it recorded.
+    async fn settle_verified_dv_conversion(
+        &self,
+        publisher: &PublicationStore<'_>,
+        file: &MediaFile,
+        library_id: i64,
+        el_type: Option<&str>,
+        held_before: Option<&str>,
+        loss: &CancellationToken,
+    ) -> Result<bool, String> {
+        let conversion = crate::dv_disk::verified_conversion(file).await?;
+        let mut keep_original = conversion.keep_original;
+        if conversion.untouched {
+            if self
+                .dv_disk_mode_is_off(library_id)
+                .await
+                .map_err(|error| format!("reading the library's conversion mode: {error}"))?
+            {
+                return Err(DV_HELD_WHILE_OFF.to_owned());
+            }
+            if held_before == Some(DV_HELD_WHILE_OFF) {
+                publisher
+                    .note_dv_conversion_held(file.id, None)
+                    .await
+                    .map_err(|error| format!("clearing the held reason: {error}"))?;
+            }
+            let ended = match crate::dv_disk::verified_source_change(
+                file,
+                self.coordinator.node_id(),
+                loss,
+            )
+            .await?
+            {
+                Some(changed) => Some(format!("the film changed after its conversion: {changed}")),
+                None => self
+                    .verified_fit_refusal(file.id, el_type, &conversion)
+                    .await?
+                    .map(str::to_owned),
+            };
+            if let Some(reason) = ended {
+                self.end_untouched_dv_conversion(publisher, file, loss, &reason)
+                    .await
+                    .map_err(|error| format!("{reason}; recording that: {error}"))?;
+                return Ok(false);
+            }
+            if !keep_original
+                && (!conversion.publication_checked || self.dv_disk_keep_original().await)
+            {
+                crate::dv_disk::keep_verified_original(file, loss).await?;
+                keep_original = true;
+            }
+        }
+        // The manifest is rewritten first, so a stop between the two leaves an
+        // intent that no longer matches it. The commit would refuse that.
+        if keep_original {
+            self.retire_dv_recovery_guard_intent(publisher, file.id)
+                .await
+                .map_err(|error| format!("retiring the recovery-guard intent: {error}"))?;
+        }
+        Ok(true)
+    }
+
+    async fn dv_disk_mode_is_off(&self, library_id: i64) -> Result<bool, StoreError> {
+        // The document lists only libraries that are not Off.
+        Ok(!self.dv_disk_modes().await?.contains_key(&library_id))
+    }
+
+    /// Whether a row is already held for its library's mode, which only a pass
+    /// that finds the mode changed takes back. It then needs no lease.
+    async fn dv_conversion_stays_off(&self, candidate: &DvConversionCandidate) -> bool {
+        candidate.state == DvConversionState::Verified
+            && matches!(self.store.dv_conversion(candidate.file_id).await,
+                Ok(Some(row)) if row.error.as_deref() == Some(DV_HELD_WHILE_OFF))
+            && matches!(
+                self.dv_disk_mode_is_off(candidate.library_id).await,
+                Ok(true)
+            )
+    }
+
+    /// Hold a verified conversion that has moved nothing while its library is
+    /// Off. `false` leaves the candidate to a slot, which decides again.
+    async fn hold_dv_conversion_while_off(
+        &self,
+        candidate: &DvConversionCandidate,
+        lease: &ActiveJobLease,
+    ) -> bool {
+        if candidate.state != DvConversionState::Verified
+            || !matches!(
+                self.dv_disk_mode_is_off(candidate.library_id).await,
+                Ok(true)
+            )
+        {
+            return false;
+        }
+        let (Ok(Some(file)), Ok(Some(ledger))) = (
+            self.store.get_file(candidate.file_id).await,
+            self.store.dv_conversion(candidate.file_id).await,
+        ) else {
+            return false;
+        };
+        if !crate::dv_disk::verified_conversion(&file)
+            .await
+            .is_ok_and(|conversion| conversion.untouched)
+        {
+            return false;
+        }
+        self.hold_dv_conversion(
+            &lease.publisher(self.store.as_ref()),
+            &file,
+            ledger.error.as_deref(),
+            DV_HELD_WHILE_OFF,
+            &lease.loss_token(),
+        )
+        .await;
+        true
+    }
+
+    /// Why a verified replacement's RPUs are out of date, if they are. An
+    /// error means that this node cannot tell now.
+    async fn verified_fit_refusal(
+        &self,
+        file_id: i64,
+        el_type: Option<&str>,
+        conversion: &crate::dv_disk::VerifiedConversion,
+    ) -> Result<Option<&'static str>, String> {
+        // Only an FEL film is converted under a fit, and a manifest that can
+        // record one says so.
+        if conversion.fit.is_none() && (conversion.publication_checked || el_type == Some("mel")) {
+            return Ok(None);
+        }
+        let current = self
+            .store
+            .dv_refit_curves(file_id)
+            .await
+            .map_err(|error| format!("reading the current F+ fit: {error}"))?;
+        let Some(current) = current.filter(|current| made_under_fit(conversion, current)) else {
+            return Ok(Some(DV_FIT_SUPERSEDED));
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let (helper_identity, _) = DiskRefitHelper::capture().await?;
+            Ok((helper_identity != current.title.helper_identity).then_some(DV_FIT_SUPERSEDED))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = current;
+            Err("waiting for a Linux host with the F+ helper".to_owned())
+        }
+    }
+
+    async fn retire_dv_recovery_guard_intent(
+        &self,
+        publisher: &PublicationStore<'_>,
+        file_id: i64,
+    ) -> Result<(), StoreError> {
+        let Some(guard) = publisher.dv_recovery_guard(file_id).await? else {
+            return Ok(());
+        };
+        if publisher
+            .retire_dv_recovery_guard_intent(file_id, &guard.guard_id)
+            .await?
+        {
+            return Ok(());
+        }
+        Err(StoreError::Task(
+            "ledger refused to retire the intent of a conversion that keeps its original"
+                .to_owned(),
+        ))
+    }
+
+    /// End a verified conversion that has moved nothing, so that a retry
+    /// starts from the film as it is now.
+    async fn end_untouched_dv_conversion(
+        &self,
+        publisher: &PublicationStore<'_>,
+        file: &MediaFile,
+        loss: &CancellationToken,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        // Without its intent the scratch needs no recovery, and is freed here.
+        self.retire_dv_recovery_guard_intent(publisher, file.id)
+            .await?;
+        if !publisher
+            .mark_dv_conversion_failed(file.id, reason, clock_ms())
+            .await?
+        {
+            return Err(StoreError::Task(
+                "ledger refused the verified-to-failed transition".to_owned(),
+            ));
+        }
+        crate::dv_disk::cleanup_after_failure(file, loss).await;
+        tracing::warn!(file_id = file.id, %reason, "Dolby Vision conversion ended before publication");
+        Ok(())
+    }
+
+    /// Leave a verified row for a later pass, and say why, with where its
+    /// original is, in the log and on the row.
+    async fn hold_dv_conversion(
+        &self,
+        publisher: &PublicationStore<'_>,
+        file: &MediaFile,
+        held_before: Option<&str>,
+        reason: &str,
+        loss: &CancellationToken,
+    ) {
+        let reason = match crate::dv_disk::held_original(file).await {
+            Some(original) => format!("{reason}. The original is at {}", original.display()),
+            None => reason.to_owned(),
+        };
+        if held_before == Some(reason.as_str()) {
+            tracing::debug!(file_id = file.id, %reason, "Dolby Vision conversion still held");
+            return;
+        }
+        tracing::warn!(file_id = file.id, %reason, "Dolby Vision conversion held");
+        if loss.is_cancelled() {
+            return;
+        }
+        if let Err(error) = publisher
+            .note_dv_conversion_held(file.id, Some(&reason))
+            .await
+        {
+            tracing::warn!(file_id = file.id, %error, "recording why a Dolby Vision conversion is held");
+        }
+    }
+
+    /// The film left the catalogue while its replacement was published. There
+    /// is no row to commit, but the files still end as a commit leaves them.
+    async fn end_removed_dv_publication(
+        &self,
+        publisher: &PublicationStore<'_>,
+        file: &MediaFile,
+        bytes_after: i64,
+        loss: &CancellationToken,
+    ) -> Result<(), StoreError> {
+        crate::dv_disk::finalize_verified_original(
+            file,
+            self.coordinator.node_id(),
+            bytes_after,
+            loss,
+        )
+        .await
+        .map_err(StoreError::Task)?;
+        // The ledger row normally went with the film's.
+        publisher
+            .mark_dv_conversion_failed(
+                file.id,
+                "the film was removed from the library while it was converted",
+                clock_ms(),
+            )
+            .await?;
+        crate::dv_disk::cleanup_after_commit(file, self.coordinator.node_id(), loss).await;
+        tracing::info!(
+            file_id = file.id,
+            path = %file.path.display(),
+            "Dolby Vision conversion finished for a film removed from the library"
+        );
+        Ok(())
     }
 
     async fn finish_dv_publication(
@@ -3868,15 +4164,14 @@ impl JobManager {
         // `file` was read before a conversion that can take hours. A catalogue
         // repair may have moved it to another item since, and the upsert must
         // neither move it back nor recreate a row that was removed.
-        let item_id = self
-            .store
-            .get_file(file.id)
-            .await?
-            .ok_or_else(|| StoreError::Task("the converted file's row was removed".to_owned()))?
-            .item_id;
+        let Some(current) = self.store.get_file(file.id).await? else {
+            return self
+                .end_removed_dv_publication(publisher, file, published.bytes_after, loss)
+                .await;
+        };
         publisher
             .upsert_file(
-                item_id,
+                current.item_id,
                 &path,
                 published.size,
                 published.mtime,
@@ -3927,6 +4222,11 @@ impl JobManager {
             }
         };
         if !committed {
+            if self.store.get_file(file.id).await?.is_none() {
+                return self
+                    .end_removed_dv_publication(publisher, file, published.bytes_after, loss)
+                    .await;
+            }
             return Err(StoreError::Task(
                 "ledger refused the verified-to-committed transition".to_owned(),
             ));
@@ -13273,6 +13573,38 @@ fn refit_keeps_el(title: &plurx_core::store::dv_refit_jobs::RefitTitle) -> bool 
             .as_deref()
             .and_then(plurx_core::transcode::dv_processing::el_pairing_refusal_message)
             .is_some()
+}
+
+/// Why a verified conversion waits while its library's mode is Off.
+const DV_HELD_WHILE_OFF: &str = "Finished, but not published: the library's Dolby Vision conversion mode is Off. It continues when the mode is Manual or Automatic";
+
+const DV_FIT_SUPERSEDED: &str = "the F+ fit or helper this replacement was made with is not shown to be current; retry the conversion";
+
+/// Whether `current`, the film's current F+ table, is the one a verified
+/// replacement was made under. An older manifest does not name its table, but
+/// that conversion was checked against the current one when it ended: a table
+/// that is older than the replacement is still that one. The minute allows for
+/// the clocks of the two hosts.
+fn made_under_fit(
+    conversion: &crate::dv_disk::VerifiedConversion,
+    current: &plurx_core::store::dv_refit_jobs::RefitCurveTable,
+) -> bool {
+    let title = &current.title;
+    current.superseded_at_ms.is_none()
+        && title.fit_version == plurx_core::transcode::dv_refit::FIT_VERSION
+        && match &conversion.fit {
+            Some(fit) => {
+                fit.curve_digest == title.curve_digest
+                    && fit.helper_identity == title.helper_identity
+            }
+            None => {
+                current.created_at_ms
+                    < conversion
+                        .replacement_written
+                        .saturating_sub(60)
+                        .saturating_mul(1000)
+            }
+        }
 }
 
 impl crate::source_probe::ProbeJobs for JobManager {
