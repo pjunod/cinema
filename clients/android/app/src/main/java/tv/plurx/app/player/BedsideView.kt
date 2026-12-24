@@ -52,6 +52,7 @@ import tv.plurx.app.ui.components.tvFocusRing
 import tv.plurx.app.ui.theme.VideoChrome
 import java.util.Date
 import java.util.Locale
+import tv.plurx.app.ui.theme.Palette
 
 /*
  * The bedside view (docs/clients/ANDROID-FOLDABLES.md, "Bedside view").
@@ -167,12 +168,12 @@ internal fun BedsideView(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TvIconButton(
                     onClick = onPlayPause,
-                    modifier = Modifier.size(64.dp).background(MaterialTheme.colorScheme.primary, CircleShape),
+                    modifier = Modifier.size(64.dp).background(Palette.accentFill, CircleShape),
                 ) {
                     Icon(
                         if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                         contentDescription = if (isPlaying) "Pause" else "Play",
-                        tint = MaterialTheme.colorScheme.onPrimary,
+                        tint = Palette.onAccent,
                         modifier = Modifier.size(36.dp),
                     )
                 }
@@ -198,15 +199,15 @@ internal fun ProgressLine(positionMs: Long, durationMs: Long, modifier: Modifier
         modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(chrome.text.copy(alpha = 0.3f))
             .clearAndSetSemantics { },
     ) {
-        Box(Modifier.fillMaxWidth(fraction).height(4.dp).background(MaterialTheme.colorScheme.primary))
+        Box(Modifier.fillMaxWidth(fraction).height(4.dp).background(Palette.accentFill))
     }
 }
 
 /** The accent pill that opens the timer's choices. */
 @Composable
 private fun TimerPill(label: String, running: Boolean, onClick: () -> Unit) {
-    val fill = if (running) MaterialTheme.colorScheme.primary else VideoChrome.background
-    val ink = if (running) MaterialTheme.colorScheme.onPrimary else VideoChrome.text
+    val fill = if (running) Palette.accentFill else VideoChrome.background
+    val ink = if (running) Palette.onAccent else VideoChrome.text
     Row(
         Modifier.heightIn(min = 48.dp).clip(CircleShape).tvFocusRing(CircleShape).background(fill)
             .clickable(role = Role.Button, onClickLabel = "Change the sleep timer", onClick = onClick)
