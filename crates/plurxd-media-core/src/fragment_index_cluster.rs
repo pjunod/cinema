@@ -1027,12 +1027,12 @@ pub(crate) async fn publish_location(
         .map_err(|error| error.to_string())
 }
 
-fn valid_digest(value: &str) -> bool {
+pub(crate) fn valid_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(unix)]
     mod legacy_opener;
     #[cfg(unix)]
@@ -1299,7 +1299,7 @@ mod tests {
         assert_eq!(refusal, "Source file changed after its owned observation");
     }
 
-    fn sampled_file(path: std::path::PathBuf) -> MediaFile {
+    pub(crate) fn sampled_file(path: std::path::PathBuf) -> MediaFile {
         let metadata = std::fs::metadata(&path).expect("sample metadata");
         let mtime = metadata
             .modified()

@@ -1728,6 +1728,57 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         XCTAssertEqual(waits, 2)
     }
 
+    /// Direct media carries the account token, so an unknown node is asked who
+    /// it is before it gets the URL. A viewer who leaves meanwhile must get
+    /// neither that node's item nor the abandoned item's failure.
+    func testStoppingWhileTheNextNodeIsVerifiedEndsTheFailureQuietly() async throws {
+        // An origin that never answers keeps the item from failing under the test.
+        let silent = try SilentLoopbackOrigin()
+        let port = try await silent.start()
+        defer { silent.stop() }
+        let prior = Session.shared.credentials
+        let origin = "http://127.0.0.1:\(port)", other = "http://127.0.0.1:8770"
+        var asked: CheckedContinuation<ClusterProof?, Never>?
+        Session.shared.setCredentials(origin: origin, token: "bearer")
+        Session.shared.configureCluster(id: "cluster-a", probe: { @MainActor _ in
+            await withCheckedContinuation { asked = $0 }
+        })
+        Session.shared.configureNodeOrigins([other], primary: origin)
+        defer {
+            Session.shared.configureCluster(id: nil)
+            Session.shared.configureNodeOrigins([], primary: prior.origin)
+            Session.shared.setCredentials(origin: prior.origin, token: prior.token)
+        }
+        let decision = try JSONDecoder().decode(Decision.self, from: Data(
+            #"{"fileId":1,"method":"direct_play","playUrl":"/direct"}"#.utf8))
+        let controller = PlayerController(
+            requestPlaybackDecision: { _, _, _, _ in (decision, self.caps) },
+            mediaSelectionPreparation: routeMediaSelection,
+            itemPreparation: .init(ready: { _, _ in }, seek: { _, _ in true })
+        )
+        let model = AppModel(startServices: false)
+        defer { withExtendedLifetime(model) { controller.stop() } }
+        controller.start(model: model, itemId: 1, fileId: 1, startMs: 0,
+                         durationMs: 600_000, title: "Verified failover")
+        try await waitUntil("direct attachment") { controller.player.currentItem != nil }
+        await controller.loadingTask?.value
+        let failed = try XCTUnwrap(controller.player.currentItem)
+        let error = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost)
+        NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: failed,
+                                        userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: error])
+        try await waitUntil("the next node is asked who it is") { asked != nil }
+
+        controller.stop()
+        let info = try JSONDecoder().decode(ServerInfo.self, from: Data(#"{"instanceId":"cluster-a"}"#.utf8))
+        asked?.resume(returning: ClusterProof(origin: other, info: info))
+        for _ in 0..<50 { await Task.yield() }
+
+        XCTAssertNil(controller.player.currentItem, "a verified node attached after the viewer left")
+        XCTAssertTrue(controller.surface.faults.isEmpty, "the abandoned item's failure was shown")
+        XCTAssertEqual(controller.lastAttemptStaleDetail?.hasPrefix("fence=item_failure_after_node_retry scope=open"), true,
+                       controller.lastAttemptStaleDetail ?? "no fence refused")
+    }
+
     func testSameSessionFailoverRebindsPollAndRejectsDelayedPredecessorEvidence() async throws {
         let prior = Session.shared.credentials
         Session.shared.setCredentials(origin: "http://127.0.0.1:8769", token: nil)

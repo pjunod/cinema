@@ -53,7 +53,11 @@ final class LiveTvPlayerController: ObservableObject {
     /// never gates a start: a page that waited on it would be a page that
     /// cannot tune while a guide host is slow.
     @Published private(set) var guide: LiveTvGuide?
-    @Published private(set) var watching: LiveTvChannel?
+    @Published private(set) var watching: LiveTvChannel? {
+        // The tuned session's lease and control calls name one origin.
+        didSet { originHold = watching == nil ? nil : (originHold ?? Session.shared.holdOrigin()) }
+    }
+    private var originHold: Session.OriginHold?
     @Published private(set) var status: LiveTvStatus?
     @Published private(set) var delivery: LiveTvDelivery?
     /// The attached session: the key a `sent_stream` must carry to be drawn.

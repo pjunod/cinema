@@ -149,10 +149,10 @@ pub enum BackgroundSourceOwner {
         source_mtime: i64,
     },
     /// The lowest class: a library sweep nobody asked for (scrub previews).
-    /// It reads only a root nothing else reads. Its lease is stored `paused`,
-    /// so it is listed with the other readers but never fills a slot and never
-    /// blocks an admission; it stops as soon as a reader joins its root or
-    /// durable work is queued ([`idle_blocks`]).
+    /// It reads only while its root has a reader slot to spare. Its lease is
+    /// stored `paused`, so it is listed with the other readers but never fills
+    /// a slot and never blocks an admission; it stops as soon as other readers
+    /// hold every slot ([`idle_blocks`]).
     IdleReader {
         lease: crate::cluster::coordination::Lease,
         file_id: i64,
@@ -259,23 +259,64 @@ pub(crate) fn analysis_blocks(resource: &str, now: &str) -> String {
         preparation_blocks(resource, now)
     )
 }
-/// Work queued longer ago than this is waiting for something other than an
-/// idle reader (a capability no node has, a long retry), so it does not keep
-/// one away.
-const IDLE_READER_QUEUE_AGE_MS: i64 = 600_000;
-/// What keeps an idle reader away: playback, viewer preparation, any reader
-/// that holds a slot of the same root, and durable work queued recently
-/// anywhere in the cluster. Another idle reader is refused at registration
-/// only ([`idle_reader_present`]), so two of them never stop each other.
+/// What keeps an idle reader away: playback, viewer preparation, a read some
+/// viewer waits for, and a root or limited domain whose maintenance slots are
+/// all held. Queued maintenance does not: a busy library always has some, and
+/// a job takes its slot beside the idle reader, which then leaves if that was
+/// the last one. Another idle reader is refused at registration only
+/// ([`idle_reader_present`]), so two of them never stop each other.
 fn idle_blocks(resource: &str, now: &str) -> String {
+    let node = "json_extract($1,'$.lease.owner_node_id')";
     format!(
-        "({resource} LIKE 'source_io%' AND ({} OR EXISTS(SELECT 1 FROM source_leases held
-           JOIN source_lease_effective_resources held_key ON held_key.lease_id=held.lease_id
-           WHERE {} AND (held_key.resource_key={resource} OR held_key.resource_key='source_io' OR {resource}='source_io'))
-         OR EXISTS(SELECT 1 FROM background_jobs queued WHERE queued.state='queued' AND queued.updated_at_ms>{now}-{IDLE_READER_QUEUE_AGE_MS})
-         OR EXISTS(SELECT 1 FROM analysis_requests queued WHERE queued.state='queued' AND queued.updated_at_ms>{now}-{IDLE_READER_QUEUE_AGE_MS})))",
+        "({resource} LIKE 'source_io%' AND ({} OR {} OR {}))",
         analysis_blocks(resource, now),
-        super::source_leases::counted(now),
+        viewer_demand(resource),
+        super::source_leases::maintenance_reader(resource, node, now),
+    )
+}
+/// A viewer waits for an analysis or a job on this root that has not ended,
+/// whether or not it holds the source now: it may be what a sweep displaced.
+/// Driven from the few waiters, never from the queue.
+fn viewer_demand(resource: &str) -> String {
+    let live = live_job_interest!(
+        "demanded.id",
+        "demanded.fence",
+        "json_extract($1,'$.now_ms')",
+        current
+    );
+    // As in the other windows, work whose root is unknown may read any root.
+    let overlaps = format!(
+        "(needed.resource_key={resource} OR needed.resource_key='source_io' OR {resource}='source_io')"
+    );
+    format!(
+        "(EXISTS(SELECT 1 FROM background_job_waiters viewer CROSS JOIN analysis_requests demanded ON demanded.request_id=viewer.job_id
+            CROSS JOIN analysis_required_resources needed ON needed.request_id=demanded.request_id
+            WHERE viewer.request_scope='playback-analysis' AND viewer.state='pending' AND viewer.deadline_ms>json_extract($1,'$.now_ms')
+              AND demanded.state IN ('queued','running') AND {overlaps})
+          OR EXISTS(SELECT 1 FROM background_job_waiters viewer CROSS JOIN background_jobs demanded ON demanded.id=viewer.job_id
+            CROSS JOIN background_job_required_resources needed ON needed.job_id=demanded.id
+            WHERE viewer.state IN ('pending','awaiting_hydration') AND viewer.consumer_kind IN
+                ('playback_fragment','playback_qualification','background_delivery','subtitle_translation','subtitle_translation_range','subtitle_source')
+              AND demanded.state IN ('queued','running') AND {overlaps} AND {live}))"
+    )
+}
+/// The seek bar pictures of a file a viewer opened. They displace maintenance
+/// like any viewer preparation, but nobody waits for them, so they give way to
+/// every read a viewer does wait for and never count against one.
+const SCRUB_READ: &str = "scrub-read";
+fn is_scrub_read(owner: &BackgroundSourceOwner) -> bool {
+    matches!(owner, BackgroundSourceOwner::ReadAttestation { lease, .. }
+        if lease.resource.starts_with("scrub-read:"))
+}
+/// What stops a scrub read: playback, a read some viewer waits for, and any
+/// other viewer preparation.
+fn scrub_read_blocks(resource: &str, now: &str) -> String {
+    format!(
+        "({resource} LIKE 'source_io%' AND ({} OR {} OR EXISTS(SELECT 1 FROM source_leases prep JOIN source_lease_effective_resources prep_key ON prep_key.lease_id=prep.lease_id
+           WHERE prep.owner_kind='lease' AND prep.phase!='paused' AND prep.work_id NOT LIKE 'scrub-read:%' AND prep.expires_at_ms>{now}
+             AND (prep_key.resource_key={resource} OR prep_key.resource_key='source_io' OR {resource}='source_io'))))",
+        foreground_blocks(resource, now),
+        viewer_demand(resource),
     )
 }
 /// Another live idle reader is on this root: one per root across the cluster.
@@ -287,11 +328,13 @@ fn idle_reader_present(resource: &str, now: &str) -> String {
     )
 }
 /// What stops this background owner's source service: foreground playback
-/// for every owner, live viewer preparation for analysis and jobs, and
-/// everything else for an idle reader.
+/// for every owner, live viewer preparation for analysis and jobs, and what
+/// [`scrub_read_blocks`] and [`idle_blocks`] add for the preview sweep.
 fn background_blocks(owner: &BackgroundSourceOwner, resource: &str, now: &str) -> String {
     if matches!(owner, BackgroundSourceOwner::IdleReader { .. }) {
         idle_blocks(resource, now)
+    } else if is_scrub_read(owner) {
+        scrub_read_blocks(resource, now)
     } else if matches!(
         owner,
         BackgroundSourceOwner::Analysis { .. } | BackgroundSourceOwner::Job { .. }
@@ -2672,14 +2715,45 @@ mod source_tests {
             source_mtime: 1,
         }
     }
+    /// A running analysis with its source lease, on the fixture's one root.
+    fn analysis_reader(store: &SourceSql, id: &str) -> BackgroundSourceOwner {
+        store.0.lock().expect("connection").execute_batch(&format!("INSERT INTO analysis_requests(request_id,owner_node_id,fence,state,cancel_requested,lease_expires_ms,requested_generation,file_id,source_size,source_mtime,priority,trigger,updated_at_ms,force_rebuild,component) VALUES('{id}','worker',1,'running',0,30000,'generation',1,100,1,'normal','admin',1000,0,'fragment_index');
+            INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,started_at_ms,renewed_at_ms,expires_at_ms)
+              VALUES('analysis:{id}:1','analysis','{id}',1,'worker','{{}}','[\"source_io\"]','active',1000,1000,30000);")).expect("running analysis");
+        BackgroundSourceOwner::Analysis {
+            request_id: id.into(),
+            node_id: "worker".into(),
+            fence: 1,
+        }
+    }
+    fn set_readers(store: &SourceSql, readers: u8) {
+        store
+            .0
+            .lock()
+            .expect("connection")
+            .execute(
+                "INSERT INTO settings(key,value) VALUES(?1,?2)",
+                [
+                    crate::store::keys::JOB_SOURCE_READERS_PER_ROOT,
+                    &readers.to_string(),
+                ],
+            )
+            .expect("reader limit");
+    }
+    /// A busy library: one job reads the root and freshly queued work never
+    /// runs out. The idle reader works in the slot that is left.
     #[tokio::test]
-    async fn an_idle_reader_takes_no_slot_and_leaves_for_any_other_reader() {
+    async fn an_idle_reader_works_beside_a_backlog_until_every_slot_is_held() {
         let store = fixture();
+        set_readers(&store, 2);
+        store.0.lock().expect("connection").execute_batch("INSERT INTO background_jobs(id,kind,state,fence,updated_at_ms) VALUES('next','media_probe','queued',0,1000);
+            INSERT INTO analysis_requests(request_id,state,updated_at_ms,file_id) VALUES('retrying','queued',1000,1);").expect("fresh backlog");
+        let first = analysis_reader(&store, "first");
         let idle = idle_reader(&store, 0);
         let receipt = register_background_custody(&store, idle.clone(), 1000)
             .await
             .expect("idle admission")
-            .expect("nothing else reads the root");
+            .expect("one of two slots is free");
         assert!(background_may_continue(&store, idle.clone(), 1001)
             .await
             .expect("idle authority"));
@@ -2690,21 +2764,16 @@ mod source_tests {
                 .is_none(),
             "one idle reader per root"
         );
-        // Analysis runs on beside it, and its lease sends the idle reader away.
-        let analysis = BackgroundSourceOwner::Analysis {
-            request_id: "index".into(),
-            node_id: "worker".into(),
-            fence: 1,
-        };
-        store.0.lock().expect("connection").execute_batch("INSERT INTO analysis_requests(request_id,owner_node_id,fence,state,cancel_requested,lease_expires_ms,requested_generation,file_id,source_size,source_mtime,priority,trigger,updated_at_ms,force_rebuild,component) VALUES('index','worker',1,'running',0,30000,'generation',1,100,1,'normal','admin',1000,0,'fragment_index');
-            INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,started_at_ms,renewed_at_ms,expires_at_ms)
-              VALUES('analysis:index:1','analysis','index',1,'worker','{}','[\"source_io\"]','active',1000,1000,30000);").expect("running analysis");
-        assert!(
-            background_may_continue(&store, analysis, 1002)
-                .await
-                .expect("analysis authority"),
-            "an idle reader never blocks analysis"
-        );
+        // The last slot goes to a job, which sends the idle reader away.
+        let second = analysis_reader(&store, "second");
+        for job in [first, second] {
+            assert!(
+                background_may_continue(&store, job, 1002)
+                    .await
+                    .expect("analysis authority"),
+                "an idle reader never blocks analysis"
+            );
+        }
         assert!(!background_may_continue(&store, idle.clone(), 1002)
             .await
             .expect("idle authority"));
@@ -2718,52 +2787,166 @@ mod source_tests {
             .await
             .expect("closed authority"));
     }
+    /// The operator allows one reader and a job has it: the sweep keeps out,
+    /// and the pictures of a file a viewer opened go before the job.
     #[tokio::test]
-    async fn an_idle_reader_yields_to_playback_and_to_freshly_queued_work() {
+    async fn on_a_full_root_only_pictures_a_viewer_wants_are_made() {
         let store = fixture();
+        set_readers(&store, 1);
+        let job = analysis_reader(&store, "only");
         let idle = idle_reader(&store, 0);
-        store.0.lock().expect("connection").execute_batch("INSERT INTO background_jobs(id,kind,state,fence,updated_at_ms) VALUES('stuck','media_probe','queued',0,1000);").expect("queued job");
         assert!(
-            register_background_custody(&store, idle.clone(), 2000)
+            register_background_custody(&store, idle.clone(), 1000)
                 .await
-                .expect("queued work")
+                .expect("idle admission")
                 .is_none(),
-            "queued work goes first"
+            "the operator's limit holds"
         );
-        let later = 1000 + IDLE_READER_QUEUE_AGE_MS + 1;
+        let BackgroundSourceOwner::IdleReader { mut lease, .. } = idle else {
+            unreachable!()
+        };
+        lease.resource = "scrub-read:worker:0".into();
         store
             .0
             .lock()
             .expect("connection")
-            .execute("UPDATE job_leases SET expires_at_ms=?1", [later + 60_000])
-            .expect("later lease");
-        let BackgroundSourceOwner::IdleReader { mut lease, .. } = idle else {
-            unreachable!()
-        };
-        lease.expires_at_unix_ms = later + 60_000;
-        let idle = BackgroundSourceOwner::IdleReader {
+            .execute(
+                "INSERT INTO job_leases VALUES(?1,'worker',1,1,60000,1000)",
+                [&lease.resource],
+            )
+            .expect("viewer lease");
+        let wanted = BackgroundSourceOwner::ReadAttestation {
             lease,
             file_id: 1,
             source_size: 100,
             source_mtime: 1,
         };
+        let receipt = register_background_custody(&store, wanted.clone(), 1001)
+            .await
+            .expect("viewer admission")
+            .expect("ahead of the job");
         assert!(
-            register_background_custody(&store, idle.clone(), later)
+            !background_may_continue(&store, job.clone(), 1002)
                 .await
-                .expect("stale queue")
-                .is_some(),
-            "work nothing can run does not hold the sweep back"
+                .expect("analysis authority"),
+            "the job makes way, so the root still has one reader"
         );
+        close_read_attestation_lease(&store, wanted, 1003)
+            .await
+            .expect("viewer close");
+        assert!(release_background_custody(&store, receipt, 1003)
+            .await
+            .expect("viewer release"));
+        assert!(
+            background_may_continue(&store, job, 1004)
+                .await
+                .expect("analysis authority"),
+            "and goes on after the run"
+        );
+    }
+    fn preparation(store: &SourceSql, resource: &str) -> BackgroundSourceOwner {
+        store
+            .0
+            .lock()
+            .expect("connection")
+            .execute(
+                "INSERT INTO job_leases VALUES(?1,'worker',1,1,60000,1000)",
+                [resource],
+            )
+            .expect("preparation lease");
+        BackgroundSourceOwner::ReadAttestation {
+            lease: crate::cluster::coordination::Lease {
+                resource: resource.into(),
+                owner_node_id: "worker".into(),
+                fence: 1,
+                revision: 1,
+                expires_at_unix_ms: 60_000,
+            },
+            file_id: 1,
+            source_size: 100,
+            source_mtime: 1,
+        }
+    }
+    /// Nobody waits for a picture, so a subtitle a viewer picks is admitted
+    /// beside the pictures on a one-reader root, and the pictures leave.
+    #[tokio::test]
+    async fn wanted_pictures_never_refuse_another_viewers_preparation() {
+        let store = fixture();
+        set_readers(&store, 1);
+        let pictures = preparation(&store, "scrub-read:worker:0");
+        assert!(register_background_custody(&store, pictures.clone(), 1000)
+            .await
+            .expect("pictures")
+            .is_some());
+        let second = preparation(&store, "scrub-read:worker:1");
+        assert!(
+            register_background_custody(&store, second, 1000)
+                .await
+                .expect("second pictures")
+                .is_none(),
+            "pictures still count each other"
+        );
+        let subtitle = preparation(&store, "subtitle-read-attest:worker:0");
+        assert!(register_background_custody(&store, subtitle.clone(), 1001)
+            .await
+            .expect("subtitle")
+            .is_some());
+        assert!(background_may_continue(&store, subtitle, 1002)
+            .await
+            .expect("subtitle authority"));
+        assert!(!background_may_continue(&store, pictures, 1002)
+            .await
+            .expect("pictures authority"));
+    }
+    /// A viewer waits for an analysis that still has to start. Neither sweep
+    /// class may keep it from the source, even below the reader limit.
+    #[tokio::test]
+    async fn the_sweep_leaves_when_a_viewer_waits_for_an_analysis() {
+        let store = fixture();
+        let pictures = preparation(&store, "scrub-read:worker:0");
+        assert!(register_background_custody(&store, pictures.clone(), 1000)
+            .await
+            .expect("pictures")
+            .is_some());
+        assert!(background_may_continue(&store, pictures.clone(), 1001)
+            .await
+            .expect("pictures authority"));
+        store.0.lock().expect("connection").execute_batch("INSERT INTO analysis_requests(request_id,state,updated_at_ms,file_id,component) VALUES('awaited','queued',1000,1,'fragment_index');
+            INSERT INTO background_job_waiters(request_scope,request_id,state,job_id,deadline_ms) VALUES('playback-analysis','viewer','pending','awaited',5000);").expect("awaited analysis");
+        assert!(!background_may_continue(&store, pictures.clone(), 1002)
+            .await
+            .expect("pictures authority"));
+        assert!(
+            register_background_custody(&store, idle_reader(&store, 0), 1002)
+                .await
+                .expect("idle admission")
+                .is_none()
+        );
+        assert!(
+            background_may_continue(&store, pictures, 5001)
+                .await
+                .expect("pictures authority"),
+            "a viewer who gave up holds nothing back"
+        );
+    }
+    #[tokio::test]
+    async fn an_idle_reader_yields_to_playback() {
+        let store = fixture();
+        let idle = idle_reader(&store, 0);
+        assert!(register_background_custody(&store, idle.clone(), 1000)
+            .await
+            .expect("idle admission")
+            .is_some());
         register_foreground(
             &store,
             owner(ForegroundSourcePolicy::Transfer),
-            later,
-            later + 10_000,
+            1001,
+            11_001,
         )
         .await
         .expect("foreground")
         .expect("token");
-        assert!(!background_may_continue(&store, idle, later)
+        assert!(!background_may_continue(&store, idle, 1002)
             .await
             .expect("idle authority"));
     }
@@ -3561,18 +3744,21 @@ pub fn background_owner_key(owner: &BackgroundSourceOwner) -> Result<String, Sto
             source_size,
             source_mtime,
         } => {
-            let class = if matches!(owner, BackgroundSourceOwner::IdleReader { .. }) {
-                "idle-read"
+            // A preparation is a subtitle attestation, or the seek bar
+            // pictures of a file a viewer opened.
+            let classes: &[&str] = if matches!(owner, BackgroundSourceOwner::IdleReader { .. }) {
+                &["idle-read"]
             } else {
-                "subtitle-read-attest"
+                &["subtitle-read-attest", SCRUB_READ]
             };
-            let prefix = format!("{class}:{}:", lease.owner_node_id);
             if !identifier(&lease.owner_node_id)
-                || !lease
-                    .resource
-                    .strip_prefix(&prefix)
-                    .and_then(|slot| slot.parse::<u8>().ok())
-                    .is_some_and(|slot| slot < 64)
+                || !classes.iter().any(|class| {
+                    lease
+                        .resource
+                        .strip_prefix(&format!("{class}:{}:", lease.owner_node_id))
+                        .and_then(|slot| slot.parse::<u8>().ok())
+                        .is_some_and(|slot| slot < 64)
+                })
                 || lease.fence == 0
                 || lease.fence > i64::MAX as u64
                 || lease.revision == 0
@@ -3674,8 +3860,8 @@ pub(super) async fn register_background_custody<T: QueueSql>(
         ),
     };
     let now = "json_extract($1,'$.now_ms')";
-    // An idle reader is admitted only to a root nothing reads, and its row
-    // takes no slot, so jobs and analysis are admitted beside it and it leaves.
+    // An idle reader is admitted only to a root with a slot to spare, and its
+    // row takes none, so jobs and analysis are admitted beside it.
     let (blocked, phase) = if matches!(owner, BackgroundSourceOwner::IdleReader { .. }) {
         (
             format!(
@@ -3686,13 +3872,19 @@ pub(super) async fn register_background_custody<T: QueueSql>(
             "paused",
         )
     } else {
-        (foreground_blocks("required.resource_key", now), "active")
+        (
+            background_blocks(&owner, "required.resource_key", now),
+            "active",
+        )
     };
     // Viewer preparation outranks analysis and jobs: those holders yield to
     // it (see `preparation_blocks`) instead of refusing it. Offline packages
-    // keep their ordinary admission.
-    let outranked = if kind == "lease" {
+    // keep their ordinary admission. A preparation also outranks a scrub read,
+    // which leaves within its next look; scrub reads count each other.
+    let outranked = if is_scrub_read(&owner) {
         " AND held.owner_kind NOT IN ('analysis','job')"
+    } else if kind == "lease" {
+        " AND held.owner_kind NOT IN ('analysis','job') AND held.work_id NOT LIKE 'scrub-read:%'"
     } else {
         ""
     };

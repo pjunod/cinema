@@ -147,8 +147,16 @@ lint: ## Clippy for standalone and the clustered workspace, warnings are errors
 # suites. Keep this target separate from `check` and `validate-staged` so adding
 # evidence to either gate cannot silently make the local hook slow again.
 .PHONY: precommit-check
-precommit-check: validation-lint fmt-check lint # Run only pre-commit lint and syntax checks
+precommit-check: validation-lint precommit-rust # Run only pre-commit lint and syntax checks
 	@scripts/js-check
+
+# Cargo's build directory is shared by every worktree on a machine, so a commit
+# that cannot change Clippy's verdict must not queue for it. "Cannot" is the fast
+# CI gate's own key: the staged tree has HEAD's (validation/rust_gate.py). Any
+# other answer, an error included, runs both.
+.PHONY: precommit-rust
+precommit-rust:
+	@python3 -m validation.rust_gate staged || $(MAKE) --no-print-directory fmt-check lint
 
 .PHONY: rust-check
 rust-check: fmt-check lint test # Rust format, lint, and workspace tests
@@ -2337,10 +2345,10 @@ web-shared-artwork-browser-check: # Qualify actual Shared artwork decode and ret
 	@python3 tests/web/shared-artwork.browser.py
 
 .PHONY: web-shared-library-browser-check
-web-shared-library-browser-check: # Check Shared browse and enriched details at desktop and phone widths
+web-shared-library-browser-check: # Check Shared browse, enriched details and player sizes at desktop and phone widths
 	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
-		--test tests/web/shared-libraries.browser.cjs
+		--test tests/web/shared-libraries.browser.cjs tests/web/shared-watch-stage.browser.cjs
 
 .PHONY: web-binge-browser-check
 web-binge-browser-check: # Check binge strip, dialogs and Up next geometry and focus at desktop and phone widths

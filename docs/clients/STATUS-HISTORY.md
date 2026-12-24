@@ -12,6 +12,17 @@ describes the state on the day it was written, and
 merged-pull-request rule it held in `STATUS.md`.
 
 
+## 2026-11-17 · Web prepared-switch ownership
+
+- **2026-11-17 · Web prepared-switch ownership:** owner GPT. New Moon's exposed
+  successor could report Waiting under its predecessor's control generation,
+  causing the server to cancel the prepared stream. Actual-source reproduction
+  confirms the mechanism; Astra reviewed the root cause and repair direction.
+  Generation-bound observation and immutable final commit are implemented;
+  33 focused regressions and independent Astra review pass. Runtime Safari
+  continuity after deployment and the preparation-deadline follow-up remain
+  open. Twilight's earlier Profile 8.1 FEL metadata upgrade was accepted.
+
 ## 2026-11-09 · Cinema uses the system renderer
 
 0.5.0 source selects system mpv and packages only Python/Lua Cinema controls.
