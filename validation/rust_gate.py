@@ -203,8 +203,8 @@ def staged_key_unchanged(repository="."):
 
     Comparing keys, not path names, means a deletion, a rename, or a file that
     Rust includes from outside its crate is judged the way the lane judges it.
-    An index that equals HEAD is not a commit being made (`make precommit-check`
-    run by hand), so it is never a reason to skip.
+    An index that equals HEAD is not a commit being made (the checks were run by
+    hand), so it is never a reason to skip.
     """
     def git(*arguments, env=None):
         return subprocess.run(["git", "-C", str(repository), *arguments], check=True, env=env,
