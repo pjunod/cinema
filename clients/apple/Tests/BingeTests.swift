@@ -51,6 +51,7 @@ final class BingeTests: XCTestCase {
             let show: String
             let after: BingeEpisodeRef
             let library: BingeEpisodeRef?
+            let landing: BingeEpisodeRef?
             let missing: BingeEpisodeRef?
         }
         let shows: [String: Show]
@@ -166,7 +167,7 @@ final class BingeTests: XCTestCase {
         XCTAssertFalse(want.upNextMissing.isEmpty)
         for row in want.upNextMissing {
             XCTAssertEqual(bingeUpNextMissing(try Self.status(row.show), BingeViewer(isAdmin: want.viewer.isAdmin),
-                                              after: row.after, library: row.library), row.missing, row.name)
+                                              after: row.after, library: row.library, landing: row.landing), row.missing, row.name)
         }
     }
 
@@ -182,6 +183,26 @@ final class BingeTests: XCTestCase {
         XCTAssertFalse(view.canSkip, "there is no item to skip yet")
         // The end of a show with no plan is still the end.
         XCTAssertNil(UpNextTarget.place(try Self.status("show-none"), BingeViewer(), after: after, library: nil))
+    }
+
+    func testAnEpisodeOnDiskAndNotScannedStaysOnTheCardForAFewPolls() throws {
+        let after = UpNextTarget.After(itemId: 6, showId: 1, episode: BingeEpisodeRef(season: 1, episode: 6))
+        var item = Item(id: 8, kind: "episode", title: "Eight")
+        item.seasonNumber = 1
+        item.episodeNumber = 8
+        let library = UpNextTarget(item: item, showId: 1, context: nil, playable: true, after: after)
+        var waiting = Item(id: -100_007, kind: "episode", title: "")
+        waiting.seasonNumber = 1
+        waiting.episodeNumber = 7
+        // Episode 7 is `ready` in the fixture: imported, not in the library.
+        let status = try Self.status("show-member-active")
+        var card = UpNextTarget(item: waiting, showId: 1, context: nil, playable: false, after: after, missing: true)
+        for _ in 0..<UpNextTarget.landingPolls {
+            card = try XCTUnwrap(card.refreshed(status, BingeViewer(), library: library))
+            XCTAssertTrue(card.missing, "episode 8 must not start while 7 lands")
+        }
+        let given = try XCTUnwrap(card.refreshed(status, BingeViewer(), library: library))
+        XCTAssertEqual(given.item.id, 8, "it never landed")
     }
 
     func testTheNewSharedRowsAreAmongTheExpectations() throws {

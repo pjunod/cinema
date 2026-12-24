@@ -155,7 +155,7 @@ test("Skip skips for the plan and moves the card to the following episode", asyn
 test("the shared cases say when the plan knows an episode the library does not", () => {
   const h = harness();
   for (const row of fixture("expected").up_next_missing) {
-    const got = h.ctx.bingeUpNextMissing(fixture(row.show), h.ctx.ME, row.after, row.library);
+    const got = h.ctx.bingeUpNextMissing(fixture(row.show), h.ctx.ME, row.after, row.library, row.landing);
     assert.deepEqual(got && {...got}, row.missing, row.name);
   }
 });
@@ -184,6 +184,53 @@ test("at the library's last episode the card names the one still downloading, an
   h.tick(10);
   await flush();
   assert.deepEqual(h.opened, ["8"]);
+});
+
+const withState = (state) => {
+  const status = fixture("show-member-active");
+  status.episodes.find(e => e.season === 1 && e.episode === 9).state = state;
+  return status;
+};
+
+test("an episode on disk that is not scanned yet stays on the card until it is", async () => {
+  const h = harness({status: withState("downloading")});
+  let library = Object.assign(episode(10, 1, 10), {after: ended(1, 8)});
+  h.ctx.resolvePreparedNextEpisode = async () => library;
+  h.ctx.resolveNextEpisodePage = async () => library;
+  assert.equal(await h.ctx.showUpNextAtEnd({}), true);
+  await flush();
+  const el = h.host.children[0];
+  assert.match(el.html, /S1 E9</);
+  h.ctx.bingeShow = async () => withState("ready");
+  h.tick(30);
+  await flush(); await flush();
+  assert.match(el.html, /S1 E9</, "imported, not scanned: episode 10 must not start");
+  assert.equal(h.card().countdown, null);
+  library = episode(9, 1, 9);
+  h.tick(30);
+  await flush(); await flush();
+  assert.match(el.html, /S1 E9 · Episode 9/);
+  assert.match(el.html, /Up next in 10/);
+});
+
+test("an episode that never lands gives way to the library's next, or ends the card", async () => {
+  for (const at of [10, null]) {
+    const h = harness({status: withState("downloading")});
+    const library = at && Object.assign(episode(at, 1, at), {after: ended(1, 8)});
+    h.ctx.resolvePreparedNextEpisode = async () => library;
+    h.ctx.resolveEndedEpisode = async () => ended(1, 8);
+    h.ctx.resolveNextEpisodePage = async () => library;
+    assert.equal(await h.ctx.showUpNextAtEnd({}), true);
+    await flush();
+    h.ctx.bingeShow = async () => {
+      const status = withState("ready");
+      status.episodes = status.episodes.filter(e => e.season === 1 && e.episode <= 9);
+      return status;
+    };
+    for (let poll = 0; poll < 5; poll++) { h.tick(30); await flush(); await flush(); }
+    if (at) assert.match(h.host.children[0].html, /S1 E10/);
+    else assert.equal(h.card(), null);
+  }
 });
 
 test("the end of a show with no plan, or a plan read that never answers, raises no card", async () => {

@@ -28,6 +28,12 @@ let UP_NEXT=null;
 const UP_NEXT_COMPACT_PX=480;
 /** How long the end of the library's episodes waits for the plan's read. */
 const UP_NEXT_PLAN_WAIT_MS=3000;
+/**
+ * How many polls the card keeps naming an episode Curator has on disk and the
+ * library still does not list. It is usually scanned within one; it never is
+ * when its file is filed under another episode.
+ */
+const UP_NEXT_LANDING_POLLS=4;
 
 /** The show an episode page belongs to. @param {any} page */
 function upNextShowId(page){
@@ -43,12 +49,14 @@ function upNextFacts(page){
 }
 /**
  * Put the right episode on the card: the one the plan is still fetching, or
- * the library's. Returns the page, null when there is neither.
+ * the library's. Returns the page, null when there is neither. `shown` is
+ * the page on the card now, which may be landing.
  * @param {any} status @param {any} after @param {any} library @param {any} [shown]
  */
 function upNextPlace(status,after,library,shown=null){
-  const gap=after?bingeUpNextMissing(status,ME,after,library?upNextFacts(library):null):null;
-  if(!gap)return library||shown;
+  const landing=shown&&shown.missing&&(shown.landed||0)<=UP_NEXT_LANDING_POLLS?upNextFacts(shown):null;
+  const gap=after?bingeUpNextMissing(status,ME,after,library?upNextFacts(library):null,landing):null;
+  if(!gap)return library;
   if(shown&&shown.missing&&shown.item.season_number===gap.season&&shown.item.episode_number===gap.episode)return shown;
   return {id:null,missing:true,playable:null,ancestors:[],
     item:{kind:"episode",title:"",season_number:gap.season,episode_number:gap.episode}};
@@ -136,7 +144,7 @@ function openUpNext(page,continuation,after=null){
   host.appendChild(el);
   const showId=upNextShowId(page)??(after?after.showId:null);
   const status=showId!=null?bingeCached(showId):null, library=page.missing?null:page;
-  const card={el,page:upNextPlace(status,after,library,page),library,after,continuation,showId,status,
+  const card={el,page:upNextPlace(status,after,library,page)||page,library,after,continuation,showId,status,
     countdown:null,error:"",ticks:0,timer:0,busy:false,state:""};
   UP_NEXT=card;
   upNextRender(card,true);
@@ -209,7 +217,12 @@ async function upNextRefresh(card,force){
     // A Skip may have moved the card on while this was reading.
     if(card.page===shown){
       if(page&&(shown.missing||page.id===shown.id))card.library=page;
-      card.page=upNextPlace(card.status,card.after,card.library,card.page);
+      if(force&&shown.missing&&bingeOnDisk(bingeEpisodeState(card.status,shown.item.season_number,shown.item.episode_number)))
+        shown.landed=(shown.landed||0)+1;
+      const place=upNextPlace(card.status,card.after,card.library,shown);
+      // Nothing is coming after all: the episode ends as it would have.
+      if(!place&&card.status){ closeUpNext(true); return; }
+      card.page=place||shown;
     }
     upNextRender(card);
   }catch(error){ /* the card stays as it was */ }

@@ -50,7 +50,7 @@ outbox row in the statement that writes the progress or the mark, on SQLite
 and Hiqlite, so Plex marks and coalesced Jellyfin finals are sent too. A Plex
 `/:/scrobble` or `/:/unscrobble` is a manual mark, so it is sent with
 `source: mark`. A Trakt or sharing import only raises the markers and sends
-nothing. `unwatched` comes only from a manual unmark.
+nothing. `unwatched` comes only from a manual unmark, or from taking a skip back.
 
 - **Order.** The claim skips a row while an earlier row for the same
   `(user_id, show)` is pending. So a bulk mark of a show drains one row per
@@ -453,9 +453,12 @@ These are the frames of the UI proposal:
 3. **Up next.** Ready (countdown), almost ready (countdown held), not
    available yet, or waiting on the group. The library learns of an episode
    only when its file is scanned, so the plan's `episodes` say when one after
-   the library's last (or, for a member, in a gap before its next) is still on
-   its way. The card names that one, with no Skip until it has an item, and
-   becomes the library's episode when it lands. The library's own next episode
+   the library's last is not here yet, or, for an active member, one in a gap
+   before its next is downloading, searched for or waiting for space. The card
+   names that one, with no Skip until it has an item, and becomes the library's
+   episode when it lands. Once its file is on disk in Curator the card waits 4
+   polls (2 minutes) for the scan, then gives way to the library's next, or
+   closes: the file may be filed under another episode. The library's own next episode
    never waits for that read; the end of the library waits 3 s at most.
 4. **Home rail, "Binging".** The signed-in user's plans, their invitations,
    and the plans the owner opened that they may join.

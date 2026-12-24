@@ -18,8 +18,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tv.plurx.app.ui.UP_NEXT_LANDING_POLLS
 import tv.plurx.app.ui.UpNextAfter
+import tv.plurx.app.ui.UpNextTarget
 import tv.plurx.app.ui.upNextPlace
+import tv.plurx.app.ui.upNextRefreshed
 import retrofit2.HttpException
 import retrofit2.Response
 import retrofit2.http.DELETE
@@ -118,7 +121,7 @@ class BingeTest {
         assertTrue(rows.isNotEmpty())
         for (row in rows) {
             val got = bingeUpNextMissing(
-                fixture(row.getValue("show").jsonPrimitive.content), viewer, ref(row["after"]), ref(row["library"]),
+                fixture(row.getValue("show").jsonPrimitive.content), viewer, ref(row["after"]), ref(row["library"]), ref(row["landing"]),
             )
             assertEquals(row.getValue("name").jsonPrimitive.content, ref(row["missing"]), got)
         }
@@ -136,6 +139,20 @@ class BingeTest {
         assertEquals(62, view.pct)
         assertFalse("there is no item to skip yet", view.canSkip)
         assertNull(upNextPlace(fixture("show-none"), viewer, after, library = null))
+    }
+
+    @Test
+    fun anEpisodeOnDiskAndNotScannedStaysOnTheCardForAFewPolls() {
+        // Episode 7 is `ready` in the fixture: imported, not in the library.
+        val status = fixture("show-member-active")
+        val after = UpNextAfter(itemId = 6, showId = 1, season = 1, episode = 6)
+        val library = UpNextTarget(Item(id = 8, kind = "episode", title = "Eight", season_number = 1, episode_number = 8), 1, null, after)
+        var card = UpNextTarget(Item(id = -100_007, kind = "episode", title = "", season_number = 1, episode_number = 7), 1, null, after, missing = true)
+        repeat(UP_NEXT_LANDING_POLLS) {
+            card = upNextRefreshed(status, viewer, card, library)!!
+            assertTrue("episode 8 must not start while 7 lands", card.missing)
+        }
+        assertEquals("it never landed", 8L, upNextRefreshed(status, viewer, card, library)?.episode?.id)
     }
 
     @Test

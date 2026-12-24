@@ -364,35 +364,45 @@ function bingeMemberChip(member,me){
   return name;
 }
 
+/** What the plan is getting now. */
+const BINGE_FETCHING=["downloading","searching","waiting_space"];
 /**
  * The episode that comes after `after` in the plan and is not in the library
  * yet, so the Up next card can name it: the library learns of an episode only
  * once its file is scanned. Null when the library's own next is the answer.
  *
  * `library` is the library's next episode, or null at its end. When there is
- * one, only a member is told of an episode before it (the plan is fetching it
- * for them), and never of one Curator already has on disk: a file holding two
- * episodes is one item here. Episodes a member has watched or skipped (before
- * their own next) are passed over.
+ * one, only an active member is told of an episode before it, and only of one
+ * the plan is getting now: anything else would hold up an episode that can
+ * play. One Curator already has on disk is never named, since a file holding
+ * two episodes is one item here, except `landing`: the missing episode the
+ * card already shows, whose file is on disk and about to be scanned. Episodes
+ * a member has watched or skipped (before their own next) are passed over.
  * @param {any} status @param {any} me
  * @param {{season:number, episode:number}|null} after
  * @param {{season:number, episode:number}|null} library
+ * @param {{season:number, episode:number}|null} [landing]
  * @returns {{season:number, episode:number}|null}
  */
-function bingeUpNextMissing(status,me,after,library){
+function bingeUpNextMissing(status,me,after,library,landing=null){
   if(!status||status.supported===false||!Array.isArray(status.episodes)||!after||!(after.season>0))return null;
   if(library&&!(library.season>0))return null;
-  const member=bingeRole(status,me)==="member";
-  if(library&&!member)return null;
+  const active=bingeCanSkip(status,me);
+  if(library&&!active)return null;
+  const mine=bingeRole(status,me)==="member"?bingeOwnMember(status,me):null;
+  if(active&&mine&&!mine.next)return null; // nothing left for them
+  const own=mine?mine.next:null;
   /** @param {any} a @param {any} b */
   const order=(a,b)=>a.season-b.season||a.episode-b.episode;
-  const own=member?(bingeOwnMember(status,me)||{}).next:null;
+  /** @param {any} e */
+  const coming=e=>bingeOnDisk(e)?!!landing&&order(e,landing)===0:!library||BINGE_FETCHING.includes(e.state);
   const next=status.episodes
-    .filter(e=>e&&e.season>0&&order(e,after)>0&&!(own&&order(e,own)<0)
-      &&!(library&&(order(e,library)>=0||e.state==="ready"||e.state==="kept")))
+    .filter(e=>e&&e.season>0&&order(e,after)>0&&!(own&&order(e,own)<0)&&!(library&&order(e,library)>=0)&&coming(e))
     .sort(order)[0];
   return next?{season:next.season,episode:next.episode}:null;
 }
+/** Whether Curator has the episode's file. @param {any} entry */
+function bingeOnDisk(entry){ return !!entry&&(entry.state==="ready"||entry.state==="kept"); }
 
 /**
  * What the Up next card shows for the next episode (PHASE3-PLAN §2.5).

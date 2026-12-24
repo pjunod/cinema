@@ -704,29 +704,37 @@ struct BingeUpNextFacts: Equatable {
 /// once its file is scanned. Nil when the library's own next is the answer.
 ///
 /// `library` is the library's next episode, or nil at its end. When there is
-/// one, only a member is told of an episode before it (the plan is fetching it
-/// for them), and never of one Curator already has on disk: a file holding two
-/// episodes is one item here. Episodes a member has watched or skipped (before
-/// their own next) are passed over.
+/// one, only an active member is told of an episode before it, and only of one
+/// the plan is getting now: anything else would hold up an episode that can
+/// play. One Curator already has on disk is never named, since a file holding
+/// two episodes is one item here, except `landing`: the missing episode the
+/// card already shows, whose file is on disk and about to be scanned. Episodes
+/// a member has watched or skipped (before their own next) are passed over.
 func bingeUpNextMissing(_ status: BingeStatus?, _ viewer: BingeViewer, after: BingeEpisodeRef?,
-                        library: BingeEpisodeRef?) -> BingeEpisodeRef? {
+                        library: BingeEpisodeRef?, landing: BingeEpisodeRef? = nil) -> BingeEpisodeRef? {
     guard let status, !status.isOff, let after, after.season > 0 else { return nil }
     if let library, library.season <= 0 { return nil }
-    let member = bingeRole(status, viewer) == .member
-    if library != nil, !member { return nil }
+    let active = bingeCanSkip(status, viewer)
+    if library != nil, !active { return nil }
+    let mine = bingeRole(status, viewer) == .member ? status.ownMember(viewer) : nil
+    if active, let mine, mine.next == nil { return nil } // nothing left for them
+    let own = mine?.next
     func before(_ a: BingeEpisodeRef, _ b: BingeEpisodeRef) -> Bool { (a.season, a.episode) < (b.season, b.episode) }
-    let own = member ? status.ownMember(viewer)?.next : nil
     return (status.episodes ?? [])
         .filter { entry in
             let ref = BingeEpisodeRef(season: entry.season, episode: entry.episode)
             guard entry.season > 0, before(after, ref) else { return false }
             if let own, before(ref, own) { return false }
-            if let library { return before(ref, library) && entry.state != .ready && entry.state != .kept }
-            return true
+            if let library, !before(ref, library) { return false }
+            if bingeOnDisk(entry) { return ref == landing }
+            return library == nil || [.downloading, .searching, .waitingSpace].contains(entry.state)
         }
         .map { BingeEpisodeRef(season: $0.season, episode: $0.episode) }
         .min(by: before)
 }
+
+/// Whether Curator has the episode's file.
+func bingeOnDisk(_ entry: BingeEpisodeEntry?) -> Bool { entry?.state == .ready || entry?.state == .kept }
 
 struct BingeUpNextView: Equatable {
     enum State: String { case ready, almost, unavailable, group }

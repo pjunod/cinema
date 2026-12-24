@@ -29072,8 +29072,10 @@ async fn binge_routes_start_join_skip_leave_and_end_without_wire_ids() {
             ("binge_end".to_owned(), Some(json!(true))),
             ("binge_join".to_owned(), None),
             ("skipped".to_owned(), None),
+            ("unwatched".to_owned(), None),
         ],
-        "bo left before any drain claimed the join: it went, and no leave"
+        "bo left before any drain claimed the join: it went, and no leave; \
+         the skip taken back is an unwatched"
     );
     for body in &bodies {
         assert!(!body.contains(&paul_wire), "{body}");
