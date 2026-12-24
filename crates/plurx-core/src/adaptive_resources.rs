@@ -405,6 +405,7 @@ struct State {
 /// stalled host cannot age it before the reservation the test makes from it.
 /// Dropping it returns the ledger to the real clock. Hold it across that
 /// reservation only: a newer sample would be later than the held clock.
+/// Holds do not nest: whichever drops first releases the clock for all.
 #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
 #[must_use = "the ledger returns to the real clock when this drops"]
 pub struct HeldCapacitySample {
