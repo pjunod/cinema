@@ -1612,6 +1612,11 @@ async fn rolling_real_put_complete_ts_attaches_exact_new_owner() {
         .put_setting(keys::HLS_READRATE, "1")
         .await
         .expect("paced");
+    store
+        // The default burst would read this whole short source unpaced.
+        .put_setting(keys::HLS_BURST_SECS, "0")
+        .await
+        .expect("no burst");
     let work = crate::test_tempdir().expect("work");
     let manager = Arc::new(TranscodeManager::new(
         Arc::clone(&store),
@@ -2733,6 +2738,11 @@ async fn rolling_retained_transcode_resolves_before_full_software_and_scratch_ad
         .put_setting(keys::HLS_READRATE, "1")
         .await
         .expect("paced");
+    store
+        // The default burst would read this whole short source unpaced.
+        .put_setting(keys::HLS_BURST_SECS, "0")
+        .await
+        .expect("no burst");
     let work = crate::test_tempdir().expect("work");
     let manager = Arc::new(TranscodeManager::new(
         Arc::clone(&store),
