@@ -1,0 +1,131 @@
+{
+  "matched": true,
+  "plan_id": 41,
+  "state": "active",
+  "waiting": null,
+  "requested_by": {
+    "user_id": 3,
+    "user": "sam"
+  },
+  "approver": "Paul",
+  "lookahead": 3,
+  "keep_after": 1,
+  "pause_days": 21,
+  "lead": {
+    "season": 1,
+    "episode": 7
+  },
+  "trail": {
+    "season": 1,
+    "episode": 5
+  },
+  "members": [
+    {
+      "user_id": 2,
+      "user": "mia",
+      "state": "active",
+      "next": {
+        "season": 1,
+        "episode": 7
+      },
+      "pauses_at": 1765772800
+    },
+    {
+      "user_id": 3,
+      "user": "sam",
+      "state": "active",
+      "next": {
+        "season": 1,
+        "episode": 6
+      },
+      "pauses_at": null
+    },
+    {
+      "user_id": null,
+      "user": "guest",
+      "state": "active",
+      "next": {
+        "season": 1,
+        "episode": 5
+      },
+      "pauses_at": null
+    }
+  ],
+  "episodes": [
+    {
+      "season": 1,
+      "episode": 4,
+      "state": "offloaded"
+    },
+    {
+      "season": 1,
+      "episode": 5,
+      "state": "kept",
+      "reason": "keep_after"
+    },
+    {
+      "season": 1,
+      "episode": 6,
+      "state": "kept",
+      "reason": "waiting_for",
+      "waiting_for": [
+        3,
+        null
+      ]
+    },
+    {
+      "season": 1,
+      "episode": 7,
+      "state": "ready"
+    },
+    {
+      "season": 1,
+      "episode": 8,
+      "state": "downloading",
+      "progress": 0.62
+    },
+    {
+      "season": 1,
+      "episode": 9,
+      "state": "searching"
+    },
+    {
+      "season": 1,
+      "episode": 10,
+      "state": "not_in_window"
+    },
+    {
+      "season": 2,
+      "episode": 1,
+      "state": "not_aired",
+      "air_date": "2027-01-08"
+    }
+  ],
+  "supported": true,
+  "show": 100,
+  "me": 2,
+  "local": {
+    "starting": [],
+    "asked": [],
+    "joined": [
+      41
+    ],
+    "leaving": [],
+    "invitations": [],
+    "invited": [
+      {
+        "id": "inv-9",
+        "show": 100,
+        "invitee": 4,
+        "plan_id": 41,
+        "created_at": 1765500000
+      }
+    ],
+    "skips": [
+      {
+        "episode": 1110,
+        "at": 1765550000
+      }
+    ]
+  }
+}

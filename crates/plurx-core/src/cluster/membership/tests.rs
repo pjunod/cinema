@@ -1688,63 +1688,167 @@ fn k06_direct_activation_phase_precedes_clock_refusal_before_and_after_capture()
     }
 }
 
-async fn delayed_activation_settlement_fixture(direct_phase: bool) {
-    use crate::cluster::migration::{select_daemon_store_observing, StartupClockObserver};
+/// Every voter repeats its schema work on each start. A schema change there
+/// makes every node recompile each cached write inside its serial apply.
+#[test]
+fn a_same_build_restart_leaves_the_replicated_schema_alone() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(8 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .expect("restart fixture runtime")
+                .block_on(Box::pin(same_build_restart_fixture()));
+        })
+        .expect("restart fixture thread")
+        .join()
+        .expect("restart fixture");
+}
 
-    struct SingletonObserver;
-    impl StartupClockObserver for SingletonObserver {
-        fn start(
-            &self,
-            manager: MembershipManager,
-            node: String,
-        ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), crate::error::StoreError>> + Send + '_>>
-        {
-            Box::pin(async move {
-                let roster = manager
-                    .clock_peers()
-                    .await
-                    .map_err(|error| crate::error::StoreError::Database(error.to_string()))?;
-                let applied = roster.membership.as_ref().expect("actual singleton watch");
-                assert_eq!(applied.members, BTreeSet::from([applied.local_node]));
-                assert_eq!(applied.voters, applied.members);
-                assert!(roster.peers.is_empty());
-                let nonce = uuid::Uuid::now_v7().to_string();
-                let body = b"signed singleton route control, not a remote clock sample";
-                let path = "/_internal/v1/clock";
-                let signature = manager
-                    .sign_internal_peer_response(&node, &nonce, path, body)
-                    .expect("actual signing manager");
-                let message = internal_peer_response_message(&node, &node, &nonce, path, body)
-                    .expect("exact signed message");
-                let decoded = hex::decode(&signature).expect("actual signature bytes");
-                assert!(manager
-                    .activity_signature_is_valid(&node, &message, &decoded)
-                    .await
-                    .expect("actual durable signing-key verification"));
-                let changed =
-                    internal_peer_response_message(&node, &node, &nonce, path, b"changed")
-                        .expect("changed signed message");
-                assert!(!manager
-                    .activity_signature_is_valid(&node, &changed, &decoded)
-                    .await
-                    .expect("changed body refuses signature"));
-                // A singleton has no peer HTTP exchange. Never relabel
-                // self-signing as an authorized learner/peer route.
-                assert!(!manager
-                    .authorize_internal_peer_member_response(
-                        &node, &node, &nonce, path, body, &signature,
-                    )
-                    .await
-                    .expect("self-relay authorization refuses"));
-                let guard = manager.clock_guard();
-                let round = guard
-                    .roster_for_peer_directory(&roster)
-                    .expect("proved actual singleton roster");
-                assert!(guard.publish(round, BTreeMap::new()));
-                Ok(())
-            })
-        }
+async fn same_build_restart_fixture() {
+    async fn count(client: &Client, sql: &'static str) -> i64 {
+        client
+            .query_consistent_map::<CountRow, _>(sql, params!())
+            .await
+            .expect("catalog read")[0]
+            .count
     }
+    const COOKIE: &str = "SELECT schema_version AS count FROM pragma_schema_version";
+    const STALE: &str = "SELECT COUNT(*) AS count FROM sqlite_master \
+         WHERE name = 'cluster_operation_lease_heartbeat_expiry' AND sql LIKE '%SELECT 1; END'";
+
+    let root = tempfile::tempdir().expect("restart fixture directory");
+    let (config, _http_origin) = owned_singleton_config(root.path());
+    drop(crate::store::SqliteStore::open(&root.path().join("plurx.db")).expect("source schema"));
+    let selected = Box::pin(crate::cluster::migration::select_daemon_store_observing(
+        &config,
+        Some(&SingletonObserver),
+    ))
+    .await
+    .expect("replicated singleton");
+    let client = selected.local_client().expect("local client");
+    let manager = selected.membership_manager();
+    let telemetry = root.path().join("restart-telemetry.db");
+
+    let installed = count(&client, COOKIE).await;
+    for _ in 0..2 {
+        drop(
+            Box::pin(crate::store::HiqliteAuthStore::open_or_migrate(
+                client.clone(),
+                &telemetry,
+            ))
+            .await
+            .expect("store schema work of a restart"),
+        );
+        assert_eq!(count(&client, COOKIE).await, installed, "store restart");
+        manager
+            .install_membership_schema_only_admitted(None)
+            .await
+            .expect("membership schema work of a restart");
+        assert_eq!(
+            count(&client, COOKIE).await,
+            installed,
+            "membership restart"
+        );
+    }
+
+    // Another release's text under the same name is still replaced.
+    for sql in [
+        "DROP TRIGGER cluster_operation_lease_heartbeat_expiry",
+        "CREATE TRIGGER cluster_operation_lease_heartbeat_expiry \
+         BEFORE UPDATE OF last_seen_at ON cluster_nodes BEGIN SELECT 1; END",
+    ] {
+        client
+            .execute(sql, params!())
+            .await
+            .expect("older trigger text");
+    }
+    assert_eq!(count(&client, STALE).await, 1);
+    manager
+        .install_membership_schema_only_admitted(None)
+        .await
+        .expect("replace the older trigger");
+    assert_eq!(count(&client, STALE).await, 0);
+    for (name, create) in REPLACED_MEMBERSHIP_TRIGGERS {
+        let rows = client
+            .query_consistent_map::<CountRow, _>(
+                "SELECT COUNT(*) AS count FROM sqlite_master \
+                 WHERE type = 'trigger' AND name = $1 AND sql = $2",
+                params!(name, create.replacen("IF NOT EXISTS ", "", 1)),
+            )
+            .await
+            .expect("installed trigger text");
+        assert_eq!(rows[0].count, 1, "{name}");
+    }
+    assert_eq!(
+        manager
+            .outdated_membership_triggers()
+            .await
+            .expect("catalog read"),
+        Vec::<&str>::new()
+    );
+    selected.shutdown().await.expect("restart fixture shutdown");
+}
+
+struct SingletonObserver;
+impl crate::cluster::migration::StartupClockObserver for SingletonObserver {
+    fn start(
+        &self,
+        manager: MembershipManager,
+        node: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), crate::error::StoreError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let roster = manager
+                .clock_peers()
+                .await
+                .map_err(|error| crate::error::StoreError::Database(error.to_string()))?;
+            let applied = roster.membership.as_ref().expect("actual singleton watch");
+            assert_eq!(applied.members, BTreeSet::from([applied.local_node]));
+            assert_eq!(applied.voters, applied.members);
+            assert!(roster.peers.is_empty());
+            let nonce = uuid::Uuid::now_v7().to_string();
+            let body = b"signed singleton route control, not a remote clock sample";
+            let path = "/_internal/v1/clock";
+            let signature = manager
+                .sign_internal_peer_response(&node, &nonce, path, body)
+                .expect("actual signing manager");
+            let message = internal_peer_response_message(&node, &node, &nonce, path, body)
+                .expect("exact signed message");
+            let decoded = hex::decode(&signature).expect("actual signature bytes");
+            assert!(manager
+                .activity_signature_is_valid(&node, &message, &decoded)
+                .await
+                .expect("actual durable signing-key verification"));
+            let changed = internal_peer_response_message(&node, &node, &nonce, path, b"changed")
+                .expect("changed signed message");
+            assert!(!manager
+                .activity_signature_is_valid(&node, &changed, &decoded)
+                .await
+                .expect("changed body refuses signature"));
+            // A singleton has no peer HTTP exchange. Never relabel
+            // self-signing as an authorized learner/peer route.
+            assert!(!manager
+                .authorize_internal_peer_member_response(
+                    &node, &node, &nonce, path, body, &signature,
+                )
+                .await
+                .expect("self-relay authorization refuses"));
+            let guard = manager.clock_guard();
+            let round = guard
+                .roster_for_peer_directory(&roster)
+                .expect("proved actual singleton roster");
+            assert!(guard.publish(round, BTreeMap::new()));
+            Ok(())
+        })
+    }
+}
+
+async fn delayed_activation_settlement_fixture(direct_phase: bool) {
+    use crate::cluster::migration::select_daemon_store_observing;
 
     let root = tempfile::tempdir().expect("owned activation directory");
     let (config, _http_origin) = owned_singleton_config(root.path());
@@ -3904,6 +4008,45 @@ fn cache_admin_exclusion_is_separate_rolling_safe_and_capability_v4() {
     ] {
         assert!(trigger.contains("cluster_cache_admin_revocation_lease_intents"));
     }
+}
+
+/// The startup wait reads this count from the node's own replica before its
+/// first heartbeat. A replica that has replayed only part of the schema, as a
+/// voter restarted onto a newer binary has, must count what is still missing.
+#[test]
+fn a_replica_missing_part_of_the_membership_schema_is_not_ready_for_a_heartbeat() {
+    let missing = |connection: &rusqlite::Connection| {
+        connection
+            .query_row(&super::missing_membership_schema_sql(), [], |row| {
+                row.get::<_, i64>("count")
+            })
+            .expect("missing membership schema count")
+    };
+    let connection = rusqlite::Connection::open_in_memory().expect("replica");
+    let tables = MEMBERSHIP_SCHEMA
+        .iter()
+        .filter(|sql| sql.trim_start().starts_with("CREATE TABLE"))
+        .count();
+    let columns = super::MEMBERSHIP_ADDITIVE_COLUMNS.len();
+    assert_eq!(missing(&connection), (tables + columns) as i64);
+
+    // Only the tables and columns: the guards also name tables outside this
+    // schema.
+    for statement in super::membership_schema_for_restore_fixture()
+        .into_iter()
+        .filter(|sql| sql.starts_with("CREATE TABLE") || sql.starts_with("ALTER TABLE"))
+    {
+        connection.execute_batch(statement).expect(statement);
+    }
+    assert_eq!(missing(&connection), 0, "a complete replica never waits");
+
+    connection
+        .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE cluster_node_maintenance;")
+        .expect("drop the table the first heartbeat reads");
+    assert_eq!(missing(&connection), 1);
+    connection
+        .query_row(super::NODE_MAINTENANCE_COUNT_SQL, ["node-a"], |_| Ok(()))
+        .expect_err("the first heartbeat's own read fails on this replica");
 }
 
 #[test]
@@ -10912,12 +11055,13 @@ mod adaptive_outage_regressions {
                 let mut blocked = claim_input(selected.store.as_ref(), &node).await;
                 blocked.context.now_ms = lease.expires_at_unix_ms + 1;
                 assert!(blocked.context.now_ms < blocked.binding.original_deadline_ms);
-                assert!(
+                assert_eq!(
                     selected
                         .store
                         .claim_adaptive_attempt(&blocked)
                         .await
-                        .is_err(),
+                        .expect("M4 original Store and outage fixture operation"),
+                    AttemptMutation::Refused(attempts::AttemptRefusal::WorkerFenced),
                     "future origin time cannot bypass a present row"
                 );
                 let other = claim_input(selected.store.as_ref(), "independent-worker").await;

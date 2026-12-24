@@ -287,7 +287,7 @@
                 .extensions()
                 .get::<crate::http::error::ApiErrorCode>()
                 .expect("typed control error")
-                .0,
+                .code(),
             "control_unavailable"
         );
         let bytes = axum::body::to_bytes(response.into_body(), 4096)

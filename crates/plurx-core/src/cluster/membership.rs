@@ -614,6 +614,23 @@ const BACKFILL_LIVE_TV_ACTIVATION_SQL: &str =
      SELECT 1, CASE WHEN EXISTS (SELECT 1 FROM settings \
          WHERE key = 'live_tv.enabled' AND value = '1') THEN 1 ELSE 0 END \
      ON CONFLICT(singleton) DO UPDATE SET enabled = excluded.enabled";
+/// Triggers an earlier release installed under the same name with other text.
+/// The delete guard's d0 candidate aborted instead of ignoring an unproved
+/// delete; replacing it lets a legacy heartbeat reach the expiry trigger.
+const REPLACED_MEMBERSHIP_TRIGGERS: [(&str, &str); 3] = [
+    (
+        "cluster_operation_lease_heartbeat_expiry",
+        EXPIRE_OPERATION_LEASE_FROM_HEARTBEAT_SQL,
+    ),
+    (
+        "cluster_operation_lease_delete_intent_guard",
+        REQUIRE_OPERATION_LEASE_DELETE_INTENT_SQL,
+    ),
+    (
+        "cluster_cache_admin_lease_heartbeat_expiry",
+        EXPIRE_CACHE_ADMIN_LEASE_FROM_HEARTBEAT_SQL,
+    ),
+];
 const EXPIRE_OPERATION_LEASE_FROM_HEARTBEAT_SQL: &str =
     "CREATE TRIGGER IF NOT EXISTS cluster_operation_lease_heartbeat_expiry \
      BEFORE UPDATE OF last_seen_at ON cluster_nodes \
@@ -1099,6 +1116,30 @@ const MEMBERSHIP_SCHEMA: &[&str] = &[
     MARK_LEGACY_NODE_HEARTBEAT_DURING_REMOVAL_SQL,
     MARK_LEGACY_NODE_FINALIZE_DURING_REMOVAL_SQL,
 ];
+
+/// How many membership tables and additive columns this replica lacks.
+/// Derived from the installed schema, so a new table is covered without
+/// another list to keep in step.
+fn missing_membership_schema_sql() -> String {
+    let tables = MEMBERSHIP_SCHEMA
+        .iter()
+        .filter_map(|sql| sql.strip_prefix("CREATE TABLE IF NOT EXISTS "))
+        .filter_map(|rest| rest.split([' ', '(']).next())
+        .map(|name| {
+            format!("NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='{name}')")
+        });
+    let columns = MEMBERSHIP_ADDITIVE_COLUMNS.iter().map(|column| {
+        format!(
+            "NOT EXISTS(SELECT 1 FROM pragma_table_info('{}') WHERE name='{}')",
+            column.table, column.column
+        )
+    });
+    let terms = tables
+        .chain(columns)
+        .map(|term| format!("({term})"))
+        .collect::<Vec<_>>();
+    format!("SELECT {} AS count", terms.join(" + "))
+}
 
 /// The membership schema a voter installs at boot, for offline restore
 /// fixtures that need the production tables and triggers without a cluster.
@@ -5465,6 +5506,12 @@ impl MembershipManager {
         } else {
             manager.require_membership_schema().await?;
         }
+        manager
+            .wait_for_local_membership_schema(
+                inner,
+                tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+            )
+            .await?;
         manager.require_clock_observation_identity().await?;
         manager.publish_activity_signing_key().await?;
         manager.refresh_activity_public_keys().await?;
@@ -5582,6 +5629,8 @@ impl MembershipManager {
             // idempotent reconciliation, not a new acquisition to regate.
             self.backfill_removed_job_owner_fences().await?;
         }
+        self.wait_for_local_membership_schema(inner, original.deadline)
+            .await?;
         self.commit_heartbeat_admitted(inner, Some(original))
             .await?;
         // These immutable metadata publications already established clock
@@ -5725,6 +5774,11 @@ impl MembershipManager {
             // one it understands, so it takes the read and refuses on a
             // mismatch rather than skipping the question.
             self.require_learner_schema().await?;
+            self.wait_for_local_membership_schema(
+                inner,
+                tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+            )
+            .await?;
         } else {
             self.install_membership_schema().await?;
         }
@@ -5751,6 +5805,57 @@ impl MembershipManager {
             return Err(MembershipError::Incompatible);
         }
         Ok(())
+    }
+
+    /// Wait until this replica has applied the membership schema that the
+    /// first heartbeat reads locally.
+    ///
+    /// The installs above commit through the leader, and a consistent read is
+    /// answered by it, so neither says this follower has replayed them. A
+    /// voter restarted onto a newer binary could therefore run its first local
+    /// read before its own replica had the table, and startup failed with
+    /// `no such table: cluster_node_maintenance`. A replica that already has
+    /// the schema passes on the first read, however far behind it is.
+    async fn wait_for_local_membership_schema(
+        &self,
+        inner: &ReplicatedMembership,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), MembershipError> {
+        let sql = missing_membership_schema_sql();
+        let mut metrics = inner.local_metrics.clone();
+        loop {
+            // Sampled before the read, so an apply that lands between the
+            // two wakes the wait below instead of being missed.
+            let observed = metrics.snapshot().last_applied_index;
+            let missing = inner
+                .client
+                .query_map::<CountRow, _>(
+                    "wait_for_local_membership_schema",
+                    sql.clone(),
+                    params!(),
+                )
+                .await?
+                .first()
+                .map(|row| row.count);
+            if missing == Some(0) {
+                return Ok(());
+            }
+            let applied = tokio::time::timeout_at(deadline, async {
+                while metrics.snapshot().last_applied_index == observed {
+                    if !metrics.wait_for_change().await {
+                        return false;
+                    }
+                }
+                true
+            })
+            .await
+            .unwrap_or(false);
+            if !applied {
+                return Err(MembershipError::Internal(
+                    "this node's replica has not applied the membership schema yet".into(),
+                ));
+            }
+        }
     }
 
     async fn require_membership_schema(&self) -> Result<(), MembershipError> {
@@ -5875,6 +5980,33 @@ impl MembershipManager {
         )))
     }
 
+    /// The replaceable triggers installed with other text than this binary's.
+    ///
+    /// Only these are dropped. Any schema change makes every node recompile
+    /// each cached write inside its serial apply, so a restart that has
+    /// nothing to replace must not make one.
+    async fn outdated_membership_triggers(&self) -> Result<Vec<&'static str>, MembershipError> {
+        let inner = self.replicated_inner()?;
+        let mut outdated = Vec::new();
+        for (name, create) in REPLACED_MEMBERSHIP_TRIGGERS {
+            let rows = inner
+                .client
+                // authority: the committed catalog decides whether the trigger is replaced.
+                .query_consistent_map::<CountRow, _>(
+                    "outdated_membership_triggers",
+                    "SELECT COUNT(*) AS count FROM sqlite_master \
+                     WHERE type = 'trigger' AND name = $1 AND sql <> $2",
+                    // SQLite stores the statement without IF NOT EXISTS.
+                    params!(name, create.replacen("IF NOT EXISTS ", "", 1)),
+                )
+                .await?;
+            if rows.first().is_some_and(|row| row.count > 0) {
+                outdated.push(name);
+            }
+        }
+        Ok(outdated)
+    }
+
     async fn install_membership_schema_only(&self) -> Result<(), MembershipError> {
         self.install_membership_schema_only_admitted(None).await
     }
@@ -5906,82 +6038,70 @@ impl MembershipManager {
         if let Some(original) = original {
             original.revalidate()?;
         }
+        let mut statements = self
+            .outdated_membership_triggers()
+            .await?
+            .into_iter()
+            .map(|name| (format!("DROP TRIGGER IF EXISTS {name}"), params!()))
+            .collect::<Vec<_>>();
+        if let Some(original) = original {
+            original.revalidate()?;
+        }
+        statements.extend(vec![
+            (RETIRE_RESTORED_REMOVAL_ATTEMPTS_SQL.to_owned(), params!()),
+            (RETIRE_RESTORED_REMOVALS_SQL.to_owned(), params!()),
+            (BACKFILL_REMOVAL_ATTEMPT_REFS_SQL.to_owned(), params!()),
+            (REQUIRE_REMOVAL_INTENT_SQL.to_owned(), params!()),
+            (REQUIRE_LEARNER_JOIN_INTENT_SQL.to_owned(), params!()),
+            (
+                EXPIRE_OPERATION_LEASE_FROM_HEARTBEAT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_OPERATION_LEASE_INSERT_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_OPERATION_LEASE_UPDATE_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_OPERATION_LEASE_DELETE_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_CACHE_ADMIN_LEASE_INSERT_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_CACHE_ADMIN_LEASE_UPDATE_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_CACHE_ADMIN_LEASE_DELETE_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                EXPIRE_CACHE_ADMIN_LEASE_FROM_HEARTBEAT_SQL.to_owned(),
+                params!(),
+            ),
+            (BACKFILL_LIVE_TV_ACTIVATION_SQL.to_owned(), params!()),
+            (
+                MIRROR_LIVE_TV_ACTIVATION_ON_INSERT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                MIRROR_LIVE_TV_ACTIVATION_ON_UPDATE_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                MIRROR_LIVE_TV_ACTIVATION_ON_DELETE_SQL.to_owned(),
+                params!(),
+            ),
+        ]);
         inner
             .client
-            .txn(
-                "install_membership_schema_only_admitted",
-                vec![
-                    (RETIRE_RESTORED_REMOVAL_ATTEMPTS_SQL.to_owned(), params!()),
-                    (RETIRE_RESTORED_REMOVALS_SQL.to_owned(), params!()),
-                    (BACKFILL_REMOVAL_ATTEMPT_REFS_SQL.to_owned(), params!()),
-                    (REQUIRE_REMOVAL_INTENT_SQL.to_owned(), params!()),
-                    (REQUIRE_LEARNER_JOIN_INTENT_SQL.to_owned(), params!()),
-                    (
-                        "DROP TRIGGER IF EXISTS cluster_operation_lease_heartbeat_expiry"
-                            .to_owned(),
-                        params!(),
-                    ),
-                    (
-                        EXPIRE_OPERATION_LEASE_FROM_HEARTBEAT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_OPERATION_LEASE_INSERT_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_OPERATION_LEASE_UPDATE_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        // Replace the aborting d0 candidate trigger atomically:
-                        // the compatibility guard below still refuses every
-                        // unproved mutation, but lets a legacy heartbeat advance
-                        // to the trusted UPDATE-owned expiry path.
-                        "DROP TRIGGER IF EXISTS cluster_operation_lease_delete_intent_guard"
-                            .to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_OPERATION_LEASE_DELETE_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_CACHE_ADMIN_LEASE_INSERT_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_CACHE_ADMIN_LEASE_UPDATE_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_CACHE_ADMIN_LEASE_DELETE_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        "DROP TRIGGER IF EXISTS cluster_cache_admin_lease_heartbeat_expiry"
-                            .to_owned(),
-                        params!(),
-                    ),
-                    (
-                        EXPIRE_CACHE_ADMIN_LEASE_FROM_HEARTBEAT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (BACKFILL_LIVE_TV_ACTIVATION_SQL.to_owned(), params!()),
-                    (
-                        MIRROR_LIVE_TV_ACTIVATION_ON_INSERT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        MIRROR_LIVE_TV_ACTIVATION_ON_UPDATE_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        MIRROR_LIVE_TV_ACTIVATION_ON_DELETE_SQL.to_owned(),
-                        params!(),
-                    ),
-                ],
-            )
+            .txn("install_membership_schema_only_admitted", statements)
             .await?
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
@@ -6034,6 +6154,11 @@ impl MembershipManager {
 
     async fn install_membership_schema(&self) -> Result<(), MembershipError> {
         self.install_membership_schema_only().await?;
+        self.wait_for_local_membership_schema(
+            self.replicated_inner()?,
+            tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+        )
+        .await?;
         self.backfill_removed_job_owner_fences().await?;
         self.heartbeat().await?;
         if let Err(error) = self.refresh_membership_metrics().await {
@@ -7124,6 +7249,18 @@ impl MembershipManager {
                 params!(
                     inner.identity.node_id.as_str(),
                     crate::store::dv_title_jobs::FEL_REQUALIFICATION_CAPABILITY,
+                    now
+                ),
+            ),
+            (
+                "INSERT INTO cluster_node_capabilities \
+                     (node_id, capability, last_seen_at) VALUES ($1, $2, $3) \
+                     ON CONFLICT(node_id, capability) DO UPDATE SET \
+                       last_seen_at = excluded.last_seen_at"
+                    .to_owned(),
+                params!(
+                    inner.identity.node_id.as_str(),
+                    crate::store::binge::BINGE_CAPABILITY,
                     now
                 ),
             ),

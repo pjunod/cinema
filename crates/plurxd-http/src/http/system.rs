@@ -49,6 +49,10 @@ pub struct ServerInfo {
     pub node_id: String,
     /// True when discovery publishes one record per configured cluster node.
     pub cluster_advertisement: bool,
+    /// The `cluster.present_nodes` switch: whether Plex-family clients are
+    /// shown each cluster node rather than the one server they form. It has
+    /// no effect on a server outside a cluster.
+    pub present_nodes: bool,
     /// Explicit cluster configuration or a persisted network member.
     pub cluster_enabled: bool,
     pub uptime_seconds: u64,
@@ -90,11 +94,14 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
     let name = configured_server_name(&state).await?;
     let setup_required = state.store.count_users().await? == 0;
     let android_app = super::web::android_apk_path(&state.system.data_dir).is_some();
-    let display_mode_match = state
+    let (display_mode_match, present_nodes) = state
         .applied
-        .setting(keys::PLAYBACK_DISPLAY_MODE_MATCH)
-        .await?
-        .is_some_and(|value| value.trim() == "1");
+        .setting_pair(
+            keys::PLAYBACK_DISPLAY_MODE_MATCH,
+            keys::CLUSTER_PRESENT_NODES,
+        )
+        .await?;
+    let display_mode_match = display_mode_match.is_some_and(|value| value.trim() == "1");
     Ok(Json(ServerInfo {
         capability_features: plurx_core::playback::CAPABILITY_FEATURES,
         decoder_compaction_contract: plurx_core::playback::DECODER_COMPACTION_CONTRACT,
@@ -106,6 +113,7 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
         instance_id,
         node_id: state.node_id.clone(),
         cluster_advertisement: state.cluster_advertisement,
+        present_nodes: plurx_core::store::stored_switch(present_nodes.as_deref(), false),
         cluster_enabled: state
             .cluster
             .deployment_enabled(state.cluster_advertisement),
@@ -344,6 +352,8 @@ pub struct ResourceOwnershipDto {
     pub state: &'static str,
     pub scope: &'static str,
     pub unreconciled_custody: Option<bool>,
+    /// Rows of ended work, which `unreconciled_custody` leaves out.
+    pub ended_custody: Option<plurx_core::adaptive_resources::runtime::EndedCustodyDiagnostics>,
     pub accounting: Option<plurx_core::adaptive_resources::LedgerSnapshot>,
     pub history: Option<plurx_core::resource_history::HistoryDiagnostics>,
     pub planning: Option<plurx_core::adaptive_resources::runtime::PlanningOwnershipDiagnostics>,
@@ -360,6 +370,7 @@ impl ResourceOwnershipDto {
                 state: "not_installed",
                 scope,
                 unreconciled_custody: None,
+                ended_custody: None,
                 accounting: None,
                 history: None,
                 planning: None,
@@ -368,6 +379,7 @@ impl ResourceOwnershipDto {
             };
         };
         let unreconciled_custody = Some(runtime.has_unreconciled_custody());
+        let ended_custody = Some(runtime.ended_custody());
         #[cfg(target_os = "linux")]
         let local_direct_service = state.transcode.local_direct_service(Instant::now());
         #[cfg(not(target_os = "linux"))]
@@ -377,6 +389,7 @@ impl ResourceOwnershipDto {
                 state: "available",
                 scope,
                 unreconciled_custody,
+                ended_custody,
                 accounting: Some(accounting),
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),
@@ -387,6 +400,7 @@ impl ResourceOwnershipDto {
                 state: "accounting_unavailable",
                 scope,
                 unreconciled_custody,
+                ended_custody,
                 accounting: None,
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),
@@ -2743,6 +2757,8 @@ pub struct SettingsDto {
     /// Off by default: the guard then only measures and reports. The
     /// Developer readiness rows are advisory and never block this switch.
     pub cluster_clock_guard_enforced: bool,
+    /// Show Plex-family clients each cluster node (`cluster.present_nodes`).
+    pub cluster_present_nodes: bool,
     /// Developer switch: which complete-output preparation a VOD start may
     /// queue — `off` (the default), `copy`, or `copy_and_encoded`.
     pub vod_output_preparation: &'static str,
@@ -3272,6 +3288,10 @@ async fn settings_dto(
         cluster_media_pool_ready,
         cluster_session_takeover_enabled,
         cluster_clock_guard_enforced,
+        cluster_present_nodes: plurx_core::store::stored_switch(
+            setting(keys::CLUSTER_PRESENT_NODES).as_deref(),
+            false,
+        ),
         vod_output_preparation,
         vod_rolling_retention: true,
         probe_retry_mins,
@@ -3607,6 +3627,7 @@ pub struct UpdateSettings {
     /// Turn the cluster clock guard's refusals on or off cluster-wide. Never
     /// refused: readiness prerequisites are advisory only.
     pub cluster_clock_guard_enforced: Option<bool>,
+    pub cluster_present_nodes: Option<bool>,
     /// `off`, `copy` or `copy_and_encoded`. Never refused by readiness;
     /// turning it off cancels queued rows of the kinds it no longer admits.
     pub vod_output_preparation: Option<String>,
@@ -3764,6 +3785,7 @@ impl UpdateSettings {
             || self.cluster_media_pool_enabled.is_some()
             || self.cluster_session_takeover_enabled.is_some()
             || self.cluster_clock_guard_enforced.is_some()
+            || self.cluster_present_nodes.is_some()
             || self.vod_output_preparation.is_some()
             || self.probe_retry_mins.is_some()
             || self.artwork_retry_mins.is_some()
@@ -4585,10 +4607,9 @@ pub async fn update_settings(
         state.watched.settings_changed();
     }
     if let Some(on) = req.monarr_watched_sync {
-        state
-            .store
-            .put_setting(keys::MONARR_WATCHED_SYNC, if on { "1" } else { "0" })
-            .await?;
+        // A change also rotates every binge holder ref (the setting epoch is
+        // in each one), in the same write.
+        plurxd_app::binge::put_watch_sync(state.store.as_ref(), on).await?;
     }
     if let Some(on) = req.dv_disk_keep_original {
         state
@@ -4954,6 +4975,12 @@ pub async fn update_settings(
         state
             .store
             .put_setting(keys::VOD_OUTPUT_PREPARATION, mode)
+            .await?;
+    }
+    if let Some(enabled) = req.cluster_present_nodes {
+        state
+            .store
+            .put_setting(keys::CLUSTER_PRESENT_NODES, if enabled { "1" } else { "0" })
             .await?;
     }
     if let Some(enabled) = req.cluster_clock_guard_enforced {
@@ -7725,7 +7752,7 @@ pub(crate) async fn metrics(
         super::prometheus_http_request_metrics(),
         crate::panics::prometheus_panics(),
         crate::state::fragment_index_validation_prometheus() + &super::browse::detail_projection_prometheus(),
-        crate::subtitle_source::prometheus() + &crate::subtitle_translation::ttfc::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
+        crate::subtitle_source::prometheus() + &crate::subtitle_translation::ttfc::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &plurxd_media_core::peer_attestation::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
     );
     let process_metrics =
         process_metrics + &super::shared_source_playback::source_start_refusals_prometheus();

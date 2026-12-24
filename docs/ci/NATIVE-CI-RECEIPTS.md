@@ -9,7 +9,7 @@ records actual qualification and remaining physical-device acceptance.
 
 ## Original evidence remains attributable
 
-The Apple job verifies the current pinned tools. `validation.native_receipts`
+When the Apple job runs, it verifies the current pinned tools. `validation.native_receipts`
 can retain original build and native-test successes for unchanged inputs, or
 leave those commands due when proof is unavailable. It can adopt an original
 successful main-fast-lane Apple job from the same repository. A different PR
@@ -28,6 +28,32 @@ the recorded pinned Xcode/runtime contract. Desktop adoption requires the
 original nonempty successful XCTest summary. An overall workflow failure in
 another job does not erase a successful native job.
 
+## The lookup runs on Linux; the Mac runs what is left
+
+Authentication reads git objects and the forge's API, and compares the
+original's recorded toolchain with constants. It needs no Mac. The lane's
+`apple_receipts` job therefore runs it on a Linux runner first. When every due
+family (`tv_navigation` for Apple scope, `desktop_macos` for the tray) was
+adopted, `apple_compile` is skipped and never queues for an Apple runner.
+
+- Any other outcome runs the Apple job: nothing adopted, one of two due
+  families adopted, or a lookup that failed, was cancelled or was skipped. A
+  failed check or upload says "not adopted" and leaves the lookup job green, so
+  it cannot spoil a batch whose Apple job then passes.
+- The Apple job verifies its toolchain and repeats the whole check itself. It
+  reads no answer from the lookup, so nothing it executes or leaves out rests
+  on an older one.
+- The promotion gate accepts a skipped Apple job only when nothing Apple was
+  due, or when the lookup succeeded and adopted everything due.
+- A lookup that completes publishes `native-adoption-lookup-<run>-<attempt>`.
+  Without that artifact nothing counts as adopted, so a skipped Apple job always
+  has its provenance.
+- A lane that skips the Apple job does not look at the runner's installed Xcode.
+  Drift there shows in the next lane that needs a Mac, before it runs anything.
+
+TV cases retained one by one do not skip the Mac: it still has to build and run
+the rest.
+
 ## Input changes make tests due
 
 Each family compares a conservative source closure, including paths, modes,
@@ -44,7 +70,8 @@ member and expansion bounds; repository credentials never follow redirects.
 The `native-adoption-<run>-<attempt>` artifact records provenance and the
 matched input digest. Adopted runs emit no original TV artifact; their desktop
 log is replaced by explicit adoption text that cannot authenticate as an
-original XCTest pass. Main promotion still requires the current Apple job.
+original XCTest pass. Main promotion requires the current Apple job, or the
+lookup that found nothing left for it to run.
 
 Legacy schema-1 receipts bind the pinned Xcode, runner architecture and tvOS
 runtime identifier. They do not identify the host OS build, prove physical

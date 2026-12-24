@@ -316,7 +316,11 @@ final class LibraryChannelPlayerController: ObservableObject {
 
     @Published private(set) var channels: [LibraryChannel] = []
     @Published private(set) var programmes: [LibraryChannelProgramme] = []
-    @Published private(set) var watching: LibraryChannel?
+    @Published private(set) var watching: LibraryChannel? {
+        // The tuned session's lease and control calls name one origin.
+        didSet { originHold = watching == nil ? nil : (originHold ?? Session.shared.holdOrigin()) }
+    }
+    private var originHold: Session.OriginHold?
     @Published private(set) var resolved: LibraryChannelResolved?
     @Published private(set) var title: String?
     @Published private(set) var message = "Choose a channel to join its schedule."
@@ -1532,7 +1536,7 @@ private struct LibraryChannelEditor: View {
     }
 
     private var draftKey: String {
-        "library-channel-draft-v2:\(model.origin):\(model.userId ?? 0):\(channel?.id ?? "new")"
+        "library-channel-draft-v2:\(model.identityOrigin):\(model.userId ?? 0):\(channel?.id ?? "new")"
     }
 
     private func persistDraft() {

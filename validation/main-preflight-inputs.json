@@ -317,7 +317,9 @@
         "Cargo.lock",
         "deny.toml",
         "scripts/vendor-audit-lock",
-        "validation/hiqlite_upstream_fixture.py"
+        "validation/hiqlite_upstream_fixture.py",
+        "scripts/provision-hiqlite-upstream",
+        "tests/operations/hiqlite-upstream-fixtures/**"
       ],
       "reason": "Reads the existing fork manifests and genuine upstream comparison. Optional effort fetch is bound to the helper’s immutable crates.io 0.14.0 size/SHA-256 pins; only this method opts into the external fixture."
     },
