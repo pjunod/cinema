@@ -186,7 +186,8 @@ fn encode_reply(reply: ProbeReply) -> [u8; REPLY_BYTES] {
             bytes[11..15].copy_from_slice(&facts.grid.numerator.to_le_bytes());
             bytes[15..19].copy_from_slice(&facts.grid.denominator.to_le_bytes());
             bytes[19] = u8::from(facts.copy_video.promotes_parameter_sets)
-                | (u8::from(facts.copy_video.retains_parameter_sets) << 1);
+                | (u8::from(facts.copy_video.retains_parameter_sets) << 1)
+                | (u8::from(facts.copy_video.enhancement_track.is_some()) << 2);
             bytes[20..24].copy_from_slice(
                 &facts
                     .copy_video
@@ -194,6 +195,7 @@ fn encode_reply(reply: ProbeReply) -> [u8; REPLY_BYTES] {
                     .unwrap_or(0)
                     .to_le_bytes(),
             );
+            bytes[24] = facts.copy_video.enhancement_track.unwrap_or(0);
         }
         Err(reason) => bytes[0] = reason as u8,
     }
@@ -239,7 +241,11 @@ pub(crate) fn decode_reply(bytes: &[u8], source: CopyVideoProbeSource) -> io::Re
             value if value >= 10_000 => Some(value),
             _ => return Err(invalid_frame()),
         };
-        if copy_flags > 3 || (!source.is_hevc && copy_flags != 0) {
+        let enhancement_track = (copy_flags & 4 != 0).then_some(bytes[24]);
+        if copy_flags > 7
+            || (!source.is_hevc && copy_flags != 0)
+            || (enhancement_track.is_none() && bytes[24] != 0)
+        {
             return Err(invalid_frame());
         }
         Ok(ProbeFacts {
@@ -249,6 +255,7 @@ pub(crate) fn decode_reply(bytes: &[u8], source: CopyVideoProbeSource) -> io::Re
                 promotes_parameter_sets: copy_flags & 1 != 0,
                 retains_parameter_sets: copy_flags & 2 != 0,
                 packet_clock_timescale: timescale,
+                enhancement_track,
             },
         })
     } else {
@@ -351,6 +358,7 @@ mod tests {
                         promotes_parameter_sets: false,
                         retains_parameter_sets: false,
                         packet_clock_timescale: None,
+                        enhancement_track: None,
                     },
                 }),
             }
@@ -440,6 +448,7 @@ mod tests {
                     promotes_parameter_sets: promotion,
                     retains_parameter_sets: retention,
                     packet_clock_timescale: Some(16_000),
+                    enhancement_track: None,
                 }
             );
             assert_eq!(
