@@ -193,6 +193,18 @@ mod tests {
     }
 
     #[test]
+    fn item_ids_repeat_as_text_only_when_a_number_would_round() {
+        let small = serde_json::to_value(ItemIdsResponse::new(vec![1, 2])).expect("json");
+        assert_eq!(small, serde_json::json!({"item_ids": [1, 2]}));
+        let big = 3_709_357_290_608_609_363;
+        let large = serde_json::to_value(ItemIdsResponse::new(vec![1, big])).expect("json");
+        assert_eq!(
+            large["item_ids_text"],
+            serde_json::json!(["1", "3709357290608609363"])
+        );
+    }
+
+    #[test]
     fn grid_filter_keeps_empty_and_sort_only_queries_distinct() {
         assert!(GridTagFilter::parse(Some(" , "), Some("all"), None, None)
             .expect("empty tag lists")

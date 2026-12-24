@@ -27334,6 +27334,22 @@ async fn tagged_video_inside_a_folder_appears_in_its_reordered_home_row() {
     let (status, tags) = call(&app, put(&path, Some(&admin), json!({"tag_ids": [tag]}))).await;
     assert_eq!(status, StatusCode::OK, "{tags}");
     assert_eq!(tags["tags"][0]["id"], tag, "{tags}");
+    // Its photo sibling is refused, not silently skipped; the folder is taggable.
+    let path = format!("/api/v1/items/{}/tags", seed.photo);
+    let (status, body) = call(&app, put(&path, Some(&admin), json!({"tag_ids": [tag]}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // An edit answers with the tag's current count.
+    let (status, edited) = call(
+        &app,
+        patch(
+            &format!("/api/v1/tags/{tag}"),
+            Some(&admin),
+            json!({"color": "blue"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["item_count"], 1, "{edited}");
 
     let (status, grid) = call(
         &app,

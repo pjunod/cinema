@@ -14,8 +14,8 @@ use super::curation_sql::{self as q, Arg};
 use super::hiqlite::{database_error, HiqliteAuthStore};
 use super::CurationStore;
 use crate::curation::{
-    Grant, HomeLayout, IdPage, NewTag, RowSpec, RuleQuery, SavedRow, Suggestion, SuggestionPage,
-    Tag, TagEdit, TagSource,
+    Grant, HomeLayout, IdPage, NewTag, RowRewrite, RowSpec, RuleQuery, SavedRow, Suggestion,
+    SuggestionPage, Tag, TagEdit, TagSource,
 };
 use crate::error::StoreError;
 
@@ -280,18 +280,27 @@ impl CurationStore for HiqliteAuthStore {
         Ok(changed > 0)
     }
 
-    async fn merge_tags(&self, from: i64, into: i64) -> Result<bool, StoreError> {
-        let results = self
-            .client()
-            .txn(
-                "merge_tags",
-                [
-                    (q::MERGE_MEMBERS, params!(into, from)),
-                    (q::MERGE_REJECTIONS, params!(into, from)),
-                    (q::DELETE_TAG, params!(from)),
-                ],
-            )
-            .await?;
+    async fn merge_tags(
+        &self,
+        from: i64,
+        into: i64,
+        rows: &[RowRewrite],
+        at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut statements = Vec::with_capacity(rows.len() + 3);
+        for row in rows {
+            statements.push(match &row.spec {
+                Some(spec) => (
+                    q::UPDATE_ROW,
+                    params!(row.title.clone(), encode(spec)?, at_ms, row.id),
+                ),
+                None => (q::DELETE_ROW, params!(row.id)),
+            });
+        }
+        statements.push((q::MERGE_MEMBERS, params!(into, from)));
+        statements.push((q::MERGE_REJECTIONS, params!(into, from)));
+        statements.push((q::DELETE_TAG, params!(from)));
+        let results = self.client().txn("merge_tags", statements).await?;
         let changed = settled(results)?;
         self.curation_applied("merge_tags").await;
         Ok(changed.last().copied().unwrap_or(0) > 0)
@@ -332,6 +341,35 @@ impl CurationStore for HiqliteAuthStore {
             .await?;
         settled(results)?;
         self.curation_applied("set_tag_members").await;
+        Ok(())
+    }
+
+    async fn set_item_tags(
+        &self,
+        item_id: i64,
+        add: &[i64],
+        remove: &[i64],
+        by: i64,
+        source: TagSource,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        if add.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        let item = ids_json(&[item_id]);
+        let mut statements = Vec::with_capacity(add.len() + remove.len());
+        for tag_id in remove {
+            statements.push((q::REMOVE_MEMBERS, params!(*tag_id, item.clone())));
+        }
+        for tag_id in add {
+            statements.push((
+                q::ADD_MEMBERS,
+                params!(*tag_id, by, at_ms, source.as_str(), item.clone()),
+            ));
+        }
+        let results = self.client().txn("set_item_tags", statements).await?;
+        settled(results)?;
+        self.curation_applied("set_item_tags").await;
         Ok(())
     }
 

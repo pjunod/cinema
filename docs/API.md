@@ -3567,7 +3567,7 @@ valid URL, the only way forward is to release and start over.
 | GET | `/api/v1/tags/{id}/item-ids` | bearer | `{item_ids}`: every title carrying the tag; `item_ids_text` repeats them as exact decimal text when one is too large for a JavaScript number |
 | GET / POST | `/api/v1/tags/{id}/suggestions` | bearer, editable | The review queue: titles whose classifier terms match the tag's `suggest_terms`, not tagged, not rejected: `{suggestions:[{item, matched}], total}`. POST `{accept?, reject?, restore?, accept_all?}`. Nothing is tagged until accepted |
 | GET | `/api/v1/tags/{id}/rejected` | bearer, editable | `{items}`: rejected suggestions, newest first |
-| GET / PUT | `/api/v1/items/{id}/tags` | bearer | `{tags}` visible on the title. PUT `{tag_ids}` sets the caller-editable subset exactly; tags the caller cannot edit are untouched; 400 for seasons and episodes |
+| GET / PUT | `/api/v1/items/{id}/tags` | bearer | `{tags}` visible on the title. PUT `{tag_ids}` sets the caller-editable subset exactly; tags the caller cannot edit are untouched; 400 for seasons, episodes, and folders or photos inside a folder |
 | GET / POST | `/api/v1/rows` | bearer | Saved rows: `{rows, can_manage_household}`; POST `{title, spec, scope}` → 201. `spec` is `{all_of, any_of, none_of: [{tag}\|{genre}], libraries, kinds, sort, unwatched, limit}` |
 | POST | `/api/v1/rows/preview` | bearer | `{spec, limit?}` → a page and `total` before saving |
 | PATCH / DELETE | `/api/v1/rows/{id}` | bearer, editable | Edit `{title?, spec?}` or delete |

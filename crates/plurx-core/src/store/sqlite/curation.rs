@@ -7,8 +7,8 @@ use rusqlite::{params, OptionalExtension};
 
 use super::SqliteStore;
 use crate::curation::{
-    Grant, HomeLayout, IdPage, NewTag, RowSpec, RuleQuery, SavedRow, Suggestion, SuggestionPage,
-    Tag, TagEdit, TagSource,
+    Grant, HomeLayout, IdPage, NewTag, RowRewrite, RowSpec, RuleQuery, SavedRow, Suggestion,
+    SuggestionPage, Tag, TagEdit, TagSource,
 };
 use crate::error::StoreError;
 use crate::store::curation_sql::{self as q, Arg};
@@ -167,9 +167,28 @@ impl CurationStore for SqliteStore {
             .await
     }
 
-    async fn merge_tags(&self, from: i64, into: i64) -> Result<bool, StoreError> {
+    async fn merge_tags(
+        &self,
+        from: i64,
+        into: i64,
+        rows: &[RowRewrite],
+        at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let rows = rows
+            .iter()
+            .map(|row| {
+                let spec = row.spec.as_ref().map(encode).transpose()?;
+                Ok((row.id, row.title.clone(), spec))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
+            for (id, title, spec) in rows {
+                match spec {
+                    Some(spec) => tx.execute(q::UPDATE_ROW, params![title, spec, at_ms, id])?,
+                    None => tx.execute(q::DELETE_ROW, params![id])?,
+                };
+            }
             tx.execute(q::MERGE_MEMBERS, params![into, from])?;
             tx.execute(q::MERGE_REJECTIONS, params![into, from])?;
             let deleted = tx.execute(q::DELETE_TAG, params![from])? > 0;
@@ -208,6 +227,35 @@ impl CurationStore for SqliteStore {
                 q::ADD_MEMBERS,
                 params![tag_id, by, at_ms, source.as_str(), add],
             )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn set_item_tags(
+        &self,
+        item_id: i64,
+        add: &[i64],
+        remove: &[i64],
+        by: i64,
+        source: TagSource,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let item = ids_json(&[item_id]);
+        let add = add.to_vec();
+        let remove = remove.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            for tag_id in remove {
+                tx.execute(q::REMOVE_MEMBERS, params![tag_id, item])?;
+            }
+            for tag_id in add {
+                tx.execute(
+                    q::ADD_MEMBERS,
+                    params![tag_id, by, at_ms, source.as_str(), item],
+                )?;
+            }
             tx.commit()?;
             Ok(())
         })

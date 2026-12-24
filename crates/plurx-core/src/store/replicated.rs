@@ -166,7 +166,8 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         mechanism: TransactionMechanism::RusqliteTransaction,
         shape: TransactionShape::BatchWrite,
     },
-    // Memberships and rejections move before the merged tag goes.
+    // Rows are rewritten, and memberships and rejections move, before the
+    // merged tag goes.
     SqliteTransactionSite {
         module: "curation.rs",
         method: "merge_tags",
@@ -178,6 +179,14 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
     SqliteTransactionSite {
         module: "curation.rs",
         method: "set_tag_members",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
+    // One title's checklist comes off and goes on in one boundary.
+    SqliteTransactionSite {
+        module: "curation.rs",
+        method: "set_item_tags",
         is_async: true,
         mechanism: TransactionMechanism::RusqliteTransaction,
         shape: TransactionShape::BatchWrite,
