@@ -83,6 +83,7 @@ APPLE_EXTERNAL_INPUTS = [
     'tests/playback/playback-surface-contract.json', 'tests/playback/live-tv-guide-cases.json',
     'tests/playback/live-tv-start-cases.json', 'tests/playback/pgs-overlay-cases.json',
     'tests/playback/dvr-visibility-cases.json', 'tests/sharing/protocol-cases.json',
+    'tests/contracts/binge/**',
 ]
 BUILD_SPECS = {
     # The Makefile is pinned by recipe in validation/recipe-pins, not here.
@@ -104,7 +105,11 @@ BUILD_SPECS = {
     # plurx-tvOS, with its own copy of the build-number phase, an app-group
     # entitlement on both, and a URL scheme. Every source is in-tree under
     # clients/apple; no package or outside path changes.
-    'clients/apple/project.yml': '66154c2abd0c6836631bfaed3a695e06af12d2848e1360c4f98f98f7bf0e3696',
+    # Binge adds the tests/contracts/binge fixture folder as a resource of the
+    # two Apple test targets (one folder entry each, read by the shared binge
+    # contract tests); it joins APPLE_EXTERNAL_INPUTS. No script, flag or
+    # package changes.
+    'clients/apple/project.yml': '18c67d6b9d4011e600144de1aac72b3f01c65ff382fef35f8b790bcc6c2d9da1',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -148,7 +153,7 @@ def producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "5119341b498583f72b055f8250d0641b49148bd403f68edc30a0651de7c2b1a3"
+APPLE_PROJECT_SHAPE = "e7804e578f529d102e72e7e3f101e18ba8d5dfe8be7d0a20006c4bc17f32da38"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 

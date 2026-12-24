@@ -144,7 +144,7 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// dependency images on ANV and lavapipe.
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "aac3574b76dd13ae5a9741aab539a48b610c95e50c55aa70bd63c2940e44e12b";
+    "105c0aabbf42057f46d5e38deb8654673399f73f41cbd31bdbfe36634e0ec980";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the
@@ -319,6 +319,10 @@ fn renderer_source_identity() -> String {
         (
             "hevc-rasl-frame-thread.patch",
             include_bytes!("../../../tools/dv_processing/hevc-rasl-frame-thread.patch"),
+        ),
+        (
+            "layer_join.h",
+            include_bytes!("../../../tools/dv_processing/layer_join.h"),
         ),
         (
             "m7_limits.h",

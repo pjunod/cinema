@@ -480,6 +480,8 @@ final class AppModel: ObservableObject {
     @discardableResult
     private func beginAuthentication() -> UInt64 {
         authenticationGeneration &+= 1
+        // Binge answers belong to one person on one server.
+        bingeResetCaches()
         homeLoadTask?.cancel()
         homeLoadTask = nil
         homeLoadOwner = nil
@@ -1327,18 +1329,27 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// The web client's next-episode rule: next child in this season, then the
-    /// first episode of the next season. Movies and series finales return nil.
-    func nextEpisode(after itemId: Int) async -> PlayContext? {
-        guard let current = try? await itemDetail(itemId), current.item.kind == "episode" else {
-            return nil
-        }
+    /// The episode after `itemId`, by the web client's next-episode rule: next
+    /// child in this season, then the first episode of the next season. Movies
+    /// and series finales return nil. It is found whether or not it can play
+    /// yet: the Up next card names an episode Curator is still fetching (or
+    /// removed) and says why it is not playable.
+    func upNextTarget(after itemId: Int) async -> UpNextTarget? {
+        try? await findUpNext(after: itemId)
+    }
+
+    /// As `upNextTarget(after:)`, but a failed read throws instead of
+    /// looking like the end of the series.
+    func findUpNext(after itemId: Int) async throws -> UpNextTarget? {
+        let current = try await itemDetail(itemId)
+        guard current.item.kind == "episode" else { return nil }
         let ancestors = current.ancestors ?? []
         guard let season = ancestors.last else { return nil }
         let show = ancestors.dropLast().last
         var next: Item?
 
-        if let seasonDetail = try? await itemDetail(season.id) {
+        do {
+            let seasonDetail = try await itemDetail(season.id)
             let episodes = (seasonDetail.children ?? []).filter { $0.kind == "episode" }
             if let index = episodes.firstIndex(where: { $0.id == itemId }),
                episodes.indices.contains(index + 1) {
@@ -1346,30 +1357,43 @@ final class AppModel: ObservableObject {
             }
         }
 
-        if next == nil, let show, let showDetail = try? await itemDetail(show.id) {
+        if next == nil, let show {
+            let showDetail = try await itemDetail(show.id)
             let seasons = (showDetail.children ?? []).filter { $0.kind == "season" }
             if let index = seasons.firstIndex(where: { $0.id == season.id }),
-               seasons.indices.contains(index + 1),
-               let nextSeason = try? await itemDetail(seasons[index + 1].id) {
+               seasons.indices.contains(index + 1) {
+                let nextSeason = try await itemDetail(seasons[index + 1].id)
                 next = (nextSeason.children ?? []).first(where: { $0.kind == "episode" })
             }
         }
 
-        guard let next, let detail = try? await itemDetail(next.id), let file = detail.files?.first else {
-            return nil
+        guard let next else { return nil }
+        guard let target = await upNextTarget(item: next.id, showId: show?.id) else {
+            throw APIError.transport("The next episode could not be read.")
         }
+        return target
+    }
+
+    /// The episode `id` as the Up next card needs it, read fresh.
+    func upNextTarget(item id: Int, showId: Int?) async -> UpNextTarget? {
+        guard let detail = try? await itemDetail(id) else { return nil }
         let playable = detail.item
-        return PlayContext(
-            itemId: playable.id,
-            fileId: file.id,
-            startMs: 0,
-            durationMs: file.durationMs ?? playable.runtimeMs ?? 0,
-            title: playable.title,
-            subtitle: nextEpisodeSubtitle(playable),
-            year: playable.year,
-            airDate: playable.airDate,
-            overview: playable.overview
-        )
+        let file = detail.files?.first
+        let context = file.map { file in
+            PlayContext(
+                itemId: playable.id,
+                fileId: file.id,
+                startMs: 0,
+                durationMs: file.durationMs ?? playable.runtimeMs ?? 0,
+                title: playable.title,
+                subtitle: nextEpisodeSubtitle(playable),
+                year: playable.year,
+                airDate: playable.airDate,
+                overview: playable.overview
+            )
+        }
+        return UpNextTarget(item: playable, showId: showId, context: context,
+                            playable: file != nil && file?.available != false && !playable.isOffloaded)
     }
 
     /// Continue the next physical file of one logical audiobook timeline.

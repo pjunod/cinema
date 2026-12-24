@@ -371,7 +371,7 @@ fn project_track(
     write_single_track_fragment(plan, &init.tracks[0], sequence, &payload)
 }
 
-fn project_init(multiplexed: &Init, id: u32) -> Result<Init, Fmp4Error> {
+pub(super) fn project_init(multiplexed: &Init, id: u32) -> Result<Init, Fmp4Error> {
     let bytes = &multiplexed.bytes;
     let top = children(bytes)?;
     let [(ftyp, _, ftyp_end), (moov, moov_start, end)] = top.as_slice() else {

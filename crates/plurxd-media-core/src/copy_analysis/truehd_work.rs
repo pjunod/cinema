@@ -1,5 +1,8 @@
 //! Durable, node-local preparation using the common source job resources.
-use super::truehd_artifact::{self as artifact, SplitTrueHdDemand};
+use super::{
+    soundtrack_receipt,
+    truehd_artifact::{self as artifact, SplitTrueHdDemand},
+};
 use crate::{
     background_jobs::{ActiveBackgroundJob, JobFence},
     copyrange::truehd::TrueHdDemux,
@@ -68,30 +71,36 @@ pub(crate) async fn soundtrack_ready(
             Err(error) => return Err(error),
         }
     }
-    if let Some(job) = prior.as_ref() {
-        match job.state {
-            JobState::Succeeded => {
-                if let Some(result) = job.result_ref.as_deref() {
-                    if issued.is_some_and(|expected| result != expected) {
-                        return Ok(None);
-                    }
-                    match artifact::ReadyTrueHdReader::open_cached(runtime, &key, result).await {
-                        Ok(reader) => return Ok(Some((result.to_owned(), reader))),
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                            ) =>
-                        {
-                            if !artifact::discard_corrupt(runtime, &key, result).await? {
-                                return Ok(None);
-                            }
-                        }
-                        Err(error) => return Err(error),
-                    }
+    // The row of a completed job can leave the queue long before its result
+    // leaves the cache; its receipt still names that result.
+    let completed = match prior.as_ref() {
+        Some(job) if job.state == JobState::Succeeded => job.result_ref.clone(),
+        Some(_) => None,
+        None => usable_receipt(soundtrack_receipt::read(runtime, &key).await, &key, issued),
+    };
+    if let Some(result) = completed {
+        if issued.is_some_and(|expected| result != expected) {
+            return Ok(None);
+        }
+        match artifact::ReadyTrueHdReader::open_cached(runtime, &key, &result).await {
+            Ok(reader) => return Ok(Some((result, reader))),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                if !artifact::discard_corrupt(runtime, &key, &result).await? {
+                    return Ok(None);
                 }
             }
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some(job) = prior.as_ref() {
+        match job.state {
+            JobState::Succeeded => {}
             JobState::Cancelled => {}
             JobState::Failed
                 if matches!(
@@ -156,6 +165,16 @@ pub(crate) async fn soundtrack_ready(
         .map_err(io::Error::other)?;
     crate::background_work::wake_fragment_analysis();
     Ok(None)
+}
+
+/// A receipt stands in for a missing row only when it names a result of this
+/// demand, and the one an issued layout was sealed to. Any other receipt is
+/// ignored, so it cannot keep the preparation from being queued again.
+fn usable_receipt(receipt: Option<String>, key: &str, issued: Option<&str>) -> Option<String> {
+    receipt.filter(|result| {
+        artifact::manifest_digest(key, result).is_ok()
+            && issued.is_none_or(|expected| result == expected)
+    })
 }
 
 pub async fn work_one(
@@ -483,6 +502,7 @@ async fn prepare_owned(
         {
             return Err(interrupted());
         }
+        soundtrack_receipt::record(runtime, &demand_key, &witness).await;
         Ok(())
     }
     .await;
@@ -492,4 +512,23 @@ async fn prepare_owned(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usable_receipt;
+
+    #[test]
+    fn a_receipt_replaces_a_missing_row_only_for_the_same_demand_and_witness() {
+        let (key, other) = ("a".repeat(64), "b".repeat(64));
+        let result = format!("thd1:{key}:{}", "c".repeat(64));
+        let newer = format!("thd1:{key}:{}", "d".repeat(64));
+        let usable = |receipt: &str, issued| usable_receipt(Some(receipt.into()), &key, issued);
+        assert_eq!(usable(&result, None).as_deref(), Some(&*result));
+        assert_eq!(usable(&result, Some(&result)).as_deref(), Some(&*result));
+        assert_eq!(usable(&newer, Some(&result)), None);
+        assert_eq!(usable("thd1:damaged", None), None);
+        assert_eq!(usable_receipt(Some(result), &other, None), None);
+        assert_eq!(usable_receipt(None, &key, None), None);
+    }
 }

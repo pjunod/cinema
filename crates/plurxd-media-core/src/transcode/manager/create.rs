@@ -3175,11 +3175,7 @@ impl TranscodeManager {
             };
             // The converted 8.1 copy this replaces already established the
             // client's Dolby Vision HLS signalling; HDR10-E is new HEVC.
-            if !profile81
-                && !caps
-                    .hls_hevc_sample_entries
-                    .as_ref()
-                    .is_some_and(|entries| entries.iter().any(|entry| entry == "hvc1"))
+            if !profile81 && !caps.accepts_hvc1_fmp4_hls()
                 || !caps.containers.iter().any(|container| container == "mp4")
                 || !caps.transports.iter().any(|transport| transport == "hls")
             {
@@ -4990,6 +4986,7 @@ impl TranscodeManager {
                     }
                     let mut runtime = RuntimeRecipe { adaptive_terminal: std::sync::OnceLock::new(), tools, source, source_offsets, source_frame_probe,
                         source_tick, source_origin, native_bl, source_clock, preferences,
+                        enhancement_index: plurx_core::scan::dv_layers::enhancement_index(&document),
                         display_target,
                         display: processed_work.and_then(|work| work.ask.canonical_caps.as_ref()).or_else(|| request_ask.as_ref().and_then(|ask| ask.canonical_caps.as_ref())).and_then(|caps| caps.display.clone()),
                         display_target_note: processed_work.and_then(|work| work.ask.display_target_note.clone()).or_else(|| request_ask.as_ref().and_then(|ask| ask.display_target_note.clone())),

@@ -83,6 +83,8 @@ import tv.plurx.app.data.Item
 import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.MediaFileDto
 import tv.plurx.app.data.Picture
+import tv.plurx.app.data.BingeBadge
+import tv.plurx.app.data.bingeBadge
 import tv.plurx.app.data.ReadingState
 import tv.plurx.app.ui.components.ChoicePicker
 import tv.plurx.app.ui.components.LoadingBox
@@ -266,14 +268,23 @@ internal fun DetailContent(
     val childColumns = if (split != null && paneNode != null) {
         detailChildColumns(paneNode.width - split.firstWidth - split.gap, side)
     } else 1
+    // The show's binge plan: the strip on show and season pages, the badges
+    // on episode rows, and Skip on an episode page, from one polled read.
+    val binge = rememberBingeShow(vm, detail)
+    val primaryFocus = remember { FocusRequester() }
+    val bingeKeys = bingeRemoteKeys(binge, vm.bingeViewer)
     val remoteKeys = detailRemoteKeys(
         marquee = marquee && split == null,
-        actions = buildList {
-            add("detail:back")
-            if (seriesPlayback != null || best != null && item.isPlayable) add("detail:play")
-            if (canResume && best != null && item.isPlayable) add("detail:start-over")
-            if (annotations != null && (item.kind == "movie" || item.kind == "show")) { add("detail:watchlist"); add("detail:favorite") }
-        },
+        actions = detailActionKeys(
+            // The strip is drawn below the actions by the Marquee header (flat
+            // or split) and by the half-folded page, above them otherwise.
+            marquee = marquee || tabletop != null,
+            play = seriesPlayback != null || best != null && item.isPlayable,
+            startOver = canResume && best != null && item.isPlayable,
+            lists = annotations != null && (item.kind == "movie" || item.kind == "show"),
+            binge = bingeKeys,
+            bingeIsStrip = binge?.context?.kind != "episode",
+        ),
         choices = buildList {
             if (item.isPlayableVideo && detail.files.size > 1 && best != null) add("choice:Version")
             if (item.isPlayableVideo && best != null) { add("choice:Audio"); add("choice:Subtitles") }
@@ -299,10 +310,12 @@ internal fun DetailContent(
                     trackChoices = trackChoices, requestInitialFocus = formFactor == FormFactor.Television,
                     reading = detail.reading, onPlay = onPlay, onViewPhoto = onViewPhoto,
                     onRead = onRead, onReadPdf = onReadPdf,
-                    onMakeChannel = onMakeChannel, onWatchedChanged = onWatchedChanged, wide = wide)
+                    onMakeChannel = onMakeChannel, onWatchedChanged = onWatchedChanged, wide = wide,
+                    primaryFocus = primaryFocus, binge = binge)
     }
     val tags: @Composable () -> Unit = { if (item.kind == "movie" || item.kind == "show") ItemTagsSection(vm, item.id) }
     val offload: @Composable () -> Unit = { if (item.hasOffloadedLeaves) OffloadSection(vm, item, onReload = onWatchedChanged) }
+    val bingeStrip: @Composable () -> Unit = { binge?.let { BingeSection(vm, it, primaryFocus) } }
     val mediaFocus = remember { FocusRequester() }
     val selection = best?.takeIf { item.isPlayableVideo }?.let { file ->
         marqueeSelectionLine(
@@ -323,12 +336,13 @@ internal fun DetailContent(
     val headerSection: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
         item {
             // The header's stateful parts (the actions' pending writes, the
-            // tags, the offload poll) move between the flat and half-folded
+            // tags, the offload poll, the binge strip's dialogs) move between the flat and half-folded
             // header instead of starting again when the hinge moves.
             val actionsNow by androidx.compose.runtime.rememberUpdatedState(actions)
             val movableActions = remember { androidx.compose.runtime.movableContentOf { wide: Boolean -> actionsNow(wide) } }
             val movableTags = rememberMovable(tags)
             val movableOffload = rememberMovable(offload)
+            val movableBinge = rememberMovable(bingeStrip)
             if (tabletop != null) {
                 DetailTabletopBelow(
                     detail = detail,
@@ -342,6 +356,7 @@ internal fun DetailContent(
                     actions = { movableActions(true) },
                     tags = movableTags,
                     offload = movableOffload,
+                    binge = movableBinge,
                 )
             } else if (marquee) {
                 MarqueeDetailHeader(
@@ -359,6 +374,7 @@ internal fun DetailContent(
                     extras = {
                         movableTags()
                         movableOffload()
+                        movableBinge()
                     },
                 )
             } else {
@@ -392,6 +408,7 @@ internal fun DetailContent(
                     }
                     item.overview?.takeIf { it.isNotBlank() }?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium) }
                     movableOffload()
+                    movableBinge()
                     movableActions(false)
                 }
             }
@@ -496,7 +513,8 @@ internal fun DetailContent(
             }
             if (detail.children.firstOrNull()?.kind == "episode") {
                 items(detail.children, key = { it.id }) { child ->
-                    EpisodeRow(child, side, starting = startingEpisodeId == child.id, compact = tabletop != null) {
+                    val badge = bingeBadge(binge?.status, child.season_number ?: 0, child.episode_number ?: 0, child.id, binge?.people.orEmpty())
+                    EpisodeRow(child, side, starting = startingEpisodeId == child.id, compact = tabletop != null, badge = badge) {
                         if (startingEpisodeId == null) {
                             startingEpisodeId = child.id
                             scope.launch {
@@ -592,6 +610,29 @@ internal fun DetailContent(
             }
         }
     }
+}
+
+/**
+ * The page's own controls in drawn order. Standard and Meridian draw the
+ * binge strip above the actions; Marquee (flat or split at a hinge) and the
+ * half-folded page draw it below them, with the header's extras, so callers
+ * pass [marquee] true for either. An episode page's binge key is Skip, the
+ * last action.
+ */
+internal fun detailActionKeys(
+    marquee: Boolean,
+    play: Boolean,
+    startOver: Boolean,
+    lists: Boolean,
+    binge: List<String>,
+    bingeIsStrip: Boolean,
+): List<String> = buildList {
+    add("detail:back")
+    if (bingeIsStrip && !marquee) addAll(binge)
+    if (play) add("detail:play")
+    if (startOver) add("detail:start-over")
+    if (lists) { add("detail:watchlist"); add("detail:favorite") }
+    if (!bingeIsStrip || marquee) addAll(binge)
 }
 
 /**
@@ -794,6 +835,8 @@ private fun Actions(
     onWatchedChanged: () -> Unit,
     /** The primary action across the whole width at 56 dp, the others in a row under it (the half-folded page). */
     wide: Boolean = false,
+    primaryFocus: FocusRequester,
+    binge: BingeShowState?,
 ) {
     val scope = rememberCoroutineScope()
     var listBusy by remember(item.id) { mutableStateOf(emptySet<String>()) }
@@ -831,6 +874,7 @@ private fun Actions(
             DetailPrimaryActionButton(
                 onClick = { onViewPhoto(item.id) },
                 requestInitialFocus = requestInitialFocus,
+                focusRequester = primaryFocus,
                 modifier = modifier,
             ) {
                 Icon(Icons.Filled.Image, contentDescription = null)
@@ -842,6 +886,7 @@ private fun Actions(
                 DetailPrimaryActionButton(
                     onClick = { onReadPdf(playable.id, playable.size) },
                     requestInitialFocus = requestInitialFocus,
+                    focusRequester = primaryFocus,
                     modifier = modifier,
                 ) { Text("Read PDF", fontWeight = FontWeight.SemiBold) }
             }
@@ -849,6 +894,7 @@ private fun Actions(
                 DetailPrimaryActionButton(
                     onClick = { onRead(item.id, playable.id) },
                     requestInitialFocus = requestInitialFocus,
+                    focusRequester = primaryFocus,
                     modifier = modifier,
                 ) { Text(bookReadingLabel(reading, playable), fontWeight = FontWeight.SemiBold) }
             }
@@ -865,6 +911,7 @@ private fun Actions(
                     onPlay(target.itemId, target.fileId, target.startMs, PreplayTracks.NONE)
                 },
                 requestInitialFocus = requestInitialFocus,
+                focusRequester = primaryFocus,
                 remoteKey = "detail:play",
                 modifier = modifier,
             ) {
@@ -878,6 +925,7 @@ private fun Actions(
                     onPlay(item.id, playable.id, if (canResume) localResume else 0L, chosenTracks)
                 },
                 requestInitialFocus = requestInitialFocus,
+                focusRequester = primaryFocus,
                 remoteKey = "detail:play",
                 modifier = modifier,
             ) {
@@ -1091,6 +1139,11 @@ private fun Actions(
                 }
             }
         }
+
+        // Skip this episode, beside the watched controls, for an active member.
+        if (binge != null && binge.context.kind == "episode") {
+            item { BingeSkipButton(vm, binge) }
+        }
     }
     val rowPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
     if (wide && primary != null) {
@@ -1134,9 +1187,9 @@ internal fun DetailPrimaryActionButton(
     requestInitialFocus: Boolean,
     modifier: Modifier = Modifier,
     remoteKey: String? = null,
+    focusRequester: FocusRequester = remember { FocusRequester() },
     content: @Composable RowScope.() -> Unit,
 ) {
-    val focusRequester = remember { FocusRequester() }
     RequestInitialFocus(focusRequester, enabled = requestInitialFocus)
     TvButton(
         onClick = onClick,
@@ -1457,7 +1510,7 @@ private fun TrackChoiceRow(
 }
 
 @Composable
-private fun EpisodeRow(item: Item, side: androidx.compose.ui.unit.Dp, starting: Boolean, compact: Boolean = false, onClick: () -> Unit) {
+private fun EpisodeRow(item: Item, side: androidx.compose.ui.unit.Dp, starting: Boolean, compact: Boolean = false, badge: BingeBadge? = null, onClick: () -> Unit) {
     val focusEndPadding = 12.dp
     val progress = if (compact) episodeProgress(item) else null
     Row(
@@ -1495,6 +1548,7 @@ private fun EpisodeRow(item: Item, side: androidx.compose.ui.unit.Dp, starting: 
                 color = Muted,
                 style = MaterialTheme.typography.labelMedium,
             )
+            badge?.let { BingeEpisodeBadge(it) }
             if (!compact) item.overview?.let {
                 Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }

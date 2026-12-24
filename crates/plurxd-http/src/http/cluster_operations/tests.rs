@@ -1500,7 +1500,7 @@ async fn failed_fresh_preflight_releases_its_planned_outage_lease() {
         || async {
             Err::<(), _>(ApiError::typed(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "test_preflight_failed",
+                "maintenance_preflight_unsafe",
                 "test preflight failed",
             ))
         },
