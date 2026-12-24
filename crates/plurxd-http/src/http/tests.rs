@@ -1710,6 +1710,13 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
     ] {
         assert!(!learner_route_eligible(&Method::GET, &path), "{path}");
     }
+    let packets = crate::copy_analysis::packet_peers::peer_path(&contract_key);
+    assert!(learner_route_eligible(&Method::GET, &packets));
+    assert!(!learner_route_eligible(&Method::POST, &packets));
+    assert!(!learner_route_eligible(
+        &Method::GET,
+        &format!("{packets}/extra")
+    ));
     // The prefix admits exactly one key and nothing deeper or emptier.
     for path in [
         crate::fragment_index_cluster::PEER_PATH_PREFIX,
