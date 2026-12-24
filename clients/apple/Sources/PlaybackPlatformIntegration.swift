@@ -46,6 +46,51 @@ enum PlaybackDisplayCriteria {
         return true
     }
 
+    /// Match the display to `asset` before its item is attached.
+    ///
+    /// `apply` needs a ready item. A playing item gets there because AVPlayer
+    /// waits for the display; a paused one whose range or cadence the current
+    /// mode cannot present fails with -11868 instead, and never asks for the
+    /// mode it needs. Bounded: past its timeouts the item attaches as before.
+    /// `isCurrent` is asked after the load, so an open the viewer has left
+    /// cannot set a mode that `stop()` already cleared.
+    static func match(
+        asset: AVAsset, timeout: Duration = .seconds(3),
+        switchTimeout: Duration = .seconds(6), isCurrent: () -> Bool
+    ) async {
+        guard let manager = activeManager(), manager.isDisplayCriteriaMatchingEnabled else { return }
+        let criteria = await answer(within: timeout) {
+            try? await asset.load(.preferredDisplayCriteria)
+        }
+        guard let criteria, !Task.isCancelled, isCurrent() else { return }
+        manager.preferredDisplayCriteria = criteria
+        // The switch has its own bound: a television took up to four seconds,
+        // and an item attached during it fails like an unmatched one.
+        let deadline = ContinuousClock.now + switchTimeout
+        repeat {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        } while manager.isDisplayModeSwitchInProgress && isCurrent() && ContinuousClock.now < deadline
+    }
+
+    /// `load`'s answer, or nil once `timeout` passes. Not a task group: that
+    /// waits for every child, so a load that ignored cancellation would hold
+    /// the open past its deadline.
+    static func answer<Value>(
+        within timeout: Duration, _ load: @escaping () async -> Value?
+    ) async -> Value? {
+        let (answers, continuation) = AsyncStream.makeStream(of: Value?.self)
+        let loading = Task {
+            continuation.yield(await load())
+            continuation.finish()
+        }
+        let expiry = Task {
+            try? await Task.sleep(for: timeout)
+            continuation.finish()
+        }
+        defer { loading.cancel(); expiry.cancel() }
+        var iterator = answers.makeAsyncIterator()
+        return await iterator.next() ?? nil
+    }
 }
 #endif
 

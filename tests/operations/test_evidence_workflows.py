@@ -543,7 +543,9 @@ class EvidenceWorkflowCase(unittest.TestCase):
         hidden = apple_policy.split("case .hidden:", 1)[1].split("case .transport:", 1)[0]
         self.assertIn("case .left, .right, .up, .down, .select, .tapSurface: .reveal", hidden)
         self.assertNotIn("controller.skip", hidden)
-        self.assertIn("skipped Apple HEVC tier normalization", hls)
+        # High-tier titles keep their own init and a real master.
+        self.assertNotIn("tier normalization", hls)
+        self.assertNotIn("should_serve_high_tier_media_playlist", hls)
 
     def test_prepared_switches_preserve_authority_and_real_frame_evidence(self) -> None:
         apple = self.read("clients/apple/Sources/PlayerController.swift")

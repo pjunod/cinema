@@ -461,6 +461,7 @@ impl TranscodeManager {
             samples: 7,
             differing: 0,
             index_attempts: 0,
+            reader: 0,
         };
         assert!(self
             .store
