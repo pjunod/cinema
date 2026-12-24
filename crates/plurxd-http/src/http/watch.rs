@@ -181,13 +181,31 @@ async fn progress_effects(
     if applied {
         state.trakt.on_progress(user_id, id, pct, watch.watched);
     }
-    // The 95% crossing is what makes this the interesting hook: it is the
-    // moment somebody finished something, without them pressing anything.
-    // `put_progress` only flips `watched` on the crossing, so this fires
-    // once per item rather than on every 5-second beat.
-    if applied && watch.watched && !was_watched {
-        state.watched.on_watched(user_id, id).await;
+    // The store wrote any watch signal in the same statement as the
+    // progress (`plurx_core::store::watch_signal`). A beat that crossed the
+    // start threshold or finished the item is the one likely to have queued
+    // one, so ask the drain to claim promptly; any other beat is left to its
+    // local hint, because a wake is a replicated claim.
+    let crossed_start = start_threshold_crossed(durable_before.as_ref(), &watch);
+    if applied && (crossed_start || (watch.watched && !was_watched)) {
+        state.watched.wake();
     }
+}
+
+/// Whether this write took the position from under the start threshold
+/// (2 minutes, or 5% of a known runtime when earlier) to at or past it — the
+/// moment a `started` signal is decided. Only a hint for waking the drain:
+/// the store decides the signal itself.
+fn start_threshold_crossed(
+    before: Option<&plurx_core::domain::WatchState>,
+    after: &plurx_core::domain::WatchState,
+) -> bool {
+    let threshold = after
+        .duration_ms
+        .filter(|duration| *duration > 0)
+        .map_or(120_000, |duration| (duration / 20).min(120_000));
+    let before = before.map_or(0, |state| state.position_ms);
+    before < threshold && after.position_ms >= threshold
 }
 
 /// POST /api/v1/items/:id/scrobble — mark watched. On a show, season, or
@@ -239,10 +257,10 @@ pub(crate) async fn apply_watched_with_origin(
         .store
         .set_watched_tree_with_origin(user_id, id, watched, origin)
         .await?;
-    if watched {
-        for item in &changed {
-            state.watched.on_watched(user_id, *item).await;
-        }
+    // The mark wrote its watch signals in the same statement; deliver them
+    // promptly.
+    if !changed.is_empty() {
+        state.watched.wake();
     }
     state.trakt.request_sync();
     Ok(changed.len())
