@@ -164,6 +164,10 @@ WEB_LAYOUT_PATHS = (
     "scripts/contrast-*",
     "scripts/control-reporter-browser-check",
     "scripts/js-check",
+    # `vod_web` runs on this same selection. The lab is its check, and loads
+    # the frame clock on every start.
+    "scripts/playback-frame-clock.js",
+    "scripts/playback-lab",
     "scripts/playwright-node",
     "scripts/themes-proposed.json",
     "scripts/web-jsconfig",
