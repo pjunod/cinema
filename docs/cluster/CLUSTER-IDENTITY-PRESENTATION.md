@@ -1,10 +1,12 @@
 # Cluster identity presentation — one server, with nodes shown on request
 
-**Status:** open — design for Paul's review; nothing is implemented.
-**Owner:** Claude (effort `E-165E63C85B`). **Written:** 2026-12-23.
-**Source baseline:** `main @ 3c0bc002b`, read only. Nothing was compiled, run
-or tested for this record; every `file:line` needs re-verification when a
-slice starts.
+**Status:** built — all five slices. §4 says what each slice built and where
+it differs from the plan; §6 says what is not proven.
+**Owner:** Claude (effort `E-165E63C85B`). **Written:** 2026-12-23, **updated**
+2026-12-24. **Source baseline:** §2 describes `main @ 3c0bc002b`, before any
+slice; its `file:line` references are of that commit.
+
+To run it, read [CLUSTER-IDENTITY-OPERATIONS.md](CLUSTER-IDENTITY-OPERATIONS.md).
 
 **Decisions so far (Paul, 2026-12-23):**
 
@@ -32,9 +34,8 @@ One replicated switch decides whether clients are also shown the nodes:
 | `cluster.present_nodes` | off | Off: clients see one server. On: our own clients see the server and can also choose a specific node; Plex-family clients see the nodes **instead of** the server (§3). |
 | `cluster.public_url` | empty | The one address for the web UI and for sharing a link to the server. Empty means there is none and every node's own address is used as today. |
 
-Both are replicated settings. They are permanent choices, so their home is
-Settings → Cluster; while slices 1–3 are unfinished they sit in Settings →
-Developer, as the contributor rules require, and move when those slices work.
+Both are replicated settings and permanent choices. They are in Settings →
+Cluster: the switch in *Cluster settings*, the address in its own card.
 
 Three properties make the switch reversible:
 
@@ -49,14 +50,19 @@ Three properties make the switch reversible:
    activity keep using `node.id` internally, in both positions.
 
 A standalone server is a cluster of one: it presents one server, and the
-switch has nothing to show.
+switch has nothing to show. A public address works there too, so its Cluster
+page holds that card and nothing else.
 
-## 2. What exists today
+A cluster's founding node has the same id as the cluster. With nodes shown it
+therefore keeps presenting that id, and only the nodes that joined later
+change theirs.
+
+## 2. What existed before
 
 Verified in source at the baseline. `http/` is `crates/plurxd-http/src/http/`
 and `lib.rs` is `crates/plurxd-http/src/lib.rs`.
 
-| Surface | Today | Where |
+| Surface | Before | Where |
 |---|---|---|
 | Native API | Public `GET /api/v1/server` returns the replicated name and `instance_id`, plus `node_id`. | `http/system.rs:89-115` |
 | Jellyfin facade | `Id`/`ServerId` is `instance_id`; `ServerName` is the replicated name. | `http/jellyfin.rs:437-468` |
@@ -75,7 +81,7 @@ group, the Plex-family identifier is per node, the web sign-in is per
 address, and nothing names one address for the cluster.
 
 Three further findings from the same reading. None was reproduced at
-runtime; each is settled in the slice that touches it.
+runtime; slice 1 settled the first and slice 2 the other two.
 
 - **The Plex and discovery identifier is decided by configuration alone.**
   It keys off a non-empty `cluster.advertise_host` (`lib.rs:2325`,
@@ -103,19 +109,20 @@ runtime; each is settled in the slice that touches it.
 | Native picker | One row per cluster id, titled with the server name. | The same row, expandable to its nodes; choosing a node pins the session to it. |
 | Native saved server | Cluster id, token, and the last known node list, persisted. | The same, plus the pinned node when one was chosen. |
 | Native requests | Any voter on the node list; reads fail over along it. | A pinned session stays on its node and reports that node's failure instead of moving. |
-| Bonjour | One record per node, TXT `id` = cluster id. | Unchanged. |
-| Plex facade and GDM | Every voter answers with the **cluster id**: one server. | Every voter answers with its **node id**, as today: the nodes, and no cluster row. |
+| Bonjour | One record per node, TXT `id` = cluster id. Its name follows a rename only after that node restarts; GDM follows live. | Unchanged. |
+| Plex facade and GDM | Every voter answers with the **cluster id**: one server. | Every voter answers with its **node id**: the nodes, and no cluster row. The founding node's id is the cluster id (§1). |
 | Jellyfin facade | Cluster id. | Cluster id. A specific node is reached by its address. |
-| Web | `public_url` is the address; a page load on any other host name is sent there. | Node addresses serve the UI directly and the header names the node. |
+| Web | `public_url` is the address; a page load on any other host name is sent there. | Node addresses serve the UI directly. |
+
+On a cluster member the web header names the node that served the page, in both
+positions.
 
 Notes on the rows that need one:
 
 **Bonjour keeps per-node records in both positions.** Two hosts cannot
 register one service name; the second is renamed. Grouping therefore belongs
-in the client, on the TXT `id` the records already carry. Android reads
-that field today (`ServerDiscovery.kt:231`). Apple does not: its browse
-deliberately stops at the service name (`ServerDiscovery.swift:11-22`), and
-slice 3 changes that choice.
+in the client, on the TXT `id` the records already carry. Android already read
+that field; slice 3 made Apple's browse read it too.
 
 **The Plex-family identifier is the one place the switch changes an id.**
 The protocol carries one identifier per address, so this facade can show
@@ -136,8 +143,8 @@ from a test. Consequences:
   `crates/plurx-compat-plex/tests/cluster_discovery.rs` and
   `crates/plurx-cluster-check/src/lib.rs` (named by the review, not opened).
 - Whether Kodi keeps a working address when the node it first heard from
-  stops is not known. Slice 1's acceptance tests it; if the row goes dead,
-  the default for this facade stays on node ids and this record is amended.
+  stops is still not known: no real Kodi was run. If the row goes dead, the
+  default for this facade returns to node ids and this record is amended.
 
 **The web redirect covers page loads only.** API, media and peer requests
 are never redirected, because native clients and the other nodes use node
@@ -148,8 +155,8 @@ while `public_url` is set and the switch is off.
 A wrong `public_url` must not lock the operator out of the UI that corrects
 it. Saving the address reports whether it answered with this cluster's id;
 that result is advisory and never refuses the save. Because the settings API
-is not redirected, a `plurxd` command on any node can clear the address or
-turn the switch on. Slice 4 specifies that command.
+is not redirected, `plurxd cluster clear-public-url` on any node clears the
+address, and `--show-nodes` also turns the switch on.
 
 **Signing in through any node reverses a client invariant.** Both native
 clients state that failover never changes the account origin, so a transport
@@ -158,7 +165,9 @@ and the matching comment in `Session.kt`). Under this design the node list
 becomes an authority for account requests. The replacing rule: a client
 sends its token to a listed origin only after that origin's public
 `/api/v1/server` answers with the saved cluster id, and it accepts a node
-list only from an origin that has passed the same check.
+list only from an origin that has passed the same check. The origin the person
+signed in to counts as checked. A cluster id is public, so this check is not
+authentication (§6).
 
 **`public_url` names an address; it does not create one.** A shared
 hostname, a virtual address or a proxy from
@@ -170,9 +179,8 @@ is what keeps a session alive.
 
 ## 4. Slices
 
-Each slice is a pull request with its own focused tests. Slice 1 is
-server-only and makes third-party clients see one server; slices 2–3 do the
-same for our clients; slice 4 is the web.
+Each slice is a pull request with its own focused tests. The numbered text is
+the plan as written; **Built** says what exists and where it differs.
 
 1. **Identity rule and the switch.** One function decides the presented
    identifier from cluster standing and `cluster.present_nodes`; the Plex
@@ -183,6 +191,13 @@ same for our clients; slice 4 is the web.
    *Accept:* three voters answer GDM and `/identity` with one id when off
    and three when on; a flip is visible within one advertisement interval;
    Kodi lists one server when off and plays after the first-heard node stops.
+
+   **Built.** One function decides for the Plex facade and GDM. Bonjour and the
+   `plurxd advertise` companion do not call it, because their records are the
+   same in both positions. GDM follows the switch and a rename live; Bonjour's
+   name follows only after a restart. A standalone server with an
+   `advertise_host` now presents its server id. The Kodi part of the
+   acceptance was not run.
 2. **A complete node list.** The ingress answer lists committed voters
    only, includes the answering node, and gives each entry a client-facing
    origin (HTTPS wherever the node serves it) and a display label taken from
@@ -190,6 +205,13 @@ same for our clients; slice 4 is the web.
    never a node id (`http/cluster.rs:101-103`); the label is not an id, and
    the comment is amended to say so. *Accept:* a learner or uncommitted node
    never appears; an HTTPS client receives a usable peer for every voter.
+
+   **Built.** `GET /api/v1/cluster/ingress` lists at most eight voters heard
+   from recently, the answering node first, and adds `nodes: [{url, label}]`
+   beside `node_urls`. Each node publishes its own client origin at startup:
+   `cluster.client_url`, else one derived from `advertise_host`. A newly
+   generated certificate also names `advertise_host`; an existing one is never
+   replaced. A voter that publishes no origin is not listed.
 3. **Apple and Android.** Group the picker by cluster id, which on Apple
    means browsing with TXT records; persist the node list with the saved
    server; start from any listed node when the paired one is down, under the
@@ -198,15 +220,32 @@ same for our clients; slice 4 is the web.
    expands to nodes and a chosen node pins the session. *Accept:* four nodes
    show one row; sign-in succeeds with the first-paired node stopped; a
    pinned session does not move.
+
+   **Built**, with three rules the plan did not have. A server saved over HTTPS
+   is never recovered over HTTP. An open stream keeps the API on its node, and
+   media fails over by its own route. If the pinned node is down and another
+   node reports that nodes are no longer presented, the pin stops applying.
+   Neither app was run against a live cluster.
 4. **Web front door.** Add `cluster.public_url`, the page-load redirect and
    the node label in the header. Decide here how every node presents a
    certificate valid for the shared name: per-node certificates that each
    include it, or one replicated cluster certificate. `https.rs` has not
    been read closely enough to choose in this record. *Accept:* one sign-in
    at the public address survives stopping the node that served it.
+
+   **Built.** Neither certificate option was needed: the server adds nothing to
+   its generated certificate, and the operator serves the name from a proxy, a
+   supplied certificate or the existing list of names. Host names are compared
+   without ports, because a proxy may pass the public port, its own or none.
+   The apps' book reader is not redirected. The node label shows for a cluster
+   member in both switch positions, not only while nodes are shown.
 5. **Documents.** [OPERATIONS.md](../OPERATIONS.md) discovery and ingress
    sections, [REQUIREMENTS.md](../REQUIREMENTS.md) REQ-HA-5/6,
    [CLIENTS.md](../CLIENTS.md) and the routing README.
+
+   **Built.** This slice also moved both settings from Settings → Developer to
+   Settings → Cluster. OPERATIONS.md is at its size ceiling, so the operator
+   text is in [CLUSTER-IDENTITY-OPERATIONS.md](CLUSTER-IDENTITY-OPERATIONS.md).
 
 ## 5. Not in this design
 
@@ -221,10 +260,18 @@ same for our clients; slice 4 is the web.
 
 ## 6. Evidence limits
 
-- All of §2 is from reading source at one commit. No fleet was inspected, so
-  this says nothing about how the four live nodes are configured.
-- Third-party client behaviour with a shared identifier is unverified,
-  including whether every voter can serve a Plex-family client that first
-  heard from another.
-- The two node-list findings and the configuration-keyed "clustered" test
-  are source readings, not reproduced defects.
+- **A matching cluster id is not authentication.** The id is public, so any
+  device on the network can announce a service that carries it. The apps lower
+  the risk by trying addresses they already hold before announced ones. Closing
+  it needs the server to prove its identity, which is not designed here.
+- **No real Plex-family client was run**, Kodi included. Whether one keeps
+  working after the node it first heard from stops is unverified.
+- **No real proxy, shared address or HTTPS public address was used.**
+- **No multi-machine cluster was used.** The three-voter test runs three real
+  server processes on one machine.
+- **Android was proven by unit tests in CI only**, on no device or emulator.
+  Apple was proven by unit tests on simulators, plus one interface test class
+  on tvOS.
+- All of §2 is from reading source at one commit. Its node-list findings and
+  the configuration-keyed "clustered" test are source readings, not reproduced
+  defects. No fleet was inspected.
