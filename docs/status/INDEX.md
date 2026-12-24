@@ -4,6 +4,9 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 
 | First recorded | Effort | Now in |
 |---|---|---|
+| 2026-10-22 | Rust admission refinement | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
+| 2026-10-21 | Worker refinement | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
+| 2026-10-21 | Operation progress | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
 | 2026-11-17 | Web prepared-switch ownership | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-11-09 | Cinema uses the system renderer | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-10-21 | Avatar Dolby Vision | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
