@@ -8,24 +8,24 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
-const KEY_A: &str = "tskey-api-account-a";
+pub(crate) const KEY_A: &str = "tskey-api-account-a";
 const KEY_B: &str = "tskey-api-account-b";
 
 #[derive(Default)]
-struct Api {
+pub(crate) struct Api {
     /// Each accepted key's device listing.
-    listings: BTreeMap<&'static str, Vec<Value>>,
+    pub(crate) listings: BTreeMap<&'static str, Vec<Value>>,
     /// Answer every listing with this status instead.
     listing_status: Option<u16>,
     /// The open device invites, by ID, with their device.
     invites: BTreeMap<String, String>,
     calls: Vec<String>,
 }
-type Shared = Arc<Mutex<Api>>;
+pub(crate) type Shared = Arc<Mutex<Api>>;
 
-fn device(id: &str, host: &str, tailnet: &str, ip: &str) -> Value {
+pub(crate) fn device(id: &str, host: &str, tailnet: &str, ip: &str) -> Value {
     json!({"id":id,"nodeId":format!("n{id}"),"name":format!("{host}.{tailnet}.ts.net"),"addresses":[ip]})
 }
 fn bearer(headers: &HeaderMap) -> String {
@@ -80,10 +80,27 @@ async fn serve_api(api: Shared) -> String {
             json!([{"id":id,"inviteUrl":format!("https://login.tailscale.com/admin/invite/code{id}")}]),
         )
     }
+    async fn remove_device(State(api): State<Shared>, Route(id): Route<String>) -> StatusCode {
+        let mut api = api.lock().expect("api");
+        api.calls.push(format!("remove {id}"));
+        StatusCode::OK
+    }
+    async fn keep_device(State(api): State<Shared>, Route(id): Route<String>) -> StatusCode {
+        let mut api = api.lock().expect("api");
+        api.calls.push(format!("keep {id}"));
+        StatusCode::OK
+    }
+    async fn mint(State(api): State<Shared>) -> Json<Value> {
+        api.lock().expect("api").calls.push("mint".into());
+        Json(json!({"key":"tskey-auth-kExample-0123"}))
+    }
     let app = Router::new()
         .route("/tailnet/-/devices", get(listing))
         .route("/device-invites/{id}", get(invite).merge(delete(revoke)))
         .route("/device/{id}/device-invites", post(share))
+        .route("/device/{id}", delete(remove_device))
+        .route("/device/{id}/key", post(keep_device))
+        .route("/tailnet/-/keys", post(mint))
         .with_state(api);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -94,14 +111,14 @@ async fn serve_api(api: Shared) -> String {
 }
 
 /// Cluster nodes over one store, each with its own data directory.
-struct Cluster {
-    root: tempfile::TempDir,
+pub(crate) struct Cluster {
+    pub(crate) root: tempfile::TempDir,
     store: Arc<plurx_core::store::SqliteStore>,
-    api: Shared,
+    pub(crate) api: Shared,
     base: String,
 }
 impl Cluster {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let root = tempfile::tempdir().expect("fixture root");
         let store = plurx_core::store::SqliteStore::open(&root.path().join("store.sqlite"))
             .expect("fixture store");
@@ -121,7 +138,7 @@ impl Cluster {
             base,
         }
     }
-    fn node(&self, name: &str, clustered: bool) -> AppState {
+    pub(crate) fn node(&self, name: &str, clustered: bool) -> AppState {
         let root = self.root.path().join(name);
         std::fs::create_dir_all(&root).expect("node directory");
         let dirs = crate::dirs::Dirs {
@@ -153,7 +170,7 @@ impl Cluster {
         };
         state
     }
-    fn calls(&self) -> Vec<String> {
+    pub(crate) fn calls(&self) -> Vec<String> {
         std::mem::take(&mut self.api.lock().expect("api").calls)
     }
     fn listing_status(&self, status: Option<u16>) {
@@ -164,7 +181,7 @@ impl Cluster {
         self.store.get_setting(HOLDER).await.expect("holder")
     }
 }
-fn joined(state: &AppState, member: &AppState) {
+pub(crate) fn joined(state: &AppState, member: &AppState) {
     state
         .sharing
         .network_fixture
@@ -184,7 +201,7 @@ async fn legacy_key(state: &AppState, key: &str) {
     )
     .expect("legacy key file");
 }
-fn keyed(state: &AppState) -> bool {
+pub(crate) fn keyed(state: &AppState) -> bool {
     authorization_path(state).expect("key path").exists()
 }
 fn share(device: &str, id: &str) -> Share {
@@ -224,16 +241,17 @@ fn record(tailnet: Option<&str>, attempting: Option<&str>, shares: Vec<Share>) -
         shares,
         tailnet: tailnet.map(str::to_owned),
         origin_node: "node-a".into(),
+        device_names: BTreeMap::new(),
     }
 }
-fn last_error(state: &AppState) -> Option<&'static str> {
+pub(crate) fn last_error(state: &AppState) -> Option<&'static str> {
     *state
         .sharing
         .network_invite_error
         .lock()
         .expect("cleanup error")
 }
-async fn authorize(state: &AppState, key: &str) -> Result<()> {
+pub(crate) async fn authorize(state: &AppState, key: &str) -> Result<()> {
     authorization(state, Secret::from_cleartext(key)).await
 }
 
@@ -476,6 +494,10 @@ async fn another_tailnets_records_are_stranded_untouched_and_not_an_error() {
     authorize(&a, KEY_A).await.expect("holder");
     let foreign = record(Some("tail-b.ts.net"), Some("22"), vec![share("22", "501")]);
     let unknown = record(None, None, vec![share("99", "502")]);
+    let foreign = Job {
+        device_names: [("22".to_owned(), "other.tail-b.ts.net".to_owned())].into(),
+        ..foreign
+    };
     save(&a, &foreign).await.expect("record");
     save(&a, &unknown).await.expect("record");
     cluster.calls();
@@ -493,8 +515,27 @@ async fn another_tailnets_records_are_stranded_untouched_and_not_an_error() {
         .find(|row| row.invitation_id == foreign.invitation)
         .expect("foreign record");
     assert_eq!(row.tailnet.as_deref(), Some("tail-b.ts.net"));
-    assert_eq!(row.devices, ["22"]);
     assert_eq!(status.stranded.len(), 2);
+    // What any page is told: nothing failed, two records need the owner.
+    let page = super::status(&a).await.expect("status");
+    assert_eq!(page["last_error"], Value::Null);
+    let devices = |id: Uuid| {
+        page["stranded"]
+            .as_array()
+            .expect("stranded")
+            .iter()
+            .find(|row| row["invitation_id"] == json!(id))
+            .expect("row")["devices"]
+            .clone()
+    };
+    assert_eq!(
+        devices(foreign.invitation),
+        json!([{"id":"22","name":"other.tail-b.ts.net"}])
+    );
+    assert_eq!(
+        devices(unknown.invitation),
+        json!([{"id":"99","name":null}])
+    );
 
     // A renewed key for the same account is not kept out by them.
     authorize(&a, KEY_A).await.expect("renewed key");
@@ -590,7 +631,10 @@ async fn every_member_answers_with_the_holders_status() {
     assert_eq!(holder["tailnet"], "tail-a.ts.net");
     assert_eq!(holder["pending_cleanup"], 1);
     assert_eq!(holder["unknown_outcomes"], 1);
-    assert_eq!(holder["stranded"][0]["devices"], json!(["22"]));
+    assert_eq!(
+        holder["stranded"][0]["devices"],
+        json!([{"id":"22","name":null}])
+    );
 }
 
 #[tokio::test]
@@ -712,6 +756,7 @@ async fn a_member_issues_through_the_holder_only_for_published_endpoints() {
     assert!(job.completed && !job.cleanup && job.attempting.is_none());
     assert_eq!(job.tailnet.as_deref(), Some("tail-a.ts.net"));
     assert_eq!(job.origin_node, "node-a");
+    assert_eq!(job.device_names["11"], "cinema.tail-a.ts.net");
     assert_eq!(job.shares.len(), 1);
 }
 

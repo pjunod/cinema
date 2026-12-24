@@ -77,7 +77,13 @@ const READ_TIMEOUT: Duration = Duration::from_secs(4);
 /// failure to answer. Every open page on a member shares one request.
 const STATUS_AGE: Duration = Duration::from_secs(10);
 const NODE_CONCURRENCY: usize = 8;
-const RECORDS: &str = "member-devices.json";
+/// Which Tailscale device is each node's own, by node ID: cluster state that
+/// only the current holder changes, so the next holder can act on it too.
+const DEVICE_PREFIX: &str = "sharing.network.device.";
+/// Where releases before the replicated records kept them, on the holder.
+const LEGACY_DEVICES: &str = "member-devices.json";
+const AUTHORITY: &str = "sharing_authority_unavailable";
+const STORAGE: &str = "sharing_network_storage_unavailable";
 const UNAUTHORIZED: &str = "sharing_network_authorization_required";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -488,7 +494,10 @@ pub(crate) async fn keep_device(state: &AppState, device: &str) -> Result<()> {
 pub(crate) async fn remove_device(state: &AppState, device: &str) -> Result<()> {
     match crate::sharing_network::delete_device(state, device).await {
         Err(UNAUTHORIZED) => {}
-        Err("sharing_network_not_found") => return Ok(()),
+        Ok(()) | Err("sharing_network_not_found") => {
+            forget(state, &state.node_id, device).await;
+            return Ok(());
+        }
         other => return other,
     }
     let request = Request {
@@ -845,6 +854,18 @@ async fn act(state: &AppState, member: &str, body: &[u8]) -> (StatusCode, Value)
                 Ok(found) => found,
                 Err(code) => return refusal(failure_status(code), code),
             };
+            // Recorded before its expiry is disabled: the member asks again
+            // only while it has one, so a lost record would stay lost.
+            if (request.op, found) == (Op::Keep, DeviceMatch::Named) {
+                let _guard = record_lock().lock().await;
+                let record = Record {
+                    device: device.clone(),
+                    absent_since_ms: None,
+                };
+                if let Err(code) = put(state, member, &record).await {
+                    return refusal(failure_status(code), code);
+                }
+            }
             let result = match (request.op, found) {
                 (_, DeviceMatch::Other) => {
                     tracing::warn!(
@@ -870,24 +891,8 @@ async fn act(state: &AppState, member: &str, body: &[u8]) -> (StatusCode, Value)
             if let Err(code) = result {
                 return refusal(failure_status(code), code);
             }
-            let _guard = record_lock().lock().await;
-            let mut records = load(state);
-            if request.op == Op::Keep {
-                records.insert(
-                    member.to_owned(),
-                    Record {
-                        device,
-                        absent_since_ms: None,
-                    },
-                );
-            } else {
-                records.remove(member);
-            }
-            if save(state, &records).is_err() {
-                tracing::warn!(
-                    member,
-                    "could not record a cluster member's Tailscale device"
-                );
+            if request.op == Op::Remove {
+                forget(state, member, &device).await;
             }
             (StatusCode::OK, json!({}))
         }
@@ -929,9 +934,12 @@ impl Request {
 /// `cinema-<server>-<node>` name instead of a suffixed one the device check
 /// would refuse. Only that recorded device ID is deleted.
 async fn retire_recorded(state: &AppState, member: &str) {
-    let device = {
-        let _guard = record_lock().lock().await;
-        load(state).get(member).map(|record| record.device.clone())
+    let device = match load(state).await {
+        Ok(records) => records.get(member).map(|record| record.device.clone()),
+        Err(code) => {
+            tracing::warn!(member, code, "could not read a cluster member's earlier Tailscale device; its new device may take a suffixed name");
+            return;
+        }
     };
     let Some(device) = device else {
         return;
@@ -953,42 +961,113 @@ async fn retire_recorded(state: &AppState, member: &str) {
 /// Drop a member's record if it still names `device`.
 async fn forget(state: &AppState, member: &str, device: &str) {
     let _guard = record_lock().lock().await;
-    let mut records = load(state);
-    if records
-        .get(member)
-        .is_some_and(|record| record.device == device)
-    {
-        records.remove(member);
-        if save(state, &records).is_err() {
-            tracing::warn!(
-                member,
-                "could not record cluster members' Tailscale devices"
-            );
+    let dropped = async {
+        if load(state)
+            .await?
+            .get(member)
+            .is_some_and(|record| record.device == device)
+        {
+            state
+                .store
+                .delete_settings(&[&device_key(member)])
+                .await
+                .map_err(|_| AUTHORITY)?;
         }
+        Ok::<_, &'static str>(())
+    }
+    .await;
+    if let Err(code) = dropped {
+        tracing::warn!(
+            member,
+            code,
+            "could not drop a cluster member's Tailscale device record"
+        );
     }
 }
 
-fn records_path(state: &AppState) -> std::path::PathBuf {
+fn device_key(node: &str) -> String {
+    format!("{DEVICE_PREFIX}{node}")
+}
+
+async fn load(state: &AppState) -> Result<Records> {
     state
+        .store
+        .settings_with_prefix(DEVICE_PREFIX)
+        .await
+        .map_err(|_| AUTHORITY)?
+        .iter()
+        .map(|(key, value)| {
+            let record = serde_json::from_str(value).map_err(|_| STORAGE)?;
+            Ok((key[DEVICE_PREFIX.len()..].to_owned(), record))
+        })
+        .collect()
+}
+
+async fn put(state: &AppState, node: &str, record: &Record) -> Result<()> {
+    let value = serde_json::to_string(record).map_err(|_| STORAGE)?;
+    state
+        .store
+        .put_setting(&device_key(node), &value)
+        .await
+        .map_err(|_| AUTHORITY)
+}
+
+async fn put_if_absent(state: &AppState, node: &str, record: &Record) -> Result<()> {
+    let value = serde_json::to_string(record).map_err(|_| STORAGE)?;
+    state
+        .store
+        .put_setting_if_absent(&device_key(node), &value)
+        .await
+        .map(|_| ())
+        .map_err(|_| AUTHORITY)
+}
+
+/// The device of this node's own Tailscale node, when it runs one.
+fn own_device(state: &AppState) -> Option<String> {
+    let path = state.sharing.own_node_directory().join("device.json");
+    let value = crate::sharing_host::read_json(&path).ok()?;
+    value["device"]
+        .as_str()
+        .filter(|device| crate::sharing_network::good_id(device))
+        .map(str::to_owned)
+}
+
+/// Record this node's own device as it stops being the holder. Until then it
+/// acted for its own device itself, so nobody else knows which one it is.
+pub(crate) async fn record_own_device(state: &AppState) -> Result<()> {
+    let Some(device) = own_device(state) else {
+        return Ok(());
+    };
+    let record = Record {
+        device,
+        absent_since_ms: None,
+    };
+    put_if_absent(state, &state.node_id, &record).await
+}
+
+/// Move this node's record file into the replicated store. The file goes only
+/// after the store holds every record, so an interrupted move repeats safely;
+/// a record the store already has is newer and stays.
+pub(crate) async fn hand_over_devices(state: &AppState) -> Result<()> {
+    let path = state
         .sharing
         .host_directory()
         .with_file_name("sharing-network")
-        .join(RECORDS)
-}
-
-fn load(state: &AppState) -> Records {
-    crate::sharing_host::read_json(&records_path(state))
-        .ok()
-        .and_then(|value| serde_json::from_value(value["members"].clone()).ok())
-        .unwrap_or_default()
-}
-
-fn save(state: &AppState, records: &Records) -> std::io::Result<()> {
-    let path = records_path(state);
-    if let Some(parent) = path.parent() {
-        crate::sharing_host::private_directory(parent)?;
+        .join(LEGACY_DEVICES);
+    if !path.exists() {
+        return Ok(());
     }
-    crate::sharing_host::write_json(&path, &json!({ "members": records }))
+    let value = crate::sharing_host::read_json(&path).map_err(|_| STORAGE)?;
+    let records: Records = serde_json::from_value(value["members"].clone()).map_err(|_| STORAGE)?;
+    for (node, record) in &records {
+        put_if_absent(state, node, record).await?;
+    }
+    std::fs::remove_file(&path).map_err(|_| STORAGE)?;
+    tracing::info!(
+        members = records.len(),
+        "moved the cluster members' Tailscale device records into the replicated store"
+    );
+    Ok(())
 }
 
 /// Mark which recorded members are missing from the roster and return the
@@ -1012,37 +1091,56 @@ fn departed(
     gone
 }
 
-/// On the holder: delete the devices of members that have left the cluster.
-/// Runs with the share cleanup loop; does nothing without records, never acts
-/// on a roster it could not read, and never on an empty one: a holder outside
-/// any cluster (standalone, removed, or recovering) cannot tell who left. The
-/// record lock is not held across Tailscale calls, so members' requests are
-/// never kept waiting behind a pass.
-pub(crate) async fn prune_departed(state: &AppState) {
-    let gone = {
-        let _guard = record_lock().lock().await;
-        let mut records = load(state);
-        if records.is_empty() {
-            return;
-        }
-        let Ok(peers) = state.cluster.directory().peers(Purpose::Operations).await else {
-            return;
-        };
-        if peers.all().is_empty() {
-            return;
-        }
+/// Bring the records in line with the roster, and return the devices to
+/// delete. The holder's own device is recorded too: it may leave after
+/// another node has become the holder.
+async fn mark_departed(state: &AppState) -> Result<Vec<(String, String)>> {
+    let _guard = record_lock().lock().await;
+    let before = load(state).await?;
+    let mut records = before.clone();
+    if let Some(device) = own_device(state) {
+        records.entry(state.node_id.clone()).or_default().device = device;
+    }
+    let mut gone = Vec::new();
+    let peers = members(state).await.unwrap_or_default();
+    if !peers.is_empty() {
         let members: BTreeSet<String> = peers
-            .all()
-            .iter()
-            .map(|peer| peer.node_id.clone())
+            .into_iter()
+            .map(|peer| peer.node_id)
             .chain(std::iter::once(state.node_id.clone()))
             .collect();
-        let before = records.clone();
-        let gone = departed(&mut records, &members, now_ms());
-        if records != before && save(state, &records).is_err() {
-            tracing::warn!("could not record cluster members' Tailscale devices");
+        gone = departed(&mut records, &members, now_ms());
+    }
+    for (node, record) in &records {
+        if before.get(node) != Some(record) {
+            put(state, node, record).await?;
         }
-        gone
+    }
+    Ok(gone)
+}
+
+/// On the holder: delete the devices of members that have left the cluster.
+/// Runs with the share cleanup loop; never acts on a roster it could not
+/// read, and never on an empty one: a holder outside any cluster (standalone,
+/// removed, or recovering) cannot tell who left. A node without the key reads
+/// nothing. The record lock is not held across Tailscale calls, so members'
+/// requests are never kept waiting behind a pass.
+pub(crate) async fn prune_departed(state: &AppState) {
+    if !crate::sharing_network::clustered(state)
+        || !crate::sharing_network::holds_authorization(state).await
+        || !matches!(crate::sharing_network::is_designated(state).await, Ok(true))
+    {
+        return;
+    }
+    let gone = match mark_departed(state).await {
+        Ok(gone) => gone,
+        Err(code) => {
+            tracing::warn!(
+                code,
+                "could not keep the cluster members' Tailscale device records"
+            );
+            return;
+        }
     };
     for (node, device) in gone {
         match crate::sharing_network::delete_device(state, &device).await {
@@ -1263,3 +1361,6 @@ mod tests {
         assert_eq!(records["c"].absent_since_ms, None);
     }
 }
+
+#[cfg(test)]
+mod device_tests;

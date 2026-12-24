@@ -14,7 +14,12 @@ use plurx_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::PathBuf, sync::Mutex, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Mutex,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -437,8 +442,8 @@ pub(crate) async fn authorization(state: &AppState, value: Secret) -> Result<()>
     let tailnet = tailnet_in(&owned);
     let legacy = legacy_jobs(state)?;
     if !legacy.is_empty() {
-        let created_in = legacy_tailnet(state).await?;
-        hand_over(state, legacy, created_in).await?;
+        let listing = own_listing(state).await.map_err(|failed| failed.code)?;
+        hand_over(state, legacy, &listing.unwrap_or_default()).await?;
     }
     // A key for the same tailnet reaches every share the replaced key did.
     let renewal = tailnet.is_some()
@@ -568,7 +573,13 @@ pub(crate) struct Stranded {
     pub invitation_id: Uuid,
     pub created_at_ms: i64,
     pub tailnet: Option<String>,
-    pub devices: Vec<String>,
+    pub devices: Vec<StrandedDevice>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StrandedDevice {
+    pub id: String,
+    /// Its Tailscale name, when the record or the last listing had one.
+    pub name: Option<String>,
 }
 /// The account and every share record as this node sees them.
 pub(crate) async fn account_status(state: &AppState) -> AccountStatus {
@@ -611,16 +622,19 @@ pub(crate) async fn account_status(state: &AppState) -> AccountStatus {
         stranded: known
             .unwrap_or_default()
             .iter()
-            .filter(|job| stranded.contains(&job.invitation))
-            .map(|job| Stranded {
+            .filter_map(|job| Some((job, stranded.get(&job.invitation)?)))
+            .map(|(job, listed)| Stranded {
                 invitation_id: job.invitation,
                 created_at_ms: job.created_at_ms,
                 tailnet: job.tailnet.clone(),
                 devices: job
                     .devices()
-                    .map(str::to_owned)
                     .collect::<BTreeSet<_>>()
                     .into_iter()
+                    .map(|id| StrandedDevice {
+                        id: id.to_owned(),
+                        name: job.device_names.get(id).or(listed.get(id)).cloned(),
+                    })
                     .collect(),
             })
             .collect(),
@@ -886,6 +900,10 @@ struct Job {
     tailnet: Option<String>,
     /// The node that created the record.
     origin_node: String,
+    /// The names of its devices, by ID, where a listing showed them: a
+    /// stranded record's devices are in no listing any more.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    device_names: BTreeMap<String, String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -906,6 +924,12 @@ impl Job {
             .iter()
             .map(|s| s.device.as_str())
             .chain(self.attempting.as_deref())
+    }
+    /// The names `rows` gives this record's devices.
+    fn names_in(&self, rows: &[Device]) -> BTreeMap<String, String> {
+        self.devices()
+            .filter_map(|id| Some((id.to_owned(), find_device(rows, id)?.name.clone())))
+            .collect()
     }
     /// Whether the key behind this device listing answers for this record:
     /// the tailnets match, or one of its devices is the key's own. Only then
@@ -1025,22 +1049,16 @@ async fn own_listing(
         }
     }
 }
-async fn legacy_tailnet(state: &AppState) -> Result<Option<String>> {
-    Ok(own_listing(state)
-        .await
-        .map_err(|failed| failed.code)?
-        .ok()
-        .and_then(|rows| tailnet_in(&rows)))
-}
 /// Move this node's record files into the replicated store. A file goes only
 /// after the store holds its record, so an interrupted move repeats safely.
 async fn hand_over(
     state: &AppState,
     legacy: Vec<(PathBuf, LegacyJob)>,
-    tailnet: Option<String>,
+    rows: &[Device],
 ) -> Result<()> {
+    let tailnet = tailnet_in(rows);
     for (path, old) in legacy {
-        let job = Job {
+        let mut job = Job {
             invitation: old.invitation,
             created_at_ms: old.created_at_ms,
             cleanup: old.cleanup,
@@ -1049,10 +1067,12 @@ async fn hand_over(
             shares: old.shares,
             tailnet: tailnet.clone(),
             origin_node: state.node_id.clone(),
+            device_names: BTreeMap::new(),
         };
         if !job.valid() {
             return Err(STORAGE);
         }
+        job.device_names = job.names_in(rows);
         // False: an earlier pass stored it and stopped before the file went.
         create(state, &job).await?;
         std::fs::remove_file(&path).map_err(|_| STORAGE)?;
@@ -1066,6 +1086,7 @@ async fn hand_over(
 /// nor a key does nothing and reads nothing.
 async fn settle(state: &AppState) -> std::result::Result<(), Failed> {
     let _guard = state.sharing.network_invite_lock.lock().await;
+    crate::sharing_handoff::hand_over_devices(state).await?;
     let legacy = legacy_jobs(state)?;
     let key = authorization_path(state)?;
     let keyed = key.exists();
@@ -1079,11 +1100,13 @@ async fn settle(state: &AppState) -> std::result::Result<(), Failed> {
     } else {
         Ok(Vec::new())
     };
-    let tailnet = listing.as_deref().ok().and_then(tailnet_in);
-    hand_over(state, legacy, tailnet.clone()).await?;
+    let rows = listing.as_deref().unwrap_or_default();
+    let tailnet = tailnet_in(rows);
+    hand_over(state, legacy, rows).await?;
     match holder {
         Some(holder) if holder != state.node_id => {
             if keyed {
+                crate::sharing_handoff::record_own_device(state).await?;
                 std::fs::remove_file(&key).map_err(|_| STORAGE)?;
                 tracing::info!(
                     holder,
@@ -1158,6 +1181,10 @@ async fn issue_inner(state: &AppState, invite: &Invitation) -> Result<Secret> {
         shares: Vec::new(),
         tailnet: tailnet_in(&rows),
         origin_node: state.node_id.clone(),
+        device_names: ids
+            .iter()
+            .filter_map(|id| Some((id.clone(), find_device(&rows, id)?.name.clone())))
+            .collect(),
     };
     // An invitation that already has a record was issued before; its shares
     // are never created again.
@@ -1245,7 +1272,7 @@ pub(crate) async fn cleanup(state: &AppState) -> std::result::Result<(), Failed>
         if clustered(state)
             && !(authorization_path(state)?.exists() && is_designated(state).await?)
         {
-            set_stranded(state, BTreeSet::new());
+            set_stranded(state, BTreeMap::new());
             return Ok(());
         }
         sweep(state, &mut used).await
@@ -1256,7 +1283,7 @@ pub(crate) async fn cleanup(state: &AppState) -> std::result::Result<(), Failed>
         None => code.into(),
     })
 }
-fn set_stranded(state: &AppState, stranded: BTreeSet<Uuid>) {
+fn set_stranded(state: &AppState, stranded: BTreeMap<Uuid, BTreeMap<String, String>>) {
     *state
         .sharing
         .network_stranded
@@ -1294,7 +1321,7 @@ async fn sweep(state: &AppState, used: &mut Option<Account>) -> Result<()> {
         }
     }
     if due.is_empty() {
-        set_stranded(state, BTreeSet::new());
+        set_stranded(state, BTreeMap::new());
         return Ok(());
     }
     let account = used.insert(account(state).await?);
@@ -1305,11 +1332,18 @@ async fn sweep(state: &AppState, used: &mut Option<Account>) -> Result<()> {
     let (due, stranded): (Vec<_>, Vec<_>) = due
         .into_iter()
         .partition(|job| job.within(&rows, tailnet.as_deref()));
-    set_stranded(state, stranded.iter().map(|job| job.invitation).collect());
+    set_stranded(
+        state,
+        stranded
+            .iter()
+            .map(|job| (job.invitation, job.names_in(&rows)))
+            .collect(),
+    );
     for mut job in due {
         let learned = job.tailnet.is_none() && tailnet.is_some();
         if learned {
             job.tailnet.clone_from(&tailnet);
+            job.device_names = job.names_in(&rows);
         }
         let ended = job.finish_absent(&rows);
         if ended {
@@ -1434,7 +1468,7 @@ fn record_outcome(state: &AppState, result: std::result::Result<(), Failed>) {
     }
 }
 /// One pass of the share loop: own files first, then the records.
-async fn pass(state: &AppState) {
+pub(crate) async fn pass(state: &AppState) {
     let settled = settle(state).await;
     let cleaned = cleanup(state).await;
     record_outcome(state, settled.and(cleaned));
@@ -1798,4 +1832,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod record_tests;
+pub(crate) mod record_tests;

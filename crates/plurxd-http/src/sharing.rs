@@ -93,8 +93,10 @@ pub(crate) struct SharingManager {
     /// What the Tailscale control API last said about this node's device
     /// shares; an observation for operators, never authority.
     pub(crate) network_observation: Mutex<crate::sharing_network::NetworkObservation>,
-    /// Share records the last cleanup pass found out of its key's reach.
-    pub(crate) network_stranded: Mutex<std::collections::BTreeSet<uuid::Uuid>>,
+    /// Share records the last cleanup pass found out of its key's reach, each
+    /// with the device names that pass's listing had, by device ID.
+    pub(crate) network_stranded:
+        Mutex<std::collections::BTreeMap<uuid::Uuid, std::collections::BTreeMap<String, String>>>,
     /// The key holder's account status as this member last asked for it.
     pub(crate) network_holder_status:
         tokio::sync::Mutex<Option<crate::sharing_handoff::HolderStatus>>,
