@@ -30,18 +30,22 @@ import org.junit.Test
 class ClusterIdentityTest {
     private data class Seen(val method: String, val path: String, val bearer: String?)
 
-    private class Node(clusterId: String) {
+    private class Node(clusterId: String, presentsNodes: Boolean) {
         private val server: HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 8)
         val origin = "http://127.0.0.1:${server.address.port}"
         val seen: MutableList<Seen> = Collections.synchronizedList(mutableListOf<Seen>())
         /** What the account API saw, without the public identity probes. */
         val api: List<Seen> get() = synchronized(seen) { seen.filter { it.path != "/api/v1/server" } }
 
+        /** Accepts connections and closes them unanswered. */
+        @Volatile var isDown = false
+
         init {
             server.createContext("/") { exchange ->
+                if (isDown) { exchange.close(); return@createContext }
                 exchange.requestBody.use { it.readBytes() }
                 seen.add(Seen(exchange.requestMethod, exchange.requestURI.path, exchange.requestHeaders.getFirst("Authorization")))
-                val body = "{\"instance_id\":\"$clusterId\"}".toByteArray()
+                val body = "{\"instance_id\":\"$clusterId\",\"present_nodes\":$presentsNodes}".toByteArray()
                 exchange.sendResponseHeaders(200, body.size.toLong())
                 exchange.responseBody.use { it.write(body) }
                 exchange.close()
@@ -57,7 +61,8 @@ class ClusterIdentityTest {
 
     private val nodes = mutableListOf<Node>()
     private lateinit var client: OkHttpClient
-    private fun node(clusterId: String = CLUSTER) = Node(clusterId).also { nodes.add(it) }
+    private fun node(clusterId: String = CLUSTER, presentsNodes: Boolean = false) =
+        Node(clusterId, presentsNodes).also { nodes.add(it) }
 
     @Before fun setup() {
         Dispatchers.setMain(StandardTestDispatcher())
@@ -66,6 +71,8 @@ class ClusterIdentityTest {
     }
 
     @After fun tearDown() {
+        ClusterFailover.nanoTime = System::nanoTime
+        ClusterFailover.answered()
         Session.pin(null)
         Session.configureCluster(null)
         Session.token = null
@@ -124,6 +131,19 @@ class ClusterIdentityTest {
         assertEquals(found, DiscoveredCluster.recoveryOrder(found, null))
     }
 
+    @Test fun addressesAlreadySignedInThroughAreTriedBeforeDiscoveredOnes() {
+        fun at(id: String, address: String?) =
+            DiscoveredServer(id = id, name = id, detail = "", clusterId = CLUSTER, address = address)
+        val row = DiscoveredCluster("cluster:$CLUSTER", CLUSTER, listOf(
+            at("a-rogue", "http://10.42.1.66:32400"), at("b-unresolved", null),
+            at("lab2", "http://10.42.1.11:32400"), at("lab3", "http://10.42.1.12:32400"),
+        ))
+        val held = listOf("http://10.42.1.10:32400", "http://10.42.1.11:32400")
+        assertEquals(listOf("http://10.42.1.11:32400", "http://10.42.1.10:32400", "http://10.42.1.66:32400", null, "http://10.42.1.12:32400"),
+            row.connectionOrder(held).map { it.address })
+        assertEquals(row.nodes, row.connectionOrder(emptyList()))
+    }
+
     // ---- Wire --------------------------------------------------------------
 
     @Test fun ingressReadsLabelsAndFallsBackToHosts() {
@@ -152,15 +172,18 @@ class ClusterIdentityTest {
 
     @Test fun onlyAnOriginThatNamedTheClusterMayReceiveTheToken() {
         signIn("http://10.42.1.10:32400", "http://10.42.1.11:32400")
-        assertFalse(Session.mayReceiveToken("http://10.42.1.10:32400"))
+        assertTrue("the signed-in origin", Session.mayReceiveToken("http://10.42.1.10:32400"))
+        assertFalse(Session.mayReceiveToken("http://10.42.1.11:32400"))
         assertTrue(Session.recordProof("http://10.42.1.11:32400", "CLUSTER-A", CLUSTER))
         assertTrue(Session.mayReceiveToken("http://10.42.1.11:32400"))
         assertFalse(Session.recordProof("http://10.42.1.11:32400", "cluster-b", CLUSTER))
         assertFalse(Session.mayReceiveToken("http://10.42.1.11:32400"))
         assertNull("an impostor is not a media candidate", Session.nextMediaFailoverUrl("/x"))
-        Session.recordProof("http://10.42.1.10:32400", CLUSTER, CLUSTER)
+        Session.recordProof("http://10.42.1.11:32400", CLUSTER, CLUSTER)
         Session.configureCluster("cluster-b")
-        assertFalse(Session.mayReceiveToken("http://10.42.1.10:32400"))
+        assertFalse(Session.mayReceiveToken("http://10.42.1.11:32400"))
+        Session.recordProof("http://10.42.1.10:32400", CLUSTER, "cluster-b")
+        assertFalse("it named another cluster", Session.mayReceiveToken("http://10.42.1.10:32400"))
     }
 
     @Test fun aServerWithoutAnIdIsTrustedByItsAddressAlone() {
@@ -176,16 +199,26 @@ class ClusterIdentityTest {
         assertEquals(listOf<String?>(null), provider.seen.map { it.bearer })
     }
 
-    @Test fun theSavedOriginAnswersBeforeItReceivesTheToken() {
-        val primary = node()
-        signIn(primary.origin)
-        get("${primary.origin}/api/v1/libraries")
-        assertEquals(listOf(Seen("GET", "/api/v1/server", null), Seen("GET", "/api/v1/libraries", "Bearer $TOKEN")), primary.seen.toList())
+    @Test fun theSignedInOriginNeedsNoProbeButAPeerDoes() {
+        val primary = node(); val peer = node()
+        signIn(primary.origin, peer.origin)
+        post("${primary.origin}/api/v1/items/7/progress")
+        assertEquals(listOf(Seen("POST", "/api/v1/items/7/progress", "Bearer $TOKEN")), primary.seen.toList())
+        get("${peer.origin}/api/v1/files/7/content")
+        assertEquals(listOf(Seen("GET", "/api/v1/server", null), Seen("GET", "/api/v1/files/7/content", "Bearer $TOKEN")),
+            peer.seen.toList())
     }
 
-    @Test fun anAddressNowHeldByAnotherServerIsNeverAsked() {
+    @Test fun aSpellingOfTheSignedInOriginIsTheSameServer() {
+        Session.origin = "http://Media1.test:80/"
+        assertTrue(Session.isSameServer("http://media1.test"))
+        assertFalse(Session.isSameServer("http://media2.test"))
+    }
+
+    @Test fun anAddressNowHeldByAnotherServerIsLeftAtLaunch() {
         val stranger = node("cluster-b"); val peer = node()
         signIn(stranger.origin, peer.origin)
+        assertTrue(ClusterFailover.reach())
         get("${stranger.origin}/api/v1/libraries")
         assertEquals(emptyList<Seen>(), stranger.api)
         assertEquals(1, peer.api.size)
@@ -221,6 +254,43 @@ class ClusterIdentityTest {
         assertEquals(primary.origin, Session.origin)
     }
 
+    @Test fun aLoginNeverReachesAMerelyDiscoveredNode() {
+        val chosen = node(); val advertiser = node(); val listed = node()
+        signIn(chosen.origin)
+        Session.token = null
+        chosen.isDown = true
+        // It announces and even answers with the right id, but is on no list.
+        assertFalse(ClusterFailover.reach())
+        assertEquals(emptyList<Seen>(), advertiser.seen.toList())
+        assertEquals(chosen.origin, Session.origin)
+        Session.configureNodeOrigins(listOf(listed.origin), chosen.origin)
+        assertTrue(ClusterFailover.reach())
+        assertEquals(listed.origin, Session.origin)
+        assertEquals(emptyList<Seen>(), advertiser.seen.toList())
+    }
+
+    @Test fun aFruitlessSearchIsRememberedUntilSomethingAnswers() {
+        var now = 0L
+        ClusterFailover.nanoTime = { now }
+        val primary = node(); val stranger = node("cluster-b")
+        signIn(primary.origin, stranger.origin)
+        fun failingRead() { assertThrows(IOException::class.java) { get("${primary.origin}/api/v1/libraries") } }
+        primary.isDown = true
+        failingRead(); failingRead()
+        assertEquals(1, stranger.seen.size)
+        now += 21_000_000_000L
+        failingRead()
+        assertEquals("it expires", 2, stranger.seen.size)
+        primary.isDown = false
+        get("${primary.origin}/api/v1/libraries")
+        primary.isDown = true
+        failingRead()
+        assertEquals("a success ends it", 3, stranger.seen.size)
+        Session.token = "another-sign-in"
+        failingRead()
+        assertEquals("a new sign-in starts afresh", 4, stranger.seen.size)
+    }
+
     @Test fun anOpenStreamKeepsTheOrigin() {
         val primary = node(); val peer = node()
         signIn(primary.origin, peer.origin)
@@ -235,17 +305,31 @@ class ClusterIdentityTest {
     }
 
     @Test fun aPinnedNodeIsTheOnlyOneAndIsNamedWhenItFails() {
-        val primary = node(); val peer = node()
+        val primary = node(); val peer = node(presentsNodes = true)
         signIn(primary.origin, peer.origin)
         Session.pin(ClusterNode(primary.origin, "lab1"))
         assertNull(Session.nextMediaFailoverUrl("/x"))
         primary.stop()
         val failure = assertThrows(IOException::class.java) { get("${primary.origin}/api/v1/libraries") }
         assertTrue(failure.message.orEmpty().startsWith("lab1 didn't answer."))
-        assertEquals(emptyList<Seen>(), peer.seen.toList())
+        // The other node is only asked, publicly, whether pins still count.
+        assertEquals(listOf(Seen("GET", "/api/v1/server", null)), peer.seen.toList())
+        assertEquals("lab1", Session.pinnedNode()?.label)
         Session.pin(null)
         get("${primary.origin}/api/v1/libraries")
         assertEquals(peer.origin, Session.origin)
+    }
+
+    @Test fun aPinOnADeadNodeIsLiftedWhenTheServerStoppedPresentingNodes() {
+        val pinned = node(); val stranger = node("cluster-b"); val peer = node(presentsNodes = false)
+        signIn(pinned.origin, stranger.origin, peer.origin)
+        Session.pin(ClusterNode(pinned.origin, "lab1"))
+        pinned.stop()
+        get("${pinned.origin}/api/v1/libraries")
+        assertNull(Session.pinnedNode())
+        assertEquals(peer.origin, Session.origin)
+        assertEquals(emptyList<Seen>(), stranger.api)
+        assertEquals(listOf(Seen("GET", "/api/v1/libraries", "Bearer $TOKEN")), peer.api)
     }
 
     @Test fun aPinIsInForceOnlyWhileNodesArePresented() {

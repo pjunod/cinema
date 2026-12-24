@@ -84,6 +84,24 @@ class DiscoveredCluster internal constructor(
             return DiscoveredServer.withoutAddress(first.pickerLabel ?: first.name)
         }
 
+    /**
+     * The order to connect in. Addresses this app has signed in through before
+     * ([held]) come first, whether or not they are announced now: any device on
+     * the network can announce this id. Nodes known only from discovery keep
+     * their order.
+     */
+    fun connectionOrder(held: List<String>): List<DiscoveredServer> {
+        val (known, others) = nodes.partition { node ->
+            node.address?.let(Session::canonicalOrigin)?.let { it in held } == true
+        }
+        val announced = known.mapNotNull { node -> node.address?.let(Session::canonicalOrigin) }
+        val silent = held.filter { it !in announced }.map { address ->
+            DiscoveredServer(id = "held|$address", name = ClusterNode.hostLabel(address), detail = "",
+                clusterId = clusterId, address = address)
+        }
+        return known + silent + others
+    }
+
     companion object {
         fun group(servers: List<DiscoveredServer>): List<DiscoveredCluster> = servers
             .groupBy { server -> server.clusterId?.let { "cluster:$it" } ?: "service:${server.id}" }

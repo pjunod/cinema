@@ -293,7 +293,9 @@ data class SavedCluster(
                 runCatching { ClusterNode.canonical(Net.json.decodeFromString<List<ClusterNode>>(stored)) }.getOrNull()
             }.orEmpty(),
             pinnedNode = p[PINNED_NODE]?.let { stored ->
-                runCatching { Net.json.decodeFromString<ClusterNode>(stored) }.getOrNull()
+                // It becomes the launch origin, so it is held to the same form.
+                runCatching { ClusterNode.canonical(listOf(Net.json.decodeFromString<ClusterNode>(stored))).firstOrNull() }
+                    .getOrNull()
             },
             presentNodes = p[PRESENT_NODES] ?: false,
         )

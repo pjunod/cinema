@@ -381,11 +381,18 @@ recomputed on every decision, because unplugging HDMI changes the answer.
     cannot reach its node, the app moves to the next node that answers with the
     same cluster id. Changes are never sent twice, and an open player keeps the
     API on its node while media fails over by itself.
-  - The account token goes only to an address that has answered, in this run of
-    the app, with the saved cluster id. A server that never named an id is
-    trusted by its address.
+  - The account token goes to the address you signed in to, and to another
+    address only after it has answered, in this run of the app, with the saved
+    cluster id. An address that answers with a different id gets nothing.
+  - A password goes only to the chosen address or a node on the cluster's own
+    list, never to one that was merely discovered.
+  - A server saved with an HTTPS address is not found again through discovery,
+    because Android's discovery yields plain HTTP addresses. It recovers through
+    its saved node list.
   - When the server presents its nodes, *Choose a node* lists them. Choosing one
-    pins the app to it with no failover; choosing the server again unpins it.
+    pins the app to it with no failover; choosing the server again unpins it. If
+    the pinned node is down and another node says nodes are no longer presented,
+    the app uses the whole cluster again.
 - **Adaptive home** with Continue Watching, Next Up, and Recently Added hubs,
   category- or library-grouped rails, poster-size controls, and layouts tuned
   for portrait phones, open foldables/tablets, and 10-foot TV screens.

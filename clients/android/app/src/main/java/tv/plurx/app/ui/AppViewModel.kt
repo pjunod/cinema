@@ -165,6 +165,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  server. In memory only: the saved copy goes with the server. */
     private val knownNodes = mutableMapOf<String, List<ClusterNode>>()
 
+    /** By cluster id: the addresses a signed-in session has used or been given.
+     *  Kept like [knownNodes], and tried before anything merely discovered. */
+    private val heldOrigins = mutableMapOf<String, List<String>>()
+
     private val _home = MutableStateFlow(HomeState())
     val home: StateFlow<HomeState> = _home.asStateFlow()
 
@@ -257,10 +261,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
             when {
                 saved.origin.isNotBlank() && saved.token != null -> {
-                    // The token waits for this address to answer with the saved
-                    // cluster id. Until this launch has read the node list
-                    // itself, the saved one stands in: a read that cannot reach
-                    // the last origin that worked tries those nodes in order.
+                    // Until this launch has read the node list itself, the
+                    // saved one stands in: a read that cannot reach the last
+                    // origin that worked tries those nodes in order.
                     bindOrigin(origin, saved.token)
                     installSavedCluster(saved)
                     // A persisted bearer is enough to restore the app shell.
@@ -270,6 +273,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // the server was asleep. Paint Home immediately and let its
                     // existing error + refresh surface own transport failures.
                     _phase.value = Phase.Ready
+                    // Ask the saved address who it is before Home does. If it
+                    // has been given to another server, that one's refusal must
+                    // not sign this account out.
+                    withContext(Dispatchers.IO) { ClusterFailover.reach() }
+                    if (Session.token != saved.token) return@launch
+                    followOrigin()
                     loadHome()
                     // Several unavailable nodes, asked for up to four seconds
                     // each, can hold recovery for most of a minute on a TV
@@ -358,8 +367,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Connect to a picker row. The row is the cluster, so any of its nodes will
      * do: each is asked, without credentials, until one answers with the row's
-     * cluster id. Naming a [node] instead pins the saved server to it, and
-     * choosing the row again unpins it.
+     * cluster id, addresses already signed in through first. Naming a [node]
+     * instead pins the saved server to it, and choosing the row again unpins it.
      */
     fun connect(cluster: DiscoveredCluster, node: DiscoveredServer? = null) {
         _authError.value = null
@@ -378,7 +387,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun connectToAnyNode(cluster: DiscoveredCluster, node: DiscoveredServer?) {
         var failure: Exception? = null
-        for (candidate in if (node == null) cluster.nodes else listOf(node)) {
+        for (candidate in if (node == null) cluster.connectionOrder(heldFor(cluster.clusterId)) else listOf(node)) {
             try {
                 val address = serverBrowser.resolve(candidate)
                 val expected = cluster.clusterId
@@ -405,7 +414,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun describe(cluster: DiscoveredCluster) {
         val clusterId = cluster.clusterId ?: return
         if (clusterId in _clusterFacts.value) return
-        for (node in cluster.nodes) {
+        for (node in cluster.connectionOrder(heldFor(clusterId))) {
             val address = catchingUnlessCancelled { serverBrowser.resolve(node) }.getOrNull() ?: continue
             val info = probe(address) ?: continue
             if (!sameCluster(clusterId, info.instance_id)) continue
@@ -447,8 +456,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 // A login is never retried at another node, so first find one
-                // that answers as this cluster. The password goes nowhere else.
-                if (!reachSavedCluster()) throw IOException("No node answered")
+                // that answers. The password goes only to the chosen address or
+                // a node on this cluster's own list, never to a discovered one.
+                if (!reachChosenCluster()) throw IOException("No node answered")
                 val resp = api().login(LoginReq(username = user.trim(), password = pass))
                 invalidateLibraryPager()
                 Session.token = resp.token
@@ -456,6 +466,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 currentUserId = resp.user.id
                 username = resp.user.username
                 settings.saveSession(origin, resp.token, resp.user.username, resp.user.id)
+                hold(serverInstanceId, listOf(origin) + heldFor(serverInstanceId))
                 _phase.value = Phase.Ready
                 // An expired saved login did not pass through connect, so its
                 // capability bootstrap is empty. Refresh after first paint;
@@ -1299,6 +1310,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // Only a server that presents its nodes can be pinned to one.
         val pin = pinLabel?.takeIf { info.present_nodes }?.let { ClusterNode(normalized, it) }
         Session.configureCluster(info.instance_id, identityOrigin)
+        Session.configureNodeOrigins(heldFor(info.instance_id), normalized)
         Session.pin(pin)
         settings.saveOrigin(normalized, info.instance_id, info.present_nodes, pin)
         _phase.value = Phase.NeedLogin
@@ -1307,8 +1319,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun bindOrigin(value: String, token: String?) {
         invalidateLibraryPager()
         origin = value
-        // Named before the token is there to be sent: with an id, this address
-        // must answer with it first.
+        // Named before the token is there to be sent.
         Session.token = null
         Session.origin = value
         Session.configureCluster(serverInstanceId, identityOrigin)
@@ -1318,8 +1329,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The saved pin and node list, once [bindOrigin] has named the cluster. */
     private fun installSavedCluster(saved: SettingsStore.Saved) {
+        val nodes = saved.cluster.nodes
         Session.pin(saved.cluster.pinInForce)
-        Session.configureNodeOrigins(saved.cluster.nodes.map { it.url }, origin)
+        Session.configureNodeOrigins(nodes.map { it.url }, origin)
+        if (saved.token != null) hold(saved.instanceId, listOf(origin) + nodes.map { it.url })
+    }
+
+    private fun heldFor(clusterId: String?): List<String> = heldOrigins[clusterId.orEmpty().lowercase()].orEmpty()
+
+    private fun hold(clusterId: String?, origins: List<String>) {
+        if (clusterId.isNullOrEmpty()) return
+        heldOrigins[clusterId.lowercase()] = origins.mapNotNull { Session.canonicalOrigin(it) }.distinct()
+            .take(ClusterNode.MAXIMUM_COUNT + 1)
     }
 
     private fun adoptServerFacts(info: Server) {
@@ -1345,11 +1366,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Whether some node of the signed-in cluster answers, moving to it when it
-     *  is not the current one. A server that named no id is used as it is. */
-    private suspend fun reachSavedCluster(): Boolean {
+    /** Whether the chosen address or a node on the cluster's list answers,
+     *  moving to it. A server that named no id is used as it is. */
+    private suspend fun reachChosenCluster(): Boolean {
         if (Session.clusterId() == null) return true
-        val reached = withContext(Dispatchers.IO) { ClusterFailover.reach() } || rediscoverSavedServer()
+        val reached = withContext(Dispatchers.IO) { ClusterFailover.reach() }
         followOrigin()
         return reached
     }
@@ -1357,7 +1378,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Find the saved cluster again after its addresses moved, and move the
      * session to the first service that proves to be it. A pinned server has
-     * one address, so there is nothing to look for.
+     * one address, so there is nothing to look for. Not for a login: see
+     * [ClusterFailover.reach].
      *
      * `availableServers()` starts NSD to do it. Whoever starts multicast
      * discovery owns stopping it, and this path is not the connect screen — no
@@ -1409,7 +1431,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 Session.configureCluster(info.instance_id, identityOrigin)
                 settings.saveServerIdentity(expectedOrigin, info.instance_id, expectedOrigin = expectedOrigin)
                 // The server's switch decides whether a stored pin is in force.
-                Session.pin(settings.savePresentNodes(info.present_nodes))
+                val pin = settings.savePresentNodes(info.present_nodes)
+                // One that moves the session is asked who it is first.
+                if (pin != null && pin != Session.pinnedNode()) withContext(Dispatchers.IO) { ClusterFailover.prove(pin.url) }
+                if (Session.token == null) return@refreshAuthenticatedServerInfo
+                Session.pin(pin)
                 followOrigin()
                 refreshClusterIngress()
             },
@@ -1435,6 +1461,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         followOrigin()
         val members = ingress.members
         serverInstanceId?.lowercase()?.let { knownNodes[it] = members }
+        hold(serverInstanceId, listOf(origin) + members.map { it.url })
         Session.configureNodeOrigins(members.map { it.url }, origin)
         settings.saveClusterNodes(members)
         // The answering node comes first, so this names the pinned one.

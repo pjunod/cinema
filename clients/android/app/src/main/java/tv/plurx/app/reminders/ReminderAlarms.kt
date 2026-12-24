@@ -197,16 +197,15 @@ object ReminderAlarms {
     }
 
     /** The saved profile, for work that starts in a receiver rather than a screen.
-     *  Null unless the saved node answers as the saved cluster: no sign-in in
-     *  this process has verified it, and the token goes nowhere else. */
+     *  Null when the saved address now answers as another server. */
     internal suspend fun profile(context: Context): Pair<String, String>? {
         val saved = runCatching { SettingsStore(context).flow.first() }.getOrNull() ?: return null
         val token = saved.token ?: return null
         val origin = (saved.cluster.pinInForce?.url ?: saved.origin).takeIf { it.isNotEmpty() } ?: return null
         val expected = saved.instanceId
         if (!expected.isNullOrEmpty()) {
-            val answered = withContext(Dispatchers.IO) { Net.probeServer(origin)?.instance_id }
-            if (!sameCluster(expected, answered)) return null
+            val answered = withContext(Dispatchers.IO) { Net.probeServer(origin) }
+            if (answered != null && !sameCluster(expected, answered.instance_id)) return null
         }
         return origin to token
     }

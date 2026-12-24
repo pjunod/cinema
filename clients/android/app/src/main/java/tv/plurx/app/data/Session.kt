@@ -194,9 +194,9 @@ object Session {
     /**
      * The pin in force, or null for ordinary cluster behaviour. The caller
      * applies the server's `present_nodes` switch. A pinned session is served
-     * by that node alone, so its origin becomes the node's at once; the token
-     * still waits for that node's own answer. An open stream keeps its origin,
-     * and the pin is applied when the server is next asked.
+     * by that node alone, so its origin becomes the node's at once. An open
+     * stream keeps its origin, and the pin is applied when the server is next
+     * asked.
      */
     fun pin(node: ClusterNode?) {
         val observers = synchronized(authorizationLock) {
@@ -215,6 +215,25 @@ object Session {
 
     fun pinnedNode(): ClusterNode? = synchronized(authorizationLock) { pinned }
 
+    /** The other nodes to ask whether the pin on a failed node still counts.
+     *  Null when this session is not pinned to [failed], or may not move. */
+    internal fun pinWitnesses(failed: String, generation: Long): List<String>? = synchronized(authorizationLock) {
+        val pin = pinned?.let { canonicalOrigin(it.url) }
+        if (clusterId == null || pin != failed || originHolds > 0 || generation != credentialGeneration) null
+        else nodeOrigins.filter { it != failed }
+    }
+
+    /** The server no longer presents its nodes, so [node] stops being the only
+     *  one. The stored pin is not this object's to change, and stays. */
+    internal fun liftPin(node: ClusterNode): Boolean = synchronized(authorizationLock) {
+        if (pinned != node || originHolds > 0) return@synchronized false
+        val primary = canonicalOrigin(credentialOrigin)
+        pinned = null
+        mediaFailoverOrigins = nodeOrigins.filter { it != primary }
+        mediaFailoverIndex = 0
+        true
+    }
+
     /** Record what an origin's public identity endpoint said. True only when it
      *  named the cluster [expected], and that is still this session's. */
     fun recordProof(origin: String, instanceId: String?, expected: String): Boolean = synchronized(authorizationLock) {
@@ -231,18 +250,14 @@ object Session {
     }
 
     /**
-     * The trust rule itself (see [nextMediaFailoverUrl]). Even the origin a
-     * person signed in to answers with the cluster id first, once per run: the
-     * address may since have been given to something else. Only a server that
-     * never named an id is taken on its address alone.
+     * The trust rule itself (see [nextMediaFailoverUrl]). The origin the person
+     * signed in to needs no answer first, so one missed probe cannot fail a
+     * write there. It loses that once it answers with another id.
      */
     fun mayReceiveToken(origin: String): Boolean = synchronized(authorizationLock) {
         val canonical = canonicalOrigin(origin)
-        when {
-            canonical == null -> false
-            clusterId == null -> canonical == canonicalOrigin(credentialOrigin)
-            else -> canonical in verifiedOrigins
-        }
+        canonical != null && canonical !in foreignOrigins &&
+            (canonical == canonicalOrigin(credentialOrigin) || canonical in movedFrom || canonical in verifiedOrigins)
     }
 
     /** Whether [origin] is this session's, or one of its cluster's known nodes. */
@@ -254,7 +269,8 @@ object Session {
 
     /** Whether [origin] is where this sign-in is, or was, served. */
     fun isSameServer(origin: String): Boolean = synchronized(authorizationLock) {
-        origin == credentialOrigin || canonicalOrigin(origin)?.let { it in movedFrom } == true
+        val canonical = canonicalOrigin(origin)
+        canonical != null && (canonical == canonicalOrigin(credentialOrigin) || canonical in movedFrom)
     }
 
     /** The nodes a read that failed at [failed] may move to, in the server's

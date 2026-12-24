@@ -10,6 +10,7 @@ import java.net.UnknownHostException
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.Serializable
 import okhttp3.Interceptor
 import okhttp3.Request
@@ -73,8 +74,17 @@ data class ClusterIngressNode(val url: String? = null, val label: String? = null
 internal object ClusterFailover {
     private class Walk(val origin: String?, val refused: Set<String>)
 
+    /** What a search depended on. Any difference makes it a new search. */
+    private data class Search(val failed: String, val generation: Long, val pin: ClusterNode?, val nodes: List<String>)
+
+    /** The last search that found no node, and when. While it is fresh, further
+     *  reads fail with their own node instead of asking every other one again. */
+    @Volatile private var fruitless: Pair<Search, Long>? = null
+    internal var nanoTime: () -> Long = System::nanoTime
+
     private val proofs = SharedWork<String, Server?>("plurx-node-proof")
-    private val walks = SharedWork<Pair<String, Long>, Walk>("plurx-node-walk")
+    private val walks = SharedWork<Search, Walk>("plurx-node-walk")
+    private val pinChecks = SharedWork<Search, Boolean>("plurx-pin-check")
 
     /**
      * Ask one origin, without credentials, which cluster it belongs to. Only the
@@ -83,8 +93,25 @@ internal object ClusterFailover {
     fun prove(origin: String): Server? = proofs.run(origin) {
         val expected = Session.clusterId()
         val info = if (expected == null) null else Net.probeServer(origin)
-        if (expected != null && info != null && Session.recordProof(origin, info.instance_id, expected)) info else null
+        if (expected != null && info != null && Session.recordProof(origin, info.instance_id, expected)) {
+            answered()
+            info
+        } else {
+            null
+        }
     }
+
+    /** A node of this cluster answered, so an earlier fruitless search is over. */
+    fun answered() { fruitless = null }
+
+    /** Whether a recent search from [origin] found nobody. */
+    fun isExhausted(origin: String, generation: Long): Boolean =
+        fruitless?.let { (search, at) ->
+            search.failed == origin && search.generation == generation && nanoTime() - at < FRUITLESS_NANOS
+        } == true
+
+    private fun isFruitless(search: Search): Boolean =
+        fruitless?.first == search && isExhausted(search.failed, search.generation)
 
     /** Whether [origin] may be sent the token, asking it first when this run
      *  has not heard from it yet. */
@@ -93,17 +120,40 @@ internal object ClusterFailover {
     /**
      * The origin a failed read should be sent to next, or null to let it fail.
      * [tried] is this request's own memory, which bounds it to one pass.
+     *
+     * A pinned node has no successor while the pin counts. But that node may be
+     * the only one that could have said the server stopped presenting nodes, so
+     * the others are asked that first, without credentials.
      */
     fun successor(failed: String, generation: Long, tried: MutableSet<String>): String? {
         tried.add(failed)
+        if (Session.pinnedNode() != null && !pinIsLifted(failed, generation)) return null
         val candidates = Session.failoverCandidates(failed, generation) ?: return null
         val current = Session.canonicalPrimaryOrigin() ?: return null
         // Another read already moved the session.
         if (current != failed) return current.takeIf { it !in tried }
         val remaining = candidates.filter { it !in tried }
-        val walk = walks.run(failed to generation) { walk(failed, generation, remaining) } ?: return null
+        val search = Search(failed, generation, null, remaining)
+        if (remaining.isEmpty() || isFruitless(search)) return null
+        val walk = walks.run(search) {
+            walk(failed, generation, remaining).also { if (it.origin == null) fruitless = search to nanoTime() }
+        } ?: return null
         tried.addAll(walk.refused)
         return walk.origin?.takeIf { it !in tried }
+    }
+
+    /** The first node that proves to be this cluster decides. */
+    private fun pinIsLifted(failed: String, generation: Long): Boolean {
+        val pin = Session.pinnedNode() ?: return true
+        val witnesses = Session.pinWitnesses(failed, generation) ?: return false
+        val search = Search(failed, generation, pin, witnesses)
+        if (witnesses.isEmpty() || isFruitless(search)) return false
+        return pinChecks.run(search) {
+            val server = witnesses.firstNotNullOfOrNull { prove(it) }
+            val lifted = server != null && !server.present_nodes && Session.liftPin(pin)
+            if (!lifted) fruitless = search to nanoTime()
+            lifted
+        } == true
     }
 
     private fun walk(failed: String, generation: Long, candidates: List<String>): Walk {
@@ -128,9 +178,14 @@ internal object ClusterFailover {
             Session.moveOrigin(primary, target, Session.playbackAuthorization().generation)
     }
 
-    /** Whether the cluster answers: at the session's origin, else at a node it
-     *  can move to. For a request that must not be retried, such as a login. */
+    /**
+     * Whether the cluster answers: at the session's origin, else at a node on
+     * its list that it can move to. Always asks again. For a request that must
+     * not be retried, such as a login: it never takes a service that was merely
+     * discovered, because anyone on the network can announce a cluster's id.
+     */
     fun reach(): Boolean {
+        answered()
         val primary = Session.canonicalPrimaryOrigin() ?: return false
         return prove(primary) != null ||
             successor(primary, Session.playbackAuthorization().generation, mutableSetOf()) != null
@@ -143,6 +198,8 @@ internal object ClusterFailover {
     fun isNodeFailure(error: IOException): Boolean =
         error is SocketException || error is SocketTimeoutException || error is UnknownHostException ||
             error is EOFException || error.message?.startsWith("unexpected end of stream") == true
+
+    private const val FRUITLESS_NANOS = 20_000_000_000L
 }
 
 /**
@@ -177,7 +234,7 @@ internal class NodeNotVerifiedException(origin: String) :
 /**
  * Applies the cluster's rules to one request that carries the account token:
  * it follows the session to the node serving it now, it is held back until that
- * node has proved the cluster id, and a GET or HEAD that could not reach its
+ * node satisfies the trust rule, and a GET or HEAD that could not reach its
  * node is retried at the next verified one, each node at most once. A mutation
  * is never replayed: the node may have applied it before the connection died.
  *
@@ -209,7 +266,16 @@ internal class ClusterNodeInterceptor(private val attaches: Boolean) : Intercept
             val origin = Session.originOf(request.url)
             try {
                 if (!ClusterFailover.admit(origin)) throw NodeNotVerifiedException(origin)
-                return answered(chain.proceed(request), request, original)
+                // Nobody answered a moment ago: notice a node that is back, but
+                // do not hold this request for a full connect timeout.
+                val attempt = if (ClusterFailover.isExhausted(origin, owner.generation)) {
+                    chain.withConnectTimeout(4, TimeUnit.SECONDS)
+                } else {
+                    chain
+                }
+                val response = attempt.proceed(request)
+                ClusterFailover.answered()
+                return answered(response, request, original)
             } catch (error: IOException) {
                 if (!ClusterFailover.isNodeFailure(error)) throw error
                 val first = failure ?: error

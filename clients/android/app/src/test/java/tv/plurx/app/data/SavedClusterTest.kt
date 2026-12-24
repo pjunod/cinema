@@ -26,6 +26,13 @@ class SavedClusterTest {
         assertEquals(SavedCluster(), SavedCluster.read(old))
     }
 
+    @Test fun aStoredPinIsReadInCanonicalForm() {
+        val saved = preferencesOf(stringPreferencesKey("pinned_node") to """{"url":"HTTP://LAB1.test:80/","label":"lab1"}""")
+        assertEquals(ClusterNode("http://lab1.test", "lab1"), SavedCluster.read(saved).pinnedNode)
+        val unusable = preferencesOf(stringPreferencesKey("pinned_node") to """{"url":"ftp://lab1.test","label":"lab1"}""")
+        assertNull(SavedCluster.read(unusable).pinnedNode)
+    }
+
     @Test fun nodesPinAndIdentitySurviveAChangeOfNode() = runBlocking {
         store.clearServer()
         val nodes = listOf(ClusterNode(first, "lab1"), ClusterNode(second, "lab2"))
