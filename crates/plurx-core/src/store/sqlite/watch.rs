@@ -316,13 +316,15 @@ impl WatchStore for SqliteStore {
             let now = conn.query_row("SELECT unixepoch()", [], |row| row.get::<_, i64>(0))?;
             let at = recorded_at.unwrap_or(now).clamp(0, now);
             let state = conn.query_row(
-                "INSERT INTO watch_state (user_id, item_id, position_ms, duration_ms, watched, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO watch_state
+                     (user_id, item_id, position_ms, duration_ms, watched, updated_at, signal_source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'playback')
                  ON CONFLICT(user_id, item_id) DO UPDATE SET
                      position_ms = excluded.position_ms,
                      duration_ms = COALESCE(excluded.duration_ms, watch_state.duration_ms),
                      watched = watch_state.watched OR excluded.watched,
-                     updated_at = excluded.updated_at
+                     updated_at = excluded.updated_at,
+                     signal_source = 'playback'
                  -- A dated replay must not rewind a newer device. An ordinary
                  -- online heartbeat is authoritative now even if an imported
                  -- clock previously left a future timestamp in this row.
@@ -391,7 +393,8 @@ impl WatchStore for SqliteStore {
                          position_ms = ?3,
                          duration_ms = COALESCE(?4, duration_ms),
                          watched = watched OR ?5,
-                         updated_at = unixepoch()
+                         updated_at = unixepoch(),
+                         signal_source = 'playback'
                      WHERE user_id = ?1 AND item_id = ?2
                        AND position_ms = ?6 AND duration_ms IS ?7
                        AND watched = ?8 AND updated_at = ?9
@@ -430,13 +433,14 @@ impl WatchStore for SqliteStore {
             let at = updated_at.clamp(0, now);
             conn.execute(
                 "INSERT INTO watch_state
-                   (user_id, item_id, position_ms, duration_ms, watched, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                   (user_id, item_id, position_ms, duration_ms, watched, updated_at, signal_source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'absorb')
                  ON CONFLICT(user_id, item_id) DO UPDATE SET
                      position_ms = excluded.position_ms,
                      duration_ms = COALESCE(excluded.duration_ms, watch_state.duration_ms),
                      watched = excluded.watched,
-                     updated_at = excluded.updated_at",
+                     updated_at = excluded.updated_at,
+                     signal_source = 'absorb'",
                 params![
                     user_id,
                     item_id,

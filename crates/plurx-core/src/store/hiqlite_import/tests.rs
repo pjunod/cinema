@@ -230,8 +230,12 @@ fn v14_outbox_projection_supplies_unleased_claim_deadline() {
         .expect("watched_outbox plan");
     let v14 = value_projection(table, 14, false);
     let current = value_projection(table, SQLITE_SCHEMA_VERSION, false);
-    assert!(v14.ends_with("updated_at, 0"));
-    assert!(current.ends_with("updated_at, claim_until"));
+    // v14 has no claim deadline and nothing from the v169 watch signals or
+    // the v170 binge plans.
+    assert!(v14.ends_with("updated_at, 0, 'watched', NULL, NULL, NULL, 0, NULL, 'setting', NULL"));
+    assert!(current.ends_with(
+        "updated_at, claim_until, event, user_ref, show_ref, seq, plan_show, plan_ref, consent, anon_user"
+    ));
 }
 
 #[test]
@@ -631,9 +635,35 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // cues, progress and receipts originated in v112 and v119. Finished
     // stored tracks, server finish demand and revision exclusions arrived in v147.
     // 130 with personal access tokens and API-key end dates (SQLite v152).
-    // 131 with each Dolby Vision title's Level 5 active-area outcome (SQLite
-    // v165).
-    assert_eq!(names.len(), 131, "review every imported durable table");
+    // 131 with each Dolby Vision title's Level 5 active-area outcome (SQLite v166).
+    // 132 with the per-(user, show) watch signal counter (SQLite v169).
+    // 135 with binge members, invitations and skips (SQLite v170).
+    // 136 with the queued binge joins (SQLite v172), 137 with the binge
+    // start intents (SQLite v173).
+    assert_eq!(names.len(), 137, "review every imported durable table");
+    assert!(names.contains(&"watched_seq"));
+    // The watch-signal object-set marker is installed by the target itself.
+    assert!(!names.contains(&"watch_signal_schema"));
+    // People's binge choices are imported, starts included (a withdrawn
+    // start still owes Curator its leave); the plan-show mirror, holder refs
+    // and holder sends are rebuilt by the poller, and the marker by the target.
+    for imported in [
+        "binge_member",
+        "binge_join_queued",
+        "binge_invitation",
+        "binge_skip",
+        "binge_start_intent",
+    ] {
+        assert!(names.contains(&imported), "{imported}");
+    }
+    for rebuilt in [
+        "binge_plan_show",
+        "binge_holder_ref",
+        "binge_holder_sent",
+        "binge_schema",
+    ] {
+        assert!(!names.contains(&rebuilt), "{rebuilt}");
+    }
     assert!(names.contains(&"subtitle_translation_stored_tracks"));
     assert!(!names.contains(&"subtitle_translation_source_bindings"));
     assert!(!names.contains(&"subtitle_translation_read_leases"));

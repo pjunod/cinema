@@ -543,6 +543,10 @@ fun PlayerScreen(
     // The sleep timer, listening and the bedside view live as long as this
     // screen, through loading and every replan; the next item continues them.
     HoldPlaybackCarry()
+    // The control channel, the session and the transfer measurements of a
+    // delivery are bound to the API origin, so it stays put while this is open.
+    // Media keeps its own per-stream failover.
+    tv.plurx.app.ui.HoldApiOrigin()
     val presentationLifecycle = LocalLifecycleOwner.current
     var presentationTarget by remember(itemId, fileId) { mutableStateOf<PresentationTarget?>(null) }
     var presentationRevision by remember(itemId, fileId) { mutableLongStateOf(0L) }
@@ -1052,6 +1056,8 @@ private fun PlayerContent(
             catchingUnlessCancelled { vm.nextEpisode(itemId) }.getOrNull()
         } else null
     }
+    // The Up next card, raised at the natural end of an episode.
+    var upNext by remember { mutableStateOf<tv.plurx.app.ui.UpNextTarget?>(null) }
     // The panel, its quality chip, and the wait overlay consume session status.
     // Prepared replacement is also checked by the controller itself.
     SideEffect {
@@ -1476,12 +1482,23 @@ private fun PlayerContent(
                     if (PlaybackCarry.sleep.holdsNext) Unit
                     else if (plan.nextAudiobookPartId != null) {
                         playNext(PlaybackTarget(itemId, plan.nextAudiobookPartId, 0))
-                    } else if (autoplayNext && !findingNext) {
+                    } else if (!findingNext && upNext == null) {
+                        // One end-of-episode path for every show: the Up next
+                        // card names what comes next, whatever the autoplay
+                        // setting (which only decides whether its countdown
+                        // runs). In picture-in-picture there is no room for a
+                        // card: autoplay plays a playable next episode as it
+                        // always did; otherwise the card is kept and shows
+                        // when the viewer comes back to full screen.
                         findingNext = true
                         scope.launch {
-                            val next = catchingUnlessCancelled { vm.nextEpisode(itemId) }.getOrNull()
+                            val next = catchingUnlessCancelled { vm.upNext(itemId) }.getOrNull()
                             findingNext = false
-                            if (next != null) playNext(next)
+                            when {
+                                next == null -> Unit
+                                isInPip && autoplayNext && next.playback != null -> playNext(next.playback)
+                                else -> upNext = next
+                            }
                         }
                     }
                 }
@@ -1918,6 +1935,22 @@ private fun PlayerContent(
                         if (it.isFocused) lastFocusedControl = PlayerControlId.Marker
                     },
             ) { Text(activeMarker.displayLabel, fontWeight = FontWeight.SemiBold) }
+        }
+
+        upNext?.let { target ->
+            UpNextCard(
+                vm = vm,
+                initial = target,
+                autoplay = autoplayNext,
+                visible = !isInPip,
+                onPlay = { next -> upNext = null; playNext(next) },
+                onClose = {
+                    // Back to what the viewer was on before the episode ended.
+                    upNext = null
+                    controlsVisible = true
+                    focus(PlayerControlId.PlayPause)
+                },
+            )
         }
 
         // A job reference, never message text: the sheet reads the job itself.
