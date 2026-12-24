@@ -443,7 +443,7 @@ impl Job {
     }
 
     fn expected_after(&self, reboot: bool) -> Option<Expected> {
-        Expected::new(&self.plan, self.fold.as_ref().unwrap(), reboot)
+        Expected::new(&self.plan, self.fold.as_ref().unwrap(), reboot.then_some(1))
     }
 
     /// The daemon ends here. Its container starts again.

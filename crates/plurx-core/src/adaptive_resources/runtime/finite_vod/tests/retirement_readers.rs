@@ -1,6 +1,6 @@
 //! Real Software retirement with counted response owners. A delay retains the
 //! original operation and supplies no replacement close or refund proof.
-use super::copy_vod::container_restart_tests::{record, Recorded};
+use super::copy_vod::container_restart_tests::{backdate, record, Recorded};
 use super::*;
 use crate::adaptive_resources::runtime::finite_vod::{
     cleanup_tests::{
@@ -851,17 +851,7 @@ async fn encoded_s_disposes_after_a_container_restart() {
     let foreign = output.join("foreign");
     std::fs::write(&foreign, b"x").expect("a file that is not recorded");
     let start = |held: bool| {
-        let mut current = super::super::daemon_owner(
-            "finite-cleanup-node".into(),
-            "finite-cleanup-cluster".into(),
-        );
-        current.owner_id = uuid::Uuid::new_v4();
-        let existing = crate::resource_custody::InstallationContext::Existing;
-        let runtime = NodeResourceRuntime::open_with_rendition_root(
-            super::super::tests::options(root.path(), current, existing),
-            root.path().join("renditions"),
-        )
-        .expect("the restarted container starts");
+        let runtime = start_again(root.path(), None);
         assert!(runtime.recovered_s.lock().unwrap().is_empty());
         let accounting = runtime.accounting().unwrap();
         assert_eq!(accounting.unknown_held, usize::from(held));
@@ -883,6 +873,69 @@ async fn encoded_s_disposes_after_a_container_restart() {
     drop(settled);
     // The next start replays what this one wrote.
     drop(start(false));
+}
+
+/// The container can get all the numbers of the ended one again. Then the output
+/// is worth more than its space: the import serves it.
+#[tokio::test]
+async fn encoded_s_that_can_be_served_again_survives_a_container_restart() {
+    let root = kept_encoded_output().await;
+    let output = root.path().join("renditions/original-finite");
+    record(root.path(), Recorded::NumbersAgain);
+    let runtime = start_again(root.path(), None);
+    assert!(output.join("init.mp4").exists(), "nothing is removed");
+    assert_eq!(runtime.recovered_s.lock().unwrap().len(), 1);
+    assert!(runtime.protects_output_path(&output));
+}
+
+/// Only an encode that was running may have files that a power loss cut short.
+/// Finished output was complete, so shorter files are not that output.
+#[tokio::test]
+async fn encoded_s_that_is_not_complete_stays_after_a_reboot() {
+    let root = kept_encoded_output().await;
+    let output = root.path().join("renditions/original-finite");
+    let init = output.join("init.mp4");
+    let length = init.metadata().unwrap().len();
+    let resize = |length| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&init)
+            .and_then(|file| file.set_len(length))
+            .unwrap();
+        backdate(&root.path().join("renditions"));
+    };
+    resize(length - 1);
+    let boot = uuid::Uuid::new_v4();
+    let held = start_again(root.path(), Some(boot));
+    assert_eq!(held.accounting().unwrap().unknown_held, 1);
+    assert!(held.protects_output_path(&output));
+    assert_eq!(init.metadata().unwrap().len(), length - 1);
+    drop(held);
+    resize(length);
+    let settled = start_again(root.path(), Some(boot));
+    assert_eq!(settled.accounting().unwrap().unknown_held, 0);
+    assert!(!output.exists(), "nothing else kept it");
+}
+
+/// The next daemon on this node, on this boot or on another one.
+fn start_again(root: &std::path::Path, boot: Option<uuid::Uuid>) -> NodeResourceRuntime {
+    use crate::resource_custody::{BootIdentity, InstallationContext};
+    let mut current = super::super::daemon_owner(
+        "finite-cleanup-node".into(),
+        "finite-cleanup-cluster".into(),
+    );
+    current.owner_id = uuid::Uuid::new_v4();
+    if let Some(boot) = boot {
+        let BootIdentity::Known { value, .. } = &mut current.os_boot else {
+            panic!("Linux reports its boot id");
+        };
+        *value = boot;
+    }
+    NodeResourceRuntime::open_with_rendition_root(
+        super::super::tests::options(root, current, InstallationContext::Existing),
+        root.join("renditions"),
+    )
+    .expect("the next daemon starts")
 }
 
 /// An earlier daemon finished an encode, kept its output and shut down.

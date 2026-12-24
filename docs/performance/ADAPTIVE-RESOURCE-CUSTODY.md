@@ -331,7 +331,9 @@ These stay held at every later start:
 | The process of the job was not recorded yet, or the daemon was not PID 1 | Nothing proves that every process has ended | Run the daemon as PID 1, before the crash |
 | A contained job whose daemon ended in a PID namespace that still exists | The process may be alive, and no row names its cgroup | Run the daemon as PID 1, before the crash |
 | Output that an earlier start had adopted, once that daemon ended too and no daemon in its PID namespace follows | Only the end of the first owner is compared | None |
-| After a reboot: the rendition root is itself the top of a mount and the output directory is missing, or the rendition root was on a tmpfs | A disk may have another number now, so nothing says which filesystem is mounted | Make the rendition root a directory below the mount, before the reboot |
+| After a reboot: the output directory is missing and the journal does not record its removal | A disk may have another number now, so nothing says that this is the filesystem of the output. Another disk may be mounted, or none | If the disk was not mounted, mount it and start again. Otherwise none |
+| Another boot ID, but the output was written since this kernel started, or that cannot be determined | The boot ID may be one that a container manager made up, and the old process may still run | None. A reboot of the host ends every process, and the next start then removes the output |
+| The boot ID that this daemon reads is not the kernel's own file | The same. systemd-nspawn mounts a file with another ID over it | Run the daemon where `/proc/sys/kernel/random/boot_id` is the kernel's |
 
 **Amendment, 2026-12-24 — finished output of an ended container, and a job that
 a reboot ended, are removed too.** Finished output is what a daemon keeps for
@@ -347,11 +349,36 @@ already removed (`resource_custody/reboot_exit.rs`).
 
 A reboot ends every process of the boot before it, contained or not, and whether
 or not the daemon was PID 1. So an encode or a copy whose owner ran on an earlier
-boot is removed and settled in the same way. No device number is compared then,
-because a reboot may give a disk another one. The inodes and the one filesystem
-have to match. Two differences allow for a power loss, because file contents are
-not synced one by one: a recorded file may be shorter than recorded, and it may
-still have its temporary name. A file that the job had already removed and that
+boot is removed and settled in the same way. A changed boot ID alone does not
+prove the reboot. systemd-nspawn gives each container an ID of its own on the
+same kernel, and a job of such a container may still run. Two more checks apply:
+
+- This daemon has to read the ID from the kernel's own file. The mount table has
+  to show that file of a proc filesystem at the path, and nothing over it.
+  Otherwise no closer accepts a reboot, and finished output, planning rows and
+  the processes of a direct play stay held as well.
+- The old daemon may have read a made-up ID, which no row says. So every file
+  that is left, or the directory if none is, has to be older than this kernel. A
+  job that still runs has written all its files since the kernel started. This
+  check applies only before the removal of output that a job was writing.
+
+What these checks do not prove:
+
+- They trust the wall clock. If a job wrote before the clock was set forward, on
+  a machine without a clock of its own for instance, its files look older than
+  the kernel. It is taken for ended only if its daemon also had a made-up ID.
+- If the old daemon had a made-up ID, a host start before the reboot returns the
+  charge of its planning rows, of a direct play, and of a job whose journal
+  already records that no output is left. Nothing is removed, but a process of
+  theirs may still run. Finished output of such a daemon is removed. Its encode
+  had ended, and the installation lock shows that the daemon had too.
+- A data directory that two running kernels share, or a copied one, is not
+  supported (see "Backup, copies and moves").
+
+After a reboot no device number is compared, because the disk may have another
+one. The inodes and the one filesystem have to match. Two differences allow for
+a power loss, because file contents are not synced one by one: a recorded file
+may be shorter than recorded, and it may still have its temporary name. A file that the job had already removed and that
 the power loss brought back is a foreign entry, and holds the output.
 
 No supported action releases the charge of a job that is held for good. Do not
@@ -432,7 +459,9 @@ Matching fields do not detect coherent VM/filesystem clones, inode reuse,
 coincident cross-host identities or old DB+witness bytes restored INTO the same
 retained directory. Those operations remain unsupported for live custody. Local
 hashes and UUIDs cannot detect lost valid history. A changed boot ID alone also
-cannot prove that a copied source host's processes or external resources ended.
+cannot prove that a copied source host's processes or external resources ended,
+nor that this host rebooted (see the amendment of 2026-12-24 on what else a
+start checks before it accepts a reboot).
 
 ## Evidence and remaining work
 

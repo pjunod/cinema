@@ -194,6 +194,10 @@ pub(crate) fn prove_previous_daemon_exit(
 /// every process of that boot, so neither the daemon nor any producer it left
 /// can still hold anything. It proves nothing about native object identity:
 /// the closer re-identifies the output itself and only disposes of it.
+///
+/// The old boot id may have been one that a container manager made up, which no
+/// row says. So a closer that could take output from a live producer also needs
+/// evidence that the output is older than this kernel.
 #[cfg(target_os = "linux")]
 pub(crate) struct PositivePreviousBootEnd {
     journal_id: Uuid,
@@ -242,7 +246,9 @@ pub(crate) fn prove_previous_boot_ended(
         .iter()
         .find(|owner| owner.owner_id == old_owner_id)
         .ok_or_else(unavailable)?;
-    if !super::planning_exit::earlier_boot_of_same_node(old, &options.owner) {
+    if !super::planning_exit::earlier_boot_of_same_node(old, &options.owner)
+        || !super::boot_id::is_the_kernels()
+    {
         return Err(unavailable());
     }
     let _held_installation_lock = &options.daemon_lock;
@@ -291,10 +297,6 @@ impl PreviousInstanceEnd {
     /// process group or cgroup it was in.
     pub(super) fn ended_every_process(&self) -> bool {
         matches!(self, Self::NamespaceExtinct(_) | Self::BootEnded(_))
-    }
-
-    pub(super) fn rebooted(&self) -> bool {
-        matches!(self, Self::BootEnded(_))
     }
 
     pub(crate) fn owner_id(&self) -> Uuid {
@@ -481,6 +483,7 @@ pub(crate) fn exited_previous_instances(
     else {
         return Ok(BTreeSet::new());
     };
+    let boot_is_known = super::boot_id::is_the_kernels();
     Ok(owners
         .iter()
         .filter(|(_, old)| {
@@ -489,7 +492,7 @@ pub(crate) fn exited_previous_instances(
                 && old.cluster_id == current.cluster_id
         })
         .filter(|(rank, old)| {
-            super::planning_exit::earlier_boot_of_same_node(old, current)
+            (boot_is_known && super::planning_exit::earlier_boot_of_same_node(old, current))
                 // Only an init's exit ends its children on the same boot.
                 || (old.daemon_process.pid == 1
                     && namespace_exit_witness(options, &owners, (*rank, old), current_rank)
@@ -1577,7 +1580,7 @@ pub(crate) fn select_dormant_retained_s(
 }
 
 #[cfg(test)]
-mod namespace_tests {
+pub(in crate::resource_custody) mod namespace_tests {
     use super::*;
     use crate::adaptive_resources::ResourceVector;
 
@@ -1756,7 +1759,7 @@ mod namespace_tests {
         }
     }
 
-    fn options(owner: OwnerIdentity) -> OpenOptions {
+    pub(in crate::resource_custody) fn options(owner: OwnerIdentity) -> OpenOptions {
         OpenOptions {
             data_dir: std::path::PathBuf::from("/fixture"),
             excluded_roots: Vec::new(),
@@ -1878,7 +1881,7 @@ mod namespace_tests {
         let recovered = snapshot(old.clone());
         let end = prove_previous_boot_ended(&options, &recovered, old.owner_id).unwrap();
         let end = PreviousInstanceEnd::BootEnded(Box::new(end));
-        assert!(end.ended_every_process() && end.rebooted());
+        assert!(end.ended_every_process());
         assert!(end.matches(&recovered, &options.owner));
         assert!(!end.matches(&snapshot(old.clone()), &options.owner));
         // The process has another boot's PID, so nothing looks for it here. The

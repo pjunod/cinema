@@ -100,6 +100,7 @@ fn directory(device: u64, inode: u64) -> Object {
         inode,
         mount: 7,
         length: 4096,
+        written: 100,
     }
 }
 
@@ -109,7 +110,7 @@ fn expected(device: u64) -> Expected {
         child_inode: Some(40),
         files: BTreeMap::from([("init.mp4".into(), (41, 900))]),
         unfinished: None,
-        rebooted: false,
+        rebooted: None,
     }
 }
 
@@ -166,7 +167,7 @@ fn a_missing_output_is_removed_only_below_the_recorded_root() {
 #[test]
 fn after_a_reboot_the_inodes_alone_identify_the_output() {
     let rebooted = |device| Expected {
-        rebooted: true,
+        rebooted: Some(200),
         ..expected(device)
     };
     let gone = |inode, mount_point| {
@@ -183,10 +184,22 @@ fn after_a_reboot_the_inodes_alone_identify_the_output() {
         let other_mount = Object { mount: 8, ..child };
         assert!(!rebooted(DISK).is_child(&root, &other_mount));
     }
-    assert!(gone(2, false));
-    assert!(!gone(3, false));
-    // Every ext4 disk has this root inode, and this may be another disk.
-    assert!(!gone(2, true));
+    // Another disk can have the same inode there, or the directory below a
+    // disk that is not mounted.
+    for (inode, mount_point) in [(2, false), (2, true), (3, false)] {
+        assert!(!gone(inode, mount_point), "{inode} {mount_point}");
+    }
+    let removed = Expected {
+        child_inode: None,
+        ..rebooted(DISK)
+    };
+    assert!(
+        removed.missing_is_removed(&Root {
+            object: directory(DISK + 1, 2),
+            mount_point: false,
+        }),
+        "the journal itself has the removal"
+    );
     assert!(expected(DISK).missing_is_removed(&Root {
         object: directory(DISK, 2),
         mount_point: true,
@@ -211,6 +224,27 @@ fn after_a_reboot_the_inodes_alone_identify_the_output() {
         assert_eq!(expected(DISK).is_file(&child, "init.mp4", &file), before);
         assert_eq!(rebooted(DISK).is_file(&child, "init.mp4", &file), after);
     }
+}
+
+/// Another boot id alone may be a container manager's, on the same kernel.
+#[test]
+fn a_producer_that_wrote_since_this_kernel_started_keeps_its_output() {
+    let rebooted = Expected {
+        rebooted: Some(200),
+        ..expected(DISK)
+    };
+    let written = |written| Object {
+        written,
+        ..directory(DISK, 40)
+    };
+    let (before, after) = (written(199), written(200));
+    assert!(rebooted.outlived_its_boot(&before, &[]));
+    assert!(!rebooted.outlived_its_boot(&after, &[]));
+    // The removal of another file, which a crash cut short, is newer.
+    assert!(rebooted.outlived_its_boot(&after, &[before, before]));
+    assert!(!rebooted.outlived_its_boot(&before, &[before, after]));
+    // The end of a namespace needs no such evidence.
+    assert!(expected(DISK).outlived_its_boot(&after, &[after]));
 }
 
 #[test]

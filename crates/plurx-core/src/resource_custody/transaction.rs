@@ -222,10 +222,18 @@ fn adoption_holder_matches(
         && ack.current_owner_id == codec::uuid_from_bytes(&current)?)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this test read the whole journal.
+    static SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn snapshot(
     connection: &Connection,
     witness: &storage::Witness,
 ) -> Result<RecoverySnapshot, CustodyError> {
+    #[cfg(test)]
+    SNAPSHOTS.set(SNAPSHOTS.get() + 1);
     let (next, current): (i64, Option<Vec<u8>>) = connection.query_row(
         "SELECT next_sequence,current_owner_id FROM journal_meta WHERE singleton=1",
         [],

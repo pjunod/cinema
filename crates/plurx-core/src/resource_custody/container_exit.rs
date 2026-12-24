@@ -520,6 +520,48 @@ pub(super) fn closure(
     })
 }
 
+/// Close `candidates` one by one, each in a transaction of its own. `close` says
+/// `None` for one that stays held, and otherwise whether it was settled.
+///
+/// All of them are read from one image. A closure changes only the rows of its
+/// own obligation, and its transaction refuses a row that is not the one of the
+/// image. The whole journal is read again only at the end, or after an error,
+/// which may have been a commit. If it cannot be read then, no charge is certain
+/// and no daemon may start.
+pub(super) fn close_each(
+    storage: &mut storage::Storage,
+    mut snapshot: RecoverySnapshot,
+    candidates: &[Uuid],
+    mut close: impl FnMut(
+        &mut storage::Storage,
+        &RecoverySnapshot,
+        Uuid,
+    ) -> Option<Result<bool, CustodyError>>,
+) -> Result<RecoverySnapshot, CustodyError> {
+    let mut changed = false;
+    for &obligation in candidates {
+        // A job that cannot be closed is held. It must not stop the daemon, even
+        // if some or all of its files are gone: the rows are the original ones
+        // and the next start tries again.
+        match close(storage, &snapshot, obligation) {
+            None => {}
+            Some(Ok(true)) => changed = true,
+            Some(Ok(false)) => {
+                tracing::warn!(%obligation, "output of an ended daemon is not the recorded one or cannot be removed; it stays held");
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%obligation, %error, "the journal did not settle an ended daemon's output; it stays held");
+                snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
+                changed = false;
+            }
+        }
+    }
+    if changed {
+        snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
+    }
+    Ok(snapshot)
+}
+
 /// What `statx` says about one object, without following a link.
 #[derive(Clone, Copy, Debug)]
 struct Object {
@@ -529,6 +571,8 @@ struct Object {
     inode: u64,
     mount: u64,
     length: u64,
+    /// When its contents last changed, in nanoseconds of the wall clock.
+    written: i128,
 }
 
 /// The configured rendition root as this start finds it.
@@ -548,10 +592,13 @@ pub(super) struct Expected {
     files: BTreeMap<String, (u64, u64)>,
     /// The names that the write in flight can have on disk, and its length.
     unfinished: Option<([String; 2], u64)>,
-    /// The machine has rebooted since. That may have given every disk another
+    /// The journal has another boot id. That may have given every disk another
     /// number, and a power loss may have undone what was not yet synced.
-    rebooted: bool,
+    rebooted: Option<KernelStart>,
 }
+
+/// When this kernel started, in nanoseconds of the wall clock.
+pub(super) type KernelStart = i128;
 
 /// Linux `major()`. The kernel gives major 0 to a filesystem without a block
 /// device of its own: overlay, btrfs, tmpfs, NFS.
@@ -560,7 +607,11 @@ fn anonymous(device: u64) -> bool {
 }
 
 impl Expected {
-    pub(super) fn new(plan: &ScratchPlanV3, fold: &BootstrapFold, rebooted: bool) -> Option<Self> {
+    pub(super) fn new(
+        plan: &ScratchPlanV3,
+        fold: &BootstrapFold,
+        rebooted: Option<KernelStart>,
+    ) -> Option<Self> {
         let known = |value: &v2::NativeValue<u64>| match value {
             v2::NativeValue::Known { value } => Some(*value),
             v2::NativeValue::Unknown { .. } => None,
@@ -601,7 +652,7 @@ impl Expected {
             let output = file.published?;
             let identity = (known(&file.native_object.inode)?, file.logical_len);
             let name = output.file_name();
-            if rebooted {
+            if rebooted.is_some() {
                 // The rename to its name was not synced and may be undone.
                 let temporary = crate::fs_secure::publication::temporary_file_name(
                     &name,
@@ -637,24 +688,44 @@ impl Expected {
         let (device, inode) = self.root;
         root.directory
             && root.inode == inode
-            && (self.rebooted
+            && (self.rebooted.is_some()
                 || root.device == device
                 || (anonymous(root.device) && anonymous(device)))
     }
 
     /// Whether a missing output directory proves that this output is gone.
     ///
-    /// It does not at the top of a mount after a reboot, or with an anonymous
-    /// device. Every ext4 filesystem has root inode 2, and every btrfs
-    /// subvolume has inode 256 there, and tmpfs, ZFS and NFS have fixed roots
-    /// too. The recorded parent is always this job's own, so it does not say
-    /// which filesystem is mounted now. An equal device number does not either,
-    /// because the kernel reuses it. The files may still be on the other one.
+    /// It does not after a reboot. The inode of the root is then all that is
+    /// left to compare, and another disk can have the same one there, or the
+    /// directory below a disk that is not mounted.
+    ///
+    /// It does not at the top of a mount with an anonymous device either. Every
+    /// btrfs subvolume has inode 256 there, and tmpfs, ZFS and NFS have fixed
+    /// roots too. The recorded parent is always this job's own, so it does not
+    /// say which filesystem is mounted now. An equal device number does not
+    /// either, because the kernel reuses it. The files may still be on the
+    /// other one.
     fn missing_is_removed(&self, root: &Root) -> bool {
         self.is_root(&root.object)
             && (self.child_inode.is_none()
-                || !root.mount_point
-                || !(self.rebooted || anonymous(root.object.device)))
+                || (self.rebooted.is_none()
+                    && !(root.mount_point && anonymous(root.object.device))))
+    }
+
+    /// Whether what is left of the output was written before this kernel
+    /// started, so that the boot of its producer has ended. A container manager
+    /// can make up a boot id, and then a producer that still runs looks as if
+    /// it were from an earlier boot.
+    ///
+    /// A file is as old as its last write, and a producer that runs would have
+    /// written one since. Without a file the directory has to be that old.
+    fn outlived_its_boot(&self, child: &Object, files: &[Object]) -> bool {
+        let old = |object: &Object| self.rebooted.is_none_or(|started| object.written < started);
+        if files.is_empty() {
+            old(child)
+        } else {
+            files.iter().all(old)
+        }
     }
 
     fn is_child(&self, root: &Object, child: &Object) -> bool {
@@ -670,7 +741,8 @@ impl Expected {
             && (self.files.get(name).is_some_and(|(inode, length)| {
                 // Contents are not synced before the journal records a file.
                 file.inode == *inode
-                    && (file.length == *length || (self.rebooted && file.length < *length))
+                    && (file.length == *length
+                        || (self.rebooted.is_some() && file.length < *length))
             }) || self.unfinished.as_ref().is_some_and(|(names, length)| {
                 names.iter().any(|unfinished| unfinished == name) && file.length <= *length
             }))

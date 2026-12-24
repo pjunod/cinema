@@ -31,6 +31,8 @@ fn object(directory: &OwnedFd, name: &CStr) -> Option<Object> {
         inode: stat.stx_ino,
         mount: stat.stx_mnt_id,
         length: stat.stx_size,
+        written: i128::from(stat.stx_mtime.tv_sec) * 1_000_000_000
+            + i128::from(stat.stx_mtime.tv_nsec),
     })
 }
 
@@ -77,15 +79,21 @@ fn remove(plan: &RootBootstrapPlanV1, expected: &Expected) -> Option<()> {
         return None;
     }
     // One write can be in flight. A replaced playlist has two files.
-    let names = entries(&child, expected.files.len() + 2)?
+    let (names, files): (Vec<_>, Vec<_>) = entries(&child, expected.files.len() + 2)?
         .into_iter()
         .map(|name| {
             let entry = CString::new(name.as_str()).ok()?;
+            let file = object(&child, &entry)?;
             expected
-                .is_file(&child_object, &name, &object(&child, &entry)?)
-                .then_some(entry)
+                .is_file(&child_object, &name, &file)
+                .then_some((entry, file))
         })
-        .collect::<Option<Vec<_>>>()?;
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    if !expected.outlived_its_boot(&child_object, &files) {
+        return None;
+    }
     for name in &names {
         if !unlinked(&child, name, 0) {
             return None;
@@ -168,44 +176,30 @@ pub(in crate::resource_custody) fn close_previous(
         return Ok(snapshot);
     }
     // The caller's image may predate the current owner's registration.
-    let mut snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
-    for obligation in candidates {
-        let Some((ended, plan, expected, closure)) =
-            prepare(storage, options, &snapshot, obligation)
-        else {
-            continue;
-        };
-        let remove = || {
-            let removed =
-                expected.is_none_or(|expected| remove(plan.bootstrap(), &expected).is_some());
-            #[cfg(test)]
-            tests::process::reached("removed");
-            removed
-        };
-        // A job that cannot be closed is held. It must not stop the daemon, even
-        // if some or all of its files are gone: the rows are the original ones
-        // and the next start tries again.
-        match transaction::container_exit::close_proven(
-            storage,
-            &options.owner,
-            &ended,
-            &closure,
-            remove,
-        ) {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::warn!(%obligation, "output of an ended daemon is not the recorded one or cannot be removed; it stays held");
-            }
-            Err(error) => {
-                tracing::warn!(%obligation, %error, "the journal did not settle an ended daemon's output; it stays held");
-            }
-        }
-        // This also settles whether an uncertain commit happened. If the
-        // journal cannot be read any more, no charge is certain and no daemon
-        // may start.
-        snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
-    }
-    Ok(snapshot)
+    let snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
+    container_exit::close_each(
+        storage,
+        snapshot,
+        &candidates,
+        |storage, snapshot, obligation| {
+            let (ended, plan, expected, closure) = prepare(storage, options, snapshot, obligation)?;
+            let remove = || {
+                let removed =
+                    expected.is_none_or(|expected| remove(plan.bootstrap(), &expected).is_some());
+                #[cfg(test)]
+                tests::process::reached("removed");
+                removed
+            };
+            Some(transaction::container_exit::close_proven(
+                storage,
+                snapshot,
+                &options.owner,
+                &ended,
+                &closure,
+                remove,
+            ))
+        },
+    )
 }
 
 /// What has ended, and with it everything that could still use the output.
@@ -237,19 +231,31 @@ fn prepare(
         .find(|record| record.obligation_id == obligation)?;
     // The boot first. A later container of an earlier boot also proves the end
     // of this one's namespace, but not that the disks kept their numbers.
-    let end = match recovery::prove_previous_boot_ended(options, snapshot, record.owner_id) {
-        Ok(end) => recovery::PreviousInstanceEnd::BootEnded(Box::new(end)),
-        Err(_) => recovery::PreviousInstanceEnd::NamespaceExtinct(Box::new(
-            recovery::prove_previous_namespace_extinction(
-                options,
-                &storage.connection,
-                snapshot,
-                record.owner_id,
-            )
-            .ok()?,
-        )),
+    let owner = snapshot
+        .owners
+        .iter()
+        .find(|owner| owner.owner_id == record.owner_id)?;
+    let another_boot = planning_exit::earlier_boot_of_same_node(owner, &options.owner);
+    let (end, rebooted) = if another_boot {
+        let end = recovery::prove_previous_boot_ended(options, snapshot, record.owner_id).ok()?;
+        let started = boot_id::kernel_started()?;
+        (
+            recovery::PreviousInstanceEnd::BootEnded(Box::new(end)),
+            Some(started),
+        )
+    } else {
+        let end = recovery::prove_previous_namespace_extinction(
+            options,
+            &storage.connection,
+            snapshot,
+            record.owner_id,
+        )
+        .ok()?;
+        (
+            recovery::PreviousInstanceEnd::NamespaceExtinct(Box::new(end)),
+            None,
+        )
     };
-    let rebooted = end.rebooted();
     let ObligationInventory::TypedV2 { manifest, members } = &record.inventory else {
         return None;
     };
@@ -266,7 +272,8 @@ fn prepare(
     };
     // A holder is another daemon, whose end this proof says nothing about.
     let (ended, root) = if finished_output(manifest) {
-        if rebooted
+        // Finished output of an earlier boot is `reboot_exit`'s to judge.
+        if another_boot
             || !end.ended_retained_output(snapshot, &options.owner, obligation, record.graph_id)
             || adoptable(storage, options, snapshot, record, plan, state)
         {
@@ -281,7 +288,7 @@ fn prepare(
             member_id: exit.root_member_id(),
             pid: exit.pid(),
             creation_marker: exit.creation_marker(),
-            rebooted,
+            rebooted: another_boot,
         };
         (Ended::Job(Box::new(exit)), Some(root))
     };

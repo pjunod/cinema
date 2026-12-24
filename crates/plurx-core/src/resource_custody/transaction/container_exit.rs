@@ -107,9 +107,14 @@ pub(in crate::resource_custody) fn close(
     Ok(true)
 }
 
+/// `recovered` is an image of the journal that this process took under the
+/// installation lock. `close` compares the obligation's row, its holders and the
+/// current owner with the journal itself, and the rows of owners never change,
+/// so the image is as good here as another one.
 #[cfg(target_os = "linux")]
 pub(in crate::resource_custody) fn close_proven(
     storage: &mut storage::Storage,
+    recovered: &RecoverySnapshot,
     current: &OwnerIdentity,
     ended: &crate::resource_custody::container_exit::Ended,
     closure: &Closure,
@@ -117,17 +122,16 @@ pub(in crate::resource_custody) fn close_proven(
 ) -> Result<bool, CustodyError> {
     use crate::resource_custody::container_exit::Ended;
     let proven = |tx: &Connection, witness: &storage::Witness| {
-        let recovered = snapshot(tx, witness)?;
         let current = load_owner(tx, current.owner_id, witness)?;
         let (obligation, graph) = (closure.obligation, closure.graph);
         Ok(match ended {
             Ended::Job(exit) => {
                 let root = exit.root_member_id();
-                exit.matches(&recovered, &current, obligation, graph, root)
+                exit.matches(recovered, &current, obligation, graph, root)
                     && exit.daemon_end().registered_in_order(tx)
             }
             Ended::FinishedOutput(end) => {
-                end.ended_retained_output(&recovered, &current, obligation, graph)
+                end.ended_retained_output(recovered, &current, obligation, graph)
                     && end.registered_in_order(tx)
             }
         })
