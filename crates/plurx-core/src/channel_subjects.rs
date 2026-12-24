@@ -528,6 +528,8 @@ impl JobWrite {
     }
 }
 /// Queue a job only if this channel request is the one that was applied.
+/// The replicated Store needs this; the local one checks inside its transaction.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn enqueue_after_request(
     job: SubjectJob,
     user: i64,
