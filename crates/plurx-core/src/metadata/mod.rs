@@ -2284,6 +2284,11 @@ mod tests {
             ITEM_DEADLINE,
         )
         .await;
+        assert_eq!(
+            season_two_hits.load(Ordering::SeqCst),
+            1,
+            "the second season's request ended the first pass"
+        );
         assert_eq!(first.errors, 1);
         assert_eq!(first.matched, 0);
         assert_eq!(
