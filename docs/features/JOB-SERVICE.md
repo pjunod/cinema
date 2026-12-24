@@ -75,3 +75,14 @@ restarting keeps its failures here, whatever other nodes run, and so does a
 request that names no target. While the worker inventory is unknown (no
 successful read in the last 90 seconds) no engine is treated as retired, so the
 count can rise until the next read.
+
+The `analysis/reopen` response says what stopped it.
+`skipped_unavailable` counts rows whose
+successor could not be created: the request stopped being runnable since the
+read (for example its file changed, so discovery owns it now), or another actor
+inserted a successor between this call's read and its write.
+`stopped_at_headroom` means the active-request table was close enough to its
+4,096-row ceiling that continuing would have started refusing *every other*
+producer — discovery, playback's foreground enqueue, your own single-row Retry —
+so the call stopped early; run it again once the queue has drained.
+`scan_truncated` means more is reopenable than one call reads, so run it again.
