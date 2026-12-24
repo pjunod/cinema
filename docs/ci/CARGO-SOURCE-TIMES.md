@@ -3,8 +3,9 @@
 **Status:** open · Added 2026-12-22 · Owner: `scripts/ci-source-times`,
 `.github/actions/cargo-cache/`, `crates/plurxd-version/build.rs`
 
-Open until the unit archive and the directory fix are measured in real lane
-runs; the fast Rust gate is measured below.
+Open until the per-crate line added on 2026-12-23 shows what makes
+`plurx-core` rebuild in a unit archive that keeps 97% of its source times; see
+"Measurements".
 
 ## What was wrong
 
@@ -97,14 +98,24 @@ reach a shipped binary. Packaging, publishing and `ci-fleet compile submit
 ## Reading a job log
 
 `ci-source-times: 9012 of 9048 source files keep the time this target last saw`
-means 36 files were new to this target. `cargo build -v` then prints `Fresh`
+means 36 files were new to this target. A second line says where they fell:
+`ci-source-times: files with a new time, by crate: plurx-core 14, plurxd-http 9, outside crates 13`.
+One new time in a crate makes Cargo rebuild it and every crate that depends on
+it, so a single file under `plurx-core` or `plurx-support` rebuilds all of
+plurx. "outside crates" is everything else: most of it rebuilds nothing, but a
+file a crate includes with `include_str!` or `include_bytes!` (for example
+`tools/dv_processing/build.sh` in `plurxd-media-core`) rebuilds that crate.
+A third line, `the target last saw commit 1a2b3c4d5e; this is 6f7a8b9c0d`,
+names both ends, so `git diff` between them shows the files: an ancestor of
+this commit means main moved on, anything else means another branch built here
+last. `cargo build -v` then prints `Fresh`
 for each crate it kept and `Dirty <crate>: <reason>` for each it rebuilt.
 
 ## Measurements
 
 | Build | Before | After |
 |---|---|---|
-| Unit archive, populated target, no plurx crate changed | 16.1 min, 21 plurx crates rebuilt | pending: no two archives have yet followed each other on one cache disk |
+| Unit archive, populated target, no plurx crate changed | 16.1 min, 21 plurx crates rebuilt | not yet seen: every measured archive had a new time under `plurx-core` |
 | Fast Rust gate, populated target, no plurx crate changed | 11.8 min, 40 plurx package lines | 7.5 min of Cargo, 8 plurx package lines |
 
 The gate pair is run 19287 job 204014 (no manifest: 18 and 22 plurx crates
@@ -117,3 +128,29 @@ after that run and not yet measured.
 A manifest is discarded whenever a branch that predates this script builds on
 the same disk (run 19377: "the target was built on since the manifest was
 sealed"). That fades as open branches merge main.
+
+### Unit archives on 2026-12-23: reuse works, and saves little
+
+Five archive builds at two Cargo jobs in a 20 GiB container with 4 CPUs
+(`ci-cargo-jobs`, after #2917). None was OOM-killed or reclaimed at the limit.
+
+| Job | Host | Source times kept | Crates compiled (plurx) | Cargo | Memory peak |
+|---|---|---|---|---|---|
+| 210969 | intelmac | none (no manifest) | 504 (22) | 26 min 03 s | 20.0 GiB |
+| 211320 | x1e | none (no manifest) | 504 (22) | 19 min 49 s | 18.3 GiB |
+| 211230 | leased VM | 8949 of 9170 | 13 (13) | 22 min 43 s | 17.6 GiB |
+| 211284 | leased VM | 8880 of 9170 | 69 (19) | 23 min 39 s | 17.9 GiB |
+| 211384 | lab3 | 8874 of 9172 | 69 (19) | 22 min 21 s | 17.1 GiB |
+
+The three builds with a manifest skipped almost every third-party crate and
+were no faster. Each rebuilt `plurx-core`, and so every crate above it, and
+that chain is the build: in job 211230 it is the only thing compiled and takes
+22 min 43 s. Third-party crates are a small share of an archive build on these
+machines, so reuse pays only when no file under `plurx-core` or
+`plurx-support` has a new time.
+
+Why they had one is not yet known. A target is shared by every branch that
+builds on its disk, and a file gets a new time whenever its content differs
+from what the last build there saw, so two open branches that differ anywhere
+under `plurx-core` rebuild it on every alternation. The per-crate line above
+was added to count how often that is the cause.
