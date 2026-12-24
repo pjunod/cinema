@@ -6301,6 +6301,8 @@ async fn a_prepared_encoded_successor_under_background_falls_back_to_a_live_crea
 /// AC-4: one source and one client claim deliver the same audio whether the
 /// title is served from its prepared copy or, before its index exists, from
 /// the rolling copy. Both must carry the lossless source packets unchanged.
+/// So must a client that also offers the split of an AVC title, for as long as
+/// its prepared TrueHD rendition is not ready.
 #[tokio::test]
 async fn prepared_and_rolling_copies_deliver_the_same_lossless_source_audio() {
     use plurx_core::playback::audio::{resolve_audio, AudioClaim};
@@ -6309,7 +6311,10 @@ async fn prepared_and_rolling_copies_deliver_the_same_lossless_source_audio() {
 
     let caps: plurx_core::playback::DeviceCaps = serde_json::from_value(serde_json::json!({
         "v": 2, "audio": ["aac", "truehd", "dts"],
+        "audio_sinks": [{"codec": "truehd", "max_channels": 8, "passthrough": true,
+            "sample_rates_hz": [48000]}],
         "hls_audio_sample_entries": ["mlpa", "mp4a.A9"],
+        "hls_truehd_sample_entry": "mlpa",
     }))
     .expect("caps");
     for (codec, encoder) in [("truehd", "truehd"), ("dts", "dca")] {
@@ -6358,8 +6363,14 @@ async fn prepared_and_rolling_copies_deliver_the_same_lossless_source_audio() {
         let expected = packets(source_text);
         assert!(!expected.is_empty());
 
-        for indexed in [true, false] {
-            let case = format!("{codec}, indexed={indexed}");
+        // No split carries DTS, so its request never offers one.
+        let offers: &[_] = if codec == "truehd" {
+            &[(true, false), (false, false), (true, true), (false, true)]
+        } else {
+            &[(true, false), (false, false)]
+        };
+        for &(indexed, offers_split) in offers {
+            let case = format!("{codec}, indexed={indexed}, offers_split={offers_split}");
             let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
             let probe = plurx_core::scan::probe::probe(&source)
                 .await
@@ -6406,10 +6417,13 @@ async fn prepared_and_rolling_copies_deliver_the_same_lossless_source_audio() {
             }
             let manager = Arc::new(TranscodeManager::new(
                 Arc::clone(&store),
-                base.path().join(format!("manager-{indexed}")),
+                base.path().join(format!("manager-{indexed}-{offers_split}")),
                 EncoderCaps::default(),
                 Pipeline::Cpu,
             ));
+            // No sampler runs in a test. Without headroom a rolling start cannot
+            // reserve a split's scratch, and never attempts one.
+            manager.record_retained_headroom(1 << 50);
             if indexed {
                 // A prepared copy is served only once its audio evidence exists.
                 manager.vod.prepare_copied_audio_fixture(&file).await;
@@ -6420,14 +6434,18 @@ async fn prepared_and_rolling_copies_deliver_the_same_lossless_source_audio() {
                 .expect("muxed authority");
             let delivery = resolve_audio(track, &claim.profile(), claim.muxed_copy_route(), 0);
             assert_eq!(delivery.muxed_fmp4_copy_codec(), Some(codec), "{case}");
-            let request = SessionRequest {
+            assert_eq!(
+                track.is_some_and(|track| claim.admits_split_truehd(track, 0)),
+                codec == "truehd"
+            );
+            let mut request = SessionRequest {
                 kind: SessionKind::Copy {
                     aac: false,
                     preserve_dolby_vision: false,
                     convert_dolby_vision: false,
                     dual_layer_as_copied: false,
                 },
-                split_audio: false,
+                split_audio: offers_split,
                 audio_index: track.map(|track| track.index),
                 audio_claim: Some(claim),
                 audio_delivery: Some(delivery.clone()),
@@ -6440,6 +6458,7 @@ async fn prepared_and_rolling_copies_deliver_the_same_lossless_source_audio() {
                 start_seconds: 0.0,
                 ..reopen_request(file_id, "lossless-parity", "unused", "unused")
             };
+            request.prepare_vod_copy_layout();
             let started = create_local_vod(&manager, &request, "test")
                 .await
                 .unwrap_or_else(|error| panic!("{case}: {error}"));
@@ -6450,6 +6469,17 @@ async fn prepared_and_rolling_copies_deliver_the_same_lossless_source_audio() {
                 "{case}: only an indexed title is served from its prepared copy"
             );
             assert_eq!(started.audio_delivery, Some(delivery), "{case}");
+            assert_eq!(
+                started.vod_copy_layout,
+                (indexed && offers_split).then_some(crate::transcode::VodCopyLayout::Muxed),
+                "{case}: an unprepared split falls back to the muxed copy"
+            );
+            // An attempt would give up the resume mux that keeps each track's
+            // real start, for a split that cannot carry this soundtrack.
+            assert_eq!(
+                started.rolling_hls_layout, None,
+                "{case}: the rolling copy must not attempt a split"
+            );
 
             let mut output = Vec::new();
             if indexed {
@@ -6499,7 +6529,7 @@ async fn prepared_and_rolling_copies_deliver_the_same_lossless_source_audio() {
                 }
             }
             manager.stop_session(session, "test").await;
-            let served = base.path().join(format!("served-{indexed}.mp4"));
+            let served = base.path().join(format!("served-{indexed}-{offers_split}.mp4"));
             std::fs::write(&served, output).expect("save delivered media");
             let actual = packets(served.to_str().expect("path"));
             assert!(
