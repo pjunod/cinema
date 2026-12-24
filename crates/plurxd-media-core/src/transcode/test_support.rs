@@ -606,6 +606,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
                 file_id,
                 start_seconds: 0.0,
                 media_origin_seconds: 0.0,
+                film_zero_seconds: 0,
                 codecs: codecs.into(),
                 supplemental_codecs: None,
                 frame_rate: None,

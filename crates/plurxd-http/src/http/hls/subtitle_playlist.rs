@@ -726,9 +726,8 @@ pub(super) async fn subtitle_vtt_local_before_with_source<S: SubtitleSegmentSour
         .await?;
         return Err(ApiError::NotFound("subtitle segment"));
     };
-    let media_origin = context.media_origin_seconds;
     let complete_segment = |bytes: Vec<u8>, cache_control: &'static str| {
-        let response_owner = &owner;
+        let (response_owner, context) = (&owner, &context);
         async move {
             let response = (
                 StatusCode::OK,
@@ -742,9 +741,7 @@ pub(super) async fn subtitle_vtt_local_before_with_source<S: SubtitleSegmentSour
                 // request made them lead the picture by up to a whole GOP (1–6 s on a
                 // 4K film) on every resumed or seeked copy session, which is the
                 // flagship Apple path.
-                // A local session's map is unchanged: its timeline begins at
-                // decode time zero.
-                slice_webvtt(&bytes, media_origin, segment_start, segment_end, 0),
+                session_webvtt(context, &bytes, segment_start, segment_end),
             )
                 .into_response();
             let object_name = format!("subs/{slot}/{segment}");
@@ -1007,4 +1004,21 @@ pub(super) async fn subtitle_vtt_local_before_with_source<S: SubtitleSegmentSour
         }
     };
     complete_segment(bytes, cache_control).await
+}
+
+/// Cues for one media segment. The map names where the media's own clock puts
+/// the session's origin.
+pub(super) fn session_webvtt(
+    context: &crate::transcode::HlsContext,
+    bytes: &[u8],
+    segment_start: f64,
+    segment_end: f64,
+) -> Vec<u8> {
+    slice_webvtt(
+        bytes,
+        context.media_origin_seconds,
+        segment_start,
+        segment_end,
+        u64::from(context.film_zero_seconds) * 90_000,
+    )
 }

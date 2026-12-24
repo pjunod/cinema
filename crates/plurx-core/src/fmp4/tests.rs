@@ -5445,3 +5445,44 @@ fn restarts_publish_the_continuous_copied_audio(
         }
     }
 }
+
+/// The first picture is placed once, before anything is published, and the
+/// lead counts from whichever track's packet comes first.
+#[test]
+fn a_late_first_picture_is_held_from_film_zero_and_the_lead_is_measured() {
+    let policy = || CutPolicy::new(1, 1, 64 * 1024 * 1024, 15, 24_000);
+    let zero = 10 * 24_000;
+    let run = |decode: u64, cto: i64, audio: u64| {
+        let mut segmenter = Segmenter::new(muxed_init(), policy()).placing_film_zero(Some(10));
+        let mut fragment = synthetic_muxed(decode, audio);
+        fragment.tracks[0].runs[0].samples[0].cto = cto;
+        assert!(segmenter.push(fragment).expect("first").is_none());
+        assert_eq!(
+            segmenter.picture_lead_ms(),
+            None,
+            "nothing is published yet"
+        );
+        let video = segmenter.pending[0].track(1).expect("video");
+        let placed = (video.base_decode_time, video.runs[0].samples[0].duration);
+        segmenter.finish().expect("tail");
+        (placed, segmenter.picture_lead_ms())
+    };
+    // On time: two frames of reorder, and sound 21 ms before zero.
+    assert_eq!(
+        run(zero - 2_000, 2_000, 480_000 - 1_024),
+        ((zero - 2_000, 1_000), Some(83))
+    );
+    // Three seconds late: decoded from zero's side, held until the second.
+    assert_eq!(
+        run(zero + 72_000 - 2_000, 2_000, 480_000 - 1_024),
+        ((zero - 2_000, 73_000), Some(83))
+    );
+    // Sound corrected to start earlier than any picture is decoded.
+    assert_eq!(run(zero, 0, 480_000 - 24_000), ((zero, 1_000), Some(500)));
+    let mut unplaced = Segmenter::new(muxed_init(), policy());
+    unplaced.push(synthetic_muxed(0, 0)).expect("first");
+    unplaced.finish().expect("tail");
+    assert_eq!(unplaced.picture_lead_ms(), None);
+    assert_eq!(picture_lead_line(0), "");
+    assert!(picture_lead_line(u32::MAX).len() <= MAX_PICTURE_LEAD_LINE_BYTES);
+}

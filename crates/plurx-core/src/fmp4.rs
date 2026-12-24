@@ -7488,6 +7488,11 @@ pub struct Segmenter {
     copied_audio: Option<copied_audio::CopiedAudio>,
     counts: SegmentCounts,
     retain_hevc_parameter_sets: bool,
+    /// The output second that is film time zero, until the first picture is
+    /// placed against it. See [`Self::placing_film_zero`].
+    unplaced_film_zero: Option<u32>,
+    film_zero: Option<u32>,
+    picture_lead_ms: Option<u32>,
 }
 
 impl Segmenter {
@@ -7509,6 +7514,84 @@ impl Segmenter {
             copied_audio: None,
             counts: SegmentCounts::default(),
             retain_hevc_parameter_sets: false,
+            unplaced_film_zero: None,
+            film_zero: None,
+            picture_lead_ms: None,
+        }
+    }
+
+    /// The muxer put film time zero at this output second
+    /// (`transcode::rolling_copy_film_zero_seconds`).
+    ///
+    /// Native HLS players call the first picture zero, and the session has
+    /// already told them that zero is the start of the film. A recording cut
+    /// between keyframes has no picture there, so its first one is shown from
+    /// film zero until the second is due, under the sound that precedes it.
+    pub fn placing_film_zero(mut self, seconds: Option<u32>) -> Segmenter {
+        self.unplaced_film_zero = seconds;
+        self.film_zero = seconds;
+        self
+    }
+
+    /// How long after the output's earliest packet film zero is, once the first
+    /// segment is cut. hls.js calls that packet zero.
+    pub fn picture_lead_ms(&self) -> Option<u32> {
+        self.picture_lead_ms
+    }
+
+    fn hold_first_picture_from_film_zero(
+        &mut self,
+        fragment: &mut Fragment,
+    ) -> Result<(), Fmp4Error> {
+        let Some(seconds) = self.unplaced_film_zero else {
+            return Ok(());
+        };
+        let Some(video) = self.init.video().map(|video| video.id) else {
+            return Ok(());
+        };
+        let zero = u64::from(seconds) * u64::from(self.video_timescale);
+        let Some(track) = fragment.tracks.iter_mut().find(|t| t.track_id == video) else {
+            return Ok(());
+        };
+        let Some(first) = track.runs.iter_mut().flat_map(|r| &mut r.samples).next() else {
+            return Ok(());
+        };
+        self.unplaced_film_zero = None;
+        let shown = i128::from(track.base_decode_time) + i128::from(first.cto);
+        let late = shown - i128::from(zero);
+        if late <= 0 {
+            return Ok(());
+        }
+        let out_of_range = || {
+            Fmp4Error::Unsupported(format!(
+                "the first picture is {late} ticks after film zero, too far to hold"
+            ))
+        };
+        let late = u32::try_from(late).map_err(|_| out_of_range())?;
+        track.base_decode_time = track
+            .base_decode_time
+            .checked_sub(u64::from(late))
+            .ok_or_else(out_of_range)?;
+        first.duration = first.duration.checked_add(late).ok_or_else(out_of_range)?;
+        Ok(())
+    }
+
+    /// Film zero less the earliest packet of the run about to be published.
+    fn measure_picture_lead(&mut self) {
+        let Some(seconds) = self.film_zero.take() else {
+            return;
+        };
+        let earliest = self
+            .pending
+            .iter()
+            .flat_map(|fragment| &fragment.tracks)
+            .map(|track| {
+                track.base_decode_time as f64 / f64::from(self.timescale_of(track.track_id).max(1))
+            })
+            .fold(f64::INFINITY, f64::min);
+        let lead = (f64::from(seconds) - earliest) * 1_000.0;
+        if lead.is_finite() {
+            self.picture_lead_ms = Some(lead.round().max(0.0) as u32);
         }
     }
 
@@ -7736,6 +7819,7 @@ impl Segmenter {
         }
         self.on_film_time_at(&mut fragment, None)?;
         self.place_copied_audio(&mut fragment)?;
+        self.hold_first_picture_from_film_zero(&mut fragment)?;
         let class = classify(&fragment, &self.init);
         self.counts.fragments += 1;
         if class == CutClass::Unparseable {
@@ -7975,6 +8059,8 @@ impl Segmenter {
         if self.pending.is_empty() {
             return Ok(Vec::new());
         }
+        // A film shorter than one segment is first published here.
+        self.measure_picture_lead();
         if let Some(limits) = self.finite_limits {
             return self.finish_bounded(limits);
         }
@@ -8206,6 +8292,7 @@ impl Segmenter {
     }
 
     fn flush(&mut self, reason: CutReason) -> Result<Published, Fmp4Error> {
+        self.measure_picture_lead();
         let index = self.next_index;
         let seconds = self.seconds_for(&self.pending, reason);
         let segment = if let Some(limits) = self.finite_limits {
@@ -8405,6 +8492,22 @@ pub fn playlist_header(target_duration: u32) -> String {
          #EXT-X-PLAYLIST-TYPE:EVENT\n\
          #EXT-X-MAP:URI=\"init.mp4\"\n"
     )
+}
+
+/// How far into its own media a stream's first picture is. A comment to every
+/// player but Cinema's hls.js one (`hlsPictureLeadMs`), which starts its clock
+/// at the media's earliest packet.
+pub const PICTURE_LEAD_TAG: &str = "#PLURX-PICTURE-LEAD-MS:";
+
+/// The longest [`picture_lead_line`]: ten digits hold any `u32`.
+pub const MAX_PICTURE_LEAD_LINE_BYTES: usize = PICTURE_LEAD_TAG.len() + 10 + 1;
+
+/// The playlist line naming a lead; empty when there is none.
+pub fn picture_lead_line(lead_ms: u32) -> String {
+    if lead_ms == 0 {
+        return String::new();
+    }
+    format!("{PICTURE_LEAD_TAG}{lead_ms}\n")
 }
 
 /// One published segment's two lines. Six decimals, from summed video sample

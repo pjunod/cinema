@@ -2420,6 +2420,7 @@ fn normalized_presentation_freeze_preserves_actual_audio_codec_identity() {
                 file_id: file.id,
                 start_seconds: 0.0,
                 media_origin_seconds: 0.0,
+                film_zero_seconds: 0,
                 codecs: format!("avc1.640034{suffix}"),
                 supplemental_codecs: None,
                 frame_rate: Some(30.0),

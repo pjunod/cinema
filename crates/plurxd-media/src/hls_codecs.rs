@@ -15,6 +15,9 @@ pub struct HlsContext {
     /// Subtitle cue shifting uses this. `Session::media_origin_seconds` is the
     /// player's zero, and using it or `start_seconds` here misplaces cues.
     pub media_origin_seconds: f64,
+    /// Where the media's own clock puts that t=0, in whole seconds
+    /// (`rolling_copy_film_zero_seconds`). Zero for every other output.
+    pub film_zero_seconds: u32,
     pub codecs: String,
     pub codec_facts: Option<FrozenHlsCodecFacts>,
     pub supplemental_codecs: Option<String>,

@@ -2149,6 +2149,7 @@ fn hls_context(codecs: &str, supplemental_codecs: Option<&str>) -> crate::transc
         file_id: 5615,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: codecs.into(),
         supplemental_codecs: supplemental_codecs.map(str::to_owned),
         frame_rate: Some(24_000.0 / 1_001.0),
@@ -3429,6 +3430,7 @@ fn hls_context_with(codecs: &str, supplemental: Option<&str>) -> crate::transcod
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: codecs.to_owned(),
         supplemental_codecs: supplemental.map(str::to_owned),
         frame_rate: None,
@@ -3778,6 +3780,7 @@ async fn an_fmp4_avc_session_normalises_its_codec_from_the_init() {
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "avc1.640034,mp4a.40.2".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -3806,6 +3809,7 @@ async fn an_fmp4_avc_session_refuses_ambiguous_sample_descriptions() {
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "avc1.640034,mp4a.40.2".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -3833,6 +3837,7 @@ async fn an_mpegts_session_keeps_its_static_codec_string() {
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "avc1.640034,mp4a.40.2".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -3944,6 +3949,7 @@ async fn a_preserved_dolby_vision_master_keeps_its_dolby_vision_identifier() {
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "dvh1.05.06,ec-3".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -3976,6 +3982,7 @@ async fn a_bare_dolby_vision_declaration_is_completed_from_the_init() {
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "dvh1,ec-3".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -4004,6 +4011,7 @@ async fn web_hls_startup_dolby_init_without_configuration_is_invalid() {
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "dvh1.05.06,ec-3".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -4147,6 +4155,14 @@ fn subtitle_playlist_and_vtt_mirror_video_segments_at_resume_timeline() {
     assert!(second.contains("X-TIMESTAMP-MAP=MPEGTS:360000,LOCAL:00:00:00.000"));
     assert!(!second.contains("crossing"));
     assert!(second.contains("00:00:01.250 --> 00:00:02.500"));
+
+    // A copy from the film's start has film zero ten seconds into its media.
+    let mut context = sdr_context();
+    context.film_zero_seconds = 10;
+    let placed =
+        String::from_utf8(session_webvtt(&context, source, 0.0, 4.0)).expect("utf8");
+    assert!(placed.contains("X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000"));
+    assert!(placed.contains("00:00:01.000 --> 00:00:02.000"));
 
     let finished = subtitle_media_playlist(
             b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\nseg00000.m4s\n#EXT-X-ENDLIST\n",

@@ -2455,8 +2455,12 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   from just before the first picture. The media playlist then carries the
   difference as a comment, `#PLURX-PICTURE-LEAD-MS:<ms>`, and a client built
   on hls.js subtracts it from `media_origin_ms`. The comment is absent when
-  there is no difference, and on a session from 0:00, where it is not
-  measured. Other players ignore the line.
+  there is no difference. Other players ignore the line.
+- A copy session from 0:00 puts film time zero some whole seconds into its
+  media timestamps, so decode times do not start at 0. Players rebase on the
+  first segment, and WebVTT segments carry the same offset in
+  `X-TIMESTAMP-MAP`. A film whose first picture comes after its first sound
+  shows that picture from zero.
 - `vod` means the whole stream already exists on disk (a pre-transcode cache
   hit), so the player treats it like direct play and does not arm the stall
   watchdog's restart.
