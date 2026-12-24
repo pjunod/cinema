@@ -91,14 +91,14 @@ struct RowItemsPage: Decodable {
 
 /// One Home section in the order the reader chose.
 enum HomeSection: Hashable {
-    case continueWatching, nextUp, watchlist, favorites, recentlyAdded, comingSoon
+    case continueWatching, nextUp, binging, watchlist, favorites, recentlyAdded, comingSoon
     case row(Int)
 }
 
 enum HomeSectionOrder {
     /// The order Home has always drawn.
     static let standard: [HomeSection] = [
-        .continueWatching, .nextUp, .watchlist, .favorites, .recentlyAdded, .comingSoon,
+        .continueWatching, .nextUp, .binging, .watchlist, .favorites, .recentlyAdded, .comingSoon,
     ]
 
     /// Sections to draw. `nil` (no answer, 404, or an error) is today's Home.
@@ -112,6 +112,7 @@ enum HomeSectionOrder {
             switch entry.key {
             case "continue_watching": out.append(.continueWatching)
             case "next_up": out.append(.nextUp)
+            case "binging": out.append(.binging)
             case "watchlist": out.append(.watchlist)
             case "favorites": out.append(.favorites)
             case "recently_added": out.append(.recentlyAdded)

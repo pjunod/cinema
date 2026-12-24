@@ -398,9 +398,12 @@ pub fn clean_row_title(title: &str) -> Result<String, String> {
 
 /// The built-in Home rows, in today's order. A layout nobody stored resolves
 /// to exactly this, so Home does not change for anyone until they change it.
-pub const BUILTIN_HOME: [&str; 7] = [
+/// `binging` is the binge plans rail (`GET /api/v1/binge`); a client draws
+/// nothing for it while the person has no plan or invitation.
+pub const BUILTIN_HOME: [&str; 8] = [
     "continue_watching",
     "next_up",
+    "binging",
     "watchlist",
     "favorites",
     "recently_added",
@@ -505,8 +508,8 @@ mod tests {
     fn an_unstored_layout_is_todays_home_and_rows_are_appended() {
         let layout = HomeLayout::default().resolve(&[7]);
         let keys: Vec<_> = layout.entries.iter().map(|e| e.key.as_str()).collect();
-        assert_eq!(&keys[..7], &BUILTIN_HOME[..]);
-        assert_eq!(keys[7], "row:7");
+        assert_eq!(&keys[..8], &BUILTIN_HOME[..]);
+        assert_eq!(keys[8], "row:7");
     }
 
     #[test]

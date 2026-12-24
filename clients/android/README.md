@@ -386,6 +386,16 @@ recomputed on every decision, because unplugging HDMI changes the answer.
   not have.
 - **Detail** pages with backdrop, overview, tags, file/probe status, rich media
   metadata, Resume / Start over, and Mark watched / unwatched.
+- **Binge plans** — a show's page carries the binge strip (start a plan, ask
+  to join, accept or decline an invitation, take one back, pick up, leave or
+  end), episode rows show what the plan holds for each episode, and an active
+  member can Skip an episode from its page. Home gains a *Binging* rail. At an
+  episode's end the player's *Up next* card names what comes next — for every
+  show, with a 10 s countdown when autoplay is on — and, inside a plan, says
+  whether that episode is ready, still downloading, not available yet or
+  waiting on the group. Strings and derivations are pinned to the shared
+  fixtures in `tests/contracts/binge/` (`BingeTest`); the copy is provisional
+  until the owner's mockup pass.
 - **Three web-matched themes** — Classic, Terminal, and noirr — each with
   system, light, and dark appearance modes.
 - **Player** built on ExoPlayer:

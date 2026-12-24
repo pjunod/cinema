@@ -7,8 +7,8 @@
 const CURATION={tags:null,at:0,canManage:false};
 const TAG_SWATCH={violet:"#a78bfa",blue:"#60a5fa",teal:"#2dd4bf",green:"#4ade80",lime:"#a3e635",
   amber:"#fbbf24",orange:"#fb923c",red:"#f87171",pink:"#f472b6",slate:"#94a3b8"};
-const HOME_BUILTIN=["continue_watching","next_up","watchlist","favorites","recently_added","coming_soon","libraries"];
-const HOME_BUILTIN_NAMES={continue_watching:"Continue watching",next_up:"Next up",watchlist:"Watchlist",
+const HOME_BUILTIN=["continue_watching","next_up","binging","watchlist","favorites","recently_added","coming_soon","libraries"];
+const HOME_BUILTIN_NAMES={continue_watching:"Continue watching",next_up:"Next up",binging:"Binging",watchlist:"Watchlist",
   favorites:"Favorites",recently_added:"Recently added",coming_soon:"Coming soon",libraries:"Library previews"};
 // Per person: the next account signed in on this browser must not paint in
 // the previous one's order.
@@ -60,6 +60,9 @@ function homeRegions(p,previews){
   const shelves={
     continue_watching:["hubs",hub("continue_watching").length?rail("Continue watching",hub("continue_watching").map(i=>card(i,true)).join(""),"watch"):""],
     next_up:["hubs",hub("next_up").length?rail("Next up",hub("next_up").map(i=>card(i,true)).join(""),"watch"):""],
+    // The binge plans rail: drawn only while the person has a plan or an
+    // invitation, and only when the server supports binge plans.
+    binging:["binge",bingeRailHtml(p.binge)],
     watchlist:["hubs",listRail("watchlist","Watchlist")],
     favorites:["hubs",listRail("favorite","Favorites")],
     recently_added:["hubs",hub("recently_added").length?rail("Recently added",hub("recently_added").map(i=>card(i)).join("")):""],

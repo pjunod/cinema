@@ -146,6 +146,25 @@ impl Publication {
         let pending = runtime.spawn_blocking(move || {
             let result = match registered.blocking_recv() {
                 Ok(()) => {
+                    #[cfg(all(
+                        test,
+                        feature = "fixtures",
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ))]
+                    let result = native.acquire().and_then(|()| {
+                        super::super::super::native_result_fixture::after_result(
+                            super::super::super::native_result_fixture::Kind::PublicationAcquired,
+                            fixture_io,
+                        );
+                        native.publish_acquired()
+                    });
+                    #[cfg(not(all(
+                        test,
+                        feature = "fixtures",
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )))]
                     let result = native.run();
                     #[cfg(all(
                         test,
@@ -175,14 +194,19 @@ impl Publication {
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        super::super::super::native_result_fixture::bind_job(
+        for kind in [
+            super::super::super::native_result_fixture::Kind::PublicationAcquired,
             super::super::super::native_result_fixture::Kind::Publication,
-            fixture_io,
-            self.pending
-                .as_ref()
-                .expect("same original publication job")
-                .id(),
-        );
+        ] {
+            super::super::super::native_result_fixture::bind_job(
+                kind,
+                fixture_io,
+                self.pending
+                    .as_ref()
+                    .expect("same original publication job")
+                    .id(),
+            );
+        }
         // The original handle is registered BEFORE its native-entry permission.
         Ok(enter)
     }
@@ -650,6 +674,22 @@ impl NodeResourceRuntime {
                     .ok_or(OperationError::State)?,
                 directory,
             )?;
+            #[cfg(all(
+                test,
+                feature = "fixtures",
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            super::super::super::native_result_fixture::bind_output(
+                member,
+                publication.output,
+                publication.io_id.uuid(),
+                publication
+                    .pending
+                    .as_ref()
+                    .expect("same original publication job")
+                    .id(),
+            );
             self.release_native_entry(role.binding, None, enter)?;
         }
         publication.join().await?;

@@ -1,0 +1,56 @@
+{
+  "matched": true,
+  "plan_id": 41,
+  "state": "pending_approval",
+  "waiting": "approval",
+  "approver": "Paul",
+  "requested_by": {
+    "user_id": 2,
+    "user": "mia"
+  },
+  "lookahead": 3,
+  "keep_after": 1,
+  "pause_days": 21,
+  "members": [
+    {
+      "user_id": 2,
+      "user": "mia",
+      "state": "active",
+      "next": {
+        "season": 1,
+        "episode": 1
+      },
+      "pauses_at": null
+    }
+  ],
+  "episodes": [
+    {
+      "season": 1,
+      "episode": 1,
+      "state": "searching"
+    }
+  ],
+  "supported": true,
+  "show": 100,
+  "me": 2,
+  "local": {
+    "starting": [
+      {
+        "show": 100,
+        "from": {
+          "season": 1,
+          "episode": 1
+        },
+        "at": 1765600000,
+        "accepted": true,
+        "leaving": false
+      }
+    ],
+    "asked": [],
+    "joined": [],
+    "leaving": [],
+    "invitations": [],
+    "invited": [],
+    "skips": []
+  }
+}

@@ -785,6 +785,7 @@ async fn a_voter_that_fails_during_startup_is_reported_not_awaited() {
         emulate_p3a_watermark_handler: false,
         role: Default::default(),
         emulate_pre_learner_heartbeat: false,
+        hold_apply_at_start_ms: 0,
         instrument_store_operations: false,
     };
 
@@ -1262,6 +1263,7 @@ async fn startup_error_with_an_occupied_port(occupied: Occupied) -> String {
         emulate_p3a_watermark_handler: false,
         role: Default::default(),
         emulate_pre_learner_heartbeat: false,
+        hold_apply_at_start_ms: 0,
         instrument_store_operations: false,
     };
     let mut voter = NodeProcess::spawn(&harness_binary(), &launch).expect("spawn the voter");
@@ -1443,6 +1445,7 @@ fn a_voter_config_lands_in_its_own_data_directory() {
         emulate_p3a_watermark_handler: false,
         role: Default::default(),
         emulate_pre_learner_heartbeat: false,
+        hold_apply_at_start_ms: 0,
         instrument_store_operations: false,
     };
 
@@ -1518,6 +1521,7 @@ async fn a_malformed_request_is_answered_and_the_voter_keeps_serving() {
         emulate_p3a_watermark_handler: false,
         role: Default::default(),
         emulate_pre_learner_heartbeat: false,
+        hold_apply_at_start_ms: 0,
         instrument_store_operations: false,
     };
     // Driven as a raw child rather than through `NodeProcess`, which can only
