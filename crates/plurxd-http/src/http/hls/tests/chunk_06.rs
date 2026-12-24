@@ -4144,9 +4144,9 @@ fn subtitle_playlist_and_vtt_mirror_video_segments_at_resume_timeline() {
     assert!(!first.contains("future"));
 
     let second = String::from_utf8(slice_webvtt(source, 10.0, 4.0, 10.0, 0)).expect("utf8");
-    assert!(second.contains("X-TIMESTAMP-MAP=MPEGTS:360000,LOCAL:00:00:00.000"));
+    assert!(second.contains("X-TIMESTAMP-MAP=MPEGTS:360000,LOCAL:00:00:04.000"));
     assert!(!second.contains("crossing"));
-    assert!(second.contains("00:00:01.250 --> 00:00:02.500"));
+    assert!(second.contains("00:00:05.250 --> 00:00:06.500"));
 
     let finished = subtitle_media_playlist(
             b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\nseg00000.m4s\n#EXT-X-ENDLIST\n",
@@ -4456,11 +4456,9 @@ fn a_cue_spanning_a_segment_boundary_keeps_its_authored_end() {
     // than being cut off at the boundary. Clipping it there is what tore
     // a line of dialogue in half and flickered at every 6 s seam.
     assert!(first.contains("00:00:05.000 --> 00:00:08.000"), "{first}");
-    // The trailing copy still starts at the window edge, because cue
-    // times in this scheme are segment-local and WebVTT cannot spell a
-    // negative one. Its identifier is what lets a player reconcile the
-    // two.
-    assert!(second.contains("00:00:00.000 --> 00:00:02.000"), "{second}");
+    // The trailing copy is the same cue, not one that starts at the window
+    // edge: a player draws copies that differ as separate captions.
+    assert!(second.contains("00:00:05.000 --> 00:00:08.000"), "{second}");
     assert!(second.contains("span"), "{second}");
 }
 
