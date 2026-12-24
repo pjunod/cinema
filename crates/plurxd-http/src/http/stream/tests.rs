@@ -2876,6 +2876,69 @@ async fn queued_media_frame_keeps_original_protection_after_body_drop() {
     );
 }
 
+/// The protected lane outlives the request: with every request-side alias gone
+/// it stays registered while ffmpeg runs, and through the owner's kill and
+/// reap until the stderr reader has closed too.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn remux_owner_releases_its_protected_lane_only_after_the_child_is_reaped() {
+    let admissions = crate::admission::Admissions::new();
+    let lane = ProtectedOriginalWork::new(
+        admissions
+            .try_acquire_protected_playback_lane()
+            .expect("no competing trial"),
+    );
+    lane.track_original(true);
+    let mut command = tokio::process::Command::new("sleep");
+    command.args(["60"]).process_group(0).kill_on_drop(true);
+    let child = command.spawn().expect("spawn remux stand-in");
+    let proc_entry = std::path::PathBuf::from(format!("/proc/{}", child.id().expect("child pid")));
+    let child_job = crate::process_control::ChildJob::attach(&child).expect("attach child job");
+    let (_serving, serving_rx) = tokio::sync::watch::channel(crate::serving_fence::ServingState {
+        ready: true,
+        loss_generation: 0,
+    });
+    let (close_stderr, stderr_closed) = tokio::sync::oneshot::channel::<()>();
+    let (guard, _fenced, owner) = spawn_remux_process_owner_with_source(
+        child,
+        child_job,
+        serving_rx,
+        0,
+        None,
+        None,
+        Some(RemuxProtection {
+            lane,
+            stderr: tokio::spawn(async move {
+                let _ = stderr_closed.await;
+            }),
+        }),
+    );
+    // An epoch is offered only while no protected playback is registered.
+    let released = || admissions.capture_trial_epoch().is_some();
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(proc_entry.exists(), "the stand-in is running");
+    assert!(!released(), "held while the child runs");
+
+    drop(guard);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while proc_entry.exists() {
+            assert!(!released(), "held until the child is reaped");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("a dropped body reaps the child");
+    assert!(!released(), "held until the stderr reader closes");
+
+    close_stderr.send(()).expect("the owner joins stderr");
+    tokio::time::timeout(std::time::Duration::from_secs(10), owner)
+        .await
+        .expect("the owner settles")
+        .expect("owner task must not panic");
+    assert!(released(), "a proven reap returns the lane");
+}
+
 /// Direct play, ranged the way a player fetches: the file as reassembled from
 /// its byte ranges carries every source RPU's extension blocks — the
 /// SYNTHETIC vector's L15, L18, extended L11 and level 200 included —
