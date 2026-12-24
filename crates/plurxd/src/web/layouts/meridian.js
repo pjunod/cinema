@@ -97,7 +97,8 @@ function meridianPanelActive(){return !!(MERIDIAN_PANEL&&MERIDIAN_PANEL.dialog.o
 function meridianOpenPanel(opener,mode="all"){
   closeMenus();
   if(meridianPanelActive()){if(MERIDIAN_PANEL.mode===mode)return;meridianClosePanel(false);}
-  if(cinemaRemoteRestrictedOverlay()||cinemaRemoteVod())return;
+  // Navigation never opens over a panel, Playback info included.
+  if(cinemaRemoteInfoPanel()||cinemaRemoteRestrictedOverlay()||cinemaRemoteVod())return;
   meridianRememberFocus();
   const dialog=document.createElement("dialog");dialog.className="md-panel";dialog.setAttribute("aria-label",mode==="libraries"?"Libraries":"Cinema navigation");
   dialog.innerHTML=`<div class="md-panel-head"><strong>${mode==="libraries"?"Libraries":"Cinema"}</strong><button class="ghost" type="button" aria-label="Close navigation">✕</button></div><nav class="md-nav" aria-label="All destinations">${mode==="libraries"?meridianSources().map(meridianLink).join("")+(featureVisible("shared")?meridianLink({id:"shared",label:"Shared libraries",icon:"folder",href:"#/shared"}):""):meridianNavHtml(true)}</nav>`;

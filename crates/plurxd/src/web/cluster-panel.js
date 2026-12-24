@@ -1180,13 +1180,13 @@
     {id:"replica_reads",name:"Local catalogue reads",what:"Browsing served from this node’s replica",success:"local",verb:"reads"},
     {id:"clock_guard",name:"Clock guard",what:"Refuses cross-node grants on clock doubt",success:null,verb:null},
     {id:"job_distribution",name:"Background job distribution",what:"Analysis and pretranscode on any worker",success:"done",verb:"done"},
-    {id:"livetv_ownership",name:"Live TV ownership",what:"One node owns each tuner stream",success:"owned",verb:"streams"},
+    {id:"livetv_workers",name:"Live TV channel workers",what:"Any node may run a tuner stream",success:"started",verb:"started"},
     {id:"activity_aggregation",name:"Activity aggregation",what:"This page and Activity gather every node",success:"reported",verb:"reported"},
   ];
   const FEATURE_REASONS={
     admission_refused:"Admission refused",worker_failed:"Worker failed",clock_skipped:"Clock skipped",
     grant_refused:"Grant refused",taken_over:"Taken over",leader_fallback:"Leader fallback",
-    local:"Local",no_tuner:"No tuner",
+    local:"Local",
   };
   function clusterFeatureDefinition(id){
     return FEATURE_REGISTRY.find(row=>row.id===id)
@@ -1221,13 +1221,11 @@
     const state=cell&&cell.state||"not_reporting";
     const known=FEATURE_STATES[state];
     const view=known?Object.assign({},known):{label:clusterOperationReason(state),tone:"off"};
-    const outcomes=(cell&&cell.outcomes)||{};
     if(featureId==="clock_guard"&&(state==="working"||state==="idle")) return {label:"Healthy",tone:"good"};
     if(featureId==="activity_aggregation"&&state==="working") view.label="Reporting";
-    if(featureId==="livetv_ownership"){
-      if(state==="not_applicable") view.label="No tuner";
-      else if(state==="working") view.label=`Owner of ${Number(outcomes.owned||0)}`;
-    }
+    // The tuner streams the node holds now, not a count of past starts.
+    if(featureId==="livetv_workers"&&state==="working"&&Number(cell&&cell.active)>0)
+      view.label=`Streaming ${Number(cell.active)}`;
     return view;
   }
   function clusterFeatureCount(n){
@@ -1249,8 +1247,8 @@
   // Activity aggregation reads as the age of its last report instead.
   function clusterFeatureCounts(featureId,cell,generatedUnix){
     if(!cell||cell.state==="not_reporting") return "—";
-    // A feature that does not apply here (no tuner, or a SQLite deployment
-    // with no replica) has nothing to count.
+    // A feature that does not apply here (a SQLite deployment with no
+    // replica) has nothing to count.
     if(cell.state==="not_applicable") return "—";
     if(featureId==="activity_aggregation"&&cell.last_success_unix&&generatedUnix)
       return clusterOperationAge(Math.max(0,generatedUnix-cell.last_success_unix)*1000);
