@@ -6205,6 +6205,9 @@ assert.equal(context.ACT_TIMER, null);
             " procps ",
             "command -v dbus-run-session pgrep openssl xvfb-run xauth",
             " xauth xvfb ",
+            "COPY --from=dv-processing-dependencies /opt/dv-dependencies/ffmpeg ",
+            "pkg-config --atleast-version=63 libavformat",
+            "PLURX_TEST_MANAGED_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg",
             # Downloads a VM runner cannot make, verified against their owners' pins.
             "COPY tools/web-types/package.json tools/web-types/package-lock.json /opt/plurx-ci/web-types/",
             "npm_config_cache=/opt/plurx-ci/npm-cache",

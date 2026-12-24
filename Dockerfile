@@ -231,7 +231,8 @@ ENV CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:/opt/playwright-venv/bin:${PATH} \
     PLURX_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg \
     PLURX_FFPROBE=/usr/lib/jellyfin-ffmpeg/ffprobe \
-    PLURX_BOUND_FFPROBE=/usr/local/lib/plurx/ffprobe
+    PLURX_BOUND_FFPROBE=/usr/local/lib/plurx/ffprobe \
+    PLURX_TEST_MANAGED_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg
 # Copy the pinned rustup launcher, not the source image's default compiler;
 # only the repository-pinned 1.97.1 toolchain belongs in this CI layer.
 COPY --from=ci-rust-toolchain /usr/local/cargo/bin /usr/local/cargo/bin
@@ -265,7 +266,7 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
     && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
         autoconf automake build-essential clang cmake dbus-daemon git jq libssl-dev lld llvm \
         make nasm ninja-build openssl libgtk-4-dev libdbus-1-dev pkg-config procps python3 \
-        xauth xvfb \
+        libdrm-dev libva-dev xauth xvfb \
         curl=8.14.1-2+deb13u2~bpo13+1 libcurl4=8.14.1-2+deb13u2~bpo13+1 \
     && rm /etc/apt/sources.list.d/plurx-ci-backports.list \
     && curl -q --version | sed -n 1p | grep -E '^curl 8\.([4-9]|[1-9][0-9])\.' \
@@ -310,6 +311,21 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
     && ffmpeg -version | grep -E '^ffmpeg version n?8' \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+# FFmpeg 9 development files, for the tests that compile a C diagnostic against
+# libavcodec: Debian 12 has FFmpeg 5.1. They are the DV helpers' own published
+# static build. Its private libraries join `Libs`, so a plain `pkg-config --libs`
+# links, and /usr/local/lib/pkgconfig is on pkg-config's default path.
+COPY --from=dv-processing-dependencies /opt/dv-dependencies/ffmpeg /opt/dv-dependencies/ffmpeg
+RUN mkdir -p /usr/local/lib/pkgconfig \
+    && for library in libavutil libavcodec libavformat; do \
+         sed -E '/^Libs:/{h;d};/^Libs.private:/{s/^Libs.private://;H;x;s/\n/ /}' \
+           "/opt/dv-dependencies/ffmpeg/lib/pkgconfig/$library.pc" > "/usr/local/lib/pkgconfig/$library.pc" \
+         && grep -q '^Libs: -L' "/usr/local/lib/pkgconfig/$library.pc" || exit 1; \
+       done \
+    && pkg-config --atleast-version=63 libavformat \
+    && printf '#include <libavformat/avformat.h>\nint main(void) { return !avformat_version(); }\n' > /tmp/probe.c \
+    && cc /tmp/probe.c $(pkg-config --cflags --libs libavformat libavcodec libavutil) -o /tmp/probe \
+    && /tmp/probe && rm /tmp/probe /tmp/probe.c
 # Downloads two jobs would otherwise make: a Firecracker guest's egress proxy
 # refuses registry.npmjs.org and files.pythonhosted.org.
 # - The npm cache holds what tools/web-types/package-lock.json locks, so the
