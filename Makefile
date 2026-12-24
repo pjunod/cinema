@@ -2335,10 +2335,10 @@ web-shared-artwork-browser-check: # Qualify actual Shared artwork decode and ret
 	@python3 tests/web/shared-artwork.browser.py
 
 .PHONY: web-shared-library-browser-check
-web-shared-library-browser-check: # Check Shared browse and enriched details at desktop and phone widths
+web-shared-library-browser-check: # Check Shared browse, enriched details and player sizes at desktop and phone widths
 	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
-		--test tests/web/shared-libraries.browser.cjs
+		--test tests/web/shared-libraries.browser.cjs tests/web/shared-watch-stage.browser.cjs
 
 .PHONY: web-binge-browser-check
 web-binge-browser-check: # Check binge strip, dialogs and Up next geometry and focus at desktop and phone widths
