@@ -845,8 +845,17 @@ final class LiveTvAPI: LiveTvRequests, @unchecked Sendable {
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         if authenticated, let token, Session.shared.mayReceive(token, at: base) { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if authenticated, let receiptAuthorization { ReadAfterHTTP.bind(receiptAuthorization, to: &request) }
-        let (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: session ?? control, refuseRedirects: true)
-        guard let response = response as? HTTPURLResponse else { throw LiveTvFailure(code: "owner_unavailable") }
+        // These requests keep their own transport, so they record themselves: a
+        // channel that will not start must show in a report as a refused Live
+        // TV request with the server's code, not be absent from it.
+        let signedIn = Session.shared.playbackAuthorization.generation
+        let observed = DiagnosticRequest(request, generation: receiptAuthorization?.generation == signedIn ? signedIn : nil)
+        let data: Data
+        let answer: URLResponse
+        do { (data, answer) = try await ReadAfterHTTP.shared.data(for: request, using: session ?? control, refuseRedirects: true) }
+        catch { observed.unanswered(error); throw error }
+        guard let response = answer as? HTTPURLResponse else { throw LiveTvFailure(code: "owner_unavailable") }
+        observed.answered(response.statusCode, body: data)
         guard (200..<300).contains(response.statusCode) else {
             // Snake-case aware, because a typed refusal carries more than its
             // code — the envelope's flat `owner_decided`, and the recovery

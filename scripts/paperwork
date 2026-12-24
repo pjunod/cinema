@@ -86,6 +86,11 @@ TEST_RULES: tuple[tuple[str, str, str], ...] = (
         "add the new tests/web/*.test.js file to `make web-unit-check`",
     ),
     (
+        "test_diagnostics_codes",
+        "the web, Apple and Android clients carry the diagnostic code list plurx-core validates",
+        "run `scripts/diagnostics-codes --embed` and commit the result",
+    ),
+    (
         "test_script_syntax",
         "every Python script under scripts/ parses",
         "fix the syntax error the failure names",
