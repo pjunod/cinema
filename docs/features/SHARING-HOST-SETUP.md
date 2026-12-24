@@ -188,8 +188,10 @@ the ones recipients run. Then, on each of the three clients:
    build the two separately. A `cinema-share-v1` text stays as it is.
 2. Escape every character outside printable ASCII in the invitation JSON as
    `\uXXXX`. The server reads that as the same name.
-3. Read the result back with the scanner's own function. If the name needed
-   no escaping it must equal the v1 text exactly; otherwise draw the v1 text.
+3. Read the result back with the scanner's own function before drawing it.
+   With nothing escaped, it must equal the v1 text exactly. With escapes, the
+   two texts differ, so the JSON inside them must parse to equal values. If
+   the check fails, draw the v1 text.
 4. Keep the correction rule above, medium first, and keep copying v1.
 
 The legacy `cinema-share-v1` format remains readable. Callers explicitly using

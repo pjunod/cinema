@@ -844,7 +844,7 @@ mod connection_invitation_tests {
             .expect("accepted rows");
         assert!(!rows.is_empty());
         for row in rows {
-            let text = Secret::from_cleartext(row["invitation"].as_str().expect("text").into());
+            let text = Secret::from_cleartext(row["invitation"].as_str().expect("text"));
             let parsed = ConnectionInvitation::parse(&text).expect("fixture invitation");
             assert_eq!(
                 parsed.encode().expect("combined invitation").expose(),
@@ -856,6 +856,9 @@ mod connection_invitation_tests {
                 inner.encode().expect("inner invitation").expose() == parsed.invitation.expose(),
                 row["server_spelling"].as_bool().expect("server_spelling")
             );
+            if let Some(name) = row["name"].as_str() {
+                assert_eq!(inner.name, name);
+            }
             let wire = decode(&text.expose()["cinema-connect-v1:".len()..]);
             let (invitation, network) = wire
                 .strip_prefix("{\"version\":1,\"invitation\":\"cinema-share-v1:")
