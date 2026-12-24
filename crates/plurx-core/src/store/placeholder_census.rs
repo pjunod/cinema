@@ -2327,10 +2327,13 @@ fn is_sqlite_candidate(text: &str) -> bool {
 // 107 -> 108: fragment_index_cluster::fragment_index_peer_sources prepares its
 // ?1..?3 SELECT, then binds exactly [file_id, node_id, limit] in the following
 // query_map call. The store contract runs it on both backends.
-// 108 -> 109: media::video_files_before (scrub preview sweep) prepares its
+// 108 -> 107: due_watched prepares the shared watch_signal::CLAIM_SQL, which
+// the scanner does not read; the store contract claims through it on both
+// backends.
+// 107 -> 108: media::video_files_before (scrub preview sweep) prepares its
 // ?1/?2 page SELECT, then binds exactly [before_id, limit] in the following
 // query_map call, the same shape as its files_missing_* siblings.
-const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 109;
+const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 108;
 
 #[test]
 fn every_sqlite_placeholder_and_local_binding_arity_is_valid() {

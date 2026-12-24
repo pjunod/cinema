@@ -207,6 +207,26 @@ keeps in-place switching. The plans cut on the nearest audio packet boundary to 
 video boundary. The legacy continuous encoder
 keeps its fixed AAC grid.
 
+The split preference does not cost a client audio the split cannot carry.
+Indexed split serves only AVC video and has no DTS rendition. A
+split-capable client therefore keeps the qualified muxed copy of the soundtrack selected at create: TrueHD or DTS
+on HEVC titles, DTS on AVC ones, on both the prepared and the rolling muxed
+copy. A title started on another soundtrack is still split, and switching to
+DTS inside that session plays an encoded rendition. An AVC title with TrueHD
+stays split when the client admits the prepared split rendition. Until that
+rendition is ready, such a title still encodes its audio.
+
+A Dolby Vision source delivered as its HDR10 base layer keeps its split only
+where a picture upgrade can follow, because the in-place upgrade rides on the
+rolling split ([audio plan](AUDIO-TRANSPORT-PARITY-PLAN.md) 3.1). That needs
+Dolby Vision HDR processing switched on, a source the processing supports,
+and a client that plays its output (`hvc1` in fMP4 over HLS) and reports its
+audio output route. These are the upgrade's own admission rules, asked before the audio carrier is chosen.
+Anywhere else the muxed copy serves the soundtrack as above. The choice is
+made at create; changing the setting applies to the next start. An explicit
+`split_audio=false`, which the Linux player sends for a title with one
+soundtrack, still takes the muxed copy.
+
 The owner opens the entire child group privately. It verifies each child
 init, reserves AAC capacity and checks the master before attaching a
 session. Alternate tracks use the configured resource budgets and can

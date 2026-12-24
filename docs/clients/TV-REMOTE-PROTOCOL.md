@@ -39,6 +39,15 @@ remote commands then return `restricted_surface` and publish no sensitive
 state. Return only the route category, blocked status, and safe device name.
 A paired phone cannot approve another pairing or revoke grants via Select.
 
+Playback info is a page of the player, not one of the excluded surfaces. While
+a viewer has it open on the web receiver, a phone or CEC remote may read it
+with `navigate` and close it with `back`. The receiver publishes route
+`playback` with those two capabilities only, and null `focused_label`,
+`text_nonce` and `playback`; every other action is refused, so a remote can
+neither press what the panel offers nor see what it shows. A remote cannot
+open it, and a menu or dialog above it restricts the surface as usual. The
+Apple and Android receivers still report `restricted` while it is open.
+
 There is no generic key injection, DOM selector command, arbitrary URL,
 JavaScript evaluation, accessibility automation, or blind `element.click()`.
 Register an explicit semantic action for every remotely reachable control.

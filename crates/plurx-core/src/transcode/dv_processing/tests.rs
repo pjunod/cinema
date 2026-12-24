@@ -2371,6 +2371,45 @@ fn a_processed_destination_is_admitted_or_names_the_setting_that_keeps_it_off() 
     );
 }
 
+/// The short question for a copied base layer keeps the shared rule's answer,
+/// whichever display and FEL choices surround it.
+#[test]
+fn a_base_copy_upgrade_is_admitted_exactly_where_the_shared_rule_admits_one() {
+    let p7 = p7_fel_catalog();
+    let hlg = DolbyVisionFacts {
+        profile: Some(8),
+        bl_compat_id: Some(4),
+        ..p7
+    };
+    let plain = DolbyVisionFacts::default();
+    for (catalog, supported) in [(&p7, true), (&hlg, false), (&plain, false)] {
+        for hdr_processing in [false, true] {
+            let answer = base_copy_upgrade_admitted(hdr_processing, catalog);
+            assert_eq!(answer, supported && hdr_processing);
+            for (sdr_display, display_target_enabled, fel_reencode) in [
+                (false, false, false),
+                (true, false, true),
+                (true, true, false),
+                (false, true, true),
+            ] {
+                let rule = processed_destination(&ProcessedDestinationInputs {
+                    sdr_display,
+                    display_target_enabled,
+                    ..destination_inputs(
+                        catalog,
+                        DvPreferences {
+                            hdr_processing,
+                            fel_reencode,
+                            ..DvPreferences::default()
+                        },
+                    )
+                });
+                assert_eq!(answer, matches!(rule, ProcessedDestination::Admitted(_)));
+            }
+        }
+    }
+}
+
 #[test]
 fn a_native_dolby_vision_copy_or_a_plain_source_has_no_processed_destination() {
     let catalog = p7_fel_catalog();

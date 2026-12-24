@@ -436,7 +436,8 @@ fn delivery_plan(
 
 /// Enhancement facts for original-file delivery, before any HLS session exists.
 /// Direct play sends the source unchanged: only a preserved, profile-matching
-/// Dolby Vision delivery with a probed RPU can claim dynamic metadata. Session
+/// Dolby Vision delivery with a probed RPU describes its metadata, as rows
+/// with no active badge (a badge is the server's own work). Session
 /// routes publish their own facts after their actual processing plan is known.
 fn direct_enhancement(
     file: &MediaFile,
@@ -1749,22 +1750,18 @@ async fn decision_for_file(
         container_default_audio,
         whole_file_only,
     );
+    let dv_hdr_processing = plurx_core::store::stored_switch(
+        state
+            .applied
+            .setting(plurx_core::store::keys::DV_HDR_PROCESSING)
+            .await?
+            .as_deref(),
+        false,
+    );
     // A viewer who asked for the HDR10 base asked for the title's own
     // pictures, which the processed (re-encoded) route would replace.
     let processed_hdr10 = !q.compatible_hdr_base
-        && apply_processed_hdr10(
-            &mut decision,
-            &file,
-            q.caps_v2.as_ref(),
-            plurx_core::store::stored_switch(
-                state
-                    .applied
-                    .setting(plurx_core::store::keys::DV_HDR_PROCESSING)
-                    .await?
-                    .as_deref(),
-                false,
-            ),
-        );
+        && apply_processed_hdr10(&mut decision, &file, q.caps_v2.as_ref(), dv_hdr_processing);
     // Subtitle burn and an explicit non-default track can change the method
     // after the pure decision ran. Resolve audio again against that final
     // method. The legacy bool intentionally keeps its old compatibility
@@ -1839,6 +1836,7 @@ async fn decision_for_file(
                     true,
                     caps.plays_split_av(),
                 ),
+                dv_hdr_processing,
             )
         })
         .transpose()

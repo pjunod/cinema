@@ -7,6 +7,7 @@
 pub mod auth_state;
 pub mod background_jobs;
 pub mod backup;
+pub mod binge;
 pub mod hls_route_hooks;
 pub mod job_manager;
 pub mod library_search;

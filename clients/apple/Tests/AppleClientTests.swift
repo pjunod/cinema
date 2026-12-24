@@ -5113,8 +5113,9 @@ final class AppleClientTests: XCTestCase {
         // The reveal surface is full-screen, focusable and carries the
         // remote adapter. Drawn beside the retry buttons it consumed every
         // direction, and `failed × up/down` is `ignore` — only Menu escaped.
+        // Nor under the Up next card, whose buttons it would cover.
         let source = try playerViewSource()
-        XCTAssertTrue(source.contains("if !controlsVisible && !controller.isPlaybackBlocked {"))
+        XCTAssertTrue(source.contains("if !controlsVisible && !controller.isPlaybackBlocked && upNext == nil {"))
     }
 
     func testATapThatMissesThePanelClosesIt() throws {
@@ -10136,27 +10137,32 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(visible.playbackInfo)
     }
 
-    func testNaturalPlaybackEndDismissesUnlessOnlineAutoplayCanLookForNext() {
+    func testAnEpisodeEndingInPictureInPictureWithAutoplayPlaysTheNextOneThere() {
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: true, autoplay: true, playable: true), .playNow,
+                       "nobody can see the card in PiP: autoplay goes straight on, as before the card")
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: true, autoplay: false, playable: true), .showCard,
+                       "autoplay off: the card waits for the person's return")
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: true, autoplay: true, playable: false), .showCard,
+                       "nothing playable yet: the card says why on return")
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: false, autoplay: true, playable: true), .showCard,
+                       "on screen the card counts down itself")
+    }
+
+    func testNaturalPlaybackEndLooksForUpNextUnlessOffline() {
         XCTAssertNil(PlayerView.naturalEndAction(
             finished: false,
-            autoplay: false,
             offline: false
         ))
+        // Autoplay off still raises the Up next card; it only holds the
+        // countdown, so the lookup no longer depends on it.
         XCTAssertEqual(PlayerView.naturalEndAction(
             finished: true,
-            autoplay: false,
-            offline: false
-        ), .dismiss)
-        XCTAssertEqual(PlayerView.naturalEndAction(
-            finished: true,
-            autoplay: true,
-            offline: true
-        ), .dismiss)
-        XCTAssertEqual(PlayerView.naturalEndAction(
-            finished: true,
-            autoplay: true,
             offline: false
         ), .findNext)
+        XCTAssertEqual(PlayerView.naturalEndAction(
+            finished: true,
+            offline: true
+        ), .dismiss)
         XCTAssertNil(PlayerView.audiobookNaturalEndAction(
             finished: false,
             alreadyFinding: false
@@ -12891,6 +12897,39 @@ final class AppleClientTests: XCTestCase {
 
         surface.applyPGSOverlay(nil, to: nil)
         XCTAssertEqual(surface.pgsOverlayNodeCount, 0)
+    }
+
+    /// A cue that finished playing must show again when the viewer seeks back
+    /// into it, so its visibility animation outlives its own interval.
+    @MainActor
+    func testPGSOverlayCueStaysScheduledAfterItsIntervalForASeekBack() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 2, height: 2), format: format).image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        }
+        let object = PGSOverlayObject(image: "overlay", x: 0, y: 0, width: 2, height: 2)
+        let cue = PGSOverlayCue(id: "c1", startMs: 10_000, endMs: 12_000,
+                                canvasWidth: 1920, canvasHeight: 1080, objects: [object])
+        let window = PGSOverlayWindow(
+            revision: 1, generation: String(repeating: "a", count: 64), baseMs: 9_000,
+            sourceRange: 9_000..<20_000,
+            cues: [PGSOverlayRenderableCue(cue: cue, objects: [
+                PGSOverlayRenderableObject(object: object, image: try XCTUnwrap(image.cgImage))
+            ])]
+        )
+        let item = AVPlayerItem(url: URL(string: "https://example.invalid/seek.mp4")!)
+        let surface = PlayerSurfaceView(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        surface.applyPGSOverlay(window, to: item)
+        let synchronized = try XCTUnwrap(surface.layer.sublayers?.compactMap { $0 as? AVSynchronizedLayer }.first)
+        let node = try XCTUnwrap(synchronized.sublayers?.first)
+        let visibility = try XCTUnwrap(node.animation(forKey: "pgs-visibility"))
+        XCTAssertFalse(visibility.isRemovedOnCompletion)
+        XCTAssertEqual(visibility.fillMode, .removed)
+        XCTAssertEqual(visibility.beginTime - AVCoreAnimationBeginTimeAtZero, 1, accuracy: 0.0001)
+        XCTAssertEqual(visibility.duration, 2, accuracy: 0.0001)
+        XCTAssertEqual(node.opacity, 0)
     }
 
     // MARK: - Detail-screen track facts and pre-play selection (#288)
