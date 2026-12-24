@@ -28,7 +28,7 @@ struct SharedSharingManagementClient {
     }
     func requireCurrent() throws {
         let current = Session.shared.playbackAuthorization
-        guard current.origin == auth.origin, current.token == auth.token, current.generation == auth.generation else { throw APIError.badURL }
+        guard Session.shared.isSameServer(auth.origin), current.token == auth.token, current.generation == auth.generation else { throw APIError.badURL }
     }
     private func id(_ value: String) throws -> String {
         guard PlaybackFileContext.canonicalUUID(value) else { throw APIError.badURL }; return value

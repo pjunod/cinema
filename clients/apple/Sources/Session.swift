@@ -1,7 +1,9 @@
 import Foundation
 
-/// Live connection state. The origin + token are set once at connect/login and
-/// read wherever a request, image, or media URL is built. Two auth shapes:
+/// Live connection state. The origin + token are set at connect/login and read
+/// wherever a request, image, or media URL is built. The origin is whichever
+/// node of the signed-in cluster serves this session now; a verified node can
+/// take over (`moveOrigin`) without changing the account or the server. Two auth shapes:
 /// API/image requests carry `Authorization: Bearer`, while AVPlayer URLs (which
 /// can't set headers) carry the token inline as `?token=` — both accepted by
 /// the server's `AuthUser` extractor.
@@ -18,6 +20,24 @@ final class Session: @unchecked Sendable {
     private var authorizationObservers: [UUID: (UInt64) -> Void] = [:]
     private var mediaFailoverOrigins: [String] = []
     private var mediaFailoverIndex = 0
+
+    /// Asks one origin's public identity endpoint, without credentials.
+    typealias Probe = (String) async -> ClusterProof?
+    private var clusterId: String?
+    private var probe: Probe?
+    private var identity: String?
+    private var pinned: ClusterNode?
+    private var failoverEnabled = false
+    private var nodeOrigins: [String] = []
+    /// Origins whose public `/api/v1/server` answered with `clusterId` in this
+    /// app run, and those that answered with something else.
+    private var verifiedOrigins = Set<String>()
+    private var foreignOrigins = Set<String>()
+    /// Where this same sign-in was served before it moved. Work captured at
+    /// one of these follows the session instead of asking a dead node.
+    private var movedFrom = Set<String>()
+    private var originHolds = 0
+    private var moveObservers: [UUID: @MainActor (String, String) -> Void] = [:]
 
     var credentials: (origin: String, token: String?) {
         nodeLock.lock()
@@ -67,6 +87,7 @@ final class Session: @unchecked Sendable {
         nodeLock.lock()
         let changed = credentialOrigin != origin || credentialToken != token
         if changed { credentialGeneration += 1; readAfterPeers = [] }
+        if credentialOrigin != origin { movedFrom = [] }
         credentialOrigin = origin; credentialToken = token
         let generation = credentialGeneration
         let observers = changed ? Array(authorizationObservers.values) : []
@@ -105,6 +126,8 @@ final class Session: @unchecked Sendable {
     /// is already using is refused: a direct-play failover carries the account
     /// token in the query string, and an `http` sibling in an `https`
     /// household would put it on the wire in cleartext.
+    ///
+    /// A pinned session installs none: it has one origin for API and media.
     func configureNodeOrigins(_ peers: [String], primary: String) {
         let primary = Self.canonicalOrigin(primary)
         let requiresTLS = primary?.hasPrefix("https://") ?? false
@@ -116,7 +139,8 @@ final class Session: @unchecked Sendable {
         }
         origins.forEach { ServerTrust.allowFirstUse(origin: $0) }
         nodeLock.lock()
-        mediaFailoverOrigins = origins
+        nodeOrigins = [primary].compactMap { $0 } + origins
+        mediaFailoverOrigins = pinned == nil ? origins : []
         mediaFailoverIndex = 0
         nodeLock.unlock()
     }
@@ -128,26 +152,213 @@ final class Session: @unchecked Sendable {
     }
 
     /// Rebind one server-relative media capability to the next advertised
-    /// ingress. This does not mutate account/API origin and therefore cannot
-    /// turn a transport retry into a codec fallback or cross-server login.
+    /// ingress, for one stream. It never moves the account/API origin.
+    ///
+    /// The trust rule, which every credential path here obeys: the token goes
+    /// to an origin only if (a) it is the origin the person signed in to, or
+    /// (b) that origin's public `/api/v1/server` has answered, in this app
+    /// run, with the saved cluster id. An origin that answered with another id
+    /// is never used at all. So neither a media retry nor a moved API origin
+    /// can become a login at a different server. Nil here for an unverified
+    /// node; `ClusterFailover.nextMediaURL` verifies it first.
     func nextMediaFailoverURL(_ path: String, authenticated: Bool) -> URL? {
-        guard path.hasPrefix("/"), !path.hasPrefix("//") else { return nil }
-        nodeLock.lock()
-        guard mediaFailoverIndex < mediaFailoverOrigins.count else {
-            nodeLock.unlock()
-            return nil
+        nextMediaFailoverOrigin(for: path).flatMap {
+            mediaFailoverURL(path, at: $0, authenticated: authenticated)
         }
-        let candidate = mediaFailoverOrigins[mediaFailoverIndex]
-        mediaFailoverIndex += 1
-        nodeLock.unlock()
-        guard let base = URL(string: candidate + path) else { return nil }
+    }
+
+    func nextMediaFailoverOrigin(for path: String) -> String? {
+        guard path.hasPrefix("/"), !path.hasPrefix("//") else { return nil }
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        while mediaFailoverIndex < mediaFailoverOrigins.count {
+            let candidate = mediaFailoverOrigins[mediaFailoverIndex]
+            mediaFailoverIndex += 1
+            if !foreignOrigins.contains(candidate) { return candidate }
+        }
+        return nil
+    }
+
+    func mediaFailoverURL(_ path: String, at origin: String, authenticated: Bool) -> URL? {
+        guard let base = URL(string: origin + path) else { return nil }
         guard authenticated, let token = credentials.token else { return base }
+        guard mayReceiveToken(origin) else { return nil }
         var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
         var items = components?.queryItems ?? []
         items.append(URLQueryItem(name: "token", value: token))
         components?.queryItems = items
         return components?.url ?? base
     }
+
+    // MARK: - The cluster behind the sign-in
+
+    /// Name the cluster this session belongs to. Proof gathered for another
+    /// cluster id does not survive the change. `failover` is off for a launch
+    /// that must stay on the address it was given.
+    func configureCluster(id: String?, identity: String? = nil, failover: Bool = true, probe: Probe? = nil) {
+        let id = id.flatMap { $0.isEmpty ? nil : $0.lowercased() }
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        if clusterId != id {
+            verifiedOrigins = []; foreignOrigins = []; nodeOrigins = []
+            mediaFailoverOrigins = []; mediaFailoverIndex = 0; pinned = nil
+        }
+        clusterId = id
+        self.identity = identity
+        self.probe = probe
+        failoverEnabled = failover
+    }
+
+    /// The pin in force, or nil for ordinary cluster behaviour. The caller
+    /// applies the server's `present_nodes` switch.
+    func pin(_ node: ClusterNode?) {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        pinned = node
+        let primary = Self.canonicalOrigin(credentialOrigin)
+        mediaFailoverOrigins = node == nil ? nodeOrigins.filter { $0 != primary } : []
+        mediaFailoverIndex = 0
+    }
+
+    /// The label a failure at this origin is reported by, when it is pinned.
+    func pinnedLabel(for origin: String) -> String? {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        guard let pinned, let origin = Self.canonicalOrigin(origin),
+              origin == Self.canonicalOrigin(pinned.url) else { return nil }
+        return pinned.label
+    }
+
+    /// Keys anything stored per account (artwork, remote pairings). It is the
+    /// address first signed in to and does not change when a node takes over.
+    var identityOrigin: String {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        return identity ?? credentialOrigin
+    }
+
+    var probePlan: (clusterId: String, probe: Probe)? {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        guard let clusterId, let probe else { return nil }
+        return (clusterId, probe)
+    }
+
+    /// Record what an origin's public identity endpoint said. True only when it
+    /// named this session's cluster.
+    @discardableResult
+    func recordProof(_ origin: String, instanceId: String?, clusterId expected: String) -> Bool {
+        guard let origin = Self.canonicalOrigin(origin) else { return false }
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        guard let clusterId, clusterId == expected.lowercased() else { return false }
+        guard instanceId?.lowercased() == clusterId else {
+            verifiedOrigins.remove(origin); foreignOrigins.insert(origin)
+            return false
+        }
+        foreignOrigins.remove(origin); verifiedOrigins.insert(origin)
+        return true
+    }
+
+    /// The trust rule itself (see `nextMediaFailoverURL`).
+    func mayReceiveToken(_ origin: String) -> Bool {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        guard let origin = Self.canonicalOrigin(origin) else { return false }
+        return origin == Self.canonicalOrigin(credentialOrigin)
+            || movedFrom.contains(origin) || verifiedOrigins.contains(origin)
+    }
+
+    /// Whether `origin` is where this sign-in is, or was, served. Compare the
+    /// credential generation as well: it changes with the account or server.
+    func isSameServer(_ origin: String) -> Bool {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        return origin == credentialOrigin || Self.canonicalOrigin(origin).map(movedFrom.contains) == true
+    }
+
+    /// The nodes a read that failed at `failed` may move to, in the server's
+    /// order. Nil when this session may not move: pinned, held by an open
+    /// stream, signed out, or no longer the session that sent the read.
+    func failoverCandidates(after failed: String, generation: UInt64) -> [String]? {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        guard mayMove(generation: generation) else { return nil }
+        let primary = Self.canonicalOrigin(credentialOrigin)
+        guard failed == primary || movedFrom.contains(failed) else { return nil }
+        return nodeOrigins.filter { $0 != primary }
+    }
+
+    /// Caller holds `nodeLock`.
+    private func mayMove(generation: UInt64) -> Bool {
+        failoverEnabled && pinned == nil && originHolds == 0 && clusterId != nil
+            && credentialToken != nil && generation == credentialGeneration
+    }
+
+    /// Make a verified node this session's API origin. The credential
+    /// generation stays: same account, same cluster, same token. So do the
+    /// read-after receipts, whose index is the cluster's commit index and
+    /// means the same thing at every voter.
+    @MainActor
+    func moveOrigin(from failed: String, to origin: String, generation: UInt64) -> Bool {
+        guard let target = Self.canonicalOrigin(origin) else { return false }
+        nodeLock.lock()
+        guard mayMove(generation: generation), let primary = Self.canonicalOrigin(credentialOrigin),
+              primary == failed, target != primary,
+              verifiedOrigins.contains(target), ClusterNode.mayReplace(primary, with: target) else {
+            nodeLock.unlock()
+            return false
+        }
+        movedFrom.insert(primary)
+        movedFrom.remove(target)
+        credentialOrigin = target
+        readAfterPeers = Array(Set(readAfterPeers + [primary]).subtracting([target])).sorted()
+        mediaFailoverOrigins = nodeOrigins.filter { $0 != target }
+        mediaFailoverIndex = 0
+        let observers = Array(moveObservers.values)
+        nodeLock.unlock()
+        // Same main-actor turn, so no screen can see the two halves disagree.
+        observers.forEach { $0(primary, target) }
+        return true
+    }
+
+    func observeOriginMoves(_ observer: @escaping @MainActor (String, String) -> Void) -> UUID {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        let id = UUID(); moveObservers[id] = observer
+        return id
+    }
+    func removeOriginMoveObserver(_ id: UUID) {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        moveObservers.removeValue(forKey: id)
+    }
+
+    /// Follow the session: a request captured at an origin it has since left
+    /// goes to the current one. Nil when the request is already right, or
+    /// belongs to another sign-in.
+    func relocated(_ url: URL, authorization: ReadAfterHTTP.Authorization) -> URL? {
+        nodeLock.lock(); defer { nodeLock.unlock() }
+        guard authorization.generation == credentialGeneration, authorization.token == credentialToken,
+              let origin = Self.origin(of: url), movedFrom.contains(origin) else { return nil }
+        return Self.rebase(url, onto: credentialOrigin)
+    }
+
+    static func rebase(_ url: URL, onto origin: String) -> URL? {
+        guard var target = URLComponents(string: origin),
+              let source = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        target.percentEncodedPath = source.percentEncodedPath
+        target.percentEncodedQuery = source.percentEncodedQuery
+        return target.url
+    }
+
+    /// The canonical origin of any absolute HTTP URL.
+    static func origin(of url: URL) -> String? {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        parts.path = ""; parts.query = nil; parts.fragment = nil
+        return parts.string.flatMap(canonicalOrigin)
+    }
+
+    /// Keeps the API origin where it is while something bound to it is open: a
+    /// stream's control channel, its session and its measurements all name one
+    /// origin. Released when the holder lets go of it.
+    final class OriginHold {
+        private let session: Session
+        fileprivate init(_ session: Session) {
+            self.session = session
+            session.nodeLock.lock(); session.originHolds += 1; session.nodeLock.unlock()
+        }
+        deinit { session.nodeLock.lock(); session.originHolds -= 1; session.nodeLock.unlock() }
+    }
+    func holdOrigin() -> OriginHold { OriginHold(self) }
 
     /// This session's own origin in the same canonical form the failover list
     /// uses, so `https://h` and `https://h:443` do not read as two servers.
@@ -210,10 +421,11 @@ final class Session: @unchecked Sendable {
         return comps?.url ?? base
     }
 
-    /// Add the bearer header to an API/image request.
+    /// Add the bearer header to an API/image request, if its origin satisfies
+    /// the trust rule. An absolute artwork URL at a provider gets none.
     func authorize(_ request: inout URLRequest) {
         let captured = readAfterAuthorization
-        if let token = captured.token {
+        if let token = captured.token, let origin = request.url.flatMap(Self.origin(of:)), mayReceiveToken(origin) {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         ReadAfterHTTP.bind(captured, to: &request)

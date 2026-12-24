@@ -225,7 +225,7 @@ struct HomeView: View {
     }
 
     private var dvrObservationIdentity: String {
-        "\(model.origin)|\(Session.shared.credentials.token ?? "signed-out")|\(scenePhase == .active)|\(model.phase)|\(selectedTab)"
+        "\(model.identityOrigin)|\(Session.shared.credentials.token ?? "signed-out")|\(scenePhase == .active)|\(model.phase)|\(selectedTab)"
     }
 
     private var recordingsTabLabel: String {

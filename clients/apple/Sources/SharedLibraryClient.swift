@@ -32,7 +32,7 @@ struct SharedLibraryClient {
     }
     func requireCurrent() throws {
         let auth = Session.shared.playbackAuthorization
-        guard auth.origin == origin, auth.token == token, auth.generation == generation else { throw APIError.badURL }
+        guard Session.shared.isSameServer(origin), auth.token == token, auth.generation == generation else { throw APIError.badURL }
     }
     private func request(_ path: String, query: [URLQueryItem] = [], enabled: Bool? = nil, post: [String: Any]? = nil) async throws -> Data {
         try requireCurrent()
@@ -207,7 +207,7 @@ final class SharedArtworkSubject {
     }
     func requireCurrent() throws {
         let auth = Session.shared.playbackAuthorization
-        guard auth.origin == origin, auth.token == token, auth.generation == generation else { throw APIError.badURL }
+        guard Session.shared.isSameServer(origin), auth.token == token, auth.generation == generation else { throw APIError.badURL }
     }
     var key: String { [origin, String(generation), reference.importId, reference.serverId, reference.catalogueEpoch, reference.libraryId, reference.itemId].joined(separator: "|") }
     func posterCacheKey(for descriptor: SharedArtworkDescriptor) -> String? {

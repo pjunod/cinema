@@ -8,21 +8,83 @@ enum PlurxClientDefaults {
     static let bonjourServiceType = "_plurx._tcp"
 }
 
-/// One service returned by Bonjour. Browsing intentionally stops at the
-/// service name; Apple recommends resolving only the server a person chooses,
-/// rather than probing every host that announces itself.
+/// One service returned by Bonjour: one node, with the TXT record it
+/// announces. Browsing used to stop at the service name. That made every node
+/// of a cluster look like a server of its own, and the name alone cannot say
+/// which of them belong together. The TXT record can (`id` is the cluster id),
+/// and it arrives with the browse, so reading it still contacts no host.
 struct DiscoveredServer: Identifiable {
     let id: String
     let name: String
+    let clusterId: String?
+    let pickerLabel: String?
     fileprivate let type: String
     fileprivate let domain: String
 
-    fileprivate init?(endpoint: NWEndpoint) {
-        guard case .service(let name, let type, let domain, _) = endpoint else { return nil }
-        self.id = "\(name).\(type).\(domain)"
+    fileprivate init?(_ result: NWBrowser.Result) {
+        guard case .service(let name, let type, let domain, _) = result.endpoint else { return nil }
+        var txt: [String: String] = [:]
+        if case .bonjour(let record) = result.metadata { txt = record.dictionary }
+        self.init(name: name, type: type, domain: domain, txt: txt)
+    }
+
+    init(name: String, type: String = PlurxClientDefaults.bonjourServiceType, domain: String = "local.",
+         txt: [String: String] = [:]) {
+        func value(_ key: String) -> String? {
+            let value = txt.first { $0.key.lowercased() == key }?.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value?.isEmpty == false && value!.utf8.count <= 128 ? value : nil
+        }
+        id = "\(name).\(type).\(domain)"
         self.name = name
         self.type = type
         self.domain = domain
+        clusterId = value("id")?.lowercased()
+        pickerLabel = value("name")
+    }
+
+    /// What to call this one node until the cluster's own list names it.
+    var nodeLabel: String { Self.withoutAddress(name) }
+
+    /// Servers add " · <address>" so that rows with one name can be told apart.
+    /// A row for a whole cluster has no one address.
+    static func withoutAddress(_ label: String) -> String {
+        guard let separator = label.range(of: " · ", options: .backwards) else { return label }
+        let address = String(label[separator.upperBound...])
+        guard IPv4Address(address) != nil || IPv6Address(address) != nil else { return label }
+        return String(label[..<separator.lowerBound])
+    }
+}
+
+/// One picker row: the server a person signs in to, and the nodes that
+/// announce it. A service without a usable TXT `id` is a row of its own.
+struct DiscoveredCluster: Identifiable {
+    let id: String
+    let clusterId: String?
+    let nodes: [DiscoveredServer]
+
+    /// The name to show before the server itself has been asked for one.
+    var fallbackTitle: String {
+        guard clusterId != nil, let first = nodes.first else { return nodes.first?.name ?? "" }
+        return DiscoveredServer.withoutAddress(first.pickerLabel ?? first.name)
+    }
+
+    static func group(_ servers: [DiscoveredServer]) -> [DiscoveredCluster] {
+        var order: [String] = []
+        var members: [String: [DiscoveredServer]] = [:]
+        for server in servers {
+            let key = server.clusterId.map { "cluster:" + $0 } ?? "service:" + server.id
+            if members[key] == nil { order.append(key) }
+            members[key, default: []].append(server)
+        }
+        return order.map { DiscoveredCluster(id: $0, clusterId: members[$0]?.first?.clusterId, nodes: members[$0] ?? []) }
+    }
+
+    /// Discovered services that may be the saved cluster: those announcing its
+    /// id, then those too old to announce one. A service announcing another id
+    /// is another server.
+    static func recoveryOrder(_ servers: [DiscoveredServer], clusterId: String?) -> [DiscoveredServer] {
+        guard let clusterId = clusterId?.lowercased(), !clusterId.isEmpty else { return servers }
+        return servers.filter { $0.clusterId == clusterId } + servers.filter { $0.clusterId == nil }
     }
 }
 
@@ -46,6 +108,7 @@ enum ServerDiscoveryError: Error, LocalizedError {
 @MainActor
 final class ServerDiscovery: ObservableObject {
     @Published private(set) var servers: [DiscoveredServer] = []
+    var clusters: [DiscoveredCluster] { DiscoveredCluster.group(servers) }
     @Published private(set) var isSearching = false
     @Published private(set) var errorMessage: String?
 
@@ -60,7 +123,7 @@ final class ServerDiscovery: ObservableObject {
         let parameters = NWParameters.tcp
         parameters.includePeerToPeer = true
         let browser = NWBrowser(
-            for: .bonjour(type: PlurxClientDefaults.bonjourServiceType, domain: nil),
+            for: .bonjourWithTXTRecord(type: PlurxClientDefaults.bonjourServiceType, domain: nil),
             using: parameters
         )
         browser.browseResultsChangedHandler = { [weak self] results, _ in
@@ -73,9 +136,34 @@ final class ServerDiscovery: ObservableObject {
         browser.start(queue: .main)
     }
 
+    /// What a cluster's public identity endpoint said about its picker row.
+    struct Facts: Equatable {
+        let name: String?
+        let presentsNodes: Bool
+    }
+    @Published private(set) var facts: [String: Facts] = [:]
+    @Published private var nodeLabels: [String: String] = [:]
+
+    func describe(_ clusterId: String, name: String?, presentsNodes: Bool) {
+        facts[clusterId] = Facts(name: name, presentsNodes: presentsNodes)
+    }
+    func setLabel(_ label: String, of node: DiscoveredServer) { nodeLabels[node.id] = label }
+
+    func title(of cluster: DiscoveredCluster) -> String {
+        let name = cluster.clusterId.flatMap { facts[$0]?.name }?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name?.isEmpty == false ? name! : cluster.fallbackTitle
+    }
+    func label(of node: DiscoveredServer) -> String { nodeLabels[node.id] ?? node.nodeLabel }
+    /// Nodes are shown, and can be pinned, only while the server presents them.
+    func presentsNodes(_ cluster: DiscoveredCluster) -> Bool {
+        cluster.clusterId.flatMap { facts[$0] }?.presentsNodes == true
+    }
+
     func restart() {
         stop()
         servers = []
+        facts = [:]
+        nodeLabels = [:]
         start()
     }
 
@@ -94,12 +182,14 @@ final class ServerDiscovery: ObservableObject {
 
     /// Give Bonjour a short window to populate after app launch or a network
     /// handoff. Saved-session recovery uses these candidates to find the same
-    /// stable server instance at its current address.
-    func availableServers(timeoutMs: UInt64 = 3_000) async -> [DiscoveredServer] {
+    /// stable server instance at its current address, so another server on the
+    /// same network does not end the wait.
+    func availableServers(clusterId: String?, timeoutMs: UInt64 = 3_000) async -> [DiscoveredServer] {
+        let clusterId = clusterId?.lowercased()
         start()
         let intervalMs: UInt64 = 150
         var waitedMs: UInt64 = 0
-        while servers.isEmpty && waitedMs < timeoutMs && !Task.isCancelled {
+        while !servers.contains(where: { clusterId == nil || $0.clusterId == clusterId }) && waitedMs < timeoutMs && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: intervalMs * 1_000_000)
             waitedMs += intervalMs
         }
@@ -108,7 +198,7 @@ final class ServerDiscovery: ObservableObject {
 
     private func update(_ results: Set<NWBrowser.Result>) {
         servers = results
-            .compactMap { DiscoveredServer(endpoint: $0.endpoint) }
+            .compactMap(DiscoveredServer.init)
             .sorted {
                 let byName = $0.name.localizedCaseInsensitiveCompare($1.name)
                 return byName == .orderedSame ? $0.id < $1.id : byName == .orderedAscending

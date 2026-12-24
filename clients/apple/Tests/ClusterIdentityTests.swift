@@ -1,0 +1,420 @@
+import Foundation
+import XCTest
+@testable import plurx
+
+#if DEBUG
+/// Answers per host, so each node of a cluster can be up, down or someone else.
+private final class ClusterHTTP: URLProtocol {
+    static let lock = NSLock()
+    private static var answers: [String: (Int, String)] = [:]
+    private static var down: [String: URLError.Code] = [:]
+    private static var seen: [URLRequest] = []
+
+    static func reset() { lock.withLock { answers = [:]; down = [:]; seen = [] } }
+    static func answer(_ host: String, _ path: String, _ body: String, status: Int = 200) {
+        lock.withLock { answers[host + " " + path] = (status, body) }
+    }
+    static func take(down host: String, _ code: URLError.Code = .cannotConnectToHost) { lock.withLock { down[host] = code } }
+    static func bringUp(_ host: String) { lock.withLock { down[host] = nil } }
+    static func forgetRequests() { lock.withLock { seen = [] } }
+    static func requests(_ host: String? = nil, _ path: String? = nil) -> [URLRequest] {
+        lock.withLock { seen }.filter { (host == nil || $0.url?.host == host) && (path == nil || $0.url?.path == path) }
+    }
+    static func tokenHosts() -> Set<String> {
+        Set(requests().filter { $0.value(forHTTPHeaderField: "Authorization") != nil }.compactMap { $0.url?.host })
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let host = request.url?.host ?? "", path = request.url?.path ?? ""
+        let (failure, answer) = Self.lock.withLock { () -> (URLError.Code?, (Int, String)) in
+            Self.seen.append(request)
+            return (Self.down[host], Self.answers[host + " " + path] ?? (200, "{}"))
+        }
+        if let failure {
+            client?.urlProtocol(self, didFailWithError: URLError(failure))
+            return
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: answer.0, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(answer.1.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor
+final class ClusterIdentityTests: XCTestCase {
+    private final class Vault: TokenStoring {
+        var value: String?
+        func read() -> String? { value }
+        func write(_ token: String) -> Bool { value = token; return true }
+        func clear() { value = nil }
+    }
+    private let a = "https://media1.lan:32443", b = "https://media2.lan:32443", c = "https://media3.lan:32443"
+    private var suite = "", prior: (origin: String, token: String?) = ("", nil)
+    private var defaults: UserDefaults!
+    private var vault: Vault!
+    private var settings: SettingsStore!
+    private var transport: URLSession!
+
+    override func setUp() async throws {
+        ClusterHTTP.reset()
+        suite = "plurx-cluster-\(UUID().uuidString)"
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        vault = Vault()
+        settings = SettingsStore(defaults: defaults, tokenVault: vault, persistentDomainName: suite)
+        prior = Session.shared.credentials
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ClusterHTTP.self]
+        transport = URLSession(configuration: configuration)
+        for node in [a, b, c] { cluster(node) }
+    }
+
+    override func tearDown() async throws {
+        Session.shared.configureCluster(id: nil)
+        Session.shared.configureNodeOrigins([], primary: prior.origin)
+        Session.shared.setCredentials(origin: prior.origin, token: prior.token)
+        transport.invalidateAndCancel()
+        defaults.removePersistentDomain(forName: suite)
+    }
+
+    private func host(_ origin: String) -> String { URL(string: origin)!.host! }
+
+    /// One healthy node. The ingress list starts with the node that answers.
+    private func cluster(_ origin: String, id: String = "cluster-a", presents: Bool = false) {
+        let nodes = [origin] + [a, b, c].filter { $0 != origin }
+        let labels = [a: "lab1", b: "lab2", c: "lab3"]
+        let entries = nodes.map { #"{"url":"\#($0)","label":"\#(labels[$0] ?? "x")"}"# }.joined(separator: ",")
+        let name = host(origin)
+        ClusterHTTP.answer(name, "/api/v1/server", #"{"instance_id":"\#(id)","name":"Living Room","present_nodes":\#(presents)}"#)
+        ClusterHTTP.answer(name, "/api/v1/me", #"{"id":1,"username":"viewer"}"#)
+        ClusterHTTP.answer(name, "/api/v1/libraries", "[]")
+        ClusterHTTP.answer(name, "/api/v1/auth/login", #"{"token":"bearer","user":{"id":1,"username":"viewer"}}"#)
+        ClusterHTTP.answer(name, "/api/v1/cluster/ingress",
+            #"{"node_urls":[\#(nodes.map { "\"\($0)\"" }.joined(separator: ","))],"nodes":[\#(entries)]}"#)
+    }
+
+    private func save(origin: String, nodes: [String] = []) {
+        settings.setServer(origin: origin, instanceId: "cluster-a", token: "bearer")
+        settings.userId = 1
+        settings.clusterNodes = nodes.map { ClusterNode(url: $0, label: "") }
+    }
+
+    private func makeModel(found: [DiscoveredServer] = [], addresses: [String: String] = [:]) -> AppModel {
+        let transport = transport!
+        return AppModel(startServices: false, settings: settings, makeAPI: { origin in
+            var api = PlurxAPI(origin: origin); api.testTransport = transport; return api
+        }, findSavedServers: { found }, resolveServer: { server in
+            guard let address = addresses[server.name] else { throw ServerDiscoveryError.resolutionFailed }
+            return address
+        })
+    }
+
+    private func signedIn() async -> AppModel {
+        save(origin: a, nodes: [a, b, c])
+        let model = makeModel()
+        await model.retrySavedSession()
+        XCTAssertEqual(model.phase, .ready)
+        XCTAssertEqual(model.origin, a)
+        ClusterHTTP.forgetRequests()
+        return model
+    }
+
+    private func service(_ name: String, id: String?) -> DiscoveredServer {
+        DiscoveredServer(name: name, txt: (id.map { ["id": $0] } ?? [:]).merging(["name": name]) { $1 })
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(type, from: Data(json.utf8))
+    }
+
+    // MARK: Discovery
+
+    func testServicesOfOneClusterAreOneRow() {
+        let rows = DiscoveredCluster.group([
+            service("lab1 · 10.42.0.1", id: "Cluster-A"), service("Other", id: "cluster-b"),
+            service("lab2 · 10.42.0.2", id: "cluster-a"), service("Old one", id: nil),
+            service("Old two", id: nil), service("Blank", id: "  "),
+        ])
+        XCTAssertEqual(rows.map(\.clusterId), ["cluster-a", "cluster-b", nil, nil, nil])
+        XCTAssertEqual(rows.map(\.nodes.count), [2, 1, 1, 1, 1])
+        XCTAssertEqual(rows[0].fallbackTitle, "lab1", "a row for a cluster carries no node address")
+        XCTAssertEqual(rows[2].fallbackTitle, "Old one")
+        XCTAssertEqual(DiscoveredServer.withoutAddress("Den · Upstairs"), "Den · Upstairs")
+    }
+
+    func testARowIsTitledByTheServerAndShowsNodesOnlyWhenItPresentsThem() async throws {
+        for presents in [false, true] {
+            cluster(b, presents: presents)
+            ClusterHTTP.take(down: host(a))
+            let model = makeModel(addresses: ["lab1": a, "lab2": b])
+            let row = try XCTUnwrap(DiscoveredCluster.group([
+                service("lab1", id: "cluster-a"), service("lab2", id: "cluster-a")]).first)
+            await model.describe(row)
+            XCTAssertEqual(model.discovery.title(of: row), "Living Room")
+            XCTAssertEqual(model.discovery.presentsNodes(row), presents)
+        }
+        XCTAssertTrue(ClusterHTTP.tokenHosts().isEmpty)
+    }
+
+    func testConnectingToARowTriesItsNodesAndSkipsAnotherServer() async throws {
+        ClusterHTTP.take(down: host(a))
+        cluster(b, id: "someone-else")
+        let model = makeModel(addresses: ["lab1": a, "lab2": b, "lab3": c])
+        let row = try XCTUnwrap(DiscoveredCluster.group(["lab1", "lab2", "lab3"].map { service($0, id: "cluster-a") }).first)
+        await model.connect(to: row)
+        XCTAssertEqual(model.phase, .needLogin)
+        XCTAssertEqual(model.origin, c)
+        XCTAssertEqual(settings.instanceId, "cluster-a")
+        XCTAssertNil(settings.pinnedNode)
+        XCTAssertNil(model.authError)
+        XCTAssertFalse(model.busy)
+    }
+
+    func testChoosingANodePinsOnlyWhileNodesArePresentedAndTheRowUnpins() async throws {
+        let nodes = ["lab1", "lab2"].map { service($0, id: "cluster-a") }
+        let row = try XCTUnwrap(DiscoveredCluster.group(nodes).first)
+        let model = makeModel(addresses: ["lab1": a, "lab2": b])
+        await model.connect(to: row, node: nodes[1])
+        XCTAssertEqual(model.origin, b)
+        XCTAssertNil(settings.pinnedNode, "a server that hides its nodes cannot be pinned to one")
+        cluster(a, presents: true); cluster(b, presents: true)
+        await model.connect(to: row, node: nodes[1])
+        XCTAssertEqual(settings.pinnedNode, ClusterNode(url: b, label: "lab2"))
+        await model.connect(to: row)
+        XCTAssertNil(settings.pinnedNode)
+        XCTAssertEqual(settings.instanceId, "cluster-a")
+    }
+
+    // MARK: Wire and storage
+
+    func testIngressDecodesWithAndWithoutLabels() throws {
+        let labelled = try decode(ClusterIngress.self, """
+        {"node_urls":["\(a)","\(b)"],"nodes":[{"url":"\(a)/","label":"lab1"},{"url":"\(b)","label":""}]}
+        """)
+        XCTAssertEqual(labelled.members, [ClusterNode(url: a, label: "lab1"), ClusterNode(url: b, label: "media2.lan")])
+        let older = try decode(ClusterIngress.self, #"{"node_urls":["\#(a)","ftp://bad.lan","\#(a)"]}"#)
+        XCTAssertEqual(older.members, [ClusterNode(url: a, label: "media1.lan")])
+        XCTAssertEqual(try decode(ClusterIngress.self, #"{"node_urls":[],"nodes":[]}"#).members, [])
+        let many = (1...12).map { "\"http://10.42.0.\($0):32400\"" }.joined(separator: ",")
+        XCTAssertEqual(try decode(ClusterIngress.self, #"{"node_urls":[\#(many)]}"#).members.count, 8)
+    }
+
+    func testServerInfoDecodesWithAndWithoutPresentNodes() throws {
+        let new = try decode(ServerInfo.self, #"{"instance_id":"cluster-a","node_id":"n1","present_nodes":true}"#)
+        XCTAssertEqual(new.presentNodes, true)
+        XCTAssertEqual(new.nodeId, "n1")
+        XCTAssertNil(try decode(ServerInfo.self, #"{"instance_id":"cluster-a"}"#).presentNodes)
+    }
+
+    func testSavedServerRoundTripAndOldRecord() {
+        // What an earlier build wrote: three facts and nothing else.
+        defaults.set(a, forKey: "plurx.origin")
+        defaults.set("cluster-a", forKey: "plurx.instanceId")
+        vault.value = "bearer"
+        XCTAssertEqual(settings.origin, a)
+        XCTAssertEqual(settings.token, "bearer")
+        XCTAssertEqual(settings.identityOrigin, a)
+        XCTAssertEqual(settings.clusterNodes, [])
+        XCTAssertNil(settings.pinnedNode)
+        XCTAssertFalse(settings.presentNodes)
+
+        settings.clusterNodes = [ClusterNode(url: a, label: "lab1"), ClusterNode(url: b, label: "lab2")]
+        settings.pinnedNode = ClusterNode(url: b, label: "lab2")
+        settings.presentNodes = true
+        settings.setServer(origin: b, instanceId: "cluster-a", token: "bearer")
+        let loaded = SettingsStore(defaults: defaults, tokenVault: vault, persistentDomainName: suite)
+        XCTAssertEqual(loaded.origin, b)
+        XCTAssertEqual(loaded.identityOrigin, a, "another node of the same cluster is a move")
+        XCTAssertEqual(loaded.clusterNodes.map(\.label), ["lab1", "lab2"])
+        XCTAssertEqual(loaded.pinInForce, ClusterNode(url: b, label: "lab2"))
+
+        settings.setServer(origin: c, instanceId: "cluster-b", token: nil)
+        XCTAssertEqual(settings.identityOrigin, c)
+        XCTAssertEqual(settings.clusterNodes, [])
+        XCTAssertNil(settings.pinnedNode)
+    }
+
+    // MARK: Trust and candidates
+
+    func testTheTokenGoesOnlyToTheSignedInOrVerifiedOrigin() async {
+        let session = Session()
+        session.setCredentials(origin: a, token: "bearer")
+        session.configureCluster(id: "cluster-a", probe: { origin in
+            ClusterProof(origin: origin, info: ServerInfo(instanceId: origin == self.b ? "cluster-a" : "other"))
+        })
+        func authorization(_ origin: String) -> String? {
+            var request = URLRequest(url: URL(string: origin + "/api/v1/hubs")!)
+            session.authorize(&request)
+            return request.value(forHTTPHeaderField: "Authorization")
+        }
+        XCTAssertEqual(authorization(a), "Bearer bearer")
+        XCTAssertNil(authorization(b))
+        XCTAssertNil(authorization("https://images.example"))
+        let good = await ClusterFailover.prove(b, session: session)
+        let wrong = await ClusterFailover.prove(c, session: session)
+        XCTAssertNotNil(good)
+        XCTAssertNil(wrong)
+        XCTAssertEqual(authorization(b), "Bearer bearer")
+        XCTAssertNil(authorization(c))
+        XCTAssertFalse(session.moveOrigin(from: a, to: c, generation: session.playbackAuthorization.generation))
+
+        // Media obeys it too: the foreign node is skipped, not merely stripped.
+        session.configureNodeOrigins([c, b], primary: a)
+        let media = await ClusterFailover.nextMediaURL("/x", authenticated: true, session: session)
+        XCTAssertEqual(media?.absoluteString, b + "/x?token=bearer")
+
+        session.configureCluster(id: "cluster-b")
+        XCTAssertNil(authorization(b), "proof for one cluster is nothing to another")
+    }
+
+    func testLaunchTriesTheLastOriginThenSavedNodesThenMatchingBonjour() async {
+        save(origin: a, nodes: [a, b, "http://10.42.0.9:32400"])
+        ClusterHTTP.take(down: host(a))
+        cluster(b, id: "someone-else")
+        let model = makeModel(found: [service("old", id: nil), service("foreign", id: "cluster-z"), service("lab3", id: "cluster-a")],
+                              addresses: ["old": "https://old.lan", "foreign": "https://foreign.lan", "lab3": c])
+        await model.retrySavedSession()
+        XCTAssertEqual(model.phase, .ready)
+        XCTAssertEqual(model.origin, c)
+        XCTAssertEqual(settings.origin, c)
+        XCTAssertEqual(settings.identityOrigin, a)
+        XCTAssertEqual(vault.value, "bearer")
+        XCTAssertEqual(settings.clusterNodes.map(\.url), [c, a, b], "the fresh list is saved")
+        var hosts: [String] = []
+        for host in ClusterHTTP.requests(nil, "/api/v1/server").compactMap({ $0.url?.host }) where !hosts.contains(host) { hosts.append(host) }
+        XCTAssertEqual(hosts, [host(a), host(b), host(c)])
+        XCTAssertTrue(ClusterHTTP.requests("10.42.0.9").isEmpty, "no cleartext node stands in for an HTTPS one")
+        XCTAssertFalse(ClusterHTTP.tokenHosts().contains(host(b)))
+    }
+
+    // MARK: Read failover
+
+    func testAFailedReadMovesTheSessionAndRetriesOnce() async throws {
+        let model = await signedIn()
+        let generation = Session.shared.playbackAuthorization.generation
+        ClusterHTTP.answer(host(b), "/api/v1/libraries", #"[{"id":7,"name":"Movies","kind":"movie"}]"#)
+        ClusterHTTP.take(down: host(a))
+        let api = model.requireAPI()
+        let libraries = try await api.libraries()
+        XCTAssertEqual(libraries.map(\.id), [7])
+        XCTAssertEqual(model.origin, b)
+        XCTAssertEqual(settings.origin, b)
+        XCTAssertEqual(Session.shared.credentials.origin, b)
+        XCTAssertEqual(Session.shared.playbackAuthorization.generation, generation, "same account, same cluster")
+        XCTAssertEqual(model.identityOrigin, a)
+        // Work captured at the old origin follows the session, writes included.
+        ClusterHTTP.forgetRequests()
+        ClusterHTTP.answer(host(b), "/api/v1/items/7/scrobble", #"{"ok":true}"#)
+        _ = try await api.setWatched(itemId: 7, watched: true)
+        XCTAssertEqual(ClusterHTTP.requests(nil, "/api/v1/items/7/scrobble").map { $0.url?.host }, [host(b)])
+    }
+
+    func testAMutationIsNeverReplayed() async {
+        let model = await signedIn()
+        ClusterHTTP.take(down: host(a), .networkConnectionLost)
+        do {
+            _ = try await model.requireAPI().setWatched(itemId: 7, watched: true)
+            XCTFail("the write must fail")
+        } catch {}
+        XCTAssertEqual(ClusterHTTP.requests(nil, "/api/v1/items/7/scrobble").map { $0.url?.host }, [host(a)])
+        XCTAssertEqual(model.origin, a)
+    }
+
+    func testAnHTTPAnswerIsNotANodeFailure() async {
+        let model = await signedIn()
+        ClusterHTTP.answer(host(a), "/api/v1/libraries", "{}", status: 503)
+        do { _ = try await model.requireAPI().libraries(); XCTFail("503 is the answer") } catch {}
+        XCTAssertEqual(ClusterHTTP.requests().compactMap { $0.url?.host }, [host(a)])
+        XCTAssertEqual(model.origin, a)
+    }
+
+    func testTheListIsWalkedOncePerRequestAndAForeignNodeNeverGetsTheToken() async {
+        let model = await signedIn()
+        ClusterHTTP.take(down: host(a), .timedOut)
+        cluster(b, id: "someone-else")
+        ClusterHTTP.take(down: host(c))
+        do { _ = try await model.requireAPI().libraries(); XCTFail("no node is left") } catch {}
+        XCTAssertEqual(ClusterHTTP.requests(host(a)).count, 1)
+        XCTAssertEqual(ClusterHTTP.requests(host(b)).map { $0.url?.path }, ["/api/v1/server"])
+        XCTAssertEqual(ClusterHTTP.requests(host(c)).map { $0.url?.path }, ["/api/v1/server"])
+        XCTAssertEqual(ClusterHTTP.tokenHosts(), [host(a)])
+        XCTAssertEqual(model.origin, a)
+    }
+
+    func testReadsThatFailTogetherShareOneMove() async throws {
+        let model = await signedIn()
+        ClusterHTTP.take(down: host(a))
+        let api = model.requireAPI()
+        async let one = api.libraries()
+        async let two = api.libraries()
+        async let three = api.libraries()
+        _ = try await (one, two, three)
+        XCTAssertEqual(ClusterHTTP.requests(host(b), "/api/v1/server").count, 1)
+        XCTAssertEqual(model.origin, b)
+    }
+
+    func testAnOpenStreamHoldsTheOrigin() async throws {
+        let model = await signedIn()
+        ClusterHTTP.take(down: host(a))
+        var hold: Session.OriginHold? = Session.shared.holdOrigin()
+        do { _ = try await model.requireAPI().libraries(); XCTFail("held") } catch {}
+        XCTAssertEqual(model.origin, a)
+        XCTAssertNotNil(hold)
+        hold = nil
+        _ = try await model.requireAPI().libraries()
+        XCTAssertEqual(model.origin, b)
+    }
+
+    // MARK: Pinning
+
+    func testAPinnedServerNeverFailsOverAndNamesItsNode() async {
+        for node in [a, b, c] { cluster(node, presents: true) }
+        save(origin: a, nodes: [a, b, c])
+        settings.pinnedNode = ClusterNode(url: a, label: "old label")
+        settings.presentNodes = true
+        let model = makeModel(found: [service("lab2", id: "cluster-a")], addresses: ["lab2": b])
+        await model.retrySavedSession()
+        XCTAssertEqual(model.phase, .ready)
+        XCTAssertEqual(settings.pinnedNode?.label, "lab1", "the cluster's own label replaces the discovered one")
+        XCTAssertNil(Session.shared.nextMediaFailoverURL("/x", authenticated: false))
+        ClusterHTTP.forgetRequests()
+        ClusterHTTP.take(down: host(a))
+        do { _ = try await model.requireAPI().libraries(); XCTFail("pinned") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("lab1"), error.localizedDescription) }
+        XCTAssertEqual(ClusterHTTP.requests().compactMap { $0.url?.host }, [host(a)])
+
+        await model.retrySavedSession()
+        XCTAssertEqual(model.phase, .reconnectFailed)
+        XCTAssertTrue(model.authError?.contains("lab1") == true)
+        XCTAssertEqual(Set(ClusterHTTP.requests().compactMap { $0.url?.host }), [host(a)])
+        XCTAssertEqual(vault.value, "bearer")
+    }
+
+    func testAPinIsIgnoredButKeptWhileNodesAreHidden() async throws {
+        save(origin: a, nodes: [a, b, c])
+        settings.pinnedNode = ClusterNode(url: b, label: "lab2")
+        settings.presentNodes = true
+        let model = makeModel()
+        await model.retrySavedSession()
+        XCTAssertEqual(model.phase, .ready)
+        XCTAssertFalse(settings.presentNodes)
+        XCTAssertEqual(settings.pinnedNode?.url, b)
+        ClusterHTTP.take(down: host(b))
+        _ = try await model.requireAPI().libraries()
+        XCTAssertEqual(model.origin, a, "a hidden pin does not stop failover")
+
+        // Switched back on: the stored pin applies again.
+        ClusterHTTP.bringUp(host(b))
+        for node in [a, b, c] { cluster(node, presents: true) }
+        await model.retrySavedSession()
+        XCTAssertEqual(model.phase, .ready)
+        XCTAssertEqual(model.origin, b)
+        XCTAssertEqual(settings.pinInForce?.url, b)
+    }
+}
+#endif
