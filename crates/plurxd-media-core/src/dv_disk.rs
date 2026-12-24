@@ -9,9 +9,9 @@ mod capacity;
 mod refit;
 
 use capacity::{
-    admit_probe, admit_tool, try_admit_probe, yield_to_demand, Interrupted, ToolAdmission,
-    DOVI_TOOL_THREADS, FFMPEG_COPY_THREADS, MAX_TOOL_RESTARTS, MKVMERGE_THREADS,
-    TITLE_SCANNER_THREADS,
+    admit_probe, admit_tool, demanded, try_admit_probe, yield_to_demand, yield_worker, Interrupted,
+    ToolAdmission, WorkerStop, DOVI_TOOL_THREADS, FFMPEG_COPY_THREADS, MAX_TOOL_RESTARTS,
+    MKVMERGE_THREADS, TITLE_SCANNER_THREADS, WORKER_THREADS,
 };
 pub use capacity::{ConversionError, DvDiskCapacity, ToolDemand};
 
@@ -566,7 +566,7 @@ pub async fn build_and_verify(
     fitted: Option<(&plurx_core::store::dv_refit_jobs::RefitCurveTable, &Path)>,
 ) -> Result<VerifiedReplacement, ConversionError> {
     let paths = ConversionPaths::for_file(file)?;
-    prepare_fresh_directory(&paths, file, node_id, loss).await?;
+    prepare_fresh_directory(Some(capacity), &paths, file, node_id, loss).await?;
 
     // Bind the source once before any child can consume it. Both source-facing
     // tools inherit a duplicate of this descriptor; a reusable pathname is
@@ -575,6 +575,7 @@ pub async fn build_and_verify(
     let source_parent = open_parent(&file.path, "media source").await?;
     let source_name = path_child_name(&file.path, "media source")?;
     let (tool_source, source_rebound) = bind_expected_content(
+        Some(capacity),
         &source_parent,
         &source_name,
         &scratch.owner.source,
@@ -713,10 +714,14 @@ pub async fn build_and_verify(
         let timeline = paths.rpu_timeline.clone();
         let output = paths.fitted_rpu.clone();
         let table = table.clone();
-        let expected =
-            tokio::task::spawn_blocking(move || refit::author(&rpu, &timeline, &output, &table))
-                .await
-                .map_err(|e| format!("joining F+ disk author: {e}"))??;
+        let expected = run_worker(
+            capacity,
+            "F+ disk author",
+            Some((&scratch.directory, &paths.fitted_rpu)),
+            loss,
+            move |stop| refit::author(&rpu, &timeline, &output, &table, stop),
+        )
+        .await?;
         if loss.is_cancelled() {
             return Err("conversion lease lost before F+ injection".into());
         }
@@ -793,6 +798,7 @@ pub async fn build_and_verify(
     require_nonempty(&paths.replacement).await?;
     if let Some(expected) = expected_rpus {
         let candidate = bind_child_fresh(
+            Some(capacity),
             &scratch.directory,
             "replacement.mkv",
             loss,
@@ -849,12 +855,18 @@ pub async fn build_and_verify(
         )
         .await?;
         let readback = paths.verify_rpu.clone();
-        tokio::task::spawn_blocking(move || refit::verify_readback(&readback, &expected))
-            .await
-            .map_err(|e| format!("joining F+ replacement readback: {e}"))??;
+        run_worker(
+            capacity,
+            "F+ replacement readback",
+            None,
+            loss,
+            move |stop| refit::verify_readback(&readback, &expected, stop),
+        )
+        .await?;
     }
 
     let (source, source_rebound) = bind_expected_content(
+        Some(capacity),
         &source_parent,
         &source_name,
         &scratch.owner.source,
@@ -871,6 +883,7 @@ pub async fn build_and_verify(
         write_scratch_owner(&scratch.directory, &scratch.owner).await?;
     }
     let replacement = bind_child_fresh(
+        Some(capacity),
         &scratch.directory,
         "replacement.mkv",
         loss,
@@ -968,6 +981,7 @@ pub async fn verify_existing(
     let expected_source = scratch.owner.source.clone();
     let (original, source_rebound) = if staged_exists {
         bind_expected_content(
+            None,
             &scratch.directory,
             "source.p7.original",
             &expected_source,
@@ -978,6 +992,7 @@ pub async fn verify_existing(
         .await?
     } else {
         bind_expected_content(
+            None,
             &source_parent,
             &source_name,
             &expected_source,
@@ -996,6 +1011,7 @@ pub async fn verify_existing(
     }
     let (replacement, replacement_rebound) = if replacement_exists {
         bind_expected_content(
+            None,
             &scratch.directory,
             "replacement.mkv",
             &expected_replacement,
@@ -1006,6 +1022,7 @@ pub async fn verify_existing(
         .await?
     } else {
         bind_expected_content(
+            None,
             &source_parent,
             &source_name,
             &expected_replacement,
@@ -1055,12 +1072,13 @@ pub async fn verify_existing(
 }
 
 async fn prepare_fresh_directory(
+    capacity: Option<&dyn DvDiskCapacity>,
     paths: &ConversionPaths,
     file: &MediaFile,
     node_id: &str,
     loss: &CancellationToken,
-) -> Result<(), String> {
-    let source = current_source_binding(file, loss).await?;
+) -> Result<(), ConversionError> {
+    let source = current_source_binding(capacity, file, loss).await?;
     let source = persisted_binding(&source, node_id);
     reconcile_cleanup_quarantine(paths, file, loss).await?;
     if path_entry_exists(&paths.directory).await? {
@@ -1070,19 +1088,22 @@ async fn prepare_fresh_directory(
                 return Err(format!(
                     "conversion recovery required: staged original remains at {}",
                     paths.staged_original.display()
-                ));
+                )
+                .into());
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(format!(
                     "inspecting staged original in {}: {error}",
                     paths.directory.display()
-                ));
+                )
+                .into());
             }
         }
         remove_owned_scratch(paths, file, Some(&source), loss).await?;
     }
-    create_owned_scratch(paths, &ScratchOwner::new(file, source)?).await
+    create_owned_scratch(paths, &ScratchOwner::new(file, source)?).await?;
+    Ok(())
 }
 
 struct BoundMedia {
@@ -1190,22 +1211,23 @@ fn hash_roles() -> Vec<String> {
 }
 
 async fn current_source_binding(
+    capacity: Option<&dyn DvDiskCapacity>,
     file: &MediaFile,
     loss: &CancellationToken,
-) -> Result<BoundMedia, String> {
+) -> Result<BoundMedia, ConversionError> {
     let parent = open_parent(&file.path, "media source").await?;
     let name = path_child_name(&file.path, "media source")?;
-    let bound = bind_child_fresh(&parent, &name, loss, "media source").await?;
+    let bound = bind_child_fresh(capacity, &parent, &name, loss, "media source").await?;
     let metadata = bound
         .file
         .metadata()
         .await
         .map_err(|error| format!("fstat {}: {error}", file.path.display()))?;
     if !metadata.is_file() {
-        return Err("source is not a regular file".to_owned());
+        return Err("source is not a regular file".into());
     }
     if metadata.len() != file.size.max(0) as u64 || modified_seconds(&metadata) != file.mtime {
-        return Err("source no longer matches the scanner's size/mtime identity".to_owned());
+        return Err("source no longer matches the scanner's size/mtime identity".into());
     }
     Ok(bound)
 }
@@ -1339,13 +1361,23 @@ where
     })
 }
 
+/// Hash held media on the node's one hash worker.
+///
+/// With `capacity` the hash runs under a background claim like a tool. When
+/// the node wants the CPU the worker returns between chunks, with its claim
+/// and the worker slot, and a later run continues at the same offset.
+///
+/// `None` is for publication, rollback and recovery. Those may hold the only
+/// original in scratch with its public path absent, and must finish or roll
+/// back whoever is watching. They hash only when this node did not record the
+/// file's identity itself, as after another node's crash.
 async fn hash_regular_file_exact(
+    capacity: Option<&dyn DvDiskCapacity>,
     file: &tokio::fs::File,
     expected_size: u64,
     loss: &CancellationToken,
-    deadline: tokio::time::Instant,
     role: &str,
-) -> Result<MediaContentIdentity, String> {
+) -> Result<MediaContentIdentity, ConversionError> {
     #[cfg(test)]
     HASH_ROLES.with(|roles| roles.borrow_mut().push(role.to_owned()));
     let state = HASH_WORKER
@@ -1355,19 +1387,45 @@ async fn hash_regular_file_exact(
     let owned = duplicate_hash_file(file, role)?;
     #[cfg(windows)]
     let owned = duplicate_hash_file(file, role).await?;
-    let loss_for_worker = loss.clone();
-    let role_owned = role.to_owned();
-    let wall_deadline = deadline.into_std();
-    run_bounded_hash_job(state, loss, deadline, role, move || {
-        hash_regular_file_exact_blocking(
-            owned,
-            expected_size,
-            &loss_for_worker,
-            wall_deadline,
-            &role_owned,
-        )
-    })
-    .await
+    let mut hash = PartialHash::new(owned, expected_size);
+    loop {
+        let claim = match capacity {
+            Some(capacity) => Some((
+                capacity,
+                admit_tool(capacity, &format!("hashing {role}"), WORKER_THREADS, loss).await?,
+            )),
+            None => None,
+        };
+        // Bounds this run, not the waits between runs.
+        let deadline = tokio::time::Instant::now() + HASH_TIMEOUT;
+        let slot = acquire_hash_worker(&state, loss, deadline, role);
+        let slot = match &claim {
+            // Another conversion may hold the worker for minutes, and nothing
+            // has started: a claim is not kept through that against a viewer.
+            Some((capacity, _)) => tokio::select! {
+                biased;
+                slot = slot => slot?,
+                _ = demanded(*capacity) => continue,
+            },
+            None => slot.await?,
+        };
+        let stop = WorkerStop::new(CancellationToken::new());
+        let (stop_worker, loss_worker) = (stop.clone(), loss.clone());
+        let (wall_deadline, role_worker) = (deadline.into_std(), role.to_owned());
+        let held = claim.as_ref().map(|(_, claim)| Arc::clone(claim));
+        let run = run_bounded_hash_job(Arc::clone(&state), slot, loss, deadline, role, move || {
+            let _held = held;
+            hash.run(&stop_worker, &loss_worker, wall_deadline, &role_worker)
+        });
+        let step = match claim {
+            Some((capacity, claim)) => yield_worker(capacity, claim, &stop, run).await?,
+            None => run.await?,
+        };
+        match step {
+            HashStep::Finished(identity) => return Ok(identity),
+            HashStep::Stopped(partial) => hash = partial,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1396,16 +1454,12 @@ async fn duplicate_hash_file(file: &tokio::fs::File, role: &str) -> Result<std::
     Ok(cloned.into_std().await)
 }
 
-async fn run_bounded_hash_job<F>(
-    state: Arc<HashWorkerState>,
+async fn acquire_hash_worker(
+    state: &HashWorkerState,
     loss: &CancellationToken,
     deadline: tokio::time::Instant,
     role: &str,
-    job: F,
-) -> Result<MediaContentIdentity, String>
-where
-    F: FnOnce() -> Result<MediaContentIdentity, String> + Send + 'static,
-{
+) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
     if state.residual_io.load(Ordering::SeqCst) {
         return Err(format!(
             "hashing {role} refused because an earlier timed-out filesystem read is still occupying the bounded hash worker"
@@ -1429,6 +1483,21 @@ where
             "hashing {role} refused because an earlier timed-out filesystem read is still occupying the bounded hash worker"
         ));
     }
+    Ok(permit)
+}
+
+async fn run_bounded_hash_job<T, F>(
+    state: Arc<HashWorkerState>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    loss: &CancellationToken,
+    deadline: tokio::time::Instant,
+    role: &str,
+    job: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
     let timed_out = Arc::new(AtomicBool::new(false));
     let completed = Arc::new(AtomicBool::new(false));
     let timed_out_worker = Arc::clone(&timed_out);
@@ -1471,78 +1540,110 @@ where
     }
 }
 
-fn hash_regular_file_exact_blocking(
-    mut file: std::fs::File,
-    expected_size: u64,
-    loss: &CancellationToken,
-    deadline: std::time::Instant,
-    role: &str,
-) -> Result<MediaContentIdentity, String> {
-    use std::io::{Read, Seek};
+enum HashStep {
+    Finished(MediaContentIdentity),
+    /// Stopped between chunks. Nothing already read is read again.
+    Stopped(PartialHash),
+}
 
-    let check = || {
-        if loss.is_cancelled() {
-            Err(format!(
-                "hashing {role} cancelled after conversion lease loss"
-            ))
-        } else if std::time::Instant::now() >= deadline {
-            Err(format!("hashing {role} exceeded its deadline"))
-        } else {
-            Ok(())
+/// A hash of held media, as far as it has come.
+struct PartialHash {
+    file: std::fs::File,
+    expected_size: u64,
+    size: u64,
+    hasher: Sha256,
+}
+
+impl PartialHash {
+    fn new(file: std::fs::File, expected_size: u64) -> Self {
+        Self {
+            file,
+            expected_size,
+            size: 0,
+            hasher: Sha256::new(),
         }
-    };
-    check()?;
-    file.seek(std::io::SeekFrom::Start(0))
-        .map_err(|error| format!("seeking {role} before hashing: {error}"))?;
-    check()?;
-    let mut hasher = Sha256::new();
-    let mut size = 0u64;
-    let mut buffer = vec![0u8; 1024 * 1024];
-    while size < expected_size {
+    }
+
+    /// Hash until the end, or until `stop` between two chunks.
+    fn run(
+        mut self,
+        stop: &WorkerStop,
+        loss: &CancellationToken,
+        deadline: std::time::Instant,
+        role: &str,
+    ) -> Result<HashStep, String> {
+        use std::io::{Read, Seek};
+
+        let expected_size = self.expected_size;
+        let check = || {
+            if loss.is_cancelled() {
+                Err(format!(
+                    "hashing {role} cancelled after conversion lease loss"
+                ))
+            } else if std::time::Instant::now() >= deadline {
+                Err(format!("hashing {role} exceeded its deadline"))
+            } else {
+                Ok(())
+            }
+        };
         check()?;
-        let remaining = expected_size.saturating_sub(size);
-        let ceiling = usize::try_from(remaining.min(buffer.len() as u64))
-            .map_err(|_| format!("{role} hash chunk is too large"))?;
-        let read = file
-            .read(&mut buffer[..ceiling])
-            .map_err(|error| format!("hashing {role}: {error}"))?;
+        self.file
+            .seek(std::io::SeekFrom::Start(self.size))
+            .map_err(|error| format!("seeking {role} before hashing: {error}"))?;
         check()?;
-        if read == 0 {
+        let mut buffer = vec![0u8; 1024 * 1024];
+        while self.size < expected_size {
+            check()?;
+            let remaining = expected_size.saturating_sub(self.size);
+            let ceiling = usize::try_from(remaining.min(buffer.len() as u64))
+                .map_err(|_| format!("{role} hash chunk is too large"))?;
+            let Ok(read) = stop.filesystem(|| self.file.read(&mut buffer[..ceiling])) else {
+                return Ok(HashStep::Stopped(self));
+            };
+            let read = read.map_err(|error| format!("hashing {role}: {error}"))?;
+            check()?;
+            if read == 0 {
+                return Err(format!(
+                    "{role} ended after {} bytes, expected {expected_size}",
+                    self.size
+                ));
+            }
+            self.size = self
+                .size
+                .checked_add(read as u64)
+                .ok_or_else(|| format!("{role} is too large to hash"))?;
+            self.hasher.update(&buffer[..read]);
+        }
+        check()?;
+        let mut extra = [0u8; 1];
+        let Ok(extra) = stop.filesystem(|| self.file.read(&mut extra)) else {
+            return Ok(HashStep::Stopped(self));
+        };
+        let extra = extra.map_err(|error| format!("checking {role} hash EOF: {error}"))?;
+        check()?;
+        if extra != 0 {
             return Err(format!(
-                "{role} ended after {size} bytes, expected {expected_size}"
+                "{role} grew beyond its expected {expected_size} bytes"
             ));
         }
-        size = size
-            .checked_add(read as u64)
-            .ok_or_else(|| format!("{role} is too large to hash"))?;
-        hasher.update(&buffer[..read]);
+        self.file
+            .seek(std::io::SeekFrom::Start(0))
+            .map_err(|error| format!("rewinding {role} after hashing: {error}"))?;
+        check()?;
+        Ok(HashStep::Finished(MediaContentIdentity {
+            size: self.size,
+            sha256: format!("{:x}", self.hasher.finalize()),
+        }))
     }
-    check()?;
-    let mut extra = [0u8; 1];
-    let extra = file
-        .read(&mut extra)
-        .map_err(|error| format!("checking {role} hash EOF: {error}"))?;
-    check()?;
-    if extra != 0 {
-        return Err(format!(
-            "{role} grew beyond its expected {expected_size} bytes"
-        ));
-    }
-    file.seek(std::io::SeekFrom::Start(0))
-        .map_err(|error| format!("rewinding {role} after hashing: {error}"))?;
-    check()?;
-    Ok(MediaContentIdentity {
-        size,
-        sha256: format!("{:x}", hasher.finalize()),
-    })
 }
 
 async fn bind_child_fresh(
+    capacity: Option<&dyn DvDiskCapacity>,
     directory: &SecureDirectory,
     name: &str,
     loss: &CancellationToken,
     role: &str,
-) -> Result<BoundMedia, String> {
+) -> Result<BoundMedia, ConversionError> {
     let file = directory
         .open_read_child(name)
         .await
@@ -1552,23 +1653,16 @@ async fn bind_child_fresh(
         .await
         .map_err(|error| format!("fstat {role} before hashing: {error}"))?;
     if !before.is_file() {
-        return Err(format!("{role} is not a regular file"));
+        return Err(format!("{role} is not a regular file").into());
     }
     let local = held_media_identity(&file, &before).await?;
-    let content = hash_regular_file_exact(
-        &file,
-        local.size,
-        loss,
-        tokio::time::Instant::now() + HASH_TIMEOUT,
-        role,
-    )
-    .await?;
+    let content = hash_regular_file_exact(capacity, &file, local.size, loss, role).await?;
     let after = file
         .metadata()
         .await
         .map_err(|error| format!("fstat {role} after hashing: {error}"))?;
     if local != held_media_identity(&file, &after).await? || content.size != after.len() {
-        return Err(format!("{role} changed while its bytes were bound"));
+        return Err(format!("{role} changed while its bytes were bound").into());
     }
     Ok(BoundMedia {
         file,
@@ -1588,13 +1682,14 @@ fn persisted_binding(media: &BoundMedia, node_id: &str) -> PersistedMediaIdentit
 }
 
 async fn bind_expected_content(
+    capacity: Option<&dyn DvDiskCapacity>,
     directory: &SecureDirectory,
     name: &str,
     expected: &PersistedMediaIdentity,
     node_id: &str,
     loss: &CancellationToken,
     role: &str,
-) -> Result<(BoundMedia, bool), String> {
+) -> Result<(BoundMedia, bool), ConversionError> {
     let file = directory
         .open_read_child(name)
         .await
@@ -1604,7 +1699,7 @@ async fn bind_expected_content(
         .await
         .map_err(|error| format!("fstat {role}: {error}"))?;
     if !before.is_file() {
-        return Err(format!("{role} is not a regular file"));
+        return Err(format!("{role} is not a regular file").into());
     }
     let local = held_media_identity(&file, &before).await?;
     if expected.local.node_id == node_id && expected.local.identity == local {
@@ -1617,20 +1712,14 @@ async fn bind_expected_content(
             false,
         ));
     }
-    let content = hash_regular_file_exact(
-        &file,
-        expected.content.size,
-        loss,
-        tokio::time::Instant::now() + HASH_TIMEOUT,
-        role,
-    )
-    .await?;
+    let content =
+        hash_regular_file_exact(capacity, &file, expected.content.size, loss, role).await?;
     let after = file
         .metadata()
         .await
         .map_err(|error| format!("re-fstat {role}: {error}"))?;
     if local != held_media_identity(&file, &after).await? || content != expected.content {
-        return Err(format!("{role} does not match the manifest-bound bytes"));
+        return Err(format!("{role} does not match the manifest-bound bytes").into());
     }
     Ok((
         BoundMedia {
@@ -1691,14 +1780,7 @@ async fn bind_one_of(
             local.size
         ));
     }
-    let content = hash_regular_file_exact(
-        &file,
-        local.size,
-        loss,
-        tokio::time::Instant::now() + HASH_TIMEOUT,
-        role,
-    )
-    .await?;
+    let content = hash_regular_file_exact(None, &file, local.size, loss, role).await?;
     let after = file
         .metadata()
         .await
@@ -4287,7 +4369,8 @@ impl PublicationContext {
     ) -> Result<BoundMedia, String> {
         let expected = self.scratch.owner.source.clone();
         let (bound, rebound) =
-            bind_expected_content(directory, name, &expected, &self.node_id, loss, role).await?;
+            bind_expected_content(None, directory, name, &expected, &self.node_id, loss, role)
+                .await?;
         if rebound {
             self.scratch
                 .owner
@@ -4307,7 +4390,8 @@ impl PublicationContext {
     ) -> Result<BoundMedia, String> {
         let expected = self.replacement.clone();
         let (bound, rebound) =
-            bind_expected_content(directory, name, &expected, &self.node_id, loss, role).await?;
+            bind_expected_content(None, directory, name, &expected, &self.node_id, loss, role)
+                .await?;
         if rebound {
             self.replacement
                 .rebaseline(&self.node_id, bound.local.clone());
@@ -4342,7 +4426,8 @@ impl PublicationContext {
             .clone()
             .ok_or_else(|| "rollback restoration identity is missing".to_owned())?;
         let (bound, rebound) =
-            bind_expected_content(directory, name, &expected, &self.node_id, loss, role).await?;
+            bind_expected_content(None, directory, name, &expected, &self.node_id, loss, role)
+                .await?;
         if rebound {
             self.scratch
                 .owner
@@ -4878,6 +4963,7 @@ async fn abort_raced_source_staging(
         return Err("conversion lease was lost after a source staging race".to_owned());
     }
     let staged = bind_child_fresh(
+        None,
         &context.scratch.directory,
         "source.p7.original",
         loss,
@@ -5760,6 +5846,7 @@ pub async fn remove_orphan_recovery_guard(
         private_delete_slot(PUBLIC_PROOF_FILE, PrivateDeleteKind::File)
     };
     let (guard, rebound) = bind_expected_content(
+        None,
         &proof_directory,
         &proof_name,
         &expected,
@@ -6081,6 +6168,54 @@ async fn run_tool_with_timeout(
                 );
             }
         }
+    }
+}
+
+/// Run in-process work on a blocking thread under the claim a tool would have.
+/// It returns `None` once it notices the stop, and starts over when the node is
+/// free, as often as a tool may.
+async fn run_worker<T: Send + 'static>(
+    capacity: &dyn DvDiskCapacity,
+    work: &str,
+    output: Option<(&SecureDirectory, &Path)>,
+    loss: &CancellationToken,
+    job: impl Fn(&WorkerStop) -> Result<Option<T>, String> + Send + Sync + 'static,
+) -> Result<T, ConversionError> {
+    let job = Arc::new(job);
+    let mut restarts = 0;
+    loop {
+        let claim = admit_tool(capacity, work, WORKER_THREADS, loss).await?;
+        if let (1.., Some((directory, path))) = (restarts, output) {
+            // This node ended the run that left it; the file is not at fault.
+            remove_partial_output(directory, path)
+                .await
+                .map_err(ConversionError::Deferred)?;
+        }
+        // Lease loss ends it too; the next admission then reports the loss.
+        let stop = WorkerStop::new(loss.child_token());
+        let (job, stop_worker, held) = (Arc::clone(&job), stop.clone(), Arc::clone(&claim));
+        let worker = tokio::task::spawn_blocking(move || {
+            let _held = held;
+            job(&stop_worker)
+        });
+        let finished = yield_worker(capacity, claim, &stop, worker)
+            .await
+            .map_err(|error| format!("joining {work}: {error}"))??;
+        if let Some(finished) = finished {
+            return Ok(finished);
+        }
+        if restarts == MAX_TOOL_RESTARTS {
+            return Err(ConversionError::Deferred(format!(
+                "{work} was interrupted {} times",
+                restarts + 1
+            )));
+        }
+        restarts += 1;
+        tracing::info!(
+            work,
+            restarts,
+            "Dolby Vision conversion step stopped for other work; it will start over"
+        );
     }
 }
 
