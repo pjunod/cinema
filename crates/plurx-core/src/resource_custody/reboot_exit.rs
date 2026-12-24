@@ -34,13 +34,13 @@ enum Disposal {
     Held,
 }
 
-fn component(name: &str) -> Option<CString> {
+pub(super) fn component(name: &str) -> Option<CString> {
     (!name.is_empty() && name != "." && name != ".." && !name.contains('/'))
         .then(|| CString::new(name).ok())
         .flatten()
 }
 
-fn open_directory_at(parent: RawFd, name: &CString) -> std::io::Result<OwnedFd> {
+pub(super) fn open_directory_at(parent: RawFd, name: &CString) -> std::io::Result<OwnedFd> {
     // SAFETY: parent is a held directory fd and name one NUL-terminated
     // component; O_NOFOLLOW refuses a substituted link.
     let fd = unsafe {
@@ -57,7 +57,7 @@ fn open_directory_at(parent: RawFd, name: &CString) -> std::io::Result<OwnedFd> 
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn stat_fd(fd: &OwnedFd) -> Option<libc::stat> {
+pub(super) fn stat_fd(fd: &OwnedFd) -> Option<libc::stat> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: fd is held and stat is writable.
     (unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } == 0)
@@ -81,7 +81,7 @@ fn stat_at(dir: &OwnedFd, name: &CString) -> Option<libc::stat> {
 }
 
 /// Names in a held directory, without `.` and `..`. Bounded by `limit`.
-fn entries(dir: &OwnedFd, limit: usize) -> Option<Vec<String>> {
+pub(super) fn entries(dir: &OwnedFd, limit: usize) -> Option<Vec<String>> {
     // SAFETY: dup of a held fd; fdopendir takes ownership of the duplicate.
     let duplicate = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if duplicate < 0 {
@@ -141,7 +141,7 @@ struct Expected {
 
 /// True when `root` is a filesystem's top directory (or `/`), or its parent
 /// cannot be read: its inode then says nothing about which disk it is.
-fn root_is_mount_point(dir: &OwnedFd, root: &libc::stat) -> bool {
+pub(super) fn root_is_mount_point(dir: &OwnedFd, root: &libc::stat) -> bool {
     let Some(parent_name) = CString::new("..").ok() else {
         return true;
     };

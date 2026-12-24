@@ -11011,12 +11011,13 @@ mod adaptive_outage_regressions {
                 let mut blocked = claim_input(selected.store.as_ref(), &node).await;
                 blocked.context.now_ms = lease.expires_at_unix_ms + 1;
                 assert!(blocked.context.now_ms < blocked.binding.original_deadline_ms);
-                assert!(
+                assert_eq!(
                     selected
                         .store
                         .claim_adaptive_attempt(&blocked)
                         .await
-                        .is_err(),
+                        .expect("M4 original Store and outage fixture operation"),
+                    AttemptMutation::Refused(attempts::AttemptRefusal::WorkerFenced),
                     "future origin time cannot bypass a present row"
                 );
                 let other = claim_input(selected.store.as_ref(), "independent-worker").await;
