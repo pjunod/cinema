@@ -60,6 +60,7 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.session.MediaSession
 import kotlinx.coroutines.CancellationException
@@ -264,7 +265,8 @@ class Controller internal constructor(
      * The three rows the info panel shows, computed on demand. A closed panel
      * costs nothing, and the panel cannot change what it is reading.
      */
-    internal val preparedSwitchReading: PreparedSwitchReading get() = preparedSwitch.reading()
+    internal val preparedSwitchReading: PreparedSwitchReading?
+        get() = preparedSwitch.reading(monotonicNowMs())
 
     /**
      * The analytics listener each pipeline gets, tagged with that pipeline's
@@ -302,14 +304,19 @@ class Controller internal constructor(
             }
 
             private fun AudioSink.AudioTrackConfig.output() =
-                AudioTrackOutput(encoding, sampleRate, channelConfig, offload)
+                AudioTrackOutput(encoding, sampleRate, channelConfig, offload, tunneling)
 
             override fun onAudioTrackInitialized(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
                 audioTrackOutputs.initialized(pipeline, audioTrackConfig.output())
+                if (pipeline === player) noteSoundTrackOpened(audioTrackConfig)
             }
 
             override fun onAudioTrackReleased(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
                 audioTrackOutputs.released(pipeline, audioTrackConfig.output())
+            }
+
+            override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {
+                if (pipeline === player) noteSoundTrackOpenFailing(audioSinkError)
             }
 
             override fun onPlayerReleased(eventTime: AnalyticsListener.EventTime) {
@@ -343,6 +350,8 @@ class Controller internal constructor(
     }
     /** Actual configured codec MIME for the current player, including successor/rollback. */
     val selectedVideoCodecMime: String? get() = videoDecodersByPlayer[player]?.codecMimeType
+    /** The decoder component the current player configured, for Playback info. */
+    val selectedVideoDecoderName: String? get() = videoDecodersByPlayer[player]?.name
 
     private val autoTransfersByPlayer = java.util.WeakHashMap<ExoPlayer, AutoTransferEvidence>().apply {
         put(builtPlayer.player, builtPlayer.autoTransfers)
@@ -423,6 +432,31 @@ class Controller internal constructor(
 
     /** Once a real frame rendered, a later fault is transport, not capability. */
     private var establishedPlayback = false
+
+    /**
+     * The attached item had presented when the attempt now pending began.
+     *
+     * An attempt clears [establishedPlayback] before its create is answered.
+     * If nothing is attached in the end, the item it was to replace plays on
+     * and owes no second first frame, so this is what
+     * [settleUnattachedAttempt] goes by. It outlives an attempt begun over
+     * another, and ends when the player is given new media or an in-place
+     * seek, which owe a frame of their own.
+     */
+    private var incumbentPresented = false
+    private var latestAttempt: PlaybackAttempt? = null
+
+    /**
+     * What a pending create cleared about the session it kept alive.
+     *
+     * A typed reopen leaves [sessionId] naming the playing session until its
+     * successor attaches. If the server refuses, or the create was never sent,
+     * [restoreKeptIncumbent] puts this back. An answered create drops it,
+     * attached or not, because the server replaced the session when it
+     * answered. So does a create whose answer was lost, because it may have:
+     * a seek then opens a session instead of trusting one that may be gone.
+     */
+    private var keptIncumbent: KeptIncumbent? = null
     private var openingDestinationMs: Long? = null
 
     /** One reconnect of the exact HDR recipe; a repeated failure is visible. */
@@ -630,7 +664,17 @@ class Controller internal constructor(
     }
 
     private val sessionCreateCoordinator = SessionCreateCoordinator(
-        createSession = ::createOwnedSession,
+        createSession = { body ->
+            var refused = false
+            try {
+                createOwnedSession(body)
+            } catch (failure: Throwable) {
+                refused = refusalStatusOf(failure) != null
+                throw failure
+            } finally {
+                if (!refused) keptIncumbent = null
+            }
+        },
         // A refusal the server explained now arrives as RefusalException,
         // so "is this a 400" has to ask for the status rather than for one of
         // the two exception types that can carry it.
@@ -711,6 +755,7 @@ class Controller internal constructor(
         transport: PlaybackMediaTransport = recipe.recipe.desiredTransport,
     ) {
         recipeOwnership.attach(recipe, transport)
+        incumbentPresented = false
         if (transport == PlaybackMediaTransport.Direct || transport == PlaybackMediaTransport.ProgressiveRemux) {
             localAudioRevision = ++localAudioCounter
             sessionAudioClaim = decisionCaps.audio_sinks
@@ -901,6 +946,197 @@ class Controller internal constructor(
     private val audioTrackOutputs = AudioTrackOutputs<ExoPlayer>()
     private var activeRouteSummary by mutableStateOf(tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context)))
     val currentDeviceAudio: String? get() = audioTrackOutputs.summary(player, activeRouteSummary)
+
+    /** What this app decided about that output; the device did not report it. */
+    val currentDeviceAudioNote: String?
+        get() = "Tunnelling off: it could not start this sound on this device".takeIf { tunnelingWithheldOn === player }
+
+    /** Tunnelled playback that cannot start falls back to ordinary playback ([TunnelingRecovery]). */
+    private val tunneling = TunnelingRecovery(
+        remembered = { TunnelingMemory.refused(tunnelingRoute()) },
+        proved = { kind, evidence ->
+            val remembered = TunnelingMemory.record(context, tunnelingRoute(), kind)
+            playbackTelemetry.report(
+                event = "playback_tunneling",
+                level = "info",
+                message = if (remembered) "Untunnelled playback started; tunnelling stays off for this kind of sound on this output and system build."
+                    else "Untunnelled playback started after a tunnelled start failed; noted, and remembered if it happens again before a tunnelled start of this kind plays.",
+                detail = "action=${if (remembered) "remember" else "suspect"} kind=${kind.wire} evidence=${evidence.wire}",
+            )
+        },
+        worked = { kind -> TunnelingMemory.worked(context, tunnelingRoute(), kind) },
+    )
+    /** The player whose tunnelling request this controller turned off, if any. */
+    private var tunnelingWithheldOn: ExoPlayer? by mutableStateOf(null)
+
+    private fun tunnelingRoute(): String =
+        TunnelingMemory.routeKey(Caps.audioOutputRoute(context)?.devices?.map { it.type })
+
+    private fun selectorTunneling(target: ExoPlayer = player): Boolean =
+        (target.trackSelector as? DefaultTrackSelector)?.parameters?.tunnelingEnabled == true
+
+    /**
+     * The serving player's playhead on one timeline. Media3's position is
+     * relative to the current window of a rolling HLS playlist, so it falls
+     * back each time segments roll out and would never read as having moved.
+     */
+    private fun tunnelingClockMs(positionMs: Long = player.currentPosition): Long =
+        positionMs + rollingHlsWindowOffsetMs(player, sessionIsVod)
+
+    /**
+     * Whether Media3 runs [tracks] tunnelled on [target] while tunnelling is
+     * requested ([tunnelingInEffect]), read from the selector's own mapping
+     * of tracks to renderers. Null when that mapping is not the one [tracks]
+     * came from, or is not known.
+     */
+    private fun selectionTunnels(target: ExoPlayer, tracks: Tracks): Boolean? {
+        val mapped = (target.trackSelector as? DefaultTrackSelector)?.currentMappedTrackInfo ?: return null
+        val renderers = mutableMapOf<Int, RendererTunneling>()
+        for (group in tracks.groups) {
+            if (!group.isSelected || (group.type != C.TRACK_TYPE_AUDIO && group.type != C.TRACK_TYPE_VIDEO)) continue
+            val renderer = (0 until mapped.rendererCount).firstOrNull {
+                mapped.getRendererType(it) == group.type && mapped.getTrackGroups(it).indexOf(group.mediaTrackGroup) >= 0
+            } ?: return null
+            val mappedGroup = mapped.getTrackGroups(renderer).indexOf(group.mediaTrackGroup)
+            val supported = (0 until group.length).filter(group::isTrackSelected).all { track ->
+                androidx.media3.exoplayer.RendererCapabilities.getTunnelingSupport(
+                    mapped.getCapabilities(renderer, mappedGroup, track),
+                ) == androidx.media3.exoplayer.RendererCapabilities.TUNNELING_SUPPORTED
+            }
+            val before = renderers[renderer]
+            renderers[renderer] = RendererTunneling(
+                sound = group.type == C.TRACK_TYPE_AUDIO,
+                supported = supported && (before?.supported ?: true),
+            )
+        }
+        return tunnelingInEffect(renderers.values.toList())
+    }
+
+    private fun requestTunneling(target: ExoPlayer, enabled: Boolean) {
+        val selector = target.trackSelector as? DefaultTrackSelector ?: return
+        selector.setParameters(selector.buildUponParameters().setTunnelingEnabled(enabled))
+        if (!enabled) tunnelingWithheldOn = target else if (tunnelingWithheldOn === target) tunnelingWithheldOn = null
+    }
+
+    private fun reportTunnelingWithheld(kind: AudioPathKind, stage: String) = playbackTelemetry.report(
+        event = "playback_tunneling",
+        level = "info",
+        message = "Tunnelled playback is known not to start this kind of sound here; playing without it.",
+        detail = "action=withhold kind=${kind.wire} stage=$stage",
+    )
+
+    /**
+     * Before the sound track opens: a refusal already known is applied to the
+     * kind of sound the selected track is expected to carry. The expectation
+     * is the sink's own rule (a coded format the output takes is passed
+     * through); [noteSoundTrackOpened] corrects it from the track itself.
+     */
+    private fun anticipateSoundTrack(tracks: Tracks) {
+        val requested = selectorTunneling()
+        tunneling.tracksSelected(player, if (requested) runCatching { selectionTunnels(player, tracks) }.getOrNull() else null)
+        if (!requested || !tunneling.refusesAny()) return
+        val format = tracks.groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
+            ?.let { group -> (0 until group.length).firstOrNull(group::isTrackSelected)?.let(group::getTrackFormat) }
+            ?: return
+        val kind = passthroughEncoding(format)?.let(AudioPathKind::passthrough) ?: AudioPathKind.Decoded
+        if (!tunneling.anticipates(player, kind, selectorTunneling = true)) return
+        requestTunneling(player, false)
+        reportTunnelingWithheld(kind, "selected")
+    }
+
+    private fun passthroughEncoding(format: Format): Int? = runCatching {
+        androidx.media3.exoplayer.audio.AudioCapabilities
+            .getCapabilities(context, PLURX_MEDIA_AUDIO_ATTRIBUTES, null)
+            .getEncodingAndChannelConfigForPassthrough(format, PLURX_MEDIA_AUDIO_ATTRIBUTES)?.first
+    }.getOrNull()
+
+    /** The track itself says what kind of sound it carries and whether it is tunnelled. */
+    private fun noteSoundTrackOpened(config: AudioSink.AudioTrackConfig) {
+        val kind = if (androidx.media3.common.util.Util.isEncodingLinearPcm(config.encoding)) AudioPathKind.Decoded
+            else AudioPathKind.passthrough(config.encoding)
+        val request = tunneling.trackOpened(
+            owner = player,
+            kind = kind,
+            tunneled = config.tunneling,
+            positionMs = tunnelingClockMs(),
+            selectorTunneling = selectorTunneling(),
+            withheld = tunnelingWithheldOn === player,
+        ) ?: return
+        requestTunneling(player, request)
+        if (!request) reportTunnelingWithheld(kind, "opened") else playbackTelemetry.report(
+            event = "playback_tunneling",
+            level = "info",
+            message = "Tunnelled playback requested again for this kind of sound.",
+            detail = "action=restore kind=${kind.wire}",
+        )
+    }
+
+    /**
+     * Media3 reported a sound track that would not open and is trying again.
+     * Its own outcome comes first: the retry opening the track, or the
+     * playback failing, which [handleAudioSinkFailure] answers. When neither
+     * has happened after [SOUND_OPEN_RETRY_GRACE_MS] the open is stuck as
+     * reported, and it is answered as the failed playback it would have
+     * become: untunnelled when tunnelling is to blame, otherwise the same
+     * route check, transcode rescue or stop.
+     */
+    private fun noteSoundTrackOpenFailing(error: Exception) {
+        val failed = error as? AudioSink.InitializationException ?: return
+        val owner = player
+        val ticket = tunneling.openFailing(owner)
+        scope.launch {
+            delay(SOUND_OPEN_RETRY_GRACE_MS)
+            if (owner !== player || !tunneling.openStillFailing(owner, ticket)) return@launch
+            // The screen's scope outlives a released controller.
+            if (!playbackControlBootstrapFence.isActive()) return@launch
+            tunneling.playbackFailed()
+            handleAudioSinkFailure(
+                PlaybackException(
+                    "A sound track failed to open and was not tried again.",
+                    failed,
+                    PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+                ),
+                refusal = null,
+            )
+        }
+    }
+
+    /** The same media at the same position, without tunnelling: before any transcode. */
+    private fun retryUntunneled(
+        kind: AudioPathKind?,
+        evidence: TunnelingEvidence,
+        refusal: MediaRefusal?,
+        position: Long = realPosition(),
+        observedAtMs: Long = monotonicNowMs(),
+    ) {
+        tunneling.refuse(kind, evidence)
+        requestTunneling(player, false)
+        playbackTelemetry.report(
+            event = "playback_tunneling",
+            level = "warn",
+            message = "Tunnelled playback could not start; playing without it.",
+            detail = "action=untunneled_retry kind=${kind?.wire ?: "unknown"} evidence=${evidence.wire} position_ms=$position",
+        )
+        restartAt(position, UNTUNNELED_RETRY, observedAtMs)
+        raiseRecoveryStep(refusal, "Restarting the sound output.")
+    }
+
+    /**
+     * A tunnelled sound track was already opening when a refusal known for
+     * this device turned tunnelling off, and that open failed. The same media
+     * again: the request is already off, so this open is untunnelled.
+     */
+    private fun reopenAfterOvertakenOpen(refusal: MediaRefusal?) {
+        val position = realPosition()
+        playbackTelemetry.report(
+            event = "playback_tunneling",
+            level = "info",
+            message = "A tunnelled sound track was still opening when tunnelling was turned off; opening it again without.",
+            detail = "action=reopen_overtaken position_ms=$position",
+        )
+        restartAt(position, UNTUNNELED_RETRY)
+        raiseRecoveryStep(refusal, "Restarting the sound output.")
+    }
     val currentSessionIsVod: Boolean get() = sessionIsVod
 
     private var currentMediaSessionTransport: Player? = null
@@ -910,6 +1146,9 @@ class Controller internal constructor(
     private val mediaSession = MediaSession.Builder(context.applicationContext,
         mediaSessionTransport(player, null)).setId(playerMediaSessionId()).build()
     init {
+        // Remembered tunnelling refusals are read from disk once per process,
+        // off this thread; until then a refusal is found the slow way.
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) { TunnelingMemory.load(context) }
         if (plan.isAudioOnly) PlaybackService.attach(context, mediaSession)
     }
 
@@ -1123,6 +1362,9 @@ class Controller internal constructor(
     private var surfaceEvidenceSampledAtMs: Long? = null
     private var surfaceIntentSequence: Long? = null
 
+    /** Where the ledger counts its fault times from: the start of this player. */
+    internal val surfaceEpochMs = monotonicNowMs()
+
     /** Last 16 faults, for the ledger's SURFACE section. */
     internal val surfaceHistory: List<SurfaceLedgerRow> get() = surfaceOwner.history
 
@@ -1137,6 +1379,8 @@ class Controller internal constructor(
         get() = firstFrame.timeToFirstFrameMs
     val presentedFirstFrame: Boolean
         get() = firstFrame.presented
+    val startingElapsedMs: Long?
+        get() = firstFrame.startingElapsedMs(monotonicNowMs())
 
     /**
      * This player's passive control reporting. Nothing about playback depends
@@ -1396,15 +1640,20 @@ class Controller internal constructor(
         val failure = audioSinkFailure(error.errorCode)
         if (failure == AudioSinkFailure.None) return false
         val currentRoute = Caps.audioOutputRoute(context)
+        val failedKind = failedAudioPathKind(error)
+        val blame = tunneling.blamesSinkFailure(player, selectorTunneling(), failedKind)
+        // A failed route query is unknown, not evidence of disconnection.
+        val outputDevicePresent = currentRoute?.present ?: true
+        val routeChangedSinceSnapshot = currentRoute != null && plan.audioOutputRoute != null &&
+            currentRoute != plan.audioOutputRoute
         val action = audioSinkAction(
             failure = failure,
-            // A failed route query is unknown, not evidence of disconnection.
-            outputDevicePresent = currentRoute?.present ?: true,
-            routeChangedSinceSnapshot = currentRoute != null && plan.audioOutputRoute != null &&
-                currentRoute != plan.audioOutputRoute,
+            outputDevicePresent = outputDevicePresent,
+            routeChangedSinceSnapshot = routeChangedSinceSnapshot,
             sinkRetryUsed = sinkRetryUsed,
             // Reopening an existing transcode with the same recipe is not a rescue.
             transcodeRescueAlreadyUsed = compatibilityTranscodeUsed || deliveryMode == "transcode",
+            untunneledRetryAvailable = blame != SinkBlame.None,
         )
         playbackTelemetry.report(
             event = "playback_audio_sink_failure",
@@ -1413,6 +1662,14 @@ class Controller internal constructor(
             code = error.errorCode,
             detail = audioSinkDiagnostic(error, failure, action, currentRoute),
         )
+        // A failed route query names no route to remember anything for.
+        if (currentRoute != null) tunneling.retryCouldNotOpen(
+            failure, blame, failedKind, outputDevicePresent, routeChangedSinceSnapshot,
+            route = TunnelingMemory.routeKey(currentRoute.devices.map { it.type }),
+        )
+        // A sound track that fails again after the untunnelled
+        // retry proves nothing about tunnelling, whatever plays afterwards.
+        if (action != AudioSinkRecovery.UntunneledRetry) tunneling.abandonProof()
         when (action) {
             AudioSinkRecovery.ReSnapshotAndRetry -> {
                 sinkRetryUsed = true
@@ -1421,6 +1678,9 @@ class Controller internal constructor(
                 replan(realPosition(), "audio-route", playbackIntent.desiredQuality)
                 raiseRecoveryStep(refusal, "Checking the changed audio output.")
             }
+            AudioSinkRecovery.UntunneledRetry ->
+                if (blame == SinkBlame.Overtaken) reopenAfterOvertakenOpen(refusal)
+                else retryUntunneled(failedKind, TunnelingEvidence.SinkFailure, refusal)
             AudioSinkRecovery.TranscodeRescue -> retryAsCompatibilityTranscode(refusal)
             AudioSinkRecovery.FailDisconnected ->
                 stopAndRaisePlaybackFailure(null, "Audio output disconnected.")
@@ -1428,6 +1688,26 @@ class Controller internal constructor(
                 stopAndRaisePlaybackFailure(refusal, "Audio playback stopped (${error.errorCodeName}).")
         }
         return true
+    }
+
+    /** Whether the failed sound track carried decoded samples or a bitstream, when the failure says. */
+    private fun failedAudioPathKind(error: PlaybackException): AudioPathKind? {
+        var cause: Throwable? = error
+        repeat(8) {
+            val format = when (val current = cause) {
+                is AudioSink.InitializationException -> current.format
+                is AudioSink.ConfigurationException -> current.format
+                is AudioSink.WriteException -> current.format
+                null -> return null
+                else -> null
+            }
+            if (format != null) {
+                return if (format.sampleMimeType == androidx.media3.common.MimeTypes.AUDIO_RAW) AudioPathKind.Decoded
+                else passthroughEncoding(format)?.let(AudioPathKind::passthrough)
+            }
+            cause = cause?.cause
+        }
+        return null
     }
 
     private fun audioSinkDiagnostic(
@@ -1492,6 +1772,9 @@ class Controller internal constructor(
 
     private val listener = object : Player.Listener {
         override fun onPlayerError(error: PlaybackException) {
+            // Before anything is posted: this failure is now the outcome of
+            // any open reported as failing, on every branch that handles it.
+            tunneling.playbackFailed()
             val failure = decoderCompatibilityFailure(error)
             scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { handlePlayerError(failure) }
         }
@@ -1715,8 +1998,10 @@ class Controller internal constructor(
             establishedPlayback = true
             openingDestinationMs = null
             openStallTracker.reset()
-            // A seek's first frame is unmeasured and must not read as not started.
-            firstFrame.rendered(playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs)
+            // The telemetry times each attempt; the panel times the opening.
+            val renderedAtMs = monotonicNowMs()
+            playbackTelemetry.firstFrame(renderedAtMs)
+            firstFrame.rendered(renderedAtMs)
             // The client's own presentation proof: an actual frame on the
             // surface, on the generation that is attached, foreground, with
             // playback requested (contract §3.4).
@@ -1729,6 +2014,7 @@ class Controller internal constructor(
         }
 
         override fun onTracksChanged(tracks: Tracks) {
+            anticipateSoundTrack(tracks)
             val epoch = mediaMutationEpoch
             if (unreadablePictureEpoch != epoch && pictureUnreadable(
                     deliveryMode = deliveryMode,
@@ -1986,6 +2272,9 @@ class Controller internal constructor(
                 // Retrospective telemetry still records the final interruption
                 // duration, but recovery is owned by the open deadline below.
                 playbackTelemetry.sampleStall(establishedPlayback, observedAtMs)
+                val videoCounters = player.videoDecoderCounters
+                videoCounters?.ensureUpdated()
+                tunneling.progress(player, tunnelingClockMs(), player.isPlaying, videoCounters?.renderedOutputBufferCount)
                 val mediaPositionMs = realPosition()
                 val openStall = openStallTracker.sample(
                     playbackRequested = player.playWhenReady && audible() &&
@@ -2028,6 +2317,8 @@ class Controller internal constructor(
         if (displayModeStartRequested) return
         displayModeStartRequested = true
         openingDestinationMs = position
+        // The wait starts here; a display-mode match is part of it.
+        firstFrame.opened(observedAtMs)
         val matcher = displayModeMatcher
         val owner = displayModeOwner
         if (matcher == null || owner == null) {
@@ -2138,9 +2429,17 @@ class Controller internal constructor(
         observedAtMs: Long = monotonicNowMs(),
     ): PlaybackAttempt {
         autoUpgradeEvidence.reset()
+        incumbentPresented = incumbentPresented || establishedPlayback
         establishedPlayback = false
         openStallTracker.reset()
+        // Every open and every seek begins here, including the stream
+        // replacements that do not go through `restartAt` (a stall reopen, a
+        // route change). Only the untunnelled retry's own attempt may go on to
+        // prove that tunnelling was the fault.
+        tunneling.reopened(untunneledRetry = reason == UNTUNNELED_RETRY)
+        firstFrame.attempt(observedAtMs, seekPending = playbackIntent.pendingSeek != null)
         return playbackTelemetry.begin(reason, observedAtMs, playbackIntent.pendingSeek?.sequence)
+            .also { latestAttempt = it }
     }
 
     fun seekTo(targetMs: Long) {
@@ -2241,6 +2540,7 @@ class Controller internal constructor(
         when (recipe.recipe.desiredTransport) {
             PlaybackMediaTransport.Direct -> {
                 progressiveCaptions.ownedMediaMutation { player.seekTo(t) }
+                incumbentPresented = false
                 playbackTelemetry.prepared(attempt)
                 markIntentExecuted(sequence)
             }
@@ -2264,6 +2564,7 @@ class Controller internal constructor(
             PlaybackMediaTransport.HlsCopy,
             PlaybackMediaTransport.HlsTranscode -> if (sessionIsVod) {
                 progressiveCaptions.ownedMediaMutation { player.seekTo(t) }
+                incumbentPresented = false
                 playbackTelemetry.prepared(attempt)
                 markIntentExecuted(sequence)
             } else {
@@ -2514,7 +2815,7 @@ class Controller internal constructor(
         )
         // M3. The switch's own measurements, for the developer screen, which
         // is not inside a playback session and so cannot ask this controller.
-        PreparedReplacementAdvisory.recordSwitch(preparedSwitch.reading())
+        preparedSwitch.reading(monotonicNowMs())?.let(PreparedReplacementAdvisory::recordSwitch)
         playbackTelemetry.report(
             event = "quality_switch",
             level = if (via == "prepared") "info" else "warn",
@@ -3015,10 +3316,6 @@ class Controller internal constructor(
             routeTicket?.let { applyRouteReopen(body, it, sessionId) } ?: body
         }
         val endingSession = sessionId
-        // A refused route reopen leaves the incumbent playing; these are what
-        // it needs back (the predecessor is kept through a typed create).
-        val incumbentEncoder = encoder
-        val incumbentIsVod = sessionIsVod
         var routeAttached = false
         // A typed Auto recovery keeps its predecessor alive through the create:
         // the server validates previous_session_id against a live session and
@@ -3029,9 +3326,7 @@ class Controller internal constructor(
             sessionId = null
             rebindMediaSessionTransport()
         }
-        clearStatusPolling()
-        encoder = null
-        sessionIsVod = false
+        clearSessionDescription()
         scope.launch {
             try {
                 // M5 §4.6.1: row 6 is the START context, so the whole sequence
@@ -3073,7 +3368,7 @@ class Controller internal constructor(
                     if (localRoute != null) return@launch
                     checkNotNull(attempt)
                     if (routeTicket != null && stallGuard.isCurrent(requestVersion) &&
-                        restoreIncumbentAfterRouteRefusal(endingSession, incumbentEncoder, incumbentIsVod)
+                        endingSession != null && sessionId == endingSession && predecessorAttached()
                     ) {
                         // Not a failure the viewer has to see: the incumbent
                         // keeps playing on the claim it was created with, and
@@ -3165,6 +3460,8 @@ class Controller internal constructor(
                     armTrackSelections()
                 }
             } finally {
+                settleUnattachedAttempt(attempt)
+                restoreKeptIncumbent(requestVersion)
                 stallGuard.finishRequest(requestVersion)
                 if (routeTicket != null) settleAudioRouteReopen(routeAttached)
                 if (localRoute != null && audioRouteReopen.inFlight === localRoute.attempt) {
@@ -3247,8 +3544,43 @@ class Controller internal constructor(
      * server to lower Auto quality. The existing same-rung budget still bounds
      * repeated repairs that do not improve presentation.
      */
+    /** The kind of sound to stop tunnelling when the serving player's wait is its tunnelled sound never starting. */
+    private fun tunnelingBlamedForStall(): AudioPathKind? = tunneling.blamesStall(
+        player,
+        selectorTunneling(),
+        tunnelingClockMs(),
+        tunnelingClockMs(player.bufferedPosition),
+    )
+
+    /**
+     * This stall follows a tunnelled start whose untunnelled retry opened no
+     * sound track, with nothing played since: the start took the output down
+     * ([TunnelingRecovery.outputStayedDown]). The stall's own recovery goes on.
+     */
+    private fun rememberOutputTakenDown() {
+        val (kind, route) = tunneling.outputStayedDown(player.currentPosition, player.bufferedPosition) ?: return
+        if (TunnelingMemory.remember(context, route, kind)) playbackTelemetry.report(
+            event = "playback_tunneling",
+            level = "warn",
+            message = "A tunnelled start left the audio output unable to play; tunnelling stays off for this kind of sound on this output and system build.",
+            detail = "action=remember kind=${kind.wire} evidence=broke_output",
+        )
+    }
+
     private suspend fun onStall(event: OpenPlaybackStallTracker.Event) {
         if (stallGuard.defersPredecessorRecovery(recipeOwnership.needsMediaReplacement(currentRecipe()))) return
+        // A tunnelled sound track that opened and never started its clock, with
+        // media in hand, is the device's tunnelled output, not the stream: no
+        // producer verdict or reopen of the same pipeline can start it. Play
+        // the same media untunnelled before any of that is spent.
+        if (player.playWhenReady) {
+            tunnelingBlamedForStall()?.let { kind ->
+                openStallTracker.reset()
+                retryUntunneled(kind, TunnelingEvidence.Stall, null)
+                return
+            }
+        }
+        rememberOutputTakenDown()
         val positionMs = event.positionMs
         // The ask goes before the budget is consulted, and before anything
         // else this function does. The evidence is published from INSIDE it,
@@ -3374,9 +3706,7 @@ class Controller internal constructor(
             sessionId = null
             rebindMediaSessionTransport()
         }
-        clearStatusPolling()
-        encoder = null
-        sessionIsVod = false
+        clearSessionDescription()
         scope.launch {
             try {
                 val body = bindDecisionPlan(
@@ -3483,6 +3813,8 @@ class Controller internal constructor(
                     armTrackSelections()
                 }
             } finally {
+                settleUnattachedAttempt(attempt)
+                restoreKeptIncumbent(requestVersion)
                 stallGuard.finishRequest(requestVersion)
             }
         }
@@ -3681,8 +4013,10 @@ class Controller internal constructor(
                         progressiveStreamIdState = stream.takeIf { progressive }
                         activeMediaPath = relativeMediaPath(uri)
                         baseMs = origin
+                        // Before the attach: what presented was the player just replaced.
+                        val accepted = beginPlaybackAttempt("route")
                         attachRecipe(currentRecipe())
-                        playbackTelemetry.prepared(beginPlaybackAttempt("route"))
+                        playbackTelemetry.prepared(accepted)
                         applyEffectivePlayWhenReady()
                         armTrackSelections()
                     }
@@ -3834,24 +4168,6 @@ class Controller internal constructor(
             if (!playbackControlBootstrapFence.isActive()) return@launch
             audioRouteReopen.settle(attached, sessionId, sessionAudioClaim, claim, localAudioRevision)?.let(::startRouteReopen)
         }
-    }
-
-    /**
-     * A refused route reopen (a lost predecessor CAS answers 409) keeps the
-     * incumbent: put back what [openSession] cleared before its create.
-     * False when the incumbent is no longer what is playing, so the caller's
-     * ordinary failure handling decides instead.
-     */
-    private fun restoreIncumbentAfterRouteRefusal(
-        incumbentSession: String?,
-        incumbentEncoder: String?,
-        incumbentIsVod: Boolean,
-    ): Boolean {
-        if (incumbentSession == null || sessionId != incumbentSession || !predecessorAttached()) return false
-        encoder = incumbentEncoder
-        sessionIsVod = incumbentIsVod
-        startStatusPolling(incumbentSession)
-        return true
     }
 
     /** Playback ended: no route decision survives it. */
@@ -4158,6 +4474,24 @@ class Controller internal constructor(
                 ))
             }
         }
+    }
+
+    /**
+     * A create is about to be sent. The answer describes its own session, so
+     * nothing here may go on describing the old one, but a session the create
+     * keeps alive needs this back if the server refuses.
+     *
+     * No status poll means an earlier create already cleared the description,
+     * and what that one remembered is still the truth.
+     */
+    private fun clearSessionDescription() {
+        val session = sessionId
+        if (session != null && statusPollingJob != null) {
+            keptIncumbent = KeptIncumbent(session, encoder, sessionIsVod)
+        }
+        clearStatusPolling()
+        encoder = null
+        sessionIsVod = false
     }
 
     private fun clearStatusPolling() {
@@ -5340,7 +5674,19 @@ class Controller internal constructor(
             message = "The requested playback destination did not present.",
             detail = "target_ms=${event.targetMs} terminal=${event.terminal}",
         )
-        if (event.terminal) {
+        // An open that carries a destination (a track change, a quality
+        // change, a seek) is watched by this deadline and not by the stall
+        // tracker. A tunnelled sound track that never started is the same
+        // fault here as there, and reopening the same tunnelled pipeline
+        // cannot start it: play the destination untunnelled first, without
+        // spending this deadline's one recovery on it.
+        val tunneledSound = tunnelingBlamedForStall().takeIf { player.playWhenReady }
+        if (tunneledSound == null) rememberOutputTakenDown()
+        if (tunneledSound != null &&
+            targetPresentationDeadline.restartWait(event, now, expectedOwner = targetPresentationOwner)
+        ) {
+            retryUntunneled(tunneledSound, TunnelingEvidence.Stall, null, position = event.targetMs, observedAtMs = now)
+        } else if (event.terminal) {
             surfaceOwner.exhaustedAfterTargetDeadline(mediaMutationEpoch, event.targetMs)
         } else if (targetPresentationDeadline.recover(event, now, expectedOwner = targetPresentationOwner)) {
             restartAt(event.targetMs, "presentation-recovery", now)
@@ -5400,6 +5746,41 @@ class Controller internal constructor(
      */
     private fun predecessorAttached(): Boolean =
         player.currentMediaItem != null && player.playbackState != Player.STATE_IDLE
+
+    /**
+     * An attempt's create is over. If it attached nothing (refused, or dropped
+     * because a viewer action revoked the request) and the item it was to
+     * replace had presented, that item is established again.
+     *
+     * Asked of the newest attempt, not of the current request: a text or
+     * quality choice revokes a request without beginning an attempt, so no
+     * later answer would come. A newer attempt settles for itself.
+     */
+    private fun settleUnattachedAttempt(attempt: PlaybackAttempt?) {
+        if (attempt == null || attempt !== latestAttempt) return
+        if (incumbentPresented && predecessorAttached()) establishedPlayback = true
+    }
+
+    /**
+     * The newest create is over. If the server left the playing session alone,
+     * describe that session again.
+     *
+     * Asked of the newest create, not of the newest attempt: a node failover
+     * begins an attempt on the same session and sends no create, so it would
+     * never settle this.
+     */
+    private fun restoreKeptIncumbent(requestVersion: Long) {
+        if (!stallGuard.isNewestRequest(requestVersion)) return
+        val kept = keptIncumbent ?: return
+        keptIncumbent = null
+        // A released or handed-over session is no longer the one named here.
+        if (sessionId != kept.session || !predecessorAttached()) return
+        encoder = kept.encoder
+        sessionIsVod = kept.isVod
+        startStatusPolling(kept.session)
+    }
+
+    private class KeptIncumbent(val session: String, val encoder: String?, val isVod: Boolean)
 
     /** A generation change: the faults about the old one stop being about anything. */
     private fun attachSurfaceGeneration() {
@@ -7251,6 +7632,9 @@ internal const val CREATE_RETRY_EXHAUSTED_SENTENCE =
  * position readout already run at.
  */
 internal const val SURFACE_EVIDENCE_INTERVAL_MS = 1_000L
+
+/** The reopen reason of [TunnelingRecovery]'s retry: the same recipe with tunnelling off. */
+internal const val UNTUNNELED_RETRY = "untunneled"
 
 /**
  * Whether this wait has crossed from supply into native presentation.

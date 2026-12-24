@@ -14,7 +14,7 @@ import re
 import subprocess
 import zipfile
 
-from validation import mirror_guard
+from validation import mirror_guard, recipe_pins
 from validation.main_preflight_adoption import (
     UNADOPTABLE, read_workflow, api_context, bind_event, commit_available, git, journal_key,
     reason, terminal_status,
@@ -23,6 +23,8 @@ from validation.python_unit_receipts import IntegrityError, atomic_json, bounded
 
 WORKFLOW = '.github/workflows/main-fast-lane.yml'
 JOB = 'fast web syntax gate'
+# The origin job's runs_on as Forgejo's jobs API reports it: web_compile runs on the
+# static `general` runners, because its tsc install cannot leave a Firecracker guest.
 RUNS_ON = ['self-hosted', 'Linux', 'X64', 'lab', 'general']
 COMMANDS = {
     'jsconfig-generated': ['node', 'tests/web/jsconfig-generated.test.js'],
@@ -34,46 +36,14 @@ WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa872
 # Reviewed Main ff74993e3 requested-lane producer, waiting on the structural
 # gate instead of preflight; its steps are unchanged. The full shared-workflow
 # and original-execution checks still bind receipt reuse.
-CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b387942'
-# The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
-# PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
-# PR #2179 changes only the android and android-release recipes.
-# PR #2195 adds only the cluster features test to web-unit-check.
-# PR #2203 adds the Activity cluster-path Node test to web-unit-check.
-# PR #2259 adds the Activity controls and Settings Maintenance Node tests to
-# web-unit-check, and the separate activity-browser-check target.
-# The Library channel stage fix adds only the separate
-# library-channel-stage-browser-check target.
-# PR #2318 adds the Marquee registry and contrast Node tests to
-# web-unit-check and the Marquee browser journey to the browser recipe.
-# The standalone storage and Store query changes add Rust checks.
-# The Store query-efficiency change adds only a cluster-wal-check run.
-# plurx#1988 renames the docker-up image helper to scripts/shared-image and
-# rewords its comment; no web command changes.
-# PR #2328 adds the Activity gap-fix Node test to web-unit-check.
-# PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
-# The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
-# library (`-p plurxd --lib` for `-p plurxd --bin plurxd`); no web command changes.
-# The plurxd-cluster crate (split C1) points the serving_fence exact runs of
-# cluster-wal-check at `-p plurxd-cluster --lib`; no web command changes.
-# HTTP extraction changes only the package for 64 cluster-wal-check tests.
-# Only build stamp comments changed in the Makefile.
-# The SQLite promotion adds `--features cluster` to the daemon unit recipes;
-# no web command changes.
-# Playback info adds its page-model Node test to web-unit-check and the
-# separate playback-info-browser-check target, whose fixture lives in a
-# private mktemp directory.
-# Playback info also runs android-test's Kotlin compiler out of process (one
-# GRADLE_OPTS line); no web command changes.
-# The HDR10+ delivered attribute adds tests/web/hdr10plus-delivered.test.js to
-# web-unit-check.
-# The standalone default build chooses the daemon variant in the docker and
-# docker-up recipes; no web command changes.
-# Season air dates add tests/web/season-air-dates.test.js to web-unit-check.
-MAKEFILE_SHA256 = '5032803e290170222196a077ae18ed78dedbd78149039e1c5b1c1ad4a13e144a'
+# #2779 moved it to the ci-fleet-plurx-light-v1 class, where it could not install tsc.
+# It is back on `general` with its earlier runs-on and options; the only other
+# difference from 38a5236165d8 is a comment. Steps unchanged.
+CURRENT_JOB_SHA256 = '5ad83d776316d19926dbf833b362e31d2bf733d2100b8bdda408499a47b81875'
+# `make web-unit-check` is pinned by recipe, not by file: validation/recipe_pins.py.
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
-# arbitrary older wrapper or a pass under the former Makefile inventory.
+# arbitrary older wrapper. The Makefile is a compared input, so its bytes match.
 PREDECESSOR_WRAPPER_BLOB = '639abdf4787d1a505743862752d9e1a1f744a466'
 PREDECESSOR_WRAPPER_SHA256 = 'cd9107838332418a6e2e8530a253bda30a2e9f81e4584e537c6c7a30faf5bb76'
 MAX_CANDIDATES = 16
@@ -112,8 +82,12 @@ def producer(commit, current):
     now = mirror_guard.strip(read_workflow(current, WORKFLOW, git))
     block = job_block(old, 'web_compile')
     digest = hashlib.sha256(block.encode()).hexdigest()
+    own = hashlib.sha256(recipe_pins.without_next_comment(block).encode()).hexdigest()
+    if own == CURRENT_JOB_SHA256:
+        digest = own
     require(digest in (LEGACY_JOB_SHA256, WRAPPED_JOB_SHA256, CURRENT_JOB_SHA256), 'Unknown web command producer')
-    require(hashlib.sha256(job_block(now, 'web_compile').encode()).hexdigest() == CURRENT_JOB_SHA256,
+    current_block = recipe_pins.without_next_comment(job_block(now, 'web_compile'))
+    require(hashlib.sha256(current_block.encode()).hexdigest() == CURRENT_JOB_SHA256,
             'Current web command environment/control flow changed')
     # Global env, defaults, permissions and the other producer jobs cannot
     # drift unnoticed while the workflow file is outside the unit closure.
@@ -143,7 +117,8 @@ def source_inputs(commit):
         mode, kind, oid = header.split()
         require(mode in ('100644', '100755') and kind == 'blob',
                 'Web source tree contains a symlink/submodule: ' + path)
-        if path in EXEMPT or path.startswith(('clients/apple/UITests/', 'tests/client-fixes.d/')):
+        if path in EXEMPT or path.startswith(
+                ('clients/apple/UITests/', 'tests/client-fixes.d/', recipe_pins.DIRECTORY + '/')):
             continue
         files[path] = (mode, kind, oid)
     return files
@@ -164,9 +139,9 @@ def unchanged_inputs(commit, current):
         require(pair == TRANSITIONS[path], 'Unreviewed web input transition: ' + path)
         transitions.append(path)
     for source in (commit, current):
-        require(hashlib.sha256(subprocess.check_output(
-            ['git', 'show', source + ':Makefile'], timeout=10)).hexdigest() == MAKEFILE_SHA256,
-            'Unknown web command inventory')
+        recipe_pins.require_reviewed_makefile(
+            subprocess.check_output(['git', 'show', source + ':Makefile'], timeout=10),
+            recipe_pins.WEB_RULES, 'Unknown web command inventory')
     def digest(files):
         return hashlib.sha256(json.dumps(sorted(files.items())).encode()).hexdigest()
     return {'original_input_digest': digest(old), 'current_input_digest': digest(now),

@@ -211,7 +211,7 @@ impl DvConversionStore for SqliteStore {
                         CASE WHEN LOWER(container) = 'mkv'
                                    AND dv_profile = 7
                                    AND dv_bl_compat_id IN (1, 6)
-                                   AND dv_el_present = 1 AND dv_rpu_present = 1
+                                   AND dv_el_present = 1 AND dv_rpu_present = 1 AND COALESCE(instr(probe_json, 'plurx_dv_layers_v1'), 0) = 0
                              THEN 1 ELSE 0 END
                    FROM files
                   WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))
@@ -232,7 +232,7 @@ impl DvConversionStore for SqliteStore {
                     "SELECT 1 FROM files
                       WHERE id = ?1 AND LOWER(container) = 'mkv' AND dv_profile = 7
                         AND dv_bl_compat_id IN (1, 6)
-                        AND dv_el_present = 1 AND dv_rpu_present = 1",
+                        AND dv_el_present = 1 AND dv_rpu_present = 1 AND COALESCE(instr(probe_json, 'plurx_dv_layers_v1'), 0) = 0",
                     [file_id],
                     |_| Ok(()),
                 )
@@ -259,7 +259,7 @@ impl DvConversionStore for SqliteStore {
                    JOIN settings s ON s.key = ?3
                   WHERE f.id = ?1 AND LOWER(f.container) = 'mkv' AND f.dv_profile = 7
                     AND f.dv_bl_compat_id IN (1, 6)
-                    AND f.dv_el_present = 1 AND f.dv_rpu_present = 1
+                    AND f.dv_el_present = 1 AND f.dv_rpu_present = 1 AND COALESCE(instr(f.probe_json, 'plurx_dv_layers_v1'), 0) = 0
                     AND json_valid(s.value) AND json_type(s.value) = 'object'
                     AND json_extract(s.value, '$.\"' || i.library_id || '\"')
                         IN ('manual', 'auto')
@@ -340,7 +340,7 @@ impl DvConversionStore for SqliteStore {
                     AND f.dv_profile = 7
                     AND f.dv_bl_compat_id IN (1, 6)
                     AND f.dv_el_present = 1
-                    AND f.dv_rpu_present = 1
+                    AND f.dv_rpu_present = 1 AND COALESCE(instr(f.probe_json, 'plurx_dv_layers_v1'), 0) = 0
                     AND (d.file_id IS NULL OR (?3 AND d.state = 'failed'))
                    ORDER BY CASE WHEN d.file_id IS NULL THEN 0 ELSE 1 END, f.id
                    LIMIT ?4
@@ -590,7 +590,7 @@ impl DvConversionStore for SqliteStore {
                                           AND f.dv_profile = 7
                                           AND f.dv_bl_compat_id IN (1, 6)
                                           AND f.dv_el_present = 1
-                                          AND f.dv_rpu_present = 1
+                                          AND f.dv_rpu_present = 1 AND COALESCE(instr(f.probe_json, 'plurx_dv_layers_v1'), 0) = 0
                                      THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN d.state = 'queued' THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN d.state = 'running' THEN 1 ELSE 0 END), 0),
@@ -627,7 +627,7 @@ impl DvConversionStore for SqliteStore {
                                           AND f.dv_profile = 7
                                           AND f.dv_bl_compat_id IN (1, 6)
                                           AND f.dv_el_present = 1
-                                          AND f.dv_rpu_present = 1
+                                          AND f.dv_rpu_present = 1 AND COALESCE(instr(f.probe_json, 'plurx_dv_layers_v1'), 0) = 0
                                      THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN d.state = 'queued' THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN d.state = 'running' THEN 1 ELSE 0 END), 0),
@@ -1858,6 +1858,12 @@ mod tests {
             // v166 adds the empty DV active-area table; the shared rewind
             // drops it before v165.
             "CREATE TABLE dv_active_area",
+            // v167 adds the unconfirmed binding and unproved core columns;
+            // the source-tail rewind drops them while nothing is unproved.
+            "ADD COLUMN unconfirmed",
+            // v168 adds only the maintenance indexes; the source-tail rewind
+            // drops them first.
+            "CREATE INDEX background_job_waiters_retry_due",
         ];
 
         assert!(

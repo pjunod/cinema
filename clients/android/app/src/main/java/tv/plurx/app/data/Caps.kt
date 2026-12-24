@@ -396,8 +396,6 @@ object Caps {
                                 (profileVideo?.areSizeAndRateSupported(width, height, cadence) ?: (profile == null)) &&
                                 admits(width, height, cadence)
                         }.getOrDefault(false)
-                        val primary = sizes.firstOrNull { supports(it, 30.0) } ?: return@levelLoop
-                        val constrainedAvc = profile == "constrainedbaseline" || profile == "constrainedhigh"
                         // Unlike a successful query at one cadence, the platform
                         // ranges supply an advertised maximum for this rectangle.
                         // Intersect the component and profile-level envelopes, lower
@@ -410,65 +408,81 @@ object Caps {
                                         video.getSupportedFrameRatesFor(size.first, size.second).upper,
                                         profileVideo.getSupportedFrameRatesFor(size.first, size.second).upper,
                                     )) { rate -> admits(size.first, size.second, rate) }
-                                    measuredDecoderFrameRate(upper, constrainedAvc) { cadence ->
+                                    measuredDecoderFrameRate(upper) { cadence ->
                                         supports(size, cadence)
                                     }
                                 }.getOrNull()
                             } else { null }
-                        fun limitFor(size: Pair<Int, Int>, rate: DecoderFrameRate?): VideoDecoderLimit =
+                        fun limitFor(size: Pair<Int, Int>, rate: DecoderFrameRate?, faster: Boolean): VideoDecoderLimit =
                             VideoDecoderLimit(
                                 codec = codec, maxHeight = size.second, hardwareAccelerated = hardware,
                                 profiles = profile?.let(::listOf).orEmpty(),
                                 maxWidth = widestAdmittedWidth(video, profileVideo, size,
                                     rate?.let { it.numerator.toDouble() / it.denominator } ?: 30.0, admits),
                                 maxFrameRate = rate,
+                                fasterRaster = faster,
                             )
                         // The width is measured for every level, mapped profile or
                         // not, rate or not: it bounds the rectangle this decoder
                         // admits (a 1920x1080 Constrained High level must not admit
                         // a 2592x1080 scope rung). Only the rate depends on a
                         // mapped profile.
-                        val primaryRate = measuredRate(primary)
-                        add(limitFor(primary, primaryRate))
-                        if (constrainedAvc) {
-                            // Coded size and cadence trade off inside a profile level.
-                            // Keep the widest verified raster for each common fast rate
-                            // when the primary rectangle cannot carry that rate.
-                            val primaryCadence = primaryRate?.let { it.numerator.toDouble() / it.denominator }
-                                ?: 30.0
-                            fasterConstrainedAvcSizes(sizes, primary, primaryCadence, ::supports)
-                                .forEach { size ->
-                                    measuredRate(size)?.let { rate ->
-                                        if (rate.numerator.toDouble() / rate.denominator > primaryCadence) {
-                                            add(limitFor(size, rate))
-                                        }
-                                    }
-                                }
+                        decoderLevelRectangles(sizes, ::supports, ::measuredRate).forEachIndexed { index, (size, rate) ->
+                            add(limitFor(size, rate, faster = index > 0))
                         }
                     }
                 }
             }
         }
 
+    /**
+     * The rectangles one decoder profile level claims: the largest that plays
+     * at 30 with its measured rate, then each smaller one that carries a
+     * common fast cadence the largest cannot.
+     *
+     * Coded size and cadence trade off inside a decoder, whatever the codec
+     * or profile: a component that vouches for 2160p30 and 1080p60 has its
+     * largest rectangle at 30, and a claim of that rectangle alone sends
+     * 1080p60 to a transcode. This takes no profile on purpose; the extra
+     * rectangles were once written for constrained AVC only. A level with no
+     * measured rate (an unmapped profile) claims one rectangle that admits
+     * any rate.
+     */
+    internal fun decoderLevelRectangles(
+        sizes: List<Pair<Int, Int>>,
+        supports: (Pair<Int, Int>, Double) -> Boolean,
+        measuredRate: (Pair<Int, Int>) -> DecoderFrameRate?,
+    ): List<Pair<Pair<Int, Int>, DecoderFrameRate?>> {
+        fun cadence(rate: DecoderFrameRate) = rate.numerator.toDouble() / rate.denominator
+        val primary = sizes.firstOrNull { supports(it, 30.0) } ?: return emptyList()
+        val primaryRate = measuredRate(primary) ?: return listOf(primary to null)
+        return listOf(primary to primaryRate) +
+            fasterConstrainedAvcSizes(sizes, primary, cadence(primaryRate), supports).mapNotNull { size ->
+                measuredRate(size)?.takeIf { cadence(it) > cadence(primaryRate) }?.let { size to it }
+            }
+    }
+
     internal fun measuredDecoderFrameRate(
         upper: Double,
-        retainStandardCadences: Boolean,
         supports: (Double) -> Boolean,
     ): DecoderFrameRate? {
         if (!upper.isFinite() || upper <= 0.0 || upper > 1000.0) return null
         val floor = DecoderFrameRate(kotlin.math.floor(upper * 1000.0).toInt(), 1000)
-        val standard = if (retainStandardCadences) {
-            // Rounding 60000/1001 to thousandths understates a decoder
-            // whose exact limit is the broadcast cadence.
+        // Rounding 60000/1001 to thousandths understates a decoder whose
+        // exact limit is the broadcast cadence, for any codec or profile.
+        val standard =
             listOf(DecoderFrameRate(60_000, 1001), DecoderFrameRate(30_000, 1001), DecoderFrameRate(24_000, 1001))
-        } else {
-            emptyList()
-        }
         return (standard + floor)
             .filter { it.numerator > 0 && supports(it.numerator.toDouble() / it.denominator) }
             .maxByOrNull { it.numerator.toDouble() / it.denominator }
     }
 
+    /**
+     * The smaller probe sizes worth a decoder entry of their own: for each
+     * common fast cadence the primary rectangle cannot carry, the largest
+     * smaller size that carries it. It serves every codec and profile; the
+     * name is from its first use and is an anchor in `tests/client-fixes.toml`.
+     */
     internal fun fasterConstrainedAvcSizes(
         sizes: List<Pair<Int, Int>>,
         primary: Pair<Int, Int>,

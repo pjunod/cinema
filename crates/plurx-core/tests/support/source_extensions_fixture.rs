@@ -1718,7 +1718,7 @@ pub(crate) const TRANSLATION_FIXTURE_SHAPE_SQL: &str = "SELECT name,sql FROM sql
 
 pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)> {
     assert!(
-        version <= 5,
+        version <= 6,
         "only published translation shapes are recognized"
     );
     let expected = rusqlite::Connection::open_in_memory().expect("translation shape witness");
@@ -1761,6 +1761,13 @@ pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)>
                 "../../src/store/subtitle_translation_provisional.sql"
             ))
             .expect("published translation provisional proof extension");
+    }
+    if version >= 6 {
+        expected
+            .execute_batch(include_str!(
+                "../../src/store/subtitle_translation_unconfirmed.sql"
+            ))
+            .expect("published translation unconfirmed binding extension");
     }
     translation_shape(&expected)
 }
@@ -1894,10 +1901,70 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the v168 queue maintenance indexes. Indexes hold no data, so the
+/// rewind discards nothing.
+fn rewind_maintenance_indexes_to_v167(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("maintenance index ordinal");
+    if version != 168 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP INDEX background_job_waiters_retry_due;
+         DROP INDEX background_job_waiters_receipt_due;
+         DROP INDEX background_job_waiters_settled_at;
+         DROP INDEX background_job_waiters_delivery;
+         DROP INDEX background_jobs_retry_due;
+         DROP INDEX background_jobs_settled_at;
+         PRAGMA user_version=167;",
+    )
+    .expect("rewind the queue maintenance indexes");
+}
+
+/// Step v167 (unconfirmed AI subtitle source bindings) back to v166. Only a
+/// catalogue whose every binding and core is confirmed can rewind: neither an
+/// unconfirmed binding nor an unproved core has a v166 form.
+fn rewind_confirmed_bindings_to_v166(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("unconfirmed binding ordinal");
+    if version != 167 {
+        return;
+    }
+    let unconfirmed: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM subtitle_translation_source_bindings WHERE unconfirmed IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("unconfirmed binding rows");
+    assert_eq!(
+        unconfirmed, 0,
+        "unconfirmed source bindings cannot be discarded"
+    );
+    let unproved: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM subtitle_translation_segments WHERE unproved_boot IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("unproved core rows");
+    assert_eq!(unproved, 0, "unproved cores cannot be discarded");
+    conn.execute_batch(
+        "DROP INDEX subtitle_translation_segments_unproved;
+         ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot;
+         ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_node;
+         ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
+         PRAGMA user_version=166;",
+    )
+    .expect("rewind unconfirmed source binding schema");
+}
+
 /// Remove the v166 Dolby Vision active-area table and its file trigger from a
 /// historical Store fixture. An outcome cannot be rewound, so the fixture
 /// must hold none.
-pub(super) fn rewind_empty_dv_active_area_to_v165(conn: &rusqlite::Connection) {
+fn rewind_empty_dv_active_area_to_v165(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("active-area ordinal");
@@ -1946,9 +2013,15 @@ fn rewind_subtitle_indexes_to_v162(conn: &rusqlite::Connection) {
         .expect("rewind the subtitle scheduling indexes");
 }
 
-/// Remove the empty native identity extension from a historical Store fixture.
+/// Remove the empty native identity extension from a historical Store
+/// fixture, after the newer unconfirmed binding columns and subtitle indexes.
 pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
-    within_fixture_savepoint(conn, || rewind_subtitle_indexes_to_v162(conn));
+    within_fixture_savepoint(conn, || {
+        rewind_maintenance_indexes_to_v167(conn);
+        rewind_confirmed_bindings_to_v166(conn);
+        rewind_empty_dv_active_area_to_v165(conn);
+        rewind_subtitle_indexes_to_v162(conn);
+    });
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("native identity ordinal");
@@ -1971,10 +2044,10 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: the DV active-area table
-    // (v166) is the newest, then the waiter consumer index (v165) and the
-    // subtitle scheduling indexes (v164, v163) with native identity (v162),
-    // then DVR paging (v161) and dispatch (v160), the Activity
+    // Rewind appended extensions in reverse order: the queue maintenance
+    // indexes (v168), unconfirmed bindings (v167), the DV active-area table (v166), the waiter consumer index
+    // (v165), the subtitle scheduling indexes (v164, v163), native identity
+    // (v162), then DVR paging (v161) and dispatch (v160), the Activity
     // later-run indexes (v159), then terminal history sweep version 2 (v158),
     // then provisional subtitle source proofs (v157), then F+ retention by key
     // (v156), then the terminal history sweep (v155), then the apply-path
@@ -1985,7 +2058,6 @@ fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
     // The v152 ordinal with the per-job view exists only inside this
     // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
-        rewind_empty_dv_active_area_to_v165(conn);
         rewind_empty_native_identity_to_v161(conn);
         rewind_dispatch_to_v159(conn);
         rewind_later_run_indexes_to_v158(conn);

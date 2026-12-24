@@ -115,7 +115,7 @@ jobs:
         with:
           builder: ${{ steps.media-builder.outputs.name }}
           context: .
-          file: Dockerfile.media-runtime
+          file: docker/Dockerfile.media-runtime
           target: linux-dolby-package-export
           platforms: linux/amd64
           outputs: type=tar,dest=linux-dolby-export.tar
@@ -130,7 +130,7 @@ jobs:
         with:
           builder: ${{ steps.media-builder.outputs.name }}
           context: .
-          file: Dockerfile.media-runtime
+          file: docker/Dockerfile.media-runtime
           target: ${{ matrix.arch == 'amd64' && inputs.audited_amd64 && 'runtime-assets-dolby-amd64' || 'media-runtime' }}
           build-contexts: ${{ matrix.arch == 'amd64' && inputs.audited_amd64 && 'linux-dolby-package=./linux-dolby-export/package' || '' }}
           platforms: linux/${{ matrix.arch }}
@@ -147,7 +147,7 @@ jobs:
         with:
           builder: ${{ steps.media-builder.outputs.name }}
           context: .
-          file: Dockerfile.media-runtime
+          file: docker/Dockerfile.media-runtime
           target: dv-processing-dependencies
           platforms: linux/${{ matrix.arch }}
           provenance: false

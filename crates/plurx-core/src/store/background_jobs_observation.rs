@@ -101,7 +101,8 @@ FROM (
     CASE WHEN held.owner_kind='playback' THEN 0 WHEN {live} THEN 1 ELSE 0 END AS live_demand,
     COALESCE(attempt.started_at_ms, analysis_attempt.started_at_ms, held.started_at_ms) AS started_at_ms,
     held.expires_at_ms AS lease_expires_at_ms,
-    CASE WHEN held.phase='paused' THEN 'source_paused'
+    CASE WHEN held.owner_kind='lease' AND held.phase='paused' THEN 'idle_read'
+      WHEN held.phase='paused' THEN 'source_paused'
       WHEN held.expires_at_ms<=json_extract($1,'$.now_ms') THEN 'cleanup_pending'
       WHEN held.owner_kind='playback' THEN held.phase
       WHEN held.owner_kind='analysis' THEN analysis_attempt.phase
@@ -422,9 +423,8 @@ impl GroupState {
 /// or all background work, is draining. Over the admission body `$body`.
 /// Only an admission that would create a job asks (joining live work is not
 /// new work), and a request a viewer waits on (urgent priority, a playback
-/// consumer, or an admission marked `viewer_waited` because a viewer asked
-/// for it and attaches its waiter after) is never declined, as a pause never
-/// holds one up.
+/// consumer, or an admission marked `viewer_waited`, which commits with the
+/// viewer's own waiter) is never declined, as a pause never holds one up.
 macro_rules! job_draining_sql {
     ($body:literal, $kind:literal) => {
         concat!(
@@ -554,7 +554,28 @@ pub struct KindAttemptWindow {
     pub last: Option<FinishedAttempt>,
     #[serde(default)]
     pub nodes: Vec<String>,
+    /// What the succeeded jobs found; only `library_scan` has it.
+    #[serde(default)]
+    pub scan: Option<ScanTotals>,
 }
+
+/// What the library scans in the window recorded, summed from their durable
+/// request results. `jobs` is how many jobs those results cover: a retired
+/// request takes its result with it, and at most [`SCAN_TOTALS_JOBS`] jobs are
+/// read, so the sums describe every scan only when `jobs` equals the kind's
+/// `succeeded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanTotals {
+    pub jobs: i64,
+    pub added: i64,
+    pub updated: i64,
+    pub unchanged: i64,
+    pub removed: i64,
+}
+
+/// The most finished scans one overview read sums (each result can hold up to
+/// [`super::background_jobs_library::MAX_LIBRARY_RESULT_BYTES`]).
+pub(super) const SCAN_TOTALS_JOBS: i64 = 64;
 
 /// Retained failures of one kind and last error code that no later run has
 /// superseded (see [`later_run_ctes`]).
@@ -663,7 +684,8 @@ pub struct CauseActivity {
 }
 
 /// A kind's terminal attempts in the last [`JOB_FINISHED_WINDOW_MS`].
-/// `last` is the newest (its job, node and duration).
+/// `last` is the newest (its job, node and duration). `scan` is set only when
+/// it covers every succeeded job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FinishedActivity {
     pub group: &'static str,
@@ -675,6 +697,7 @@ pub struct FinishedActivity {
     pub last_ms: Option<i64>,
     pub nodes: Vec<String>,
     pub last: Option<FinishedAttempt>,
+    pub scan: Option<ScanTotals>,
 }
 
 /// The overview's server-side arithmetic over [`JobOverviewObservation`].
@@ -757,6 +780,7 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
                 last_ms,
                 nodes: row.nodes.clone(),
                 last: row.last.clone(),
+                scan: row.scan.filter(|scan| scan.jobs == row.succeeded),
             });
         }
     }
@@ -941,6 +965,45 @@ FROM background_job_attempts attempt JOIN background_jobs job ON job.id = attemp
 WHERE attempt.finished_at_ms > json_extract($1, '$.finished_after_ms')
   AND attempt.finished_at_ms <= json_extract($1, '$.now_ms')
 GROUP BY job.kind ORDER BY job.kind LIMIT 128
+"#;
+
+/// What the newest succeeded library scans in the window recorded; see
+/// [`ScanTotals`]. Requests that shared one scan each hold a copy of its
+/// result, so equal results for the same input count once; a targeted request
+/// for another path, or scanned again later, holds its own. Changes add up
+/// across scans, but unchanged files are a state: scanning a library twice
+/// does not double them, so each path counts its newest result, and a full
+/// scan's stands for every path in its library. Overlapping targeted paths
+/// (a show and one of its seasons, or a symlink) still count separately.
+pub(super) const SCAN_TOTALS_SQL: &str = r#"
+WITH finished AS (
+  SELECT attempt.job_id FROM background_job_attempts attempt JOIN background_jobs job ON job.id = attempt.job_id
+  WHERE attempt.finished_at_ms > json_extract($1, '$.finished_after_ms')
+    AND attempt.finished_at_ms <= json_extract($1, '$.now_ms')
+    AND attempt.outcome = 'succeeded' AND job.kind = 'library_scan'
+  ORDER BY attempt.finished_at_ms DESC, attempt.job_id DESC LIMIT json_extract($1, '$.scan_jobs')
+), reports AS (
+  SELECT request.job_id AS job_id, request.library_id AS library_id,
+    json_extract(request.input_json, '$.kind') AS kind,
+    rtrim(json_extract(request.input_json, '$.path'), '/') AS path,
+    json_extract(request.result_json, '$.scan.report') AS report,
+    MAX(request.completed_at_ms) AS completed_at_ms
+  FROM finished JOIN background_library_requests request ON request.job_id = finished.job_id
+  WHERE json_extract(request.result_json, '$.outcome') = 'completed'
+  GROUP BY 1, 2, 3, 4, 5
+), ranked AS (
+  SELECT job_id, kind, report,
+    ROW_NUMBER() OVER (PARTITION BY library_id, kind, path ORDER BY completed_at_ms DESC, job_id DESC, report) AS age,
+    MAX(kind = 'full') OVER (PARTITION BY library_id) AS has_full
+  FROM reports
+)
+SELECT json_object('jobs', COUNT(DISTINCT job_id),
+    'added', COALESCE(SUM(json_extract(report, '$.added')), 0),
+    'updated', COALESCE(SUM(json_extract(report, '$.updated')), 0),
+    'unchanged', COALESCE(SUM(CASE WHEN age = 1 AND (kind = 'full' OR NOT has_full)
+      THEN json_extract(report, '$.unchanged') END), 0),
+    'removed', COALESCE(SUM(json_extract(report, '$.removed_files')), 0)) AS result_json
+FROM ranked
 "#;
 
 /// The indexes the later-run lookups seek on: SQLite migration v157, and on

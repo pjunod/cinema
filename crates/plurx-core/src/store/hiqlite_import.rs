@@ -973,6 +973,8 @@ const TABLES: &[TablePlan] = &[
             "end_ms",
             "accepted_revision",
             "created_at_ms",
+            "unproved_node",
+            "unproved_boot",
         ],
         order_by: "asset_id, core_index",
         minimum_schema: 112,
@@ -3063,6 +3065,18 @@ impl HiqliteAuthStore {
             }
         }
 
+        // The files insert trigger noted every imported file as freshly
+        // published. An import publishes nothing: the discovery backlog walk
+        // covers these files, and a real scan after the import must not queue
+        // behind the whole library.
+        self.client()
+            .execute(
+                "import_sqlite_backup_inner",
+                "DELETE FROM fragment_index_fresh_r1 WHERE true",
+                params!(),
+            )
+            .await?;
+
         use super::adaptive_resource_attempts::dvr_capture_custody as custody;
         if metadata.empty_modern_dvr_custody {
             // The verified source proved zero outstanding grants. The incoming
@@ -3189,6 +3203,28 @@ impl HiqliteAuthStore {
                     .execute("import_sqlite_backup_inner", *sql, params!())
                     .await?;
             }
+        }
+        if schema_version >= super::subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA {
+            // Source bindings are never imported, so no boot can confirm a
+            // core published under an unconfirmed one. Discard exactly those
+            // cores after parity, as the sweep discards a dead boot's, and
+            // keep their assets, keys and proved cores.
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| {
+                    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+                });
+            // One transaction, so accounting, ranges and cores move together
+            // (a failed import is discarded with its incoming target anyway).
+            let body = serde_json::json!({ "now_ms": now_ms }).to_string();
+            super::background_jobs::QueueSql::queue_transaction(
+                self,
+                super::subtitle_translation_publication::discard_imported_unproved()
+                    .into_iter()
+                    .map(|sql| (sql, body.clone()))
+                    .collect(),
+            )
+            .await?;
         }
         if schema_version < super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
             // A read-only backup predates the SQLite migration that ended legacy
@@ -3652,25 +3688,25 @@ fn open_validated_source(
     {
         // The private native v158 has the published v157 proofs, the version-1
         // history sweep and no later-run indexes: project it as v157.
-        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        super::subtitle_translation_schema::verify_sqlite_at(&source, schema_version)?;
         schema_version - 1
     } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION
         && super::SqliteStore::is_native_preview_v160(&source)?
     {
         // The private native v160 has the published v159 indexes and no
         // command dispatch catalogue: project it as v159.
-        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        super::subtitle_translation_schema::verify_sqlite_at(&source, schema_version)?;
         schema_version - 1
     } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION
         && super::SqliteStore::is_native_preview_v161(&source)?
     {
         // The private native v161 has the published v160 dispatch catalogue
         // and no DVR airing page index: project it as v160.
-        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        super::subtitle_translation_schema::verify_sqlite_at(&source, schema_version)?;
         schema_version - 1
     } else {
         if schema_version >= provisional_version {
-            super::subtitle_translation_schema::verify_sqlite(&source)?;
+            super::subtitle_translation_schema::verify_sqlite_at(&source, schema_version)?;
         }
         schema_version
     };
@@ -4187,6 +4223,13 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
                 && *column == "promoted_sha256"
                 && schema_version < super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA
             {
+                "NULL".to_owned()
+            } else if table.name == "subtitle_translation_segments"
+                && (*column == "unproved_node" || *column == "unproved_boot")
+                && schema_version < super::subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA
+            {
+                // Every core before the unconfirmed binding was published
+                // under a complete hash.
                 "NULL".to_owned()
             } else if table.name == "watch_state" && *column == "manual_revision" && schema_version < 101 {
                 "0".to_owned()

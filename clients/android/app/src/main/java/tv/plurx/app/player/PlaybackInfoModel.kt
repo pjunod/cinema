@@ -121,6 +121,8 @@ internal data class PlaybackInfoDetails(
     val playerAudio: String? = null,
     /** The output route as the device reports it ("HDMI · 8 ch"). */
     val deviceAudio: String? = null,
+    /** This app's qualifier on that route, drawn under it, never inside the value. */
+    val deviceAudioNote: String? = null,
     val deliveredAudio: tv.plurx.app.data.DeliveredAudio? = null,
     /** Track name or "Off"; null when the player has not said. */
     val subtitles: String? = null,
@@ -224,7 +226,7 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
         "frame_comparison" -> null to null
         "aspect_comparison" -> (if (live?.shapeDiffers == true) "The sent shape differs from the source" else null) to null
         "stream_format" -> sent?.video?.let { video -> sentCodecLabel(video.codec?.value, video.profile?.value) } to null
-        "device_audio" -> details.deviceAudio to null
+        "device_audio" -> details.deviceAudio to details.deviceAudioNote
         "delivered_audio" -> details.deliveredAudio?.summary to details.deliveredAudio?.reason
         "dynamic_range" -> tv.plurx.app.data.Hdr10PlusDelivery.grade(details.renderedRange, details.deliveredHdr10Plus)
             ?.let(::dynamicRangeLabel) to details.toneMapNote
@@ -305,7 +307,7 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
 
 internal enum class InfoTone { Plain, Muted, Changed, Ok, Warn, Bad, Info }
 
-internal enum class InfoGlyph { Play, Pause, Clock, Warning, Check, Swap, Download, Error }
+internal enum class InfoGlyph { Play, Pause, Clock, Warning, Info, Check, Swap, Download, Error }
 
 /** A glyph and its word, so status is never colour alone (reference §2). */
 /** A status word and its mark; [note] is drawn under the value on the line that shows it. */
@@ -426,7 +428,9 @@ internal fun buildPlaybackInfo(details: PlaybackInfoDetails): PlaybackInfo {
         audio?.group?.let { add(it) }
         listOfNotNull(
             v("decode_audio")?.let { InfoLine.Pair("Selected track", it, fields = listOf("decode_audio")) },
-            v("device_audio")?.let { InfoLine.Pair("Output route", it, "Reported by the device", fields = listOf("device_audio")) },
+            v("device_audio")?.let {
+                InfoLine.Pair("Output route", it, listOfNotNull("Reported by the device", n("device_audio")).joinToString("\n"), fields = listOf("device_audio"))
+            },
         ).takeIf { it.isNotEmpty() }?.let { add(InfoGroup("Player", it)) }
         listOfNotNull(
             v("subtitles")?.let { InfoLine.Pair("Track", it, fields = listOf("subtitles")) },
@@ -596,11 +600,11 @@ internal fun phaseStatus(details: PlaybackInfoDetails): InfoStatus = when (detai
     InfoPhase.Failed -> InfoStatus("Failed", InfoGlyph.Error, InfoTone.Bad)
 }
 
-/** The badge's glyph and colour role for each method word (design §3.1: ok, info, warn, ok). */
+/** The badge's glyph and colour role for each method word (design §3.1: ok, info, info, ok), as [tv.plurx.app.ui.PlaybackMethodBadge] draws them. */
 internal fun methodStatus(method: InfoMethod): InfoStatus = when (method) {
     InfoMethod.DirectPlay -> InfoStatus(method.label, InfoGlyph.Check, InfoTone.Ok)
     InfoMethod.DirectStream -> InfoStatus(method.label, InfoGlyph.Swap, InfoTone.Info)
-    InfoMethod.Transcode -> InfoStatus(method.label, InfoGlyph.Warning, InfoTone.Warn)
+    InfoMethod.Transcode -> InfoStatus(method.label, InfoGlyph.Info, InfoTone.Info)
     InfoMethod.Offline -> InfoStatus(method.label, InfoGlyph.Download, InfoTone.Ok)
 }
 
@@ -853,6 +857,14 @@ internal fun dataAvailability(details: PlaybackInfoDetails): List<kotlin.Pair<St
         add("Sent stream" to "Not reported by the server for this session")
     }
     if (details.statusFailed) add("Server status" to "The last request failed")
+    // Only after a switch: without one these readings do not exist at all, and
+    // while its window is still open they are pending, not missing (§2.7).
+    details.preparedSwitch?.takeIf { it.settled }?.let { switch ->
+        listOf("switch_frames" to switch.frames, "switch_audio" to switch.audio, "switch_visible_in" to switch.visibleIn)
+            .map { (id, value) -> PlaybackInfoFieldsById.getValue(id) to value }
+            .filter { (field, value) -> value == null && kind in field.appliesTo }
+            .forEach { (field, _) -> add(field.label to "Not measured at this switch") }
+    }
     if (kind == SessionKind.Transcode && methodReason(details) == null) add("Reason" to "The server gave none")
     if (kind == SessionKind.LiveTv) {
         val live = details.live
@@ -892,7 +904,8 @@ internal fun playbackInfoReport(
         appendLine()
         appendLine(page.label)
         pageRows.forEach { row ->
-            append(row.label).append(": ").append(row.value)
+            // One line a row: the surface history is drawn on several.
+            append(row.label).append(": ").append(row.value?.replace("\n", "  |  "))
             row.note?.let { append(" (").append(it.replace('\n', ' ')).append(')') }
             appendLine()
         }

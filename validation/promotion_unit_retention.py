@@ -21,6 +21,9 @@ COHORTS = {'rust': {'core', 'daemon', 'workspace-contracts'},
            'android_jvm': {'jvm'}, 'android_device': {'device'},
            'web_preflight': {'node-contracts'}}
 PROTOCOL_PATHS = {
+    'validation/recipe_pins.py',
+    'tests/validation/test_recipe_pins.py',
+    'docs/ci/RECIPE-PINS.md',
     'validation/ci_scope.py',
     'tests/validation/test_runner.py',
     'validation/native_receipts.py',
@@ -40,7 +43,7 @@ PROTOCOL_PATHS = {
     'CHANGELOG.md',
     'tests/playback/rolling-producer-owners.toml',
     'tests/client-fixes.toml',
-    'verification/durable-jobs/mapping.json',
+    'formal/durable-jobs/mapping.json',
     '.github/workflows/main-fast-lane.yml',
     'validation/lane_request.py',
     'tests/validation/test_lane_request.py',
@@ -57,6 +60,7 @@ PROTOCOL_PATHS = {
     'tests/operations/test_codec_hdr_score.py',
     'tests/operations/test_contracts.py',
     'STATUS.md',
+    'docs/status/STATUS.md',
     'docs/features/PROJECT-BACKLOG.md',
     'docs/performance/HDR-REFERENCE-SCORING.md',
     'validation/nonrust_unit_cohort.py',
@@ -89,6 +93,11 @@ PROTOCOL_PATHS = {
     # Receipt adoption machinery decides what runs, not what a unit proves.
     'validation/main_preflight_adoption.py', 'validation/main_unit_receipts.py',
 }
+RECIPE_PIN_PATH = re.compile(r'validation/recipe-pins/[A-Za-z0-9_.-]+/[a-z0-9_-]+\.(?:sha256|independent)')
+
+
+def is_protocol_path(path):
+    return path in PROTOCOL_PATHS or RECIPE_PIN_PATH.fullmatch(path) is not None
 DIGEST = re.compile(r'[0-9a-f]{64}')
 RETIRED_DAEMON = {
     'source': 'e52f1e3603a0d805db0f8acb6edca8eb883b1ea6',
@@ -563,8 +572,7 @@ def validate(document, candidate, source=git_bytes, differences=changed, *, sele
     if document['version'] == 2:
         r.require(frozen == candidate, 'Command adoption binds the exact candidate')
         document = expanded_document(document, selected_pr=selected_pr)
-    protocol_paths = set(PROTOCOL_PATHS)
-    r.require(differences(frozen, candidate) <= protocol_paths,
+    r.require(all(map(is_protocol_path, differences(frozen, candidate))),
               'Candidate changed beyond reviewed retention protocol')
     adopted = {}
     for lane, suites in document['lanes'].items():
@@ -634,7 +642,7 @@ def validate(document, candidate, source=git_bytes, differences=changed, *, sele
                               and manifest['source_commit'] == prior and manifest['candidate'] == frozen,
                               'Shared applicability manifest source or candidate differs')
                     changes = manifest['changes']
-                paths = differences(prior, frozen) - protocol_paths
+                paths = {path for path in differences(prior, frozen) if not is_protocol_path(path)}
                 r.require(isinstance(changes, dict) and set(changes) == paths,
                           'Unclassified changed unit inputs')
                 invalidated = set()

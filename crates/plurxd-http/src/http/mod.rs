@@ -92,6 +92,7 @@ mod reading;
 pub(crate) mod remote;
 mod scan;
 pub(crate) mod scan_identity;
+pub(crate) mod scrub_previews;
 pub(crate) mod shared_artwork;
 pub(crate) mod shared_captions;
 pub(crate) mod shared_library;
@@ -568,6 +569,10 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/images/{filename}"
         | "/api/v1/files/{id}/chapters/{index}/thumb"
         | "/api/v1/shared/imports/{import}/files/{locator}/chapters/{index}/thumb"
+        | "/api/v1/files/{id}/scrub-previews"
+        | "/api/v1/files/{id}/scrub-previews/{generation}/{sheet}"
+        | "/api/v1/shared/imports/{import}/files/{locator}/scrub-previews"
+        | "/api/v1/shared/imports/{import}/files/{locator}/scrub-previews/{generation}/{sheet}"
         | "/api/v1/shared/imports/{import}/files/{locator}/hls/sessions"
         | "/api/v1/shared/imports/{import}/files/{locator}/playback" => 3,
 
@@ -817,6 +822,8 @@ fn http_route_group(path: &str) -> usize {
         | "/internal/media/cache-copy/{recipe}/{digest}/{object}"
         | "/internal/media/fragment-index/{cache_key}"
         | "/internal/media/copy-index-v3/{source_key}/{blob_sha256}"
+        | "/internal/media/scrub-previews/{file_id}"
+        | "/internal/media/scrub-previews/{file_id}/{generation}/{sheet}"
         | "/internal/media/subtitle-source/{file_id}/{ordinal}/{format}" => 7,
         crate::diagnostics::PEER_PATH
         | internal_activity::PATH
@@ -1802,6 +1809,14 @@ pub fn router(state: AppState) -> Router {
             "/files/{id}/chapters/{index}/thumb",
             get(chapter_thumbs::serve),
         )
+        .route(
+            "/files/{id}/scrub-previews",
+            get(playback_handoffs::scoped_scrub_manifest),
+        )
+        .route(
+            "/files/{id}/scrub-previews/{generation}/{sheet}",
+            get(playback_handoffs::scoped_scrub_sheet),
+        )
         .route("/dv-conversions", get(dv_disk::status))
         .route("/files/{id}/preparation", get(preparation::status))
         .route(
@@ -2736,6 +2751,14 @@ pub fn router(state: AppState) -> Router {
             get(internal_media::subtitle_source),
         )
         .route(
+            "/internal/media/scrub-previews/{file_id}",
+            get(scrub_previews::peer_manifest),
+        )
+        .route(
+            "/internal/media/scrub-previews/{file_id}/{generation}/{sheet}",
+            get(scrub_previews::peer_sheet),
+        )
+        .route(
             crate::media_sessions::START_PATH,
             post(internal_media_sessions::start).layer(DefaultBodyLimit::max(
                 crate::media_sessions::MAX_CONTROL_REQUEST_BYTES,
@@ -3116,6 +3139,7 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
                     && ordinal.parse::<i64>().is_ok_and(|value| value >= 0))
             });
     if (method == Method::GET && transcode_copies::route_eligible(path))
+        || (method == Method::GET && scrub_previews::peer_route_eligible(path))
         || fragment_index_read
         || copy_index_read
         || subtitle_source_read
@@ -3190,6 +3214,8 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
             segments.as_slice(),
             ["api", "v1", "files", _, "subs", _]
                 | ["api", "v1", "files", _, "subs", _, "overlay.json"]
+                | ["api", "v1", "files", _, "scrub-previews"]
+                | ["api", "v1", "files", _, "scrub-previews", _, _]
                 // A replica read of the durable outcome. A miss enqueues the
                 // levels job with a store write, which a learner's hiqlite
                 // client sends to the leader over its client stream
@@ -3381,8 +3407,21 @@ async fn root_dispatch(
 }
 
 /// Liveness: the process is up. Never touches storage.
-async fn healthz() -> &'static str {
-    "ok\n"
+async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
+    let status = state.system.decode_probe_identity.status();
+    let mut response = "ok\n".into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-plurx-ffprobe-identity",
+        HeaderValue::from_static(status.state),
+    );
+    if let Some(reason) = status.reason {
+        headers.insert(
+            "x-plurx-ffprobe-identity-reason",
+            HeaderValue::from_static(reason),
+        );
+    }
+    response
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

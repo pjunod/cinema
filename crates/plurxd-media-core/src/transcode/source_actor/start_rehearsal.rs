@@ -118,6 +118,12 @@ fn refuse(class: SourceWorkerError, reason: impl Into<String>) -> Refusal {
     }
 }
 
+/// The head's own init failed normalization. The start answers unsupported
+/// here: nothing a rescan of the file reads differently.
+fn head_begin_refusal(error: crate::copy_normalization::CopyNormalizationError) -> Refusal {
+    refuse(SourceWorkerError::Unsupported, error.to_string())
+}
+
 /// The reads of one rehearsal: unmetered while its background turn stands,
 /// refused once playback wants the node.
 struct TurnBudget {
@@ -475,7 +481,7 @@ impl TranscodeManager {
                 census.raw_canonical_init.clone(),
                 census.raw_av_init.clone(),
             )
-            .map_err(|error| refuse(E::RescanRequired, error.to_string()))?;
+            .map_err(head_begin_refusal)?;
         report.stage = "growing.copy_head_caps";
         if let Ok(facts) = plurx_core::fmp4::copy_video_sample_entry_facts(head.canonical_init()) {
             report.head = Some(head_facts(&facts));
@@ -531,6 +537,23 @@ impl TranscodeManager {
 mod tests {
     use super::*;
 
+    /// A copy head whose own init fails normalization is reported with the
+    /// class a viewer's start answers. It was reported as a rescan, which
+    /// reads the same bytes again.
+    #[test]
+    fn a_head_that_fails_normalization_is_not_reported_as_a_rescan() {
+        use crate::copy_normalization::CopyNormalizationError;
+        for error in [
+            CopyNormalizationError::ContractChanged,
+            CopyNormalizationError::Init("no hvcC".to_owned()),
+        ] {
+            let reason = error.to_string();
+            let refusal = head_begin_refusal(error);
+            assert_eq!(refusal.class, SourceWorkerError::Unsupported);
+            assert_eq!(refusal.reason, reason);
+        }
+    }
+
     /// A census this run measured is the same JSON value, under the same
     /// key, that the store records for a start, and the stored probe's other
     /// keys survive the graft.
@@ -546,6 +569,7 @@ mod tests {
             samples: 7,
             differing: 6,
             index_attempts: 0,
+            reader: 0,
         };
         let grafted = graft_census(stored, &census).expect("a grafted probe");
         let document: serde_json::Value = serde_json::from_str(&grafted).expect("probe JSON");
