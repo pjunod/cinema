@@ -12,6 +12,8 @@ mod physical;
 #[cfg(test)]
 mod quarantine_tests;
 #[cfg(unix)]
+mod soundtrack_receipt;
+#[cfg(unix)]
 pub mod truehd_artifact;
 #[cfg(unix)]
 pub mod truehd_work;
