@@ -256,12 +256,11 @@ const STATEMENT_KEYWORDS: [&str; 5] = ["UPDATE", "INSERT", "SELECT", "DELETE", "
 /// forbidden — it has to be looked at, and this number updated, which is what
 /// stops a whole statement from disappearing behind an interpolation.
 ///
-/// The ten today, each spliced into a host this census or its composition regression judges:
+/// The nine in these files, each spliced into a host this census or its composition regression judges:
 /// `hiqlite_media.rs`'s two `GENRE` predicates (into the item count and the
 /// item page), `hiqlite_durable.rs`'s two membership tombstone arms (into the
 /// offline-package insert, once per arm), and `hiqlite.rs`'s
-/// `CANONICAL_SETTINGS_GENERATION_PREDICATE`, `hiqlite_library_channels.rs`'s
-/// completed-request guard, and `hiqlite_publication.rs`'s artwork-repair
+/// `CANONICAL_SETTINGS_GENERATION_PREDICATE`, and `hiqlite_publication.rs`'s artwork-repair
 /// exclusion, plus `hiqlite_sessions.rs`'s `LocalSessionSql::existing_user`
 /// predicate, expanded through the actual finite helper at each host call.
 /// The remaining two are `hiqlite_media.rs`'s reconcile GUARD and its generated
@@ -288,7 +287,7 @@ const STATEMENT_KEYWORDS: [&str; 5] = ["UPDATE", "INSERT", "SELECT", "DELETE", "
 // `trial_domain::closed_hold_purge()`, a placeholder-free helper the scanner
 // cannot expand; the guard introduces `$1` then `$2`, so the composed
 // statement binds in order.
-const EXPECTED_FRAGMENTS: usize = 11;
+const EXPECTED_FRAGMENTS: usize = 10;
 
 /// One Rust string literal, with its escapes decoded.
 #[derive(Clone)]
@@ -2349,13 +2348,16 @@ fn is_sqlite_candidate(text: &str) -> bool {
 // 106 -> 107: media::files_missing_audio_equivalence (audio equivalence pass)
 // prepares its ?1/?2 page SELECT, then binds exactly [after_id, limit] in the
 // following query_map call, the same shape as its files_missing_* siblings.
-// 107 -> 108: media::video_files_before (scrub preview sweep) prepares its
+// 107 -> 106: due_watched prepares the shared watch_signal::CLAIM_SQL, which
+// the scanner does not read; the store contract claims through it on both
+// backends.
+// 106 -> 107: media::video_files_before (scrub preview sweep) prepares its
 // ?1/?2 page SELECT, then binds exactly [before_id, limit] in the following
 // query_map call, the same shape as its files_missing_* siblings.
-// 108 -> 109: analysis_history's CTE is now a censused helper, so its page
+// 107 -> 108: analysis_history's CTE is now a censused helper, so its page
 // query is judged at all; before, the imported constant hid it. It prepares
 // ?1..?9 and binds exactly nine values in the following query_map call.
-const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 109;
+const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 108;
 
 #[test]
 fn every_sqlite_placeholder_and_local_binding_arity_is_valid() {

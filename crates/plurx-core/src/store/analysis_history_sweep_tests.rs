@@ -883,7 +883,7 @@ fn history_for_a_removed_node_is_not_protected_past_the_age_gate() {
 /// work and every ordinary row, and ends with a fresh database's triggers.
 #[test]
 fn upgrading_version_2_trims_stored_repeats_and_matches_a_fresh_database() {
-    const V3_STEP: usize = 169;
+    const V3_STEP: usize = 175;
     assert_eq!(MIGRATIONS[V3_STEP - 1], MIGRATION_V3);
     let conn = SqliteStore::open_migrated_through(V3_STEP - 1).expect("version 2");
     assert_eq!(

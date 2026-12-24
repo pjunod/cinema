@@ -1864,7 +1864,26 @@ mod tests {
             // v168 adds only the maintenance indexes; the source-tail rewind
             // drops them first.
             "CREATE INDEX background_job_waiters_retry_due",
-            // v169 adds the history sweep's version 3 rules; the source-tail
+            // v169 installs the watch signals. The shared native-identity
+            // rewind removes their triggers, indexes, empty counter and
+            // columns first.
+            "CREATE TABLE IF NOT EXISTS watched_seq",
+            // v170 adds the binge-plan tables. The shared watch-signal rewind
+            // removes them, their trigger and the outbox columns first.
+            "CREATE TABLE IF NOT EXISTS binge_plan_show",
+            // v171 replaces three watch-signal triggers and adds the
+            // user-delete leave. The shared binge rewind steps it back first.
+            "CREATE TRIGGER IF NOT EXISTS watch_signal_user_leave",
+            // v172 adds the queued-join table. The shared watch-signal v2
+            // rewind steps it back first.
+            "CREATE TABLE IF NOT EXISTS binge_join_queued",
+            // v173 adds the start intents. The shared binge v2 rewind steps
+            // it back first.
+            "CREATE TABLE IF NOT EXISTS binge_start_intent",
+            // v174 replaces two watch-signal triggers. The shared binge v3
+            // rewind steps it back first.
+            "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, 3)",
+            // v175 adds the history sweep's version 3 rules; the source-tail
             // rewind restores the version-2 trigger and marker.
             "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 3)",
         ];

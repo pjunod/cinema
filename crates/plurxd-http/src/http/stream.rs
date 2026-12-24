@@ -39,14 +39,30 @@ pub(crate) use crate::admission::relay_lifetime::RelayLifetime;
 #[cfg(target_os = "linux")]
 pub(crate) use crate::admission::relay_lifetime::{protect_body, ProtectedOriginalWork};
 
+/// How long a remux start waits for a finite trial it has preempted: the
+/// adoption allowance, the cleanup a trial had to show to qualify, and half a
+/// second of slack. Neither part is enforced on a running trial, so a slower
+/// one still ends in a refusal. The shared five-second queue wait would not
+/// fit: a client gives a seek eight seconds to show a picture, and the
+/// media-origin probe, the source open and the first fragment all come after
+/// this wait.
 #[cfg(target_os = "linux")]
-fn try_acquire_protected_original(
+pub(crate) const PROGRESSIVE_TRIAL_YIELD_WAIT: std::time::Duration =
+    plurx_core::resource_policy::LOCAL_TRIAL_ADOPTION_ALLOWANCE
+        .saturating_add(plurx_core::resource_policy::LOCAL_TRIAL_CLEANUP_BOUND)
+        .saturating_add(std::time::Duration::from_millis(500));
+
+/// Register this remux as protected playback, waiting out a finite trial that
+/// is yielding to it. Dropping the wait unregisters the lane.
+#[cfg(target_os = "linux")]
+async fn acquire_protected_original(
     state: &AppState,
 ) -> Result<std::sync::Arc<ProtectedOriginalWork>, ApiError> {
     let lane = state
         .transcode
         .admissions()
-        .try_acquire_protected_playback_lane()
+        .acquire_protected_playback_lane(std::time::Instant::now() + PROGRESSIVE_TRIAL_YIELD_WAIT)
+        .await
         .map_err(|reason| ApiError::ServiceUnavailable(reason.into()))?;
     Ok(ProtectedOriginalWork::new(lane))
 }
@@ -436,7 +452,8 @@ fn delivery_plan(
 
 /// Enhancement facts for original-file delivery, before any HLS session exists.
 /// Direct play sends the source unchanged: only a preserved, profile-matching
-/// Dolby Vision delivery with a probed RPU can claim dynamic metadata. Session
+/// Dolby Vision delivery with a probed RPU describes its metadata, as rows
+/// with no active badge (a badge is the server's own work). Session
 /// routes publish their own facts after their actual processing plan is known.
 fn direct_enhancement(
     file: &MediaFile,
@@ -1749,22 +1766,18 @@ async fn decision_for_file(
         container_default_audio,
         whole_file_only,
     );
+    let dv_hdr_processing = plurx_core::store::stored_switch(
+        state
+            .applied
+            .setting(plurx_core::store::keys::DV_HDR_PROCESSING)
+            .await?
+            .as_deref(),
+        false,
+    );
     // A viewer who asked for the HDR10 base asked for the title's own
     // pictures, which the processed (re-encoded) route would replace.
     let processed_hdr10 = !q.compatible_hdr_base
-        && apply_processed_hdr10(
-            &mut decision,
-            &file,
-            q.caps_v2.as_ref(),
-            plurx_core::store::stored_switch(
-                state
-                    .applied
-                    .setting(plurx_core::store::keys::DV_HDR_PROCESSING)
-                    .await?
-                    .as_deref(),
-                false,
-            ),
-        );
+        && apply_processed_hdr10(&mut decision, &file, q.caps_v2.as_ref(), dv_hdr_processing);
     // Subtitle burn and an explicit non-default track can change the method
     // after the pure decision ran. Resolve audio again against that final
     // method. The legacy bool intentionally keeps its old compatibility
@@ -1839,6 +1852,7 @@ async fn decision_for_file(
                     true,
                     caps.plays_split_av(),
                 ),
+                dv_hdr_processing,
             )
         })
         .transpose()
@@ -2817,7 +2831,7 @@ async fn serve_stream_mp4(
         ));
     }
     #[cfg(target_os = "linux")]
-    let protection = try_acquire_protected_original(&state)?;
+    let protection = acquire_protected_original(&state).await?;
     #[cfg(target_os = "linux")]
     let probe_json = {
         let keeper: std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =

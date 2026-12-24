@@ -1588,7 +1588,7 @@ impl DeviceProof {
     }
 
     /// Whether a caller would run the probe now.
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fn due(&self) -> bool {
         self.settled().is_none() && self.probe.try_lock().is_ok()
     }
