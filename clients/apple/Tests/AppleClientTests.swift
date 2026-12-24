@@ -12900,6 +12900,39 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(surface.pgsOverlayNodeCount, 0)
     }
 
+    /// A cue that finished playing must show again when the viewer seeks back
+    /// into it, so its visibility animation outlives its own interval.
+    @MainActor
+    func testPGSOverlayCueStaysScheduledAfterItsIntervalForASeekBack() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 2, height: 2), format: format).image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        }
+        let object = PGSOverlayObject(image: "overlay", x: 0, y: 0, width: 2, height: 2)
+        let cue = PGSOverlayCue(id: "c1", startMs: 10_000, endMs: 12_000,
+                                canvasWidth: 1920, canvasHeight: 1080, objects: [object])
+        let window = PGSOverlayWindow(
+            revision: 1, generation: String(repeating: "a", count: 64), baseMs: 9_000,
+            sourceRange: 9_000..<20_000,
+            cues: [PGSOverlayRenderableCue(cue: cue, objects: [
+                PGSOverlayRenderableObject(object: object, image: try XCTUnwrap(image.cgImage))
+            ])]
+        )
+        let item = AVPlayerItem(url: URL(string: "https://example.invalid/seek.mp4")!)
+        let surface = PlayerSurfaceView(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        surface.applyPGSOverlay(window, to: item)
+        let synchronized = try XCTUnwrap(surface.layer.sublayers?.compactMap { $0 as? AVSynchronizedLayer }.first)
+        let node = try XCTUnwrap(synchronized.sublayers?.first)
+        let visibility = try XCTUnwrap(node.animation(forKey: "pgs-visibility"))
+        XCTAssertFalse(visibility.isRemovedOnCompletion)
+        XCTAssertEqual(visibility.fillMode, .removed)
+        XCTAssertEqual(visibility.beginTime - AVCoreAnimationBeginTimeAtZero, 1, accuracy: 0.0001)
+        XCTAssertEqual(visibility.duration, 2, accuracy: 0.0001)
+        XCTAssertEqual(node.opacity, 0)
+    }
+
     // MARK: - Detail-screen track facts and pre-play selection (#288)
 
     /// Criterion 1: every subtitle track is listed with language, format, and
