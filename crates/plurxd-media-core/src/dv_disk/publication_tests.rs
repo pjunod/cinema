@@ -587,13 +587,13 @@ async fn a_refused_exclusive_rename_moves_neither_film() {
     let conversion = Conversion::new(true).await;
     let loss = CancellationToken::new();
     assert_eq!(
-        exclusive_rename_refused(&conversion.file, &loss).await,
-        Ok(false)
+        how_films_move(&conversion.file, &loss).await,
+        Ok(FilmMoves::ByRename)
     );
     let refused = RefusedExclusiveRenames::below(conversion.source.parent().expect("folder"));
     assert_eq!(
-        exclusive_rename_refused(&conversion.file, &loss).await,
-        Ok(true)
+        how_films_move(&conversion.file, &loss).await,
+        Ok(FilmMoves::Refused)
     );
     assert!(conversion.publish().await.is_err());
     assert_eq!(
@@ -735,4 +735,275 @@ async fn a_finished_orphaned_scratch_is_removed() {
         conversion.remove_orphan_scratch().await.expect(case);
         assert!(!conversion.paths.directory.exists(), "{case}");
     }
+}
+
+const OTHER_NODE: &str = "another node";
+
+/// The library folder refuses exclusive renames, and has links.
+struct ByLinks {
+    filesystem: LinkingFilesystem,
+    _refused: RefusedExclusiveRenames,
+}
+
+impl Conversion {
+    fn by_links(&self) -> ByLinks {
+        let folder = self.source.parent().expect("folder");
+        ByLinks {
+            filesystem: LinkingFilesystem::below(folder),
+            _refused: RefusedExclusiveRenames::below(folder),
+        }
+    }
+
+    async fn publish_until(&self, loss: &CancellationToken) -> Result<PublicationOutcome, String> {
+        let capacity = test_capacity(4).await;
+        publish_verified(&capacity, &self.file, TEST_NODE_ID, loss, self.bytes).await
+    }
+
+    /// What the worker of another node does with the row.
+    async fn take_over(&self) -> Result<PublicationOutcome, String> {
+        let loss = CancellationToken::new();
+        let capacity = test_capacity(4).await;
+        finish_interrupted_move(&self.file, &loss).await?;
+        return_unpublished_original(&self.file, OTHER_NODE, &loss).await?;
+        let recovered =
+            recover_published(&capacity, &self.file, OTHER_NODE, self.bytes, &loss).await;
+        if recovered.is_ok() {
+            return recovered;
+        }
+        verify_existing(&capacity, &self.file, OTHER_NODE, &loss, None, self.bytes).await?;
+        publish_verified(&capacity, &self.file, OTHER_NODE, &loss, self.bytes).await
+    }
+
+    /// Every file with the original's bytes, wherever it is.
+    fn originals(&self) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for folder in [self._root.path(), &self.paths.directory] {
+            for entry in std::fs::read_dir(folder).into_iter().flatten() {
+                let path = entry.expect("entry").path();
+                if path.is_file() && std::fs::read(&path).expect("read") == self.original {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+}
+
+#[tokio::test]
+async fn a_film_is_replaced_by_links_where_exclusive_renames_are_refused() {
+    let conversion = Conversion::new(true).await;
+    let _by_links = conversion.by_links();
+    assert_eq!(
+        how_films_move(&conversion.file, &CancellationToken::new()).await,
+        Ok(FilmMoves::ByLinks)
+    );
+    let outcome = conversion.publish().await.expect("published");
+    // Its scratch is gone, and with it every other name of either film.
+    conversion.finish(true, outcome, "by links").await;
+    for path in [&conversion.source, &conversion.paths.retained_original] {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::metadata(path).expect("film").nlink(), 1);
+    }
+}
+
+/// The first node stops after any step of any move, and another finishes.
+#[tokio::test]
+async fn another_node_finishes_a_move_by_links_that_stopped_anywhere() {
+    let mut stops = 0;
+    for step in 0.. {
+        let conversion = Conversion::new(true).await;
+        let by_links = conversion.by_links();
+        let loss = CancellationToken::new();
+        by_links.filesystem.stop_after(step, &loss);
+        let _ = conversion.publish_until(&loss).await;
+        if !by_links.filesystem.take_over() {
+            break;
+        }
+        stops += 1;
+        let case = format!("stopped at step {step}");
+        assert!(!conversion.originals().is_empty(), "{case}");
+        let outcome = conversion.take_over().await.expect(&case);
+        conversion.finish(true, outcome, &case).await;
+    }
+    assert!(stops >= 15, "{stops}");
+}
+
+#[tokio::test]
+async fn another_node_finishes_a_rollback_by_links_that_stopped_anywhere() {
+    let mut stops = 0;
+    for step in 0.. {
+        let conversion = Conversion::new(true).await;
+        let by_links = conversion.by_links();
+        conversion.publish().await.expect("published");
+        let mut context =
+            publication_context(&conversion.paths, &conversion.file, conversion.bytes)
+                .await
+                .expect("context");
+        let loss = CancellationToken::new();
+        by_links.filesystem.stop_after(step, &loss);
+        let reason = "its check failed".to_owned();
+        let _ = rollback_published(&conversion.file, &mut context, &loss, reason).await;
+        let stopped = by_links.filesystem.take_over();
+        let case = format!("stopped at step {step}");
+        if stopped {
+            stops += 1;
+            assert!(!conversion.originals().is_empty(), "{case}");
+            assert!(matches!(
+                conversion.take_over().await.expect(&case),
+                PublicationOutcome::SafelyRolledBack { .. }
+            ));
+        }
+        cleanup_after_failure(&conversion.file, &CancellationToken::new()).await;
+        assert_eq!(
+            std::fs::read(&conversion.source).expect("film"),
+            conversion.original,
+            "{case}"
+        );
+        assert_eq!(conversion.folder(), ["movie.mkv"], "{case}");
+        if !stopped {
+            break;
+        }
+    }
+    assert!(stops >= 15, "{stops}");
+}
+
+/// The next node's client answers from its cache: a name that is gone is still
+/// there and is the original, or a name that is there is not. Whatever it then
+/// does, and it also tries to clean up, the original stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_outdated_answer_costs_the_original() {
+    enum Answer {
+        TheOriginal,
+        Nothing,
+    }
+    use Answer::*;
+    let cases = [
+        ("film", TheOriginal, false),
+        ("film", TheOriginal, true),
+        ("film", Nothing, true),
+        ("staged", TheOriginal, true),
+        ("staged", Nothing, true),
+        ("retained", TheOriginal, false),
+        ("retained", TheOriginal, true),
+    ];
+    let cases = cases.map(|(name, answer, listings)| {
+        tokio::spawn(async move {
+            for step in 0.. {
+                let conversion = Conversion::new(true).await;
+                let by_links = conversion.by_links();
+                let loss = CancellationToken::new();
+                by_links.filesystem.stop_after(step, &loss);
+                let _ = conversion.publish_until(&loss).await;
+                let stopped = by_links.filesystem.take_over();
+                let path = match name {
+                    "film" => &conversion.source,
+                    "staged" => &conversion.paths.staged_original,
+                    _ => &conversion.paths.retained_original,
+                };
+                // Beside every other name, so that only a link of it is found.
+                let now = conversion.originals()[0].clone();
+                let now = matches!(answer, TheOriginal).then_some(now.as_path());
+                by_links.filesystem.remember(path, now, listings);
+                let case = format!("{name}, step {step}, listings {listings}");
+                let none = CancellationToken::new();
+                let _ = finish_interrupted_move(&conversion.file, &none).await;
+                assert!(!conversion.originals().is_empty(), "{case}: finished");
+                cleanup_after_failure(&conversion.file, &none).await;
+                cleanup_after_commit(&conversion.file, OTHER_NODE, &none).await;
+                assert!(!conversion.originals().is_empty(), "{case}: cleaned");
+                let _ = return_unpublished_original(&conversion.file, OTHER_NODE, &none).await;
+                cleanup_after_failure(&conversion.file, &none).await;
+                assert!(!conversion.originals().is_empty(), "{case}: returned");
+                if !stopped {
+                    break;
+                }
+            }
+        })
+    });
+    for case in cases {
+        case.await.expect("case");
+    }
+}
+
+/// A parked name is deleted only if the server counts another link, and the
+/// library has it under the film's or the original's name.
+#[tokio::test]
+async fn a_parked_original_is_deleted_only_beside_another_name_in_the_library() {
+    for (case, elsewhere, listings) in [
+        ("the last link", false, true),
+        ("only linked from elsewhere", true, false),
+    ] {
+        let conversion = Conversion::new(true).await;
+        let by_links = conversion.by_links();
+        conversion.publish().await.expect("published");
+        let retained = &conversion.paths.retained_original;
+        let elsewhere_path = conversion._root.path().join("elsewhere");
+        if elsewhere {
+            std::fs::hard_link(retained, &elsewhere_path).expect("link");
+        }
+        std::fs::remove_file(retained).expect("removed by the user");
+        let parked = |conversion: &Conversion| {
+            let mut parked = conversion.originals();
+            parked.retain(|path| path.starts_with(&conversion.paths.directory));
+            parked
+        };
+        let one = parked(&conversion)[0].clone();
+        for extra in &parked(&conversion)[1..] {
+            std::fs::remove_file(extra).expect("only one is left");
+        }
+        by_links.filesystem.remember(retained, Some(&one), listings);
+        cleanup_after_commit(&conversion.file, OTHER_NODE, &CancellationToken::new()).await;
+        assert_eq!(parked(&conversion), [one], "{case}");
+        // The user wanted it gone: it stays here until somebody removes it.
+        by_links.filesystem.forget();
+        cleanup_after_commit(&conversion.file, OTHER_NODE, &CancellationToken::new()).await;
+        assert_eq!(parked(&conversion).len(), 1, "{case}");
+        // Nor does a node delete it that has exclusive renames.
+        drop(by_links);
+        cleanup_after_commit(&conversion.file, OTHER_NODE, &CancellationToken::new()).await;
+        assert_eq!(parked(&conversion).len(), 1, "{case}");
+    }
+}
+
+/// The cache still leads to the original, but the user has put a new film there.
+#[tokio::test]
+async fn a_film_put_there_during_a_move_by_links_is_put_back() {
+    let conversion = Conversion::new(true).await;
+    let by_links = conversion.by_links();
+    let loss = CancellationToken::new();
+    // The film has its second name, and still its first.
+    by_links.filesystem.stop_after(1, &loss);
+    let _ = conversion.publish_until(&loss).await;
+    assert!(by_links.filesystem.take_over());
+    assert_eq!(conversion.originals().len(), 2);
+    std::fs::remove_file(&conversion.source).expect("removed");
+    std::fs::write(&conversion.source, b"a new film").expect("new film");
+    let staged = &conversion.paths.staged_original;
+    by_links
+        .filesystem
+        .remember(&conversion.source, Some(staged), false);
+
+    let error = finish_interrupted_move(&conversion.file, &CancellationToken::new())
+        .await
+        .expect_err("replaced");
+    assert!(error.contains("put back"), "{error}");
+    assert_eq!(
+        std::fs::read(&conversion.source).expect("film"),
+        b"a new film"
+    );
+    assert_eq!(std::fs::read(staged).expect("staged"), conversion.original);
+}
+
+/// Two names of one film are a move only if a move was recorded.
+#[tokio::test]
+async fn equal_inodes_without_a_record_are_left_alone() {
+    let conversion = Conversion::new(true).await;
+    let _by_links = conversion.by_links();
+    std::fs::hard_link(&conversion.source, &conversion.paths.staged_original).expect("link");
+    finish_interrupted_move(&conversion.file, &CancellationToken::new())
+        .await
+        .expect("nothing to finish");
+    assert_eq!(conversion.originals().len(), 2);
+    cleanup_after_failure(&conversion.file, &CancellationToken::new()).await;
+    assert_eq!(conversion.originals().len(), 2);
 }

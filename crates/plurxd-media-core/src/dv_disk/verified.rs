@@ -366,6 +366,10 @@ async fn original_seen_or_recorded(
     if let Some(original) = original_in_scratch(paths, &scratch.directory).await? {
         return Ok(Some(format!("the original is at {}", original.display())));
     }
+    #[cfg(unix)]
+    if let Some(why) = link_move::unsettled(&scratch.directory).await? {
+        return Ok(Some(why));
+    }
     let owner = &scratch.owner;
     // An older manifest does not say whether its rollback was completed.
     let staged = owner.staged.unwrap_or(owner.rollback_reason.is_some());
@@ -392,6 +396,10 @@ pub(super) async fn orphan_may_hold_original(
         .await?
         .is_some()
     {
+        return Ok(Some(why));
+    }
+    #[cfg(unix)]
+    if link_move::unsettled(&scratch.directory).await?.is_some() {
         return Ok(Some(why));
     }
     let folder = open_parent(source, "media source").await?;

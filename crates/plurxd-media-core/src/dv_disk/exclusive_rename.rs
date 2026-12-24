@@ -19,7 +19,7 @@ fn now_ms() -> i64 {
 }
 
 #[cfg(unix)]
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     role: &'static str,
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Result<T, String> {
@@ -71,22 +71,43 @@ pub async fn film_filesystem(file: &MediaFile) -> Result<u64, String> {
     }
 }
 
-/// Whether this library's filesystem refuses a rename that never replaces a
-/// name, which every step of a publication needs. An empty file of our own
+/// How a film can get another name without ever replacing one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilmMoves {
+    ByRename,
+    /// By a link and a parked name; see [`link_move`]. The original is always
+    /// kept then: its deletion relies on the exclusive rename.
+    ByLinks,
+    Refused,
+}
+
+/// Whether an operation failed because the filesystem does not have it.
+#[cfg(unix)]
+pub(super) fn is_refusal(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+        )
+}
+
+/// How films move on this library's filesystem, which every step of a
+/// publication needs. An empty file of our own
 /// makes the film's way: from its folder into the working directory and back.
 /// Before a conversion has one, an empty directory stands in for it. No film
 /// is moved or read. The caller holds the file's lease.
 #[cfg(unix)]
-pub async fn exclusive_rename_refused(
+pub async fn how_films_move(
     file: &MediaFile,
     loss: &CancellationToken,
-) -> Result<bool, String> {
+) -> Result<FilmMoves, String> {
     let paths = ConversionPaths::for_file(file)?;
     let folder = open_parent(&file.path, "media source").await?;
     let scratch = require_owned_scratch(&paths, file, None).await.ok();
     if loss.is_cancelled() {
         return Err("conversion lease was lost before asking for an exclusive rename".to_owned());
     }
+    let film = path_child_name(&file.path, "media source")?;
     blocking("checking for exclusive renames", move || {
         let folder = folder.raw_fd();
         let outside = CString::new(format!("{}.probe", paths.directory_name))?;
@@ -114,34 +135,42 @@ pub async fn exclusive_rename_refused(
             back.then_some(())
                 .ok_or_else(|| io::Error::other("another file has the name of the empty one"))
         });
+        let answer = match answer {
+            Err(error) if is_refusal(&error) => {
+                if link_move::applies(folder, &error)?
+                    && link_move::probe(folder, &outside, directory, &inside, &CString::new(film)?)?
+                {
+                    Ok(FilmMoves::ByLinks)
+                } else {
+                    Ok(FilmMoves::Refused)
+                }
+            }
+            answer => answer.map(|()| FilmMoves::ByRename),
+        };
         unlink_if_present(directory, &inside, 0)?;
         unlink_if_present(folder, &outside, 0)?;
         if scratch.is_none() {
             unlink_if_present(folder, &stand_in, libc::AT_REMOVEDIR)?;
         }
-        match answer {
-            Ok(()) => Ok(false),
-            Err(error)
-                if error.kind() == io::ErrorKind::Unsupported
-                    || matches!(
-                        error.raw_os_error(),
-                        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
-                    ) =>
-            {
-                Ok(true)
-            }
-            Err(error) => Err(error),
-        }
+        answer
     })
     .await
 }
 
 #[cfg(not(unix))]
-pub async fn exclusive_rename_refused(
+pub async fn how_films_move(
     _file: &MediaFile,
     _loss: &CancellationToken,
-) -> Result<bool, String> {
-    Ok(false)
+) -> Result<FilmMoves, String> {
+    Ok(FilmMoves::ByRename)
+}
+
+#[cfg(not(unix))]
+pub async fn finish_interrupted_move(
+    _file: &MediaFile,
+    _loss: &CancellationToken,
+) -> Result<(), String> {
+    Ok(())
 }
 
 fn rehearsal_name(paths: &ConversionPaths) -> String {
@@ -287,6 +316,8 @@ pub(super) async fn undo_placement(
 pub async fn drop_large_files(file: &MediaFile, loss: &CancellationToken) -> Result<(), String> {
     let paths = ConversionPaths::for_file(file)?;
     let scratch = require_owned_scratch(&paths, file, None).await?;
+    #[cfg(unix)]
+    link_move::drop_parked(&paths, file, &scratch, loss).await?;
     if let Some(why) = may_hold_original(&paths, file, &scratch).await? {
         return Err(format!("the working files are kept: {why}"));
     }
@@ -296,17 +327,7 @@ pub async fn drop_large_files(file: &MediaFile, loss: &CancellationToken) -> Res
     }
     #[cfg(unix)]
     blocking("freeing the working files", move || {
-        for name in [
-            "BL_RPU.hevc",
-            "BL_RPU.p81.hevc",
-            "RPU.bin",
-            "RPU.timeline",
-            "RPU.fitted.bin",
-            "replacement.verify.hevc",
-            "replacement.verify.rpu",
-            "replacement.mkv",
-            FAILED_PUBLISHED_FILE,
-        ] {
+        for name in link_move::DERIVED {
             unlink_if_present(directory.raw_fd(), &CString::new(name)?, 0)?;
         }
         Ok(())

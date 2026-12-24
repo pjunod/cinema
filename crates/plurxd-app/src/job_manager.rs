@@ -65,6 +65,7 @@ use crate::transcode::{PretranscodeProduceOutcome, TranscodeManager};
 use crate::analysis_progress::{dv_title_stage, AnalysisProgressSink};
 use crate::clock::clock_ms;
 use crate::copy_analysis::{LeaseEvent, LeaseEventSink, LeaseHeartbeat};
+use crate::dv_disk::FilmMoves;
 #[cfg(test)]
 use crate::playback_viewer_demand::PlaybackViewerDemand;
 #[cfg(test)]
@@ -3936,12 +3937,18 @@ impl JobManager {
             return Ok(false);
         }
         // Another node may reach these films over another mount, and have begun
-        // what this one can neither finish nor undo.
-        if !crate::dv_disk::verified_conversion(file).await?.untouched
-            && self.exclusive_renames_refused(file, loss).await?
-        {
-            return Err(DV_HELD_BEGUN_ELSEWHERE.to_owned());
+        // what this one can neither finish nor undo. Moves by links never
+        // delete an original, so they cannot finish that choice either.
+        let begun = crate::dv_disk::verified_conversion(file).await?;
+        if !begun.untouched {
+            match self.how_dv_films_move(file, loss).await? {
+                FilmMoves::ByRename => {}
+                FilmMoves::ByLinks if begun.keep_original => {}
+                FilmMoves::ByLinks => return Err(DV_HELD_DISCARD_BEGUN.to_owned()),
+                FilmMoves::Refused => return Err(DV_HELD_BEGUN_ELSEWHERE.to_owned()),
+            }
         }
+        crate::dv_disk::finish_interrupted_move(file, loss).await?;
         let returned = crate::dv_disk::return_unpublished_original(file, node_id, loss).await?;
         if crate::dv_disk::replacement_is_lost(file, node_id, returned, loss).await? {
             let reason = "the finished replacement disappeared before it was published; the film is at its path";
@@ -3985,7 +3992,9 @@ impl JobManager {
                 return Ok(false);
             }
             if !keep_original
-                && (!conversion.publication_checked || self.dv_disk_keep_original().await)
+                && (!conversion.publication_checked
+                    || self.dv_disk_keep_original().await
+                    || self.how_dv_films_move(file, loss).await? != FilmMoves::ByRename)
             {
                 crate::dv_disk::keep_verified_original(file, loss).await?;
                 keep_original = true;
@@ -4026,10 +4035,10 @@ impl JobManager {
         if refusal.is_some() {
             return Ok(refusal);
         }
-        Ok(self
-            .exclusive_renames_refused(file, loss)
-            .await?
-            .then(|| DV_HELD_WITHOUT_EXCLUSIVE_RENAME.to_owned()))
+        Ok(
+            (self.how_dv_films_move(file, loss).await? == FilmMoves::Refused)
+                .then(|| DV_HELD_WITHOUT_EXCLUSIVE_RENAME.to_owned()),
+        )
     }
 
     /// Whether the film's filesystem refused an exclusive rename within the
@@ -4042,23 +4051,23 @@ impl JobManager {
             .is_some_and(|asked| asked.elapsed() < DV_REFUSAL_REST)
     }
 
-    async fn exclusive_renames_refused(
+    async fn how_dv_films_move(
         &self,
         file: &MediaFile,
         loss: &CancellationToken,
-    ) -> Result<bool, String> {
+    ) -> Result<FilmMoves, String> {
         let filesystem = crate::dv_disk::film_filesystem(file).await?;
         if self.dv_refusal_is_known(filesystem) {
-            return Ok(true);
+            return Ok(FilmMoves::Refused);
         }
-        let refused = crate::dv_disk::exclusive_rename_refused(file, loss).await?;
+        let moves = crate::dv_disk::how_films_move(file, loss).await?;
         let mut refusing = self.dv_disk_refusing.lock().expect("refusing filesystems");
-        if refused {
+        if moves == FilmMoves::Refused {
             refusing.insert(filesystem, Instant::now());
         } else {
             refusing.remove(&filesystem);
         }
-        Ok(refused)
+        Ok(moves)
     }
 
     /// Whether a row already says that its filesystem refuses the move, and
@@ -4108,9 +4117,9 @@ impl JobManager {
             return false;
         }
         let loss = lease.loss_token();
-        let reason = match self.exclusive_renames_refused(&file, &loss).await {
-            Ok(false) => None,
-            Ok(true) => Some(DV_NOT_STARTED_WITHOUT_EXCLUSIVE_RENAME.to_owned()),
+        let reason = match self.how_dv_films_move(&file, &loss).await {
+            Ok(FilmMoves::Refused) => Some(DV_NOT_STARTED_WITHOUT_EXCLUSIVE_RENAME.to_owned()),
+            Ok(_) => None,
             Err(error) => Some(format!("Not started: {error}")),
         };
         if ledger.error != reason && !loss.is_cancelled() {
@@ -13813,7 +13822,7 @@ const DV_HELD_WHILE_OFF: &str = "Finished, but not published: the library's Dolb
 
 /// Why a verified conversion waits on a filesystem that cannot refuse to
 /// replace a name.
-const DV_HELD_WITHOUT_EXCLUSIVE_RENAME: &str = "Finished, but not published: this library's filesystem refuses renames that never replace a file, and publishing there is not supported yet. The film is untouched, and the finished replacement is kept in its working directory";
+const DV_HELD_WITHOUT_EXCLUSIVE_RENAME: &str = "Finished, but not published: this library's filesystem refuses renames that never replace a file, and also the links that could stand in for them. The film is untouched, and the finished replacement is kept in its working directory";
 
 /// How long a filesystem that refused an exclusive rename is not asked again.
 const DV_REFUSAL_REST: Duration = Duration::from_secs(60 * 60);
@@ -13821,9 +13830,11 @@ const DV_REFUSAL_REST: Duration = Duration::from_secs(60 * 60);
 /// How the reasons begin that hold a conversion which has moved nothing.
 const DV_HELD_UNMOVED: &str = "Finished, but not published";
 
-const DV_NOT_STARTED_WITHOUT_EXCLUSIVE_RENAME: &str = "Not started: this library's filesystem refuses renames that never replace a file, so the converted film could not be published. The film is untouched. The conversion starts by itself once the filesystem allows them";
+const DV_NOT_STARTED_WITHOUT_EXCLUSIVE_RENAME: &str = "Not started: this library's filesystem refuses renames that never replace a file, and also the links that could stand in for them, so the converted film could not be published. The film is untouched. The conversion starts by itself once the filesystem allows either";
 
 const DV_HELD_BEGUN_ELSEWHERE: &str = "Publishing has begun, but this node's mount of the library refuses renames that never replace a file. It continues on another node, or here once the mount allows them";
+
+const DV_HELD_DISCARD_BEGUN: &str = "Publishing has begun without keeping the original, but this node's mount of the library refuses renames that never replace a file, and without them an original is never deleted. It continues on another node";
 
 const DV_FIT_SUPERSEDED: &str = "the F+ fit or helper this replacement was made with is not shown to be current; retry the conversion";
 

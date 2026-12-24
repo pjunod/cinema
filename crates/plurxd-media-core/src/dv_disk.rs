@@ -6,6 +6,8 @@
 
 mod capacity;
 mod exclusive_rename;
+#[cfg(unix)]
+mod link_move;
 #[path = "dv_disk_refit.rs"]
 mod refit;
 mod verified;
@@ -16,10 +18,14 @@ use capacity::{
     MKVMERGE_THREADS, TITLE_SCANNER_THREADS, WORKER_THREADS,
 };
 pub use capacity::{ConversionError, DvDiskCapacity, ToolDemand};
+#[cfg(not(unix))]
+pub use exclusive_rename::finish_interrupted_move;
 pub use exclusive_rename::{
-    drop_large_files, exclusive_rename_refused, film_filesystem, publication_refusal,
+    drop_large_files, film_filesystem, how_films_move, publication_refusal, FilmMoves,
 };
 use exclusive_rename::{return_rehearsed_replacement, undo_placement, PublicationRefusal};
+#[cfg(unix)]
+pub use link_move::finish_interrupted_move;
 pub use verified::{
     held_original, keep_verified_original, replaced_after_rollback, replacement_is_lost,
     return_unpublished_original, rolled_back_film, verified_conversion, verified_source_change,
@@ -2212,6 +2218,10 @@ async fn child_identity(
 }
 
 async fn child_exists(directory: &SecureDirectory, name: &str) -> Result<bool, String> {
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    if let Some(exists) = exclusive_rename_refusal::links::remembered(directory.raw_fd(), name) {
+        return Ok(exists);
+    }
     match directory.child_metadata(name).await {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -2276,6 +2286,8 @@ async fn remove_owned_scratch(
         return Ok(());
     }
     let scratch = require_owned_scratch(paths, file, expected_source).await?;
+    #[cfg(unix)]
+    link_move::drop_parked(paths, file, &scratch, loss).await?;
     if let Some(why) = may_hold_original(paths, file, &scratch).await? {
         return Err(format!("nothing is removed: {why}"));
     }
@@ -2291,6 +2303,10 @@ async fn remove_owned_scratch(
     let parent = plurx_core::fs_secure::SecureDirectory::open(parent_path)
         .await
         .map_err(|error| format!("opening conversion scratch parent safely: {error}"))?;
+    #[cfg(unix)]
+    if how_films_move(file, loss).await? == FilmMoves::ByLinks {
+        return link_move::remove_scratch_in_place(&parent, paths, &scratch, loss).await;
+    }
     let quarantine = format!("{}.{}", paths.cleanup_name, uuid::Uuid::new_v4());
     let state = CleanupQuarantineState::new(file, quarantine.clone(), identity);
     if loss.is_cancelled() {
@@ -2900,7 +2916,14 @@ async fn rename_expected_noreplace_between(
                 "rename source no longer has the expected local identity",
             ));
         }
-        if !rename_noreplace_raw(from_parent.raw_fd(), &from, to_parent.raw_fd(), &to)? {
+        let (from_folder, to_folder) = (from_parent.raw_fd(), to_parent.raw_fd());
+        let renamed = match rename_noreplace_raw(from_folder, &from, to_folder, &to) {
+            Err(error) if link_move::applies(from_folder, &error)? => {
+                link_move::link_move(&held, from_folder, &from, to_folder, &to)?
+            }
+            renamed => renamed?,
+        };
+        if !renamed {
             return Ok(None);
         }
         sync_rename_parents(&from_parent, &to_parent).map_err(|error| {
@@ -3463,12 +3486,21 @@ async fn unlink_expected_child(
             ));
         }
         if candidate.as_c_str() == name.as_c_str() {
-            if !rename_noreplace_raw(
-                directory.raw_fd(),
-                &name,
-                directory.raw_fd(),
-                &quarantine,
-            )? {
+            let directory_fd = directory.raw_fd();
+            let quarantined = match rename_noreplace_raw(directory_fd, &name, directory_fd, &quarantine) {
+                // Without that, only a file that never holds an original goes.
+                Err(error)
+                    if link_move::DERIVED.contains(&&*name.to_string_lossy())
+                        && link_move::applies(directory_fd, &error)? =>
+                {
+                    if unsafe { libc::unlinkat(directory_fd, name.as_ptr(), 0) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    return Ok(());
+                }
+                quarantined => quarantined?,
+            };
+            if !quarantined {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "delete quarantine already exists",
@@ -4976,29 +5008,37 @@ async fn rollback_published(
     if loss.is_cancelled() {
         return Err("conversion lease was lost before restoring the original".to_owned());
     }
-    if staged.is_none() && retained.is_none() {
-        return Err("rollback has no manifest-bound original to restore".to_owned());
-    }
-    if loss.is_cancelled() {
-        return Err("conversion lease was lost before restoring the original".to_owned());
-    }
-    let (restore_parent, restore_name, restore_local) = if let Some(staged) = staged.as_ref() {
-        (
-            &context.scratch.directory,
-            "source.p7.original",
-            &staged.local,
-        )
-    } else {
-        (
-            &context.source_parent,
-            context.retained_name.as_str(),
-            &retained.as_ref().expect("checked above").local,
-        )
+    // It goes back by way of the scratch: a move by links needs that at one
+    // end, and a stop between the two leaves an original that is staged.
+    let restore_local = match (staged, retained) {
+        (Some(staged), _) => staged.local,
+        (None, Some(retained)) => {
+            context.scratch.owner.staged = Some(true);
+            write_scratch_owner(&context.scratch.directory, &context.scratch.owner).await?;
+            let staged = rename_expected_noreplace_between(
+                &context.source_parent,
+                &context.retained_name,
+                &retained.local,
+                &context.scratch.directory,
+                "source.p7.original",
+            )
+            .await?
+            .ok_or("a staged original appeared beside the retained one")?;
+            if let Some(restore) = context.scratch.owner.rollback_restore.as_mut() {
+                restore.rebaseline(&context.node_id, staged.clone());
+            }
+            write_scratch_owner(&context.scratch.directory, &context.scratch.owner).await?;
+            if loss.is_cancelled() {
+                return Err("conversion lease was lost before restoring the original".to_owned());
+            }
+            staged
+        }
+        (None, None) => return Err("rollback has no manifest-bound original to restore".to_owned()),
     };
     let Some(restored_local) = rename_expected_noreplace_between(
-        restore_parent,
-        restore_name,
-        restore_local,
+        &context.scratch.directory,
+        "source.p7.original",
+        &restore_local,
         &context.source_parent,
         &context.source_name,
     )
@@ -5601,6 +5641,8 @@ async fn remove_failed_scratch(file: &MediaFile, loss: &CancellationToken) -> Re
     // An original here is crash-recovery state, never scratch. It may be the
     // only one after an interrupted verified finalization, which only the
     // verified recovery path may interpret.
+    #[cfg(unix)]
+    link_move::drop_parked(&paths, file, &scratch, loss).await?;
     if let Some(why) = may_hold_original(&paths, file, &scratch).await? {
         tracing::warn!(file_id = file.id, %why, "keeping a Dolby Vision conversion scratch");
         return reconciled;
@@ -6817,7 +6859,9 @@ fn modified_seconds(metadata: &std::fs::Metadata) -> i64 {
 #[cfg(all(unix, any(test, feature = "test-support")))]
 mod exclusive_rename_refusal;
 #[cfg(all(unix, any(test, feature = "test-support")))]
-pub use exclusive_rename_refusal::{RefusedExclusiveRenames, SeparateFilesystem};
+pub use exclusive_rename_refusal::{
+    LinkingFilesystem, RefusedExclusiveRenames, SeparateFilesystem,
+};
 
 #[cfg(any(test, feature = "test-support"))]
 mod recovery_guard_fixture;

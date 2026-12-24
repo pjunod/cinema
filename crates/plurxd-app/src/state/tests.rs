@@ -5569,6 +5569,68 @@ async fn a_recorded_dv_staging_that_never_happened_is_forgotten() {
         .await;
 }
 
+/// Over Linux NFS a film is moved by links, and its original is never deleted,
+/// whatever was chosen. A stop anywhere is made good by the next pass.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dv_conversion_is_published_by_links_and_keeps_its_original() {
+    for stop in [None, Some(1), Some(4), Some(9), Some(12)] {
+        let conversion = VerifiedDvConversion::new(false).await;
+        let folder = conversion.media.path();
+        let links = crate::dv_disk::LinkingFilesystem::below(folder);
+        let _refused = crate::dv_disk::RefusedExclusiveRenames::below(folder);
+        if let Some(steps) = stop {
+            links.stop_after(steps, &CancellationToken::new());
+            conversion.tick().await;
+            assert!(links.take_over(), "{stop:?}");
+            assert_eq!(conversion.row().await.state, DvConversionState::Verified);
+            // A worker that died would not have noted a refusal, and the rest
+            // of an hour that follows one.
+            conversion.change_manifest(|manifest| {
+                manifest.remove("publication_refused");
+            });
+        }
+        conversion.pass().await;
+        if stop == Some(12) {
+            // An original that cannot be retained means a rollback.
+            conversion
+                .assert_ended("the test stopped", &conversion.original)
+                .await;
+            continue;
+        }
+        conversion.assert_committed(true).await;
+    }
+}
+
+/// Another node, with exclusive renames, is about to delete the original.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_node_that_moves_by_links_leaves_a_begun_deletion_alone() {
+    let conversion = VerifiedDvConversion::new(false).await;
+    conversion.record_intent().await;
+    conversion.publish().await;
+    let folder = conversion.media.path();
+    let links = crate::dv_disk::LinkingFilesystem::below(folder);
+    let refused = crate::dv_disk::RefusedExclusiveRenames::below(folder);
+    conversion.pass().await;
+    let row = conversion.row().await;
+    assert_eq!(row.state, DvConversionState::Verified);
+    assert!(
+        row.error
+            .as_deref()
+            .is_some_and(|error| error.starts_with(DV_HELD_DISCARD_BEGUN)),
+        "{:?}",
+        row.error
+    );
+    assert_eq!(
+        std::fs::read(conversion.scratch().join("source.p7.original")).expect("original"),
+        conversion.original
+    );
+    drop((links, refused));
+    conversion.pass().await;
+    conversion.assert_committed(false).await;
+}
+
 /// Removing a library removes its rows whatever their state, so the guard can
 /// be an orphan while the scratch holds the only original.
 #[cfg(unix)]

@@ -3798,8 +3798,8 @@ A `queued` or `running` row whose `error` starts with "Not started" waits
 without any work or space spent on it. Before a conversion begins, an empty file
 is moved from the film's folder into a directory and back. If the filesystem
 refuses renames that never replace a file, as the Linux NFS client is expected
-to, the result could not be published, so nothing starts. Each node asks a
-refusing filesystem again after an hour, or after its restart, and the
+to, and also the links that can stand in for them, the result could not be
+published, so nothing starts. Each node asks a refusing filesystem again after an hour, or after its restart, and the
 conversion starts by itself once the move works. Until then nothing is written
 in the library, and such a film does not take the turn of another. A check that
 failed for another reason also waits, with that reason, and is repeated on every
@@ -3812,8 +3812,8 @@ replacement takes the film's place, these are decided again on every pass:
 
 - **The library is `off`:** the row and its working directory stay, and it
   continues when the mode is `manual` or `auto`. Off does not abandon it.
-- **The filesystem refuses renames that never replace a file:** publishing there
-  is not supported yet. The film stays as it is, and a replacement finished
+- **The filesystem refuses renames that never replace a file, and links too:**
+  publishing there is not supported. The film stays as it is, and a replacement finished
   earlier stays in its working directory and uses its space. It is asked again
   as above, and neither is read.
 - **The replacement could not take the film's place:** the film is put back in
@@ -3836,6 +3836,13 @@ replacement takes the film's place, these are decided again on every pass:
   record that it can publish keeps its original whatever the setting says. An
   older build ignores that record, and removes it if it rewrites the manifest,
   so a mixed cluster errs towards keeping.
+
+Where only the renames are refused, films are moved by links: a film gets its
+new name first, and its old one is kept in the working directory until the
+conversion has ended. The original is then always kept, whatever the setting
+says, because without the rename an original is never deleted. If a node with
+the rename has begun a publication that deletes the original, other nodes leave
+it alone.
 
 A stop between moving the film aside and publishing its replacement leaves no
 film at the path. The next pass moves it back first, then decides as above.
