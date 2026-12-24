@@ -293,7 +293,9 @@ pub async fn list(
 ///   work continues) or `paused` (nothing new is claimed).
 /// - blocked: queued jobs that cannot start as things are (see
 ///   `BlockedFacts`).
-/// - finished: terminal attempts of the last 30 minutes, by kind.
+/// - finished: terminal attempts of the last 30 minutes, by kind; `scan` is
+///   what the library scans among them found, `null` when it is not known for
+///   all of them.
 pub async fn overview(
     _admin: AdminUser,
     State(state): State<AppState>,
@@ -365,7 +367,7 @@ pub async fn overview(
                 "count": finished.count, "succeeded": finished.succeeded,
                 "failed": finished.failed, "last_ms": finished.last_ms,
                 "node_id": finished.last.as_ref().map(|last| &last.node_id),
-                "nodes": finished.nodes});
+                "nodes": finished.nodes, "scan": finished.scan});
             if let (1, Some(last)) = (finished.count, &finished.last) {
                 value["title"] = json!(labels
                     .iter()
