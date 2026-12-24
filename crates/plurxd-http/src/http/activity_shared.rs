@@ -16,7 +16,7 @@ use super::internal_activity::{
     DeliveryViewer, MAX_TITLE_BYTES, MAX_USER_BYTES,
 };
 use crate::state::AppState;
-use crate::transcode::source_actor::{SourceSharedActivity, SourceSharedKind};
+use crate::transcode::source_actor::SourceSharedKind;
 use crate::vodserve::{SHARED_PLAYBACK_TITLE, SHARED_VIEWER_NAME};
 
 /// A direct play reads in bursts: a player holding a full buffer asks for
@@ -26,6 +26,7 @@ const OPEN_WITHIN_SECONDS: u64 = 60;
 const VIEWER_CODE_WIRE: usize = 16;
 const VIEWER_CODE_SHOWN: usize = 4;
 const MAX_UPGRADE_BYTES: usize = 256;
+const UNNAMED_SERVER: &str = "Another server";
 
 /// What an administrator may know of one shared stream. Absent from every row
 /// that is not shared, from an older peer, and from a household reader's page.
@@ -35,6 +36,10 @@ pub struct SharedPlayback {
     /// `stop_id`, which an older node accepts only for a direct play or remux.
     pub stop_id: String,
     pub title: String,
+    /// The row's own ids are 0 between nodes: an older node ignores `shared`
+    /// and would hand real ones to a household reader, who could open the title.
+    pub file_id: i64,
+    pub item_id: i64,
     /// The receiving server, as the share names it.
     pub recipient_name: String,
     /// A one-way code for the person, the same for every stream they open.
@@ -77,11 +82,11 @@ pub(super) struct LocalShared {
 
 /// Domain-separated and one-way, so the code cannot be matched to the
 /// receiver's viewer key or to a code derived for another share.
-fn viewer_code(activity: &SourceSharedActivity) -> String {
+fn viewer_code(grant_id: uuid::Uuid, viewer_key: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(b"plurx-activity-shared-viewer\0");
-    digest.update(activity.grant_id.as_bytes());
-    digest.update(activity.viewer_key.as_bytes());
+    digest.update(grant_id.as_bytes());
+    digest.update(viewer_key.as_bytes());
     let mut code = hex::encode_upper(digest.finalize());
     code.truncate(VIEWER_CODE_WIRE);
     code
@@ -144,24 +149,67 @@ async fn recipient_names(
     names
 }
 
-pub(super) async fn local_shared(state: &AppState) -> LocalShared {
+/// Withhold a shared row's ids from the peer wire; see [`SharedPlayback::item_id`].
+pub(super) fn seal_ids(row: &mut ActivityDelivery) {
+    if is_shared_row(row.shared.as_ref(), &row.user, &row.title) {
+        row.file_id = 0;
+        row.item_id = 0;
+    }
+}
+
+/// How an upgrade still being prepared names its viewer and share.
+pub(super) async fn processed_labels(
+    state: &AppState,
+    rows: &[crate::transcode::source_actor::SourceProcessedActivity],
+) -> Vec<(String, String)> {
+    let grants = rows
+        .iter()
+        .map(|row| uuid::Uuid::parse_str(&row.grant).unwrap_or_default())
+        .collect::<Vec<_>>();
+    let names = recipient_names(state, grants.iter().copied().collect()).await;
+    rows.iter()
+        .zip(grants)
+        .map(|(row, grant)| {
+            let mut code = viewer_code(grant, &row.viewer);
+            code.truncate(VIEWER_CODE_SHOWN);
+            let share = names.get(&grant).cloned();
+            (
+                format!("viewer {code}"),
+                share.unwrap_or_else(|| UNNAMED_SERVER.to_owned()),
+            )
+        })
+        .collect()
+}
+
+/// `named` is false for a household reader, whose rows lose every fact the
+/// Store would be asked for.
+pub(super) async fn local_shared(state: &AppState, named: bool) -> LocalShared {
     let activities = state.transcode.source_shared_activities();
     if activities.is_empty() {
         return LocalShared::default();
     }
     let ids = activities.iter().map(|row| row.item_id).collect::<Vec<_>>();
-    let (titles, libraries, names) = tokio::join!(
-        state.store.item_titles(&ids),
-        state.store.list_libraries(),
-        recipient_names(state, activities.iter().map(|row| row.grant_id).collect()),
-    );
-    let titles = titles.unwrap_or_default();
-    let libraries = libraries.unwrap_or_default();
+    let (titles, libraries, names) = if named {
+        let (titles, libraries, names) = tokio::join!(
+            state.store.item_titles(&ids),
+            state.store.list_libraries(),
+            recipient_names(state, activities.iter().map(|row| row.grant_id).collect()),
+        );
+        (
+            titles.unwrap_or_default(),
+            libraries.unwrap_or_default(),
+            names,
+        )
+    } else {
+        Default::default()
+    };
     let ingress = state.source_http_starts.ingress_nodes();
     let mut out = LocalShared::default();
     for activity in activities {
         let shared = SharedPlayback {
             stop_id: activity.stop_id.clone(),
+            file_id: activity.file_id,
+            item_id: activity.item_id,
             title: bounded_text(
                 titles
                     .get(&activity.item_id)
@@ -173,10 +221,10 @@ pub(super) async fn local_shared(state: &AppState) -> LocalShared {
                 names
                     .get(&activity.grant_id)
                     .cloned()
-                    .unwrap_or_else(|| "Another server".to_owned()),
+                    .unwrap_or_else(|| UNNAMED_SERVER.to_owned()),
                 MAX_USER_BYTES,
             ),
-            viewer: viewer_code(&activity),
+            viewer: viewer_code(activity.grant_id, &activity.viewer_key),
             library: libraries
                 .iter()
                 .find(|library| Some(library.id) == activity.library_id)
@@ -199,8 +247,8 @@ pub(super) async fn local_shared(state: &AppState) -> LocalShared {
             method: activity.method.as_str().to_owned(),
             presentation: None,
             user: SHARED_VIEWER_NAME.to_owned(),
-            file_id: activity.file_id,
-            item_id: activity.item_id,
+            file_id: 0,
+            item_id: 0,
             title: SHARED_PLAYBACK_TITLE.to_owned(),
             session_id: None,
             stop_id: None,

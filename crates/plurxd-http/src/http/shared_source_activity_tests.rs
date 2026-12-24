@@ -5,16 +5,34 @@ use crate::http::extract::AuthUser;
 use serde_json::Value;
 use std::time::Duration;
 
-async fn detail(fixture: &RealSourceStartFixture, is_admin: bool) -> Value {
-    let user = plurx_core::domain::User {
+fn reader(is_admin: bool) -> AuthUser {
+    AuthUser(plurx_core::domain::User {
         id: 1,
         username: "reader".into(),
         password_hash: String::new(),
         is_admin,
         created_at: 0,
-    };
+    })
+}
+
+/// The streams the page header counts.
+async fn header_streams(fixture: &RealSourceStartFixture) -> usize {
+    crate::http::system::activity(
+        reader(false),
+        axum::extract::State((*fixture.state).clone()),
+    )
+    .await
+    .expect("activity summary")
+    .0
+    .iter()
+    .filter(|activity| activity.kind == "stream")
+    .filter_map(|activity| activity.count)
+    .sum()
+}
+
+async fn detail(fixture: &RealSourceStartFixture, is_admin: bool) -> Value {
     crate::http::system::activity_detail(
-        AuthUser(user),
+        reader(is_admin),
         axum::extract::State((*fixture.state).clone()),
     )
     .await
@@ -51,6 +69,7 @@ async fn shared_session_is_listed_and_stops(mode: SourceFixtureMode, method: &st
             .expect("Start envelope"),
     );
 
+    assert_eq!(header_streams(&fixture).await, 1);
     let admin = detail(&fixture, true).await;
     let [row] = rows(&admin) else {
         panic!("one shared stream is one row: {}", admin["deliveries"]);
@@ -96,6 +115,7 @@ async fn shared_session_is_listed_and_stops(mode: SourceFixtureMode, method: &st
     .expect("the stop settles");
     assert_eq!(stopped, Ok(true));
     assert!(rows(&detail(&fixture, true).await).is_empty());
+    assert_eq!(header_streams(&fixture).await, 0);
     let route = fixture
         .state
         .store

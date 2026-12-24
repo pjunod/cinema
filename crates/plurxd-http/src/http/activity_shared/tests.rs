@@ -4,6 +4,8 @@ fn shared(viewer: &str) -> SharedPlayback {
     SharedPlayback {
         stop_id: format!("source-s-{}", "a".repeat(64)),
         title: "The film".into(),
+        file_id: 7,
+        item_id: 9,
         recipient_name: "Riley's server".into(),
         viewer: viewer.into(),
         library: Some("Films".into()),
@@ -51,28 +53,14 @@ fn viewer_codes_are_short_and_lengthen_only_to_tell_two_viewers_apart() {
 
 #[test]
 fn a_viewer_code_is_one_way_and_belongs_to_one_share() {
-    let activity = |grant: u128, key: &str| SourceSharedActivity {
-        stop_id: String::new(),
-        kind: SourceSharedKind::Direct,
-        session_id: None,
-        incarnation_id: uuid::Uuid::from_u128(1),
-        grant_id: uuid::Uuid::from_u128(grant),
-        viewer_key: key.into(),
-        file_id: 7,
-        item_id: 9,
-        library_id: None,
-        method: crate::delivery::Method::Direct,
-        started_unix: 1,
-        idle: std::time::Duration::ZERO,
-        upgrade: None,
-    };
+    let code_of = |grant, key: &str| viewer_code(uuid::Uuid::from_u128(grant), key);
     let key = "c".repeat(64);
-    let code = viewer_code(&activity(1, &key));
+    let code = code_of(1, &key);
     assert_eq!(code.len(), VIEWER_CODE_WIRE);
     assert!(!key.starts_with(&code.to_lowercase()));
-    assert_eq!(code, viewer_code(&activity(1, &key)));
-    assert_ne!(code, viewer_code(&activity(2, &key)));
-    assert_ne!(code, viewer_code(&activity(1, &"d".repeat(64))));
+    assert_eq!(code, code_of(1, &key));
+    assert_ne!(code, code_of(2, &key));
+    assert_ne!(code, code_of(1, &"d".repeat(64)));
 }
 
 /// An older node validates a row's own `stop_id` as a direct play or remux
@@ -80,7 +68,11 @@ fn a_viewer_code_is_one_way_and_belongs_to_one_share() {
 /// only ever travel inside `shared`, a field that node ignores.
 #[test]
 fn a_shared_row_crosses_the_peer_wire_without_a_stop_id_an_older_node_refuses() {
-    let wire = serde_json::to_value(row(Some(shared("3F9A000000000001")))).expect("row");
+    let mut sent = row(Some(shared("3F9A000000000001")));
+    seal_ids(&mut sent);
+    let wire = serde_json::to_value(sent).expect("row");
+    assert_eq!((&wire["file_id"], &wire["item_id"]), (&0.into(), &0.into()));
+    assert_eq!(wire["shared"]["item_id"], 9);
     assert!(wire.get("stop_id").is_none());
     assert_eq!(wire["user"], "Shared viewer");
     assert_eq!(wire["title"], "Shared playback");

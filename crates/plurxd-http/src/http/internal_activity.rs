@@ -554,10 +554,12 @@ pub(super) async fn local_source_processed(state: &AppState) -> Vec<SourceProces
     }
     let ids = activities.iter().map(|row| row.item_id).collect::<Vec<_>>();
     let titles = state.store.item_titles(&ids).await.unwrap_or_default();
+    let labels = super::activity_shared::processed_labels(state, &activities).await;
     activities
         .into_iter()
-        .filter(|row| valid_source_stop_id(&row.stop_id))
-        .map(|row| SourceProcessedRow {
+        .zip(labels)
+        .filter(|(row, _)| valid_source_stop_id(&row.stop_id))
+        .map(|(row, (viewer, share))| SourceProcessedRow {
             stop_id: row.stop_id,
             session_id: row.session_id,
             node_id: state.node_id.clone(),
@@ -565,8 +567,8 @@ pub(super) async fn local_source_processed(state: &AppState) -> Vec<SourceProces
                 titles.get(&row.item_id).cloned().unwrap_or(row.title),
                 MAX_TITLE_BYTES,
             ),
-            viewer: bounded_text(row.viewer, MAX_USER_BYTES),
-            grant: bounded_text(row.grant, 64),
+            viewer: bounded_text(viewer, MAX_USER_BYTES),
+            grant: bounded_text(share, 64),
             file_id: row.file_id,
             item_id: row.item_id,
             started_unix: row.started_unix,
@@ -1752,7 +1754,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
     })
     .await
     .unwrap_or_default();
-    let mut shared = super::activity_shared::local_shared(state).await;
+    let mut shared = super::activity_shared::local_shared(state, true).await;
     for candidate in candidates {
         match candidate {
             ActivityCandidate::Transcode(candidate) => {
@@ -1856,6 +1858,9 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
         }
     }
     deliveries.extend(shared.rows.into_iter().map(|(_, row)| row));
+    deliveries
+        .iter_mut()
+        .for_each(super::activity_shared::seal_ids);
     deliveries.sort_by(|left, right| {
         right
             .started_unix

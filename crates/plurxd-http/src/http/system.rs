@@ -5277,6 +5277,12 @@ impl ClusterDelivery {
             (None, None, Some(session_id)) => (Some("session"), Some(session_id.clone())),
             (None, None, None) => (None, None),
         };
+        let (file_id, item_id) = delivery
+            .shared
+            .as_ref()
+            .map_or((delivery.file_id, delivery.item_id), |shared| {
+                (shared.file_id, shared.item_id)
+            });
         Self {
             stop_kind,
             stop_id,
@@ -5284,8 +5290,8 @@ impl ClusterDelivery {
             method: delivery.method,
             presentation: delivery.presentation,
             user: delivery.user,
-            file_id: delivery.file_id,
-            item_id: delivery.item_id,
+            file_id,
+            item_id,
             title: delivery.title,
             started_unix: delivery.started_unix,
             idle_seconds: delivery.idle_seconds,
@@ -6490,12 +6496,15 @@ fn hide_shared_sessions(sessions: &mut [crate::transcode::SessionInfo]) {
 /// its holders await, `progressive::Streams` a sync one because a `Drop`
 /// deregisters and a `Drop` cannot await. Merging them would have forced one
 /// answer onto the other. Here, in an async handler, both can simply be read.
-async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Vec<Delivery>) {
+async fn deliveries(
+    state: &AppState,
+    admin: bool,
+) -> (Vec<crate::transcode::SessionInfo>, Vec<Delivery>) {
     let sessions = state.transcode.list_deliveries().await;
     let sharing_sources = state
         .transcode
         .source_session_ingress(&state.source_http_starts.ingress_nodes());
-    let mut shared = super::activity_shared::local_shared(state).await;
+    let mut shared = super::activity_shared::local_shared(state, admin).await;
     let mut out: Vec<Delivery> = sessions
         .iter()
         .map(|(s, method)| Delivery {
@@ -6543,8 +6552,8 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
         method: method.as_str(),
         presentation: None,
         user: row.user,
-        file_id: row.file_id,
-        item_id: row.item_id,
+        file_id: row.shared.as_ref().map_or(0, |shared| shared.file_id),
+        item_id: row.shared.as_ref().map_or(0, |shared| shared.item_id),
         title: row.title,
         started_unix: row.started_unix,
         idle_seconds: row.idle_seconds,
@@ -6681,7 +6690,7 @@ pub async fn activity_detail(
     let ((sessions, deliveries), peers, hostnames, source_processed, receiver_processed) =
         if replicated {
             let (local, peers, hostnames, source_processed, receiver_processed) = tokio::join!(
-                deliveries(&state),
+                deliveries(&state, user.0.is_admin),
                 peer_activity(&state),
                 node_hostnames(&state, user.0.is_admin),
                 async {
@@ -6708,7 +6717,7 @@ pub async fn activity_detail(
             )
         } else {
             (
-                deliveries(&state).await,
+                deliveries(&state, user.0.is_admin).await,
                 PeerActivityRead::LocalOnly,
                 BTreeMap::new(),
                 if user.0.is_admin {

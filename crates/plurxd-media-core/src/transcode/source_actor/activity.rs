@@ -6,6 +6,9 @@
 //! so the page's shared rows are projected from here.
 use super::*;
 
+/// How long an administrator's stop waits for the session to settle.
+const SOURCE_STOP_WAIT: Duration = Duration::from_secs(20);
+
 /// The title one shared session serves, fixed when its owner is registered.
 #[derive(Clone, Copy)]
 pub(super) struct SourceActivitySubject {
@@ -182,7 +185,10 @@ impl TranscodeManager {
             // One already ending on its own keeps the cause it has.
             current.admin_stopped |= !current.retirement_requested;
         }
-        SourceViewerActor(owner).retire().await?;
+        // The owner keeps settling on its own; only the administrator's wait ends.
+        tokio::time::timeout(SOURCE_STOP_WAIT, SourceViewerActor(owner).retire())
+            .await
+            .map_err(|_| SourceWorkerError::Deadline)??;
         Ok(true)
     }
 }

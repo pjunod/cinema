@@ -524,10 +524,10 @@ fn a_shared_streams_stop_finds_its_node_from_the_delivery_row() {
             "node_id": "source-node",
             "deliveries": [{
                 "method": "direct", "user": "Shared viewer", "title": "Shared playback",
-                "file_id": 7, "item_id": 9, "started_unix": 100, "idle_seconds": 0,
+                "file_id": 0, "item_id": 0, "started_unix": 100, "idle_seconds": 0,
                 "delivered_bytes": null, "delivered_bps": null,
                 "shared": {
-                    "stop_id": id, "title": "The film", "recipient_name": "Riley",
+                    "stop_id": id, "title": "The film", "file_id": 7, "item_id": 9, "recipient_name": "Riley",
                     "viewer": "3F9A000000000001", "open": true
                 }
             }]
@@ -536,6 +536,7 @@ fn a_shared_streams_stop_finds_its_node_from_the_delivery_row() {
     let row = ClusterDelivery::peer(snapshot.deliveries[0].clone(), "source-node".into());
     assert_eq!(row.stop_kind, Some("shared"));
     assert_eq!(row.stop_id.as_deref(), Some(id.as_str()));
+    assert_eq!((row.file_id, row.item_id), (7, 9));
     let member = finish_shared_rows(vec![row], false).remove(0);
     assert!(member.shared.is_none() && member.stop_kind.is_none() && member.stop_id.is_none());
     assert_eq!((member.file_id, member.item_id), (0, 0));
