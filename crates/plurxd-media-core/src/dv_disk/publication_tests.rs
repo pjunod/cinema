@@ -389,3 +389,153 @@ async fn a_scan_skips_every_working_directory_name() {
         );
     }
 }
+
+/// Finalization stopped before it deleted anything, and the public film can no
+/// longer be shown to be what was verified.
+#[tokio::test]
+async fn a_quarantined_original_is_restored_when_the_published_film_fails() {
+    for recorded in [true, false] {
+        let conversion = Conversion::new(false).await;
+        conversion.publish().await.expect("published");
+        std::fs::rename(
+            &conversion.paths.staged_original,
+            conversion.paths.directory.join(DISCARD_PENDING_FILE),
+        )
+        .expect("quarantined");
+        let mut context =
+            publication_context(&conversion.paths, &conversion.file, conversion.bytes)
+                .await
+                .expect("context");
+        if recorded {
+            context.scratch.owner.discard_pending = true;
+            write_scratch_owner(&context.scratch.directory, &context.scratch.owner)
+                .await
+                .expect("manifest");
+        }
+        let outcome = rollback_published(
+            &conversion.file,
+            &mut context,
+            &CancellationToken::new(),
+            "ffprobe failed".to_owned(),
+        )
+        .await
+        .expect("rolled back");
+        assert!(matches!(
+            outcome,
+            PublicationOutcome::SafelyRolledBack { .. }
+        ));
+        assert_eq!(
+            std::fs::read(&conversion.source).expect("film"),
+            conversion.original
+        );
+        assert_eq!(held_original(&conversion.file).await, None);
+        assert!(!conversion.manifest().await.discard_pending);
+    }
+}
+
+/// A file of that name with other bytes is not the original: it stays.
+#[tokio::test]
+async fn an_unproven_quarantined_original_is_held() {
+    let conversion = Conversion::new(false).await;
+    conversion.publish().await.expect("published");
+    let pending = conversion.paths.directory.join(DISCARD_PENDING_FILE);
+    let mut other = conversion.original.clone();
+    *other.last_mut().expect("byte") ^= 1;
+    std::fs::remove_file(&conversion.paths.staged_original).expect("gone");
+    std::fs::write(&pending, &other).expect("other bytes");
+    let mut context = publication_context(&conversion.paths, &conversion.file, conversion.bytes)
+        .await
+        .expect("context");
+    rollback_published(
+        &conversion.file,
+        &mut context,
+        &CancellationToken::new(),
+        "ffprobe failed".to_owned(),
+    )
+    .await
+    .expect_err("held");
+    assert_eq!(std::fs::read(&pending).expect("held"), other);
+    assert_eq!(held_original(&conversion.file).await, Some(pending));
+    assert_eq!(
+        std::fs::read(&conversion.source).expect("film"),
+        conversion.replacement
+    );
+    assert_eq!(conversion.manifest().await.rollback_reason, None);
+}
+
+#[tokio::test]
+async fn an_untouched_conversion_can_only_change_to_keeping_its_original() {
+    let loss = CancellationToken::new();
+    let conversion = Conversion::new(false).await;
+    std::fs::hard_link(
+        &conversion.paths.replacement,
+        conversion.paths.directory.join(PUBLIC_PROOF_FILE),
+    )
+    .expect("guard of an earlier pass");
+    keep_verified_original(&conversion.file, &loss)
+        .await
+        .expect("kept");
+    let outcome = conversion.resume().await.expect("published");
+    conversion.finish(true, outcome, "kept after all").await;
+
+    let staged = Conversion::new(false).await;
+    std::fs::rename(&staged.source, &staged.paths.staged_original).expect("staged");
+    keep_verified_original(&staged.file, &loss)
+        .await
+        .expect_err("the recorded choice stands");
+    let outcome = staged.resume().await.expect("published");
+    staged.finish(false, outcome, "already staged").await;
+}
+
+/// Only another object, size or content is a change. A film that cannot be
+/// read, or a lost lease, says nothing about it.
+#[tokio::test]
+async fn an_unreadable_film_is_not_a_changed_one() {
+    let conversion = Conversion::new(true).await;
+    let change = |loss: CancellationToken| {
+        let file = conversion.file.clone();
+        // Another node has to hash the film to know it.
+        async move { verified_source_change(&file, "another-node", &loss).await }
+    };
+    {
+        let _unreachable =
+            crate::source_fence::OpenFaultForTest::new(&conversion.source, libc::EIO);
+        change(CancellationToken::new())
+            .await
+            .expect_err("not told by an I/O error");
+    }
+    let lost = CancellationToken::new();
+    lost.cancel();
+    change(lost).await.expect_err("not told without the lease");
+    assert_eq!(change(CancellationToken::new()).await, Ok(None));
+
+    let mut other = conversion.original.clone();
+    *other.last_mut().expect("byte") ^= 1;
+    std::fs::write(&conversion.source, &other).expect("other film");
+    let file = media_file(conversion.source.clone());
+    assert!(
+        verified_source_change(&file, "another-node", &CancellationToken::new())
+            .await
+            .expect("told")
+            .is_some()
+    );
+}
+
+/// The manifest's version is unchanged, so either build reads the other's.
+#[tokio::test]
+async fn a_manifest_of_an_older_build_is_not_taken_for_a_checked_one() {
+    let conversion = Conversion::new(false).await;
+    let owner = conversion.manifest().await;
+    assert!(owner.publication_checked);
+    let mut older = serde_json::to_value(&owner).expect("JSON");
+    for field in ["publication_checked", "fit"] {
+        older
+            .as_object_mut()
+            .expect("object")
+            .remove(field)
+            .expect("new field");
+    }
+    let read: ScratchOwner = serde_json::from_value(older).expect("readable");
+    assert!(!read.publication_checked);
+    assert_eq!(read.version, SCRATCH_OWNER_VERSION);
+}

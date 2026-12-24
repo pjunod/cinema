@@ -7,6 +7,7 @@
 mod capacity;
 #[path = "dv_disk_refit.rs"]
 mod refit;
+mod verified;
 
 use capacity::{
     admit_probe, admit_tool, demanded, try_admit_probe, yield_to_demand, yield_worker, Interrupted,
@@ -14,6 +15,10 @@ use capacity::{
     MKVMERGE_THREADS, TITLE_SCANNER_THREADS, WORKER_THREADS,
 };
 pub use capacity::{ConversionError, DvDiskCapacity, ToolDemand};
+pub use verified::{
+    held_original, keep_verified_original, verified_conversion, verified_source_change, FitBasis,
+    VerifiedConversion,
+};
 
 #[cfg(unix)]
 use std::ffi::CString;
@@ -516,6 +521,14 @@ struct ScratchOwner {
     rollback_restore: Option<PersistedMediaIdentity>,
     discard_pending: bool,
     recovery_guard_id: Option<String>,
+    /// Written since a publication was first shown to complete. A manifest
+    /// without it keeps its original whatever `keep_original` says; an older
+    /// build ignores the field, and drops it when it rewrites the manifest.
+    #[serde(default)]
+    publication_checked: bool,
+    /// The F+ fit an FEL film was converted under; absent for a MEL film.
+    #[serde(default)]
+    fit: Option<FitBasis>,
 }
 
 impl ScratchOwner {
@@ -536,6 +549,8 @@ impl ScratchOwner {
             rollback_restore: None,
             discard_pending: false,
             recovery_guard_id: None,
+            publication_checked: true,
+            fit: None,
         })
     }
 
@@ -583,6 +598,15 @@ pub async fn build_and_verify(
     keep_original: bool,
     fitted: Option<(&plurx_core::store::dv_refit_jobs::RefitCurveTable, &Path)>,
 ) -> Result<VerifiedReplacement, ConversionError> {
+    // The table of a content refusal has no curves to apply, but publication
+    // depends on its still being the current one all the same.
+    let basis = fitted.map(|(table, _)| FitBasis {
+        curve_digest: table.title.curve_digest.clone(),
+        helper_identity: table.title.helper_identity.clone(),
+    });
+    let fitted = fitted.filter(|(table, _)| {
+        table.title.verdict == plurx_core::store::dv_refit_jobs::RefitVerdict::Fitted
+    });
     let paths = ConversionPaths::for_file(file)?;
     prepare_fresh_directory(Some(capacity), &paths, file, node_id, loss).await?;
 
@@ -938,6 +962,7 @@ pub async fn build_and_verify(
     // later global setting change must not reinterpret crash-recovery state.
     scratch.owner.keep_original = Some(keep_original);
     scratch.owner.recovery_guard_id = (!keep_original).then(|| uuid::Uuid::new_v4().to_string());
+    scratch.owner.fit = basis;
     if loss.is_cancelled() {
         return Err("conversion lease was lost before recording verified artifacts".into());
     }
@@ -1699,7 +1724,8 @@ fn persisted_binding(media: &BoundMedia, node_id: &str) -> PersistedMediaIdentit
     }
 }
 
-async fn bind_expected_content(
+/// Bind a child to the recorded bytes, or `None` when it holds others.
+async fn bind_matching_content(
     capacity: Option<&dyn DvDiskCapacity>,
     directory: &SecureDirectory,
     name: &str,
@@ -1707,7 +1733,7 @@ async fn bind_expected_content(
     node_id: &str,
     loss: &CancellationToken,
     role: &str,
-) -> Result<(BoundMedia, bool), ConversionError> {
+) -> Result<Option<(BoundMedia, bool)>, ConversionError> {
     let file = directory
         .open_read_child(name)
         .await
@@ -1721,14 +1747,17 @@ async fn bind_expected_content(
     }
     let local = held_media_identity(&file, &before).await?;
     if expected.local.node_id == node_id && expected.local.identity == local {
-        return Ok((
+        return Ok(Some((
             BoundMedia {
                 file,
                 local,
                 content: expected.content.clone(),
             },
             false,
-        ));
+        )));
+    }
+    if local.size != expected.content.size {
+        return Ok(None);
     }
     let content =
         hash_regular_file_exact(capacity, &file, expected.content.size, loss, role).await?;
@@ -1736,17 +1765,34 @@ async fn bind_expected_content(
         .metadata()
         .await
         .map_err(|error| format!("re-fstat {role}: {error}"))?;
-    if local != held_media_identity(&file, &after).await? || content != expected.content {
-        return Err(format!("{role} does not match the manifest-bound bytes").into());
+    if local != held_media_identity(&file, &after).await? {
+        return Err(format!("{role} changed while its bytes were bound").into());
     }
-    Ok((
+    if content != expected.content {
+        return Ok(None);
+    }
+    Ok(Some((
         BoundMedia {
             file,
             local,
             content,
         },
         true,
-    ))
+    )))
+}
+
+async fn bind_expected_content(
+    capacity: Option<&dyn DvDiskCapacity>,
+    directory: &SecureDirectory,
+    name: &str,
+    expected: &PersistedMediaIdentity,
+    node_id: &str,
+    loss: &CancellationToken,
+    role: &str,
+) -> Result<(BoundMedia, bool), ConversionError> {
+    bind_matching_content(capacity, directory, name, expected, node_id, loss, role)
+        .await?
+        .ok_or_else(|| format!("{role} does not match the manifest-bound bytes").into())
 }
 
 async fn bind_one_of(
@@ -4713,7 +4759,7 @@ fn persisted_original_path(
 }
 
 async fn rollback_published(
-    _file: &MediaFile,
+    file: &MediaFile,
     context: &mut PublicationContext,
     loss: &CancellationToken,
     reason: String,
@@ -4721,15 +4767,24 @@ async fn rollback_published(
     if loss.is_cancelled() {
         return Err("conversion lease was lost before rollback".to_owned());
     }
-    let staged_exists = child_exists(&context.scratch.directory, "source.p7.original").await?;
     // Only a conversion that keeps its original ever moves it there.
     let retained_exists = context.keep_original
         && child_exists(&context.source_parent, &context.retained_name).await?;
+    let staged_exists = child_exists(&context.scratch.directory, "source.p7.original").await?
+        || !retained_exists
+            && verified::unquarantine_original(context, loss)
+                .await
+                .map_err(|error| format!("{reason}; {error}"))?;
     if context.scratch.owner.rollback_reason.is_none() && !staged_exists && !retained_exists {
         // Finalization already began to delete the original, after this same
         // replacement was verified. Recording a rollback that can never be
         // carried out would stop every later pass from finishing the commit.
-        return Err(format!("no original is left to roll back to: {reason}"));
+        return Err(match held_original(file).await {
+            Some(_) => {
+                format!("the original's deletion had begun, so it is not restored: {reason}")
+            }
+            None => format!("no original is left to roll back to: {reason}"),
+        });
     }
     if context.scratch.owner.rollback_restore.is_none() {
         context.scratch.owner.rollback_restore = Some(context.scratch.owner.source.clone());
@@ -5230,7 +5285,7 @@ pub async fn publish_verified(
             return Err("conversion lease was lost before replacement rename".to_owned());
         }
         let scratch_directory = context.scratch.directory.clone();
-        let replacement = context
+        let mut replacement = context
             .bind_replacement(
                 &scratch_directory,
                 "replacement.mkv",
@@ -5252,6 +5307,8 @@ pub async fn publish_verified(
                 &scratch_directory,
             )
             .await?;
+            // The new link moved the inode's change time.
+            replacement.local = guard_local.clone();
             context.rebaseline_replacement(guard_local).await?;
         }
         if loss.is_cancelled() {
