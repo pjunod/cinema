@@ -5103,14 +5103,14 @@ reports an unconfirmed connection. A saved key is not a live provider-authorizat
 check. The page continues checking host setup after it becomes ready so a later
 disconnect appears; stale or failed checks become unconfirmed.
 
-Cluster members share one Cinema identity, library grants, gateway address list
-and Tailscale account link. The key stays on the server it was saved on and is
-never copied; every member shows the same account status and can create
-invitations to other Tailscale accounts, which wait while that server is
-unreachable (existing shares keep working). Records for removing ended shares
-are replicated and handled by that server; those from a different Tailscale
-account are listed for an administrator to discard. Tailscale state and listener
-certificates remain per server, listed under **Servers in this cluster**.
+Cluster members share one Cinema identity, library grants, addresses and
+Tailscale account link. The key stays on the server it was saved on; every
+member shows the same status and can invite other Tailscale accounts, except
+while that server is unreachable (existing shares keep working). If it leaves
+the cluster, Cinema clears the link in about ten minutes; save a key again.
+That server removes ended shares. Discard records it lists as from another
+account, unknown outcome or unreadable, checking the latter two in Tailscale.
+Tailscale state and certificates stay per server (**Servers in this cluster**).
 
 Linux Compose needs no host component: the container joins Tailscale as its
 own device while sharing is on ([own node](features/SHARING-OWN-NODE.md)).

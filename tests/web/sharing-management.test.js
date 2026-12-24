@@ -1027,7 +1027,7 @@ test("an unreadable cluster answer is not reported as not set up",async()=>{
 });
 test("stranded device names show and each refused discard reads plainly",async()=>{
  const stranded=[{invitation_id:id,created_at_ms:1000n,tailnet:null,devices:[{id:"dev-1",name:"alpha.old.ts.net"},{id:"dev-2",name:null}]}];
- for(const [status,code,text] of [[404,"sharing_not_found",/already gone/],[409,"sharing_network_not_stranded",/so it was kept/],[409,"sharing_network_authorization_required",/can’t be reached, so the record was kept/],[503,"sharing_authority_unavailable",/store is away/]]){
+ for(const [status,code,text] of [[404,"sharing_not_found",/already gone/],[409,"sharing_network_not_stranded",/so it was kept/],[409,"sharing_network_authorization_required",/missing or no longer works, so the record was kept/],[503,"sharing_authority_unavailable",/store is away/]]){
   const h=clusterHarness([nodeRow("node-a","alpha")],async(path,options)=>options.method==="DELETE"?reply({code,message:"store is away"},status):path.endsWith("/sharing/status")?reply({node_id:"node-a",listener:"listening"}):path.endsWith("/network-authorization")?reply(clusterStatus("node-a",{stranded}).network_authorization):listReply(path)||reply({manifest:null}));
   h.m.panel({...h.data,sharingStatus:clusterStatus("node-a",{stranded})});await loadNodes(h);assert.match(h.element.innerHTML,/alpha\.old\.ts\.net, dev-2/);
   await vm.runInContext("sharingDiscardStranded('"+id+"')",h.c);assert.match(h.m.state().error,text,code);assert.doesNotMatch(h.element.innerHTML,/Record discarded/);
@@ -1036,4 +1036,47 @@ test("stranded device names show and each refused discard reads plainly",async()
 test("a read worker's refusal of a change is readable",async()=>{
  const h=harness(async()=>reply({code:"learner_route_ineligible",message:"this non-voting learner serves only bounded catalogue reads"},503));
  await assert.rejects(h.m.request("/sharing/invitations",{method:"POST",body:{}}),/non-voting read worker, so it can’t change sharing\. Open a voting server/);
+});
+
+test("a refused or failing key is never reported as not set up",async()=>{
+ for(const [patch,text] of [[{observation_error:"sharing_network_authorization_required"},/Tailscale refused the saved API key\. It may have expired\./],[{last_error:"sharing_network_unavailable"},/Removing ended Tailscale shares is failing/]]){
+  const html=(await clusterPage([nodeRow("node-a","alpha")],clusterStatus("node-a",{configured:false,holder_reachable:false,...patch}))).element.innerHTML;
+  assert.match(accountRow(html),text);assert.doesNotMatch(html,/Not set up\./);
+ }
+});
+test("an unreachable key keeper is named on create, discard and status without asking to link an account",async()=>{
+ const stranded=[{invitation_id:id,created_at_ms:null,tailnet:null,devices:[]}];
+ const refusal=()=>reply({code:"sharing_network_holder_unreachable",message:"raw"},503);
+ const h=clusterHarness([nodeRow("node-a","alpha")],async(path,options)=>{
+  if(path.endsWith("/libraries"))return reply([{id:large,name:"Movies",kind:"movies"}]);
+  if(path.endsWith("/sharing/endpoints"))return reply({manifest:{revision:1n,endpoints:[endpoint]}});
+  if(options.method!=="GET")return refusal();
+  if(path.endsWith("/network-authorization"))return refusal();
+  return path.endsWith("/sharing/status")?reply({node_id:"node-b",listener:"listening"}):listReply(path)||reply({});
+ });
+ h.m.panel({...h.data,sharingStatus:clusterStatus("node-b",{stranded})});await loadNodes(h);
+ await h.m.open("invite");h.m.select(0,true);await h.m.save();
+ assert.equal(h.m.state().editor.error,"alpha, the server that keeps the key, can’t be reached, so no invitation was created. Try again when it is back.");
+ const read=await h.m.read("/sharing/status");assert.equal(read.network_authorization_error,"alpha, the server that keeps the key, can’t be reached. Try again when it is back.");
+ h.m.state().editor=null;
+ await vm.runInContext("sharingDiscardStranded('"+id+"')",h.c);
+ assert.equal(h.m.state().error,"alpha, the server that keeps the key, can’t be reached, so the record was kept. Try again when it is back.");
+});
+test("a departed key keeper says Cinema clears it instead of waiting for it",async()=>{
+ const setup={state:"node_sign_in_required",own_node:true,sign_in_url:"https://login.tailscale.com/a/abc"};
+ const html=(await clusterPage([nodeRow("node-c","gamma",{is_self:true})],downStatus({holder_in_cluster:false,holder_reachable:false},setup))).element.innerHTML;
+ assert.match(accountRow(html),/has left the cluster\. Cinema clears this by itself within about ten minutes; then the account key can be linked again on any server\./);
+ assert.doesNotMatch(html,/wait until it is back|Link your Tailscale account|can't be reached/);assert.match(html,/Or <a href=/);
+});
+test("each stranded reason says what to check, and a missing reason means another account",async()=>{
+ const row=(n,patch)=>({invitation_id:n+"0000000-0000-4000-8000-000000000000",created_at_ms:null,tailnet:null,devices:[],...patch});
+ const stranded=[row(1,{tailnet:"old.ts.net"}),row(2,{reason:"unknown_outcome",devices:[{id:"dev-1",name:"alpha.old.ts.net"}]}),row(3,{reason:"unreadable"}),row(4,{reason:"other_account"})];
+ const html=(await clusterPage([nodeRow("node-a","alpha")],clusterStatus("node-a",{stranded}))).element.innerHTML;
+ assert.equal(html.match(/This Cinema cannot remove it with the linked account\./g).length,2);
+ assert.match(html,/never learned whether it happened, so the share may or may not exist\. In the Tailscale admin console, check the sharing of alpha\.old\.ts\.net, then discard this record\./);
+ assert.match(html,/Cinema can't read this stored record\. Discarding it is safe for Cinema/);assert.doesNotMatch(html,/Created |Invalid Date|null/);
+});
+test("a rate limited discard asks for a moment",async()=>{
+ const h=clusterHarness([],async(path,options)=>options.method==="DELETE"?reply({code:"sharing_handoff_rate_limited"},503):listReply(path)||reply({}));
+ await vm.runInContext("sharingDiscardStranded('"+id+"')",h.c);assert.equal(h.m.state().error,"Wait a couple of seconds and try again.");
 });
