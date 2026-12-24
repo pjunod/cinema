@@ -1,4 +1,5 @@
 //! The immutable ready proof for an independently materializable soundtrack.
+use super::soundtrack_receipt;
 use plurx_core::{
     fmp4::{FragmentReader, Init, Segment, Unit},
     fs_secure::SecureDirectory,
@@ -98,6 +99,10 @@ fn stage_name(name: &str) -> bool {
 #[async_trait::async_trait]
 impl crate::playback_cache::CacheOwner for TrueHdCacheOwner {
     async fn candidates(&self) -> io::Result<Vec<crate::playback_cache::CacheCandidate>> {
+        // A receipt is a few hundred bytes that are worth nothing without the
+        // result they name, so it leaves with that result instead of taking a
+        // turn of its own under cache pressure.
+        soundtrack_receipt::sweep(&self.root).await;
         let mut candidates = Vec::new();
         for (directory, seed) in [("results", false), ("requests", true), ("packets", false)] {
             let mut entries = match tokio::fs::read_dir(self.root.join(directory)).await {

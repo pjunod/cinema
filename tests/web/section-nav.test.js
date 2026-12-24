@@ -185,3 +185,27 @@ test("the DVR header indicator stays dark while Recordings is off", () => {
   assert.equal(mount.className, "dvr-global on");
   assert.match(mount.innerHTML, /1 recording/);
 });
+
+test("the recorder is read at once, then slowly while nothing is scheduled", () => {
+  const delay = (shared) => {
+    const context = vm.createContext({DVR_SHARED: {overview: null, failures: 0, ...shared}});
+    vm.runInContext(source("dvrPollDelay"), context);
+    return context.dvrPollDelay();
+  };
+  assert.equal(delay({}), 500);
+  assert.equal(delay({failures: 1}), 30000);
+  assert.equal(delay({overview: {counts: {}, next_capture_start: null}}), 30000, "no schedule is not a start in 1970");
+  assert.equal(delay({overview: {counts: {}, next_capture_start: Date.now() / 1000 + 1}}), 5000);
+  assert.equal(delay({overview: {counts: {recording: 1}, next_capture_start: null}}), 5000);
+});
+
+test("the DVR header indicator tells an unread recorder from an old answer", () => {
+  const mount = {className: "", innerHTML: "", title: ""};
+  const {context} = harness({...ALL_OFF, recordings: true}, {nodes: {"dvr-global": mount}});
+  Object.assign(context, {dvrOverviewFresh: () => false, dvrIndicatorText: () => ""});
+  const paint = (shared) => { Object.assign(context.DVR_SHARED, shared); context.dvrPaintGlobal(); return mount.className; };
+  assert.equal(paint({overview: {counts: {}}, failures: 0}), "dvr-global unavailable", "old, but it was answered");
+  assert.equal(paint({failures: 1}), "dvr-global unavailable unread");
+  assert.equal(paint({overview: null, failures: 0}), "dvr-global unavailable unread");
+  assert.equal(paint({overview: {counts: {}, availability: "unavailable"}}), "dvr-global unavailable unread");
+});
