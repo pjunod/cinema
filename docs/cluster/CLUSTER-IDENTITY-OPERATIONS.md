@@ -40,8 +40,10 @@ The browser keeps a sign-in per address, so a person signs in once at the
 public address, and once more at each node address they use directly.
 
 On a cluster member the web app's header names the node that answered while the
-page loaded, by its short hostname, to signed-in users only. It is never a node
-id. A server outside a cluster shows no label.
+page loaded, by its short hostname, to signed-in users only and in both switch
+positions. It is never a node id. A server is a member here exactly when its
+GDM answer names a node, so a server outside a cluster shows no label, even
+with an `advertise_host`.
 
 ## The public address
 
@@ -78,10 +80,17 @@ public address, with the same path and query.
 
 ### After a save
 
-The card then says whether the address answered as this server. The question is
-asked by the node, not by the browser, so it can differ from what people see: a
-self-signed certificate, or a name that resolves only elsewhere, reads as no
-answer. It is advice. The address is saved whatever it says.
+The card then says whether the address answered as this server, and warns when
+its page keeps redirecting to itself because a proxy does not pass the original
+`Host`. That warning needs the redirect to be active, so it cannot appear while
+Show individual nodes is on.
+
+The question is asked by the node, not by the browser, so it can differ from
+what people see: a self-signed certificate, or a name that resolves only
+elsewhere, reads as no answer. The node follows a redirect only to the same
+host name, and never from `https` to `http`; an address that moves visitors
+anywhere else reads as not answering as this server. It is advice. The address
+is saved whatever it says.
 
 ### When the address does not work
 
@@ -96,10 +105,15 @@ plurxd cluster clear-public-url --token-file /run/secrets/plurx-admin
 `--server` names another node (default `http://127.0.0.1:32400`), and
 `--show-nodes` also turns on Show individual nodes, which stops the redirect
 even if an address is saved again. The command needs a running server that can
-save settings. On a node with built-in HTTPS on, pass its `https://` address,
-under a certificate this machine trusts: plain HTTP is redirected there first,
-and the command follows no redirect. To get a token, sign in through
-`POST /api/v1/auth/login`, which works at a node's address too.
+save settings. To get a token, sign in through `POST /api/v1/auth/login`, which
+works at a node's address too.
+
+On a node with built-in HTTPS, run the command on the node, as the server's
+user and with the server's `--config`. It follows the node's own redirect on
+the loopback address and trusts the certificate the node generated, which it
+reads from the data directory. With a certificate you supplied, or where the
+published HTTPS port differs from the one on this machine, pass `--server` an
+`https://` address that this machine can reach and trust.
 
 ### Certificates
 

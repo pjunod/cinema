@@ -407,7 +407,7 @@ families. No `/api/v1/cluster/*` path matches either.
 |---|---|---|---|
 | GET | `/api/v1/server` | public | Identity, version, and whether first-run setup is required |
 | GET | `/api/v1/server/discovery` | public | Store-free `{ "advertise": bool }`: standalone/voter true, learner/absent false; available through learner, maintenance and fenced admission, with `Cache-Control: no-store` |
-| GET | `/api/v1/server/node` | bearer | The answering node's `hostname` and the `display_name` clients show for this server |
+| GET | `/api/v1/server/node` | bearer | The answering node's `hostname`, the `display_name` clients show for this server, and `cluster_member` |
 | POST | `/api/v1/setup` | public, only while zero users exist | Creates the first admin and returns a token |
 | POST | `/api/v1/auth/login` | public | Verifies credentials, mints a token |
 | POST | `/api/v1/auth/logout` | bearer | Deletes this token's digest, cluster-wide |
@@ -462,7 +462,9 @@ ships under a new token.
 `GET /api/v1/server/node` (signed in) names the machine: `hostname` (the
 answering node's short hostname, the name the cluster roster shows; absent
 when it has none) and `display_name` — the operator's chosen name, else the
-hostname, else `name`. It is a separate route because a hostname is not for
+hostname, else `name`. `cluster_member` is true while the node is a member of a
+cluster, by the rule that decides whether Plex-compatible clients may be shown
+it; the web app names the node in its header only then. It is a separate route because a hostname is not for
 an unauthenticated caller. `GET /api/v1/system` (admin) carries both too.
 
 ### 4.2 `POST /api/v1/setup`
@@ -763,8 +765,10 @@ canonical form, and an empty value clears it. While it is set and
 `cluster_present_nodes` is off, a browser page load of the web app on any other
 host name answers 302 to the same path there. No API route is redirected.
 `GET /api/v1/settings/public-url` answers `{"url", "answer"}` for the saved
-address: `this_server`, `another_server` or `no_answer`, and both null when none
-is set. It is advice only and no save depends on it.
+address: `this_server`, `redirect_loop` (this server, but its page is redirected
+back to the same address, because a proxy does not pass the original `Host`),
+`another_server` or `no_answer`, and both null when none is set. It follows
+redirects only to the same host name. It is advice only and no save depends on it.
 
 `hevc_unverified_copy` is an admin-writable boolean (default `false`). It
 allows new HEVC copy starts without configuration proof, including rolling and
