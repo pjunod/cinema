@@ -3233,6 +3233,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-admission/src/request_helpers.rs" = 2
 "crates/plurxd-admission/src/waitpool.rs" = 1
 "crates/plurxd-app/src/backup.rs" = 1
+# Binge: the plan poller runs one Curator poll at a time on a held JoinHandle, cancelled when the integrate lease is lost and bounded by its timeout. No process.
+"crates/plurxd-app/src/binge.rs" = 1
+# Binge, test-only: fake Curator webhook servers on a loopback listener, ended with the test runtime. No process.
+"crates/plurxd-app/src/binge_tests.rs" = 2
 # job_manager.rs 26 -> 27 (#2710 authored HDR10+): run_due_jobs spawns the
 # catalogue:hdr10plus-authored walk beside the HDR10+ frame walk; it runs under
 # the same JobManager lifetime and holds its own walk lease. No process.
@@ -3250,7 +3254,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-app/src/state/tests.rs" = 16
 # Two awaited blocking owners scan the held spool and materialize verified fragments.
 "crates/plurxd-app/src/subtitle_work.rs" = 4
-"crates/plurxd-app/src/watched.rs" = 7
+# Binge: +1 test-only fake Curator webhook server, ended with the test runtime.
+"crates/plurxd-app/src/watched.rs" = 8
 "crates/plurxd-base/src/admitted_work.rs" = 1
 "crates/plurxd-base/src/job_lease.rs" = 1
 "crates/plurxd-base/src/online_subtitles.rs" = 2
@@ -3356,7 +3361,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 4
 "crates/plurxd-http/src/http/stream.rs" = 6
 "crates/plurxd-http/src/http/system.rs" = 3
-"crates/plurxd-http/src/http/tests.rs" = 16
+# Binge: +2 test-only fake Curator webhook servers, ended with the test runtime.
+"crates/plurxd-http/src/http/tests.rs" = 18
 "crates/plurxd-http/src/http/tests/activity_routes.rs" = 1
 "crates/plurxd-http/src/http/tests/public_copy_wire.rs" = 1
 "crates/plurxd-http/src/http/trakt.rs" = 1
@@ -5300,6 +5306,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-admission/src/waitpool.rs" = 1
 "crates/plurxd-app/src/auth_state.rs" = 1
 "crates/plurxd-app/src/backup.rs" = 7
+# Binge: the poller bounds each Curator poll with tokio::time::timeout. No process.
+"crates/plurxd-app/src/binge.rs" = 1
+# Binge, test-only: sleeps and timeouts that drive and bound the fake Curator. No process.
+"crates/plurxd-app/src/binge_tests.rs" = 6
 "crates/plurxd-app/src/hls_route_hooks.rs" = 1
 "crates/plurxd-app/src/job_manager.rs" = 16
 "crates/plurxd-app/src/library_search.rs" = 12
@@ -7464,6 +7474,8 @@ pattern = "use\\s+tokio::time"
 "crates/plurxd-admission/src/admission.rs" = 1
 "crates/plurxd-admission/src/background_jobs.rs" = 1
 "crates/plurxd-admission/src/request_helpers.rs" = 1
+# Binge: the poller paces polls by tokio::time::Instant. No process.
+"crates/plurxd-app/src/binge.rs" = 1
 "crates/plurxd-base/src/progress.rs" = 1
 "crates/plurxd-http/src/http/hls/tests/authority_recovery.rs" = 1
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 1
@@ -8236,6 +8248,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurx-core/src/process/reaped.rs" = 1
 "crates/plurx-core/src/process/rlimit.rs" = 2
 "crates/plurx-core/src/process/spawn_faults.rs" = 1
+# Binge: lexical `.status(` matches are BingeClient::status, the Curator binge_status read. No process.
+"crates/plurxd-app/src/binge_tests.rs" = 5
 "crates/plurxd-app/src/job_manager.rs" = 1
 "crates/plurxd-app/src/sharing_asset_client.rs" = 3
 "crates/plurxd-app/src/sharing_client.rs" = 5
@@ -8252,6 +8266,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/discovery.rs" = 4
 "crates/plurxd-http/src/http/activity_controls/tests.rs" = 1
 "crates/plurxd-http/src/http/activity_starts/tests.rs" = 3
+# Binge: lexical `.status(` matches are BingeClient::status, the Curator binge_status read. No process.
+"crates/plurxd-http/src/http/binge.rs" = 4
 "crates/plurxd-http/src/http/browse.rs" = 2
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 3
 "crates/plurxd-http/src/http/cluster_operations.rs" = 1
