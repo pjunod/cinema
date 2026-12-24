@@ -26308,6 +26308,125 @@ async fn dv_packet_sample_candidates_and_writes_are_exactly_fenced() {
     .await;
 }
 
+/// A film stored as HDR10 whose own probe shows a separate enhancement track
+/// is a candidate, and its promotion stores the layer choice, not a packet
+/// sample.
+#[tokio::test]
+async fn a_stored_two_track_title_is_promoted_from_its_own_record() {
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Two tracks".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/dvtracks".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Two-track fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let base = serde_json::json!({
+            "index": 0, "codec_type": "video", "codec_name": "hevc",
+            "pix_fmt": "yuv420p10le", "color_range": "tv",
+            "color_transfer": "smpte2084", "color_primaries": "bt2020",
+            "width": 3840, "height": 2160
+        });
+        let enhancement = serde_json::json!({
+            "index": 1, "codec_type": "video", "codec_name": "hevc",
+            "pix_fmt": "yuv420p10le", "color_transfer": "smpte2084",
+            "width": 1920, "height": 1080,
+            "side_data_list": [{
+                "side_data_type": "DOVI configuration record", "dv_profile": 7,
+                "dv_level": 6, "rpu_present_flag": 1, "el_present_flag": 1,
+                "bl_present_flag": 0, "dv_bl_signal_compatibility_id": 6
+            }]
+        });
+        // As an earlier scanner stored it: the whole document, read as its
+        // base picture alone.
+        let mut probe = plurx_core::scan::probe::parse_probe_json(
+            &serde_json::json!({"streams": [base.clone()]}),
+        );
+        assert_eq!(probe.hdr.as_deref(), Some("hdr10"));
+        probe.raw_json = Some(serde_json::json!({"streams": [base, enhancement]}).to_string());
+        probe.container = Some("mkv".into());
+        let id = store
+            .upsert_file(item, "/dvtracks/a.mkv", 10, 20, &probe)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: file: {error}"));
+
+        let page = store
+            .files_awaiting_dv_packet_sample(0, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: page: {error}"));
+        assert_eq!(page.len(), 1, "{backend}");
+        let promotion = plurx_core::scan::probe::promote_from_packet_sample(
+            &page[0].probe_json,
+            &plurx_core::scan::probe::PacketSampleRead {
+                frame: serde_json::json!({"frames": [{}]}),
+                graft: None,
+            },
+        )
+        .expect("promotion");
+        assert!(store
+            .set_file_packet_sample_dolby_vision(&page[0], &promotion, 1_000)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: write: {error}")));
+        let stored = store
+            .get_file(id)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+            .expect("stored file");
+        assert_eq!(stored.hdr.as_deref(), Some("dolby_vision"), "{backend}");
+        assert_eq!(stored.dolby_vision, promotion.dolby_vision, "{backend}");
+        assert!(
+            plurx_core::playback::dolby_vision_layers_are_split(&stored),
+            "{backend}"
+        );
+        let text = store
+            .get_file_probe_json(id)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: probe: {error}"))
+            .expect("probe");
+        let document: serde_json::Value = serde_json::from_str(&text).expect("document");
+        // The disk conversion reads both layers out of one stream.
+        assert!(
+            !store
+                .dv_conversion_eligible(id)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: eligibility: {error}")),
+            "{backend}"
+        );
+        assert!(document[plurx_core::scan::dv_layers::LAYERS_FIELD].is_object());
+        assert!(document
+            .get(plurx_core::scan::probe::PACKET_SAMPLE_FIELD)
+            .is_none());
+        assert_eq!(
+            plurx_core::scan::dv_layers::playable_enhancement_track(&text),
+            Some(1),
+            "{backend}"
+        );
+        assert!(
+            store
+                .files_awaiting_dv_packet_sample(0, 16)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: final page: {error}"))
+                .is_empty(),
+            "{backend}: promoted once"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn rendition_plan_contract_runs_through_dyn_store() {
     for_each_backend(|store, backend| async move {
