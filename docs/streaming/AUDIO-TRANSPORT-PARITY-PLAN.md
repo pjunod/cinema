@@ -615,6 +615,9 @@ claim. The catalogue and session creation use the same selected track and
 carrier checks. A positive claim retires the split preference before recipe
 selection. Unqualified audio keeps its normal fallback.
 
+The same holds where the [indexed split](SPLIT-HLS-RENDITION-CONTRACT.md)
+(its section 7) cannot carry the soundtrack.
+
 The native copy writer has a separate hard limit on one published segment.
 Before adding a GOP, account for the merged sample table, track boxes and
 payload. Cut before a GOP that would exceed the slot even below the preferred

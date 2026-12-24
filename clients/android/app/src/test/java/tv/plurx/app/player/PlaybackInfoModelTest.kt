@@ -154,6 +154,13 @@ class PlaybackInfoModelTest {
     }
 
     @Test
+    fun transcodeIsDeliveryInformationNotAWarning() {
+        val expected = InfoStatus("Transcode", InfoGlyph.Info, InfoTone.Info)
+        assertEquals(expected, methodStatus(InfoMethod.Transcode))
+        assertEquals(expected, buildPlaybackInfo(rich).method)
+    }
+
+    @Test
     fun missingProducerStateDoesNotImplyCompletionOrRunning() {
         val sample = PlaybackSessionStatus(id = "s-1", recent_speed = 3.2)
         for (kind in listOf(SessionKind.Transcode, SessionKind.CachedTranscode)) {
