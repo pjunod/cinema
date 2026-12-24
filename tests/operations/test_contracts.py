@@ -16,6 +16,7 @@ from validation import mirror_guard
 from unittest import mock
 
 from validation import runner_fleet as runner_fleet_module
+from validation import selected_python_dependencies as numpy_pin
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -3761,7 +3762,7 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertIn(
             FLEET_REGISTRY_EXPR + "/noirr/plurx-ci@sha256:"
-            "6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d",
+            "0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc",
             header,
         )
         self.assertEqual(
@@ -5476,8 +5477,8 @@ assert.equal(context.ACT_TIMER, null);
                 elif path == ".forgejo/workflows/ci.yml" and name in {
                     "web_layout", "vod_web"
                 }:
-                    # web_layout installs xvfb at run time from a mirror a class
-                    # guest cannot reach; vod_web's Cargo cache demands 45 GB
+                    # web_layout's first run on the class is still to be
+                    # proven; vod_web's Cargo cache demands 45 GB
                     # free, more than the class's 40 GiB guest disk.
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif path == ".forgejo/workflows/ci.yml" and name == "rust_coverage":
@@ -6190,7 +6191,19 @@ assert.equal(context.ACT_TIMER, null);
             " dbus-daemon ",
             " openssl ",
             " procps ",
-            "command -v dbus-run-session pgrep openssl",
+            "command -v dbus-run-session pgrep openssl xvfb-run xauth",
+            " xauth xvfb ",
+            "COPY --from=dv-processing-dependencies /opt/dv-dependencies/ffmpeg ",
+            "pkg-config --atleast-version=63 libavformat",
+            "PLURX_TEST_MANAGED_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg",
+            # Downloads a VM runner cannot make, verified against their owners' pins.
+            "COPY tools/web-types/package.json tools/web-types/package-lock.json /opt/plurx-ci/web-types/",
+            "npm_config_cache=/opt/plurx-ci/npm-cache",
+            "npm_config_prefer_offline=true",
+            "npm ci --offline --prefix /opt/plurx-ci/web-types",
+            f'"{numpy_pin.URL}"',
+            f"--output {numpy_pin.IMAGE_WHEEL} ",
+            f"' {numpy_pin.PROFILE['wheel_sha256']} ",
             "COPY --from=ci-node-toolchain /usr/local/lib/node_modules/npm ",
             "COPY --from=ci-docker-cli /usr/local/bin/docker ",
             "/usr/local/libexec/docker/cli-plugins/docker-compose",
@@ -6215,7 +6228,8 @@ assert.equal(context.ACT_TIMER, null);
             self.assertIn("          fetch-depth: 0\n      - name: Check the ci image toolchain\n", job, relative)
         toolchain = read("scripts/ci-toolchain-check")
         self.assertIn('"Python 3.12.15"', toolchain)
-        self.assertIn("for tool in docker npm autoconf aclocal dbus-run-session; do", toolchain)
+        self.assertIn("for tool in docker npm autoconf aclocal dbus-run-session xvfb-run xauth; do", toolchain)
+        self.assertIn("for path in /opt/plurx-ci/npm-cache /opt/plurx-ci/wheels; do", toolchain)
         self.assertRegex(
             dockerfile,
             r"(?m)^FROM docker:[0-9.]+-cli@sha256:[0-9a-f]{64} AS ci-docker-cli$",
@@ -6249,6 +6263,7 @@ assert.equal(context.ACT_TIMER, null);
                 'docker manifest inspect "$tag"',
                 "docker build ",
                 "docker run --rm",
+                "docker run --rm -i --network none",
                 "docker push",
             )
         ]
