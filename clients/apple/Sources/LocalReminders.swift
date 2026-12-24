@@ -252,10 +252,26 @@ final class LocalReminders: NSObject, UNUserNotificationCenterDelegate, @uncheck
         }
     }
 
+    /// A notification action can run before the app has signed itself in, so the
+    /// saved address, or a saved node of the same cluster, has to answer with
+    /// the saved cluster id here before it gets the token.
+    private func verifiedOrigin(_ settings: SettingsStore) async -> String? {
+        let saved = settings.pinInForce?.url ?? settings.origin
+        guard !saved.isEmpty else { return nil }
+        guard let expected = settings.instanceId, !expected.isEmpty else { return saved }
+        let others = settings.pinInForce == nil ? ClusterNode.recoveryOrder(after: saved, nodes: settings.clusterNodes) : []
+        for candidate in [saved] + others {
+            if let proof = await PlurxAPI(origin: candidate).clusterProof(),
+               proof.info.instanceId?.caseInsensitiveCompare(expected) == .orderedSame,
+               ClusterNode.mayReplace(saved, with: proof.origin) { return proof.origin }
+        }
+        return nil
+    }
+
     private func record(channelId: String, reminderId: String) async {
         let settings = SettingsStore()
-        guard !settings.origin.isEmpty, let token = settings.token else { return }
-        let api = DvrAPI(origin: settings.origin, token: token)
+        guard let token = settings.token, let origin = await verifiedOrigin(settings) else { return }
+        let api = DvrAPI(origin: origin, token: token)
         guard let reminder = try? await api.reminders().first(where: { $0.id == reminderId })
         else { return }
         _ = try? await api.record(channelId: channelId, airingStart: reminder.airingStart)

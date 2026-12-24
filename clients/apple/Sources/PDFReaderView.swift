@@ -385,7 +385,7 @@ struct PDFReaderView: View {
                 saved = try? await api.readingState(itemId: context.itemId, fileId: context.fileId)
             }
             let beforeDownload = Session.shared.credentials
-            guard beforeDownload.origin == credentials.origin,
+            guard Session.shared.isSameServer(credentials.origin),
                   beforeDownload.token == credentials.token else {
                 dismiss()
                 return
@@ -401,7 +401,7 @@ struct PDFReaderView: View {
                 return
             }
             let current = Session.shared.credentials
-            guard current.origin == credentials.origin, current.token == credentials.token else {
+            guard Session.shared.isSameServer(credentials.origin), current.token == credentials.token else {
                 loaded.remove()
                 dismiss()
                 return
@@ -449,7 +449,7 @@ struct PDFReaderView: View {
     private func save(page: Int, completed: Bool) async {
         guard let revision = context.revision, let pageCount = payload?.document.pageCount else { return }
         let credentials = Session.shared.credentials
-        guard credentials.origin == sourceOrigin, credentials.token == sourceToken,
+        guard let sourceOrigin, Session.shared.isSameServer(sourceOrigin), credentials.token == sourceToken,
               credentials.token != nil else { return }
         let progression = PDFPageLocator.progression(pageIndex: page, pageCount: pageCount)
         let state = PutReadingStateRequest(

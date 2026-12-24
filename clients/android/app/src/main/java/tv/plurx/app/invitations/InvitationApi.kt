@@ -55,7 +55,8 @@ internal class InvitationTransport(private val client: OkHttpClient, private val
     }
     companion object {
         fun client() = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).cache(null)
-            .connectTimeout(10, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).callTimeout(30, TimeUnit.SECONDS).build()
+            .connectTimeout(10, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).callTimeout(30, TimeUnit.SECONDS)
+            .addInterceptor(tv.plurx.app.data.ClusterNodeInterceptor(attaches = false)).build()
     }
 }
 

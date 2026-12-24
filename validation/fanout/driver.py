@@ -40,7 +40,7 @@ EXEC_TEMPLATE = "plurx-fanout-exec"                # executor VPC, subnets in fi
 EXEC_TYPES = ",".join(f"{f}.{size}" for f in ("m7a", "r7a", "c7a", "m7i", "r7i", "c7i", "m6a", "c6a", "m6i")
                       for size in ("xlarge", "2xlarge", "4xlarge"))
 MIRROR = "10.77.1.10:5000"
-CI_IMAGE = "noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d"
+CI_IMAGE = "noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc"
 BAKED_IMAGE = "plurx-fanout:baked"
 IMAGE_FILE = Path(__file__).with_name("executor-image.json")   # the executor AMI CI launches (written by bake)
 NEXTEST_VERSION = "0.9.151"
@@ -230,7 +230,12 @@ class Driver:
         log(f"wrote {IMAGE_FILE}; commit it so CI uses the new image")
 
     def image(self):
-        return json.loads(IMAGE_FILE.read_text())["image"]
+        """The executor AMI, only if it was baked from the image the shards run in."""
+        record = json.loads(IMAGE_FILE.read_text())
+        if record["ci_image"] != CI_IMAGE:
+            raise SystemExit(f"{record['image']} was baked from {record['ci_image']}, not the pinned {CI_IMAGE}: "
+                             "run the bake and commit executor-image.json, or leave RUST_UNITS_FANOUT off")
+        return record["image"]
 
     # -------------------------------------------------------------- source
 
