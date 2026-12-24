@@ -1936,8 +1936,6 @@ async fn rolling_busy_optional_capture_never_waits_on_ordinary_publication() {
 
 /// A real 12 s copy session with retention on. `readrate` 1 spaces
 /// segment capture and reaches EOF within the 30 s publication budget.
-/// Unpaced publication can legally refuse optional retention when a
-/// prior capture still owns its gate.
 async fn d3_copy_session(
     readrate: &str,
     retention: bool,
@@ -2382,6 +2380,102 @@ async fn capture_racing_abandon_leaves_no_link() {
         "and the collector then frees the directory"
     );
     drop(collection);
+    manager.stop_session(&info.session_id, "test_done").await;
+}
+
+/// Segments committed while an earlier link is still in flight wait for it:
+/// retention is kept, publication does not wait, and the completed output
+/// holds every one of them.
+#[tokio::test]
+async fn captures_behind_a_slow_link_are_queued_and_published() {
+    let (manager, session, info, file_id, _media, work) = d3_copy_session("1", true).await;
+    // The session's own collection must not publish under the same binding.
+    session
+        .rolling_collection
+        .as_ref()
+        .expect("session collection")
+        .abandon();
+    let production = session.rolling_provenance.as_ref().expect("production");
+    let collection = manager
+        .vod
+        .begin_rolling_collection(
+            Arc::clone(production),
+            1 << 30,
+            1 << 20,
+            Instant::now() + Duration::from_secs(60),
+            Arc::clone(manager.scratch_ledger.headroom()),
+            work.path(),
+            file_id,
+            "queued-links",
+        )
+        .await
+        .expect("collection");
+    let duration = plurx_core::output_measurement::WireDuration::parse("4.000000");
+    let mut members = Vec::new();
+    for index in 0..4_u8 {
+        std::fs::write(
+            work.path().join(format!("queued-{index}.m4s")),
+            [index; 64],
+        )
+        .expect("object");
+        members.push((
+            format!("seg0000{index}.m4s"),
+            crate::rolling_output::CommittedObject {
+                bytes: 64,
+                digest: [index; 32],
+            },
+            duration,
+        ));
+    }
+    let capture = |index: usize| {
+        let (name, object, _) = &members[index];
+        collection.capture(
+            work.path().join(format!("queued-{index}.m4s")),
+            name,
+            object.clone(),
+        );
+    };
+    let (reached, resume) = collection.pause_next_link_for_test();
+    capture(0);
+    tokio::task::spawn_blocking(move || reached.recv())
+        .await
+        .expect("join")
+        .expect("the first capture reached its link");
+    // The first link is parked: these return without waiting for it.
+    capture(1);
+    capture(2);
+    assert!(
+        !collection.abandoned(),
+        "a busy link must not cost the title its retained output"
+    );
+    resume.send(()).expect("resume the first link");
+    let held = collection.hold_optional_capture_for_test().await;
+
+    let rates = plurx_core::output_measurement::CompleteOutputRates {
+        identity: [1; 32],
+        wire_bytes: 256,
+        duration_micros: 16_000_000,
+        average_bps: 128,
+        rfc_peak_bps: 128,
+        segment_burst_bps: 128,
+    };
+    let attempt = session.control.current_producer_attempt();
+    let inventory = (rates, members.clone(), uuid::Uuid::new_v4(), 4);
+    // Completion is first in line for the gate, ahead of the last capture's
+    // worker, so it has to link that segment itself.
+    let mut finish = std::pin::pin!(collection.finish(inventory, b"#EXTM3U\n", attempt));
+    tokio::select! {
+        biased;
+        _ = &mut finish => panic!("completion waits for the gate"),
+        () = std::future::ready(()) => {}
+    }
+    capture(3);
+    drop(held);
+    let artifact = finish.await;
+    let artifact = artifact.expect("the queued output is published");
+    for index in 0..4 {
+        assert!(artifact.directory.join(format!("seg0000{index}.m4s")).exists());
+    }
     manager.stop_session(&info.session_id, "test_done").await;
 }
 
