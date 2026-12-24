@@ -16,6 +16,7 @@ from validation import mirror_guard
 from unittest import mock
 
 from validation import runner_fleet as runner_fleet_module
+from validation import selected_python_dependencies as numpy_pin
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -198,60 +199,48 @@ class OperationsContractCase(unittest.TestCase):
             ],
         )
 
-    def test_public_oracle_fetch_keeps_deadline_checksum_and_size_bounds(self):
-        import hashlib
+    def test_public_oracle_provisions_from_committed_archives_without_network(self):
+        # A 5 s connect timeout to static.crates.io once cost a pull request a
+        # whole lane. Everything needed is committed, so any attempt to start a
+        # downloader or open a socket is a regression, not something to retry.
         provision = runpy.run_path(str(ROOT / "scripts/provision-hiqlite-upstream"))
-        payload = b"a pinned public archive fixture"
-        provision["CRATES"]["hiqlite"] = hashlib.sha256(payload).hexdigest()
-
-        def fetched(command, **options):
-            if command == ["curl", "-q", "--version"]:
-                return subprocess.CompletedProcess(command, 0, "curl 8.4.0 test fixture")
-            self.assertEqual(command[:2], ["curl", "-q"])
-            self.assertEqual(options, {"check": True, "timeout": 25})
-            self.assertNotIn("--insecure", command)
-            for flag, value in (("--max-time", "20"), ("--connect-timeout", "5"),
-                                ("--max-filesize", str(provision["ARCHIVE_LIMIT"])),
-                                ("--proto", "=https"), ("--proto-redir", "=https")):
-                self.assertEqual(command[command.index(flag) + 1], value)
-            self.assertEqual(command[-1],
-                             "https://static.crates.io/crates/hiqlite/hiqlite-0.14.0.crate")
-            Path(command[command.index("--output") + 1]).write_bytes(payload)
-
-        with mock.patch("subprocess.run", side_effect=fetched):
-            self.assertEqual(provision["archive_bytes"]("hiqlite", None), payload)
-        payload = b"substituted archive"
-        with mock.patch("subprocess.run", side_effect=fetched):
-            with self.assertRaisesRegex(ValueError, "registry checksum mismatch"):
-                provision["archive_bytes"]("hiqlite", None)
-        payload = b"x" * (provision["ARCHIVE_LIMIT"] + 1)
-        with mock.patch("subprocess.run", side_effect=fetched):
-            with self.assertRaisesRegex(ValueError, "exceeds its bound"):
-                provision["archive_bytes"]("hiqlite", None)
-
-    def test_public_oracle_refuses_curl_without_unknown_length_size_enforcement(self):
-        provision = runpy.run_path(str(ROOT / "scripts/provision-hiqlite-upstream"))
-        for version in ("curl 8.3.0 test fixture", "unrecognized curl"):
-            with self.subTest(version=version), mock.patch(
-                    "subprocess.run", return_value=subprocess.CompletedProcess([], 0, version)) as run:
-                with self.assertRaisesRegex(ValueError, "curl >= 8.4.0"):
-                    provision["archive_bytes"]("hiqlite", None)
-                self.assertEqual(run.call_count, 1)
-                self.assertEqual(run.call_args.args[0], ["curl", "-q", "--version"])
-
-    def test_public_oracle_download_failure_cannot_publish_a_fixture(self):
-        provision = runpy.run_path(str(ROOT / "scripts/provision-hiqlite-upstream"))
+        offline = AssertionError("the public oracle must not leave the checkout")
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "fixture"
             with mock.patch.object(sys, "argv", ["provision", str(destination)]), \
-                    mock.patch("subprocess.run", side_effect=[
-                        subprocess.CompletedProcess([], 0, "curl 8.4.0 test fixture"),
-                        subprocess.TimeoutExpired("curl", 25),
-                    ]):
-                with self.assertRaises(subprocess.TimeoutExpired):
+                    mock.patch("subprocess.Popen", side_effect=offline) as popen, \
+                    mock.patch("socket.socket", side_effect=offline) as connection, \
+                    mock.patch("socket.getaddrinfo", side_effect=offline) as lookup, \
+                    mock.patch("builtins.print"):
+                provision["main"]()
+            # An attempt whose failure was swallowed still counts.
+            for attempt in (popen, connection, lookup):
+                attempt.assert_not_called()
+            for crate in ("hiqlite", "hiqlite-wal"):
+                self.assertTrue((destination / f"{crate}-0.14.0/src/lib.rs").is_file())
+
+    def test_public_oracle_refuses_wrong_oversized_or_missing_archives(self):
+        provision = runpy.run_path(str(ROOT / "scripts/provision-hiqlite-upstream"))
+        name = "hiqlite-0.14.0.crate"
+        genuine = (provision["ARCHIVES"] / name).read_bytes()
+        cases = (
+            (genuine[:-1] + bytes([genuine[-1] ^ 1]), ValueError, "registry checksum mismatch"),
+            (b"x" * (provision["ARCHIVE_LIMIT"] + 1), ValueError, "exceeds its bound"),
+            (None, FileNotFoundError, name),
+        )
+        for payload, error, message in cases:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as temporary:
+                # The committed, genuine copy exists throughout: a refused
+                # archive must not be replaced by it or by a second read.
+                archives = Path(temporary) / "archives"
+                archives.mkdir()
+                if payload is not None:
+                    (archives / name).write_bytes(payload)
+                destination = Path(temporary) / "fixture"
+                argv = ["provision", str(destination), "--archive-dir", str(archives)]
+                with mock.patch.object(sys, "argv", argv), self.assertRaisesRegex(error, message):
                     provision["main"]()
-            self.assertFalse(destination.exists())
-            self.assertEqual(list(Path(temporary).iterdir()), [])
+                self.assertEqual(list(Path(temporary).iterdir()), [archives])
 
     def test_decoder_artifact_hash_opens_once_and_enforces_the_stream_ceiling(self):
         source = read("crates/plurxd-media/src/decoder_health.rs")
@@ -2684,6 +2673,7 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_native_macos_tray_is_independent_of_retained_mobile_evidence(self):
         def enabled(expression, *, apple, desktop, retained, tv_adopted=False, native_adopted=False,
+                    lookup="success", all_adopted=False,
                     preflight="success", structure="success", requested=True, scope_success=True,
                     cancelled=False):
             values = {"apple": apple, "desktop_macos": desktop, "retain_apple": retained,
@@ -2696,6 +2686,8 @@ assert.equal(context.ACT_TIMER, null);
                 expression)
             expression = re.sub(r"needs\.preflight\.result == '(success|skipped)'",
                                 lambda match: str(preflight == match[1]), expression)
+            expression = expression.replace("needs.apple_receipts.result != 'success'", str(lookup != "success"))
+            expression = expression.replace("needs.apple_receipts.outputs.all_adopted != 'true'", str(not all_adopted))
             expression = expression.replace("needs.scope.result == 'success'", str(scope_success))
             expression = expression.replace("needs.structure.result == 'success'", str(structure == "success"))
             expression = expression.replace("needs.preflight.outputs.apple_native_retained != 'true'",
@@ -2740,6 +2732,13 @@ assert.equal(context.ACT_TIMER, null);
                     for structure in ("failure", "skipped"):
                         self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
                                                  structure=structure))
+                    # Only a lookup that passed and adopted everything keeps it
+                    # from running; a failed one leaves the decision here.
+                    self.assertFalse(enabled(condition, apple=True, desktop=True, retained=False,
+                                             all_adopted=True))
+                    for lookup in ("failure", "cancelled", "skipped"):
+                        self.assertTrue(enabled(condition, apple=True, desktop=True, retained=False,
+                                                lookup=lookup, all_adopted=True))
                     # Apple is a requested-lane job (docs/ci/REQUESTED-LANE.md):
                     # a cheap push run never allocates the macOS runner.
                     self.assertFalse(enabled(condition, apple=True, desktop=True, retained=False,
@@ -3773,7 +3772,7 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertIn(
             FLEET_REGISTRY_EXPR + "/noirr/plurx-ci@sha256:"
-            "6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d",
+            "0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc",
             header,
         )
         self.assertEqual(
@@ -5488,8 +5487,8 @@ assert.equal(context.ACT_TIMER, null);
                 elif path == ".forgejo/workflows/ci.yml" and name in {
                     "web_layout", "vod_web"
                 }:
-                    # web_layout installs xvfb at run time from a mirror a class
-                    # guest cannot reach; vod_web's Cargo cache demands 45 GB
+                    # web_layout's first run on the class is still to be
+                    # proven; vod_web's Cargo cache demands 45 GB
                     # free, more than the class's 40 GiB guest disk.
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif path == ".forgejo/workflows/ci.yml" and name == "rust_coverage":
@@ -6202,7 +6201,19 @@ assert.equal(context.ACT_TIMER, null);
             " dbus-daemon ",
             " openssl ",
             " procps ",
-            "command -v dbus-run-session pgrep openssl",
+            "command -v dbus-run-session pgrep openssl xvfb-run xauth",
+            " xauth xvfb ",
+            "COPY --from=dv-processing-dependencies /opt/dv-dependencies/ffmpeg ",
+            "pkg-config --atleast-version=63 libavformat",
+            "PLURX_TEST_MANAGED_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg",
+            # Downloads a VM runner cannot make, verified against their owners' pins.
+            "COPY tools/web-types/package.json tools/web-types/package-lock.json /opt/plurx-ci/web-types/",
+            "npm_config_cache=/opt/plurx-ci/npm-cache",
+            "npm_config_prefer_offline=true",
+            "npm ci --offline --prefix /opt/plurx-ci/web-types",
+            f'"{numpy_pin.URL}"',
+            f"--output {numpy_pin.IMAGE_WHEEL} ",
+            f"' {numpy_pin.PROFILE['wheel_sha256']} ",
             "COPY --from=ci-node-toolchain /usr/local/lib/node_modules/npm ",
             "COPY --from=ci-docker-cli /usr/local/bin/docker ",
             "/usr/local/libexec/docker/cli-plugins/docker-compose",
@@ -6227,7 +6238,8 @@ assert.equal(context.ACT_TIMER, null);
             self.assertIn("          fetch-depth: 0\n      - name: Check the ci image toolchain\n", job, relative)
         toolchain = read("scripts/ci-toolchain-check")
         self.assertIn('"Python 3.12.15"', toolchain)
-        self.assertIn("for tool in docker npm autoconf aclocal dbus-run-session; do", toolchain)
+        self.assertIn("for tool in docker npm autoconf aclocal dbus-run-session xvfb-run xauth; do", toolchain)
+        self.assertIn("for path in /opt/plurx-ci/npm-cache /opt/plurx-ci/wheels; do", toolchain)
         self.assertRegex(
             dockerfile,
             r"(?m)^FROM docker:[0-9.]+-cli@sha256:[0-9a-f]{64} AS ci-docker-cli$",
@@ -6261,6 +6273,7 @@ assert.equal(context.ACT_TIMER, null);
                 'docker manifest inspect "$tag"',
                 "docker build ",
                 "docker run --rm",
+                "docker run --rm -i --network none",
                 "docker push",
             )
         ]

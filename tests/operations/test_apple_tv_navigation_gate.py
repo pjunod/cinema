@@ -5,6 +5,8 @@ import re
 import tomllib
 import unittest
 
+from tests.validation.test_rust_units import main_promotion_gate
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -29,7 +31,7 @@ class AppleTVNavigationGateTests(unittest.TestCase):
                 # This job also serves the native macOS tray. Mobile TV
                 # journeys execute unless verified compatible native evidence
                 # is retained. Builds share that proof; promotion still depends
-                # on this current job and its pinned toolchain checks.
+                # on this current job, or on the lookup that stood it down.
                 expected_guard = "needs.scope.outputs.apple == 'true'"
                 if path == ".forgejo/workflows/ci.yml":
                     expected_guard += (" && needs.scope.outputs.retain_apple != 'true'"
@@ -93,6 +95,17 @@ class AppleTVNavigationGateTests(unittest.TestCase):
         from validation import native_receipts
 
         block = native_receipts.native_block(mirror_guard.read_file(ROOT / ".forgejo/workflows/main-fast-lane.yml"))
+        # Undo the Linux lookup first: the producer that always took the Mac.
+        lookup = (("needs: [scope, structure, apple_receipts]", "needs: [scope, structure]"),
+                  ("structural gate passed. `!=`: a lookup that\n"
+                   "    # failed, was cancelled or said nothing runs this job, and it checks the\n"
+                   "    # receipts again itself before it executes anything.\n", "structural gate passed.\n"),
+                  (" &&\n      (needs.apple_receipts.result != 'success' || "
+                   "needs.apple_receipts.outputs.all_adopted != 'true')\n", "\n"))
+        for now, earlier in lookup:
+            self.assertEqual(block.count(now), 1)
+            block = block.replace(now, earlier)
+        self.assertEqual(hashlib.sha256(block.encode()).hexdigest(), native_receipts.UNCONDITIONAL_JOB_SHA256)
         start = block.index("          # Reuse needs")
         end = block.index("          retention-days: 3\n", start) + len("          retention-days: 3\n")
         block = block[:start] + """          path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
@@ -117,6 +130,119 @@ class AppleTVNavigationGateTests(unittest.TestCase):
         before = block.replace(comment + "          retention-days: 14\n", "          retention-days: 90\n")
         self.assertNotEqual(before, block)
         self.assertEqual(hashlib.sha256(before.encode()).hexdigest(), native_receipts.RETENTION90_JOB_SHA256)
+
+    def test_the_mac_is_taken_only_for_apple_work_that_was_not_adopted(self):
+        """Follow one run through the lookup's verdict, the Apple job's condition
+        and the promotion gate, all read from the workflow itself."""
+        lane = ".forgejo/workflows/main-fast-lane.yml"
+        verdict = re.search(r"(?m)^      all_adopted: \$\{\{ (.+) \}\}$", job(lane, "apple_receipts"))[1]
+        condition = " ".join(re.search(r"(?m)^    if: >-\n((?:      .*\n)+)", job(lane, "apple_compile"))[1].split())
+
+        def evaluate(expression, values):
+            expression = expression.replace("!cancelled()", "True")
+            expression = re.sub(r"([a-z_]+(?:\.[a-z_]+)+) (==|!=) '([^']*)'",
+                                lambda m: str((values.get(m[1], "") == m[3]) == (m[2] == "==")), expression)
+            expression = expression.replace("&&", " and ").replace("||", " or ")
+            self.assertRegex(expression, r"^(?:[ ()]|True|False|and|or|'true'|'false')+$")
+            return eval(expression, {"__builtins__": {}}, {})
+
+        def run(apple, desktop, lookup="success", tv="false", tray="false", mac="success",
+                check="success", upload="success", said=None):
+            scope = {"needs.scope.result": "success", "needs.structure.result": "success",
+                     "needs.scope.outputs.lane_requested": "true", "github.server_url": "https://forge.invalid",
+                     "needs.scope.outputs.apple": apple, "needs.scope.outputs.desktop_macos": desktop}
+            adopted = evaluate(verdict, {**scope, "steps.native_receipts.outcome": check,
+                                         "steps.provenance.outcome": upload, **(said or {}),
+                                         "steps.native_receipts.outputs.tv_navigation": tv,
+                                         "steps.native_receipts.outputs.desktop_macos": tray})
+            takes_mac = evaluate(condition, {**scope, "needs.apple_receipts.result": lookup,
+                                             "needs.apple_receipts.outputs.all_adopted": adopted})
+            gate = main_promotion_gate(APPLE_REQUIRED=apple, DESKTOP_MACOS_REQUIRED=desktop,
+                                       APPLE_RECEIPTS_RESULT=lookup, APPLE_ALL_ADOPTED=adopted,
+                                       APPLE_RESULT=mac if takes_mac else "skipped")
+            return bool(takes_mac), gate.returncode == 0
+
+        full = (("true", "false", "true", "false"), ("false", "true", "false", "true"), ("true", "true", "true", "true"))
+        short = (("true", "false", "false", "false"), ("true", "false", "", ""), ("true", "false", "false", "true"),
+                 ("false", "true", "true", "false"), ("false", "true", "", ""), ("true", "true", "true", "false"),
+                 ("true", "true", "false", "true"), ("true", "true", "false", "false"))
+        for apple, desktop, tv, tray in full:
+            with self.subTest("everything due was adopted", apple=apple, desktop=desktop):
+                self.assertEqual(run(apple, desktop, tv=tv, tray=tray), (False, True))
+        for apple, desktop, tv, tray in short:
+            with self.subTest("partial or no adoption", apple=apple, desktop=desktop, tv=tv, tray=tray):
+                self.assertEqual(run(apple, desktop, tv=tv, tray=tray), (True, True))
+                for mac in ("failure", "cancelled", "skipped"):
+                    self.assertEqual(run(apple, desktop, tv=tv, tray=tray, mac=mac), (True, False), mac)
+        # What a lookup that did not pass said is worth nothing.
+        for lookup in ("failure", "cancelled", "skipped", ""):
+            for apple, desktop, tv, tray in full + short:
+                with self.subTest("lookup did not pass", lookup=lookup, apple=apple, desktop=desktop, tv=tv, tray=tray):
+                    self.assertEqual(run(apple, desktop, lookup=lookup, tv=tv, tray=tray), (True, True))
+        # Nor what it said when its own check or its provenance failed.
+        for apple, desktop, tv, tray in full:
+            for failed in ({"check": "failure"}, {"check": "cancelled"}, {"upload": "failure"}, {"upload": "skipped"}):
+                with self.subTest(failed=failed, apple=apple, desktop=desktop):
+                    self.assertEqual(run(apple, desktop, tv=tv, tray=tray, **failed), (True, True))
+        # A scope the lookup cannot read is due, never settled.
+        for missing in ("needs.scope.outputs.apple", "needs.scope.outputs.desktop_macos"):
+            self.assertEqual(run("true", "true", tv=str(missing.endswith("macos")).lower(),
+                                 tray=str(missing.endswith("apple")).lower(), said={missing: ""}), (True, True))
+        self.assertEqual(run("false", "false", lookup="skipped"), (False, True))
+
+    def test_the_gate_checks_a_skipped_apple_job_itself(self):
+        for lookup, adopted, accepted in (
+                ("success", "true", True), ("success", "false", False), ("success", "", False),
+                ("failure", "true", False), ("cancelled", "true", False), ("skipped", "true", False),
+                (None, None, False)):
+            for apple, desktop in (("true", "false"), ("false", "true"), ("true", "true")):
+                with self.subTest(lookup=lookup, adopted=adopted, apple=apple, desktop=desktop):
+                    result = main_promotion_gate(APPLE_REQUIRED=apple, DESKTOP_MACOS_REQUIRED=desktop,
+                                                 APPLE_RESULT="skipped", APPLE_RECEIPTS_RESULT=lookup,
+                                                 APPLE_ALL_ADOPTED=adopted)
+                    self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+        for unknown in ({"APPLE_REQUIRED": ""}, {"DESKTOP_MACOS_REQUIRED": None}, {"APPLE_REQUIRED": "TRUE"}):
+            self.assertNotEqual(main_promotion_gate(APPLE_RECEIPTS_RESULT="success", APPLE_ALL_ADOPTED="true",
+                                                    **unknown).returncode, 0, unknown)
+        gate = job(".forgejo/workflows/main-fast-lane.yml", "promotion_gate")
+        self.assertIn("      - apple_receipts\n", gate)
+        for line in ("APPLE_REQUIRED: ${{ needs.scope.outputs.apple }}",
+                     "DESKTOP_MACOS_REQUIRED: ${{ needs.scope.outputs.desktop_macos }}",
+                     "APPLE_RECEIPTS_RESULT: ${{ needs.apple_receipts.result }}",
+                     "APPLE_ALL_ADOPTED: ${{ needs.apple_receipts.outputs.all_adopted }}"):
+            self.assertIn(line, gate)
+
+    def test_the_lookup_needs_no_mac_and_keeps_its_provenance(self):
+        lane = ".forgejo/workflows/main-fast-lane.yml"
+        lookup = job(lane, "apple_receipts")
+        self.assertIn("runs-on: [self-hosted, Linux, X64, lab, general]", lookup)
+        self.assertIn("run: python3 -m validation.native_receipts\n", lookup)
+        self.assertIn("    needs: [scope, structure]\n", lookup)
+        self.assertIn("fetch-depth: 0", lookup)
+        # It starts for exactly the work the Apple job would start for.
+        def condition(text):
+            return " ".join(re.search(r"(?m)^    if: >-\n((?:      .*\n)+)", text)[1].split())
+        stands_down = (" && (needs.apple_receipts.result != 'success' || "
+                       "needs.apple_receipts.outputs.all_adopted != 'true')")
+        self.assertIn(stands_down, condition(job(lane, "apple_compile")))
+        self.assertEqual(condition(job(lane, "apple_compile")).replace(stands_down, ""), condition(lookup))
+        # A tolerated failure keeps a batch green; the verdict reads its outcome.
+        check = lookup.split("- name: Authenticate compatible original native test receipts", 1)[1].split("- name:", 1)[0]
+        self.assertIn("        id: native_receipts\n", check)
+        self.assertNotIn("        if:", check)
+        self.assertEqual(lookup.count("continue-on-error: true"), 2)
+        upload = lookup.split("- name: Preserve native adoption provenance", 1)[1].split("- name:", 1)[0]
+        self.assertIn("path: .main-preflight-receipts/native/receipt.json", upload)
+        self.assertIn("if-no-files-found: error", upload)
+        self.assertIn("        id: provenance\n        if: always()\n        continue-on-error: true\n", upload)
+        # Both jobs can publish in one run, so their artifacts need two names.
+        name = "name: native-adoption-lookup-${{ github.run_id }}-${{ github.run_attempt }}"
+        self.assertIn(name, upload)
+        self.assertNotIn(name, job(lane, "apple_compile"))
+        # The Apple job still decides for itself before it executes anything.
+        apple = job(lane, "apple_compile")
+        self.assertLess(apple.index("run: python3 -m validation.native_receipts\n"), apple.index("make desktop-macos-check"))
+        self.assertNotIn("needs.apple_receipts", apple.split("    steps:\n", 1)[1])
 
     def test_a_comment_above_the_next_job_is_not_the_apple_jobs(self):
         from validation import native_receipts

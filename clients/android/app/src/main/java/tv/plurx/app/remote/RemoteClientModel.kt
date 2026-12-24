@@ -163,7 +163,7 @@ internal class RemoteClientModel(private val app: Context) : RemoteCompanionMode
         val instance = vm.serverInstanceId; val user = vm.currentUserId
         val auth = Session.playbackAuthorization()
         if (!enabled || !sceneEligible || instance == null || user == null || auth.token == null) { shutdown(false); return }
-        val profile = runCatching { RemoteProfileScope.create(auth.origin, instance, user) }.getOrNull()
+        val profile = runCatching { RemoteProfileScope.create(Session.identityOrigin, instance, user) }.getOrNull()
         if (profile == null) { shutdown(false); return }
         val nextIdentity = profile.identity
         if (active && identity == nextIdentity && api?.current == true) return

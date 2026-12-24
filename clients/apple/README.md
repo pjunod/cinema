@@ -32,7 +32,30 @@ only what this hardware genuinely can't play.
 ## What works
 
 - **Find servers automatically** through Bonjour (`_plurx._tcp`), with manual
-  host entry as a fallback. A bare host uses the standard port `32400`.
+  host entry as a fallback. A bare host uses the standard port `32400`. The
+  nodes of one cluster are one row, grouped by the cluster id in their TXT
+  record. **Choose a node** appears only while the server reports
+  `present_nodes`, and pins the saved server to that node; choosing the row
+  itself unpins it.
+- **Stay signed in when a node goes away.** The saved server is the cluster;
+  the origin is whichever node serves it. A launch tries the last origin that
+  worked, the saved node list, then matching Bonjour services. A GET or HEAD
+  that cannot connect moves the session to the next node and is retried once
+  per node; mutations are never replayed. The token goes only to the origin
+  you signed in to or one whose public `/api/v1/server` answered with the same
+  cluster id in this run. The API origin does not move while a stream or the
+  web reader is open. When no node answers, reads in the next 20 seconds fail
+  after one short probe instead of walking the list again.
+- **Pin to one node.** A pinned server never fails over, and a session at
+  another node moves to the pinned one at once, or when the open stream
+  closes. If the pinned node is down, the other saved nodes are asked, without
+  credentials, whether the server still presents its nodes; if it does not,
+  the pin is kept but ignored.
+- **Announced addresses are not trusted.** Listing servers never enrols a
+  self-signed certificate; choosing one does. Addresses learned from the
+  cluster are tried before announced ones, and a server saved over HTTPS is
+  never recovered over HTTP. A cluster id is public, so on first sign-in
+  nothing proves that an announced address belongs to that cluster.
 - **Prompt for local-network access before sign-in** and hold requests while
   the iOS permission sheet is open, so first sign-in no longer fails behind it.
 - **Connect & sign in**; the session is remembered and reconnects silently on
@@ -373,7 +396,8 @@ clients/apple/
   Sources/               all shared Swift (compiled into both apps)
     Session, Models, PlurxAPI, Caps, SettingsStore, AppModel   (core)
     TokenVault                                        (Keychain bearer token)
-    ServerDiscovery                                            (Bonjour)
+    ServerDiscovery                                (Bonjour, one row per cluster)
+    ClusterIdentity                       (node list, verification and failover)
     Theme, Components, AuthImage                               (UI support)
     PlurxApp + RootView, AuthViews, HomeView, LibraryView,
     DetailView, SearchView, SettingsView                       (screens)

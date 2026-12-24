@@ -5918,14 +5918,45 @@ async fn scans_and_notifications_are_counted_by_what_asked_for_them() {
 
 #[tokio::test]
 async fn repeated_metrics_scrapes_do_not_record_store_operations() {
-    let (app, _) = test_state();
-    let before = plurx_core::store::prometheus_store_operations();
-    for _ in 0..3 {
-        let (status, body) = call_text(&app, get("/metrics", None)).await;
+    // Counted in a scope of this test's own: the process-wide store series
+    // also move with every other test sharing the process. The route is
+    // mounted bare because the daemon's attribution layer opens a scope per
+    // request, which would take these counts instead.
+    let (_, state) = test_state();
+    let app = Router::new()
+        .route("/metrics", axum::routing::get(system::metrics))
+        .with_state(state);
+    let counts = plurx_core::store::HttpStoreOperationCounts::default();
+    plurx_core::store::scope_http_store_operations(counts.clone(), async {
+        for _ in 0..3 {
+            let (status, body) = call_text(&app, get("/metrics", None)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("plurx_raft_metric_sample_valid{source=\"local\"} 0"));
+        }
+    })
+    .await;
+    assert_eq!(counts.snapshot(), [0; 3]);
+    assert_eq!(counts.method_snapshot(), Vec::new());
+    assert_eq!(counts.watch_reads(), 0);
+    assert_eq!(counts.index_status_calls(), 0);
+    assert_eq!(counts.cluster_index_availability_calls(), 0);
+}
+
+/// The scope the test above reads does see a counted replicated operation
+/// made under it, so a scrape that made one would not read as zero.
+#[tokio::test]
+async fn a_scoped_route_counts_the_store_operations_it_makes() {
+    let (_, state) = test_state();
+    let app = Router::new()
+        .route("/metrics", axum::routing::get(recorded_store_handler))
+        .with_state(state);
+    let counts = plurx_core::store::HttpStoreOperationCounts::default();
+    plurx_core::store::scope_http_store_operations(counts.clone(), async {
+        let (status, _) = call_text(&app, get("/metrics", None)).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("plurx_raft_metric_sample_valid{source=\"local\"} 0"));
-    }
-    assert_eq!(plurx_core::store::prometheus_store_operations(), before);
+    })
+    .await;
+    assert_eq!(counts.snapshot(), [1; 3]);
 }
 
 /// The seam between "another app told us the id" and "go and enrich it".
@@ -9101,12 +9132,14 @@ async fn failed_fragment_build_admitted_by(
         now_ms,
         dispatched_at_ms: now_ms,
     };
-    let job = match state.store.claim_job(claim.clone()).await.expect("claim") {
-        ClaimOutcome::Claimed { job } => job,
-        refused => panic!(
-            "claimable: {refused:?}, {:?}",
-            state.store.explain_job_claim(claim).await,
-        ),
+    let outcome = state.store.claim_job(claim.clone()).await.expect("claim");
+    let ClaimOutcome::Claimed { job } = outcome else {
+        // The claim predicates as they read now (none when the claim's own
+        // first read answered) and the row then and now: the outcome alone
+        // does not say what refused.
+        let verdict = state.store.explain_job_claim(claim).await;
+        let row = state.store.background_job(&id).await;
+        panic!("claimable: {outcome:?}; verdict {verdict:?}; read {job:?}; now {row:?}");
     };
     assert!(state
         .store
@@ -9158,7 +9191,10 @@ async fn failed_request_build(
             trigger: "admin".into(),
             force_rebuild: false,
             target_node_id: target.to_owned(),
-            not_before_ms: now_ms,
+            // Never due: the analysis worker must not start it before it is
+            // cancelled. A cancelled run holds its source reader until it
+            // stops, and two of them leave no reader for the build's claim.
+            not_before_ms: now_ms + 3_600_000,
             created_at_ms: now_ms,
         })
         .await
@@ -17494,6 +17530,176 @@ async fn progressive_remux_delivers_first_playable_video_and_selected_audio() {
             );
         }
     }
+}
+
+/// A node whose finite trial lane is held by a real registration, and a
+/// request for the progressive remux of a file it can deliver.
+#[cfg(target_os = "linux")]
+struct RemuxBesideTrial {
+    app: Router,
+    admissions: crate::admission::Admissions,
+    trial: crate::admission::PlaybackTrialLane,
+    uri: String,
+    admin: String,
+    _producer: crate::admission::SwPermit,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(target_os = "linux")]
+impl RemuxBesideTrial {
+    async fn new() -> Self {
+        use plurx_core::testfixtures::{ffmpeg, require_ffmpeg, run};
+
+        require_ffmpeg();
+        let (app, state) = test_state();
+        let admin = setup_admin(&app).await;
+        let seed = seed_content(&state).await;
+        let dir = crate::test_tempdir().expect("remux fixture");
+        let source = dir.path().join("film.mkv");
+        run(std::process::Command::new(ffmpeg())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=96x64:r=8:d=1",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=f=440:r=48000:d=1"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .args(["-threads", "1"])
+            .arg(&source));
+        let scan = plurx_core::scan::probe::probe(&source)
+            .await
+            .expect("scan source");
+        let metadata = std::fs::metadata(&source).expect("metadata");
+        let mtime = metadata
+            .modified()
+            .expect("modified")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("mtime");
+        let file = state
+            .store
+            .upsert_file(
+                seed.movie,
+                source.to_str().expect("UTF-8 fixture path"),
+                metadata.len() as i64,
+                mtime.as_secs() as i64,
+                &scan,
+            )
+            .await
+            .expect("catalogue fixture");
+
+        let admissions = state.transcode.admissions();
+        let producer = admissions
+            .try_admit_software(4, 1, crate::admission::Priority::Live)
+            .expect("the trial's own producer");
+        let epoch = admissions.capture_trial_epoch().expect("idle epoch");
+        let exclusion = state
+            .store
+            .local_dvr_trial_exclusion(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("capture census")
+            .expect("no capture obligations");
+        let trial = producer
+            .try_acquire_playback_trial_lane(epoch.with_exclusion(exclusion, None))
+            .expect("a running trial");
+        Self {
+            app,
+            admissions,
+            trial,
+            uri: format!("/api/v1/files/{file}/stream.mp4?vcodec=h264&acodec=aac&container=mp4"),
+            admin,
+            _producer: producer,
+            _dir: dir,
+        }
+    }
+
+    /// The request, driven until it has preempted the trial and is waiting.
+    async fn waiting_request(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response>>> {
+        let app = self.app.clone();
+        let request = get(&self.uri, Some(&self.admin));
+        let mut response: std::pin::Pin<Box<dyn std::future::Future<Output = Response>>> =
+            Box::pin(async move { app.oneshot(request).await.expect("infallible router") });
+        let stop = self.trial.stop_token();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !stop.is_cancelled() {
+                tokio::select! {
+                    biased;
+                    early = &mut response => {
+                        panic!("answered {} instead of waiting", early.status())
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+            }
+        })
+        .await
+        .expect("the remux preempts the trial");
+        assert!(
+            futures_util::poll!(&mut response).is_pending(),
+            "a yielding trial is waited out, not answered with a refusal"
+        );
+        response
+    }
+}
+
+/// A remux that arrives while a finite trial is yielding waits for it and then
+/// plays. It used to answer 503 at once, which Android treats as a failure.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn progressive_remux_waits_out_a_yielding_trial_and_starts() {
+    let node = RemuxBesideTrial::new().await;
+    let response = node.waiting_request().await;
+    node.trial.known_finished();
+    let response = tokio::time::timeout(Duration::from_secs(30), response)
+        .await
+        .expect("the settled trial lets the remux start");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("remux body")
+        .to_bytes();
+    assert_eq!(&body[4..8], b"ftyp", "real fragmented MP4 bytes");
+}
+
+/// A trial that never proves its cleanup still ends in a 503, well inside a
+/// seek's allowance, and the refused remux leaves no lane registered.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn progressive_remux_refuses_a_trial_that_never_settles() {
+    let node = RemuxBesideTrial::new().await;
+    let response = tokio::time::timeout(Duration::from_secs(30), node.waiting_request().await)
+        .await
+        .expect("the wait is bounded");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // The configured bound, not wall-clock time on a loaded runner: half of a
+    // client's eight-second seek allowance stays for the start itself.
+    const {
+        assert!(super::stream::PROGRESSIVE_TRIAL_YIELD_WAIT.as_secs() < 4);
+    }
+    node.trial.known_finished();
+    assert!(
+        node.admissions.capture_trial_epoch().is_some(),
+        "the refused remux holds no protected lane"
+    );
+}
+
+/// A client that leaves during the wait takes its registration with it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn progressive_remux_dropped_while_waiting_leaves_no_protected_lane() {
+    let node = RemuxBesideTrial::new().await;
+    let response = node.waiting_request().await;
+    drop(response);
+    node.trial.known_finished();
+    assert!(
+        node.admissions.capture_trial_epoch().is_some(),
+        "the abandoned remux holds no protected lane"
+    );
 }
 
 /// A caller-selected audio track must replace the policy default before

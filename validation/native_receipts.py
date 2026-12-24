@@ -1,7 +1,9 @@
 """Authenticate original native passes and retain them for unchanged inputs.
 
-This emits adoption evidence, never a replacement native pass. The current
-Apple job still verifies its pinned tools. A successful original job and its
+This emits adoption evidence, never a replacement native pass. It reads git and
+the forge's API only, so the lane runs it on Linux first and starts the Apple
+job when something is left to run; that job verifies its pinned tools and runs
+this again before it executes anything. A successful original job and its
 reviewed producer bind both build and test operations to the unchanged inputs.
 Whole-suite adoption still requires a successful original job. A separate
 case planner retains authenticated native passes from failed original jobs;
@@ -57,6 +59,9 @@ RETENTION90_JOB_SHA256 = '7edf7a8e71d8096ce3f51b11afcab6184b6d91b51148d1668f055b
 # The same producer before it waited on the structural gate instead of
 # preflight: only its `needs`, condition and that condition's comment differ.
 PREFLIGHT_GATED_JOB_SHA256 = 'f5b2b114ccc2a74deee85edc19907ce76a0fc8209eb335e07a14c8084b9a38a9'
+# The same producer before a Linux lookup could stand it down: only its `needs`,
+# condition and that condition's comment differ.
+UNCONDITIONAL_JOB_SHA256 = '6200c36e97be09bcc7ef10e880c85a72064432b31db1dc8fc632e87581c646c1'
 MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_EXPANDED = 2 * 1024 * 1024 * 1024
 MAX_MEMBERS = 50000
@@ -143,7 +148,7 @@ def producer(commit, current):
     now = native_block(mirror_guard.strip(read_workflow(current, WORKFLOW, git)))
     require(hashlib.sha256(original.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
                                                               RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256,
-                                                              COMBINED_TV_JOB_SHA256)
+                                                              COMBINED_TV_JOB_SHA256, UNCONDITIONAL_JOB_SHA256)
             or old == now,
             'Unknown native workflow producer')
     # The adapter's own adoption records are deliberately never accepted as

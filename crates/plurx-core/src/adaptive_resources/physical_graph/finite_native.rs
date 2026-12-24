@@ -16,11 +16,15 @@ pub(in crate::adaptive_resources) struct NativeRootEntry<'a> {
     pub limits: NativeDomainLimits,
     pub deadline: Instant,
     pub continuous: Option<&'a ContinuousDeadline>,
+    /// The daemon's PID namespace as its journal owner records it.
+    pub pid_namespace: Option<&'a str>,
 }
 
 #[cfg(all(test, feature = "fixtures", target_arch = "x86_64"))]
 tokio::task_local! {
     pub(crate) static REFUSE_AFTER_NATIVE_SETUP: ();
+    /// A child that this daemon may not trace. Set once a launch asked for it.
+    pub(crate) static HIDE_CHILD_PID_NAMESPACE: std::sync::Arc<std::sync::atomic::AtomicBool>;
 }
 
 impl NativeRootEntry<'_> {
@@ -34,6 +38,18 @@ impl NativeRootEntry<'_> {
             Ok(())
         }
     }
+}
+
+/// `None` if the kernel does not show it to this daemon.
+fn child_pid_namespace(pid: u32) -> Option<String> {
+    #[cfg(all(test, feature = "fixtures", target_arch = "x86_64"))]
+    if HIDE_CHILD_PID_NAMESPACE
+        .try_with(|asked| asked.store(true, std::sync::atomic::Ordering::Relaxed))
+        .is_ok()
+    {
+        return None;
+    }
+    crate::resource_custody::recovery::pid_namespace_token(pid)
 }
 
 pub(super) struct NativeSetup {
@@ -314,6 +330,14 @@ fn enter_original_root(
     root.control = job.registered_control();
     owned.job = Some(job);
     owned.child.install_native_pipes()?;
+    if crate::resource_custody::outside_pid_namespace(
+        request.pid_namespace,
+        child_pid_namespace(pid).as_deref(),
+    ) {
+        return Err(io::Error::other(
+            "original native root is not in the PID namespace of its daemon",
+        ));
+    }
     Ok(root)
 }
 

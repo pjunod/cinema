@@ -21,6 +21,9 @@ TEST_SOURCE = 'tests/operations/test_codec_hdr_cvvdp.py'
 TEST_SHA256 = '7715e4b7e2e0c7031eac8d1099b207d44bb002b77c7984fd440041c59503b6eb'
 URL = 'https://files.pythonhosted.org/packages/8c/3d/1e1db36cfd41f895d266b103df00ca5b3cbe965184df824dec5c08c6b803/numpy-2.2.6-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl'
 SIZE = 16527618
+# The CI image carries the wheel as a file (Dockerfile, stage `ci`): a VM runner
+# cannot reach the package host. archive_files verifies it like a download.
+IMAGE_WHEEL = Path('/opt/plurx-ci/wheels') / URL.rsplit('/', 1)[1]
 PROFILE = {'policy': 'selected-cvvdp-rgb16-numpy-v1', 'case': CASE, 'numpy_version': '2.2.6',
            'wheel_sha256': 'fd83c01228a688733f1ded5201c678f0c53ecc1006ffbc404db9f7a899ac6249',
            'tree_sha256': '6876f83bdb2e70d70e019f3073445771b24284758a08bc6a4369e44532b845b2',
@@ -115,15 +118,21 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise r.ReceiptError('Selected public dependency redirect refused')
 
 
+def wheel_bytes():
+    if IMAGE_WHEEL.is_file():
+        with IMAGE_WHEEL.open('rb') as source:
+            return source.read(SIZE + 1)
+    with urllib.request.build_opener(NoRedirect).open(URL, timeout=60) as response:
+        return response.read(SIZE + 1)
+
+
 def stage(expected, environment):
     r.require(expected == PROFILE, 'Unknown selected Python dependency profile')
     host_profile()
     STAGING.mkdir(parents=True, exist_ok=True)
     parent = STAGING.resolve(strict=True)
     root = Path(tempfile.mkdtemp(prefix='selected-python-numpy-', dir=parent))
-    with urllib.request.build_opener(NoRedirect).open(URL, timeout=60) as response:
-        raw = response.read(SIZE + 1)
-    files = archive_files(raw)
+    files = archive_files(wheel_bytes())
     for name, value in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
