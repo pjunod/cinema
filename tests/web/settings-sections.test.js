@@ -1140,7 +1140,7 @@ function developerPanels(){
       shippedSource("preparedHandoffEnabled"), shippedSource("liveTvSettingsCard"),
       shippedSource("liveTvEnableCard"), shippedSource("jellyfinCompatibilityCard"),
       "const document={getElementById:()=>null};",
-      shippedSource("verifiedDecodeCard"), shippedSource("decodeRecoveryCard"), shippedSource("hevcCopyCard"),
+      shippedSource("verifiedDecodeCard"), shippedSource("decodeRecoveryCard"), shippedSource("hevcCopyCard"), shippedSource("presentNodesCard"),
       // #309's sibling problem, twice over: a card or fragment `developerPanel`
       // calls has to be composed here or the panel throws on the name and this
       // whole gate reports one failure instead of checking anything.
@@ -1223,7 +1223,7 @@ function developerPanels(){
   return panels;
 }
 
-test("Developer holds three switches; everything else keeps its saves in its own section", () => {
+test("Developer holds four switches; everything else keeps its saves in its own section", () => {
   // Joined with newlines, never bare interpolation: `shippedSource` here
   // stops at the next `\nfunction `, so a fragment can end inside a trailing
   // `//` comment and swallow whatever follows it.
@@ -1253,14 +1253,14 @@ test("Developer holds three switches; everything else keeps its saves in its own
     dvr_reminder_lead_s: 300,
     dvr_webhook_url: "",
   };
-  // Developer is exactly three cards, each a name, one line and a switch with
+  // Developer is exactly four cards, each a name, one line and a switch with
   // its readiness inside a collapsed Details (2026-11-18 cleanup).
   const html = renderComposedPanel("developerPanel", () => panels.developerPanel(settings, readiness));
   assert.ok(html.startsWith("HEAD:Developer"), "the page heading comes first");
   assert.deepEqual([...html.matchAll(/CARDHEAD:([^|]*)\|/g)].map((m) => m[1]),
-    ["Mac video processing", "Mac HEVC output", "Unverified HEVC copy"], "Developer renders exactly these three cards");
-  assert.equal(html.split("CARD[").length - 1, 3);
-  assert.deepEqual([...html.matchAll(/TOG:([\w-]+)\|/g)].map((m) => m[1]), ["pmacosvideo", "pmacoshevc", "hevc-unverified"]);
+    ["Mac video processing", "Mac HEVC output", "Unverified HEVC copy", "Show individual nodes"], "Developer renders exactly these four cards");
+  assert.equal(html.split("CARD[").length - 1, 4);
+  assert.deepEqual([...html.matchAll(/TOG:([\w-]+)\|/g)].map((m) => m[1]), ["pmacosvideo", "pmacoshevc", "hevc-unverified", "present-nodes"]);
   assert.ok(html.includes("<details"), "readiness lives in a Details");
   assert.equal((html.match(/<details[^>]*>/g) || []).every((tag) => tag === '<details class="setdetails">'), true,
     "every Details in Developer is collapsed (no open attribute)");
@@ -2249,6 +2249,30 @@ test("HEVC override saves either choice without consulting advisory readiness", 
     assert.equal(card.outerHTML, `saved:${enabled}`);
     assert.equal(err.textContent, "");
   }
+});
+
+test("Individual nodes save either choice, are off when unset, and keep an error in the card", async () => {
+  assert.match(developerPanels().developerPanel({}, null), /TOG:present-nodes\|[^\n]*checked=false/);
+  assert.match(developerPanels().developerPanel({cluster_present_nodes:true}, null), /TOG:present-nodes\|[^\n]*checked=true/);
+  const run = async (enabled, api) => {
+    const err={textContent:""}, card={outerHTML:""}, btn={disabled:false};
+    const save = new Function("api","document","cacheSettings","presentNodesCard","toast",
+      `${shippedSource("savePresentNodes")}\nreturn savePresentNodes;`)(api,
+      {getElementById:(id)=>id==="present-nodes-error"?err:id==="present-nodes-card"?card:{checked:enabled}},
+      ()=>{}, s=>`saved:${s.cluster_present_nodes}`, ()=>{});
+    await save(btn);
+    return {err,card,btn};
+  };
+  for (const enabled of [true, false]) {
+    const calls=[];
+    const {err,card}=await run(enabled, async (path, opts) => {calls.push([path,opts.body]);return {cluster_present_nodes:enabled};});
+    assert.deepEqual(calls, [["/settings",{cluster_present_nodes:enabled}]]);
+    assert.equal(card.outerHTML, `saved:${enabled}`);
+    assert.equal(err.textContent, "");
+  }
+  const {err,btn}=await run(true, async () => {throw new Error("offline");});
+  assert.equal(err.textContent, "offline");
+  assert.equal(btn.disabled, false, "a failed save can be retried");
 });
 
 test("Jellyfin compatibility saves both explicit choices without a readiness veto", async () => {

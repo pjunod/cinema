@@ -1,7 +1,9 @@
 """Authenticate original native passes and retain them for unchanged inputs.
 
-This emits adoption evidence, never a replacement native pass. The current
-Apple job still verifies its pinned tools. A successful original job and its
+This emits adoption evidence, never a replacement native pass. It reads git and
+the forge's API only, so the lane runs it on Linux first and starts the Apple
+job when something is left to run; that job verifies its pinned tools and runs
+this again before it executes anything. A successful original job and its
 reviewed producer bind both build and test operations to the unchanged inputs.
 Whole-suite adoption still requires a successful original job. A separate
 case planner retains authenticated native passes from failed original jobs;
@@ -57,6 +59,9 @@ RETENTION90_JOB_SHA256 = '7edf7a8e71d8096ce3f51b11afcab6184b6d91b51148d1668f055b
 # The same producer before it waited on the structural gate instead of
 # preflight: only its `needs`, condition and that condition's comment differ.
 PREFLIGHT_GATED_JOB_SHA256 = 'f5b2b114ccc2a74deee85edc19907ce76a0fc8209eb335e07a14c8084b9a38a9'
+# The same producer before a Linux lookup could stand it down: only its `needs`,
+# condition and that condition's comment differ.
+UNCONDITIONAL_JOB_SHA256 = '6200c36e97be09bcc7ef10e880c85a72064432b31db1dc8fc632e87581c646c1'
 MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_EXPANDED = 2 * 1024 * 1024 * 1024
 MAX_MEMBERS = 50000
@@ -83,6 +88,7 @@ APPLE_EXTERNAL_INPUTS = [
     'tests/playback/playback-surface-contract.json', 'tests/playback/live-tv-guide-cases.json',
     'tests/playback/live-tv-start-cases.json', 'tests/playback/pgs-overlay-cases.json',
     'tests/playback/dvr-visibility-cases.json', 'tests/sharing/protocol-cases.json',
+    'tests/contracts/binge/**',
 ]
 BUILD_SPECS = {
     # The Makefile is pinned by recipe in validation/recipe-pins, not here.
@@ -99,8 +105,11 @@ BUILD_SPECS = {
     # and the UITests/Fixtures/navigation.mp4 resource to plurx-iOSUITests;
     # all are in-tree under clients/apple/UITests, which plurx-tvOSUITests
     # already builds whole. No script, flag, package or outside path changes.
-    # release: v0.12.0 changes only MARKETING_VERSION "0.11.0" -> "0.12.0".
-    'clients/apple/project.yml': '9521525ec8edf052ef4574363c6cf37d3f87c8ab418f4016d062b15cf0c90671',
+    # Binge adds the tests/contracts/binge fixture folder as a resource of the
+    # two Apple test targets (one folder entry each, read by the shared binge
+    # contract tests); it joins APPLE_EXTERNAL_INPUTS. No script, flag or
+    # package changes.
+    'clients/apple/project.yml': 'eb9e76210e8d1b5f626bced910d72e6af61502a398c843d9a700c1f0474c3667',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -134,7 +143,7 @@ def producer(commit, current):
     now = native_block(mirror_guard.strip(read_workflow(current, WORKFLOW, git)))
     require(hashlib.sha256(original.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
                                                               RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256,
-                                                              COMBINED_TV_JOB_SHA256)
+                                                              COMBINED_TV_JOB_SHA256, UNCONDITIONAL_JOB_SHA256)
             or old == now,
             'Unknown native workflow producer')
     # The adapter's own adoption records are deliberately never accepted as
@@ -144,7 +153,7 @@ def producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "4aad98ce3bc74453103eee782edb9a58723e51b6510d68d3aa4e62ed8b2e43bc"
+APPLE_PROJECT_SHAPE = "f060db35b1676a49ccc66c4c68f336379a7dace44201f9ac35e3f3e3f7dcfffb"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 

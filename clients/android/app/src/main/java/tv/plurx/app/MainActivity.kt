@@ -188,8 +188,8 @@ private fun AppRoot(
         }
     }
 
-    LaunchedEffect(phase,vm.origin,vm.serverInstanceId,vm.currentUserId) {
-        if (phase != Phase.Loading) tv.plurx.app.diagnostics.DiagnosticRuntime.configure(vm.origin,vm.serverInstanceId,vm.currentUserId,tv.plurx.app.player.isTelevision(context))
+    LaunchedEffect(phase,vm.identityOrigin,vm.serverInstanceId,vm.currentUserId) {
+        if (phase != Phase.Loading) tv.plurx.app.diagnostics.DiagnosticRuntime.configure(vm.identityOrigin,vm.serverInstanceId,vm.currentUserId,tv.plurx.app.player.isTelevision(context))
     }
     Box(Modifier.fillMaxSize()) {
     when (phase) {
@@ -264,7 +264,7 @@ internal fun MainNav(
     val context = LocalContext.current
     val remote = remember(context) { RemoteRuntime.get(context) }
     val invitations = remember(context) { tv.plurx.app.invitations.InvitationRuntime.get(context) }
-    LaunchedEffect(vm.origin, vm.currentUserId, vm.serverInstanceId, invitations.authorizationGeneration) { invitations.configure(vm, remote) }
+    LaunchedEffect(vm.identityOrigin, vm.currentUserId, vm.serverInstanceId, invitations.authorizationGeneration) { invitations.configure(vm, remote) }
     LifecycleEventEffect(Lifecycle.Event.ON_START) { invitations.resume() }
     val remoteNavigation = remember { RemoteNavigationCoordinator() }
     val currentEntry by nav.currentBackStackEntryAsState()
@@ -275,7 +275,7 @@ internal fun MainNav(
         if (primaryShell) selectPrimary(MeridianDestination("home", "Home", "home"))
         else nav.navigate("home") { popUpTo("home") { inclusive = true }; launchSingleTop = true }
     })
-    val profileIdentity = Triple(vm.origin, vm.currentUserId, vm.serverInstanceId)
+    val profileIdentity = Triple(vm.identityOrigin, vm.currentUserId, vm.serverInstanceId)
     var previousProfile by remember { mutableStateOf(profileIdentity) }
     LaunchedEffect(profileIdentity) {
         if (previousProfile != profileIdentity) {
@@ -301,14 +301,14 @@ internal fun MainNav(
         remoteNavigation.onHome = { selectHome() }
         onDispose { remote.suspendNavigation(); remoteNavigation.resetIdentity() }
     }
-    LaunchedEffect(vm.origin, vm.currentUserId, vm.serverInstanceId, remote.enabled, remote.sceneEligible) {
+    LaunchedEffect(vm.identityOrigin, vm.currentUserId, vm.serverInstanceId, remote.enabled, remote.sceneEligible) {
         remote.configure(vm, remoteNavigation, tv.plurx.app.player.isTelevision(context))
         // configure may retire the former authenticated remote identity as well.
         remoteNavigation.onHome = { selectHome() }
     }
     val dvrScope = rememberCoroutineScope()
     val token = Session.token.orEmpty()
-    val dvr = androidx.compose.runtime.remember(vm.origin, token, dvrScope) {
+    val dvr = androidx.compose.runtime.remember(vm.identityOrigin, token, dvrScope) {
         if (token.isEmpty()) null
         else runCatching { DvrController(DvrApi(vm.origin, token), dvrScope) }.getOrNull()
     }
@@ -518,8 +518,11 @@ internal fun MainNav(
             ),
         ) { entry ->
             CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            // Its player keeps what it tuned for one origin. A later change of
+            // node is followed by the client, not by loading the page again.
+            val liveOrigin = remember(vm.identityOrigin, token) { vm.origin }
             LiveTvScreen(
-                origin = vm.origin,
+                origin = liveOrigin,
                 dvrController = dvr,
                 initialChannelId = entry.arguments?.getString("channel"),
                 onOpenItem = { id -> nav.navigate("detail/$id") },

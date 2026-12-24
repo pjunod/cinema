@@ -114,6 +114,15 @@ struct PlurxAPI {
         configuration.timeoutIntervalForResource = 5
         return ServerTrust.session(configuration: configuration)
     }()
+    /// Asking a node whether it is there. Short, because the caller has other
+    /// nodes to ask, and never waiting for connectivity that would not come.
+    private static let probeSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.waitsForConnectivity = false
+        configuration.timeoutIntervalForRequest = 4
+        configuration.timeoutIntervalForResource = 4
+        return ServerTrust.session(configuration: configuration)
+    }()
     private var session: URLSession {
         #if DEBUG
         if let testTransport { return testTransport }
@@ -149,6 +158,11 @@ struct PlurxAPI {
     func getTagsJSON<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T { try await get(path, query: query) }
     func putTagsJSON<B: Encodable, T: Decodable>(_ path: String, body: B) async throws -> T { try await put(path, body: body) }
     func postTagsJSON<B: Encodable, T: Decodable>(_ path: String, body: B) async throws -> T { try await post(path, body: body) }
+    // Binge.swift's extension reads and writes through the seams above, and
+    // deletes through these two: a decoding one, so a refusal keeps its typed
+    // code, and a bodiless one for a 204 answer.
+    func deleteBridgeJSON<T: Decodable>(_ path: String) async throws -> T { try await delete(path) }
+    func deleteBridgeNoContent(_ path: String) async throws { try await deleteNoContent(path) }
 
     private func get<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {
         guard let url = makeURL(path, query: query) else { throw APIError.badURL }
@@ -202,6 +216,14 @@ struct PlurxAPI {
         Session.shared.authorize(&req)
         let (_, resp) = try await ReadAfterHTTP.shared.data(for: req, using: session)
         try Self.check(resp)
+    }
+
+    private func delete<T: Decodable>(_ path: String) async throws -> T {
+        guard let url = makeURL(path) else { throw APIError.badURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = "DELETE"
+        Session.shared.authorize(&req)
+        return try await run(req)
     }
 
     private func deleteNoContent(_ path: String, query: [URLQueryItem] = []) async throws {
@@ -294,6 +316,11 @@ struct PlurxAPI {
         if let urlError = error as? URLError, urlError.code == .cancelled {
             return CancellationError()
         }
+        // A pinned server has no other node to fall back to, so say which one
+        // did not answer.
+        if let origin, let label = Session.shared.pinnedLabel(for: origin) {
+            return APIError.transport("\(label) didn't answer. \(error.localizedDescription)")
+        }
         return APIError.transport(error.localizedDescription)
     }
 
@@ -356,12 +383,12 @@ struct PlurxAPI {
     /// Resolve an HTTP discovery address before sending a password or saved
     /// bearer. The public identity endpoint intentionally never redirects;
     /// this credential-free HEAD follows the app listener's HTTPS upgrade.
-    func connectionOrigin() async throws -> String {
+    func connectionOrigin(using transport: URLSession? = nil) async throws -> String {
         guard let selected = URL(string: origin), selected.scheme?.lowercased() == "http" else { return origin }
         guard let url = makeURL("me") else { throw APIError.badURL }
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
-        let (_, response) = try await session.data(for: request)
+        let (_, response) = try await (transport ?? session).data(for: request)
         guard let actual = response.url,
               actual.host?.lowercased() == selected.host?.lowercased(),
               ["http", "https"].contains(actual.scheme?.lowercased() ?? ""),
@@ -379,7 +406,42 @@ struct PlurxAPI {
         guard let url = makeURL("server") else { throw APIError.badURL }
         return try await run(URLRequest(url: url))
     }
-    /// The other ingresses this household's media may be retried through.
+    private var probeTransport: URLSession {
+        #if DEBUG
+        if let testTransport { return testTransport }
+        #endif
+        return Self.probeSession
+    }
+    /// Who is at an address that nobody has chosen? The public identity route
+    /// itself, exactly as announced: it never redirects, so nothing here
+    /// follows one, and unlike every other request it does not let the host
+    /// enrol a private certificate (`ServerTrust.allowFirstUse`).
+    func publicIdentity() async -> ServerInfo? {
+        guard let url = URL(string: origin + "/api/v1/server"),
+              let (data, response) = try? await ReadAfterHTTP.shared.data(
+                for: URLRequest(url: url), using: probeTransport, refuseRedirects: true),
+              (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 65_536 else { return nil }
+        return try? Self.decoder.decode(ServerInfo.self, from: data)
+    }
+    /// Which cluster does this address belong to? Asked only of an address the
+    /// person chose or a node of the saved cluster, because it may enrol the
+    /// host's private certificate. Both requests are public and
+    /// carry no credential; nil means it did not answer.
+    func clusterProof() async -> ClusterProof? {
+        let transport = probeTransport
+        guard let resolved = try? await connectionOrigin(using: transport) else { return nil }
+        var api = self
+        if resolved != origin {
+            api = PlurxAPI(origin: resolved)
+            #if DEBUG
+            api.testTransport = testTransport
+            #endif
+        }
+        guard let url = api.makeURL("server"),
+              let info: ServerInfo = try? await api.run(URLRequest(url: url), using: transport) else { return nil }
+        return ClusterProof(origin: resolved, info: info)
+    }
+    /// The nodes that may serve this session, this one first.
     /// Signed-in only, and deliberately not part of `serverInfo()`: that call
     /// probes candidates that have not been trusted yet, so it carries no
     /// credential and must not receive the cluster's addresses either.

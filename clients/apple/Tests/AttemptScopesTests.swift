@@ -90,6 +90,11 @@ final class AttemptScopesTests: XCTestCase {
         .stallRecovery: [.open, .viewerAction],
         // `openGeneration == generation`, `viewerActionEpoch == actionEpoch`
         .itemFailureLadder: [.open, .viewerAction],
+        // The same handler after a node retry that may have awaited proof.
+        .itemFailureAfterNodeRetry: [.open, .viewerAction],
+        // The retry honours a newer Pause or seek; only a stop or another
+        // open takes the item from it.
+        .mediaNodeRetryVerified: [.open],
         // Startup and display retry work belongs to the captured open and viewer action.
         .startupSurfaceFrame: [.open, .viewerAction],
         .displaySwitchObservation: [.open, .viewerAction],
@@ -195,10 +200,10 @@ final class AttemptScopesTests: XCTestCase {
             )
             if fence == .recoveryEvidencePoll || fence == .recoveryEvidenceAfterStagedPoll
                 || fence == .seekTelemetrySupersession || fence == .seekPreparationDestination
-                || fence == .autoInitialLayout
+                || fence == .autoInitialLayout || fence == .mediaNodeRetryVerified
                 || fence == .preparedPipelineRollback {
                 XCTAssertTrue(controller.attemptStillCurrent(captured, fence: fence),
-                              "status sampling, seek telemetry and prepared rollback must survive a viewer Pause")
+                              "status sampling, seek telemetry, node retry and prepared rollback must survive a viewer Pause")
                 XCTAssertNil(controller.lastAttemptStaleDetail)
             } else {
                 XCTAssertFalse(
@@ -227,6 +232,8 @@ final class AttemptScopesTests: XCTestCase {
             .blackFrameDecodeFailure: .lifecycle,
             .stallRecovery: .open,
             .itemFailureLadder: .open,
+            .itemFailureAfterNodeRetry: .open,
+            .mediaNodeRetryVerified: .open,
             .startupSurfaceFrame: .open,
             .displaySwitchObservation: .open,
             .displaySwitchRetry: .open,

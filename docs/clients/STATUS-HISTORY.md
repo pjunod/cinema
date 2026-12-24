@@ -12,6 +12,25 @@ describes the state on the day it was written, and
 merged-pull-request rule it held in `STATUS.md`.
 
 
+## 2026-11-17 · Web prepared-switch ownership
+
+- **2026-11-17 · Web prepared-switch ownership:** owner GPT. New Moon's exposed
+  successor could report Waiting under its predecessor's control generation,
+  causing the server to cancel the prepared stream. Actual-source reproduction
+  confirms the mechanism; Astra reviewed the root cause and repair direction.
+  Generation-bound observation and immutable final commit are implemented;
+  33 focused regressions and independent Astra review pass. Runtime Safari
+  continuity after deployment and the preparation-deadline follow-up remain
+  open. Twilight's earlier Profile 8.1 FEL metadata upgrade was accepted.
+
+## 2026-11-09 · Cinema uses the system renderer
+
+0.5.0 source selects system mpv and packages only Python/Lua Cinema controls.
+CLI/environment overrides, isolated config and scoped session ownership remain.
+Code, package and system-renderer interface qualification passed; coordinated
+installation and physical acceptance pending;
+[canonical ledger](../clients/LINUX-PLAYER-CINEMA-UI.md).
+
 ## 2026-10-21 · Avatar Dolby Vision
 
 - **2026-10-21 · Avatar Dolby Vision:** [live diagnosis and evidence](../clients/AVATAR-WEB-PLAYBACK-STATUS.md); Intel repair #1250 deployed and Apple TV confirmed. Follow-up corrects shared capability/timeline contracts; Astra approved, Rust regression and 38 web tests passed; injected Safari reports FEL/RPU/DYN and 3,010 frames / zero drops. [Automatic frame-drop capture](../clients/FRAME-DROP-RECORDER.md) is built; production acceptance, slow startup and original display-drop trigger remain open. Paul owns deployment.

@@ -18,6 +18,13 @@ use std::process::Stdio;
 mod stage_fixture;
 #[cfg(all(test, feature = "fixtures"))]
 pub(in crate::adaptive_resources::runtime) use stage_fixture::CopyStartFixtureStage;
+#[cfg(all(
+    test,
+    feature = "fixtures",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "copy_vod/container_restart_tests.rs"]
+mod container_restart_tests;
 #[cfg(all(test, feature = "fixtures"))]
 #[path = "copy_vod/physical_tests.rs"]
 mod physical_tests;

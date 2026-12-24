@@ -697,6 +697,8 @@ pub struct ResolvedQualityCatalog {
     pub(crate) create_receipts: Option<crate::media_pool::CreateReceiptMeasurements>,
     /// Actual selected construction availability, never a public permission.
     pub(crate) selected_unavailable: Option<String>,
+    /// Why rungs were left out (closed; the free text stays in this node's log).
+    pub(crate) omissions: Vec<crate::media_pool::CatalogOmission>,
 }
 
 #[cfg(feature = "test-support")]
@@ -959,17 +961,23 @@ impl TranscodeManager {
         retained_audio: Option<&plurx_core::playback::audio::AudioDelivery>,
         retained_claim: Option<&plurx_core::playback::audio::AudioClaim>,
     ) -> ResolvedQualityCatalog {
-        let Ok(Some(snapshot)) = self
+        let snapshot = match self
             .store
             .playback_planning_snapshot(file.id, &QUALITY_PLANNING_KEYS)
             .await
-        else {
-            return ResolvedQualityCatalog {
-                selected_unavailable: None,
-                candidates: Vec::new(),
-                measured_candidate_outputs: Vec::new(),
-                create_receipts: None,
-            };
+        {
+            Ok(Some(snapshot)) => snapshot,
+            other => {
+                let detail = match other {
+                    Err(error) => error.to_string(),
+                    _ => "no planning snapshot is stored".to_owned(),
+                };
+                return Self::whole_catalog_omitted(
+                    file.id,
+                    crate::media_pool::CatalogOmissionStage::PlanningSnapshot,
+                    &detail,
+                );
+            }
         };
         let identities = (
             Self::plan_source_identity(file),
@@ -979,12 +987,11 @@ impl TranscodeManager {
             || file.size != snapshot.file.size
             || file.mtime != snapshot.file.mtime
         {
-            return ResolvedQualityCatalog {
-                selected_unavailable: None,
-                candidates: Vec::new(),
-                measured_candidate_outputs: Vec::new(),
-                create_receipts: None,
-            };
+            return Self::whole_catalog_omitted(
+                file.id,
+                crate::media_pool::CatalogOmissionStage::SourceChanged,
+                "the file's identity, size or mtime differs from its planning snapshot",
+            );
         }
         self.quality_catalog_from_snapshot_progress(
             &snapshot,
@@ -1115,25 +1122,32 @@ impl TranscodeManager {
         let probe: serde_json::Value = match snapshot.probe_json.as_deref() {
             Some(encoded) => match serde_json::from_str(encoded) {
                 Ok(probe) => probe,
-                Err(_) => {
-                    return ResolvedQualityCatalog {
-                        selected_unavailable: None,
-                        candidates: Vec::new(),
-                        measured_candidate_outputs: Vec::new(),
-                        create_receipts: None,
-                    }
+                Err(error) => {
+                    let mut omissions = crate::media_pool::CatalogOmissions::default();
+                    omissions.note(
+                        0,
+                        false,
+                        crate::media_pool::CatalogOmissionStage::SourceProbe,
+                        Some(error.to_string().as_str()),
+                    );
+                    return Self::omitted_catalog(file.id, omissions);
                 }
             },
             None => Self::catalog_plan_probe(file),
         };
         let mut source_facts = Self::quality_facts_from_probe(file, &probe);
-        let Ok(audio_claim) = plurx_core::playback::audio::AudioClaim::from_caps(caps) else {
-            return ResolvedQualityCatalog {
-                selected_unavailable: None,
-                candidates: Vec::new(),
-                measured_candidate_outputs: Vec::new(),
-                create_receipts: None,
-            };
+        let audio_claim = match plurx_core::playback::audio::AudioClaim::from_caps(caps) {
+            Ok(claim) => claim,
+            Err(error) => {
+                let mut omissions = crate::media_pool::CatalogOmissions::default();
+                omissions.note(
+                    0,
+                    false,
+                    crate::media_pool::CatalogOmissionStage::AudioClaim,
+                    Some(error),
+                );
+                return Self::omitted_catalog(file.id, omissions);
+            }
         };
         let copy_audio_claim = retained_claim.cloned().or(audio_claim);
         let audio_claim = copy_audio_claim
@@ -1360,6 +1374,8 @@ impl TranscodeManager {
             })
             .or(file.height);
         let heights = candidate_heights(source_height);
+        use crate::media_pool::CatalogOmissionStage as Omit;
+        let mut omissions = crate::media_pool::CatalogOmissions::default();
         let legacy_geometry_known = source_facts.as_ref().is_some_and(|facts| {
             facts.normalization_transform_known()
                 && facts.rotation_degrees() == Some(0)
@@ -1398,6 +1414,7 @@ impl TranscodeManager {
                 continue;
             }
             if !normalized_geometry && !legacy_geometry_known {
+                omissions.note(height, hdr_requested, Omit::LegacyGeometryUnknown, None);
                 continue;
             }
             let (encoder, grade) = if constrained_baseline {
@@ -1415,6 +1432,12 @@ impl TranscodeManager {
                 {
                     Ok(resolved) => resolved,
                     Err(error) => {
+                        omissions.note(
+                            height,
+                            hdr_requested,
+                            Omit::EncoderAndGrade,
+                            Some(error.as_str()),
+                        );
                         #[cfg(any(test, feature = "test-support"))]
                         if normalized_geometry {
                             note_catalog_omission(height, "encoder_and_grade", &error);
@@ -1427,6 +1450,7 @@ impl TranscodeManager {
                 }
             };
             if hdr_requested && grade != OutputGrade::Hdr10 {
+                omissions.note(height, hdr_requested, Omit::HdrGradeUnavailable, None);
                 continue;
             }
             // A selected subtitle no graph can draw has no candidate at all;
@@ -1440,12 +1464,24 @@ impl TranscodeManager {
                 {
                     Some(Ok(burn)) => Some(burn),
                     Some(Err(refusal)) => {
+                        omissions.note(
+                            height,
+                            hdr_requested,
+                            Omit::SubtitleBurn,
+                            Some(refusal.to_string().as_str()),
+                        );
                         if selected.is_some() {
                             selected_unavailable = Some(refusal.to_string());
                         }
                         continue;
                     }
                     None => {
+                        omissions.note(
+                            height,
+                            hdr_requested,
+                            Omit::SubtitleBurn,
+                            Some("the selected subtitle stream is missing"),
+                        );
                         if selected.is_some() {
                             selected_unavailable =
                                 Some(format!("subtitle stream {subtitle_index} is missing"));
@@ -1475,10 +1511,16 @@ impl TranscodeManager {
                 options,
             ) {
                 Ok(options) => options,
-                Err(_error) => {
+                Err(error) => {
+                    omissions.note(
+                        height,
+                        hdr_requested,
+                        Omit::AudioOptions,
+                        Some(error.as_str()),
+                    );
                     #[cfg(any(test, feature = "test-support"))]
                     if normalized_geometry {
-                        note_catalog_omission(height, "audio_options", &_error);
+                        note_catalog_omission(height, "audio_options", &error);
                     }
                     continue;
                 }
@@ -1501,10 +1543,12 @@ impl TranscodeManager {
                     &mut options,
                 );
                 if options.output_codec != Some(transcode::VideoCodec::Hevc) {
+                    omissions.note(height, hdr_requested, Omit::HevcNotNegotiated, None);
                     continue;
                 }
             }
             let Some(facts) = source_facts.as_ref() else {
+                omissions.note(height, hdr_requested, Omit::SourceFacts, None);
                 #[cfg(any(test, feature = "test-support"))]
                 if normalized_geometry {
                     note_catalog_omission(height, "facts", "source facts unavailable");
@@ -1519,10 +1563,11 @@ impl TranscodeManager {
                 &AttemptRestrictions::none(),
             ) {
                 Ok(plan) => plan,
-                Err(_error) => {
+                Err(error) => {
+                    omissions.note(height, hdr_requested, Omit::MoviePlan, Some(error.as_str()));
                     #[cfg(any(test, feature = "test-support"))]
                     if normalized_geometry {
-                        note_catalog_omission(height, "resolve_movie_plan_with_facts", &_error);
+                        note_catalog_omission(height, "resolve_movie_plan_with_facts", &error);
                     }
                     continue;
                 }
@@ -1531,6 +1576,7 @@ impl TranscodeManager {
             let (Some(width), Some(height_px)) =
                 (contract.effective_width(), contract.effective_height())
             else {
+                omissions.note(height, hdr_requested, Omit::OutputContract, None);
                 #[cfg(any(test, feature = "test-support"))]
                 if normalized_geometry {
                     note_catalog_omission(
@@ -1542,10 +1588,12 @@ impl TranscodeManager {
                 continue;
             };
             if height == 1440 && height_px <= 1080 {
+                omissions.note(height, hdr_requested, Omit::Collapsed1440, None);
                 continue;
             }
             if !offer_hevc && encoder == Encoder::VideoToolbox && contract.output_codec() == "hevc"
             {
+                omissions.note(height, hdr_requested, Omit::VideoToolboxHevc, None);
                 continue;
             }
             let decoder_compatible = encoded_client_compatible(caps, &plan, facts);
@@ -1559,6 +1607,10 @@ impl TranscodeManager {
                             && candidate.decoder_compatible
                     }))
             {
+                // A rung ordinary H.264 already covers is not an omission.
+                if !decoder_compatible {
+                    omissions.note(height, hdr_requested, Omit::BaselineNotDecodable, None);
+                }
                 continue;
             }
             let reorder_frames = reorder_frames && !constrained_baseline;
@@ -1566,6 +1618,12 @@ impl TranscodeManager {
                 match self.candidate_recipe_digest(&plan, presentation, reorder_frames) {
                     Ok(digest) => digest,
                     Err(error) => {
+                        omissions.note(
+                            height,
+                            hdr_requested,
+                            Omit::RecipeDigest,
+                            Some(error.as_str()),
+                        );
                         #[cfg(any(test, feature = "test-support"))]
                         if normalized_geometry {
                             note_catalog_omission(height, "candidate_recipe_digest", &error);
@@ -1591,6 +1649,7 @@ impl TranscodeManager {
             // An unnormalized route is offered only when its exact legacy
             // bytes already exist and passed the same integrity/source checks.
             if !normalized_geometry && !complete_cache {
+                omissions.note(height, hdr_requested, Omit::UnnormalizedUncached, None);
                 continue;
             }
             let sustainable = self
@@ -1810,11 +1869,64 @@ impl TranscodeManager {
                 result.splice(0..0, hints);
             }
         }
+        Self::log_catalog_omissions(
+            file.id,
+            result.len(),
+            &omissions,
+            selected_unavailable.as_deref(),
+        );
         ResolvedQualityCatalog {
             selected_unavailable,
             candidates: result,
             measured_candidate_outputs,
             create_receipts,
+            omissions: omissions.omissions,
+        }
+    }
+
+    /// An empty catalog that says why, for a refusal before the rung loop.
+    /// A catalog that could not be resolved at all, for one named reason.
+    fn whole_catalog_omitted(
+        file_id: i64,
+        stage: crate::media_pool::CatalogOmissionStage,
+        detail: &str,
+    ) -> ResolvedQualityCatalog {
+        let mut omissions = crate::media_pool::CatalogOmissions::default();
+        omissions.note(0, false, stage, Some(detail));
+        Self::omitted_catalog(file_id, omissions)
+    }
+
+    fn omitted_catalog(
+        file_id: i64,
+        omissions: crate::media_pool::CatalogOmissions,
+    ) -> ResolvedQualityCatalog {
+        Self::log_catalog_omissions(file_id, 0, &omissions, None);
+        ResolvedQualityCatalog {
+            selected_unavailable: None,
+            candidates: Vec::new(),
+            measured_candidate_outputs: Vec::new(),
+            create_receipts: None,
+            omissions: omissions.omissions,
+        }
+    }
+
+    /// A catalog that offers nothing is what a viewer meets as
+    /// `candidate_encode_route_unavailable`; its rungs' reasons, free text
+    /// included, belong in this node's log at WARN. Otherwise they are routine.
+    fn log_catalog_omissions(
+        file_id: i64,
+        candidates: usize,
+        omissions: &crate::media_pool::CatalogOmissions,
+        selected_unavailable: Option<&str>,
+    ) {
+        let summary = crate::media_pool::catalog_omission_summary(&omissions.omissions);
+        if candidates == 0 {
+            tracing::warn!(target: "plurxd::transcode", file_id, omissions = %summary,
+                details = ?omissions.details, selected_unavailable,
+                "quality catalog resolved no candidates");
+        } else {
+            tracing::debug!(target: "plurxd::transcode", file_id, candidates, omissions = %summary,
+                details = ?omissions.details, "quality catalog omitted rungs");
         }
     }
 
@@ -2219,6 +2331,17 @@ impl TranscodeManager {
                 ));
             }
             let canonical_caps = query.caps.clone();
+            // An issued split dropped the muxed copy its request also offered,
+            // but the selected Copy was identified with it. Find it again
+            // under the claim it was discovered with.
+            let (retained_audio, retained_claim) =
+                if matches!(request.kind, SessionKind::Copy { .. })
+                    && query.offered_muxed_copy_beyond(request)
+                {
+                    (None, query.audio_claim.clone())
+                } else {
+                    (request.audio_delivery.as_ref(), request.audio_claim.clone())
+                };
             let selected = &catalog.candidate;
             if selected.id != id || !selected.identity_matches() {
                 return Err(CandidateRestoreError::Incompatible(
@@ -2246,8 +2369,8 @@ impl TranscodeManager {
                     request.subtitle_burn,
                     request.presentation,
                     retained_copy,
-                    request.audio_delivery.as_ref(),
-                    request.audio_claim.as_ref(),
+                    retained_audio,
+                    retained_claim.as_ref(),
                     None,
                     Some(selected),
                 )
@@ -5396,6 +5519,232 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             ),
             "saved choices and scanner flags cannot grant a runtime qualification"
         );
+    }
+
+    /// A request that offers a split and the muxed TrueHD copy is identified
+    /// with the muxed one. An issued split, and an encode, keep only the
+    /// ordinary claim, and both must still find their own candidate again.
+    #[tokio::test]
+    async fn a_candidate_offered_with_a_muxed_copy_restores_without_that_authority() {
+        use plurx_core::playback::audio::AudioClaim;
+
+        use plurx_core::{
+            domain::{ItemKind, LibraryKind, NewItem, NewLibrary},
+            store::SqliteStore,
+        };
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let library = store
+            .create_library(&NewLibrary {
+                name: "reorder".into(),
+                kind: LibraryKind::Movies,
+                paths: vec![],
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "synthetic".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let probe = serde_json::json!({"format":{"duration":"10.0"}, "streams":[
+            {"index":0, "codec_type":"video", "codec_name":"h264", "profile":"High",
+             "width":1920, "height":1080, "sample_aspect_ratio":"1:1", "pix_fmt":"yuv420p",
+             "avg_frame_rate":"24/1", "r_frame_rate":"24/1", "color_transfer":"bt709"},
+            {"index":1, "codec_type":"audio", "codec_name":"truehd", "channels":8,
+             "sample_rate":"48000"}
+        ]});
+        let parsed = plurx_core::scan::probe::parse_probe_json(&probe);
+        // A copy is identified with the exact source object it opens.
+        let base = crate::test_tempdir().expect("work");
+        let source = base.path().join("offers-both.mkv");
+        std::fs::write(&source, b"source").expect("source");
+        let metadata = std::fs::metadata(&source).expect("source metadata");
+        let mtime = metadata
+            .modified()
+            .expect("mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("unix mtime")
+            .as_secs() as i64;
+        let id = store
+            .upsert_file(
+                item,
+                source.to_str().expect("path"),
+                metadata.len() as i64,
+                mtime,
+                &parsed,
+            )
+            .await
+            .expect("file");
+        store
+            .put_setting(keys::HWACCEL, "software")
+            .await
+            .expect("preference");
+        let snapshot = store
+            .playback_planning_snapshot(id, &QUALITY_PLANNING_KEYS)
+            .await
+            .expect("snapshot")
+            .expect("source");
+        let manager = TranscodeManager::new(
+            Arc::clone(&store),
+            base.path().join("work"),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        )
+        .with_cache(
+            base.path().join("cache"),
+            "synthetic-ffmpeg".into(),
+            "synthetic".into(),
+        );
+        let caps: plurx_core::playback::DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v":2, "video":[{"codec":"h264", "decode":true, "present":["sdr"]}],
+            "audio":["aac", "truehd"],
+            "audio_sinks":[{"codec":"truehd", "max_channels":8, "passthrough":true,
+                "sample_rates_hz":[48000]}],
+            "hls_audio_sample_entries":["mlpa", "mp4a.A9"],
+            "hls_truehd_sample_entry":"mlpa",
+            "containers":["mp4", "hls"], "transports":["hls"]
+        }))
+        .expect("caps");
+        let offered = AudioClaim::for_muxed_copy(&caps, snapshot.file.audio_streams.first(), 0)
+            .expect("valid caps")
+            .expect("claim");
+        assert!(offered.muxed_copy.is_some());
+        let settled = offered.clone().without_muxed_copy();
+        let query = crate::media_pool::QualityCatalogRequest {
+            file_id: id,
+            source_size: snapshot.file.size,
+            source_mtime: snapshot.file.mtime,
+            caps: caps.clone(),
+            audio_index: Some(1),
+            audio_offset_ms: 0,
+            subtitle_burn: None,
+            presentation: Presentation::Vod,
+            audio_claim: Some(offered),
+            audio_delivery: None,
+            copy_contract: Some((false, false, false)),
+        };
+        let rows = manager
+            .quality_catalog_from_snapshot_progress(
+                &snapshot,
+                &caps,
+                query.audio_index,
+                0,
+                None,
+                Presentation::Vod,
+                query.copy_contract,
+                None,
+                query.audio_claim.as_ref(),
+                None,
+                None,
+            )
+            .await
+            .candidates;
+        let request = |kind| SessionRequest {
+            split_audio: matches!(kind, SessionKind::Copy { .. }),
+            vod_copy_layout: None,
+            rolling_hls_layout: None,
+            source_telemetry: None,
+            speaker_atmos_source: None,
+            dv_processing_destination: None,
+            retain_output: None,
+            dv_refit_digest: None,
+            continuous_media: None,
+            vod_only: false,
+            passive_vod: false,
+            finite_bitrate_limit_bps: None,
+            quality_catalog: None,
+            candidate_context: None,
+            accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
+            file_id: id,
+            playback_id: "offers-both".into(),
+            request_id: Some("00000000-0000-4000-8000-0000000000f3".into()),
+            control_sequence: None,
+            automatic: true,
+            previous_session_id: None,
+            reopen_reason: None,
+            kind,
+            start_seconds: 0.0,
+            audio_index: Some(1),
+            audio_delivery: None,
+            audio_claim: settled.clone(),
+            subtitle_burn: None,
+            audio_offset_ms: 0,
+            hdr10: false,
+            presentation: Presentation::Vod,
+            block_budget_secs: None,
+            transport: None,
+        };
+        for route in [CandidateRoute::Remux, CandidateRoute::Encode] {
+            let candidate = rows
+                .iter()
+                .find(|row| row.route == route)
+                .unwrap_or_else(|| panic!("{route:?} row"))
+                .clone();
+            let kind = if route == CandidateRoute::Remux {
+                // The split recipe's provisional audio, not the muxed copy's.
+                SessionKind::Copy {
+                    aac: true,
+                    preserve_dolby_vision: false,
+                    convert_dolby_vision: false,
+                    dual_layer_as_copied: false,
+                }
+            } else {
+                SessionKind::Transcode {
+                    height: i64::from(candidate.target_height),
+                }
+            };
+            let mut envelope = crate::media_sessions::RemoteStartRequest {
+                retained_output_receiver: None,
+                retained_output: None,
+                candidate_id: Some(candidate.id),
+                candidate_catalog: Some(crate::media_sessions::CandidateCatalogContext {
+                    caps: caps.clone(),
+                    candidate: candidate.clone(),
+                    binding: crate::media_pool::PlanningBinding::from_snapshot(&snapshot),
+                    catalog_query: Some(query.clone()),
+                }),
+                presentation_target: None,
+                decoder_caps: Some(
+                    crate::playback_control::DecoderCapsSnapshot::from_device_caps(&caps, 1)
+                        .expect("decoder snapshot"),
+                ),
+                protocol_version: crate::media_pool::PROTOCOL_VERSION,
+                incarnation_id: "00000000-0000-4000-8000-0000000000f3".into(),
+                principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                    user_id: 7,
+                },
+                source_size: snapshot.file.size,
+                source_mtime: snapshot.file.mtime,
+                typeless_playlist: true,
+                library_channel: None,
+                request: request(kind),
+            };
+            assert!(envelope.is_valid(), "{route:?}: the durable recipe reopens");
+            manager
+                .restore_candidate_context(&mut envelope)
+                .await
+                .unwrap_or_else(|error| panic!("{route:?}: {error:?}"));
+            let context = envelope
+                .request
+                .candidate_context
+                .as_ref()
+                .expect("context");
+            assert_eq!(context.selected_candidate.id, candidate.id, "{route:?}");
+            assert_eq!(envelope.request.audio_claim, settled, "{route:?}");
+
+            // Only that authority may differ.
+            envelope.request.audio_claim = None;
+            assert!(!envelope.is_valid(), "{route:?}: another claim is refused");
+        }
     }
 
     #[tokio::test]
